@@ -1,0 +1,34 @@
+# Rabbit v0.2 R1 계약 결정
+
+이 문서는 PR-02의 첫 구현 단위에서 확정한 범위와 아직 확정하지 않은 계약을 기록한다. 이 단위는 versioned additive migration과 저장 기반만 제공하며 PR-02 전체 완료를 뜻하지 않는다.
+
+## 명시적 migration과 startup
+
+- `cairn migrate --db-path <path>`가 legacy bootstrap/conversion, 기존 auth/product schema 준비, R1 migration을 실행하는 명시적 entry point다.
+- `cairn serve`는 `schema_migrations`의 예상 version/source/checksum을 읽어 검증할 뿐 schema를 변경하지 않는다. DB가 없거나 migration이 pending이거나 checksum이 다르면 startup은 fail closed 한다.
+- `cairn serve --migrate`는 운영자가 startup에 migration을 명시적으로 opt-in하는 호환 경로다. Docker Compose의 server command는 기존 빈 volume 시작 동작을 유지하기 위해 이 flag를 명시한다.
+- 같은 migration의 재실행은 no-op이다. R1 DDL, backfill, migration row는 하나의 짧은 SQLite transaction이며 model, HTTP, process 작업을 포함하지 않는다.
+
+## baseline `source_commit`의 의미
+
+`schema_migrations.source_commit`의 `bbb66eb8197fb667089509463a3a523abc9b15aa`는 migration을 설계하고 검증한 pinned upstream Rabbit baseline을 뜻한다. 실행 중인 fork의 현재 HEAD나 migration을 적용한 운영자의 checkout SHA를 뜻하지 않는다. migration SQL의 결정적 SHA-256은 별도 `migration_checksum`에 저장한다.
+
+## PR-02 분할
+
+이번 첫 단위에는 다음만 포함한다.
+
+- Project/Step/Fact/Finding의 additive R1 column과 legacy backfill.
+- `executions`, `events`, `receipts`, `artifacts`, `fact_artifacts`의 제약을 포함한 저장 substrate.
+- 기존 Project의 `legacy`/stopped 격리, lease display 정리, 기존 Finding의 candidate/`legacy_import` 초기화.
+- 새 Project의 명시적 `strict_v1` 및 0 revision/generation 저장.
+
+아직 포함하지 않는 항목은 receipt replay/hash 처리, strict mutation guard, revision 증가, execution claim/fencing, Artifact upload, tool invocation, 새 endpoint다. 따라서 PR-02는 `in_progress`이며 이 저장 단위만으로 R-AC-04/05/33 전체를 충족했다고 보지 않는다.
+
+## receipt 구현 전에 남은 질문
+
+1. **Actor identity:** internal service token, authenticated UI user, dispatcher/host owner를 receipt의 안정적인 `actor_id`로 어떻게 표현하고 revoke/역사 조회 권한과 연결할지 확정해야 한다. 표시용 `worker` 문자열은 actor identity로 사용하지 않는다.
+2. **RFC 8785:** Python과 향후 Node sidecar가 동일한 canonical JSON bytes를 만들도록 구현 선택과 cross-runtime fixture를 확정해야 한다. dependency를 추가할지, 검증된 최소 구현을 둘지 결정하기 전에는 ad-hoc `sort_keys=True`를 receipt request hash 계약으로 채택하지 않는다.
+
+## rollback 경계
+
+임의 down-migration은 제공하지 않는다. 새 writer를 중지하고 DB/artifact/checkpoint의 일치하는 backup과 호환 binary를 복원한다. migration 실패 시 R1 transaction은 R1 row와 R1 column/table을 함께 rollback하지만, 그 전에 실행된 legacy bootstrap/conversion은 기존 명시적 이행 동작으로 남을 수 있으므로 운영 migration 전 backup이 필요하다.

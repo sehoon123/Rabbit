@@ -48,9 +48,9 @@ docker compose ps
 1. 停止正在执行的项目，记录 `docker compose ps` 和本地 `git status`。升级前备份 `datas/cairn/`、Docker volume `rabbit-pentest-artifacts`、`.env` 和本地 Worker 配置。
 2. 如果原先直接在受 Git 跟踪的 `dispatch.yaml` 中配置了模型密钥，先复制为 `dispatch.local.yaml`，确认文件已被 Git 忽略且内容正确。不要把该密钥提交到 Git。
 3. 清理或妥善保存其他本地未提交改动后，执行 `git fetch --tags origin` 和 `git checkout v0.3.1`。比较 `.env.example` 与已有 `.env`，确保三个服务令牌均已设置。
-4. 执行 `docker compose up -d --build`，再用 `docker compose ps`、浏览器登录和 Worker 连接测试验证升级。
+4. 执行 `docker compose up -d --build`，再用 `docker compose ps`、浏览器登录和 Worker 连接测试验证升级。Compose 的 Server command 明确使用 `cairn serve --migrate`；普通 `cairn serve` 只校验 migration version/checksum，pending 或 checksum 不符时拒绝启动。
 
-升级不会自动删除 `datas/cairn/` 或命名 volume。不要用 `docker compose down -v`，除非确实要清空持久数据。
+升级不会自动删除 `datas/cairn/` 或命名 volume。不要用 `docker compose down -v`，除非确实要清空持久数据。非 Compose 部署先运行 `cairn migrate --db-path <数据库路径>`，再运行同一路径的 `cairn serve --db-path <数据库路径>`；这两个命令是跨平台 Python CLI，不依赖 shell 脚本、WSL 或 Git Bash。
 
 ## 日常操作
 

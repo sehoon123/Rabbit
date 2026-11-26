@@ -144,7 +144,7 @@ docker compose ps
 docker compose down
 ```
 
-数据库保存在 `./datas/cairn/`，报告证据保存在 Docker volume `rabbit-pentest-artifacts`。服务默认只绑定 `127.0.0.1:8000`。前端在 Docker 构建过程中自动构建，无需预先执行 npm 命令。
+数据库保存在 `./datas/cairn/`，报告证据保存在 Docker volume `rabbit-pentest-artifacts`。服务默认只绑定 `127.0.0.1:8000`。前端在 Docker 构建过程中自动构建，无需预先执行 npm 命令。Compose 通过明确的 `cairn serve --migrate` 选项在 Server 启动前应用版本化迁移；普通 `cairn serve` 只校验 schema version/checksum，不会自动修改数据库。
 
 > 修改 `dispatch.local.yaml` 后需要 `docker compose up -d --force-recreate pentest-dispatcher` 才会生效：它是单文件 bind mount，普通 `restart` 不会重新加载。
 
@@ -217,12 +217,15 @@ npm install
 npm run build
 ```
 
-只启动本地 Server：
+只启动本地 Server（首次启动或升级时先显式迁移）：
 
 ```bash
 cd cairn
-uv run cairn serve --host 127.0.0.1 --port 8765 --log-level info
+uv run cairn migrate --db-path /path/to/cairn.db
+uv run cairn serve --db-path /path/to/cairn.db --host 127.0.0.1 --port 8765 --log-level info
 ```
+
+也可由操作者明确使用 `cairn serve --migrate --db-path /path/to/cairn.db` 合并这两个步骤。迁移前应停止 writer 并备份数据库及配套 artifact/checkpoint。
 
 常用检查：
 
