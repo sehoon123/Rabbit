@@ -23,7 +23,9 @@ def _seed_project(*, with_step: bool = True) -> None:
         conn.execute(
             "INSERT INTO projects (id, title, status, created_at) VALUES ('p1', 'Rabbit', 'active', '2026-01-01T00:00:00Z')"
         )
-        conn.execute("INSERT INTO facts VALUES ('origin', 'p1', 'initial context')")
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description) VALUES ('origin', 'p1', 'initial context')"
+        )
         conn.execute(
             "INSERT INTO goals (id, project_id, description, status, priority, created_at) "
             "VALUES ('g001', 'p1', 'finish the search', 'active', 0, '2026-01-01T00:00:00Z')"

@@ -230,7 +230,7 @@ class LocalContainerManager:
 @pytest.fixture
 def http_client(tmp_path, monkeypatch) -> TestClient:
     monkeypatch.setattr(db, "_db_path", None)
-    db.configure(tmp_path / "cairn.db")
+    db.migrate(tmp_path / "cairn.db")
     headers = configure_authenticated_test_client(monkeypatch)
     with TestClient(app, headers=headers) as client:
         yield client

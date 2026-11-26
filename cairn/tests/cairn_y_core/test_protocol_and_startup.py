@@ -1,12 +1,32 @@
 from __future__ import annotations
 
 import requests
+from click.testing import CliRunner
 
+from cairn.cli import main
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime.startup_healthcheck import (
     StartupHealthcheckResult,
     format_failure_summary,
 )
+from cairn.server import db
+
+
+def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "cli.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    runner = CliRunner()
+
+    first = runner.invoke(main, ["migrate", "--db-path", str(path)])
+    second = runner.invoke(main, ["migrate", "--db-path", str(path)])
+
+    assert first.exit_code == 0, first.output
+    assert "migration 1 applied" in first.output
+    assert second.exit_code == 0, second.output
+    assert "already current" in second.output
+    with db.get_conn() as conn:
+        row = conn.execute("SELECT version, source_commit, migration_checksum FROM schema_migrations").fetchone()
+    assert tuple(row) == (db.R1_SCHEMA_VERSION, db.R1_SOURCE_COMMIT, db.R1_MIGRATION_CHECKSUM)
 
 
 def test_client_request_failure_returns_status_zero() -> None:

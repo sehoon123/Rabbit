@@ -6,10 +6,9 @@ These tests are additive: they exercise the existing auth router
 
 Key environment notes baked into the fixtures:
 
-- The SQLite DB path is a module-global in :mod:`cairn.server.db`, and
-  ``db.configure()`` is idempotent (it returns early once ``_db_path`` is set).
-  The :func:`temp_db` fixture resets that global so every test gets a fresh,
-  isolated database in a temp directory.
+- The SQLite DB path is a module-global in :mod:`cairn.server.db`. The
+  :func:`temp_db` fixture resets it and explicitly migrates a fresh, isolated
+  database in a temp directory.
 - The auth router sets a ``Secure`` cookie. For the FastAPI ``TestClient`` to
   store and resend that cookie, the client must talk to an ``https`` origin, so
   every client fixture uses ``base_url="https://testserver"``.
@@ -23,7 +22,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from cairn.server import auth_db, db, product_db
+from cairn.server import db
 
 # The UTC timestamp format the auth tables store ``expires_at`` / ``created_at``
 # in. Mirrors the format used by the source modules; redeclared here so the
@@ -42,16 +41,13 @@ def format_timestamp(value: datetime) -> str:
 def temp_db(tmp_path, monkeypatch):
     """Provide a fresh, isolated SQLite database for a single test.
 
-    ``db.configure()`` short-circuits when ``db._db_path`` is already set, so we
-    reset that module-global to ``None`` before configuring with a per-test temp
-    path. ``monkeypatch`` restores the original value after the test, keeping
-    tests independent of one another and of any real configured database.
+    Reset ``db._db_path`` before explicitly migrating a per-test temp path.
+    ``monkeypatch`` restores the original value after the test, keeping tests
+    independent of one another and of any real configured database.
     """
     monkeypatch.setattr(db, "_db_path", None)
     db_path = tmp_path / "cairn_test.db"
-    db.configure(db_path)
-    auth_db.configure_auth_db()
-    product_db.configure_product_db()
+    db.migrate(db_path)
     return db_path
 
 

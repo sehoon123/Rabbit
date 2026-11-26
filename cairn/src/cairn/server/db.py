@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator
 
@@ -147,13 +149,181 @@ CREATE TABLE IF NOT EXISTS scoped_counters (
 );
 """
 
+R1_SCHEMA_VERSION = 1
+R1_SOURCE_COMMIT = "bbb66eb8197fb667089509463a3a523abc9b15aa"
+R1_MIGRATION_STATEMENTS = (
+    """CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL,
+        source_commit TEXT NOT NULL,
+        migration_checksum TEXT NOT NULL
+    )""",
+    "ALTER TABLE projects ADD COLUMN protocol_mode TEXT NOT NULL DEFAULT 'strict_v1' CHECK(protocol_mode IN ('legacy', 'strict_v1'))",
+    "ALTER TABLE projects ADD COLUMN project_epoch INTEGER NOT NULL DEFAULT 0 CHECK(project_epoch >= 0)",
+    "ALTER TABLE projects ADD COLUMN decide_generation INTEGER NOT NULL DEFAULT 0 CHECK(decide_generation >= 0)",
+    "ALTER TABLE projects ADD COLUMN knowledge_revision INTEGER NOT NULL DEFAULT 0 CHECK(knowledge_revision >= 0)",
+    "ALTER TABLE projects ADD COLUMN planning_revision INTEGER NOT NULL DEFAULT 0 CHECK(planning_revision >= 0)",
+    "ALTER TABLE projects ADD COLUMN acknowledged_knowledge_revision INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged_knowledge_revision >= 0)",
+    "ALTER TABLE projects ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0 CHECK(event_seq >= 0)",
+    "ALTER TABLE projects ADD COLUMN acknowledged_decision_event_seq INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged_decision_event_seq >= 0)",
+    "ALTER TABLE steps ADD COLUMN generation INTEGER NOT NULL DEFAULT 0 CHECK(generation >= 0)",
+    "ALTER TABLE steps ADD COLUMN active_execution_id TEXT",
+    "ALTER TABLE steps ADD COLUMN reconciliation_required INTEGER NOT NULL DEFAULT 0 CHECK(reconciliation_required IN (0, 1))",
+    "ALTER TABLE facts ADD COLUMN producer_step_id TEXT",
+    "ALTER TABLE facts ADD COLUMN producer_execution_id TEXT",
+    "ALTER TABLE facts ADD COLUMN kind TEXT CHECK(kind IS NULL OR kind IN ('observation', 'inference', 'negative_result', 'execution_error'))",
+    "ALTER TABLE facts ADD COLUMN created_at TEXT",
+    "ALTER TABLE findings ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'candidate' CHECK(verification_status IN ('candidate', 'verified', 'rejected', 'needs_recheck'))",
+    "ALTER TABLE findings ADD COLUMN verification_basis TEXT",
+    "ALTER TABLE findings ADD COLUMN latest_verification_event_seq INTEGER CHECK(latest_verification_event_seq IS NULL OR latest_verification_event_seq > 0)",
+    """CREATE TABLE executions (
+        execution_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK(kind IN ('decide', 'execute')),
+        step_id TEXT,
+        worker TEXT NOT NULL,
+        owner_actor TEXT NOT NULL,
+        project_epoch INTEGER NOT NULL CHECK(project_epoch >= 0),
+        generation INTEGER NOT NULL CHECK(generation >= 0),
+        status TEXT NOT NULL CHECK(status IN ('claimed', 'running', 'succeeded', 'failed', 'rejected', 'cancelled', 'expired', 'uncertain')),
+        input_knowledge_revision INTEGER CHECK(input_knowledge_revision IS NULL OR input_knowledge_revision >= 0),
+        input_planning_revision INTEGER CHECK(input_planning_revision IS NULL OR input_planning_revision >= 0),
+        input_event_seq INTEGER CHECK(input_event_seq IS NULL OR input_event_seq >= 0),
+        input_snapshot_json TEXT,
+        input_snapshot_sha256 TEXT CHECK(input_snapshot_sha256 IS NULL OR length(input_snapshot_sha256) = 64),
+        lease_expires_at TEXT,
+        started_at TEXT,
+        finished_at TEXT,
+        cleanup_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(cleanup_confirmed IN (0, 1)),
+        revoked_at TEXT,
+        reason TEXT,
+        outcome TEXT CHECK(outcome IS NULL OR outcome IN ('planned', 'incomplete')),
+        UNIQUE(execution_id, project_id),
+        FOREIGN KEY(step_id, project_id) REFERENCES steps(id, project_id),
+        CHECK((kind = 'decide' AND step_id IS NULL) OR (kind = 'execute' AND step_id IS NOT NULL))
+    )""",
+    "CREATE UNIQUE INDEX executions_one_active_decide ON executions(project_id) WHERE kind = 'decide' AND status IN ('claimed', 'running')",
+    "CREATE UNIQUE INDEX executions_one_active_execute ON executions(project_id, step_id) WHERE kind = 'execute' AND status IN ('claimed', 'running')",
+    """CREATE TABLE events (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        event_seq INTEGER NOT NULL CHECK(event_seq > 0),
+        type TEXT NOT NULL,
+        execution_id TEXT,
+        actor_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY(project_id, event_seq),
+        FOREIGN KEY(execution_id, project_id) REFERENCES executions(execution_id, project_id)
+    )""",
+    """CREATE TABLE receipts (
+        scope_key TEXT NOT NULL,
+        project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+        actor_id TEXT NOT NULL,
+        submission_key TEXT NOT NULL,
+        request_hash TEXT NOT NULL CHECK(length(request_hash) = 64),
+        method TEXT NOT NULL,
+        path TEXT NOT NULL,
+        execution_id TEXT,
+        status_code INTEGER NOT NULL CHECK(status_code BETWEEN 100 AND 599),
+        response_body_json TEXT NOT NULL,
+        response_meta_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(scope_key, actor_id, submission_key),
+        FOREIGN KEY(execution_id, project_id) REFERENCES executions(execution_id, project_id),
+        CHECK(execution_id IS NULL OR project_id IS NOT NULL)
+    )""",
+    """CREATE TABLE artifacts (
+        artifact_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        execution_id TEXT,
+        kind TEXT NOT NULL CHECK(kind IN ('tool_output', 'http_request', 'http_response', 'screenshot', 'diagnostic')),
+        media_type TEXT NOT NULL,
+        byte_length INTEGER NOT NULL CHECK(byte_length BETWEEN 0 AND 8388608),
+        sha256 TEXT NOT NULL CHECK(length(sha256) = 64),
+        content BLOB NOT NULL CHECK(length(content) = byte_length),
+        redaction TEXT NOT NULL CHECK(redaction IN ('none', 'credentials_removed')),
+        provenance_json TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(artifact_id, project_id),
+        FOREIGN KEY(execution_id, project_id) REFERENCES executions(execution_id, project_id)
+    )""",
+    """CREATE TABLE fact_artifacts (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        fact_id TEXT NOT NULL,
+        artifact_id TEXT NOT NULL,
+        PRIMARY KEY(project_id, fact_id, artifact_id),
+        FOREIGN KEY(fact_id, project_id) REFERENCES facts(id, project_id) ON DELETE CASCADE,
+        FOREIGN KEY(artifact_id, project_id) REFERENCES artifacts(artifact_id, project_id) ON DELETE CASCADE
+    )""",
+    """UPDATE projects
+       SET protocol_mode = 'legacy',
+           status = CASE WHEN status = 'active' THEN 'stopped' ELSE status END,
+           decide_worker = NULL,
+           decide_trigger = NULL,
+           decide_started_at = NULL,
+           decide_last_heartbeat_at = NULL""",
+    "UPDATE steps SET worker = NULL, last_heartbeat_at = NULL",
+    "UPDATE findings SET verification_status = 'candidate', verification_basis = 'legacy_import', latest_verification_event_seq = NULL",
+)
+R1_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in R1_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
+class SchemaMigrationError(RuntimeError):
+    pass
+
+
+def _migration_row(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+    ).fetchone()
+    if table is None:
+        return None
+    rows = conn.execute(
+        "SELECT version, applied_at, source_commit, migration_checksum FROM schema_migrations ORDER BY version"
+    ).fetchall()
+    if len(rows) != 1:
+        raise SchemaMigrationError(
+            f"expected exactly migration version {R1_SCHEMA_VERSION}; found {len(rows)} rows"
+        )
+    return rows[0]
+
+
+def _verify_migration_row(row: sqlite3.Row | None) -> None:
+    if row is None:
+        raise SchemaMigrationError(
+            f"database migration {R1_SCHEMA_VERSION} is pending; run `cairn migrate --db-path ...`"
+        )
+    if row["version"] != R1_SCHEMA_VERSION:
+        raise SchemaMigrationError(
+            f"database version {row['version']} does not match expected version {R1_SCHEMA_VERSION}"
+        )
+    if row["source_commit"] != R1_SOURCE_COMMIT:
+        raise SchemaMigrationError("database migration source commit does not match this build")
+    if row["migration_checksum"] != R1_MIGRATION_CHECKSUM:
+        raise SchemaMigrationError("database migration checksum does not match this build")
+
 
 def configure(path: Path) -> None:
+    """Select a migrated database without changing its schema."""
     global _db_path
     if _db_path is not None:
         return
+    if not path.is_file():
+        raise SchemaMigrationError(
+            f"database does not exist at {path}; run `cairn migrate --db-path ...`"
+        )
+    try:
+        with sqlite3.connect(str(path)) as conn:
+            conn.row_factory = sqlite3.Row
+            _verify_migration_row(_migration_row(conn))
+    except sqlite3.Error as exc:
+        raise SchemaMigrationError(f"cannot verify database migration: {exc}") from exc
     _db_path = path
-    _db_path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _run_legacy_migrations() -> None:
     with get_conn() as conn:
         conn.executescript(SCHEMA)
         _ensure_settings_columns(conn)
@@ -164,6 +334,74 @@ def configure(path: Path) -> None:
         _migrate_legacy_goal_facts(conn)
         _migrate_completion_steps(conn)
         _drop_legacy_intent_tables(conn)
+
+
+def _execute_r1_migration(conn: sqlite3.Connection) -> None:
+    for statement in R1_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _apply_r1_migration(path: Path) -> None:
+    conn = sqlite3.connect(str(path), isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _execute_r1_migration(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, source_commit, migration_checksum) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                R1_SCHEMA_VERSION,
+                datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                R1_SOURCE_COMMIT,
+                R1_MIGRATION_CHECKSUM,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def migrate(path: Path) -> bool:
+    """Apply legacy bootstrap/conversion and the R1 migration explicitly.
+
+    Returns ``True`` when R1 was applied and ``False`` when the exact migration
+    was already present.
+    """
+    global _db_path
+    path = path.expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    if path.exists():
+        try:
+            with sqlite3.connect(str(path)) as conn:
+                conn.row_factory = sqlite3.Row
+                row = _migration_row(conn)
+                if row is not None:
+                    _verify_migration_row(row)
+                    _db_path = path
+                    return False
+        except sqlite3.Error as exc:
+            raise SchemaMigrationError(f"cannot inspect database migration: {exc}") from exc
+
+    if _db_path is not None and _db_path != path:
+        raise SchemaMigrationError(f"database is already configured at {_db_path}")
+    _db_path = path
+    try:
+        _run_legacy_migrations()
+        from cairn.server import auth_db, product_db
+
+        auth_db.configure_auth_db()
+        product_db.configure_product_db()
+        _apply_r1_migration(path)
+    except Exception:
+        _db_path = None
+        raise
+    return True
 
 
 def _ensure_settings_columns(conn: sqlite3.Connection) -> None:

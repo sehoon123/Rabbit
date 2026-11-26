@@ -12,7 +12,7 @@ from conftest import configure_authenticated_test_client
 @pytest.fixture
 def client(tmp_path, monkeypatch) -> TestClient:
     monkeypatch.setattr(db, "_db_path", None)
-    db.configure(tmp_path / "cairn.db")
+    db.migrate(tmp_path / "cairn.db")
     headers = configure_authenticated_test_client(monkeypatch)
     with TestClient(app, headers=headers) as test_client:
         yield test_client
@@ -36,6 +36,24 @@ def _create_project(client: TestClient) -> str:
 def _get_goal_id(client: TestClient, project_id: str) -> str:
     detail = client.get(f"/projects/{project_id}").json()
     return detail["goals"][0]["id"]
+
+
+def test_new_project_persists_strict_protocol_with_zero_revisions(client: TestClient) -> None:
+    project_id = _create_project(client)
+
+    with db.get_conn() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+
+    assert row["protocol_mode"] == "strict_v1"
+    assert (
+        row["project_epoch"],
+        row["decide_generation"],
+        row["knowledge_revision"],
+        row["planning_revision"],
+        row["acknowledged_knowledge_revision"],
+        row["event_seq"],
+        row["acknowledged_decision_event_seq"],
+    ) == (0, 0, 0, 0, 0, 0, 0)
 
 
 def test_project_workflow_create_conclude_complete_and_reopen(client: TestClient) -> None:

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import sqlite3
 
+import pytest
+
 from cairn.server import db
 
 
-def test_configure_adds_bootstrap_enabled_to_legacy_projects_table(tmp_path, monkeypatch) -> None:
+def test_migrate_adds_bootstrap_enabled_to_legacy_projects_table(tmp_path, monkeypatch) -> None:
     path = tmp_path / "legacy.db"
     with sqlite3.connect(path) as conn:
         conn.execute(
@@ -27,14 +29,14 @@ def test_configure_adds_bootstrap_enabled_to_legacy_projects_table(tmp_path, mon
         )
 
     monkeypatch.setattr(db, "_db_path", None)
-    db.configure(path)
+    db.migrate(path)
 
     with db.get_conn() as conn:
         row = conn.execute("SELECT bootstrap_enabled FROM projects WHERE id = 'proj_001'").fetchone()
     assert row["bootstrap_enabled"] == 1
 
 
-def test_configure_maps_disabled_bootstrap_mode_to_false(tmp_path, monkeypatch) -> None:
+def test_migrate_maps_disabled_bootstrap_mode_to_false(tmp_path, monkeypatch) -> None:
     path = tmp_path / "intermediate.db"
     with sqlite3.connect(path) as conn:
         conn.execute(
@@ -60,7 +62,7 @@ def test_configure_maps_disabled_bootstrap_mode_to_false(tmp_path, monkeypatch) 
         )
 
     monkeypatch.setattr(db, "_db_path", None)
-    db.configure(path)
+    db.migrate(path)
 
     with db.get_conn() as conn:
         rows = conn.execute("SELECT id, bootstrap_enabled FROM projects ORDER BY id").fetchall()
@@ -70,7 +72,7 @@ def test_configure_maps_disabled_bootstrap_mode_to_false(tmp_path, monkeypatch) 
     ]
 
 
-def test_configure_migrates_legacy_intents_after_new_schema_creation(tmp_path, monkeypatch) -> None:
+def test_migrate_converts_legacy_intents_after_new_schema_creation(tmp_path, monkeypatch) -> None:
     path = tmp_path / "legacy-intents.db"
     with sqlite3.connect(path) as conn:
         conn.executescript(
@@ -132,7 +134,7 @@ def test_configure_migrates_legacy_intents_after_new_schema_creation(tmp_path, m
         )
 
     monkeypatch.setattr(db, "_db_path", None)
-    db.configure(path)
+    db.migrate(path)
 
     with db.get_conn() as conn:
         step = conn.execute(
@@ -157,7 +159,7 @@ def test_configure_migrates_legacy_intents_after_new_schema_creation(tmp_path, m
     assert "intent_sources" not in tables
 
 
-def test_configure_converts_legacy_goal_fact_and_completion_intent(tmp_path, monkeypatch) -> None:
+def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monkeypatch) -> None:
     path = tmp_path / "legacy-completed.db"
     with sqlite3.connect(path) as conn:
         conn.executescript(
@@ -195,7 +197,7 @@ def test_configure_converts_legacy_goal_fact_and_completion_intent(tmp_path, mon
         )
 
     monkeypatch.setattr(db, "_db_path", None)
-    db.configure(path)
+    db.migrate(path)
 
     with db.get_conn() as conn:
         goal = conn.execute("SELECT * FROM goals WHERE project_id = 'proj_001'").fetchone()
@@ -219,3 +221,208 @@ def test_configure_converts_legacy_goal_fact_and_completion_intent(tmp_path, mon
     assert steps == []
     assert "intents" not in tables
     assert "intent_sources" not in tables
+
+
+def test_r1_migration_records_pinned_identity_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "r1.db"
+    monkeypatch.setattr(db, "_db_path", None)
+
+    assert db.migrate(path) is True
+    with db.get_conn() as conn:
+        first = conn.execute("SELECT * FROM schema_migrations").fetchone()
+        schema_before = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name"
+        ).fetchall()
+        columns = {
+            table: {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for table in ("projects", "steps", "facts", "findings")
+        }
+
+    assert {"schema_migrations", "executions", "events", "receipts", "artifacts", "fact_artifacts"} <= {
+        row["name"] for row in schema_before
+    }
+    assert {"protocol_mode", "project_epoch", "knowledge_revision", "planning_revision", "event_seq"} <= columns["projects"]
+    assert {"generation", "active_execution_id", "reconciliation_required"} <= columns["steps"]
+    assert {"producer_step_id", "producer_execution_id", "kind", "created_at"} <= columns["facts"]
+    assert {"verification_status", "verification_basis", "latest_verification_event_seq"} <= columns["findings"]
+    assert dict(first) == {
+        "version": db.R1_SCHEMA_VERSION,
+        "applied_at": first["applied_at"],
+        "source_commit": "bbb66eb8197fb667089509463a3a523abc9b15aa",
+        "migration_checksum": db.R1_MIGRATION_CHECKSUM,
+    }
+    assert len(first["migration_checksum"]) == 64
+    assert db.migrate(path) is False
+
+    with db.get_conn() as conn:
+        second = conn.execute("SELECT * FROM schema_migrations").fetchone()
+        schema_after = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name"
+        ).fetchall()
+    assert dict(second) == dict(first)
+    assert [tuple(row) for row in schema_after] == [tuple(row) for row in schema_before]
+
+
+def test_r1_checksum_mismatch_fails_closed(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "checksum.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE schema_migrations SET migration_checksum = ?", ("0" * 64,))
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with pytest.raises(db.SchemaMigrationError, match="checksum"):
+        db.migrate(path)
+
+    with sqlite3.connect(path) as conn:
+        row = conn.execute("SELECT migration_checksum FROM schema_migrations").fetchone()
+    assert row == ("0" * 64,)
+
+
+def test_r1_failure_rolls_back_all_r1_schema_and_version_row(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "rollback.db"
+    monkeypatch.setattr(db, "_db_path", None)
+
+    def fail_mid_migration(conn: sqlite3.Connection) -> None:
+        for statement in db.R1_MIGRATION_STATEMENTS[:6]:
+            conn.execute(statement)
+        raise RuntimeError("injected R1 failure")
+
+    monkeypatch.setattr(db, "_execute_r1_migration", fail_mid_migration)
+    with pytest.raises(RuntimeError, match="injected R1 failure"):
+        db.migrate(path)
+
+    with sqlite3.connect(path) as conn:
+        project_columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+    assert "protocol_mode" not in project_columns
+    assert "schema_migrations" not in tables
+    assert "executions" not in tables
+
+
+def _seed_r1_legacy_database(path) -> None:
+    with sqlite3.connect(path) as conn:
+        conn.executescript(db.SCHEMA)
+        conn.execute(
+            "INSERT INTO projects (id, title, status, bootstrap_enabled, created_at, decide_worker, "
+            "decide_trigger, decide_started_at, decide_last_heartbeat_at) "
+            "VALUES ('proj_009', 'preserved', 'active', 1, '2026-01-01T00:00:00Z', "
+            "'decider', 'new-fact', '2026-01-01T00:00:01Z', '2026-01-01T00:00:02Z')"
+        )
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description) "
+            "VALUES ('origin', 'proj_009', 'keep this content')"
+        )
+        conn.execute(
+            "INSERT INTO goals (id, project_id, description, status, priority, created_at) "
+            "VALUES ('g007', 'proj_009', 'keep this goal', 'active', 0, '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO steps (id, project_id, description, goal_id, creator, worker, "
+            "last_heartbeat_at, created_at) VALUES ('s005', 'proj_009', 'keep this step', "
+            "'g007', 'decider', 'executor', '2026-01-01T00:00:03Z', '2026-01-01T00:00:02Z')"
+        )
+        conn.execute(
+            "INSERT INTO step_sources (step_id, project_id, fact_id) "
+            "VALUES ('s005', 'proj_009', 'origin')"
+        )
+        conn.execute(
+            "INSERT INTO findings (id, project_id, title, description, severity, kind, data_json, fact_id, created_at) "
+            "VALUES ('v004', 'proj_009', 'keep finding', 'keep details', 'high', "
+            "'vulnerability', '{\"reference\":\"keep\"}', 'origin', '2026-01-01T00:00:04Z')"
+        )
+        conn.executescript(
+            """
+            CREATE TABLE vulnerabilities (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                fact_id TEXT NOT NULL,
+                finding_id TEXT,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                severity TEXT NOT NULL CHECK(severity IN ('critical', 'high', 'medium', 'low')),
+                discovered_at TEXT NOT NULL,
+                source_intent_id TEXT,
+                source_intent_description TEXT,
+                source_worker TEXT,
+                source_fact_ids_json TEXT NOT NULL DEFAULT '[]',
+                evidence_json TEXT NOT NULL DEFAULT '[]',
+                proof_packets_json TEXT NOT NULL DEFAULT '[]',
+                process_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'confirmed' CHECK(status IN ('confirmed', 'ignored')),
+                UNIQUE(project_id, finding_id)
+            );
+            INSERT INTO vulnerabilities
+                (id, project_id, fact_id, finding_id, title, description, severity, discovered_at, status)
+            VALUES ('product-v004', 'proj_009', 'origin', 'v004', 'keep finding', 'keep details',
+                    'high', '2026-01-01T00:00:04Z', 'confirmed');
+            """
+        )
+
+
+def test_r1_migration_preserves_graph_and_quarantines_legacy_state(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "legacy-r1.db"
+    _seed_r1_legacy_database(path)
+    monkeypatch.setattr(db, "_db_path", None)
+
+    db.migrate(path)
+
+    with db.get_conn() as conn:
+        project = conn.execute("SELECT * FROM projects WHERE id = 'proj_009'").fetchone()
+        fact = conn.execute("SELECT id, description FROM facts WHERE project_id = 'proj_009'").fetchone()
+        goal = conn.execute("SELECT id, description FROM goals WHERE project_id = 'proj_009'").fetchone()
+        step = conn.execute("SELECT * FROM steps WHERE project_id = 'proj_009'").fetchone()
+        source = conn.execute("SELECT * FROM step_sources WHERE project_id = 'proj_009'").fetchone()
+        finding = conn.execute("SELECT * FROM findings WHERE project_id = 'proj_009'").fetchone()
+        review = conn.execute(
+            "SELECT status FROM vulnerabilities WHERE project_id = 'proj_009' AND finding_id = 'v004'"
+        ).fetchone()
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
+
+    assert (project["id"], project["title"], project["protocol_mode"], project["status"]) == (
+        "proj_009", "preserved", "legacy", "stopped"
+    )
+    assert project["decide_worker"] is None
+    assert project["decide_trigger"] is None
+    assert project["decide_started_at"] is None
+    assert project["decide_last_heartbeat_at"] is None
+    assert tuple(fact) == ("origin", "keep this content")
+    assert tuple(goal) == ("g007", "keep this goal")
+    assert (step["id"], step["description"], step["goal_id"]) == (
+        "s005", "keep this step", "g007"
+    )
+    assert step["worker"] is None
+    assert step["last_heartbeat_at"] is None
+    assert tuple(source) == ("s005", "proj_009", "origin")
+    assert (finding["id"], finding["data_json"]) == (
+        "v004", '{"reference":"keep"}'
+    )
+    assert (finding["verification_status"], finding["verification_basis"]) == (
+        "candidate", "legacy_import"
+    )
+    assert review["status"] == "confirmed"
+    assert integrity == "ok"
+    assert foreign_keys == []
+
+
+def test_startup_rejects_pending_migration_without_schema_changes(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "pending.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE marker (value TEXT)")
+        before = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name"
+        ).fetchall()
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with pytest.raises(db.SchemaMigrationError, match="pending"):
+        db.configure(path)
+
+    with sqlite3.connect(path) as conn:
+        after = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name"
+        ).fetchall()
+    assert after == before

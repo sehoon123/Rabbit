@@ -25,9 +25,28 @@ def main():
 )
 @click.option("--log-level", default="info", show_default=True, help="Uvicorn log level")
 @click.option("--access-log/--no-access-log", default=True, show_default=True, help="Enable Uvicorn access log")
-def serve(host: str, port: int, db_path: str, log_level: str, access_log: bool):
+@click.option(
+    "--migrate",
+    "migrate_schema",
+    is_flag=True,
+    help="Explicitly apply pending database migrations before serving",
+)
+def serve(
+    host: str,
+    port: int,
+    db_path: str,
+    log_level: str,
+    access_log: bool,
+    migrate_schema: bool,
+):
     """Start the Cairn API server."""
-    db.configure(Path(db_path))
+    try:
+        if migrate_schema:
+            db.migrate(Path(db_path))
+        else:
+            db.configure(Path(db_path))
+    except db.SchemaMigrationError as exc:
+        raise click.ClickException(str(exc)) from exc
     from cairn.server.app import app
 
     uvicorn.run(
@@ -37,6 +56,24 @@ def serve(host: str, port: int, db_path: str, log_level: str, access_log: bool):
         log_level=log_level.lower(),
         access_log=access_log,
     )
+
+
+@main.command()
+@click.option(
+    "--db-path",
+    type=click.Path(),
+    default=str(db.DEFAULT_DB),
+    show_default=True,
+    help="SQLite database path",
+)
+def migrate(db_path: str):
+    """Apply pending database migrations."""
+    try:
+        applied = db.migrate(Path(db_path))
+    except db.SchemaMigrationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    state = "applied" if applied else "already current"
+    click.echo(f"Database migration {db.R1_SCHEMA_VERSION} {state}.")
 
 
 @main.command()

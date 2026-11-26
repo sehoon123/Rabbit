@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from fastapi import Depends, FastAPI
 
-from cairn.server import auth_db, product_db
 from cairn.server.middleware.auth import require_auth
 from cairn.server.routers import (
     activity,
@@ -16,11 +15,6 @@ from cairn.server.routers import (
 )
 
 _protected = [Depends(require_auth)]
-
-
-def init_extension_state() -> None:
-    auth_db.configure_auth_db()
-    product_db.configure_product_db()
 
 
 def include_extension_routers(app: FastAPI) -> None:

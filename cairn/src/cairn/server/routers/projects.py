@@ -92,13 +92,16 @@ def create_project(body: CreateProjectRequest):
         now = utcnow()
 
         conn.execute(
-            "INSERT INTO projects (id, title, status, bootstrap_enabled, created_at) "
-            "VALUES (?, ?, 'active', 1, ?)",
+            "INSERT INTO projects (id, title, status, bootstrap_enabled, created_at, protocol_mode, "
+            "project_epoch, decide_generation, knowledge_revision, planning_revision, "
+            "acknowledged_knowledge_revision, event_seq, acknowledged_decision_event_seq) "
+            "VALUES (?, ?, 'active', 1, ?, 'strict_v1', 0, 0, 0, 0, 0, 0, 0)",
             (pid, body.title, now),
         )
         conn.execute(
-            "INSERT INTO facts (id, project_id, description) VALUES (?, ?, ?)",
-            ("origin", pid, body.origin),
+            "INSERT INTO facts (id, project_id, description, producer_step_id, producer_execution_id, kind, created_at) "
+            "VALUES (?, ?, ?, NULL, NULL, 'observation', ?)",
+            ("origin", pid, body.origin, now),
         )
 
         # Create the main goal (no longer a Fact)
