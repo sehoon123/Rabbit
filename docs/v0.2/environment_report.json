@@ -1,7 +1,7 @@
 {
-  "observed_at_utc": "2026-11-26T17:08:22Z",
+  "observed_at_utc": "2026-11-26T17:16:04Z",
   "phase": "R0",
-  "phase_status": "partial",
+  "phase_status": "complete_with_known_baseline_failure",
   "source": {
     "repository": "https://github.com/Rabbit0007/Rabbit",
     "checkout": "/Users/sehun/Projects/Rabbit",
@@ -86,6 +86,18 @@
     ],
     "upstream_selected_pytest": {"status": "passed", "exit_codes": [0, 0], "passed": 34, "failed": 0, "skipped": 0},
     "r0_selected_pytest": {"status": "passed", "exit_code": 0, "passed": 35, "failed": 0, "skipped": 0},
+    "b0": {
+      "status": "failed",
+      "exit_codes": [1, 0, 0],
+      "passed": 92,
+      "failed": 1,
+      "skipped": 0,
+      "known_failure": "cairn/tests/cairn_y_core/test_contracts_and_drivers.py::test_parse_json_output_prefers_final_fenced_payload_over_prose_object",
+      "failure": "ValueError: ambiguous JSON outside response fence",
+      "independent_reproduction_exit_code": 1
+    },
+    "b1_mock_subprocess": {"status": "passed", "exit_code": 0, "passed": 7, "failed": 0, "skipped": 0},
+    "b2_local_process_macos": {"status": "passed", "exit_code": 0, "passed": 25, "failed": 0, "skipped": 0},
     "frontend_build": {
       "status": "passed",
       "exit_code": 0,
@@ -95,9 +107,7 @@
     }
   },
   "not_run": {
-    "b0_remaining": "Only selected network-denied data, report projection, role-boundary, and application-login tests ran.",
-    "b1_mock_dispatch_chain": "Dispatcher and workers were not run.",
-    "b2_process_supervision": "Worker process lifecycle was not tested.",
+    "full_product_suite": "Only the guide-selected B0, B1, B2 files and the R0 focused set ran.",
     "existing_user_db_schema_or_migration": "The existing database was not opened.",
     "browser_ui": "Only the production build was checked.",
     "windows_native": "The test host was arm64 macOS.",
