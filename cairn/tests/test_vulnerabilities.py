@@ -19,6 +19,7 @@ Covers requirements 6.1-6.7, 7.1-7.6, 8.1-8.6.
 
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
@@ -363,6 +364,54 @@ def test_batch_status_update_marks_multiple_merged_vulnerabilities(client, temp_
     assert body["status"] == "ignored"
     refreshed = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
     assert {item["status"] for item in refreshed} == {"ignored"}
+
+
+def test_legacy_project_rejects_product_mutations(client, temp_db):
+    _insert_project("p1", "Legacy")
+    _insert_fact("f1", "p1", CRITICAL_DESC)
+    _insert_finding("finding-critical", "p1", "f1", CRITICAL_DESC, "critical")
+    vulnerability_id = client.get(
+        "/api/vulnerabilities", params={"project_id": "p1"}
+    ).json()[0]["id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET protocol_mode = 'legacy', status = 'stopped' WHERE id = 'p1'"
+        )
+
+    responses = [
+        client.patch(
+            f"/api/vulnerabilities/{vulnerability_id}/status",
+            json={"status": "ignored"},
+        ),
+        client.post(
+            "/api/vulnerabilities/batch/status",
+            json={"ids": [vulnerability_id], "status": "ignored"},
+        ),
+        client.post(
+            f"/api/vulnerabilities/{vulnerability_id}/evidence/screenshot",
+            json={
+                "filename": "proof.png",
+                "mime_type": "image/png",
+                "content_base64": base64.b64encode(
+                    b"\x89PNG\r\n\x1a\nsynthetic"
+                ).decode(),
+            },
+        ),
+    ]
+    for response in responses:
+        assert response.status_code == 409, response.text
+        assert "explicit strict_v1 upgrade" in response.json()["detail"]
+
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT status FROM vulnerabilities WHERE project_id = 'p1'"
+        ).fetchone()["status"] == "confirmed"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM report_evidence_artifacts WHERE project_id = 'p1'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM vulnerability_review_status WHERE project_id = 'p1'"
+        ).fetchone()[0] == 0
 
 
 def test_batch_status_update_reports_missing_ids_but_updates_existing(client, temp_db):

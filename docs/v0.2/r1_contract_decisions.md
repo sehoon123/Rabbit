@@ -19,7 +19,7 @@
 
 - Project/Step/Fact/Finding의 additive R1 column과 legacy backfill.
 - `executions`, `events`, `receipts`, `artifacts`, `fact_artifacts`의 제약을 포함한 저장 substrate.
-- 기존 Project의 `legacy`/stopped 격리, 열린 lease display 정리, 기존 Finding의 candidate/`legacy_import` 초기화. 명시적 upgrade가 생기기 전 legacy Project의 일반 mutation과 resume/reopen은 거부한다.
+- 기존 Project의 `legacy`/stopped 격리, 열린 lease display 정리, 기존 Finding의 candidate/`legacy_import` 초기화. 명시적 upgrade가 생기기 전 legacy Project의 core mutation, resume/reopen, report enrichment와 product mutation을 거부한다. 읽기와 기존 projection 재구성은 허용한다.
 - 종료된 Step의 worker attribution과 기존 screenshot bytes/hash, Finding projection을 보존한다.
 - 새 Project의 명시적 `strict_v1` 및 0 revision/generation 저장.
 

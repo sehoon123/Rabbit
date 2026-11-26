@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from cairn.server.activity_service import record_audit, record_notification
 from cairn.server.db import get_conn
 from cairn.server.report_composer_models import VulnerabilityNarrativeReport
+from cairn.server.services import check_project_mutable
 from cairn.server.report_composer_service import (
     compose_vulnerability_report,
     render_narrative_markdown,
@@ -945,6 +946,7 @@ def upload_vulnerability_screenshot(vulnerability_id: str, payload: ScreenshotEv
         raise HTTPException(422, "截图无效或超过 8MB")
     artifact_id = f"evi_{uuid.uuid4().hex[:16]}"
     with get_conn() as conn:
+        check_project_mutable(conn, target.project_id)
         conn.execute(
             """
             INSERT INTO report_evidence_artifacts
@@ -1316,6 +1318,7 @@ def _apply_merged_vulnerability_status(target: Vulnerability, status: Vulnerabil
     fact_ids = target.related_fact_ids or [target.fact_id]
     placeholders = ",".join("?" for _ in fact_ids)
     with get_conn() as conn:
+        check_project_mutable(conn, target.project_id)
         conn.execute(
             f"""
             UPDATE vulnerabilities
@@ -1376,6 +1379,9 @@ def batch_update_vulnerability_status(payload: VulnerabilityBatchStatusUpdate) -
         raise HTTPException(status_code=404, detail="Vulnerabilities not found")
 
     missing_ids = [item for item in payload.ids if item not in by_id]
+    with get_conn() as conn:
+        for project_id in {target.project_id for target in targets}:
+            check_project_mutable(conn, project_id)
     for target in targets:
         _apply_merged_vulnerability_status(target, payload.status)
         member_fact_ids = set(target.related_fact_ids or [target.fact_id])

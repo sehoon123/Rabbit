@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 
-from fastapi import FastAPI
+import pytest
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from cairn.server import db
+from cairn.server import db, report_agent_service
 from cairn.server.finding_projection import sync_project_findings
 from cairn.server.report_agent_service import _apply_enrichments, _load_project_material
 from cairn.server.routers import findings, steps
@@ -167,6 +168,47 @@ def test_report_agent_only_enriches_existing_findings_and_projection_is_stable(t
     assert finding_count == 1
     assert dict(row) == {"title": "polished title", "severity": "low"}
     assert data["report_enrichment"]["title"] == "polished title"
+
+
+def test_legacy_project_rejects_and_skips_report_enrichment(temp_db, monkeypatch):
+    _seed_project(with_step=False)
+    native = _client(temp_db).post(
+        "/projects/p1/findings",
+        json={
+            "title": "native title",
+            "description": "native evidence",
+            "severity": "low",
+            "kind": "security_vulnerability",
+            "fact_id": "origin",
+        },
+    ).json()
+    with db.get_conn() as conn:
+        before = conn.execute(
+            "SELECT data_json FROM findings WHERE id = ?", (native["id"],)
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE projects SET protocol_mode = 'legacy', status = 'stopped' WHERE id = 'p1'"
+        )
+
+    analyzed: list[str] = []
+    monkeypatch.setattr(report_agent_service, "_resolve_report_composer_profile", object)
+    monkeypatch.setattr(
+        report_agent_service,
+        "_analyze_with_model",
+        lambda material, _profile: analyzed.append(material["project"]["id"]),
+    )
+    report_agent_service._sync_changed_projects()
+    assert analyzed == []
+
+    with pytest.raises(HTTPException, match="explicit strict_v1 upgrade"):
+        _apply_enrichments(
+            "p1", [{"finding_id": native["id"], "title": "must not be stored"}]
+        )
+    with db.get_conn() as conn:
+        after = conn.execute(
+            "SELECT data_json FROM findings WHERE id = ?", (native["id"],)
+        ).fetchone()[0]
+    assert after == before
 
 
 def test_fact_text_alone_is_not_sent_as_a_report_candidate(temp_db):

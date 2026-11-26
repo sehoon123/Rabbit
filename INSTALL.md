@@ -72,7 +72,7 @@ docker compose ps
    docker compose ps
    ```
 
-6. 检查浏览器登录、graph 查询、报告 projection 和 Worker 连接。若验证失败，先停止新 writer，再恢复相互匹配的旧 binary、数据库、artifact 和 checkpoint snapshot。不要通过删除新列执行 down-migration。
+6. 检查浏览器登录、graph 查询、报告 projection 和 Worker 连接。若验证失败，先停止新 writer，并把失败 cutover 的当前数据库、新 artifact 和 checkpoint 保存到隔离 snapshot，标记需要导出或 reconciliation 的升级后变更。之后再恢复相互匹配的旧 binary、数据库、artifact 和 checkpoint snapshot。恢复后的 Project 保持 stopped，直到外部效果和 checkpoint 已核对。不要通过删除新列执行 down-migration。
 
 Compose 的默认 Server command 不执行 migration。数据库存在 pending migration 或 checksum 不匹配时，Server 会拒绝启动。升级时按上述步骤单独运行 migration，不要把 migration 隐藏在 `docker compose up` 中。
 

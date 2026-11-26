@@ -15,6 +15,7 @@ from typing import Any
 
 from cairn.server.db import get_conn
 from cairn.server.finding_projection import sync_project_findings
+from cairn.server.services import check_project_mutable
 from cairn.server.report_composer_service import (
     _extract_json_payload,
     _request_model_json,
@@ -66,7 +67,7 @@ def _sync_changed_projects() -> None:
         # exactly when a project finishes.  The fingerprint keeps repeat runs
         # free, so finished projects cost a single enrichment pass.
         projects = conn.execute(
-            "SELECT id, title FROM projects ORDER BY created_at"
+            "SELECT id, title, protocol_mode FROM projects ORDER BY created_at"
         ).fetchall()
         for project in projects:
             sync_project_findings(conn, str(project["id"]))
@@ -78,6 +79,8 @@ def _sync_changed_projects() -> None:
     for project in projects:
         if _stop.is_set():
             return
+        if project["protocol_mode"] == "legacy":
+            continue
         project_id = str(project["id"])
         material = _load_project_material(project_id, str(project["title"]))
         # Facts alone are never report candidates.
@@ -172,6 +175,7 @@ def _analyze_with_model(material: dict[str, Any], profile) -> list[dict[str, Any
 
 def _apply_enrichments(project_id: str, enrichments: list[dict[str, Any]]) -> None:
     with get_conn() as conn:
+        check_project_mutable(conn, project_id)
         allowed = {
             str(row["id"]): row
             for row in conn.execute(
