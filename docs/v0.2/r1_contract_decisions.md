@@ -6,7 +6,7 @@
 
 - `cairn migrate --db-path <path>`가 legacy bootstrap/conversion, 기존 auth/product schema 준비, R1 migration을 실행하는 명시적 entry point다.
 - `cairn serve`는 `schema_migrations`의 예상 version/source/checksum을 읽어 검증할 뿐 schema를 변경하지 않는다. DB가 없거나 migration이 pending이거나 checksum이 다르면 startup은 fail closed 한다.
-- `cairn serve --migrate`는 운영자가 startup에 migration을 명시적으로 opt-in하는 호환 경로다. Docker Compose의 server command는 기존 빈 volume 시작 동작을 유지하기 위해 이 flag를 명시한다.
+- `cairn serve --migrate`는 backup과 copy 검증을 끝낸 운영자가 명시적으로 선택하는 로컬 호환 경로다. Docker Compose의 기본 server command는 migration을 실행하지 않는다. 새 설치와 upgrade 모두 별도 `cairn migrate` 단계가 필요하다.
 - 같은 migration의 재실행은 no-op이다. R1 DDL, backfill, migration row는 하나의 짧은 SQLite transaction이며 model, HTTP, process 작업을 포함하지 않는다.
 
 ## baseline `source_commit`의 의미
@@ -19,7 +19,8 @@
 
 - Project/Step/Fact/Finding의 additive R1 column과 legacy backfill.
 - `executions`, `events`, `receipts`, `artifacts`, `fact_artifacts`의 제약을 포함한 저장 substrate.
-- 기존 Project의 `legacy`/stopped 격리, lease display 정리, 기존 Finding의 candidate/`legacy_import` 초기화.
+- 기존 Project의 `legacy`/stopped 격리, 열린 lease display 정리, 기존 Finding의 candidate/`legacy_import` 초기화. 명시적 upgrade가 생기기 전 legacy Project의 일반 mutation과 resume/reopen은 거부한다.
+- 종료된 Step의 worker attribution과 기존 screenshot bytes/hash, Finding projection을 보존한다.
 - 새 Project의 명시적 `strict_v1` 및 0 revision/generation 저장.
 
 아직 포함하지 않는 항목은 receipt replay/hash 처리, strict mutation guard, revision 증가, execution claim/fencing, Artifact upload, tool invocation, 새 endpoint다. 따라서 PR-02는 `in_progress`이며 이 저장 단위만으로 R-AC-04/05/33 전체를 충족했다고 보지 않는다.

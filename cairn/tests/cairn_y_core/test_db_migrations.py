@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 
 import pytest
 
 from cairn.server import db
+from cairn.server.finding_projection import sync_project_findings
 
 
 def test_migrate_adds_bootstrap_enabled_to_legacy_projects_table(tmp_path, monkeypatch) -> None:
@@ -303,6 +306,10 @@ def test_r1_failure_rolls_back_all_r1_schema_and_version_row(tmp_path, monkeypat
     assert "executions" not in tables
 
 
+_SCREENSHOT_CONTENT = b"\x89PNG\r\nsynthetic-r1-fixture"
+_SCREENSHOT_SHA256 = hashlib.sha256(_SCREENSHOT_CONTENT).hexdigest()
+
+
 def _seed_r1_legacy_database(path) -> None:
     with sqlite3.connect(path) as conn:
         conn.executescript(db.SCHEMA)
@@ -313,8 +320,16 @@ def _seed_r1_legacy_database(path) -> None:
             "'decider', 'new-fact', '2026-01-01T00:00:01Z', '2026-01-01T00:00:02Z')"
         )
         conn.execute(
-            "INSERT INTO facts (id, project_id, description) "
-            "VALUES ('origin', 'proj_009', 'keep this content')"
+            "INSERT INTO projects (id, title, status, bootstrap_enabled, created_at) "
+            "VALUES ('proj_010', 'already complete', 'completed', 1, '2026-01-01T00:00:00Z')"
+        )
+        conn.executemany(
+            "INSERT INTO facts (id, project_id, description) VALUES (?, ?, ?)",
+            [
+                ("origin", "proj_009", "keep this content"),
+                ("f001", "proj_009", "keep this result"),
+                ("origin", "proj_010", "completed content"),
+            ],
         )
         conn.execute(
             "INSERT INTO goals (id, project_id, description, status, priority, created_at) "
@@ -322,17 +337,24 @@ def _seed_r1_legacy_database(path) -> None:
         )
         conn.execute(
             "INSERT INTO steps (id, project_id, description, goal_id, creator, worker, "
-            "last_heartbeat_at, created_at) VALUES ('s005', 'proj_009', 'keep this step', "
+            "last_heartbeat_at, created_at) VALUES ('s005', 'proj_009', 'keep this open step', "
             "'g007', 'decider', 'executor', '2026-01-01T00:00:03Z', '2026-01-01T00:00:02Z')"
         )
         conn.execute(
-            "INSERT INTO step_sources (step_id, project_id, fact_id) "
-            "VALUES ('s005', 'proj_009', 'origin')"
+            "INSERT INTO steps (id, project_id, to_fact_id, description, goal_id, creator, worker, "
+            "last_heartbeat_at, created_at, concluded_at) VALUES ('s006', 'proj_009', 'f001', "
+            "'keep this concluded step', 'g007', 'decider', 'executor', '2026-01-01T00:00:05Z', "
+            "'2026-01-01T00:00:04Z', '2026-01-01T00:00:05Z')"
+        )
+        conn.executemany(
+            "INSERT INTO step_sources (step_id, project_id, fact_id) VALUES (?, 'proj_009', 'origin')",
+            [("s005",), ("s006",)],
         )
         conn.execute(
             "INSERT INTO findings (id, project_id, title, description, severity, kind, data_json, fact_id, created_at) "
             "VALUES ('v004', 'proj_009', 'keep finding', 'keep details', 'high', "
-            "'vulnerability', '{\"reference\":\"keep\"}', 'origin', '2026-01-01T00:00:04Z')"
+            "'vulnerability', '{\"reference\":\"keep\",\"proof_packets\":[{\"artifact_id\":\"shot-v004\"}]}', "
+            "'f001', '2026-01-01T00:00:06Z')"
         )
         conn.executescript(
             """
@@ -355,11 +377,32 @@ def _seed_r1_legacy_database(path) -> None:
                 status TEXT NOT NULL DEFAULT 'confirmed' CHECK(status IN ('confirmed', 'ignored')),
                 UNIQUE(project_id, finding_id)
             );
+            CREATE TABLE report_evidence_artifacts (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                fact_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('screenshot')),
+                filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                content BLOB NOT NULL,
+                sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             INSERT INTO vulnerabilities
-                (id, project_id, fact_id, finding_id, title, description, severity, discovered_at, status)
-            VALUES ('product-v004', 'proj_009', 'origin', 'v004', 'keep finding', 'keep details',
-                    'high', '2026-01-01T00:00:04Z', 'confirmed');
+                (id, project_id, fact_id, finding_id, title, description, severity, discovered_at,
+                 source_intent_id, source_worker, proof_packets_json, process_json, status)
+            VALUES ('product-v004', 'proj_009', 'f001', 'v004', 'keep finding', 'keep details',
+                    'high', '2026-01-01T00:00:06Z', 's006', 'executor',
+                    '[{"artifact_id":"shot-v004"}]',
+                    '[{"type":"step","id":"s006","worker":"executor"}]', 'confirmed');
             """
+        )
+        conn.execute(
+            "INSERT INTO report_evidence_artifacts "
+            "(id, project_id, fact_id, kind, filename, mime_type, content, sha256, created_at) "
+            "VALUES ('shot-v004', 'proj_009', 'f001', 'screenshot', 'proof.png', 'image/png', ?, ?, "
+            "'2026-01-01T00:00:07Z')",
+            (_SCREENSHOT_CONTENT, _SCREENSHOT_SHA256),
         )
 
 
@@ -368,45 +411,95 @@ def test_r1_migration_preserves_graph_and_quarantines_legacy_state(tmp_path, mon
     _seed_r1_legacy_database(path)
     monkeypatch.setattr(db, "_db_path", None)
 
-    db.migrate(path)
+    assert db.migrate(path) is True
+    assert db.migrate(path) is False
 
     with db.get_conn() as conn:
+        sync_project_findings(conn, "proj_009")
         project = conn.execute("SELECT * FROM projects WHERE id = 'proj_009'").fetchone()
-        fact = conn.execute("SELECT id, description FROM facts WHERE project_id = 'proj_009'").fetchone()
+        completed = conn.execute("SELECT * FROM projects WHERE id = 'proj_010'").fetchone()
+        fact = conn.execute(
+            "SELECT id, description FROM facts WHERE project_id = 'proj_009' AND id = 'origin'"
+        ).fetchone()
         goal = conn.execute("SELECT id, description FROM goals WHERE project_id = 'proj_009'").fetchone()
-        step = conn.execute("SELECT * FROM steps WHERE project_id = 'proj_009'").fetchone()
-        source = conn.execute("SELECT * FROM step_sources WHERE project_id = 'proj_009'").fetchone()
+        open_step = conn.execute(
+            "SELECT * FROM steps WHERE project_id = 'proj_009' AND id = 's005'"
+        ).fetchone()
+        concluded_step = conn.execute(
+            "SELECT * FROM steps WHERE project_id = 'proj_009' AND id = 's006'"
+        ).fetchone()
+        source = conn.execute(
+            "SELECT * FROM step_sources WHERE project_id = 'proj_009' AND step_id = 's005'"
+        ).fetchone()
         finding = conn.execute("SELECT * FROM findings WHERE project_id = 'proj_009'").fetchone()
         review = conn.execute(
-            "SELECT status FROM vulnerabilities WHERE project_id = 'proj_009' AND finding_id = 'v004'"
+            "SELECT status, source_worker, process_json, proof_packets_json FROM vulnerabilities "
+            "WHERE project_id = 'proj_009' AND finding_id = 'v004'"
         ).fetchone()
+        screenshot = conn.execute(
+            "SELECT content, sha256 FROM report_evidence_artifacts WHERE id = 'shot-v004'"
+        ).fetchone()
+        migration_event = conn.execute(
+            "SELECT event_seq, type, actor_id, payload_json FROM events WHERE project_id = 'proj_009'"
+        ).fetchone()
+        completed_events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = 'proj_010'"
+        ).fetchone()[0]
         integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
         foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
 
     assert (project["id"], project["title"], project["protocol_mode"], project["status"]) == (
         "proj_009", "preserved", "legacy", "stopped"
     )
+    assert project["event_seq"] == 1
     assert project["decide_worker"] is None
     assert project["decide_trigger"] is None
     assert project["decide_started_at"] is None
     assert project["decide_last_heartbeat_at"] is None
+    assert (completed["protocol_mode"], completed["status"], completed["event_seq"]) == (
+        "legacy", "completed", 0
+    )
     assert tuple(fact) == ("origin", "keep this content")
     assert tuple(goal) == ("g007", "keep this goal")
-    assert (step["id"], step["description"], step["goal_id"]) == (
-        "s005", "keep this step", "g007"
+    assert (open_step["description"], open_step["worker"], open_step["last_heartbeat_at"]) == (
+        "keep this open step", None, None
     )
-    assert step["worker"] is None
-    assert step["last_heartbeat_at"] is None
+    assert (concluded_step["description"], concluded_step["worker"]) == (
+        "keep this concluded step", "executor"
+    )
     assert tuple(source) == ("s005", "proj_009", "origin")
-    assert (finding["id"], finding["data_json"]) == (
-        "v004", '{"reference":"keep"}'
-    )
+    assert finding["id"] == "v004"
+    assert json.loads(finding["data_json"])["reference"] == "keep"
     assert (finding["verification_status"], finding["verification_basis"]) == (
         "candidate", "legacy_import"
     )
-    assert review["status"] == "confirmed"
+    assert (review["status"], review["source_worker"]) == ("confirmed", "executor")
+    assert json.loads(review["process_json"])[0]["worker"] == "executor"
+    assert json.loads(review["proof_packets_json"]) == [{"artifact_id": "shot-v004"}]
+    assert tuple(screenshot) == (_SCREENSHOT_CONTENT, _SCREENSHOT_SHA256)
+    assert (migration_event["event_seq"], migration_event["type"], migration_event["actor_id"]) == (
+        1, "project.migration_stopped", "system:migration"
+    )
+    assert json.loads(migration_event["payload_json"]) == {
+        "reason": "r1_legacy_migration", "previous_status": "active"
+    }
+    assert completed_events == 0
     assert integrity == "ok"
     assert foreign_keys == []
+
+
+def test_migrate_does_not_switch_an_already_configured_database(tmp_path, monkeypatch) -> None:
+    first = tmp_path / "first.db"
+    second = tmp_path / "second.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(first)
+    with sqlite3.connect(first) as source, sqlite3.connect(second) as destination:
+        source.backup(destination)
+
+    with pytest.raises(db.SchemaMigrationError, match="already configured"):
+        db.migrate(second)
+
+    assert db._db_path == first
 
 
 def test_startup_rejects_pending_migration_without_schema_changes(tmp_path, monkeypatch) -> None:

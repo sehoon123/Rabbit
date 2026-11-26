@@ -255,14 +255,30 @@ R1_MIGRATION_STATEMENTS = (
         FOREIGN KEY(fact_id, project_id) REFERENCES facts(id, project_id) ON DELETE CASCADE,
         FOREIGN KEY(artifact_id, project_id) REFERENCES artifacts(artifact_id, project_id) ON DELETE CASCADE
     )""",
+    """INSERT INTO events
+           (project_id, event_seq, type, execution_id, actor_id, created_at, payload_json)
+       SELECT id, event_seq + 1, 'project.migration_stopped', NULL, 'system:migration',
+              strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+              '{"reason":"r1_legacy_migration","previous_status":"active"}'
+       FROM projects
+       WHERE status = 'active'""",
     """UPDATE projects
        SET protocol_mode = 'legacy',
-           status = CASE WHEN status = 'active' THEN 'stopped' ELSE status END,
+           status = 'stopped',
+           event_seq = event_seq + 1,
            decide_worker = NULL,
            decide_trigger = NULL,
            decide_started_at = NULL,
-           decide_last_heartbeat_at = NULL""",
-    "UPDATE steps SET worker = NULL, last_heartbeat_at = NULL",
+           decide_last_heartbeat_at = NULL
+       WHERE status = 'active'""",
+    """UPDATE projects
+       SET protocol_mode = 'legacy',
+           decide_worker = NULL,
+           decide_trigger = NULL,
+           decide_started_at = NULL,
+           decide_last_heartbeat_at = NULL
+       WHERE status != 'active'""",
+    "UPDATE steps SET worker = NULL, last_heartbeat_at = NULL WHERE concluded_at IS NULL",
     "UPDATE findings SET verification_status = 'candidate', verification_basis = 'legacy_import', latest_verification_event_seq = NULL",
 )
 R1_MIGRATION_CHECKSUM = hashlib.sha256(
@@ -374,6 +390,8 @@ def migrate(path: Path) -> bool:
     """
     global _db_path
     path = path.expanduser()
+    if _db_path is not None and _db_path != path:
+        raise SchemaMigrationError(f"database is already configured at {_db_path}")
     path.parent.mkdir(parents=True, exist_ok=True)
 
     if path.exists():
@@ -388,8 +406,6 @@ def migrate(path: Path) -> bool:
         except sqlite3.Error as exc:
             raise SchemaMigrationError(f"cannot inspect database migration: {exc}") from exc
 
-    if _db_path is not None and _db_path != path:
-        raise SchemaMigrationError(f"database is already configured at {_db_path}")
     _db_path = path
     try:
         _run_legacy_migrations()

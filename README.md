@@ -134,7 +134,9 @@ Provider API: openai-completions
 
 ```bash
 docker build --platform linux/amd64 -f container/Dockerfile.pi -t rabbit-pentest-worker:pi-0.84.4-jdk .
-docker compose up -d --build
+docker compose build pentest-server
+docker compose run --rm pentest-server uv run cairn migrate
+docker compose up -d
 docker compose ps
 ```
 
@@ -144,7 +146,7 @@ docker compose ps
 docker compose down
 ```
 
-数据库保存在 `./datas/cairn/`，报告证据保存在 Docker volume `rabbit-pentest-artifacts`。服务默认只绑定 `127.0.0.1:8000`。前端在 Docker 构建过程中自动构建，无需预先执行 npm 命令。Compose 通过明确的 `cairn serve --migrate` 选项在 Server 启动前应用版本化迁移；普通 `cairn serve` 只校验 schema version/checksum，不会自动修改数据库。
+数据库保存在 `./datas/cairn/`，报告证据保存在 Docker volume `rabbit-pentest-artifacts`。服务默认只绑定 `127.0.0.1:8000`。前端在 Docker 构建过程中自动构建，无需预先执行 npm 命令。Compose 的默认 Server command 不执行 migration；首次安装和升级必须单独运行 `cairn migrate`。普通 `cairn serve` 只校验 schema version/checksum，不会自动修改数据库。
 
 > 修改 `dispatch.local.yaml` 后需要 `docker compose up -d --force-recreate pentest-dispatcher` 才会生效：它是单文件 bind mount，普通 `restart` 不会重新加载。
 
@@ -225,7 +227,7 @@ uv run cairn migrate --db-path /path/to/cairn.db
 uv run cairn serve --db-path /path/to/cairn.db --host 127.0.0.1 --port 8765 --log-level info
 ```
 
-也可由操作者明确使用 `cairn serve --migrate --db-path /path/to/cairn.db` 合并这两个步骤。迁移前应停止 writer 并备份数据库及配套 artifact/checkpoint。
+`cairn serve --migrate` 仅用于操作者已完成备份检查的本地兼容流程。生产升级不要把 migration 隐藏在 Server 启动中。先停止所有 DB writer，按 [安装与升级](INSTALL.md) 在副本上验证 migration 与 restore，再对 live DB 单独运行 `cairn migrate`。
 
 常用检查：
 

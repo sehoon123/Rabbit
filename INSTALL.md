@@ -35,9 +35,13 @@ CAIRN_WORKER_EGRESS_PROXY_TOKEN=<随机值 C>
 ```bash
 docker compose config -q
 docker build --platform linux/amd64 -f container/Dockerfile.pi -t rabbit-pentest-worker:pi-0.84.4 .
-docker compose up -d --build
+docker compose build pentest-server
+docker compose run --rm pentest-server uv run cairn migrate
+docker compose up -d
 docker compose ps
 ```
+
+独立的 `cairn migrate` 命令初始化空数据库。普通 Server 启动只校验 migration version 和 checksum，不会修改 schema。
 
 浏览器打开 `http://127.0.0.1:8000/`，注册第一个账号。启动日志可用 `docker compose logs -f pentest-server pentest-dispatcher` 查看。首次构建会下载 Node、Python 依赖和 Worker 镜像，时间取决于网络。
 
@@ -45,12 +49,34 @@ docker compose ps
 
 ## 从现有仓库升级
 
-1. 停止正在执行的项目，记录 `docker compose ps` 和本地 `git status`。升级前备份 `datas/cairn/`、Docker volume `rabbit-pentest-artifacts`、`.env` 和本地 Worker 配置。
-2. 如果原先直接在受 Git 跟踪的 `dispatch.yaml` 中配置了模型密钥，先复制为 `dispatch.local.yaml`，确认文件已被 Git 忽略且内容正确。不要把该密钥提交到 Git。
-3. 清理或妥善保存其他本地未提交改动后，执行 `git fetch --tags origin` 和 `git checkout v0.3.1`。比较 `.env.example` 与已有 `.env`，确保三个服务令牌均已设置。
-4. 执行 `docker compose up -d --build`，再用 `docker compose ps`、浏览器登录和 Worker 连接测试验证升级。Compose 的 Server command 明确使用 `cairn serve --migrate`；普通 `cairn serve` 只校验 migration version/checksum，pending 或 checksum 不符时拒绝启动。
+1. 停止正在执行的 Project，并记录 `docker compose ps` 和 `git status`。停止 Dispatcher 和 Server，确保 report agent 在内的所有数据库写入进程均已退出。
 
-升级不会自动删除 `datas/cairn/` 或命名 volume。不要用 `docker compose down -v`，除非确实要清空持久数据。非 Compose 部署先运行 `cairn migrate --db-path <数据库路径>`，再运行同一路径的 `cairn serve --db-path <数据库路径>`；这两个命令是跨平台 Python CLI，不依赖 shell 脚本、WSL 或 Git Bash。
+   ```bash
+   docker compose stop pentest-dispatcher pentest-server
+   ```
+
+2. 在所有写入进程停止后复制整个 `datas/cairn/` 目录。不要把 `.db`、`-wal` 和 `-shm` 文件拆开复制。同时保存同一时点的 `.rabbit/`、`rabbit-pentest-artifacts` volume、`.runtime/step-recovery`、`.env` 和 `dispatch.local.yaml`。在副本上检查 `PRAGMA integrity_check`、`PRAGMA foreign_key_check`、Project/Fact/Goal/Step/Finding 数量和截图 hash，并实际验证恢复流程。
+3. 如果旧配置把模型密钥写入 `dispatch.yaml`，先移到 `dispatch.local.yaml`，并确认 Git 会忽略该文件。不要提交密钥，也不要在备份检查日志中输出密钥。
+4. 保存本地改动后 checkout 新代码并构建 Server 镜像。先把数据库副本放入容器可读的独立路径，并在副本上执行 migration。
+
+   ```bash
+   docker compose build pentest-server
+   docker compose run --rm pentest-server uv run cairn migrate --db-path /root/.local/share/cairn/cairn-migration-check.db
+   ```
+
+5. 在验证副本上检查 schema version/checksum、ID 和引用、Finding projection、截图 bytes/hash。确认旧 binary、数据库、artifact 和 checkpoint 的匹配备份能够恢复后，才能迁移 live 数据库。
+
+   ```bash
+   docker compose run --rm pentest-server uv run cairn migrate
+   docker compose up -d
+   docker compose ps
+   ```
+
+6. 检查浏览器登录、graph 查询、报告 projection 和 Worker 连接。若验证失败，先停止新 writer，再恢复相互匹配的旧 binary、数据库、artifact 和 checkpoint snapshot。不要通过删除新列执行 down-migration。
+
+Compose 的默认 Server command 不执行 migration。数据库存在 pending migration 或 checksum 不匹配时，Server 会拒绝启动。升级时按上述步骤单独运行 migration，不要把 migration 隐藏在 `docker compose up` 中。
+
+升级不会自动删除 `datas/cairn/` 或 named volume。`docker compose down -v` 会删除数据，因此此流程不使用该命令。非 Compose 部署应先单独运行 `cairn migrate --db-path <database path>`，再对同一路径运行 `cairn serve --db-path <database path>`。这两个命令都是跨平台 Python CLI，不需要 shell 脚本、WSL 或 Git Bash。
 
 ## 日常操作
 

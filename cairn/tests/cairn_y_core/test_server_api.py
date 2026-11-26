@@ -56,6 +56,60 @@ def test_new_project_persists_strict_protocol_with_zero_revisions(client: TestCl
     ) == (0, 0, 0, 0, 0, 0, 0)
 
 
+def test_migrated_legacy_projects_reject_normal_mutation_and_resume_paths(client: TestClient) -> None:
+    with db.get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO projects (id, title, status, bootstrap_enabled, created_at, protocol_mode) "
+            "VALUES (?, ?, ?, 1, '2026-01-01T00:00:00Z', 'legacy')",
+            [
+                ("proj_legacy", "legacy stopped", "stopped"),
+                ("proj_legacy_done", "legacy completed", "completed"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO facts (id, project_id, description) VALUES ('origin', ?, 'legacy origin')",
+            [("proj_legacy",), ("proj_legacy_done",)],
+        )
+
+    assert client.get("/projects/proj_legacy").status_code == 200
+    requests = [
+        ("PUT", "/projects/proj_legacy/title", {"title": "changed"}),
+        ("PUT", "/projects/proj_legacy/status", {"status": "active"}),
+        ("DELETE", "/projects/proj_legacy", None),
+        ("POST", "/projects/proj_legacy/hints", {"content": "new", "creator": "human"}),
+        ("POST", "/projects/proj_legacy/goals", {"description": "new", "creator": "human"}),
+        ("POST", "/projects/proj_legacy/steps", {
+            "from": ["origin"], "description": "new", "creator": "decider"
+        }),
+        ("POST", "/projects/proj_legacy/intents", {
+            "from": ["origin"], "description": "new", "creator": "reasoner"
+        }),
+        ("POST", "/projects/proj_legacy/findings", {
+            "title": "new", "description": "new", "fact_id": "origin"
+        }),
+        ("POST", "/projects/proj_legacy/decide/claim", {
+            "worker": "decider", "trigger": "manual"
+        }),
+        ("POST", "/projects/proj_legacy/reason/claim", {
+            "worker": "decider", "trigger": "manual"
+        }),
+        ("POST", "/projects/proj_legacy_done/reopen", {
+            "description": "retry", "creator": "human"
+        }),
+    ]
+    for method, path, payload in requests:
+        response = client.request(method, path, json=payload)
+        assert response.status_code == 409, (method, path, response.text)
+        assert "explicit strict_v1 upgrade" in response.json()["detail"]
+
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT status FROM projects WHERE id = 'proj_legacy'"
+        ).fetchone()["status"] == "stopped"
+        assert conn.execute("SELECT COUNT(*) FROM steps WHERE project_id = 'proj_legacy'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM findings WHERE project_id = 'proj_legacy'").fetchone()[0] == 0
+
+
 def test_project_workflow_create_conclude_complete_and_reopen(client: TestClient) -> None:
     project_id = _create_project(client)
     goal_id = _get_goal_id(client, project_id)

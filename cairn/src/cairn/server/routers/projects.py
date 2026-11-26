@@ -25,6 +25,7 @@ from cairn.server.services import (
     check_all_top_goals_completed,
     check_project_completed,
     check_project_active,
+    check_project_mutable,
     clear_project_decide,
     expire_decide_leases,
     expire_workers,
@@ -169,14 +170,14 @@ def get_project(project_id: str):
 @router.delete("/projects/{project_id}", status_code=204)
 def delete_project(project_id: str):
     with get_conn() as conn:
-        get_project_or_404(conn, project_id)
+        check_project_mutable(conn, project_id)
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
 
 
 @router.put("/projects/{project_id}/title", response_model=ProjectMeta)
 def update_project_title(project_id: str, body: UpdateProjectTitleRequest):
     with get_conn() as conn:
-        get_project_or_404(conn, project_id)
+        check_project_mutable(conn, project_id)
         conn.execute(
             "UPDATE projects SET title = ? WHERE id = ?",
             (body.title, project_id),
@@ -191,10 +192,11 @@ def update_project_status(project_id: str, body: UpdateProjectStatusRequest):
         expire_decide_leases(conn, project_id)
         row = get_project_or_404(conn, project_id)
         current_status = row["status"]
-        if current_status == "completed":
-            raise HTTPException(409, "Completed projects cannot change status")
         if current_status == body.status:
             return project_meta_from_row(row)
+        check_project_mutable(conn, project_id)
+        if current_status == "completed":
+            raise HTTPException(409, "Completed projects cannot change status")
 
         conn.execute(
             "UPDATE projects SET status = ? WHERE id = ?",
