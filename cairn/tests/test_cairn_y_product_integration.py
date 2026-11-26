@@ -68,6 +68,31 @@ def test_execute_conclusion_atomically_creates_fact_finding_and_product_projecti
     }
 
 
+def test_legacy_projection_status_does_not_establish_verification(temp_db):
+    _seed_project(with_step=False)
+    response = _client(temp_db).post(
+        "/projects/p1/findings",
+        json={
+            "title": "Synthetic finding",
+            "description": "Fixture without independent evidence",
+            "severity": "low",
+            "kind": "vulnerability",
+            "fact_id": "origin",
+        },
+    )
+    assert response.status_code == 201, response.text
+
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT status, fact_id, source_intent_id, proof_packets_json "
+            "FROM vulnerabilities WHERE project_id = 'p1' AND finding_id = ?",
+            (response.json()["id"],),
+        ).fetchone()
+    assert row is not None
+    assert (row["status"], row["fact_id"], row["source_intent_id"]) == ("confirmed", "origin", None)
+    assert json.loads(row["proof_packets_json"]) == []
+
+
 def test_non_reportable_finding_never_enters_product_projection(temp_db):
     _seed_project(with_step=False)
     response = _client(temp_db).post(
