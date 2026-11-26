@@ -1,0 +1,110 @@
+{
+  "observed_at_utc": "2026-11-26T17:08:22Z",
+  "phase": "R0",
+  "phase_status": "partial",
+  "source": {
+    "repository": "https://github.com/Rabbit0007/Rabbit",
+    "checkout": "/Users/sehun/Projects/Rabbit",
+    "branch": "dot/r0-v02",
+    "remote_default_ref": "refs/heads/main",
+    "requested_sha": "bbb66eb8197fb667089509463a3a523abc9b15aa",
+    "remote_main_sha": "bbb66eb8197fb667089509463a3a523abc9b15aa",
+    "starting_sha": "bbb66eb8197fb667089509463a3a523abc9b15aa",
+    "starting_divergence_from_origin_main": {"ahead": 0, "behind": 0},
+    "starting_worktree_clean": true,
+    "searched_local_git_roots": 63,
+    "prior_rabbit_checkout_or_v01_identified": false
+  },
+  "guide": {
+    "archive": "rabbit_development_guide_v0_2.zip",
+    "archive_sha256": "2c8bf7222da641b5d05b1a476d81dd86f4da71752f05f964d2ab33a0bb65fe3c",
+    "source_lock_sha256": "502b76f41b02f175ac2f6cceeb7c95a515a41134346a7c2950fc5fdd8329d748",
+    "source_lock_updated": false,
+    "validation": {
+      "status": "passed",
+      "exit_code": 0,
+      "scope": "documentation_and_contracts_only",
+      "schema_cases": 20,
+      "valid_request_cases": 12,
+      "invalid_request_cases": 8,
+      "source_files_verified": 43,
+      "source_files_locked": 63,
+      "product_tests_executed_by_validator": 0
+    }
+  },
+  "environment": {
+    "os": "macOS 26.6.2 (25G83)",
+    "kernel": "Darwin 25.6.0",
+    "arch": "arm64",
+    "git": "2.54.0 (Apple Git-157)",
+    "default_python": "3.15.2",
+    "test_python": "3.12.13",
+    "test_sqlite": "3.53.1",
+    "uv": "0.13.10",
+    "pytest": "9.0.3",
+    "fastapi": "0.135.3",
+    "httpx": "0.28.1",
+    "node": "26.13.1",
+    "npm": "11.20.0",
+    "pi_binary_on_path": true,
+    "docker_binary_on_path": true,
+    "dependency_prep": "Temporary Python and frontend directories. Initial offline cache misses required package registry access; no build or npm lifecycle scripts were used during dependency installation.",
+    "verification_network_policy": "sandbox-exec deny network*",
+    "product_test_home": "temporary isolated HOME"
+  },
+  "existing_data": {
+    "default_db_path": "/Users/sehun/.local/share/cairn/cairn.db",
+    "default_db_present": true,
+    "default_db_size_bytes": 229376,
+    "default_db_opened_or_copied": false,
+    "default_db_owner_project_verified": false,
+    "checkout_compose_db_present": false,
+    "checkout_dotenv_present": false,
+    "product_test_db": "Per-test temporary SQLite fixture"
+  },
+  "sha256_at_baseline": {
+    "cairn/pyproject.toml": "c2c06590863b3fb532e6d678a00b662261b0d034f68433b95b331435be4764b4",
+    "cairn/uv.lock": "fe669e3f2640f632543c82a2ac7d591f51a5950795f3c80a5d343becb70202a1",
+    "cairn/frontend/package.json": "b63cf8a42e87eaca770fb1c19b9e6e61379b2742ec3634495dbb872988515d06",
+    "cairn/frontend/package-lock.json": "aa38b8d45a3567453d6ed48852b4e68f2d961b5e66384fb46624a4bdf50bf4f2",
+    "cairn/dispatch.local.example.yaml": "18e0ee07b1a56822c145d15ab82696c5b27f108a315abc47510bccc164534de0",
+    "dispatch.yaml": "0f2339552804fbe881acbbd9c694f8fb844d1329b53d4b7621533a1586809292",
+    "dispatch_mock.yaml": "e69916c849a20415e6757c8e2209709d5682ccd445ab7b9b8b0359c1d5821ec9",
+    "cairn/src/cairn/dispatcher/prompts/default/decide.md": "b62aa0eeebc67f9a7f361842fd7d1c9236b4ec36a3a7968fb385d429c54ad249",
+    "cairn/src/cairn/dispatcher/prompts/default/execute.md": "b0d4408bee078cef6cec0eee274334a4f824a49d80bf43d41984d0d60741370e",
+    "cairn/src/cairn/dispatcher/prompts/default/execute_conclude.md": "154029557d30d10b4ef0ff1f318bcdf032382c7e908740c36a9c5bf3d10cbf7f",
+    "cairn/src/cairn/dispatcher/prompts/mock/decide.md": "573f849361e6b26f9b2969681f02df0029780a548d88fd3491adbf24913d9c39",
+    "cairn/src/cairn/dispatcher/prompts/mock/execute.md": "054aa59114128d3d4dd43c14be0830777931b475a2f5d0509bf38e84d4d73e8f",
+    "cairn/src/cairn/dispatcher/prompts/mock/execute_conclude.md": "89584fb2490259b4e6f3d47e3250788de35157202a7adfd18e407d7113522ee0"
+  },
+  "checks": {
+    "selected_product_test_files": [
+      "cairn/tests/cairn_y_core/test_db_migrations.py",
+      "cairn/tests/test_auth_router.py",
+      "cairn/tests/test_goal_completion_guard.py",
+      "cairn/tests/test_cairn_y_product_integration.py"
+    ],
+    "upstream_selected_pytest": {"status": "passed", "exit_codes": [0, 0], "passed": 34, "failed": 0, "skipped": 0},
+    "r0_selected_pytest": {"status": "passed", "exit_code": 0, "passed": 35, "failed": 0, "skipped": 0},
+    "frontend_build": {
+      "status": "passed",
+      "exit_code": 0,
+      "vite": "6.4.3",
+      "nonempty_index_html": true,
+      "warning": "At least one minified chunk exceeded 500 kB."
+    }
+  },
+  "not_run": {
+    "b0_remaining": "Only selected network-denied data, report projection, role-boundary, and application-login tests ran.",
+    "b1_mock_dispatch_chain": "Dispatcher and workers were not run.",
+    "b2_process_supervision": "Worker process lifecycle was not tested.",
+    "existing_user_db_schema_or_migration": "The existing database was not opened.",
+    "browser_ui": "Only the production build was checked.",
+    "windows_native": "The test host was arm64 macOS.",
+    "live_pi_or_provider": "Neither Pi nor Daybreak or another provider was invoked.",
+    "live_target_auth": "No target sessions or logins.",
+    "burp_mcp": "No Burp connection.",
+    "docker_daemon": "No daemon connection.",
+    "v02_product_acceptance": "No v0.2 product runtime changes were made."
+  }
+}

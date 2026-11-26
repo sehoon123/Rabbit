@@ -1,0 +1,21 @@
+# Rabbit v0.2 PR 진행표
+
+PR 번호와 선행 조건은 가이드 `06_IMPLEMENTATION_BACKLOG.md`와 `contracts/traceability.json`을 따른다. 이 표는 로컬 작업의 상태이며, PR을 생성하거나 게시하지 않았다. `partial`은 해당 단계의 수용 기준을 모두 충족하지 않았다는 뜻이다.
+
+| PR | 단계 | 선행 PR | 상태 | 근거 또는 미실행 범위 |
+|---|---|---|---|---|
+| PR-01 | R0 | 없음 | `partial` | 원본 잠금, 선택 제품 시험, 합성 투영 시험과 프런트엔드 빌드를 기록했다. B0 전체와 B1은 실행하지 않았다. |
+| PR-02 | R1 | 01 | `not_started` | PR-01 미완료. v0.2 DB 이행과 mutation 변경 없음. |
+| PR-03 | R1 | 02 | `not_started` | Decide 실행과 스케줄러를 변경하지 않았다. |
+| PR-04 | R1 | 02 | `not_started` | R0에서 기존 `confirmed` 투영을 관찰했다. 독립 검증 상태나 보고서 게이트는 추가하지 않았다. |
+| PR-05 | R1 | 02, 03 | `not_started` | 실행 identity, fencing, 복구 변경 없음. |
+| PR-06 | R2 | 01, 05 | `not_started` | Windows native와 process tree 종료를 검증하지 않았다. |
+| PR-07 | R3 | 05, 06 | `not_started` | SDK sidecar 추가 없음. |
+| PR-08 | R3 | 07 | `not_started` | Pi/provider 연결이나 기본 adapter 변경 없음. |
+| PR-09 | R4 | 03, 05, 08 | `not_started` | 실행 중 Fact 제출 경로 변경 없음. |
+| PR-10 | R4 | 03, 05, 06, 09 | `not_started` | 병렬 자동 실행을 변경하거나 검증하지 않았다. |
+| PR-11 | R5 | 05, 08, 10 | `not_started` | 대상 로그인이나 계정 세션 연동 없음. |
+| PR-12 | R5 | 04, 05, 08 | `not_started` | Burp 연결이나 증거 가져오기 구현 없음. |
+| PR-13 | R6 | 01–12 | `not_started` | 라이브 평가, 동시 실행 확대, 배포 없음. |
+
+실행 명령과 실제 결과는 [R0 기준선](baseline_report.md)에 있다. 자율 침투 실행, 익스플로잇과 대상 접근 관련 구현은 이 작업 범위에 넣지 않았다.
