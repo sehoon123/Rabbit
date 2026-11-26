@@ -15,6 +15,7 @@ dependencies = [
     "requests>=2.32.3",
     "bcrypt>=4.1",
     "python-docx>=1.1.2",
+    "rfc8785==0.1.4",
 ]
 
 [project.scripts]

@@ -95,6 +95,7 @@ INTERNAL_TOKEN_ENV = "CAIRN_INTERNAL_TOKEN"
 # Header a trusted machine client (e.g. the dispatcher) uses to present the
 # internal token. Compared case-insensitively by Starlette's header lookup.
 INTERNAL_TOKEN_HEADER = "x-cairn-internal-token"
+INTERNAL_ACTOR_ID = "service:dispatcher"
 
 # Timestamp format used throughout the codebase (matches ``services.utcnow`` and
 # the format the auth router stores ``sessions.expires_at`` in).
@@ -224,6 +225,7 @@ def require_auth(request: Request, response: Response) -> sqlite3.Row:
     #
     if _has_valid_internal_token(request):
         request.state.auth_kind = "internal"
+        request.state.actor_id = INTERNAL_ACTOR_ID
         return None  # type: ignore[return-value]
 
     token = request.cookies.get(SESSION_COOKIE_NAME)
@@ -287,4 +289,5 @@ def require_auth(request: Request, response: Response) -> sqlite3.Row:
         "created_at": user_row["created_at"],
     }
     request.state.auth_kind = "session"
+    request.state.actor_id = f"user:{user_row['id']}"
     return user_row

@@ -1,0 +1,32 @@
+{
+  "schema_version": "0.2",
+  "standard": "RFC 8785",
+  "scope": "One interoperable small-integer/string fixture; not a full RFC 8785 conformance suite.",
+  "cases": [
+    {
+      "id": "JCS-01",
+      "input": {
+        "method": "POST",
+        "path": "/projects/proj_001/steps/s001/facts",
+        "body": {
+          "description": "로컬 fixture에서 로그인 상태 응답을 관측했다.",
+          "kind": "observation",
+          "source_fact_ids": [
+            "origin"
+          ],
+          "artifact_ids": [
+            "art_fixture_response"
+          ]
+        },
+        "identity": {
+          "execution_id": "d207534d-9168-4c99-97e6-8308cbb80828",
+          "project_epoch": 1,
+          "generation": 1
+        },
+        "expected_planning_revision": null
+      },
+      "expected_utf8": "{\"body\":{\"artifact_ids\":[\"art_fixture_response\"],\"description\":\"로컬 fixture에서 로그인 상태 응답을 관측했다.\",\"kind\":\"observation\",\"source_fact_ids\":[\"origin\"]},\"expected_planning_revision\":null,\"identity\":{\"execution_id\":\"d207534d-9168-4c99-97e6-8308cbb80828\",\"generation\":1,\"project_epoch\":1},\"method\":\"POST\",\"path\":\"/projects/proj_001/steps/s001/facts\"}",
+      "expected_sha256": "87115749d62290508b1ed84a1f6da559da08e7660b075e221887b50b458e9f3f"
+    }
+  ]
+}

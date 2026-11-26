@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import sqlite3
+from typing import Any
+
+import rfc8785
+
+
+class IdempotencyConflict(ValueError):
+    pass
+
+
+def canonical_json_bytes(value: Any) -> bytes:
+    return rfc8785.dumps(value)
+
+
+def canonical_request_hash(
+    *,
+    method: str,
+    path: str,
+    body: Any,
+    identity: dict[str, Any] | None,
+    expected_planning_revision: int | None,
+) -> str:
+    envelope = {
+        "method": method.upper(),
+        "path": path,
+        "body": body,
+        "identity": identity,
+        "expected_planning_revision": expected_planning_revision,
+    }
+    return hashlib.sha256(canonical_json_bytes(envelope)).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class StoredReceipt:
+    scope_key: str
+    project_id: str | None
+    actor_id: str
+    submission_key: str
+    request_hash: str
+    method: str
+    path: str
+    execution_id: str | None
+    status_code: int
+    response_body: Any
+    response_meta: dict[str, Any]
+    created_at: str
+
+
+def load_receipt(
+    conn: sqlite3.Connection,
+    *,
+    scope_key: str,
+    actor_id: str,
+    submission_key: str,
+    request_hash: str,
+) -> StoredReceipt | None:
+    row = conn.execute(
+        "SELECT * FROM receipts WHERE scope_key = ? AND actor_id = ? AND submission_key = ?",
+        (scope_key, actor_id, submission_key),
+    ).fetchone()
+    if row is None:
+        return None
+    if row["request_hash"] != request_hash:
+        raise IdempotencyConflict("submission key was already used for a different request")
+    return StoredReceipt(
+        scope_key=row["scope_key"],
+        project_id=row["project_id"],
+        actor_id=row["actor_id"],
+        submission_key=row["submission_key"],
+        request_hash=row["request_hash"],
+        method=row["method"],
+        path=row["path"],
+        execution_id=row["execution_id"],
+        status_code=row["status_code"],
+        response_body=json.loads(row["response_body_json"]),
+        response_meta=json.loads(row["response_meta_json"]),
+        created_at=row["created_at"],
+    )
+
+
+def record_receipt(
+    conn: sqlite3.Connection,
+    *,
+    scope_key: str,
+    project_id: str | None,
+    actor_id: str,
+    submission_key: str,
+    request_hash: str,
+    method: str,
+    path: str,
+    execution_id: str | None,
+    status_code: int,
+    response_body: Any,
+    response_meta: dict[str, Any],
+    created_at: str,
+) -> StoredReceipt:
+    conn.execute(
+        "INSERT INTO receipts "
+        "(scope_key, project_id, actor_id, submission_key, request_hash, method, path, "
+        "execution_id, status_code, response_body_json, response_meta_json, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            scope_key,
+            project_id,
+            actor_id,
+            submission_key,
+            request_hash,
+            method.upper(),
+            path,
+            execution_id,
+            status_code,
+            json.dumps(response_body, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(response_meta, ensure_ascii=False, separators=(",", ":")),
+            created_at,
+        ),
+    )
+    receipt = load_receipt(
+        conn,
+        scope_key=scope_key,
+        actor_id=actor_id,
+        submission_key=submission_key,
+        request_hash=request_hash,
+    )
+    assert receipt is not None
+    return receipt

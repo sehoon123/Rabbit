@@ -27,13 +27,16 @@ import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
 from cairn.server import db
 from cairn.server.middleware.auth import (
+    INTERNAL_ACTOR_ID,
     INTERNAL_TOKEN_ENV,
     INTERNAL_TOKEN_HEADER,
     SESSION_COOKIE_NAME,
+    require_auth,
 )
 
 from .conftest import BASE_URL, format_timestamp
@@ -56,6 +59,21 @@ def app_client(temp_db, monkeypatch):
     monkeypatch.delenv(INTERNAL_TOKEN_ENV, raising=False)
 
     from cairn.server.app import app
+
+    with TestClient(app, base_url=BASE_URL) as client:
+        yield client
+
+
+@pytest.fixture
+def actor_client(temp_db):
+    from cairn.server.routers import auth
+
+    app = FastAPI()
+    app.include_router(auth.router)
+
+    @app.get("/actor")
+    def actor(request: Request, _auth=Depends(require_auth)):
+        return {"actor_id": request.state.actor_id}
 
     with TestClient(app, base_url=BASE_URL) as client:
         yield client
@@ -128,6 +146,27 @@ def test_valid_internal_token_header_returns_200(app_client, monkeypatch):
         headers={INTERNAL_TOKEN_HEADER: "secret-internal-token"},
     )
     assert response.status_code == 200
+
+
+def test_internal_auth_sets_stable_receipt_actor(actor_client, monkeypatch):
+    monkeypatch.setenv(INTERNAL_TOKEN_ENV, "secret-internal-token")
+
+    response = actor_client.get(
+        "/actor", headers={INTERNAL_TOKEN_HEADER: "secret-internal-token"}
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"actor_id": INTERNAL_ACTOR_ID}
+
+
+def test_session_auth_sets_user_scoped_receipt_actor(actor_client, monkeypatch):
+    monkeypatch.delenv(INTERNAL_TOKEN_ENV, raising=False)
+    registered = _register(actor_client)
+
+    response = actor_client.get("/actor")
+
+    assert response.status_code == 200
+    assert response.json() == {"actor_id": f"user:{registered.json()['id']}"}
 
 
 def test_wrong_internal_token_header_returns_401(app_client, monkeypatch):

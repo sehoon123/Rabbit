@@ -37,10 +37,11 @@
 
 현재 storage commit은 이 gate를 아직 구현하지 않았으므로 parent branch로 promotion하지 않는다. `strict_v1`이라는 label만으로 기존 worker-string mutation을 허용하지 않는 것이 다음 구현 단위의 필수 조건이다.
 
-## receipt 구현 전에 남은 질문
+## receipt 기반 결정
 
-1. **Actor identity:** internal service token, authenticated UI user, dispatcher/host owner를 receipt의 안정적인 `actor_id`로 어떻게 표현하고 revoke/역사 조회 권한과 연결할지 확정해야 한다. 표시용 `worker` 문자열은 actor identity로 사용하지 않는다.
-2. **RFC 8785:** Python과 향후 Node sidecar가 동일한 canonical JSON bytes를 만들도록 구현 선택과 cross-runtime fixture를 확정해야 한다. dependency를 추가할지, 검증된 최소 구현을 둘지 결정하기 전에는 ad-hoc `sort_keys=True`를 receipt request hash 계약으로 채택하지 않는다.
+1. **Actor identity:** 기존 authenticated UI session은 `user:{users.id}`, 현재 단일 internal service token 경로는 `service:dispatcher`를 사용한다. 표시용 `worker` 문자열은 actor identity로 사용하지 않는다. PR-05 execution owner는 이 service actor와 별도 execution ID로 연결한다.
+2. **RFC 8785:** Python은 Apache-2.0, dependency-free `rfc8785==0.1.4`를 고정한다. `fixtures/canonical_hash_cases.json`에서 가져온 UTF-8/digest fixture를 Python과 향후 Node sidecar가 함께 검증한다. 일반 `json.dumps(sort_keys=True)`는 request hash에 사용하지 않는다.
+3. **Receipt scope:** actor는 unique scope에 포함하고 request hash에는 method, 실제 path, 검증된 body, execution identity와 expected planning revision을 포함한다. 인증 secret과 idempotency key 자체는 hash에서 제외한다.
 
 ## rollback 경계
 
