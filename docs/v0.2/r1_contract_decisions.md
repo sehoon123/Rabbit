@@ -25,6 +25,18 @@
 
 아직 포함하지 않는 항목은 receipt replay/hash 처리, strict mutation guard, revision 증가, execution claim/fencing, Artifact upload, tool invocation, 새 endpoint다. 따라서 PR-02는 `in_progress`이며 이 저장 단위만으로 R-AC-04/05/33 전체를 충족했다고 보지 않는다.
 
+## strict 활성화 gate
+
+가이드의 PR 순서에는 계약 의존 충돌이 있다. PR-02의 strict guard는 execution owner, revoke/expire, epoch/generation 검증을 요구하지만 해당 의미는 PR-05가 완성한다. `worker` body나 미검증 header를 임시 권한으로 사용하지 않는다.
+
+일관된 구현 순서는 다음과 같다.
+
+1. PR-02에서 operator와 최초 Project 생성의 actor, RFC 8785 hash, receipt와 revision 원자성을 구현한다.
+2. execution-scoped Goal/Step/Finding/Decide mutation은 PR-05 identity가 연결될 때까지 fail closed 한다.
+3. PR-05에서 claim이 발급한 execution/epoch/generation을 공통 validator에 연결한 뒤 dispatcher 경로를 연다.
+
+현재 storage commit은 이 gate를 아직 구현하지 않았으므로 parent branch로 promotion하지 않는다. `strict_v1`이라는 label만으로 기존 worker-string mutation을 허용하지 않는 것이 다음 구현 단위의 필수 조건이다.
+
 ## receipt 구현 전에 남은 질문
 
 1. **Actor identity:** internal service token, authenticated UI user, dispatcher/host owner를 receipt의 안정적인 `actor_id`로 어떻게 표현하고 revoke/역사 조회 권한과 연결할지 확정해야 한다. 표시용 `worker` 문자열은 actor identity로 사용하지 않는다.
