@@ -140,7 +140,20 @@ Agent 执行探索前需要 claim Step。claim 成功后，系统通过 heartbea
 
 Rabbit 支持项目级 decide lease，用来表示“某个 Worker 正在对整个项目做一次态势判断”。
 
-它不是 Fact，也不是 Step，只是并发协调状态。它的作用是避免同一个项目里多个 Worker 同时做全局判断、重复创建 Step 或重复完成 Goal。Decide 租约存在期间，Dispatcher 不会从同一快照启动新的 Execute 认领。
+自动化主机使用执行身份化接口：
+
+- `POST /projects/{project_id}/decisions/claim`
+- `GET /projects/{project_id}/decisions/{execution_id}/snapshot`
+- `POST /projects/{project_id}/decisions/{execution_id}/heartbeat`
+- `POST /projects/{project_id}/decisions/{execution_id}/release`
+
+这些接口只接受 internal host 身份。所有 POST 都要求 `Idempotency-Key`；snapshot、heartbeat 和 release 要求 `X-Rabbit-Execution-Id`、`X-Rabbit-Project-Epoch` 和 `X-Rabbit-Generation`。claim/heartbeat/release 响应提供完整 execution/epoch/generation/lease、输入 K/P/E、snapshot SHA-256 和 receipt replay header。snapshot GET 不要求 lease header，返回 claim 时持久化的原始 UTF-8 JSON bytes，绝不从当前图重建。
+
+claim 在一个写事务中建立 `kind=decide` execution、不可变 RFC 8785 `ProjectDetail` snapshot、display lease、`decision.claimed` event 和 receipt。同 actor/key/body replay 返回原始 body、身份和输入 revision，即使当前图或 execution 状态已经变化。Heartbeat 和 release 以 execution tuple 而不是 worker 字符串为权威。
+
+旧 `/decide/*` 和 `/reason/*` 是兼容 display lease，不是自动化 PlanDelta 路径；它们仍可用，但不能与 active automated Decision 重叠。本 Unit 尚未提供 PlanDelta apply。
+
+Decide lease 不是 Fact，也不是 Step，只是并发协调状态。它的作用是避免同一个项目里多个 Worker 同时做全局判断、重复创建 Step 或重复完成 Goal。Decide 租约存在期间，Dispatcher 不会从同一快照启动新的 Execute 认领。
 
 ## 任务语义
 

@@ -7,10 +7,13 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 
 from cairn.server.models import (
+    Fact,
     Finding,
     Goal,
+    Hint,
     Intent,
     ProjectDecide,
+    ProjectDetail,
     ProjectMeta,
     ProjectReason,
     Step,
@@ -371,6 +374,30 @@ def project_meta_from_row(row: sqlite3.Row) -> ProjectMeta:
     )
 
 
+def build_project_detail(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    project_row: sqlite3.Row | None = None,
+) -> ProjectDetail:
+    """Build the canonical live graph projection without mutating lease state."""
+    row = project_row if project_row is not None else get_project_or_404(conn, project_id)
+    facts = conn.execute(
+        "SELECT * FROM facts WHERE project_id = ?", (project_id,)
+    ).fetchall()
+    hints = conn.execute(
+        "SELECT * FROM hints WHERE project_id = ? ORDER BY created_at", (project_id,)
+    ).fetchall()
+    return ProjectDetail(
+        project=project_meta_from_row(row),
+        facts=[Fact(**dict(fact)) for fact in facts],
+        steps=build_steps(conn, project_id),
+        goals=build_goals(conn, project_id),
+        findings=build_findings(conn, project_id),
+        hints=[Hint(**dict(hint)) for hint in hints],
+    )
+
+
 def clear_project_decide(conn: sqlite3.Connection, project_id: str) -> None:
     conn.execute(
         """
@@ -507,6 +534,14 @@ def expire_decide_leases(conn: sqlite3.Connection, project_id: str | None = None
             decide_last_heartbeat_at = NULL
         WHERE decide_worker IS NOT NULL
           AND decide_last_heartbeat_at IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM executions e
+              WHERE e.project_id = projects.id
+                AND e.kind = 'decide'
+                AND e.status IN ('claimed', 'running')
+                AND e.generation = projects.decide_generation
+                AND e.worker = projects.decide_worker
+          )
           AND (julianday(?) - julianday(decide_last_heartbeat_at)) * 86400 > ?
     """
     params: tuple = (now, timeout)

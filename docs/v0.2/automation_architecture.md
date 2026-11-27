@@ -386,7 +386,11 @@ The synthesis rejects B's long-lived `legacy_http | atomic_v1` production planne
 
 ## Implementation reconciliation
 
-S0 is intentionally test-only and does not implement the proposed production benchmark modules. Its manifest/result types may live beside the existing mock end-to-end test because the acceptance question is only whether Rabbit completion can produce a false solve under an independent oracle. S1 must reconcile the signatures above with the existing execution headers and snapshot columns before adding storage. Any accepted change to Fact ownership, consumed-K, parity digests, or external-verdict authority must update this document before the next slice. Local transport/storage naming that preserves those contracts is not an architectural deviation.
+S0 is intentionally test-only and does not implement the proposed production benchmark modules. Its manifest/result types may live beside the existing mock end-to-end test because the acceptance question is only whether Rabbit completion can produce a false solve under an independent oracle. S0 remains WIP and does not establish a performance gain.
+
+S1/PR-03 Unit A is implemented and review is pending. The Server now owns a receipt-backed automated Decision claim, immutable RFC 8785 `ProjectDetail` bytes and digest, execution/epoch/generation lease identity, exact snapshot retrieval, and identity-fenced heartbeat/release. The claim records `decision.claimed` atomically and stores that event's resulting sequence as input E; the graph bytes are built once immediately before the display lease is set, so the claim event and transient lease never rewrite the stored input. K/P describe the graph projection, while E explicitly includes claim establishment. Same-key claim replay is historical and returns its original execution/body/metadata after later graph, Project, or execution terminal changes. Existing `/decide/*` and `/reason/*` routes remain compatibility leases and reject overlap with an active automated Decision. Existing schema and migration checksum are unchanged.
+
+Unit A does not implement PlanDelta apply, consumed-K acknowledgement, scheduler eligibility, live Fact, SDK, target access, cleanup, or migration changes. Unit B is blocked on making every retained planning writer advance P/E and on approving the relevant-event eligibility rule; raw `current E > acknowledged input E` would self-trigger on Decision lifecycle events. Any accepted change to Fact ownership, consumed-K, parity digests, relevant-event eligibility, or external-verdict authority must update this document before the next slice. Local transport/storage naming that preserves those contracts is not an architectural deviation.
 
 ## Open questions and risks
 
@@ -401,4 +405,4 @@ S0 is intentionally test-only and does not implement the proposed production ben
 
 ## Next implementation step
 
-Land and independently review S0's two-case offline scripted false-solve sample, then implement PR-03 immutable snapshot consumption and atomic PlanDelta without changing Pi integration.
+Independently review S1/PR-03 Unit A. Before Unit B, revise all retained planning writers to participate in P/E and approve the relevant-event allowlist that excludes a Decision's own claimed/applied/incomplete lifecycle events; then implement atomic PlanDelta without changing Pi integration.

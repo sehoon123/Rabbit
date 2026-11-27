@@ -6,6 +6,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 import rfc8785
 
 from cairn.project_context_files import ensure_project_context_file
+from cairn.server.automation import expire_decision_executions
 from cairn.server.commands import (
     IdempotencyConflict,
     canonical_request_hash,
@@ -30,9 +31,7 @@ from cairn.server.models import (
     UpdateProjectStatusRequest,
 )
 from cairn.server.services import (
-    build_findings,
-    build_goals,
-    build_steps,
+    build_project_detail,
     check_all_top_goals_completed,
     check_project_completed,
     check_project_active,
@@ -61,6 +60,7 @@ router = APIRouter(tags=["projects"])
 def list_projects():
     with get_conn() as conn:
         expire_workers(conn)
+        expire_decision_executions(conn)
         expire_decide_leases(conn)
         rows = conn.execute("""
             SELECT p.*,
@@ -240,24 +240,9 @@ def create_project(
 def get_project(project_id: str):
     with get_conn() as conn:
         expire_workers(conn, project_id)
+        expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
-        row = get_project_or_404(conn, project_id)
-
-        facts = conn.execute(
-            "SELECT * FROM facts WHERE project_id = ?", (project_id,)
-        ).fetchall()
-
-        return ProjectDetail(
-            project=project_meta_from_row(row),
-            facts=[Fact(**dict(f)) for f in facts],
-            steps=build_steps(conn, project_id),
-            goals=build_goals(conn, project_id),
-            findings=build_findings(conn, project_id),
-            hints=[Hint(**dict(h)) for h in conn.execute(
-                "SELECT * FROM hints WHERE project_id = ? ORDER BY created_at",
-                (project_id,),
-            ).fetchall()],
-        )
+        return build_project_detail(conn, project_id)
 
 
 @router.delete("/projects/{project_id}", status_code=204)
@@ -552,11 +537,23 @@ def update_project_status(
 
 # ── Decide (was Reason) endpoints ──────────────────────────────────────
 
+def _reject_automated_decision_overlap(conn: sqlite3.Connection, project_id: str) -> None:
+    active = conn.execute(
+        "SELECT 1 FROM executions WHERE project_id = ? AND kind = 'decide' "
+        "AND status IN ('claimed', 'running')",
+        (project_id,),
+    ).fetchone()
+    if active is not None:
+        raise HTTPException(409, "Project has an active automated Decision")
+
+
 @router.post("/projects/{project_id}/decide/claim", response_model=ProjectMeta)
 def claim_project_decide(project_id: str, body: DecideClaimRequest):
     with get_conn() as conn:
         check_project_active(conn, project_id)
+        expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
+        _reject_automated_decision_overlap(conn, project_id)
         row = get_project_or_404(conn, project_id)
         current_worker = row["decide_worker"]
         if current_worker is not None and current_worker != body.worker:
@@ -584,7 +581,9 @@ def claim_project_decide(project_id: str, body: DecideClaimRequest):
 def heartbeat_project_decide(project_id: str, body: HeartbeatRequest):
     with get_conn() as conn:
         check_project_active(conn, project_id)
+        expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
+        _reject_automated_decision_overlap(conn, project_id)
         row = get_project_or_404(conn, project_id)
         current_worker = row["decide_worker"]
         if current_worker is None:
@@ -605,7 +604,9 @@ def heartbeat_project_decide(project_id: str, body: HeartbeatRequest):
 def release_project_decide(project_id: str, body: HeartbeatRequest):
     with get_conn() as conn:
         check_project_active(conn, project_id)
+        expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
+        _reject_automated_decision_overlap(conn, project_id)
         row = get_project_or_404(conn, project_id)
         current_worker = row["decide_worker"]
         if current_worker is None:
