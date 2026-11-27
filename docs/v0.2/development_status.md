@@ -1,12 +1,14 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T19:35:20Z
+마지막 갱신: 2026-11-27T20:14:12Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
 R0 branch: `dot/r0-v02` at `3a8cd27`
 
-Latest WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending
+Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
+
+Current automation priority: `automation_architecture.md` and the S0 test-only offline scripted false-solve measurement; production scheduler/schema/API behavior is unchanged
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -18,12 +20,13 @@ Latest WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourt
 - 원격 push: `not_done`
 - 제품 전체 완료: `not_complete`
 
-Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, Decide identity/snapshot과 reuse-safe cleanup supervision이다. bounded Project status receipt/CAS의 첫 GPT-6.2 Sol review는 frontend response-loss retry 경로를, 두 번째 review는 navigation과 auth-before-receipt recovery를, 세 번째 review는 protected response cookie race와 auth-generation/confirmation 및 Workspace draft refresh 경로를, 네 번째 review는 auth-router cookie ownership, boot probe single-flight, per-project refresh retention, confirmed Delete fencing과 load/toast generation 경로를 blocker로 판정했다. 네 번째 finding 보정을 구현했으며 다섯 번째 exact-model re-review가 pending이다. Windows native와 실제 provider/target/Burp 검증도 남아 있다.
+Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, Decide identity/snapshot과 reuse-safe cleanup supervision이다. bounded Project status receipt/CAS의 첫 GPT-6.2 Sol review는 frontend response-loss retry 경로를, 두 번째 review는 navigation과 auth-before-receipt recovery를, 세 번째 review는 protected response cookie race와 auth-generation/confirmation 및 Workspace draft refresh 경로를, 네 번째 review는 auth-router cookie ownership, boot probe single-flight, per-project refresh retention, confirmed Delete fencing과 load/toast generation 경로를 blocker로 판정했다. 네 번째 finding 보정을 구현했으며 다섯 번째 exact-model re-review가 pending이다. 이 platform review는 WIP 상태를 유지하지만 현재 solver 우선순위에서는 뒤로 미뤘다. Windows native와 실제 provider/target/Burp 검증도 남아 있다.
 
 ## 단계별 진행
 
 | 단계 / PR | 상태 | 완료한 범위 | 남은 범위 |
 |---|---|---|---|
+| Automation / S0 | `implemented; review_pending` | caller-first automation architecture와 fresh temp DB를 쓰는 test-only offline scripted accepted/rejected oracle sample | independent review; production snapshot/PlanDelta는 S1/PR-03에서 수행 |
 | R0 / PR-01 | `complete` | source pin, 환경·lock hash, B0/B1/B2 baseline, frontend build, synthetic Finding projection fixture | Windows와 live gate는 R2/R3/R5에서 수행 |
 | R1 / PR-02 | `in_progress` | versioned additive migration, schema checksum, explicit migration, legacy 격리, receipts/events/artifacts storage, RFC 8785 hash, Project 생성 receipt, Hint K/event/receipt, bounded Project status receipt/CAS | 나머지 operator mutation receipt/revision, Artifact API |
 | R1 / PR-03 | `not_started` | 없음 | Decide input snapshot K/P/E, acknowledgement, lost-notification recovery |
@@ -95,14 +98,17 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 다음 작업 순서
 
-1. 네 번째 finding을 보정한 bounded Project status receipt/CAS를 다섯 번째 independent exact-model GPT-6.2 Sol re-review한다; 현재 accepted를 주장하지 않는다.
-2. Cleanup과 외부 효과 reconciliation을 분리한다. Cleanup만으로 uncertain/cancelled Step의 `reconciliation_required`를 지우지 않는다.
-3. Root-exit child와 container child를 reuse-safe하게 관측하는 supervisor가 생기기 전에는 `cleanup_confirmed` producer를 추가하지 않는다.
-4. Automatic reclaim은 cleanup과 reconciliation 근거가 모두 확정된 뒤 별도 단위로 구현한다.
-5. PR-03 Decide snapshot과 acknowledgement를 구현한 뒤 Decide identity를 연결한다.
+1. `automation_architecture.md`와 S0 offline scripted sample을 독립 리뷰한다. S0는 false-solve semantics와 controller timing regression일 뿐 CTF solve-rate/production latency baseline이 아니다.
+2. S1/PR-03에서 immutable Decide input snapshot, atomic `PlanDelta`, consumed-K와 lost-notification recovery를 구현한다. 현재 CLI/full graph를 유지한다.
+3. S2에서 SDK보다 먼저 controlled managed-CLI live Fact와 terminal Fact reference-or-create invariant를 구현한다. 이 fixture slice만으로 PR-09 release gate 충족을 주장하지 않는다.
+4. 그 뒤 resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순으로 진행한다. parity digest가 맞지 않으면 B1은 `not_run`이다.
+5. bounded Project status receipt/CAS의 다섯 번째 exact-model review, trusted reconciliation, reuse-safe supervisor와 automatic reclaim은 WIP/blocker 상태를 유지하되 현재 automation 우선순위 뒤에서 재개한다. Cleanup만으로 `reconciliation_required`를 지우거나 `cleanup_confirmed` producer를 추가하지 않는다.
 
 ## 최근 검증
 
+- S0 focused mock end-to-end including both offline oracle cases: `17 passed`, `0 failed`, `0 skipped`
+- S0 compile/docs/diff checks: test module `py_compile`, environment JSON parse, `git diff --check` pass
+- S0 network-denied full `cairn/tests`: `521 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
 - Network-denied status/lifecycle/receipt/server/mock focused: `98 passed`, `0 failed`, `0 skipped`
 - Auth middleware/router: `38 passed`, `0 failed`, `0 skipped`
 - Frontend unit: `25 passed`, `0 failed`; temporary external `VITE_OUT_DIR` production build pass (chunk-size warning only)
@@ -119,7 +125,10 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 실행하지 않은 검증
 
-- `not_run`: bounded Project status receipt/CAS fourth-review fixes의 다섯 번째 independent exact-model GPT-6.2 Sol re-review; 현재 `pending`
+- `not_run`: automation architecture/S0 independent review; 구현과 로컬 검증은 review acceptance가 아님
+- `not_run`: S0의 실제 model/provider/network/target 실행, CTF solve-rate, 반복 분포, production latency/performance 비교; mock 두 sample로 성능 향상을 주장하지 않음
+- `not_run`: managed-CLI/SDK tool parity; prompt/model-visible context/tool-schema digest가 일치하지 않으면 B1은 실행하지 않음
+- `not_run`: bounded Project status receipt/CAS fourth-review fixes의 다섯 번째 independent exact-model GPT-6.2 Sol re-review; 현재 `pending`이며 automation 우선순위 뒤로 미룸
 - `not_run`: 실제 browser multi-user cookie ordering, mounted React confirmation/draft와 실제 운영 DB status response-loss replay; in-process cookie-jar ordering, authenticated clients와 dependency-free frontend unit/build만 검증
 - `not_run`: 실제 supervisor 관측에 근거한 `cleanup_confirmed` producer; root-exit/Windows/container 잔존 process가 unknown임
 - `not_run`: real DB 또는 실제 provider/target을 사용한 runtime-terminal 전송; fake와 in-process server만 검증

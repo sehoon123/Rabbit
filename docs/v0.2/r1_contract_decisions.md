@@ -91,6 +91,16 @@ Trusted reconciliation과 automatic reclaim, Decide execution identity, live Fac
 3. **Receipt scope:** actor는 unique scope에 포함하고 request hash에는 method, 실제 path, 검증된 body, execution identity와 expected planning revision을 포함한다. 인증 secret과 idempotency key 자체는 hash에서 제외한다. `project-create` receipt는 Project 삭제 transaction에서 FK를 분리해 key tombstone으로 보존한다.
 4. **Client retry:** frontend는 유효한 Project ID를 읽기 전에는 pending creation key를 지우지 않는다. Receipt-backed Project/Hint의 동일 입력 retry만 원래 key 사용을 안내한다. Receipt가 없는 writer의 unreadable success는 이미 반영됐을 수 있다고 표시하고 상태 확인 전 재제출을 권하지 않는다.
 
+## automation 우선순위와 다음 work contract
+
+- 현재 solver contract는 [automation architecture](automation_architecture.md)다. Candidate A의 Server-owned immutable snapshot, atomic `PlanDelta`, consumed-K를 base로 하고 Candidate B의 terminal Fact invariant와 managed-CLI parity, Candidate C의 explicit parity `not_run` rule만 graft했다.
+- S0는 기존 mock Decide → Execute → Decide chain 주변의 test-only offline scripted measurement다. Fresh temporary DB, explicit mock backend, fixed seed/source revision/fixture digest/wall cap, unique sample ID, external verdict, weighted milestone, timeout과 monotonic elapsed/first-valid timing을 기록한다. Provider usage/cost와 unavailable tool counts는 `null`이다.
+- S0의 accepted/rejected 두 sample은 모두 Rabbit `completed`에 도달하지만 external oracle만 `solved`를 정한다. Expected evidence는 test oracle에만 있고 Objective/초기 graph 입력에 넣지 않는다. Manifest/result pair는 각 sample의 `tmp_path` 아래에 쓰고 다시 strict parse한다.
+- S0는 production schema/table/API/scheduler를 추가하지 않으며 CTF solve-rate 또는 production latency baseline이 아니다. Focused mock file은 `17 passed`; network-denied full은 `521 passed`와 보존된 parser/oracle known failure `1 failed`; `py_compile`, environment JSON parse와 diff check는 pass했다.
+- `not_run`: 실제 provider/network/target, 반복 분포/성능 비교, managed-CLI/SDK parity, independent architecture/S0 review. 성능 향상이나 PR 완료를 주장하지 않는다.
+- 다음 production 단위 S1은 PR-03 immutable snapshot + atomic `PlanDelta` + consumed-K다. 그 다음 S2는 SDK-first가 아닌 controlled CLI live Fact와 finish의 existing-owned-Fact-or-one-final-Fact invariant다. Resource/dependency admission, context view와 SDK parity는 뒤따른다.
+- bounded Project status CAS는 `in_progress`, fifth review는 `pending`이며 current automation priority 뒤로 미뤘다. Trusted reconciliation, automatic reclaim와 cleanup blocker는 해소됐다고 보지 않는다.
+
 ## rollback 경계
 
 임의 down-migration은 제공하지 않는다. 새 writer를 중지하고 DB/artifact/checkpoint의 일치하는 backup과 호환 binary를 복원한다. migration 실패 시 R1 transaction은 R1 row와 R1 column/table을 함께 rollback하지만, 그 전에 실행된 legacy bootstrap/conversion은 기존 명시적 이행 동작으로 남을 수 있으므로 운영 migration 전 backup이 필요하다.
