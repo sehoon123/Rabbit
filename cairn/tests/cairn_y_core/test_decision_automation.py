@@ -121,6 +121,42 @@ def test_exact_decision_state_reports_current_then_terminal_without_owning_state
     assert terminal.json()["current"] is False
 
 
+def test_exact_decision_state_atomically_materializes_elapsed_lease(client) -> None:
+    project_id = _create_project(client, title="state expiry")
+    claim = _claim(client, project_id, key="state-expiry-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+            "WHERE execution_id = ?",
+            (execution_id,),
+        )
+
+    state = client.get(
+        f"/projects/{project_id}/decisions/{execution_id}/state",
+        headers=_identity_headers(claim),
+    )
+
+    assert state.status_code == 200, state.text
+    assert state.json()["status"] == "expired"
+    assert state.json()["current"] is False
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status, reason FROM executions WHERE execution_id = ?", (execution_id,)
+        ).fetchone()
+        project = conn.execute(
+            "SELECT decide_worker FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'decision.expired'",
+            (project_id, execution_id),
+        ).fetchone()[0]
+    assert tuple(execution) == ("expired", "lease_expired")
+    assert project["decide_worker"] is None
+    assert events == 1
+
+
 def test_claim_persists_exact_non_ascii_snapshot_hash_identity_and_claim_event(client) -> None:
     project_id = _create_project(client)
     claim = _claim(client, project_id)

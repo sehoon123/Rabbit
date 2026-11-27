@@ -8,7 +8,7 @@ R0 branch: `dot/r0-v02` at `3a8cd27`
 
 Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
 
-Current automation priority: re-review S1/PR-03 Unit C after its GPT-6.2 findings were fixed. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
+Current automation priority: re-review S1/PR-03 Unit C after its second GPT-6.2 findings were fixed. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -56,11 +56,11 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 
 ### S1/PR-03 Unit C Dispatcher recovery
 
-- response/authority: immutable execution/epoch/generation/input K/P/E/snapshot fence validation is separate from the mutable lease. Claim, snapshot, heartbeat/release and PlanCommit responses are strictly bound to their request, canonical integers/timestamps, expected display and exact created client-key maps. An internal-host exact Decision state read reports stored terminal/current authority without becoming a state owner; restart recovery checks it and immediately extends a still-current lease before rerunning a CLI.
-- recovery/order: journaled apply/release receipt recovery runs first and can run for inactive/completed/stopped Projects without a model, container or worker process. Existing Execute continuation and accepted claim recovery precede fresh Decision; new unclaimed Execute is last and is fenced by both Server display and unreaped local Decide futures. Terminal exact Decision state retires the old journal so the Server's relevant event can admit a successor; a bare 409 never proves terminal.
-- failure safety: bounded apply codes distinguish stale fence, invalid PlanDelta, idempotency conflict, invalid receipt and unresolved authority. Unresolved/malformed outcomes preserve exact PlanDelta/key in `needs_attention`; stale or proven-invalid plans take exact release, with invalid plans returning failure/backoff. Pre-commit runtime/submit exceptions durably enter exact release recovery, while post-commit ambiguity never releases. Corrupt journals preserve source bytes; valid quarantined PlanDelta is retained.
+- response/authority: immutable execution/epoch/generation/input K/P/E/snapshot fence validation is separate from the mutable lease. Claim, snapshot, heartbeat/release and PlanCommit responses are strictly bound to their request, canonical integers/timestamps, expected display and exact created client-key maps. Heartbeat requires the requested active worker display; release requires an active Project with no Decision display. Exact Decision state atomically materializes elapsed expiry before reporting terminal/current authority; restart recovery immediately extends still-current authority and bounds noncurrent/state-failure retries before preserving evidence in quarantine.
+- recovery/order: journaled apply/release receipt recovery runs first and can run for inactive/completed/stopped Projects without a model, container or worker process. A release 409 retires the exact journal only when exact state proves its matching execution terminal; current/nonterminal or failed state reads retain pending/attention evidence. Existing Execute continuation with accepted identity precedes fresh Decision. Unproven `claim_pending` replay and new unclaimed Execute both wait behind Server display and unreaped local Decide barriers; unexpected identity-bearing `claim_pending` is quarantined.
+- failure safety: bounded apply codes distinguish stale fence, invalid PlanDelta, idempotency conflict, invalid receipt and unresolved authority. Unresolved/malformed outcomes preserve exact PlanDelta/key in `needs_attention`; load also requires PlanDelta basis to equal the stored K/P/E/snapshot and preserves mismatched source bytes untouched. Stale or proven-invalid plans take exact release. Receipt-discovered invalid plans use the journal worker's ordinary Decide failure history/cooldown, while stale plans continue without backoff or a second model-success metric. Pre-commit runtime/submit exceptions durably enter exact release recovery, while post-commit ambiguity never releases.
 - lifecycle gate: Decision success, release and expiry still do not set `cleanup_confirmed`. Stop/resume with a terminal Decision remains blocked until a trusted supervisor/operator can prove cleanup; this unit adds no workaround, cleanup producer, DDL, checksum, migration, live Fact, SDK, context/resource or security change.
-- verification: network-denied focused protocol/recovery/task/scheduler/mock/automation/planning `175 passed`, `0 failed`, `0 skipped`; network-denied full `639 passed` plus the preserved parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile and `git diff --check` pass. GPT-6.2 findings are fixed and exact-model re-review is `pending`.
+- verification: network-denied focused protocol/recovery/task/scheduler/mock/automation/planning `190 passed`, `0 failed`, `0 skipped`; network-denied full `654 passed` plus the preserved parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile and `git diff --check` pass. The second GPT-6.2 findings are fixed and exact-model re-review is `pending`.
 
 ### S1/PR-03 planning revision / relevant-event prerequisite
 
@@ -141,8 +141,8 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
-- S1/PR-03 Unit C finding-fix focused protocol/recovery/task/scheduler/mock/automation/planning, network denied: `175 passed`, `0 failed`, `0 skipped`
-- S1/PR-03 Unit C finding-fix network-denied full: `639 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
+- S1/PR-03 Unit C second finding-fix focused protocol/recovery/task/scheduler/mock/automation/planning, network denied: `190 passed`, `0 failed`, `0 skipped`
+- S1/PR-03 Unit C second finding-fix network-denied full: `654 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
 - S1/PR-03 Unit C changed Python compile과 `git diff --check`: pass
 - S1/PR-03 Unit B post-fix decision automation: `64 passed`, `0 failed`, `0 skipped`
 - S1/PR-03 Unit B post-fix decision/planning/server/status/mock/migration focused, network denied: `172 passed`, `0 failed`, `0 skipped`

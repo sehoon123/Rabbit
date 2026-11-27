@@ -5,6 +5,8 @@ import hashlib
 from concurrent.futures import Future
 from unittest.mock import patch
 
+import pytest
+
 from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.step_recovery import worker_identity
@@ -226,7 +228,7 @@ def test_inactive_project_decision_receipt_recovery_is_admitted_without_worker()
 
     assert loop._try_dispatch_decision_receipt(_summary(status="completed")) is True
     assert submitted[0][0].__name__ == "run_decision_receipt_recovery"
-    assert next(iter(loop.futures.values())).worker_name is None
+    assert next(iter(loop.futures.values())).worker_name == worker.name
 
 
 def test_terminal_authority_after_downtime_retires_running_journal_without_rerun(tmp_path) -> None:
@@ -291,6 +293,107 @@ def test_terminal_authority_after_downtime_retires_running_journal_without_rerun
     saved = store.load(project.project.id)
     assert saved["status"] == "done"
     assert saved["reason"] == "authority_terminal:expired"
+
+
+@pytest.mark.parametrize("barrier", ["server", "local"])
+def test_claim_pending_waits_for_decision_barriers_then_reuses_same_key(barrier) -> None:
+    from cairn.dispatcher.models import RunningTask
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop._cleanup_pending = set()
+    loop.futures = {}
+    project = make_project(steps=[make_step()])
+    project.steps[0].worker = None
+    if barrier == "server":
+        project.project.decide = ProjectDecide(
+            worker="decider",
+            trigger="event",
+            started_at="2026-01-01T00:00:03Z",
+            last_heartbeat_at="2026-01-01T00:00:03Z",
+        )
+    else:
+        loop.futures[Future()] = RunningTask(
+            project.project.id,
+            "decide",
+            "test-worker",
+            None,
+            execution_identity=make_decision_identity(),
+            release_key="release-key",
+        )
+    record = {
+        "status": "claim_pending",
+        "submission_key": "stable-claim-key",
+        "retry_after": 0,
+    }
+    loop.step_recovery = type(
+        "Store", (), {
+            "for_step": lambda _self, *_args: record,
+            "eligible": staticmethod(lambda _record: True),
+            "save": lambda _self, value: record.update(value),
+        },
+    )()
+    loop.decision_recovery = None
+    loop.client = type(
+        "Client", (), {
+            "get_project": lambda _self, _id: project,
+            "export_project": lambda _self, _id: "graph",
+        },
+    )()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    claim_keys = []
+    loop._dispatch_execute = lambda *_args: claim_keys.append(record["submission_key"]) or True
+    summary = _summary(step_count=1, unclaimed_step_count=1)
+
+    assert loop._try_dispatch_project(summary) is False
+    assert claim_keys == []
+
+    project.project.decide = None
+    loop.futures.clear()
+    assert loop._try_dispatch_project(summary) is True
+    assert claim_keys == ["stable-claim-key"]
+
+
+def test_claim_pending_with_unexpected_identity_is_quarantined() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop._cleanup_pending = set()
+    loop.futures = {}
+    project = make_project(steps=[make_step()])
+    record = {
+        "status": "claim_pending",
+        "submission_key": "stable-claim-key",
+        "execution_id": "unexpected",
+        "retry_after": 0,
+    }
+    loop.step_recovery = type(
+        "Store", (), {
+            "for_step": lambda _self, *_args: record,
+            "eligible": staticmethod(lambda _record: True),
+            "save": lambda _self, value: record.update(value),
+        },
+    )()
+    loop.decision_recovery = None
+    loop.client = type(
+        "Client", (), {
+            "get_project": lambda _self, _id: project,
+            "export_project": lambda *_args: (_ for _ in ()).throw(
+                AssertionError("quarantined claim must not export")
+            ),
+        },
+    )()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    loop._dispatch_execute = lambda *_args: (_ for _ in ()).throw(
+        AssertionError("quarantined claim must not dispatch")
+    )
+
+    assert loop._try_dispatch_project(_summary(step_count=1, unclaimed_step_count=1)) is False
+    assert record["status"] == "needs_attention"
+    assert record["reason"] == "claim_pending_has_execution_identity"
 
 
 def test_active_decide_lease_blocks_new_execute_claims() -> None:
@@ -362,6 +465,44 @@ def test_cancel_inactive_tasks_marks_stopped_and_deleted_projects() -> None:
     loop._cancel_inactive_tasks(summaries)
     assert task1.cancellation.reason == "stopped"
     assert task2.cancellation.reason is None
+
+
+@pytest.mark.parametrize("outcome", ["failed", "continue"])
+def test_decision_receipt_reap_applies_only_failed_decide_backoff(outcome) -> None:
+    from cairn.dispatcher.models import RunningTask
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.runtime_project_ids = set()
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
+    loop.worker_failure_counts = {}
+    loop.task_history = deque(maxlen=10)
+    loop._log_state = {}
+    future: Future[str] = Future()
+    future.set_result(outcome)
+    loop.futures = {
+        future: RunningTask(
+            "proj_001",
+            "decision_receipt",
+            "test-worker",
+            None,
+            execution_identity=make_decision_identity(),
+            release_key="release-key",
+        )
+    }
+
+    loop._reap_futures()
+
+    key = ("proj_001", "decide", "test-worker")
+    if outcome == "failed":
+        assert loop.worker_failure_counts[key] == 1
+        assert loop.worker_failed_until[key] > 0
+        assert [item["outcome"] for item in loop.task_history] == ["failed"]
+    else:
+        assert key not in loop.worker_failure_counts
+        assert key not in loop.worker_failed_until
+        assert list(loop.task_history) == []
 
 
 def test_runtime_event_reap_does_not_change_worker_or_project_accounting() -> None:

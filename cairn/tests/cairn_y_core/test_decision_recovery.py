@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 
 import pytest
 
 from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.step_recovery import worker_identity
+from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from conftest import make_config, make_project
 
 
@@ -141,6 +143,50 @@ def test_decision_recovery_preserves_valid_delta_when_quarantined(tmp_path) -> N
     )
     store.save(record)
     assert store.load(project.project.id)["plan_delta"] == record["plan_delta"]
+
+
+def test_decision_recovery_mismatched_delta_basis_fails_closed_without_rewriting(tmp_path) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record, identity, content = _record(store, project)
+    record.update(
+        status="commit_pending",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=content.decode(),
+        plan_delta={
+            "basis": identity.basis() | {"planning_revision": identity.planning_revision + 1},
+            "no_op": {"kind": "terminal_limitation", "code": "blocked", "description": "bounded"},
+        },
+    )
+    path = store._path(project.project.id)
+    path.write_text(json.dumps(record, separators=(",", ":")), encoding="utf-8")
+    before = path.read_bytes()
+
+    loaded = store.load(project.project.id)
+
+    assert loaded["status"] == "needs_attention"
+    assert loaded["reason"] == "checkpoint_unreadable"
+    assert path.read_bytes() == before
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop.decision_recovery = store
+    loop.executor = type(
+        "Executor", (), {"submit": lambda *_args: (_ for _ in ()).throw(
+            AssertionError("corrupt receipt must not be reaped")
+        )},
+    )()
+    assert loop._try_dispatch_decision_receipt(project.project) is False
+    assert loop._try_dispatch_decision_receipt(project.project) is False
+    assert path.read_bytes() == before
 
 
 def test_decision_recovery_rejects_delta_before_commit_pending(tmp_path) -> None:

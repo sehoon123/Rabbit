@@ -98,6 +98,26 @@ def _release_pending(
     )
     if response.ok:
         record.update(status="done", reason=f"released:{outcome}", retry_after=0)
+    elif response.status_code == 409 and not response.uncertain:
+        state_result = client.get_decision_state(record["project_id"], identity)
+        state = state_result.data if state_result.ok else None
+        if state is not None and state.status not in {"claimed", "running"}:
+            record.update(
+                status="done",
+                reason=f"authority_terminal:{state.status}:{outcome}",
+                retry_after=0,
+            )
+        else:
+            attempts = record["release_attempts"]
+            record.update(
+                status="release_pending" if attempts < 3 else "needs_attention",
+                reason=(
+                    f"release_conflict_nonterminal:{state.status}:{outcome}"
+                    if state is not None
+                    else f"release_conflict_state_unresolved:{state_result.status_code}:{outcome}"
+                ),
+                retry_after=time.time() + min(60, 2 ** min(attempts, 5)) if attempts < 3 else 0,
+            )
     elif response.status_code == 0 or response.uncertain or response.status_code >= 500:
         record.update(
             status="release_pending",

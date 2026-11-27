@@ -27,6 +27,7 @@ from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
+from cairn.dispatcher.tasks.decide import run_decision_receipt_recovery
 from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.server import app as server_app_module
 from cairn.server import db, report_agent_service
@@ -202,36 +203,53 @@ class InProcessClient:
         self, project_id: str, worker: str, identity: DecisionIdentity,
         idempotency_key: str | None = None,
     ) -> ApiResult:
-        result = self._post(
-            f"/projects/{project_id}/decisions/{identity.execution_id}/heartbeat",
-            {"worker": worker},
-            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key or uuid.uuid4().hex},
-        )
-        if result.ok:
-            try:
-                result.data, _returned = validate_decision_project_response(
-                    result.data, result.headers, project_id=project_id, expected=identity,
-                )
-            except ValueError:
-                result.uncertain = True
+        key = idempotency_key or uuid.uuid4().hex
+        for _attempt in range(2):
+            result = self._post(
+                f"/projects/{project_id}/decisions/{identity.execution_id}/heartbeat",
+                {"worker": worker},
+                headers=identity.request_headers() | {"Idempotency-Key": key},
+            )
+            if result.ok:
+                try:
+                    result.data, _returned = validate_decision_project_response(
+                        result.data,
+                        result.headers,
+                        project_id=project_id,
+                        expected=identity,
+                        worker=worker,
+                        require_display=True,
+                    )
+                except ValueError:
+                    result.uncertain = True
+            if not result.uncertain:
+                return result
         return result
 
     def release_decision(
         self, project_id: str, worker: str, identity: DecisionIdentity,
         idempotency_key: str,
     ) -> ApiResult:
-        result = self._post(
-            f"/projects/{project_id}/decisions/{identity.execution_id}/release",
-            {"worker": worker},
-            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
-        )
-        if result.ok:
-            try:
-                result.data, _returned = validate_decision_project_response(
-                    result.data, result.headers, project_id=project_id, expected=identity,
-                )
-            except ValueError:
-                result.uncertain = True
+        for _attempt in range(2):
+            result = self._post(
+                f"/projects/{project_id}/decisions/{identity.execution_id}/release",
+                {"worker": worker},
+                headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
+            )
+            if result.ok:
+                try:
+                    result.data, _returned = validate_decision_project_response(
+                        result.data,
+                        result.headers,
+                        project_id=project_id,
+                        expected=identity,
+                        worker=worker,
+                        require_display=False,
+                    )
+                except ValueError:
+                    result.uncertain = True
+            if not result.uncertain:
+                return result
         return result
 
     def apply_plan(self, project_id: str, identity: DecisionIdentity, delta, idempotency_key: str) -> ApiResult:
@@ -1461,6 +1479,55 @@ def _prepare_execute_loop(client, recovery_root) -> DispatcherLoop:
     loop.executor = CaptureExecutor()
     loop.step_recovery = StepRecoveryStore(recovery_root)
     return loop
+
+
+def test_release_pending_crash_listing_expiry_recovery_allows_new_decision(
+    http_client: TestClient, tmp_path,
+) -> None:
+    client = InProcessClient(http_client)
+    config = _config(
+        decide=_phase("complete", all_outcomes=_DECIDE_OUTCOMES),
+        execute=_phase("fact", all_outcomes=_EXECUTE_OUTCOMES),
+    )
+    worker = config.workers[0]
+    project_id = _create_project(http_client)
+    claim = client.claim_decision(project_id, worker.name, "initial", "old-decision")
+    assert claim.ok and isinstance(claim.data, DecisionClaim)
+    identity = claim.data.identity
+    project = client.get_project(project_id)
+    store = DecisionRecoveryStore(tmp_path / "decision-recovery")
+    record = store.new_record(project.project, worker, "initial", worker_identity(worker))
+    record.update(
+        status="release_pending",
+        reason="crash_before_release",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+    )
+    store.save(record)
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+            "WHERE execution_id = ?",
+            (identity.execution_id,),
+        )
+
+    summaries = client.list_projects()
+    assert summaries[0].decide is None
+    outcome = run_decision_receipt_recovery(
+        client, store, store.load(project_id),
+    )
+    successor = client.claim_decision(project_id, worker.name, "event", "new-decision")
+
+    assert outcome == "failed"
+    assert store.load(project_id)["status"] == "done"
+    assert successor.ok and isinstance(successor.data, DecisionClaim)
+    assert successor.data.identity.execution_id != identity.execution_id
 
 
 @pytest.mark.parametrize("mode", ["stripped", "malformed_json"])

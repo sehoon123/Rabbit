@@ -337,7 +337,7 @@ class DispatcherLoop:
             LOG.exception("提交 Decision receipt 恢复失败 项目=%s", summary.id)
             return False
         self.futures[future] = RunningTask(
-            summary.id, "decision_receipt", None, None,
+            summary.id, "decision_receipt", record["worker"], None,
             execution_identity=store.identity(record),
             release_key=record["release_key"],
         )
@@ -416,21 +416,6 @@ class DispatcherLoop:
                 export_yaml = self.client.export_project(summary.id)
                 return self._dispatch_execute(project, export_yaml, recovery_steps[0])
 
-            pending_steps = [
-                step for step in project.steps
-                if step.id not in running_step_ids
-                and step.to is None
-                and step.concluded_at is None
-                and not step.abandoned
-                and (step_record := store.for_step(project, step)) is not None
-                and step_record.get("status") == "claim_pending"
-                and store.eligible(step_record)
-            ]
-            if pending_steps:
-                pending_steps.sort(key=lambda s: (-s.priority, s.created_at))
-                export_yaml = self.client.export_project(summary.id)
-                return self._dispatch_execute(project, export_yaml, pending_steps[0])
-
         pending_decision = decision_record and decision_record.get("status") in {
             "claim_pending", "snapshot_pending", "running",
             "commit_pending", "release_pending",
@@ -461,6 +446,36 @@ class DispatcherLoop:
             if project.project.decide is not None:
                 return False
             return self._dispatch_decision(project, summary, decide_trigger)
+
+        # A claim_pending journal precedes the request and therefore proves no
+        # Execute identity. Replay it only after both Decision barriers clear.
+        if store is not None:
+            pending_steps = [
+                step for step in project.steps
+                if step.id not in running_step_ids
+                and step.to is None
+                and step.concluded_at is None
+                and not step.abandoned
+                and (step_record := store.for_step(project, step)) is not None
+                and step_record.get("status") == "claim_pending"
+                and store.eligible(step_record)
+            ]
+            if pending_steps:
+                if project.project.decide is not None or self._project_has_running_decide(summary.id):
+                    return False
+                pending_steps.sort(key=lambda s: (-s.priority, s.created_at))
+                step = pending_steps[0]
+                record = store.for_step(project, step)
+                if record.get("execution_id") is not None:
+                    record.update(
+                        status="needs_attention",
+                        reason="claim_pending_has_execution_identity",
+                        retry_after=0,
+                    )
+                    store.save(record)
+                    return False
+                export_yaml = self.client.export_project(summary.id)
+                return self._dispatch_execute(project, export_yaml, step)
 
         # Unclaimed steps → Execute. Both the server display and an unreaped
         # local Decide future are admission barriers for a new claim.
@@ -579,9 +594,12 @@ class DispatcherLoop:
         if status in {"snapshot_pending", "running"}:
             state_result = self.client.get_decision_state(project.project.id, identity)
             if not state_result.ok:
+                attempts = record.get("authority_attempts", 0) + 1
                 record.update(
+                    status=record["status"] if attempts < 3 else "needs_attention",
+                    authority_attempts=attempts,
                     reason=f"authority_state_unresolved:{state_result.status_code}",
-                    retry_after=time.time() + 2,
+                    retry_after=time.time() + 2 if attempts < 3 else 0,
                 )
                 store.save(record)
                 return False
@@ -595,13 +613,16 @@ class DispatcherLoop:
                 store.save(record)
                 return False
             if not state.current:
+                attempts = record.get("authority_attempts", 0) + 1
                 record.update(
-                    status="needs_attention",
+                    status=record["status"] if attempts < 3 else "needs_attention",
+                    authority_attempts=attempts,
                     reason="authority_not_current",
-                    retry_after=0,
+                    retry_after=time.time() + 2 if attempts < 3 else 0,
                 )
                 store.save(record)
                 return False
+            record.pop("authority_attempts", None)
             heartbeat = self.client.heartbeat_decision(
                 project.project.id, worker.name, identity,
             )
@@ -1066,6 +1087,25 @@ class DispatcherLoop:
                         task.step_id,
                         outcome,
                     )
+                    if task.task_type == "decision_receipt" and outcome == "failed":
+                        decide_task = RunningTask(
+                            task.project_id,
+                            "decide",
+                            task.worker_name,
+                            None,
+                            execution_identity=task.execution_identity,
+                            release_key=task.release_key,
+                            started_at=task.started_at,
+                        )
+                        self._record_task_history(decide_task, outcome)
+                        failure_key = (task.project_id, "decide", task.worker_name)
+                        failures = self.worker_failure_counts.get(failure_key, 0) + 1
+                        delay = min(
+                            FAILED_RETRY_MAX_SECONDS,
+                            FAILED_RETRY_BASE_SECONDS * (2 ** (failures - 1)),
+                        )
+                        self.worker_failure_counts[failure_key] = failures
+                        self.worker_failed_until[failure_key] = time.time() + delay
                 except Exception:
                     LOG.exception(
                         "%s 恢复崩溃 项目=%s 步骤=%s",

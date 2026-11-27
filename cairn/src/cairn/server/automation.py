@@ -80,8 +80,10 @@ def get_decision_state(
     generation: int,
     actor_id: str,
 ) -> DecisionState:
-    """Return exact stored authority state without changing lifecycle ownership."""
+    """Return exact stored authority state after materializing elapsed expiry."""
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        expire_decision_executions(conn, project_id, execution_id=execution_id)
         row = conn.execute(
             "SELECT e.*, p.status AS project_status, p.project_epoch AS current_project_epoch, "
             "p.decide_generation, p.decide_worker FROM executions e "
@@ -271,6 +273,7 @@ def expire_decision_executions(
     conn: sqlite3.Connection,
     project_id: str | None = None,
     *,
+    execution_id: str | None = None,
     now: str | None = None,
 ) -> int:
     now = now or datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
@@ -282,7 +285,10 @@ def expire_decision_executions(
     params: tuple[Any, ...] = (now,)
     if project_id is not None:
         query += " AND project_id = ?"
-        params = (now, project_id)
+        params += (project_id,)
+    if execution_id is not None:
+        query += " AND execution_id = ?"
+        params += (execution_id,)
     expired_count = 0
     for execution in conn.execute(query + " ORDER BY rowid", params).fetchall():
         expired = conn.execute(

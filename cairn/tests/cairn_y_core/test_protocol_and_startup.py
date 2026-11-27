@@ -559,6 +559,54 @@ def test_heartbeat_extended_lease_apply_and_same_key_replay_use_immutable_fence(
     assert apply_calls[0][2]["json"] == apply_calls[1][2]["json"]
 
 
+@pytest.mark.parametrize("command", ["heartbeat", "release"])
+def test_decision_commands_retry_same_key_on_contradictory_success_display(command) -> None:
+    identity = DecisionIdentity.from_headers(_decision_headers())
+    active = _project_meta() | {
+        "decide": {
+            "worker": "planner",
+            "trigger": "initial",
+            "started_at": "2026-01-01T00:00:00Z",
+            "last_heartbeat_at": "2026-01-01T00:00:01Z",
+        }
+    }
+    released = _project_meta()
+    payloads = [released, active] if command == "heartbeat" else [active, released]
+
+    class Response:
+        status_code = 200
+        text = "{}"
+        headers = _decision_headers()
+        def __init__(self, payload): self.payload = payload
+        def json(self): return self.payload
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+            self.responses = iter(Response(payload) for payload in payloads)
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            return next(self.responses)
+
+    client = CairnClient("http://server")
+    session = Session()
+    client._local.session = session
+    if command == "heartbeat":
+        result = client.heartbeat_decision(
+            "proj_001", "planner", identity, "stable-command-key",
+        )
+    else:
+        result = client.release_decision(
+            "proj_001", "planner", identity, "stable-command-key",
+        )
+
+    assert result.ok
+    assert len(session.calls) == 2
+    assert {
+        call[2]["headers"]["Idempotency-Key"] for call in session.calls
+    } == {"stable-command-key"}
+
+
 def test_decision_identity_rejects_noncanonical_wire_values() -> None:
     headers = _decision_headers()
     for replacement in (

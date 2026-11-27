@@ -35,6 +35,7 @@ _ALLOWED_FIELDS = {
     "created_at", "reason", "execution_id", "project_epoch", "generation",
     "lease_expires_at", "knowledge_revision", "planning_revision", "event_seq",
     "snapshot_sha256", "snapshot_json", "plan_delta", "model_duration_ms",
+    "authority_attempts",
 }
 
 
@@ -170,6 +171,8 @@ class DecisionRecoveryStore:
         for field in _ATTEMPTS:
             if type(value.get(field)) is not int or value[field] < 0:
                 raise ValueError(f"invalid {field}")
+        if type(value.get("authority_attempts", 0)) is not int or value.get("authority_attempts", 0) < 0:
+            raise ValueError("invalid authority_attempts")
         for field in ("retry_after", "created_at"):
             if not isinstance(value.get(field), (int, float)) or not math.isfinite(value[field]):
                 raise ValueError(f"invalid {field}")
@@ -218,7 +221,9 @@ class DecisionRecoveryStore:
         if status == "commit_pending" or (
             status == "needs_attention" and "plan_delta" in value
         ):
-            PlanDeltaRequest.model_validate(value.get("plan_delta"), strict=True)
+            delta = PlanDeltaRequest.model_validate(value.get("plan_delta"), strict=True)
+            if delta.basis.model_dump(mode="json") != self.identity(value).basis():
+                raise ValueError("PlanDelta basis does not match Decision identity")
         elif "plan_delta" in value:
             raise ValueError("PlanDelta is permitted only at commit_pending or needs_attention")
 

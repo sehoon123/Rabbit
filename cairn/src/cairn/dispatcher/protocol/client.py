@@ -154,7 +154,7 @@ def validate_decision_project_response(
     expected: DecisionIdentity | None = None,
     worker: str | None = None,
     trigger: str | None = None,
-    require_display: bool = False,
+    require_display: bool | None = None,
 ) -> tuple[ProjectMeta, DecisionIdentity]:
     identity = DecisionIdentity.from_headers(headers)
     project = ProjectMeta.model_validate(data, strict=True)
@@ -162,7 +162,7 @@ def validate_decision_project_response(
         raise ValueError("Decision project does not match identity")
     if expected is not None and not identity.same_fence(expected):
         raise ValueError("Decision response fence does not match request")
-    if require_display:
+    if require_display is True:
         if (
             project.status != "active"
             or project.decide is None
@@ -170,6 +170,10 @@ def validate_decision_project_response(
             or (trigger is not None and project.decide.trigger != trigger)
         ):
             raise ValueError("Decision response display does not match request")
+    elif require_display is False and (
+        project.status != "active" or project.decide is not None
+    ):
+        raise ValueError("Decision release response still has an active display")
     return project, identity
 
 
@@ -446,7 +450,7 @@ class CairnClient:
             {"worker": worker},
             identity,
             key,
-            validate_project=True,
+            require_display=True,
         )
 
     def release_decision(
@@ -462,7 +466,7 @@ class CairnClient:
             {"worker": worker},
             identity,
             idempotency_key,
-            validate_project=True,
+            require_display=False,
         )
 
     def apply_plan(
@@ -508,19 +512,21 @@ class CairnClient:
         identity: DecisionIdentity,
         idempotency_key: str,
         *,
-        validate_project: bool,
+        require_display: bool,
     ) -> ApiResult:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def request() -> ApiResult:
             result = self._request_json("POST", path, json=body, headers=headers)
-            if result.ok and validate_project:
+            if result.ok:
                 try:
                     project, _returned = validate_decision_project_response(
                         result.data,
                         result.headers,
                         project_id=project_id,
                         expected=identity,
+                        worker=body["worker"],
+                        require_display=require_display,
                     )
                 except ValueError:
                     result.uncertain = True
