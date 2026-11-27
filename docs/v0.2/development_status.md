@@ -1,6 +1,6 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T11:59:18Z
+마지막 갱신: 2026-11-27T12:05:21Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
@@ -29,7 +29,7 @@ Promotion을 막는 현재 항목은 실제 supervisor 관측을 만드는 runti
 | R1 / PR-03 | `not_started` | 없음 | Decide input snapshot K/P/E, acknowledgement, lost-notification recovery |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
 | R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit keys; stale-write fence; response-loss recovery; lease expiry; stop/resume epoch fence; host-only receipt-backed `runtime_terminal`/`cleanup_confirmed` 수신과 historical tuple fence | 실제 supervisor producer, trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
-| R2 / PR-06 | `not_started` | 기존 macOS local baseline만 실행 | Windows native process tree와 cleanup confirmation |
+| R2 / PR-06 | `in_progress` | POSIX local root reap·pipe drain·동일 process group 잔존 확인과 bounded TERM→KILL, container exec/stream의 보수적 관측 필드 | Windows Job/process tree, container child cleanup certainty, lifecycle event producer integration |
 | R3 이후 | `not_started` | 기존 Pi CLI baseline 보존 | SDK sidecar, parity, live Fact, auth/evidence/Burp, 평가 |
 
 ## 완료된 개발 단위
@@ -45,6 +45,15 @@ Promotion을 막는 현재 항목은 실제 supervisor 관측을 만드는 runti
 | `79b8d4d`, `1621eae` | Conclude atomic commit과 durable commit recovery | full 436 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `e64c26f`, `7b912a5` | Lease expiry와 Project stop/resume epoch fence | lifecycle 15 pass, full 451 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `70d0d9e`, `0924441`, `b86807b` | host-only runtime lifecycle event receipt, monotonic runtime sequence, cleanup false→true와 resume/quarantine 경계, cleanup constant exact-type 검증 | lifecycle/event/server focused 66 pass; type regression 12 pass; offline full 463 pass/1 known fail | GPT-6.1 Sol: accepted |
+
+### R2/PR-06 POSIX process cleanup observation 단위
+
+- 단위 label: `R2/PR-06 POSIX process cleanup observation`
+- 구현 상태: POSIX local process group을 시작 시 소유 group으로 고정하고 root가 먼저 종료해도 같은 group의 pipe 보유 child를 bounded TERM→KILL한다. root return code, 양쪽 reader 종료, 실제 group 부재 probe만 각각 `reaped`, `pipes_drained`, `processes_remaining=0`으로 보고한다. permission/unsupported/ambiguous probe와 container child 잔존 여부는 `None`이다.
+- ManagedProcess 상태: Docker exec exit code와 stream exhaustion을 실제 관측한 경우만 root/stream 관측을 true로 보고하며 child/sibling cleanup은 확정하지 않는다.
+- 검증: network-denied focused local/runtime `34 passed`, `0 failed`, `0 skipped`; network-denied full `472 passed`, 아래 known failure `1 failed`, `0 skipped`.
+- 독립 리뷰: `pending`.
+- 다음 action: 이 단위의 독립 리뷰를 먼저 완료한 뒤, 별도 단위에서 caller-owned key와 정확한 execution tuple을 사용하는 lifecycle event producer를 연결한다.
 
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
 
@@ -66,18 +75,19 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
-- Lifecycle/event/server focused: `66 passed`
-- Cleanup exact-type regression: `12 passed`
-- Network-denied backend full suite after `0924441`: `463 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
-- Import/compile check: `passed`
-- Independent review: `70d0d9e` + `0924441` GPT-6.1 Sol `accepted`
-- Source worktree: code fix commit 후 clean, 이 status-sync 문서만 갱신
+- Network-denied POSIX local/runtime focused: `34 passed`, `0 failed`, `0 skipped`
+- Network-denied full `cairn/tests`: `472 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
+- 이 단위에서 추가/갱신한 process observation tests: `9 passed`, POSIX 항목은 Windows에서 skip하도록 표시
+- 이전 lifecycle/event/server focused: `66 passed`
+- 이전 cleanup exact-type regression: `12 passed`
+- Independent review: 이 POSIX process observation 단위는 `pending`; 이전 `70d0d9e` + `0924441`은 GPT-6.1 Sol `accepted`
 
 ## 실행하지 않은 검증
 
-- `not_run`: 실제 process supervisor가 생성한 `runtime_terminal`/`cleanup_confirmed`
-- `not_run`: runtime supervisor/client integration (이번 단위는 host endpoint만 구현)
-- `not_run`: Windows native process tree cleanup
+- `not_run`: 실제 process supervisor가 생성한 `runtime_terminal`/`cleanup_confirmed`; 이 단위는 event producer나 endpoint caller를 추가하지 않음
+- `not_run`: runtime supervisor/client integration
+- `not_run`: Windows Job/native process tree cleanup; POSIX 결과를 Windows 통과로 간주하지 않음
+- `not_run`: Docker exec child/sibling cleanup certainty와 Docker daemon 기반 검증; ManagedProcess의 `processes_remaining`은 `None`
 - `not_run`: 실제 Pi/Daybreak 또는 다른 provider
 - `not_run`: 실제 TSecBench 평가
 - `not_run`: 실제 target login/session

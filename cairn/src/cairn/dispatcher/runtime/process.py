@@ -16,12 +16,17 @@ EXEC_KILL_JOIN_TIMEOUT_SECONDS = 5.0
 
 @dataclass(slots=True)
 class ProcessResult:
+    """Process output plus conservative root, stream, and child-cleanup observations."""
+
     returncode: int
     stdout: str
     stderr: str
     timed_out: bool = False
     cancelled: bool = False
     cancel_reason: str | None = None
+    reaped: bool = False
+    pipes_drained: bool = False
+    processes_remaining: int | None = None
 
 
 @runtime_checkable
@@ -52,6 +57,8 @@ class ManagedProcess:
         self._stdout: list[str] = []
         self._stderr: list[str] = []
         self._returncode: int | None = None
+        self._returncode_observed = False
+        self._streams_drained = False
         self._timed_out = False
         self._cancel_reason: str | None = None
         self._read_error: str | None = None
@@ -92,6 +99,9 @@ class ManagedProcess:
             timed_out=self._timed_out,
             cancelled=self._cancel_reason is not None,
             cancel_reason=self._cancel_reason,
+            reaped=self._returncode_observed,
+            pipes_drained=self._streams_drained and not self._reader.is_alive(),
+            processes_remaining=None,
         )
 
     def kill(self) -> None:
@@ -132,11 +142,12 @@ class ManagedProcess:
                     self._stdout.append(stdout)
                 if stderr:
                     self._stderr.append(stderr)
+            self._streams_drained = True
         except DockerException as exc:
             self._read_error = str(exc)
         finally:
             self._close_stream(stream)
-            self._returncode = self._resolve_exit_code()
+            self._returncode, self._returncode_observed = self._resolve_exit_code()
             self._done.set()
 
     @staticmethod
@@ -153,7 +164,7 @@ class ManagedProcess:
             with suppress(Exception):
                 response_close()
 
-    def _resolve_exit_code(self) -> int:
+    def _resolve_exit_code(self) -> tuple[int, bool]:
         assert self._exec_id is not None
         deadline = time.monotonic() + EXEC_KILL_JOIN_TIMEOUT_SECONDS
         while True:
@@ -162,12 +173,12 @@ class ManagedProcess:
             except DockerException as exc:
                 if self._read_error is None:
                     self._read_error = str(exc)
-                return 137 if self._timed_out else 1
+                return (137 if self._timed_out else 1), False
             exit_code = details.get("ExitCode")
             if exit_code is not None:
-                return int(exit_code)
+                return int(exit_code), True
             if time.monotonic() >= deadline:
-                return 137 if self._timed_out else 1
+                return (137 if self._timed_out else 1), False
             time.sleep(0.1)
 
     def _kill_pid(self, pid: int) -> None:
