@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterable
 
 from fastapi import HTTPException, Request
 
@@ -28,6 +28,16 @@ RELEVANT_DECISION_EVENT_TYPES = (
     "decision.continue_required",
 )
 _MAX_PLANNING_EVENT_PAYLOAD_BYTES = 16 * 1024
+_PLANNING_EVENT_ID_SAMPLE_LIMIT = 32
+
+
+def bounded_id_metadata(ids: Iterable[str]) -> dict[str, int | list[str]]:
+    """Return an exact count and the first 32 IDs in deterministic sorted order."""
+    sorted_ids = sorted(ids)
+    return {
+        "total_count": len(sorted_ids),
+        "sample": sorted_ids[:_PLANNING_EVENT_ID_SAMPLE_LIMIT],
+    }
 
 
 def utcnow() -> str:

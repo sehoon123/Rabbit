@@ -9,6 +9,7 @@ from cairn.server.models import (
     UpdateGoalRequest,
 )
 from cairn.server.services import (
+    bounded_id_metadata,
     check_project_active,
     check_all_top_goals_completed,
     goal_to_model,
@@ -71,6 +72,7 @@ def update_goal(
 ):
     actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         check_project_active(conn, project_id)
         goal = get_goal_or_404(conn, project_id, goal_id)
         if goal["status"] == "completed":
@@ -78,16 +80,20 @@ def update_goal(
 
         changed_fields: list[str] = []
         if body.priority is not None and body.priority != goal["priority"]:
-            conn.execute(
+            updated = conn.execute(
                 "UPDATE goals SET priority = ? WHERE id = ? AND project_id = ?",
                 (body.priority, goal_id, project_id),
             )
+            if updated.rowcount != 1:
+                raise HTTPException(409, "Goal changed concurrently")
             changed_fields.append("priority")
         if body.description is not None and body.description != goal["description"]:
-            conn.execute(
+            updated = conn.execute(
                 "UPDATE goals SET description = ? WHERE id = ? AND project_id = ?",
                 (body.description, goal_id, project_id),
             )
+            if updated.rowcount != 1:
+                raise HTTPException(409, "Goal changed concurrently")
             changed_fields.append("description")
         if changed_fields:
             record_planning_change(
@@ -114,6 +120,7 @@ def delete_sub_goal(project_id: str, goal_id: str, request: Request):
     """Delete an unused active sub-goal; the root completion condition is immutable."""
     actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         check_project_active(conn, project_id)
         goal = get_goal_or_404(conn, project_id, goal_id)
         if goal["parent_goal_id"] is None:
@@ -132,10 +139,12 @@ def delete_sub_goal(project_id: str, goal_id: str, request: Request):
         ).fetchone()
         if linked_step is not None:
             raise HTTPException(409, "Goal is still referenced by steps")
-        conn.execute(
+        deleted = conn.execute(
             "DELETE FROM goals WHERE id = ? AND project_id = ?",
             (goal_id, project_id),
         )
+        if deleted.rowcount != 1:
+            raise HTTPException(409, "Goal changed concurrently")
         record_planning_change(
             conn,
             project_id,
@@ -155,6 +164,7 @@ def complete_goal(
 ):
     actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         check_project_active(conn, project_id)
         goal = get_goal_or_404(conn, project_id, goal_id)
         if goal["status"] == "completed":
@@ -162,11 +172,13 @@ def complete_goal(
         validate_facts_exist(conn, project_id, body.from_)
 
         now = utcnow()
-        conn.execute(
+        completed_goal = conn.execute(
             "UPDATE goals SET status = 'completed', completed_at = ?, completion_description = ?, completed_by = ? "
-            "WHERE id = ? AND project_id = ?",
+            "WHERE id = ? AND project_id = ? AND status = 'active'",
             (now, body.description, body.worker, goal_id, project_id),
         )
+        if completed_goal.rowcount != 1:
+            raise HTTPException(409, "Goal changed concurrently")
         for fid in body.from_:
             conn.execute(
                 "INSERT INTO goal_sources (goal_id, project_id, fact_id) VALUES (?, ?, ?)",
@@ -197,7 +209,7 @@ def complete_goal(
             {
                 "action": "complete",
                 "goal_id": goal_id,
-                "source_fact_ids": sorted(body.from_),
+                "source_facts": bounded_id_metadata(body.from_),
             },
         )
 

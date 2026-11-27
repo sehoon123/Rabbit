@@ -43,15 +43,15 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 - deterministic/completion: shared projection은 Facts를 origin-first/id 순서로, Goals/Steps/Findings/Hints를 기존 primary sort 뒤 unique ID로 정렬하고 source ordering을 SQL로 고정한다. Final Goal과 compatibility completion은 같은 transaction에서 active automated Decision을 `project_completed`로 terminalize하고 exact display generation/worker만 지운다. Snapshot/heartbeat/release identity header는 signed SQLite 범위로 제한한다.
 - compatibility/storage: `/decide/*`와 `/reason/*`는 유지하되 automated active Decision과 overlap하지 않는다. Existing execution/event/receipt schema와 partial index를 재사용하고 migration checksum은 변경하지 않았다. Export/YAML, PlanDelta, Dispatcher, live Fact, SDK, target, cleanup은 변경하지 않았다.
 - 검증: Unit A decision regression `30 passed`; decision/server/goals/status/migration/mock focused `111 passed`; execution/status compatibility focused `70 passed`; network-denied full `556 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile과 `git diff --check` pass. GPT-6.2 review findings는 수정했고 final acceptance는 `pending`이다.
-- Unit B prerequisite: retained planning writer의 P/E revision과 Decision lifecycle own-event를 제외하는 relevant-event eligibility를 구현했고 review는 pending이다. Raw E inequality는 input-only E acknowledgement와 함께 self-trigger loop를 만들므로 금지한다.
+- Unit B prerequisite: retained planning writer의 P/E revision과 Decision lifecycle own-event를 제외하는 relevant-event eligibility를 구현했고 GPT-6.2 finding을 수정했으며 rereview는 pending이다. Raw E inequality는 input-only E acknowledgement와 함께 self-trigger loop를 만들므로 금지한다.
 
 ### S1/PR-03 planning revision / relevant-event prerequisite
 
-- planning writers: Step create/update(priority/goal/abandon), compatibility intent create, Goal create/update/delete/complete, compatibility Project complete와 reopen이 semantic change마다 caller transaction 안에서 P와 one bounded planning event를 정확히 한 번 증가시킨다. PATCH no-op은 P/E를 증가시키지 않는다. Reopen은 여러 Goal row를 재활성화해도 one P/event이며 새 Fact 때문에 K도 한 번 증가한다.
-- authority/events: route boundary의 authenticated actor가 event authority다. Request의 `creator`/`worker`는 기존 표시/완료 필드로만 유지한다. Event payload는 action, IDs, sorted changed fields/source IDs만 포함하며 자유 서술문이나 credential은 포함하지 않는다. Intent alias도 canonical `step.created`를 쓴다. Completion이 active Decision을 terminalize하면 `decision.cancelled`와 planning event는 서로 다른 E entry이고 P는 planning command 때문에 한 번만 증가한다.
-- relevant policy: Server allowlist는 정확히 `step.finished`, `decision.released`, `decision.expired`, `decision.continue_required`다. `decision.claimed/applied/incomplete/cancelled`, planning CRUD, heartbeat/runtime telemetry와 replay는 제외한다. Project list는 event PK `(project_id,event_seq)` 범위의 `EXISTS`로 acknowledged E보다 새 allowlisted event가 있는지 계산하고 current/acknowledged revisions, generation과 `decision_event_pending`을 additive default field로 반환한다.
+- planning writers: Step create/update(priority/goal/abandon), compatibility intent create, Goal create/update/delete/complete, compatibility Project complete와 reopen이 semantic change마다 caller transaction 안에서 P와 one bounded planning event를 정확히 한 번 증가시킨다. PATCH no-op은 P/E를 증가시키지 않는다. Read-before-write PATCH/delete/completion/reopen은 validation read 전에 SQLite write reservation을 얻는다. Reopen은 여러 Goal row를 재활성화해도 one P/event이며 새 Fact 때문에 K도 한 번 증가한다.
+- authority/events: route boundary의 authenticated actor가 event authority다. Request의 `creator`/`worker`는 기존 표시/완료 필드로만 유지한다. Event payload는 action, primary IDs, sorted changed fields와 variable ID의 exact count/첫 32개 sorted sample만 포함하며 자유 서술문이나 credential은 포함하지 않는다. Command relation은 요청된 source 전체를 저장한다. Compatibility completion도 canonical `goal.completed`, intent alias도 canonical `step.created`를 쓴다. Completion이 active Decision을 terminalize하면 `decision.cancelled`와 planning event는 서로 다른 E entry이고 P는 planning command 때문에 한 번만 증가한다.
+- relevant policy: Server allowlist는 정확히 `step.finished`, `decision.released`, `decision.expired`, `decision.continue_required`다. `decision.claimed/applied/incomplete/cancelled`, planning CRUD, heartbeat/runtime telemetry와 replay는 제외한다. Project list는 event PK `(project_id,event_seq)` 범위의 `EXISTS`로 acknowledged E보다 새 allowlisted event가 있는지 계산하고 current K/P/E, acknowledged K/E, generation과 `decision_event_pending`을 additive default field로 반환하며 acknowledged P field는 없다.
 - compatibility/storage: 기존 route path/body/response와 Execute conclude의 authoritative one K/P/E `step.finished` behavior를 유지했다. DDL, schema version/checksum, table/index, Dispatcher, PlanDelta, Fact API, SDK, migration/security는 변경하지 않았다.
-- verification: dedicated planning/relevant-event `22 passed`; routes/server/automation/status/mock/migration focused aggregate `198 passed`; network-denied full `578 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`. Relevant-event query plan은 existing events PK index `(project_id,event_seq)`를 사용한다. Independent review는 pending이고 performance 향상을 주장하지 않는다.
+- verification: dedicated planning/relevant-event `28 passed`; GPT-6.2 recheck planning/server/automation focused `91 passed`; network-denied full `584 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`. Changed Python compile과 `git diff --check`는 pass했다. Relevant-event query plan은 existing events PK index `(project_id,event_seq)`를 사용한다. Independent rereview는 pending이고 performance 향상을 주장하지 않는다.
 
 ## 완료된 개발 단위
 
@@ -124,9 +124,9 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
-- S1/PR-03 planning/relevant-event dedicated: `22 passed`, `0 failed`, `0 skipped`
-- S1/PR-03 prerequisite routes/server/automation/status/mock/migration focused aggregate: `198 passed`, `0 failed`, `0 skipped`
-- S1/PR-03 prerequisite network-denied full: `578 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
+- S1/PR-03 planning/relevant-event dedicated: `28 passed`, `0 failed`, `0 skipped`
+- S1/PR-03 GPT-6.2 recheck planning/server/automation focused: `91 passed`, `0 failed`, `0 skipped`
+- S1/PR-03 prerequisite network-denied full: `584 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
 - S1/PR-03 prerequisite relevant-event `EXPLAIN QUERY PLAN`: existing `sqlite_autoindex_events_1 (project_id=? AND event_seq>?)` 사용, new index 없음
 - S1/PR-03 prerequisite changed server Python compile: pass
 - S1/PR-03 Unit A decision regression: `30 passed`, `0 failed`, `0 skipped`

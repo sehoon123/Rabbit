@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import threading
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
@@ -11,7 +13,7 @@ from cairn.server.app import app
 from cairn.server.models import ProjectSummary
 from cairn.server.routers import steps as steps_router
 from cairn.server.services import decision_event_pending
-from conftest import configure_authenticated_test_client
+from conftest import TEST_INTERNAL_TOKEN, configure_authenticated_test_client
 
 
 @pytest.fixture
@@ -195,7 +197,7 @@ def test_all_retained_planning_routes_advance_once_and_alias_uses_step_event(cli
     assert completion_event["payload"] == {
         "action": "complete",
         "goal_id": root_goal_id,
-        "source_fact_ids": ["origin"],
+        "source_facts": {"total_count": 1, "sample": ["origin"]},
     }
 
     compat_project, _ = _create_project(client, "compat-complete")
@@ -206,8 +208,88 @@ def test_all_retained_planning_routes_advance_once_and_alias_uses_step_event(cli
             f"/projects/{compat_project}/complete",
             json={"from": ["origin"], "description": "done", "worker": "display-worker"},
         ),
-        "project.completed",
+        "goal.completed",
     )
+
+
+def test_compatibility_complete_with_remaining_goal_emits_canonical_goal_event(
+    client: TestClient,
+) -> None:
+    project_id, root_goal_id = _create_project(client, "compat-remaining-goal")
+    sub_goal_id = client.post(
+        f"/projects/{project_id}/goals",
+        json={"description": "remaining", "parent_goal_id": root_goal_id, "creator": "model"},
+    ).json()["id"]
+    before_revisions = _revisions(project_id)
+    before_events = len(_events(project_id))
+    with db.get_conn() as conn:
+        project_before = conn.execute(
+            "SELECT status, project_epoch FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+
+    response = client.post(
+        f"/projects/{project_id}/complete",
+        json={"from": ["origin"], "description": "root done", "worker": "display-worker"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["id"] == root_goal_id
+    assert _revisions(project_id) == (
+        before_revisions[0],
+        before_revisions[1] + 1,
+        before_revisions[2] + 1,
+    )
+    events = _events(project_id)
+    assert len(events) == before_events + 1
+    assert events[-1]["type"] == "goal.completed"
+    assert events[-1]["payload"] == {
+        "action": "complete",
+        "goal_id": root_goal_id,
+        "source_facts": {"total_count": 1, "sample": ["origin"]},
+    }
+    with db.get_conn() as conn:
+        project_after = conn.execute(
+            "SELECT status, project_epoch FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        remaining = conn.execute(
+            "SELECT status FROM goals WHERE id = ? AND project_id = ?",
+            (sub_goal_id, project_id),
+        ).fetchone()
+    assert tuple(project_before) == tuple(project_after) == ("active", 0)
+    assert remaining["status"] == "active"
+
+
+def test_completion_with_thousands_of_sources_keeps_all_relations_and_bounds_event(
+    client: TestClient,
+) -> None:
+    project_id, goal_id = _create_project(client, "large-completion-metadata")
+    source_ids = [f"bulk-fact-{index:04d}" for index in range(2500)]
+    with db.get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO facts (id, project_id, description) VALUES (?, ?, 'bulk')",
+            ((source_id, project_id) for source_id in source_ids),
+        )
+
+    response = client.post(
+        f"/projects/{project_id}/goals/{goal_id}/complete",
+        json={"from": source_ids, "description": "done", "worker": "display-worker"},
+    )
+
+    assert response.status_code == 200, response.text
+    event = _events(project_id)[-1]
+    assert event["type"] == "goal.completed"
+    assert event["payload"] == {
+        "action": "complete",
+        "goal_id": goal_id,
+        "source_facts": {"total_count": 2500, "sample": sorted(source_ids)[:32]},
+    }
+    assert "source_fact_ids" not in event["payload"]
+    with db.get_conn() as conn:
+        stored_sources = conn.execute(
+            "SELECT fact_id FROM goal_sources WHERE goal_id = ? AND project_id = ? ORDER BY fact_id",
+            (goal_id, project_id),
+        ).fetchall()
+    assert [row["fact_id"] for row in stored_sources] == sorted(source_ids)
 
 
 def test_noop_patches_do_not_advance_planning_or_event(client: TestClient) -> None:
@@ -241,6 +323,91 @@ def test_noop_patches_do_not_advance_planning_or_event(client: TestClient) -> No
     assert (_revisions(project_id), _events(project_id)) == before
 
 
+@pytest.mark.parametrize("target", ["step", "goal"])
+def test_concurrent_identical_patches_record_one_semantic_change(
+    client: TestClient, target: str
+) -> None:
+    project_id, goal_id = _create_project(client, f"concurrent-{target}-patch")
+    if target == "step":
+        target_id = client.post(
+            f"/projects/{project_id}/steps",
+            json={"from": ["origin"], "description": "work", "creator": "model"},
+        ).json()["id"]
+        path = f"/projects/{project_id}/steps/{target_id}"
+        event_type = "step.updated"
+    else:
+        target_id = goal_id
+        path = f"/projects/{project_id}/goals/{target_id}"
+        event_type = "goal.updated"
+    before_revisions = _revisions(project_id)
+    before_events = len(_events(project_id))
+    barrier = threading.Barrier(2)
+
+    def submit():
+        contender = TestClient(
+            client.app,
+            headers={"X-Cairn-Internal-Token": TEST_INTERNAL_TOKEN},
+        )
+        try:
+            barrier.wait(timeout=5)
+            return contender.patch(path, json={"priority": 7})
+        finally:
+            contender.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = [future.result(timeout=10) for future in (pool.submit(submit), pool.submit(submit))]
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert {response.json()["priority"] for response in responses} == {7}
+    assert _revisions(project_id) == (
+        before_revisions[0],
+        before_revisions[1] + 1,
+        before_revisions[2] + 1,
+    )
+    events = _events(project_id)
+    assert len(events) == before_events + 1
+    assert events[-1]["type"] == event_type
+
+
+def test_concurrent_identical_goal_deletes_record_one_semantic_change(client: TestClient) -> None:
+    project_id, root_goal_id = _create_project(client, "concurrent-goal-delete")
+    goal_id = client.post(
+        f"/projects/{project_id}/goals",
+        json={"description": "disposable", "parent_goal_id": root_goal_id, "creator": "model"},
+    ).json()["id"]
+    before_revisions = _revisions(project_id)
+    before_events = len(_events(project_id))
+    barrier = threading.Barrier(2)
+
+    def submit():
+        contender = TestClient(
+            client.app,
+            headers={"X-Cairn-Internal-Token": TEST_INTERNAL_TOKEN},
+        )
+        try:
+            barrier.wait(timeout=5)
+            return contender.delete(f"/projects/{project_id}/goals/{goal_id}")
+        finally:
+            contender.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = [future.result(timeout=10) for future in (pool.submit(submit), pool.submit(submit))]
+
+    assert sorted(response.status_code for response in responses) == [204, 404]
+    assert _revisions(project_id) == (
+        before_revisions[0],
+        before_revisions[1] + 1,
+        before_revisions[2] + 1,
+    )
+    events = _events(project_id)
+    assert len(events) == before_events + 1
+    assert events[-1]["type"] == "goal.deleted"
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM goals WHERE id = ? AND project_id = ?", (goal_id, project_id)
+        ).fetchone()[0] == 0
+
+
 def test_reopen_resets_multiple_goals_but_advances_k_p_e_once(client: TestClient) -> None:
     project_id, root_goal_id = _create_project(client)
     sub_goal_id = client.post(
@@ -268,13 +435,60 @@ def test_reopen_resets_multiple_goals_but_advances_k_p_e_once(client: TestClient
     assert event["payload"] == {
         "action": "reopen",
         "fact_id": reopened.json()["fact"]["id"],
-        "goal_ids": sorted([root_goal_id, sub_goal_id]),
+        "goals": {
+            "total_count": 2,
+            "sample": sorted([root_goal_id, sub_goal_id]),
+        },
         "step_id": reopened.json()["step"]["id"],
     }
     with db.get_conn() as conn:
         assert conn.execute(
             "SELECT COUNT(*) FROM goals WHERE project_id = ? AND status = 'active'", (project_id,)
         ).fetchone()[0] == 2
+
+
+def test_reopen_with_thousands_of_completed_goals_bounds_event_metadata(client: TestClient) -> None:
+    project_id, root_goal_id = _create_project(client, "large-reopen-metadata")
+    seeded_goal_ids = [f"bulk-goal-{index:04d}" for index in range(2500)]
+    all_goal_ids = [root_goal_id, *seeded_goal_ids]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE goals SET status = 'completed', completed_at = '2026-01-01T00:00:00Z' "
+            "WHERE id = ? AND project_id = ?",
+            (root_goal_id, project_id),
+        )
+        conn.executemany(
+            "INSERT INTO goals (id, project_id, description, parent_goal_id, status, priority, created_at, completed_at) "
+            "VALUES (?, ?, 'bulk', ?, 'completed', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            ((goal_id, project_id, root_goal_id) for goal_id in seeded_goal_ids),
+        )
+        conn.execute(
+            "INSERT INTO goal_sources (goal_id, project_id, fact_id) VALUES (?, ?, 'origin')",
+            (root_goal_id, project_id),
+        )
+        conn.execute("UPDATE projects SET status = 'completed' WHERE id = ?", (project_id,))
+    before = _revisions(project_id)
+
+    response = client.post(
+        f"/projects/{project_id}/reopen",
+        json={"description": "operator feedback", "creator": "display-creator"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert _revisions(project_id) == tuple(value + 1 for value in before)
+    event = _events(project_id)[-1]
+    assert event["type"] == "project.reopened"
+    assert event["payload"] == {
+        "action": "reopen",
+        "fact_id": response.json()["fact"]["id"],
+        "goals": {"total_count": 2501, "sample": sorted(all_goal_ids)[:32]},
+        "step_id": response.json()["step"]["id"],
+    }
+    assert "goal_ids" not in event["payload"]
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM goals WHERE project_id = ? AND status = 'active'", (project_id,)
+        ).fetchone()[0] == 2501
 
 
 def test_planning_event_failure_rolls_back_graph_counter_revisions_and_event(

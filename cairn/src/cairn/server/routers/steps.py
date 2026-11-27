@@ -115,6 +115,7 @@ def update_step(
 ):
     actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         check_project_active(conn, project_id)
         current = get_step_or_404(conn, project_id, step_id)
         if current["to_fact_id"] is not None or current["concluded_at"] is not None:
@@ -126,24 +127,30 @@ def update_step(
 
         changed_fields: list[str] = []
         if body.priority is not None and body.priority != current["priority"]:
-            conn.execute(
+            updated = conn.execute(
                 "UPDATE steps SET priority = ? WHERE id = ? AND project_id = ?",
                 (body.priority, step_id, project_id),
             )
+            if updated.rowcount != 1:
+                raise HTTPException(409, "Step changed concurrently")
             changed_fields.append("priority")
         if body.goal_id is not None:
             validate_goal_active(conn, project_id, body.goal_id)
             if body.goal_id != current["goal_id"]:
-                conn.execute(
+                updated = conn.execute(
                     "UPDATE steps SET goal_id = ? WHERE id = ? AND project_id = ?",
                     (body.goal_id, step_id, project_id),
                 )
+                if updated.rowcount != 1:
+                    raise HTTPException(409, "Step changed concurrently")
                 changed_fields.append("goal_id")
         if body.abandoned is not None and bool(current["abandoned"]) != body.abandoned:
-            conn.execute(
+            updated = conn.execute(
                 "UPDATE steps SET abandoned = ? WHERE id = ? AND project_id = ?",
                 (int(body.abandoned), step_id, project_id),
             )
+            if updated.rowcount != 1:
+                raise HTTPException(409, "Step changed concurrently")
             changed_fields.append("abandoned")
         if changed_fields:
             record_planning_change(

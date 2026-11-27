@@ -153,7 +153,7 @@ claim 在一个写事务中建立 `kind=decide` execution、不可变 RFC 8785 `
 
 旧 `/decide/*` 和 `/reason/*` 是兼容 display lease，不是自动化 PlanDelta 路径；它们仍可用，但不能与 active automated Decision 重叠。本 Unit 尚未提供 PlanDelta apply。
 
-保留的 Step/intent/Goal/完成/reopen 写接口在语义状态变化时，于原事务内只增加一次 planning revision 并写一条有界 planning event；无变化 PATCH 不增加 revision。Reopen 因创建 Fact 还增加一次 knowledge revision。Event authority 来自已认证 actor，request 中的 `creator`/`worker` 仍只是显示字段。Project list 额外返回 current/acknowledged K/P/E、decide generation 和服务端计算的 `decision_event_pending`。Relevant event 仅为 `step.finished`、`decision.released`、`decision.expired`、`decision.continue_required`；不得把原始 E 不等式当作调度条件。
+保留的 Step/intent/Goal/完成/reopen 写接口在语义状态变化时，于原事务内只增加一次 planning revision 并写一条有界 planning event；无变化 PATCH 不增加 revision。可变 ID 审计元数据保留精确总数和排序后的前 32 个 ID，graph relation 仍保存命令请求的全部 source。Reopen 因创建 Fact 还增加一次 knowledge revision。Event authority 来自已认证 actor，request 中的 `creator`/`worker` 仍只是显示字段。Project list 额外返回 current K/P/E、acknowledged K/E、decide generation 和服务端计算的 `decision_event_pending`；不存在 acknowledged P 字段。Relevant event 仅为 `step.finished`、`decision.released`、`decision.expired`、`decision.continue_required`；不得把原始 E 不等式当作调度条件。
 
 Decide lease 不是 Fact，也不是 Step，只是并发协调状态。它的作用是避免同一个项目里多个 Worker 同时做全局判断、重复创建 Step 或重复完成 Goal。Decide 租约存在期间，Dispatcher 不会从同一快照启动新的 Execute 认领。
 

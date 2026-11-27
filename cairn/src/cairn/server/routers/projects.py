@@ -35,6 +35,7 @@ from cairn.server.models import (
 )
 from cairn.server.services import (
     RELEVANT_DECISION_EVENT_TYPES,
+    bounded_id_metadata,
     build_project_detail,
     check_all_top_goals_completed,
     check_project_completed,
@@ -665,6 +666,7 @@ def complete_project(
     """Legacy endpoint backed by real Goal completion, without a synthetic Step."""
     actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         check_project_active(conn, project_id)
         expire_decide_leases(conn, project_id)
         validate_facts_exist(conn, project_id, body.from_)
@@ -679,11 +681,13 @@ def complete_project(
             raise HTTPException(409, "No active goal to complete")
 
         now = utcnow()
-        conn.execute(
+        completed_goal = conn.execute(
             "UPDATE goals SET status = 'completed', completed_at = ?, completion_description = ?, completed_by = ? "
-            "WHERE id = ? AND project_id = ?",
+            "WHERE id = ? AND project_id = ? AND status = 'active'",
             (now, body.description, body.worker, goal["id"], project_id),
         )
+        if completed_goal.rowcount != 1:
+            raise HTTPException(409, "Goal changed concurrently")
 
         for fid in body.from_:
             conn.execute(
@@ -709,12 +713,12 @@ def complete_project(
         record_planning_change(
             conn,
             project_id,
-            "project.completed",
+            "goal.completed",
             actor_id,
             {
                 "action": "complete",
                 "goal_id": goal["id"],
-                "source_fact_ids": sorted(body.from_),
+                "source_facts": bounded_id_metadata(body.from_),
             },
         )
 
@@ -729,6 +733,7 @@ def complete_project(
 def reopen_project(project_id: str, body: ReopenRequest, request: Request):
     actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         expire_decide_leases(conn, project_id)
         check_project_completed(conn, project_id)
 
@@ -790,7 +795,7 @@ def reopen_project(project_id: str, body: ReopenRequest, request: Request):
             {
                 "action": "reopen",
                 "fact_id": fact_id,
-                "goal_ids": sorted(goal["id"] for goal in completed_goals),
+                "goals": bounded_id_metadata(goal["id"] for goal in completed_goals),
                 "step_id": step_id,
             },
             increment_knowledge=True,
