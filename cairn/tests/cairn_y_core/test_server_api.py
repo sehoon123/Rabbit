@@ -40,6 +40,19 @@ def _create_project(client: TestClient) -> str:
     return response.json()["project"]["id"]
 
 
+def _status(
+    client: TestClient, project_id: str, status: str, key: str, epoch: int
+):
+    return client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": key,
+            "X-Rabbit-Expected-Project-Epoch": str(epoch),
+        },
+        json={"status": status},
+    )
+
+
 def _get_goal_id(client: TestClient, project_id: str) -> str:
     detail = client.get(f"/projects/{project_id}").json()
     return detail["goals"][0]["id"]
@@ -274,7 +287,10 @@ def test_migrated_legacy_projects_reject_normal_mutation_and_resume_paths(client
         response = client.request(
             method,
             path,
-            headers={"Idempotency-Key": "legacy-quarantine-probe"},
+            headers={
+                "Idempotency-Key": "legacy-quarantine-probe",
+                "X-Rabbit-Expected-Project-Epoch": "0",
+            },
             json=payload,
         )
         assert response.status_code == 409, (method, path, response.text)
@@ -452,7 +468,7 @@ def test_stopping_project_releases_claims_and_decide_but_keeps_hints_writable(cl
         json={"worker": "worker-b", "trigger": "facts:2->3"},
     )
 
-    response = client.put(f"/projects/{project_id}/status", json={"status": "stopped"})
+    response = _status(client, project_id, "stopped", "server-api-stop", 0)
     assert response.status_code == 200
     assert response.json()["decide"] is None
 

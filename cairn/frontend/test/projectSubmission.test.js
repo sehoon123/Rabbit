@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  prepareProjectStatusSubmission,
   prepareProjectSubmission,
   prepareSubmission,
   projectIdFromCreation,
+  validateProjectStatusResponse,
 } from "../src/projectSubmission.js";
 
 
@@ -26,6 +28,63 @@ test("an unchanged text action keeps its submission key after failure", () => {
 
   assert.strictEqual(retry, pending);
   assert.equal(retry.key, "hint-key-1");
+});
+
+
+test("project status retries reuse a key only for the same canonical inputs", () => {
+  const first = prepareProjectStatusSubmission(null, "proj_001", "stopped", 4, () => "status-1");
+  assert.strictEqual(
+    prepareProjectStatusSubmission(first, "proj_001", "stopped", 4, () => "status-2"),
+    first,
+  );
+  assert.equal(
+    prepareProjectStatusSubmission(first, "proj_001", "active", 4, () => "status-2").key,
+    "status-2",
+  );
+  assert.equal(
+    prepareProjectStatusSubmission(first, "proj_001", "stopped", 5, () => "status-3").key,
+    "status-3",
+  );
+  assert.equal(
+    prepareProjectStatusSubmission(first, "proj_002", "stopped", 4, () => "status-4").key,
+    "status-4",
+  );
+});
+
+
+test("project status response validation accepts only the requested bounded epoch", () => {
+  assert.equal(
+    validateProjectStatusResponse(
+      { id: "proj_001", status: "active", project_epoch: 7 },
+      "proj_001",
+      "active",
+      7,
+    ).project_epoch,
+    7,
+  );
+  assert.equal(
+    validateProjectStatusResponse(
+      { id: "proj_001", status: "stopped", project_epoch: 8 },
+      "proj_001",
+      "stopped",
+      7,
+    ).project_epoch,
+    8,
+  );
+  for (const invalid of [
+    null,
+    { id: "other", status: "stopped", project_epoch: 8 },
+    { id: "proj_001", status: "active", project_epoch: 8 },
+    { id: "proj_001", status: "stopped" },
+    { id: "proj_001", status: "stopped", project_epoch: -1 },
+    { id: "proj_001", status: "stopped", project_epoch: 7.5 },
+    { id: "proj_001", status: "stopped", project_epoch: 9 },
+  ]) {
+    assert.throws(
+      () => validateProjectStatusResponse(invalid, "proj_001", "stopped", 7),
+      (error) => error.uncertain === true,
+    );
+  }
 });
 
 

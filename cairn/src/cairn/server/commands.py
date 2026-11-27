@@ -24,6 +24,7 @@ def canonical_request_hash(
     body: Any,
     identity: dict[str, Any] | None,
     expected_planning_revision: int | None,
+    expected_project_epoch: int | None = None,
 ) -> str:
     envelope = {
         "method": method.upper(),
@@ -32,6 +33,8 @@ def canonical_request_hash(
         "identity": identity,
         "expected_planning_revision": expected_planning_revision,
     }
+    if expected_project_epoch is not None:
+        envelope["expected_project_epoch"] = expected_project_epoch
     return hashlib.sha256(canonical_json_bytes(envelope)).hexdigest()
 
 

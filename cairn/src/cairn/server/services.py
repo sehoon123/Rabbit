@@ -364,6 +364,7 @@ def project_meta_from_row(row: sqlite3.Row) -> ProjectMeta:
         id=row["id"],
         title=row["title"],
         status=row["status"],
+        project_epoch=row["project_epoch"],
         bootstrap_enabled=bool(row["bootstrap_enabled"]),
         created_at=row["created_at"],
         decide=project_decide_from_row(row),

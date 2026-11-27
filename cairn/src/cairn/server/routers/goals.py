@@ -136,10 +136,13 @@ def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
 
         # The project terminates only when every current completion condition is met.
         if check_all_top_goals_completed(conn, project_id):
-            conn.execute(
-                "UPDATE projects SET status = 'completed' WHERE id = ?",
+            completed = conn.execute(
+                "UPDATE projects SET status = 'completed', project_epoch = project_epoch + 1 "
+                "WHERE id = ? AND status = 'active'",
                 (project_id,),
             )
+            if completed.rowcount != 1:
+                raise HTTPException(409, "Project status changed concurrently")
             clear_project_decide(conn, project_id)
             conn.execute(
                 "UPDATE steps SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",

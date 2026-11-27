@@ -114,6 +114,7 @@ class ProjectMeta(BaseModel):
     id: str
     title: str
     status: Literal["active", "stopped", "completed"]
+    project_epoch: int = Field(default=0, ge=0)
     bootstrap_enabled: bool
     created_at: str
     decide: ProjectDecide | None = None

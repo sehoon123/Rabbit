@@ -79,6 +79,7 @@ def list_projects():
                 id=row["id"],
                 title=row["title"],
                 status=row["status"],
+                project_epoch=row["project_epoch"],
                 bootstrap_enabled=bool(row["bootstrap_enabled"]),
                 created_at=row["created_at"],
                 decide=project_decide_from_row(row),
@@ -183,6 +184,7 @@ def create_project(
                     id=pid,
                     title=body.title,
                     status="active",
+                    project_epoch=0,
                     bootstrap_enabled=True,
                     created_at=now,
                     decide=None,
@@ -315,18 +317,29 @@ def _record_lifecycle_event(
     )
 
 
+def _project_epoch_conflict() -> HTTPException:
+    return HTTPException(
+        409,
+        {
+            "code": "PROJECT_EPOCH_CONFLICT",
+            "message": "Project status changed; refresh and retry",
+        },
+    )
+
+
 def _stop_project(
-    conn: sqlite3.Connection, row: sqlite3.Row, actor_id: str
+    conn: sqlite3.Connection, row: sqlite3.Row, actor_id: str, expected_epoch: int
 ) -> None:
     project_id = row["id"]
     now = utcnow()
     transitioned = conn.execute(
         "UPDATE projects SET project_epoch = project_epoch + 1 "
-        "WHERE id = ? AND protocol_mode = 'strict_v1' AND status = 'active'",
-        (project_id,),
+        "WHERE id = ? AND protocol_mode = 'strict_v1' AND status = 'active' "
+        "AND project_epoch = ?",
+        (project_id, expected_epoch),
     )
     if transitioned.rowcount != 1:
-        raise HTTPException(409, "Project status changed concurrently")
+        raise _project_epoch_conflict()
 
     executions = conn.execute(
         "SELECT execution_id, kind, step_id, worker, generation FROM executions "
@@ -403,7 +416,7 @@ def _stop_project(
 
 
 def _resume_project(
-    conn: sqlite3.Connection, row: sqlite3.Row, actor_id: str
+    conn: sqlite3.Connection, row: sqlite3.Row, actor_id: str, expected_epoch: int
 ) -> None:
     project_id = row["id"]
     dirty = conn.execute(
@@ -425,11 +438,12 @@ def _resume_project(
     now = utcnow()
     resumed = conn.execute(
         "UPDATE projects SET project_epoch = project_epoch + 1, status = 'active' "
-        "WHERE id = ? AND protocol_mode = 'strict_v1' AND status = 'stopped'",
-        (project_id,),
+        "WHERE id = ? AND protocol_mode = 'strict_v1' AND status = 'stopped' "
+        "AND project_epoch = ?",
+        (project_id, expected_epoch),
     )
     if resumed.rowcount != 1:
-        raise HTTPException(409, "Project status changed concurrently")
+        raise _project_epoch_conflict()
     _record_lifecycle_event(
         conn,
         project_id=project_id,
@@ -443,26 +457,97 @@ def _resume_project(
 
 @router.put("/projects/{project_id}/status", response_model=ProjectMeta)
 def update_project_status(
-    project_id: str, body: UpdateProjectStatusRequest, request: Request
+    project_id: str,
+    body: UpdateProjectStatusRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    expected_project_epoch: Annotated[
+        int, Header(alias="X-Rabbit-Expected-Project-Epoch", ge=0)
+    ],
 ):
-    actor_id = getattr(request.state, "actor_id", None) or "system:project-status"
+    actor_id = getattr(request.state, "actor_id", None)
+    if not actor_id:
+        raise HTTPException(401, "Authenticated actor required")
+    path = f"/projects/{project_id}/status"
+    try:
+        request_hash = canonical_request_hash(
+            method="PUT",
+            path=path,
+            body=body.model_dump(mode="json"),
+            identity=None,
+            expected_planning_revision=None,
+            expected_project_epoch=expected_project_epoch,
+        )
+    except rfc8785.CanonicalizationError as exc:
+        raise HTTPException(422, "Request cannot be canonicalized") from exc
+
+    replayed = False
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        expire_decide_leases(conn, project_id)
-        row = get_project_or_404(conn, project_id)
-        current_status = row["status"]
-        if current_status == body.status:
-            return project_meta_from_row(row)
-        check_project_mutable(conn, project_id)
-        if current_status == "completed":
-            raise HTTPException(409, "Completed projects cannot change status")
+        row = check_project_mutable(conn, project_id)
+        try:
+            receipt = load_receipt(
+                conn,
+                scope_key=f"project:{project_id}",
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+            )
+        except IdempotencyConflict as exc:
+            raise HTTPException(
+                409,
+                {"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
+            ) from exc
 
-        if body.status == "stopped":
-            _stop_project(conn, row, actor_id)
+        if receipt is not None:
+            result = ProjectMeta.model_validate(receipt.response_body)
+            metadata = receipt.response_meta
+            replayed = True
         else:
-            _resume_project(conn, row, actor_id)
-        updated = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-        return project_meta_from_row(updated)
+            if row["project_epoch"] != expected_project_epoch:
+                raise _project_epoch_conflict()
+            if row["status"] == "completed":
+                raise HTTPException(409, "Completed projects cannot change status")
+
+            if row["status"] != body.status:
+                if body.status == "stopped":
+                    _stop_project(conn, row, actor_id, expected_project_epoch)
+                else:
+                    _resume_project(conn, row, actor_id, expected_project_epoch)
+                row = get_project_or_404(conn, project_id)
+
+            result = project_meta_from_row(row)
+            metadata = {
+                "project_epoch": row["project_epoch"],
+                "knowledge_revision": row["knowledge_revision"],
+                "planning_revision": row["planning_revision"],
+                "event_seq": row["event_seq"],
+            }
+            record_receipt(
+                conn,
+                scope_key=f"project:{project_id}",
+                project_id=project_id,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                method="PUT",
+                path=path,
+                execution_id=None,
+                status_code=200,
+                response_body=result.model_dump(mode="json"),
+                response_meta=metadata,
+                created_at=utcnow(),
+            )
+
+    response.headers["X-Rabbit-Project-Epoch"] = str(metadata["project_epoch"])
+    response.headers["X-Rabbit-Knowledge-Revision"] = str(metadata["knowledge_revision"])
+    response.headers["X-Rabbit-Planning-Revision"] = str(metadata["planning_revision"])
+    response.headers["X-Rabbit-Event-Seq"] = str(metadata["event_seq"])
+    response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
+    return result
 
 
 # ── Decide (was Reason) endpoints ──────────────────────────────────────
@@ -583,13 +668,15 @@ def complete_project(project_id: str, body: CompleteRequest):
             )
 
         if check_all_top_goals_completed(conn, project_id):
-            conn.execute(
-                "UPDATE projects SET status = 'completed', "
+            completed = conn.execute(
+                "UPDATE projects SET status = 'completed', project_epoch = project_epoch + 1, "
                 "decide_worker = NULL, decide_trigger = NULL, "
                 "decide_started_at = NULL, decide_last_heartbeat_at = NULL "
-                "WHERE id = ?",
+                "WHERE id = ? AND status = 'active'",
                 (project_id,),
             )
+            if completed.rowcount != 1:
+                raise HTTPException(409, "Project status changed concurrently")
             conn.execute(
                 "UPDATE steps SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",
                 (project_id,),
@@ -651,10 +738,13 @@ def reopen_project(project_id: str, body: ReopenRequest):
             )
 
         clear_project_decide(conn, project_id)
-        conn.execute(
-            "UPDATE projects SET status = 'active' WHERE id = ?",
+        reopened = conn.execute(
+            "UPDATE projects SET status = 'active', project_epoch = project_epoch + 1 "
+            "WHERE id = ? AND status = 'completed'",
             (project_id,),
         )
+        if reopened.rowcount != 1:
+            raise HTTPException(409, "Project status changed concurrently")
 
         updated_project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         updated_step = conn.execute(

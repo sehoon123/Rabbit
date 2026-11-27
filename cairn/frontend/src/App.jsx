@@ -55,7 +55,13 @@ import {
   X,
 } from "lucide-react";
 import { apiRequest, downloadFromApi } from "./api";
-import { prepareProjectSubmission, prepareSubmission, projectIdFromCreation } from "./projectSubmission";
+import {
+  prepareProjectStatusSubmission,
+  prepareProjectSubmission,
+  prepareSubmission,
+  projectIdFromCreation,
+  validateProjectStatusResponse,
+} from "./projectSubmission";
 import { buildFactGraph, fitFactGraph } from "./graphModel";
 import NotificationBell from "./components/notifications/NotificationBell";
 import {
@@ -1375,6 +1381,7 @@ function ProjectsPage({ runAction, setToast, confirmAction }) {
   const [searchTerm, setSearchTerm] = useState("");
   const [pageSize, setPageSize] = useState(10);
   const [page, setPage] = useState(1);
+  const pendingStatusSubmissions = useRef(new Map());
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1506,10 +1513,34 @@ function ProjectsPage({ runAction, setToast, confirmAction }) {
   };
 
   const updateStatus = async (project, status) => {
-    await runAction("项目状态已更新", () =>
-      apiRequest(`/projects/${project.id}/status`, { method: "PUT", body: { status } }),
+    const pending = prepareProjectStatusSubmission(
+      pendingStatusSubmissions.current.get(project.id),
+      project.id,
+      status,
+      project.project_epoch,
     );
-    await load();
+    pendingStatusSubmissions.current.set(project.id, pending);
+    try {
+      await runAction("项目状态已更新", async () => {
+        const result = await apiRequest(`/projects/${project.id}/status`, {
+          method: "PUT",
+          body: { status },
+          headers: {
+            "Idempotency-Key": pending.key,
+            "X-Rabbit-Expected-Project-Epoch": String(project.project_epoch),
+          },
+          receiptBacked: true,
+        });
+        return validateProjectStatusResponse(result, project.id, status, project.project_epoch);
+      });
+      pendingStatusSubmissions.current.delete(project.id);
+      await load();
+    } catch (error) {
+      if (error?.status >= 400 && error.status < 500) {
+        pendingStatusSubmissions.current.delete(project.id);
+        await load();
+      }
+    }
   };
 
   const reopenProject = (project) => {
@@ -1983,6 +2014,8 @@ function ProjectWorkspace({ projectId, runAction, setToast, confirmAction }) {
   const [tab, setTab] = useState("details");
   const [modal, setModal] = useState(null);
   const [layout, setLayout] = useState("dagre_tb");
+  const [statusUncertain, setStatusUncertain] = useState(false);
+  const pendingStatusSubmission = useRef(null);
 
   const load = useCallback(async () => {
     try {
@@ -2009,10 +2042,10 @@ function ProjectWorkspace({ projectId, runAction, setToast, confirmAction }) {
   }, [load]);
 
   useEffect(() => {
-    if (detail?.project?.status !== "active") return undefined;
+    if (detail?.project?.status !== "active" || statusUncertain) return undefined;
     const timer = window.setInterval(load, 5000);
     return () => window.clearInterval(timer);
-  }, [detail?.project?.status, load]);
+  }, [detail?.project?.status, load, statusUncertain]);
 
   const project = detail?.project;
   const facts = detail?.facts || [];
@@ -2037,10 +2070,39 @@ function ProjectWorkspace({ projectId, runAction, setToast, confirmAction }) {
   };
 
   const updateStatus = async (status) => {
-    await runAction("项目状态已更新", () =>
-      apiRequest(`/projects/${project.id}/status`, { method: "PUT", body: { status } }),
+    const expectedEpoch = project.project_epoch;
+    const pending = prepareProjectStatusSubmission(
+      pendingStatusSubmission.current,
+      project.id,
+      status,
+      expectedEpoch,
     );
-    await load();
+    pendingStatusSubmission.current = pending;
+    try {
+      await runAction("项目状态已更新", async () => {
+        const result = await apiRequest(`/projects/${project.id}/status`, {
+          method: "PUT",
+          body: { status },
+          headers: {
+            "Idempotency-Key": pending.key,
+            "X-Rabbit-Expected-Project-Epoch": String(expectedEpoch),
+          },
+          receiptBacked: true,
+        });
+        return validateProjectStatusResponse(result, project.id, status, expectedEpoch);
+      });
+      pendingStatusSubmission.current = null;
+      setStatusUncertain(false);
+      await load();
+    } catch (error) {
+      if (error?.status >= 400 && error.status < 500) {
+        pendingStatusSubmission.current = null;
+        setStatusUncertain(false);
+        await load();
+      } else {
+        setStatusUncertain(true);
+      }
+    }
   };
 
   const deleteProject = async () => {

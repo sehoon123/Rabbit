@@ -49,6 +49,19 @@ def _step(project_id: str, description: str = "inspect") -> str:
     return step_id
 
 
+def _status(
+    client: TestClient, project_id: str, status: str, key: str, epoch: int
+):
+    return client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": key,
+            "X-Rabbit-Expected-Project-Epoch": str(epoch),
+        },
+        json={"status": status},
+    )
+
+
 def _claim(client: TestClient, project_id: str, step_id: str, key: str):
     response = client.post(
         f"/projects/{project_id}/steps/{step_id}/claim",
@@ -205,7 +218,7 @@ def test_stop_fences_matching_pointer_after_display_worker_is_cleared(
             (project_id, step_id),
         )
 
-    response = client.put(f"/projects/{project_id}/status", json={"status": "stopped"})
+    response = _status(client, project_id, "stopped", "stop-cleared-worker-status", 0)
 
     assert response.status_code == 200
     with db.get_conn() as conn:
@@ -374,8 +387,8 @@ def test_stop_fences_active_execution_and_is_idempotent(client: TestClient) -> N
     claim = _claim(client, project_id, step_id, "stop-claim")
     execution_id = claim.headers["X-Rabbit-Execution-Id"]
 
-    stopped = client.put(f"/projects/{project_id}/status", json={"status": "stopped"})
-    repeated = client.put(f"/projects/{project_id}/status", json={"status": "stopped"})
+    stopped = _status(client, project_id, "stopped", "stop-project-status", 0)
+    repeated = _status(client, project_id, "stopped", "stop-project-status", 0)
     assert stopped.status_code == repeated.status_code == 200
 
     with db.get_conn() as conn:
@@ -409,9 +422,7 @@ def test_stop_fences_active_execution_and_is_idempotent(client: TestClient) -> N
         (2, "execution.cancelled"),
         (3, "project.stopped"),
     ]
-    assert client.put(
-        f"/projects/{project_id}/status", json={"status": "active"}
-    ).status_code == 409
+    assert _status(client, project_id, "active", "stop-project-resume", 1).status_code == 409
 
 
 def test_stop_preserves_succeeded_fact_and_finding_and_dirty_resume_rejects(
@@ -440,12 +451,8 @@ def test_stop_preserves_succeeded_fact_and_finding_and_dirty_resume_rejects(
             [tuple(row) for row in conn.execute("SELECT id, title FROM findings ORDER BY id")],
         )
 
-    assert client.put(
-        f"/projects/{project_id}/status", json={"status": "stopped"}
-    ).status_code == 200
-    assert client.put(
-        f"/projects/{project_id}/status", json={"status": "active"}
-    ).status_code == 409
+    assert _status(client, project_id, "stopped", "succeeded-stop-status", 0).status_code == 200
+    assert _status(client, project_id, "active", "succeeded-resume-status", 1).status_code == 409
 
     with db.get_conn() as conn:
         after = (
@@ -462,18 +469,10 @@ def test_stop_preserves_succeeded_fact_and_finding_and_dirty_resume_rejects(
 def test_clean_stop_resume_increments_epoch_once_per_transition(client: TestClient) -> None:
     project_id = _project(client, "clean-resume-project")
 
-    assert client.put(
-        f"/projects/{project_id}/status", json={"status": "stopped"}
-    ).status_code == 200
-    assert client.put(
-        f"/projects/{project_id}/status", json={"status": "stopped"}
-    ).status_code == 200
-    assert client.put(
-        f"/projects/{project_id}/status", json={"status": "active"}
-    ).status_code == 200
-    assert client.put(
-        f"/projects/{project_id}/status", json={"status": "active"}
-    ).status_code == 200
+    assert _status(client, project_id, "stopped", "clean-stop", 0).status_code == 200
+    assert _status(client, project_id, "stopped", "clean-stop", 0).status_code == 200
+    assert _status(client, project_id, "active", "clean-resume", 1).status_code == 200
+    assert _status(client, project_id, "active", "clean-resume", 1).status_code == 200
 
     with db.get_conn() as conn:
         project = conn.execute(
@@ -497,8 +496,8 @@ def test_resume_rejects_each_dirty_lifecycle_state(
 ) -> None:
     project_id = _project(client, f"dirty-resume-{dirty_kind}")
     step_id = _step(project_id)
-    assert client.put(
-        f"/projects/{project_id}/status", json={"status": "stopped"}
+    assert _status(
+        client, project_id, "stopped", f"dirty-stop-{dirty_kind}", 0
     ).status_code == 200
 
     with db.get_conn() as conn:
@@ -525,7 +524,7 @@ def test_resume_rejects_each_dirty_lifecycle_state(
                 ),
             )
 
-    response = client.put(f"/projects/{project_id}/status", json={"status": "active"})
+    response = _status(client, project_id, "active", f"dirty-resume-{dirty_kind}", 1)
     assert response.status_code == 409
     with db.get_conn() as conn:
         project = conn.execute(
@@ -585,7 +584,7 @@ def test_stop_rolls_back_epoch_execution_step_and_events_on_failure(
 
     monkeypatch.setattr(projects, "clear_project_decide", fail_clear)
     with pytest.raises(RuntimeError, match="injected stop failure"):
-        client.put(f"/projects/{project_id}/status", json={"status": "stopped"})
+        _status(client, project_id, "stopped", "stop-rollback-status", 0)
 
     with db.get_conn() as conn:
         project = conn.execute(

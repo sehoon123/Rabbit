@@ -53,6 +53,24 @@ def test_rfc8785_fixture_matches_shared_utf8_and_digest() -> None:
     assert canonical_request_hash(**case["input"]) == case["expected_sha256"]
 
 
+def test_status_hash_includes_expected_project_epoch_without_changing_existing_envelope() -> None:
+    inputs = {
+        "method": "PUT",
+        "path": "/projects/proj_001/status",
+        "body": {"status": "stopped"},
+        "identity": None,
+        "expected_planning_revision": None,
+    }
+
+    epoch_zero = canonical_request_hash(**inputs, expected_project_epoch=0)
+    epoch_one = canonical_request_hash(**inputs, expected_project_epoch=1)
+
+    assert epoch_zero != epoch_one
+    assert canonical_request_hash(**inputs) == hashlib.sha256(
+        canonical_json_bytes(inputs)
+    ).hexdigest()
+
+
 def test_rfc8785_rejects_non_interoperable_integer() -> None:
     with pytest.raises(rfc8785.IntegerDomainError):
         canonical_json_bytes({"value": 2**53})

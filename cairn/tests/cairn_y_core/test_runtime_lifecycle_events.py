@@ -53,6 +53,19 @@ def _step(project_id: str, description: str = "inspect") -> str:
     return step_id
 
 
+def _status(
+    client: TestClient, project_id: str, status: str, key: str, epoch: int
+):
+    return client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": key,
+            "X-Rabbit-Expected-Project-Epoch": str(epoch),
+        },
+        json={"status": status},
+    )
+
+
 def _claim(client: TestClient, project_id: str, step_id: str, key: str):
     response = client.post(
         f"/projects/{project_id}/steps/{step_id}/claim",
@@ -282,7 +295,7 @@ def test_historical_event_accepts_stale_current_project_epoch_only_for_stored_tu
     step_id = _step(project_id)
     claim = _claim(client, project_id, step_id, "historical-claim")
     _conclude(client, project_id, step_id, claim, "historical-conclude")
-    assert client.put(f"/projects/{project_id}/status", json={"status": "stopped"}).status_code == 200
+    assert _status(client, project_id, "stopped", "historical-stop", 0).status_code == 200
 
     accepted = client.post(
         _path(project_id, claim),
@@ -558,15 +571,15 @@ def test_succeeded_cleanup_makes_stopped_project_eligible_for_clean_resume(
     step_id = _step(project_id)
     claim = _claim(client, project_id, step_id, "clean-resume-claim")
     _conclude(client, project_id, step_id, claim, "clean-resume-conclude")
-    assert client.put(f"/projects/{project_id}/status", json={"status": "stopped"}).status_code == 200
-    assert client.put(f"/projects/{project_id}/status", json={"status": "active"}).status_code == 409
+    assert _status(client, project_id, "stopped", "clean-resume-stop", 0).status_code == 200
+    assert _status(client, project_id, "active", "clean-resume-before-cleanup", 1).status_code == 409
 
     cleanup = client.post(
         _path(project_id, claim),
         headers=_identity(claim, "clean-resume-cleanup"),
         json=_cleanup(1),
     )
-    resumed = client.put(f"/projects/{project_id}/status", json={"status": "active"})
+    resumed = _status(client, project_id, "active", "clean-resume-after-cleanup", 1)
     assert cleanup.status_code == 200, cleanup.text
     assert resumed.status_code == 200, resumed.text
 
@@ -585,14 +598,14 @@ def test_cancelled_cleanup_does_not_clear_quarantine_or_allow_resume_or_reclaim(
     step_id = _step(project_id)
     claim = _claim(client, project_id, step_id, "quarantined-cleanup-claim")
     _release(client, project_id, step_id, claim, "quarantined-release")
-    assert client.put(f"/projects/{project_id}/status", json={"status": "stopped"}).status_code == 200
+    assert _status(client, project_id, "stopped", "quarantined-stop", 0).status_code == 200
 
     cleanup = client.post(
         _path(project_id, claim),
         headers=_identity(claim, "quarantined-cleanup"),
         json=_cleanup(1),
     )
-    resume = client.put(f"/projects/{project_id}/status", json={"status": "active"})
+    resume = _status(client, project_id, "active", "quarantined-resume", 1)
     reclaim = client.post(
         f"/projects/{project_id}/steps/{step_id}/claim",
         headers={"Idempotency-Key": "quarantined-reclaim"},

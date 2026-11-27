@@ -940,7 +940,12 @@ def test_scheduler_recovers_concluded_inactive_runtime_event_without_worker(
     occupied_project_id = occupied.json()["project"]["id"]
     loop.runtime_project_ids = {occupied_project_id}
     assert http_client.put(
-        f"/projects/{project_id}/status", json={"status": "stopped"}
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": "mock-end-to-end-stop",
+            "X-Rabbit-Expected-Project-Epoch": "0",
+        },
+        json={"status": "stopped"},
     ).status_code == 200
     summaries = client.list_projects()
     event_summary = next(summary for summary in summaries if summary.id == project_id)
