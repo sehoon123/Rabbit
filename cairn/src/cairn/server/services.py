@@ -390,22 +390,101 @@ clear_project_reason = clear_project_decide
 # ── Worker lease expiry ────────────────────────────────────────────────
 
 def expire_workers(conn: sqlite3.Connection, project_id: str | None = None) -> None:
-    timeout = get_step_timeout(conn)
+    """Fence elapsed strict executions, then clean up pointer-free legacy workers."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     now = utcnow()
-    query = """
+    strict_query = """
+        SELECT e.execution_id, e.project_id, e.step_id, e.worker, e.generation
+        FROM executions e
+        JOIN projects p ON p.id = e.project_id
+        WHERE p.protocol_mode = 'strict_v1'
+          AND e.kind = 'execute'
+          AND e.status IN ('claimed', 'running')
+          AND e.revoked_at IS NULL
+          AND e.lease_expires_at IS NOT NULL
+          AND e.lease_expires_at <= ?
+        ORDER BY e.project_id, e.rowid
+    """
+    strict_params: tuple = (now,)
+    if project_id is not None:
+        strict_query = strict_query.replace(
+            "WHERE ", "WHERE e.project_id = ? AND ", 1
+        )
+        strict_params = (project_id, now)
+
+    for execution in conn.execute(strict_query, strict_params).fetchall():
+        expired = conn.execute(
+            "UPDATE executions SET status = 'expired', finished_at = ?, revoked_at = ?, "
+            "reason = 'lease_expired' WHERE execution_id = ? AND project_id = ? "
+            "AND kind = 'execute' AND status IN ('claimed', 'running') "
+            "AND revoked_at IS NULL AND lease_expires_at IS NOT NULL "
+            "AND lease_expires_at <= ?",
+            (
+                now,
+                now,
+                execution["execution_id"],
+                execution["project_id"],
+                now,
+            ),
+        )
+        if expired.rowcount != 1:
+            continue
+        conn.execute(
+            "UPDATE steps SET generation = generation + 1, active_execution_id = NULL, "
+            "worker = NULL, last_heartbeat_at = NULL, reconciliation_required = 1 "
+            "WHERE id = ? AND project_id = ? AND generation = ? "
+            "AND active_execution_id = ? AND worker = ?",
+            (
+                execution["step_id"],
+                execution["project_id"],
+                execution["generation"],
+                execution["execution_id"],
+                execution["worker"],
+            ),
+        )
+        conn.execute(
+            "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ?",
+            (execution["project_id"],),
+        )
+        event_seq = conn.execute(
+            "SELECT event_seq FROM projects WHERE id = ?",
+            (execution["project_id"],),
+        ).fetchone()["event_seq"]
+        conn.execute(
+            "INSERT INTO events "
+            "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+            "VALUES (?, ?, 'execution.expired', ?, 'system:lease-expiry', ?, ?)",
+            (
+                execution["project_id"],
+                event_seq,
+                execution["execution_id"],
+                now,
+                json.dumps(
+                    {"step_id": execution["step_id"], "reason": "lease_expired"},
+                    separators=(",", ":"),
+                ),
+            ),
+        )
+
+    # Compatibility only: timestamps may clear a worker that has no strict execution pointer.
+    timeout = get_step_timeout(conn)
+    legacy_query = """
         UPDATE steps
-        SET worker = NULL
-        WHERE to_fact_id IS NULL
+        SET worker = NULL,
+            last_heartbeat_at = NULL
+        WHERE active_execution_id IS NULL
+          AND to_fact_id IS NULL
           AND abandoned = 0
           AND worker IS NOT NULL
           AND last_heartbeat_at IS NOT NULL
           AND (julianday(?) - julianday(last_heartbeat_at)) * 86400 > ?
     """
-    params: tuple = (now, timeout)
+    legacy_params: tuple = (now, timeout)
     if project_id is not None:
-        query = query.replace("WHERE ", "WHERE project_id = ? AND ", 1)
-        params = (project_id, now, timeout)
-    conn.execute(query, params)
+        legacy_query = legacy_query.replace("WHERE ", "WHERE project_id = ? AND ", 1)
+        legacy_params = (project_id, now, timeout)
+    conn.execute(legacy_query, legacy_params)
 
 
 def expire_decide_leases(conn: sqlite3.Connection, project_id: str | None = None) -> None:

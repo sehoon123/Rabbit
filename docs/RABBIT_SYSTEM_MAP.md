@@ -61,7 +61,7 @@ Server 保存持久化业务状态；Dispatcher 的 Future、检查点、Worker 
 
 核心表是 `projects / facts / goals / steps / step_sources / goal_sources / findings / hints`。产品和认证表也位于同一个 SQLite 数据库，包括用户、会话、漏洞投影、模板、报告附件、审计记录和通知。
 
-`db.get_conn()` 使用 WAL、启用外键，并在成功时提交、异常时回滚。strict Step conclude 使用当前 execution tuple 作 fence，在一个事务中创建带 Step/execution 来源与时间戳的 Fact、结束 Step/execution、创建可选 candidate Finding 并同步漏洞投影，同时写入 revisions、event 和 receipt。
+`db.get_conn()` 使用 WAL、启用外键，并在成功时提交、异常时回滚。strict Step conclude 使用当前 execution tuple 作 fence，在一个事务中创建带 Step/execution 来源与时间戳的 Fact、结束 Step/execution、创建可选 candidate Finding 并同步漏洞投影，同时写入 revisions、event 和 receipt。Execute 超时以 `executions.lease_expires_at` 为权威，过期和 Project stop 会撤销旧 tuple、递增匹配 Step generation 并要求 reconciliation；只有没有活动、uncertain、待 reconciliation 或待 cleanup execution 的 stopped Project 才能递增 epoch 并恢复。
 
 新 strict conclude Fact 包含明确的 kind、创建时间和 producer provenance；迁移前的 Fact 这些字段可为空。Goal 已从旧版特殊 Fact 中分离出来。
 

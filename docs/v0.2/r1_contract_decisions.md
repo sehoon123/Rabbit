@@ -45,7 +45,9 @@ Step release와 `/intents/{id}/release` alias는 host actor, idempotency key와 
 
 Step conclude와 `/intents/{id}/conclude` alias는 하나의 공통 transition을 사용하며 host actor, idempotency key, full execution tuple과 만료되지 않은 현재 lease를 요구한다. Fact provenance, 선택적 candidate Finding과 기존 취약점 projection, Step·execution 종료, K/P/E 증가, `step.finished` event와 receipt는 하나의 `BEGIN IMMEDIATE` transaction에서 commit한다. 성공 뒤 응답이 유실되면 현재 authenticated owner만 동일 execution·body·key로 원래 receipt를 복구할 수 있고, 새 key나 stale identity는 successor 정보를 노출하지 않는 409를 받는다. Dispatcher는 action 전 durable `commit_key`를 checkpoint하고 불확실한 conclude를 release하지 않으며 동일 command만 replay한다. Transport, malformed success와 5xx는 `commit_pending`으로 같은 key recovery를 계속하고, definitive 4xx는 즉시 `needs_attention`으로 격리한다.
 
-Claim·heartbeat·release·conclude fencing은 연결됐지만 `cleanup_confirmed=0`을 유지한다. trusted reconciliation과 cleanup 확인, stop·expiry·reclaim lifecycle, Decide identity는 여전히 blocker이며 live Fact/finish 분리는 포함하지 않았다. 따라서 parent promotion이나 PR-05/R1 전체 완료를 주장하지 않는다.
+Claim·heartbeat·release·conclude fencing에 더해 strict Execute expiry와 Project stop/resume epoch fence를 연결했다. Expiry는 authoritative `executions.lease_expires_at`만 사용해 active execution을 원자적으로 `expired` 처리하고, 정확히 일치하는 Step tuple만 generation 증가·reconciliation 격리하며 execution별 bounded event를 남긴다. Project stop은 한 transaction에서 epoch를 증가시키고 active execution을 revoke/cancel한 뒤 matching Step을 격리하며, clean resume만 epoch를 다시 증가시킨다. 늦은 tuple은 409로 거절되고 자동 reclaim은 하지 않는다.
+
+`cleanup_confirmed=0`은 그대로 유지하며 process cleanup을 주장하지 않는다. trusted reconciliation/cleanup 확인과 자동 reclaim, Decide execution identity, live Fact/finish 분리는 여전히 blocker다. Operator status endpoint도 아직 receipt-backed가 아니므로 unreadable success의 안전한 command replay를 제공하지 않는다. 따라서 parent promotion이나 PR-05/R1 전체 완료를 주장하지 않는다.
 
 ## receipt 기반 결정
 

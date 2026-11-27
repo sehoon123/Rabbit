@@ -1,3 +1,5 @@
+import json
+import sqlite3
 from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
@@ -280,9 +282,164 @@ def update_project_title(project_id: str, body: UpdateProjectTitleRequest):
         return project_meta_from_row(updated)
 
 
+def _record_lifecycle_event(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    event_type: str,
+    execution_id: str | None,
+    actor_id: str,
+    created_at: str,
+    payload: dict[str, str],
+) -> None:
+    conn.execute(
+        "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ?",
+        (project_id,),
+    )
+    event_seq = conn.execute(
+        "SELECT event_seq FROM projects WHERE id = ?", (project_id,)
+    ).fetchone()["event_seq"]
+    conn.execute(
+        "INSERT INTO events "
+        "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            project_id,
+            event_seq,
+            event_type,
+            execution_id,
+            actor_id,
+            created_at,
+            json.dumps(payload, separators=(",", ":")),
+        ),
+    )
+
+
+def _stop_project(
+    conn: sqlite3.Connection, row: sqlite3.Row, actor_id: str
+) -> None:
+    project_id = row["id"]
+    now = utcnow()
+    transitioned = conn.execute(
+        "UPDATE projects SET project_epoch = project_epoch + 1 "
+        "WHERE id = ? AND protocol_mode = 'strict_v1' AND status = 'active'",
+        (project_id,),
+    )
+    if transitioned.rowcount != 1:
+        raise HTTPException(409, "Project status changed concurrently")
+
+    executions = conn.execute(
+        "SELECT execution_id, kind, step_id, worker, generation FROM executions "
+        "WHERE project_id = ? AND status IN ('claimed', 'running') ORDER BY rowid",
+        (project_id,),
+    ).fetchall()
+    for execution in executions:
+        cancelled = conn.execute(
+            "UPDATE executions SET status = 'cancelled', finished_at = ?, revoked_at = ?, "
+            "reason = 'project_stopped' WHERE execution_id = ? AND project_id = ? "
+            "AND status IN ('claimed', 'running')",
+            (now, now, execution["execution_id"], project_id),
+        )
+        if cancelled.rowcount != 1:
+            continue
+        if execution["kind"] == "execute":
+            conn.execute(
+                "UPDATE steps SET generation = generation + 1, active_execution_id = NULL, "
+                "worker = NULL, last_heartbeat_at = NULL, reconciliation_required = 1 "
+                "WHERE id = ? AND project_id = ? AND generation = ? "
+                "AND active_execution_id = ? AND worker = ?",
+                (
+                    execution["step_id"],
+                    project_id,
+                    execution["generation"],
+                    execution["execution_id"],
+                    execution["worker"],
+                ),
+            )
+        _record_lifecycle_event(
+            conn,
+            project_id=project_id,
+            event_type="execution.cancelled",
+            execution_id=execution["execution_id"],
+            actor_id=actor_id,
+            created_at=now,
+            payload={
+                "reason": "project_stopped",
+                **({"step_id": execution["step_id"]} if execution["step_id"] else {}),
+            },
+        )
+
+    # Compatibility only: old display claims have no execution tuple to fence.
+    conn.execute(
+        "UPDATE steps SET worker = NULL, last_heartbeat_at = NULL "
+        "WHERE project_id = ? AND active_execution_id IS NULL "
+        "AND to_fact_id IS NULL AND concluded_at IS NULL",
+        (project_id,),
+    )
+    clear_project_decide(conn, project_id)
+    _record_lifecycle_event(
+        conn,
+        project_id=project_id,
+        event_type="project.stopped",
+        execution_id=None,
+        actor_id=actor_id,
+        created_at=now,
+        payload={"previous_status": "active"},
+    )
+    stopped = conn.execute(
+        "UPDATE projects SET status = 'stopped' WHERE id = ? AND status = 'active'",
+        (project_id,),
+    )
+    if stopped.rowcount != 1:
+        raise HTTPException(409, "Project status changed concurrently")
+
+
+def _resume_project(
+    conn: sqlite3.Connection, row: sqlite3.Row, actor_id: str
+) -> None:
+    project_id = row["id"]
+    dirty = conn.execute(
+        "SELECT "
+        "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
+        "       AND status IN ('claimed', 'running')) AS active_execution, "
+        "EXISTS(SELECT 1 FROM steps WHERE project_id = ? "
+        "       AND reconciliation_required = 1) AS reconciliation_required, "
+        "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
+        "       AND status = 'uncertain') AS uncertain_execution, "
+        "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
+        "       AND status NOT IN ('claimed', 'running') AND cleanup_confirmed = 0) "
+        "       AS cleanup_required",
+        (project_id, project_id, project_id, project_id),
+    ).fetchone()
+    if any(dirty):
+        raise HTTPException(409, "Project requires cleanup or reconciliation before resume")
+
+    now = utcnow()
+    resumed = conn.execute(
+        "UPDATE projects SET project_epoch = project_epoch + 1, status = 'active' "
+        "WHERE id = ? AND protocol_mode = 'strict_v1' AND status = 'stopped'",
+        (project_id,),
+    )
+    if resumed.rowcount != 1:
+        raise HTTPException(409, "Project status changed concurrently")
+    _record_lifecycle_event(
+        conn,
+        project_id=project_id,
+        event_type="project.resumed",
+        execution_id=None,
+        actor_id=actor_id,
+        created_at=now,
+        payload={"previous_status": "stopped"},
+    )
+
+
 @router.put("/projects/{project_id}/status", response_model=ProjectMeta)
-def update_project_status(project_id: str, body: UpdateProjectStatusRequest):
+def update_project_status(
+    project_id: str, body: UpdateProjectStatusRequest, request: Request
+):
+    actor_id = getattr(request.state, "actor_id", None) or "system:project-status"
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         expire_decide_leases(conn, project_id)
         row = get_project_or_404(conn, project_id)
         current_status = row["status"]
@@ -292,16 +449,10 @@ def update_project_status(project_id: str, body: UpdateProjectStatusRequest):
         if current_status == "completed":
             raise HTTPException(409, "Completed projects cannot change status")
 
-        conn.execute(
-            "UPDATE projects SET status = ? WHERE id = ?",
-            (body.status, project_id),
-        )
         if body.status == "stopped":
-            conn.execute(
-                "UPDATE steps SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",
-                (project_id,),
-            )
-            clear_project_decide(conn, project_id)
+            _stop_project(conn, row, actor_id)
+        else:
+            _resume_project(conn, row, actor_id)
         updated = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         return project_meta_from_row(updated)
 

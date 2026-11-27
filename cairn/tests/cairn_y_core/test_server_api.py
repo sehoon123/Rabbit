@@ -493,23 +493,27 @@ def test_settings_and_export_are_backed_by_the_same_database(client: TestClient)
     assert "finish" in export.text
 
 
-def test_expired_step_and_decide_leases_can_be_reclaimed(client: TestClient) -> None:
+def test_expired_pointer_free_worker_and_decide_leases_are_cleaned_up(client: TestClient) -> None:
     project_id = _create_project(client)
-    client.post(
+    step = client.post(
         f"/projects/{project_id}/steps",
         json={"from": ["origin"], "description": "work", "creator": "worker-a", "worker": "worker-a"},
-    )
+    ).json()
     client.post(
         f"/projects/{project_id}/decide/claim",
         json={"worker": "worker-b", "trigger": "initial"},
     )
-
-    import time
-    time.sleep(6.0)
-    settings = client.get("/settings").json()
-    settings.update({"step_timeout": 5, "decide_timeout": 5})
-    response = client.put("/settings", json=settings)
-    assert response.status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET last_heartbeat_at = '2000-01-01T00:00:00Z' "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, step["id"]),
+        )
+        conn.execute(
+            "UPDATE projects SET decide_last_heartbeat_at = '2000-01-01T00:00:00Z' "
+            "WHERE id = ?",
+            (project_id,),
+        )
 
     detail = client.get(f"/projects/{project_id}").json()
     assert detail["steps"][0]["worker"] is None
