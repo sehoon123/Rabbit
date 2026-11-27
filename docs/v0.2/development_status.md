@@ -8,7 +8,7 @@ R0 branch: `dot/r0-v02` at `3a8cd27`
 
 Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
 
-Current automation priority: re-review S1/PR-03 Unit B atomic PlanDelta and consumed-K/E implementation on the accepted retained planning-writer P/E and relevant-event prerequisite. GPT-6.2 Unit B findings are fixed without schema or Dispatcher changes; re-review remains pending. Unit A's final acceptance also remains pending. S0 remains WIP and does not establish a performance gain.
+Current automation priority: implement S1/PR-03 Unit C Dispatcher claim → stored snapshot → one atomic PlanDelta apply on the GPT-6.2 accepted-with-notes Unit B and accepted planning-revision prerequisite. Unit A's final acceptance remains pending, but its review findings are fixed. S0 remains WIP and does not establish a performance gain.
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -29,7 +29,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | Automation / S0 | `implemented; WIP; review_findings_fixed` | caller-first architecture와 test-only offline scripted accepted/rejected oracle sample | final review pending; performance gain을 주장하지 않음 |
 | R0 / PR-01 | `complete` | source pin, 환경·lock hash, B0/B1/B2 baseline, frontend build, synthetic Finding projection fixture | Windows와 live gate는 R2/R3/R5에서 수행 |
 | R1 / PR-02 | `in_progress` | versioned additive migration, schema checksum, explicit migration, legacy 격리, receipts/events/artifacts storage, RFC 8785 hash, Project 생성 receipt, Hint K/event/receipt, bounded Project status receipt/CAS | 나머지 operator mutation receipt/revision, Artifact API |
-| R1 / PR-03 | `in_progress; Unit A review_findings_fixed; prerequisite_accepted; Unit B review_findings_fixed_rereview_pending` | internal-host Decision claim/snapshot/heartbeat/release/apply, deterministic immutable RFC 8785 ProjectDetail bytes/hash, receipt/event replay validation, completion revocation, execution identity fence, retained planning-writer P/E와 accepted relevant-event summary policy, atomic bounded PlanDelta와 input-only K/E acknowledgement | Unit A final acceptance; Unit B independent review; Unit C Dispatcher 전환 |
+| R1 / PR-03 | `in_progress; Unit A review_findings_fixed; prerequisite_accepted; Unit B accepted_with_notes` | internal-host Decision claim/snapshot/heartbeat/release/apply, deterministic immutable RFC 8785 ProjectDetail bytes/hash, receipt/event replay validation, completion revocation, execution identity fence, retained planning-writer P/E와 accepted relevant-event summary policy, atomic bounded PlanDelta와 input-only K/E acknowledgement | Unit A final acceptance; Unit B independent review; Unit C Dispatcher 전환 |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
 | R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; receipt-backed stop/resume project-epoch CAS; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 worker-independent event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
 | R2 / PR-06 | `in_progress` | POSIX LocalProcess의 communicate 단일 signalling/reap owner, 비동기 cancel/kill request, clean EOF 관측, bounded TERM→KILL, container exec/stream 보수적 관측; Execute control outcome의 `runtime_terminal` 제출 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, `cleanup_confirmed` producer |
@@ -52,7 +52,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 - transaction/frontier: all Step/Goal/relation/counter writes are direct in one `BEGIN IMMEDIATE`; no operator router is called. Mutations/completion advance P exactly once, while `work_remains` and typed terminal limitation leave P unchanged. Quarantined Steps never count as useful frontier; an active non-quarantined claimed/running Step still counts under the retained contract. Completion emits `decision.continue_required` when active Goals remain without a non-quarantined frontier.
 - terminal/replay: accepted apply predicts/asserts terminal event sequence(s), builds the final PlanCommit before event insertion, terminalizes the exact Decision, clears only the exact display generation, and atomically stores the receipt. The at-most-16-KiB terminal event independently commits canonical request hash, submission-key SHA-256, full PlanCommit response SHA-256, identity/basis/result kind, and digest-only bounded created-map samples with exact counts. Replay exact-type-validates metadata/body/event before comparisons or headers, verifies those commitments, and returns historical ProjectMeta without comparing it to live rename/reopen/successor state. Receipt copy, coherent body/meta corruption, unsampled-map corruption and bool/int tricks fail closed with 409.
 - consumed limitation choice: typed `terminal_limitation` is an accepted review of stored input, acknowledges its K/E, returns incomplete and does not advance P. It is not scheduling-relevant; Unit C must backoff rather than spin on the same basis. `decision.applied`/`decision.incomplete` alone likewise do not set pending.
-- scope/status: DDL/schema/checksum, Dispatcher, live Fact, SDK, context/resources, security, cleanup and migration are unchanged. GPT-6.2 Unit B findings are fixed and re-review is pending; focused/local test evidence is exact but no performance or final acceptance claim is made.
+- scope/status: DDL/schema/checksum, Dispatcher, live Fact, SDK, context/resources, security, cleanup and migration are unchanged. GPT-6.2 Sol Unit B rereview는 `accepted with notes`; apply identity headers의 parser/storage 범위는 signed-64-bit지만 canonical request envelope의 유효 범위는 I-JSON safe integer이며 초과 시 422다. 성능 향상은 주장하지 않는다.
 
 ### S1/PR-03 planning revision / relevant-event prerequisite
 
@@ -125,7 +125,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 다음 작업 순서
 
-1. Implemented Unit B atomic PlanDelta, consumed-K/E acknowledgement와 typed incomplete/no-op 결과를 independent review한다. Unit A review findings는 보정했지만 final accepted release를 주장하지 않는다.
+1. Unit C에서 Dispatcher를 automated Decision claim, stored snapshot, one atomic PlanDelta apply와 durable same-key recovery로 전환한다. `decision_event_pending`을 사용하고 terminal limitation은 backoff한다. Unit A final accepted release는 별도 pending이다.
 2. Review acceptance 뒤 Unit C에서만 Dispatcher를 stored snapshot/atomic apply path로 전환한다. 현재 CLI/full graph를 유지하고 raw E inequality를 eligibility로 사용하지 않으며 terminal limitation은 backoff한다.
 3. Unit C 전환 전에는 기존 Dispatcher를 변경하지 않는다.
 4. S2에서 SDK보다 먼저 controlled managed-CLI live Fact와 terminal Fact reference-or-create invariant를 구현한다. 이후 resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
@@ -167,7 +167,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 ## 실행하지 않은 검증
 
 - `not_run`: S1/PR-03 Unit A 마지막 historical status/release-lease binding 보정 뒤 final acceptance review; findings fixed 상태는 accepted release가 아님
-- `not_run`: Unit B post-fix independent re-review/acceptance와 Unit C Dispatcher 전환; Unit B GPT-6.2 findings는 fixed/re-review pending이고 retained planning-writer P/E와 relevant-event prerequisite는 implemented/accepted
+- `not_run`: Unit C Dispatcher 전환; Unit B atomic PlanDelta는 GPT-6.2 `accepted with notes`, retained planning-writer P/E와 relevant-event prerequisite는 `accepted`
 - `not_run`: Unit A actual provider/network/target, live Fact, SDK, cleanup/migration 변경과 performance comparison; 성능 향상을 주장하지 않음
 - `not_run`: automation architecture/S0 final acceptance review; findings는 수정·로컬 검증했지만 accepted release를 주장하지 않음
 - `not_run`: S0의 실제 model/provider/network/target 실행, CTF solve-rate, 반복 분포, production latency/performance 비교; mock 두 sample로 성능 향상을 주장하지 않음
