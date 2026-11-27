@@ -1,6 +1,6 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T11:56:35Z
+마지막 갱신: 2026-11-27T11:59:18Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
@@ -44,7 +44,7 @@ Promotion을 막는 현재 항목은 실제 supervisor 관측을 만드는 runti
 | `bb8c9aa`, `faeeb0e`, `efc98b1` | Heartbeat/release fence와 durable claim recovery | full 418 pass/1 known fail, Compose config pass | GPT-6.1 Sol: accepted after persistence/rejection fixes |
 | `79b8d4d`, `1621eae` | Conclude atomic commit과 durable commit recovery | full 436 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `e64c26f`, `7b912a5` | Lease expiry와 Project stop/resume epoch fence | lifecycle 15 pass, full 451 pass/1 known fail | GPT-6.1 Sol: accepted |
-| `70d0d9e`, `0924441` | host-only runtime lifecycle event receipt, monotonic runtime sequence, cleanup false→true와 resume/quarantine 경계, cleanup constant exact-type 검증 | lifecycle/event/server focused 66 pass; type regression 12 pass; offline full 463 pass/1 known fail | GPT-6.1 Sol: 기반 승인, cleanup Literal P1 수정 `0924441` 재리뷰 pending |
+| `70d0d9e`, `0924441`, `b86807b` | host-only runtime lifecycle event receipt, monotonic runtime sequence, cleanup false→true와 resume/quarantine 경계, cleanup constant exact-type 검증 | lifecycle/event/server focused 66 pass; type regression 12 pass; offline full 463 pass/1 known fail | GPT-6.1 Sol: accepted |
 
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
 
@@ -70,14 +70,13 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 - Cleanup exact-type regression: `12 passed`
 - Network-denied backend full suite after `0924441`: `463 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
 - Import/compile check: `passed`
-- Independent review: `70d0d9e` reviewed, P1 fix `0924441` re-review `pending`
+- Independent review: `70d0d9e` + `0924441` GPT-6.1 Sol `accepted`
 - Source worktree: code fix commit 후 clean, 이 status-sync 문서만 갱신
 
 ## 실행하지 않은 검증
 
 - `not_run`: 실제 process supervisor가 생성한 `runtime_terminal`/`cleanup_confirmed`
 - `not_run`: runtime supervisor/client integration (이번 단위는 host endpoint만 구현)
-- `not_run`: cleanup exact-type fix `0924441` 독립 재리뷰 (`pending`)
 - `not_run`: Windows native process tree cleanup
 - `not_run`: 실제 Pi/Daybreak 또는 다른 provider
 - `not_run`: 실제 TSecBench 평가
