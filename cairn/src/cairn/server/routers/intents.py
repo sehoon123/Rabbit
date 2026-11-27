@@ -17,6 +17,8 @@ from cairn.server.models import (
 from cairn.server.services import (
     check_project_active,
     next_step_id,
+    record_planning_change,
+    require_authenticated_actor,
     utcnow,
     validate_facts_exist,
 )
@@ -29,7 +31,8 @@ router = APIRouter(tags=["intents"])
     response_model=Intent,
     status_code=201,
 )
-def create_intent(project_id: str, body: CreateIntentRequest):
+def create_intent(project_id: str, body: CreateIntentRequest, request: Request):
+    actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
         check_project_active(conn, project_id)
         validate_facts_exist(conn, project_id, body.from_)
@@ -47,6 +50,13 @@ def create_intent(project_id: str, body: CreateIntentRequest):
                 "INSERT INTO step_sources (step_id, project_id, fact_id) VALUES (?, ?, ?)",
                 (iid, project_id, fid),
             )
+        record_planning_change(
+            conn,
+            project_id,
+            "step.created",
+            actor_id,
+            {"action": "create", "step_id": iid},
+        )
 
         return Intent(
             id=iid,

@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
+from typing import Any
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from cairn.server.models import (
     Fact,
@@ -20,8 +21,84 @@ from cairn.server.models import (
 )
 
 
+RELEVANT_DECISION_EVENT_TYPES = (
+    "step.finished",
+    "decision.released",
+    "decision.expired",
+    "decision.continue_required",
+)
+_MAX_PLANNING_EVENT_PAYLOAD_BYTES = 16 * 1024
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def require_authenticated_actor(request: Request) -> str:
+    actor_id = getattr(request.state, "actor_id", None)
+    if getattr(request.state, "auth_kind", None) not in {"internal", "session"} or not actor_id:
+        raise HTTPException(401, "Authenticated actor required")
+    return actor_id
+
+
+def record_planning_change(
+    conn: sqlite3.Connection,
+    project_id: str,
+    event_type: str,
+    actor_id: str,
+    payload: dict[str, Any],
+    *,
+    increment_knowledge: bool = False,
+) -> dict[str, int]:
+    """Advance one accepted planning command and record its bounded authority event."""
+    payload_json = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
+    if len(payload_json.encode("utf-8")) > _MAX_PLANNING_EVENT_PAYLOAD_BYTES:
+        raise HTTPException(413, "Planning event payload exceeds 16 KiB")
+    knowledge_update = "knowledge_revision = knowledge_revision + 1, " if increment_knowledge else ""
+    updated = conn.execute(
+        f"UPDATE projects SET {knowledge_update}planning_revision = planning_revision + 1, "
+        "event_seq = event_seq + 1 WHERE id = ?",
+        (project_id,),
+    )
+    if updated.rowcount != 1:
+        raise HTTPException(404, "Project not found")
+    row = conn.execute(
+        "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+        (project_id,),
+    ).fetchone()
+    revisions = {
+        "knowledge_revision": int(row["knowledge_revision"]),
+        "planning_revision": int(row["planning_revision"]),
+        "event_seq": int(row["event_seq"]),
+    }
+    conn.execute(
+        "INSERT INTO events "
+        "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+        "VALUES (?, ?, ?, NULL, ?, ?, ?)",
+        (
+            project_id,
+            revisions["event_seq"],
+            event_type,
+            actor_id,
+            utcnow(),
+            payload_json,
+        ),
+    )
+    return revisions
+
+
+def decision_event_pending(
+    conn: sqlite3.Connection, project_id: str, acknowledged_event_seq: int
+) -> bool:
+    placeholders = ",".join("?" for _ in RELEVANT_DECISION_EVENT_TYPES)
+    row = conn.execute(
+        f"SELECT EXISTS(SELECT 1 FROM events WHERE project_id = ? "
+        f"AND event_seq > ? AND type IN ({placeholders}))",
+        (project_id, acknowledged_event_seq, *RELEVANT_DECISION_EVENT_TYPES),
+    ).fetchone()
+    return bool(row[0])
 
 
 def next_project_id(conn: sqlite3.Connection) -> str:

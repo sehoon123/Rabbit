@@ -131,6 +131,13 @@ class ProjectSummary(ProjectMeta):
     goal_count: int = 0
     finding_count: int = 0
     hint_count: int
+    knowledge_revision: int = Field(default=0, ge=0)
+    planning_revision: int = Field(default=0, ge=0)
+    event_seq: int = Field(default=0, ge=0)
+    acknowledged_knowledge_revision: int = Field(default=0, ge=0)
+    acknowledged_decision_event_seq: int = Field(default=0, ge=0)
+    decide_generation: int = Field(default=0, ge=0)
+    decision_event_pending: bool = False
 
 
 class ProjectDetail(BaseModel):

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 
 from cairn.server.automation import terminalize_decisions_for_project_completion
 from cairn.server.db import get_conn
@@ -14,6 +14,8 @@ from cairn.server.services import (
     goal_to_model,
     get_goal_or_404,
     next_goal_id,
+    record_planning_change,
+    require_authenticated_actor,
     utcnow,
     validate_facts_exist,
     validate_goal_active,
@@ -27,7 +29,8 @@ router = APIRouter(tags=["goals"])
     response_model=Goal,
     status_code=201,
 )
-def create_goal(project_id: str, body: CreateGoalRequest):
+def create_goal(project_id: str, body: CreateGoalRequest, request: Request):
+    actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
         check_project_active(conn, project_id)
         if body.parent_goal_id is not None:
@@ -39,6 +42,13 @@ def create_goal(project_id: str, body: CreateGoalRequest):
             "INSERT INTO goals (id, project_id, description, parent_goal_id, status, priority, created_at, completed_at) "
             "VALUES (?, ?, ?, ?, 'active', ?, ?, NULL)",
             (gid, project_id, body.description, body.parent_goal_id, body.priority, now),
+        )
+        record_planning_change(
+            conn,
+            project_id,
+            "goal.created",
+            actor_id,
+            {"action": "create", "goal_id": gid},
         )
 
         return Goal(
@@ -56,22 +66,40 @@ def create_goal(project_id: str, body: CreateGoalRequest):
     "/projects/{project_id}/goals/{goal_id}",
     response_model=Goal,
 )
-def update_goal(project_id: str, goal_id: str, body: UpdateGoalRequest):
+def update_goal(
+    project_id: str, goal_id: str, body: UpdateGoalRequest, request: Request
+):
+    actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
         check_project_active(conn, project_id)
         goal = get_goal_or_404(conn, project_id, goal_id)
         if goal["status"] == "completed":
             raise HTTPException(409, "Completed goals cannot be updated")
 
-        if body.priority is not None:
+        changed_fields: list[str] = []
+        if body.priority is not None and body.priority != goal["priority"]:
             conn.execute(
                 "UPDATE goals SET priority = ? WHERE id = ? AND project_id = ?",
                 (body.priority, goal_id, project_id),
             )
-        if body.description is not None:
+            changed_fields.append("priority")
+        if body.description is not None and body.description != goal["description"]:
             conn.execute(
                 "UPDATE goals SET description = ? WHERE id = ? AND project_id = ?",
                 (body.description, goal_id, project_id),
+            )
+            changed_fields.append("description")
+        if changed_fields:
+            record_planning_change(
+                conn,
+                project_id,
+                "goal.updated",
+                actor_id,
+                {
+                    "action": "update",
+                    "changed_fields": sorted(changed_fields),
+                    "goal_id": goal_id,
+                },
             )
 
         updated = conn.execute(
@@ -82,8 +110,9 @@ def update_goal(project_id: str, goal_id: str, body: UpdateGoalRequest):
 
 
 @router.delete("/projects/{project_id}/goals/{goal_id}", status_code=204)
-def delete_sub_goal(project_id: str, goal_id: str):
+def delete_sub_goal(project_id: str, goal_id: str, request: Request):
     """Delete an unused active sub-goal; the root completion condition is immutable."""
+    actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
         check_project_active(conn, project_id)
         goal = get_goal_or_404(conn, project_id, goal_id)
@@ -107,6 +136,13 @@ def delete_sub_goal(project_id: str, goal_id: str):
             "DELETE FROM goals WHERE id = ? AND project_id = ?",
             (goal_id, project_id),
         )
+        record_planning_change(
+            conn,
+            project_id,
+            "goal.deleted",
+            actor_id,
+            {"action": "delete", "goal_id": goal_id},
+        )
         return Response(status_code=204)
 
 
@@ -114,7 +150,10 @@ def delete_sub_goal(project_id: str, goal_id: str):
     "/projects/{project_id}/goals/{goal_id}/complete",
     response_model=Goal,
 )
-def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
+def complete_goal(
+    project_id: str, goal_id: str, body: CompleteGoalRequest, request: Request
+):
+    actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
         check_project_active(conn, project_id)
         goal = get_goal_or_404(conn, project_id, goal_id)
@@ -137,7 +176,7 @@ def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
         # The project terminates only when every current completion condition is met.
         if check_all_top_goals_completed(conn, project_id):
             terminalize_decisions_for_project_completion(
-                conn, project_id=project_id, actor_id=body.worker, now=now
+                conn, project_id=project_id, actor_id=actor_id, now=now
             )
             completed = conn.execute(
                 "UPDATE projects SET status = 'completed', project_epoch = project_epoch + 1 "
@@ -150,6 +189,17 @@ def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
                 "UPDATE steps SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",
                 (project_id,),
             )
+        record_planning_change(
+            conn,
+            project_id,
+            "goal.completed",
+            actor_id,
+            {
+                "action": "complete",
+                "goal_id": goal_id,
+                "source_fact_ids": sorted(body.from_),
+            },
+        )
 
         updated = conn.execute(
             "SELECT * FROM goals WHERE id = ? AND project_id = ?",

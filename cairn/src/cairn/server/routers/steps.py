@@ -35,6 +35,8 @@ from cairn.server.services import (
     finding_to_model,
     get_step_or_404,
     next_step_id,
+    record_planning_change,
+    require_authenticated_actor,
     step_to_model,
     utcnow,
     validate_facts_exist,
@@ -49,7 +51,8 @@ router = APIRouter(tags=["steps"])
     response_model=Step,
     status_code=201,
 )
-def create_step(project_id: str, body: CreateStepRequest):
+def create_step(project_id: str, body: CreateStepRequest, request: Request):
+    actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
         check_project_active(conn, project_id)
         validate_facts_exist(conn, project_id, body.from_)
@@ -79,6 +82,13 @@ def create_step(project_id: str, body: CreateStepRequest):
                 "INSERT INTO step_sources (step_id, project_id, fact_id) VALUES (?, ?, ?)",
                 (sid, project_id, fid),
             )
+        record_planning_change(
+            conn,
+            project_id,
+            "step.created",
+            actor_id,
+            {"action": "create", "step_id": sid},
+        )
 
         return Step(
             id=sid,
@@ -100,7 +110,10 @@ def create_step(project_id: str, body: CreateStepRequest):
     "/projects/{project_id}/steps/{step_id}",
     response_model=Step,
 )
-def update_step(project_id: str, step_id: str, body: UpdateStepRequest):
+def update_step(
+    project_id: str, step_id: str, body: UpdateStepRequest, request: Request
+):
+    actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
         check_project_active(conn, project_id)
         current = get_step_or_404(conn, project_id, step_id)
@@ -111,21 +124,38 @@ def update_step(project_id: str, step_id: str, body: UpdateStepRequest):
         if current["worker"] is not None:
             raise HTTPException(409, "Claimed steps cannot be updated")
 
-        if body.priority is not None:
+        changed_fields: list[str] = []
+        if body.priority is not None and body.priority != current["priority"]:
             conn.execute(
                 "UPDATE steps SET priority = ? WHERE id = ? AND project_id = ?",
                 (body.priority, step_id, project_id),
             )
+            changed_fields.append("priority")
         if body.goal_id is not None:
             validate_goal_active(conn, project_id, body.goal_id)
-            conn.execute(
-                "UPDATE steps SET goal_id = ? WHERE id = ? AND project_id = ?",
-                (body.goal_id, step_id, project_id),
-            )
-        if body.abandoned is not None:
+            if body.goal_id != current["goal_id"]:
+                conn.execute(
+                    "UPDATE steps SET goal_id = ? WHERE id = ? AND project_id = ?",
+                    (body.goal_id, step_id, project_id),
+                )
+                changed_fields.append("goal_id")
+        if body.abandoned is not None and bool(current["abandoned"]) != body.abandoned:
             conn.execute(
                 "UPDATE steps SET abandoned = ? WHERE id = ? AND project_id = ?",
                 (int(body.abandoned), step_id, project_id),
+            )
+            changed_fields.append("abandoned")
+        if changed_fields:
+            record_planning_change(
+                conn,
+                project_id,
+                "step.updated",
+                actor_id,
+                {
+                    "action": "update",
+                    "changed_fields": sorted(changed_fields),
+                    "step_id": step_id,
+                },
             )
 
         updated = conn.execute(

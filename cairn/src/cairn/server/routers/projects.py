@@ -34,6 +34,7 @@ from cairn.server.models import (
     UpdateProjectStatusRequest,
 )
 from cairn.server.services import (
+    RELEVANT_DECISION_EVENT_TYPES,
     build_project_detail,
     check_all_top_goals_completed,
     check_project_completed,
@@ -51,6 +52,8 @@ from cairn.server.services import (
     next_project_id,
     project_decide_from_row,
     project_meta_from_row,
+    record_planning_change,
+    require_authenticated_actor,
     step_to_model,
     utcnow,
     validate_facts_exist,
@@ -65,7 +68,8 @@ def list_projects():
         expire_workers(conn)
         expire_decision_executions(conn)
         expire_decide_leases(conn)
-        rows = conn.execute("""
+        relevant_placeholders = ",".join("?" for _ in RELEVANT_DECISION_EVENT_TYPES)
+        rows = conn.execute(f"""
             SELECT p.*,
                 (SELECT COUNT(*) FROM facts WHERE project_id = p.id) AS fact_count,
                 (SELECT COUNT(*) FROM steps WHERE project_id = p.id) AS step_count,
@@ -73,10 +77,16 @@ def list_projects():
                 (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND concluded_at IS NULL AND worker IS NULL AND abandoned = 0) AS unclaimed_step_count,
                 (SELECT COUNT(*) FROM goals WHERE project_id = p.id) AS goal_count,
                 (SELECT COUNT(*) FROM findings WHERE project_id = p.id) AS finding_count,
-                (SELECT COUNT(*) FROM hints WHERE project_id = p.id) AS hint_count
+                (SELECT COUNT(*) FROM hints WHERE project_id = p.id) AS hint_count,
+                EXISTS(
+                    SELECT 1 FROM events e
+                    WHERE e.project_id = p.id
+                      AND e.event_seq > p.acknowledged_decision_event_seq
+                      AND e.type IN ({relevant_placeholders})
+                ) AS decision_event_pending
             FROM projects p
             ORDER BY p.created_at
-        """).fetchall()
+        """, RELEVANT_DECISION_EVENT_TYPES).fetchall()
         return [
             ProjectSummary(
                 id=row["id"],
@@ -96,6 +106,13 @@ def list_projects():
                 goal_count=row["goal_count"],
                 finding_count=row["finding_count"],
                 hint_count=row["hint_count"],
+                knowledge_revision=row["knowledge_revision"],
+                planning_revision=row["planning_revision"],
+                event_seq=row["event_seq"],
+                acknowledged_knowledge_revision=row["acknowledged_knowledge_revision"],
+                acknowledged_decision_event_seq=row["acknowledged_decision_event_seq"],
+                decide_generation=row["decide_generation"],
+                decision_event_pending=bool(row["decision_event_pending"]),
             )
             for row in rows
         ]
@@ -642,8 +659,11 @@ def release_project_reason(project_id: str, body: HeartbeatRequest):
 # ── Complete / Reopen ──────────────────────────────────────────────────
 
 @router.post("/projects/{project_id}/complete", response_model=Goal)
-def complete_project(project_id: str, body: CompleteRequest):
+def complete_project(
+    project_id: str, body: CompleteRequest, request: Request
+):
     """Legacy endpoint backed by real Goal completion, without a synthetic Step."""
+    actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
         check_project_active(conn, project_id)
         expire_decide_leases(conn, project_id)
@@ -673,7 +693,7 @@ def complete_project(project_id: str, body: CompleteRequest):
 
         if check_all_top_goals_completed(conn, project_id):
             terminalize_decisions_for_project_completion(
-                conn, project_id=project_id, actor_id=body.worker, now=now
+                conn, project_id=project_id, actor_id=actor_id, now=now
             )
             completed = conn.execute(
                 "UPDATE projects SET status = 'completed', project_epoch = project_epoch + 1 "
@@ -686,6 +706,17 @@ def complete_project(project_id: str, body: CompleteRequest):
                 "UPDATE steps SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",
                 (project_id,),
             )
+        record_planning_change(
+            conn,
+            project_id,
+            "project.completed",
+            actor_id,
+            {
+                "action": "complete",
+                "goal_id": goal["id"],
+                "source_fact_ids": sorted(body.from_),
+            },
+        )
 
         updated_goal = conn.execute(
             "SELECT * FROM goals WHERE id = ? AND project_id = ?",
@@ -695,7 +726,8 @@ def complete_project(project_id: str, body: CompleteRequest):
 
 
 @router.post("/projects/{project_id}/reopen", response_model=ReopenResponse)
-def reopen_project(project_id: str, body: ReopenRequest):
+def reopen_project(project_id: str, body: ReopenRequest, request: Request):
+    actor_id = require_authenticated_actor(request)
     with get_conn() as conn:
         expire_decide_leases(conn, project_id)
         check_project_completed(conn, project_id)
@@ -750,6 +782,19 @@ def reopen_project(project_id: str, body: ReopenRequest):
         )
         if reopened.rowcount != 1:
             raise HTTPException(409, "Project status changed concurrently")
+        record_planning_change(
+            conn,
+            project_id,
+            "project.reopened",
+            actor_id,
+            {
+                "action": "reopen",
+                "fact_id": fact_id,
+                "goal_ids": sorted(goal["id"] for goal in completed_goals),
+                "step_id": step_id,
+            },
+            increment_knowledge=True,
+        )
 
         updated_project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         updated_step = conn.execute(
