@@ -599,7 +599,7 @@ def test_heartbeat_replay_rejects_corrupt_envelope_or_swapped_metadata(client, c
     assert client.post(path, headers=headers, json={"worker": "planner"}).status_code == 409
 
 
-@pytest.mark.parametrize("corruption", ["id", "epoch", "display", "lease"])
+@pytest.mark.parametrize("corruption", ["id", "epoch", "status", "display", "lease"])
 def test_claim_replay_rejects_corrupt_body_or_original_lease(client, corruption) -> None:
     project_id = _create_project(client, title=f"claim-corrupt-{corruption}")
     claim = _claim(client, project_id, "claim-corrupt")
@@ -615,6 +615,8 @@ def test_claim_replay_rejects_corrupt_body_or_original_lease(client, corruption)
             body["id"] = "proj_other"
         elif corruption == "epoch":
             body["project_epoch"] = 99
+        elif corruption == "status":
+            body["status"] = "completed"
         elif corruption == "display":
             body["decide"]["worker"] = "other"
         else:
@@ -655,6 +657,29 @@ def test_claim_replay_rejects_receipt_rebinding_to_successor_execution(client) -
             ),
         )
     assert _claim(client, project_id, "first-claim").status_code == 409
+
+
+def test_release_replay_rejects_well_formed_wrong_original_lease(client) -> None:
+    project_id = _create_project(client, title="release-corrupt-lease")
+    claim = _claim(client, project_id)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    path = f"/projects/{project_id}/decisions/{execution_id}/release"
+    headers = _identity_headers(claim, key="release-lease")
+    assert client.post(path, headers=headers, json={"worker": "planner"}).status_code == 200
+    with db.get_conn() as conn:
+        receipt = conn.execute(
+            "SELECT response_meta_json FROM receipts WHERE project_id = ? "
+            "AND submission_key = 'release-lease'",
+            (project_id,),
+        ).fetchone()
+        metadata = json.loads(receipt["response_meta_json"])
+        metadata["lease_expires_at"] = "2099-01-01T00:00:00Z"
+        conn.execute(
+            "UPDATE receipts SET response_meta_json = ? WHERE project_id = ? "
+            "AND submission_key = 'release-lease'",
+            (json.dumps(metadata), project_id),
+        )
+    assert client.post(path, headers=headers, json={"worker": "planner"}).status_code == 409
 
 
 def test_release_replay_rejects_different_cancel_reason(client) -> None:

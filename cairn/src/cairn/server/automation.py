@@ -345,14 +345,20 @@ def _validate_decision_replay(
         project = ProjectMeta.model_validate(receipt.response_body)
     except ValidationError as exc:
         raise _invalid_receipt(command) from exc
-    if project.id != project_id or project.project_epoch != int(row["project_epoch"]):
+    if (
+        project.id != project_id
+        or project.project_epoch != int(row["project_epoch"])
+        or project.status != "active"
+    ):
         raise _invalid_receipt(command)
 
     if command == "release":
+        stored_lease = _parse_timestamp(row["lease_expires_at"], command)
         if (
             project.decide is not None
             or row["status"] != "cancelled"
             or row["reason"] != "dispatcher_release"
+            or lease_expires_at != stored_lease
         ):
             raise _invalid_receipt(command)
         released = conn.execute(
