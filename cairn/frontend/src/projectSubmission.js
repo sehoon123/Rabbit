@@ -8,14 +8,15 @@ export const prepareProjectSubmission = prepareSubmission;
 
 export function prepareProjectStatusSubmission(
   previous,
+  actorId,
   projectId,
   targetStatus,
   expectedEpoch,
   makeKey = () => crypto.randomUUID(),
 ) {
-  const signature = JSON.stringify({ projectId, targetStatus, expectedEpoch });
+  const signature = JSON.stringify({ actorId, projectId, targetStatus, expectedEpoch });
   if (previous?.signature === signature) return previous;
-  return { projectId, targetStatus, expectedEpoch, signature, key: makeKey() };
+  return { actorId, projectId, targetStatus, expectedEpoch, signature, key: makeKey() };
 }
 
 export function buildProjectStatusRequest(command) {
@@ -46,6 +47,84 @@ export function validateProjectStatusResponse(project, command) {
     throw error;
   }
   return project;
+}
+
+export function isDefinitiveProjectStatusError(error) {
+  return error?.status >= 400
+    && error.status < 500
+    && error.status !== 401
+    && error.status !== 403;
+}
+
+function projectStatusRegistryKey(actorId, projectId) {
+  return JSON.stringify([actorId, projectId]);
+}
+
+export function createProjectStatusController(onChange = () => {}) {
+  const pendingByActorProject = new Map();
+  const inFlightByActorProject = new Map();
+
+  const getPending = (actorId, projectId) =>
+    pendingByActorProject.get(projectStatusRegistryKey(actorId, projectId));
+
+  const isInFlight = (actorId, projectId) =>
+    inFlightByActorProject.has(projectStatusRegistryKey(actorId, projectId));
+
+  const create = (actorId, projectId, targetStatus, expectedEpoch, makeKey) => {
+    const registryKey = projectStatusRegistryKey(actorId, projectId);
+    if (pendingByActorProject.has(registryKey)) return null;
+    const command = prepareProjectStatusSubmission(
+      null,
+      actorId,
+      projectId,
+      targetStatus,
+      expectedEpoch,
+      makeKey,
+    );
+    pendingByActorProject.set(registryKey, command);
+    onChange();
+    return command;
+  };
+
+  const clear = (command) => {
+    const registryKey = projectStatusRegistryKey(command.actorId, command.projectId);
+    if (pendingByActorProject.get(registryKey) !== command) return false;
+    pendingByActorProject.delete(registryKey);
+    onChange();
+    return true;
+  };
+
+  const submit = async (actorId, command, send) => {
+    const registryKey = projectStatusRegistryKey(command.actorId, command.projectId);
+    if (
+      command.actorId !== actorId
+      || pendingByActorProject.get(registryKey) !== command
+      || inFlightByActorProject.has(registryKey)
+    ) {
+      return { started: false };
+    }
+
+    inFlightByActorProject.set(registryKey, command);
+    onChange();
+    try {
+      const result = validateProjectStatusResponse(
+        await send(buildProjectStatusRequest(command)),
+        command,
+      );
+      clear(command);
+      return { started: true, result };
+    } catch (error) {
+      if (isDefinitiveProjectStatusError(error)) clear(command);
+      throw error;
+    } finally {
+      if (inFlightByActorProject.get(registryKey) === command) {
+        inFlightByActorProject.delete(registryKey);
+        onChange();
+      }
+    }
+  };
+
+  return { clear, create, getPending, isInFlight, submit };
 }
 
 export function projectIdFromCreation(detail) {

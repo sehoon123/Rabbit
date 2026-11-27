@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  buildProjectStatusRequest,
+  createProjectStatusController,
   prepareProjectStatusSubmission,
   prepareProjectSubmission,
   prepareSubmission,
@@ -32,14 +32,79 @@ test("an unchanged text action keeps its submission key after failure", () => {
 });
 
 
-test("project status retries retain the original command after displayed state changes", () => {
-  const pending = prepareProjectStatusSubmission(null, "proj_001", "stopped", 0, () => "status-1");
-  const displayedAfterPoll = { id: "proj_001", status: "stopped", project_epoch: 1 };
-  const retry = buildProjectStatusRequest(pending);
+test("project status controller retains the original command across poll, navigation, and auth", async () => {
+  const controller = createProjectStatusController();
+  const pending = controller.create("user-a", "project-a", "stopped", 0, () => "status-1");
+  const requests = [];
+  let rejectFirst;
+  const firstSend = (request) => {
+    requests.push(request);
+    return new Promise((resolve, reject) => {
+      rejectFirst = reject;
+    });
+  };
 
-  assert.deepEqual(displayedAfterPoll, { id: "proj_001", status: "stopped", project_epoch: 1 });
-  assert.deepEqual(retry, {
-    path: "/projects/proj_001/status",
+  const displayedByProject = new Map([
+    ["project-a", { id: "project-a", status: "active", project_epoch: 0 }],
+    ["project-b", { id: "project-b", status: "active", project_epoch: 4 }],
+  ]);
+  const visibleStatusControl = (actorId, projectId) => {
+    const retry = controller.getPending(actorId, projectId);
+    if (retry) return { kind: "retry", command: retry };
+    const displayed = displayedByProject.get(projectId);
+    return {
+      kind: "new",
+      targetStatus: displayed.status === "active" ? "stopped" : "active",
+      expectedEpoch: displayed.project_epoch,
+    };
+  };
+
+  const firstAttempt = controller.submit("user-a", pending, firstSend);
+  displayedByProject.set("project-a", { id: "project-a", status: "stopped", project_epoch: 1 });
+  assert.deepEqual(visibleStatusControl("user-a", "project-a"), {
+    kind: "retry",
+    command: pending,
+  });
+  assert.equal(controller.isInFlight("user-a", "project-a"), true);
+
+  const otherActorAttempt = await controller.submit("user-b", pending, (request) => {
+    requests.push(request);
+    throw new Error("another actor must not send the command");
+  });
+  assert.deepEqual(otherActorAttempt, { started: false });
+  const overlapping = await controller.submit("user-a", pending, (request) => {
+    requests.push(request);
+    throw new Error("overlapping send must not run");
+  });
+  assert.deepEqual(overlapping, { started: false });
+  assert.equal(requests.length, 1);
+
+  let currentProjectId = "project-b";
+  assert.deepEqual(visibleStatusControl("user-a", currentProjectId), {
+    kind: "new",
+    targetStatus: "stopped",
+    expectedEpoch: 4,
+  });
+  currentProjectId = null;
+  assert.equal(controller.getPending("user-a", currentProjectId), undefined);
+  currentProjectId = "project-a";
+  assert.strictEqual(visibleStatusControl("user-a", currentProjectId).command, pending);
+  assert.equal(controller.getPending("user-b", "project-a"), undefined);
+  assert.strictEqual(controller.getPending("user-a", "project-a"), pending);
+
+  rejectFirst(new Error("response lost"));
+  await assert.rejects(firstAttempt, /response lost/);
+  assert.strictEqual(controller.getPending("user-a", "project-a"), pending);
+
+  const retried = await controller.submit("user-a", pending, async (request) => {
+    requests.push(request);
+    return { id: "project-a", status: "stopped", project_epoch: 1 };
+  });
+  assert.equal(retried.started, true);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1], requests[0]);
+  assert.deepEqual(requests[1], {
+    path: "/projects/project-a/status",
     options: {
       method: "PUT",
       body: { status: "stopped" },
@@ -50,21 +115,54 @@ test("project status retries retain the original command after displayed state c
       receiptBacked: true,
     },
   });
-  assert.strictEqual(
-    prepareProjectStatusSubmission(pending, "proj_001", "stopped", 0, () => "status-2"),
-    pending,
-  );
+  assert.equal(controller.getPending("user-a", "project-a"), undefined);
+});
+
+
+test("project status auth errors retain commands while definitive route errors clear them", async () => {
+  for (const status of [401, 403]) {
+    const controller = createProjectStatusController();
+    const pending = controller.create("user-a", `auth-${status}`, "stopped", 2, () => `key-${status}`);
+    const error = Object.assign(new Error(`HTTP ${status}`), { status });
+    await assert.rejects(
+      controller.submit("user-a", pending, async () => { throw error; }),
+      error,
+    );
+    assert.strictEqual(controller.getPending("user-a", `auth-${status}`), pending);
+  }
+
+  for (const status of [404, 409, 422]) {
+    const controller = createProjectStatusController();
+    const pending = controller.create("user-a", `route-${status}`, "stopped", 2, () => `key-${status}`);
+    const error = Object.assign(new Error(`HTTP ${status}`), { status });
+    await assert.rejects(
+      controller.submit("user-a", pending, async () => { throw error; }),
+      error,
+    );
+    assert.equal(controller.getPending("user-a", `route-${status}`), undefined);
+  }
+});
+
+
+test("creating a status command refuses to replace the actor and project pending command", () => {
+  const controller = createProjectStatusController();
+  const first = controller.create("user-a", "proj_001", "stopped", 4, () => "status-1");
+
+  assert.equal(controller.create("user-a", "proj_001", "active", 5, () => "status-2"), null);
+  assert.strictEqual(controller.getPending("user-a", "proj_001"), first);
+  assert.equal(controller.getPending("user-b", "proj_001"), undefined);
 });
 
 
 test("project status command signature changes with every canonical input", () => {
-  const first = prepareProjectStatusSubmission(null, "proj_001", "stopped", 4, () => "status-1");
-  for (const [projectId, status, epoch, key] of [
-    ["proj_001", "active", 4, "status-2"],
-    ["proj_001", "stopped", 5, "status-3"],
-    ["proj_002", "stopped", 4, "status-4"],
+  const first = prepareProjectStatusSubmission(null, "user-a", "proj_001", "stopped", 4, () => "status-1");
+  for (const [actorId, projectId, status, epoch, key] of [
+    ["user-a", "proj_001", "active", 4, "status-2"],
+    ["user-a", "proj_001", "stopped", 5, "status-3"],
+    ["user-a", "proj_002", "stopped", 4, "status-4"],
+    ["user-b", "proj_001", "stopped", 4, "status-5"],
   ]) {
-    const changed = prepareProjectStatusSubmission(first, projectId, status, epoch, () => key);
+    const changed = prepareProjectStatusSubmission(first, actorId, projectId, status, epoch, () => key);
     assert.notEqual(changed.signature, first.signature);
     assert.equal(changed.key, key);
   }
@@ -72,7 +170,7 @@ test("project status command signature changes with every canonical input", () =
 
 
 test("project status response validation requires the exact increment and matching data", () => {
-  const command = prepareProjectStatusSubmission(null, "proj_001", "stopped", 7, () => "status-1");
+  const command = prepareProjectStatusSubmission(null, "user-a", "proj_001", "stopped", 7, () => "status-1");
   assert.equal(
     validateProjectStatusResponse(
       { id: "proj_001", status: "stopped", project_epoch: 8 },
