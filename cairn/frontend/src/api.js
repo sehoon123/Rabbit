@@ -1,5 +1,5 @@
 export async function apiRequest(path, options = {}) {
-  const { method = "GET", body, headers = {} } = options;
+  const { method = "GET", body, headers = {}, receiptBacked = false } = options;
   const response = await fetch(path, {
     method,
     credentials: "same-origin",
@@ -21,8 +21,12 @@ export async function apiRequest(path, options = {}) {
       payload = await response.json();
     } catch {
       if (response.ok) {
-        const error = new Error("服务器响应不完整，请使用原提交重试");
+        const message = receiptBacked
+          ? "服务器响应不完整，请使用原提交重试"
+          : "服务器响应不完整，操作可能已生效；请刷新状态后再决定是否重试";
+        const error = new Error(message);
         error.status = response.status;
+        error.uncertain = true;
         throw error;
       }
       payload = null;

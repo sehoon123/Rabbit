@@ -42,7 +42,7 @@
 1. **Actor identity:** 기존 authenticated UI session은 `user:{users.id}`, 현재 단일 internal service token 경로는 `service:dispatcher`를 사용한다. 표시용 `worker` 문자열은 actor identity로 사용하지 않는다. PR-05 execution owner는 이 service actor와 별도 execution ID로 연결한다.
 2. **RFC 8785:** Python은 Apache-2.0, dependency-free `rfc8785==0.1.4`를 고정한다. `fixtures/canonical_hash_cases.json`에서 가져온 UTF-8/digest fixture를 Python과 향후 Node sidecar가 함께 검증한다. 일반 `json.dumps(sort_keys=True)`는 request hash에 사용하지 않는다.
 3. **Receipt scope:** actor는 unique scope에 포함하고 request hash에는 method, 실제 path, 검증된 body, execution identity와 expected planning revision을 포함한다. 인증 secret과 idempotency key 자체는 hash에서 제외한다. `project-create` receipt는 Project 삭제 transaction에서 FK를 분리해 key tombstone으로 보존한다.
-4. **Client retry:** frontend는 유효한 Project ID를 읽기 전에는 pending creation key를 지우지 않는다. 동일 form의 수동 retry는 unreadable 201 이후에도 원래 key를 사용한다.
+4. **Client retry:** frontend는 유효한 Project ID를 읽기 전에는 pending creation key를 지우지 않는다. Receipt-backed Project/Hint의 동일 입력 retry만 원래 key 사용을 안내한다. Receipt가 없는 writer의 unreadable success는 이미 반영됐을 수 있다고 표시하고 상태 확인 전 재제출을 권하지 않는다.
 
 ## rollback 경계
 

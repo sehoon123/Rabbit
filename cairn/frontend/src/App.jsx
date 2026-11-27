@@ -1913,6 +1913,7 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
           method: "POST",
           body,
           headers: { "Idempotency-Key": pendingSubmission.current.key },
+          receiptBacked: true,
         }),
       );
       const projectId = projectIdFromCreation(detail);
@@ -2227,6 +2228,7 @@ function ProjectWorkspace({ projectId, runAction, setToast, confirmAction }) {
                 method: "POST",
                 body: { content, creator: HUMAN_WORKER },
                 headers: { "Idempotency-Key": submissionKey },
+                receiptBacked: true,
               }),
             );
             setModal(null);
