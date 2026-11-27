@@ -74,12 +74,18 @@ def test_local_process_times_out_and_kills_within_grace() -> None:
 
 def test_local_process_kill_terminates_child_process_group(tmp_path: Path) -> None:
     stopped_file = tmp_path / "child.stopped"
+    stop_file = tmp_path / "child.stop"
     child_script = (
         "trap 'printf stopped > \"$STOP_MARKER\"; exit 0' TERM; "
-        "while :; do sleep 1; done"
+        "count=0; while [ ! -e \"$STOP_REQUEST\" ] && [ $count -lt 100 ]; do "
+        "count=$((count + 1)); sleep 0.1; done"
     )
     script = f"sh -c {shlex.quote(child_script)} & wait"
-    env = {**os.environ, "STOP_MARKER": str(stopped_file)}
+    env = {
+        **os.environ,
+        "STOP_MARKER": str(stopped_file),
+        "STOP_REQUEST": str(stop_file),
+    }
     process = LocalProcess(
         ["sh", "-c", script],
         cwd=str(tmp_path),
@@ -88,13 +94,17 @@ def test_local_process_kill_terminates_child_process_group(tmp_path: Path) -> No
         term_grace_seconds=2,
     )
     process.start()
-    result = process.communicate(timeout=30)
 
-    assert result.timed_out
-    deadline = time.monotonic() + 3
-    while not stopped_file.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert stopped_file.read_text() == "stopped"
+    try:
+        result = process.communicate(timeout=30)
+
+        assert result.timed_out
+        deadline = time.monotonic() + 3
+        while not stopped_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert stopped_file.read_text() == "stopped"
+    finally:
+        stop_file.write_text("stop", encoding="utf-8")
 
 
 def test_local_process_cancel_records_reason() -> None:

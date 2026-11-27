@@ -17,6 +17,11 @@ READ_CHUNK_SIZE = 65536
 STREAM_JOIN_TIMEOUT_SECONDS = 5.0
 FORCE_KILL_REAP_TIMEOUT_SECONDS = 2.0
 WAIT_SLICE_SECONDS = 0.05
+WAITID_UNSUPPORTED_ERRNOS = frozenset(
+    value
+    for name in ("ENOSYS", "EINVAL", "ENOTSUP")
+    if (value := getattr(errno, name, None)) is not None
+)
 
 
 class LocalProcess:
@@ -43,6 +48,8 @@ class LocalProcess:
         self._term_grace = max(1.0, float(term_grace_seconds))
         self._process: subprocess.Popen[str] | None = None
         self._process_group: int | None = None
+        self._waitid_state = "unknown"
+        self._root_ownership = "owned"
         self._group_absent_observed = False
         self._stdout_chunks: list[str] = []
         self._stderr_chunks: list[str] = []
@@ -119,8 +126,7 @@ class LocalProcess:
                     escalation_deadline = now + self._term_grace
                 elif wait_deadline is not None and now >= wait_deadline:
                     shutdown_kind = "timeout"
-                    self._timed_out = True
-                    self._signal_owned_process(force=False)
+                    self._timed_out = self._signal_owned_process(force=False)
                     escalation_deadline = now + self._term_grace
             elif force_requested and not kill_sent:
                 self._signal_owned_process(force=True)
@@ -159,7 +165,11 @@ class LocalProcess:
             cancel_reason=cancel_reason,
             reaped=returncode is not None,
             pipes_drained=pipes_drained,
-            processes_remaining=0 if self._group_absent_observed else None,
+            processes_remaining=(
+                0
+                if self._group_absent_observed and self._root_ownership != "lost"
+                else None
+            ),
         )
 
     def kill(self) -> None:
@@ -178,50 +188,115 @@ class LocalProcess:
         self._request_event.set()
 
     def _wait_root_slice(self, timeout: float) -> bool:
-        """Wait briefly, observing POSIX exit without reaping until the final group probe."""
+        """Wait briefly, retaining a POSIX ownership anchor until the final group probe."""
         assert self._process is not None
-        process = self._process
-        pid = getattr(process, "pid", None)
-        can_wait_without_reaping = (
-            os.name == "posix"
-            and isinstance(pid, int)
-            and hasattr(os, "waitid")
-            and hasattr(os, "WNOWAIT")
-        )
-        if can_wait_without_reaping:
-            try:
-                exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            except (ChildProcessError, OSError):
-                exited = None
-            if exited is not None:
-                # This is the last safe cached-PGID operation: wait() below reaps the root.
-                self._group_exists()
-                process.wait(timeout=0)
-                return True
+        if self._root_ownership == "lost":
+            return True
+
+        observation = self._observe_root_without_reaping()
+        if observation == "exited":
+            return self._reap_observed_root()
+        if observation == "lost":
+            return True
+        if observation == "running":
             self._request_event.wait(timeout)
             self._request_event.clear()
             return False
 
         try:
-            process.wait(timeout=timeout)
+            self._process.wait(timeout=timeout)
             return True
         except subprocess.TimeoutExpired:
             return False
+        except (ChildProcessError, OSError):
+            self._lose_root_ownership()
+            return True
 
-    def _signal_owned_process(self, *, force: bool) -> None:
+    def _observe_root_without_reaping(self) -> str:
+        if self._root_ownership == "lost":
+            return "lost"
+        if self._waitid_state == "unsupported":
+            return "unsupported"
+
+        process = self._process
+        assert process is not None
+        pid = getattr(process, "pid", None)
+        required_attributes = ("waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT")
+        if (
+            os.name != "posix"
+            or not isinstance(pid, int)
+            or not all(hasattr(os, name) for name in required_attributes)
+        ):
+            self._waitid_state = "unsupported"
+            return "unsupported"
+
+        try:
+            exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            self._lose_root_ownership()
+            return "lost"
+        except OSError as exc:
+            if exc.errno in WAITID_UNSUPPORTED_ERRNOS:
+                self._waitid_state = "unsupported"
+                return "unsupported"
+            self._lose_root_ownership()
+            return "lost"
+
+        self._waitid_state = "usable"
+        return "exited" if exited is not None else "running"
+
+    def _reap_observed_root(self) -> bool:
         assert self._process is not None
-        group_exists = self._group_exists()
-        sig = signal.SIGKILL if force else signal.SIGTERM
-        if group_exists is True:
-            self._signal_group(sig)
-            return
-        if group_exists is False:
-            return
+        # WNOWAIT keeps the root as the ownership anchor through this final group probe.
+        self._group_exists()
+        try:
+            self._process.wait(timeout=0)
+        except (ChildProcessError, OSError, subprocess.TimeoutExpired):
+            self._lose_root_ownership()
+        return True
 
-        # Unsupported or ambiguous group probes cannot justify group signalling.
+    def _preflight_signal_ownership(self) -> bool:
+        observation = self._observe_root_without_reaping()
+        if observation == "running":
+            return True
+        if observation == "exited":
+            self._reap_observed_root()
+            return False
+        if observation == "lost":
+            return False
+
+        assert self._process is not None
+        try:
+            self._process.wait(timeout=0)
+        except subprocess.TimeoutExpired:
+            return True
+        except (ChildProcessError, OSError):
+            self._lose_root_ownership()
+            return False
+        return False
+
+    def _lose_root_ownership(self) -> None:
+        self._root_ownership = "lost"
+        self._process_group = None
+
+    def _signal_owned_process(self, *, force: bool) -> bool:
+        assert self._process is not None
+        if not self._preflight_signal_ownership():
+            return False
+
+        group_exists = self._group_exists()
+        if group_exists is True:
+            signal_name = "SIGKILL" if force else "SIGTERM"
+            group_signal = getattr(signal, signal_name, None)
+            if group_signal is not None:
+                self._signal_group(group_signal)
+                return True
+
+        # Unknown or unavailable group signalling falls back to the owned root handle.
         action = self._process.kill if force else self._process.terminate
         with suppress(ProcessLookupError, PermissionError, ValueError):
             action()
+        return True
 
     def _group_exists(self) -> bool | None:
         if self._group_absent_observed:

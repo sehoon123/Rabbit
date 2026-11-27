@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import subprocess
@@ -20,6 +21,17 @@ from cairn.dispatcher.runtime.process import ManagedProcess, ProcessResult
 
 
 POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="POSIX process groups are not available on Windows")
+
+
+def _install_fake_waitid(monkeypatch, waitid) -> None:
+    monkeypatch.setattr(local_process_module.os, "waitid", waitid, raising=False)
+    for name, value in (
+        ("P_PID", 1),
+        ("WEXITED", 2),
+        ("WNOHANG", 4),
+        ("WNOWAIT", 8),
+    ):
+        monkeypatch.setattr(local_process_module.os, name, value, raising=False)
 
 
 def test_process_result_observation_defaults_preserve_existing_constructors() -> None:
@@ -209,23 +221,28 @@ def test_cancel_and_kill_before_start_are_prompt_idempotent_requests() -> None:
     assert process._force_requested
 
 
-def test_concurrent_cancel_never_signals_group_after_root_is_reaped() -> None:
+def test_concurrent_cancel_never_signals_group_after_root_is_reaped(monkeypatch) -> None:
     waiting = threading.Event()
-    term_sent = threading.Event()
 
     class FakeProcess:
+        pid = 12345
         returncode = None
+        exited = False
         reaped = False
 
         def wait(self, timeout=None):
-            waiting.set()
-            if term_sent.wait(timeout):
-                self.returncode = 0
-                self.reaped = True
-                return 0
-            raise subprocess.TimeoutExpired("unused", timeout)
+            assert self.exited
+            self.returncode = 0
+            self.reaped = True
+            return 0
 
     fake = FakeProcess()
+
+    def waitid(_idtype, _pid, _options):
+        waiting.set()
+        return SimpleNamespace() if fake.exited else None
+
+    _install_fake_waitid(monkeypatch, waitid)
     process = LocalProcess(["unused"], cwd=".", env={}, term_grace_seconds=1)
     process._process = fake  # type: ignore[assignment]
     process._process_group = 424242
@@ -235,8 +252,7 @@ def test_concurrent_cancel_never_signals_group_after_root_is_reaped() -> None:
 
     def capture_signal(sig: int) -> None:
         signals.append((sig, fake.reaped))
-        if sig == signal.SIGTERM:
-            term_sent.set()
+        fake.exited = True
 
     process._signal_group = capture_signal  # type: ignore[method-assign]
     results: list[ProcessResult] = []
@@ -254,6 +270,164 @@ def test_concurrent_cancel_never_signals_group_after_root_is_reaped() -> None:
     assert results[0].reaped
     assert results[0].cancel_reason == "project stopped"
     assert signals == [(signal.SIGTERM, False)]
+
+
+def test_waitid_enosys_permanently_falls_back_to_popen_wait(monkeypatch) -> None:
+    class FakeProcess:
+        pid = 12345
+        returncode = None
+        wait_calls = 0
+
+        def wait(self, timeout=None):
+            self.wait_calls += 1
+            self.returncode = 7
+            return 7
+
+    fake = FakeProcess()
+    waitid_calls = 0
+
+    def unavailable_waitid(_idtype, _pid, _options):
+        nonlocal waitid_calls
+        waitid_calls += 1
+        raise OSError(errno.ENOSYS, "waitid unavailable")
+
+    _install_fake_waitid(monkeypatch, unavailable_waitid)
+    process = LocalProcess(["unused"], cwd=".", env={})
+    process._process = fake  # type: ignore[assignment]
+    process._finish_readers = lambda: True  # type: ignore[method-assign]
+
+    result = process.communicate(timeout=1)
+
+    assert result.returncode == 7
+    assert result.reaped
+    assert not result.timed_out
+    assert fake.wait_calls == 1
+    assert waitid_calls == 1
+    assert process._waitid_state == "unsupported"
+
+
+def test_missing_waitid_attribute_uses_popen_wait_fallback(monkeypatch) -> None:
+    class FakeProcess:
+        pid = 12345
+        returncode = None
+
+        def wait(self, timeout=None):
+            self.returncode = 4
+            return 4
+
+    _install_fake_waitid(monkeypatch, lambda *_args: None)
+    monkeypatch.delattr(local_process_module.os, "WNOWAIT")
+    fake = FakeProcess()
+    process = LocalProcess(["unused"], cwd=".", env={})
+    process._process = fake  # type: ignore[assignment]
+    process._finish_readers = lambda: True  # type: ignore[method-assign]
+
+    result = process.communicate(timeout=1)
+
+    assert result.returncode == 4
+    assert result.reaped
+    assert process._waitid_state == "unsupported"
+
+
+def test_waitid_echild_permanently_disables_all_signalling(monkeypatch) -> None:
+    class FakeProcess:
+        pid = 12345
+        returncode = None
+        wait_calls = 0
+        terminate_calls = 0
+        kill_calls = 0
+
+        def wait(self, timeout=None):
+            self.wait_calls += 1
+            raise AssertionError("ownership loss must not fall back to wait")
+
+        def terminate(self):
+            self.terminate_calls += 1
+
+        def kill(self):
+            self.kill_calls += 1
+
+    def lost_waitid(_idtype, _pid, _options):
+        raise ChildProcessError
+
+    _install_fake_waitid(monkeypatch, lost_waitid)
+    fake = FakeProcess()
+    process = LocalProcess(["unused"], cwd=".", env={})
+    process._process = fake  # type: ignore[assignment]
+    process._process_group = 424242
+    process._group_exists = lambda: True  # type: ignore[method-assign]
+    process._finish_readers = lambda: True  # type: ignore[method-assign]
+    group_signals: list[int] = []
+    process._signal_group = group_signals.append  # type: ignore[method-assign]
+    process.cancel("stop")
+
+    result = process.communicate(timeout=1)
+    process.cancel("too late")
+    process.kill()
+
+    assert not result.reaped
+    assert result.processes_remaining is None
+    assert fake.wait_calls == 0
+    assert fake.terminate_calls == 0
+    assert fake.kill_calls == 0
+    assert group_signals == []
+    assert process._root_ownership == "lost"
+    assert process._process_group is None
+
+
+def test_unexpected_waitid_error_fails_closed_without_signalling(monkeypatch) -> None:
+    class FakeProcess:
+        pid = 12345
+        returncode = None
+        terminate_calls = 0
+
+        def terminate(self):
+            self.terminate_calls += 1
+
+    def broken_waitid(_idtype, _pid, _options):
+        raise OSError(errno.EIO, "unexpected waitid failure")
+
+    _install_fake_waitid(monkeypatch, broken_waitid)
+    fake = FakeProcess()
+    process = LocalProcess(["unused"], cwd=".", env={})
+    process._process = fake  # type: ignore[assignment]
+    process._process_group = 424242
+    process._group_exists = lambda: True  # type: ignore[method-assign]
+    process._finish_readers = lambda: True  # type: ignore[method-assign]
+    group_signals: list[int] = []
+    process._signal_group = group_signals.append  # type: ignore[method-assign]
+    process.cancel("stop")
+
+    result = process.communicate(timeout=1)
+
+    assert not result.reaped
+    assert fake.terminate_calls == 0
+    assert group_signals == []
+    assert process._root_ownership == "lost"
+
+
+def test_missing_sigkill_uses_popen_kill_without_group_signal(monkeypatch) -> None:
+    class FakeProcess:
+        pid = 12345
+        returncode = None
+        kill_calls = 0
+
+        def kill(self):
+            self.kill_calls += 1
+
+    _install_fake_waitid(monkeypatch, lambda *_args: None)
+    monkeypatch.setattr(local_process_module, "signal", SimpleNamespace(SIGTERM=15))
+    fake = FakeProcess()
+    process = LocalProcess(["unused"], cwd=".", env={})
+    process._process = fake  # type: ignore[assignment]
+    process._process_group = 424242
+    process._group_exists = lambda: None  # type: ignore[method-assign]
+    group_signals: list[int] = []
+    process._signal_group = group_signals.append  # type: ignore[method-assign]
+
+    assert process._signal_owned_process(force=True)
+    assert fake.kill_calls == 1
+    assert group_signals == []
 
 
 def test_concurrent_kill_returns_promptly_and_forces_directly() -> None:
