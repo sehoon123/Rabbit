@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 from typing import Any
 import uuid
 
@@ -729,6 +730,67 @@ def test_scheduler_recovers_committed_claim_with_same_durable_key_after_restart(
         ).fetchall()
     assert len(executions) == 1
     assert executions[0]["execution_id"] == recovered["execution_id"]
+
+
+def test_definitive_claim_rejection_quarantines_step_without_starving_next_step(
+    http_client: TestClient, tmp_path,
+) -> None:
+    client = InProcessClient(http_client)
+    project_id = _create_project(http_client)
+    first = client.create_step(project_id, ["origin"], "blocked", "decider")
+    second = client.create_step(project_id, ["origin"], "ready", "decider")
+    assert first.ok and second.ok
+    first_id = first.data["id"]
+    second_id = second.data["id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET priority = 10, reconciliation_required = 1 "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, first_id),
+        )
+    loop = _prepare_execute_loop(client, tmp_path / "recovery")
+    project = client.get_project(project_id)
+    blocked_step = next(step for step in project.steps if step.id == first_id)
+    loop.step_recovery.save(
+        {
+            "project_id": project_id,
+            "step_id": first_id,
+            "status": "claim_pending",
+            "instance": [project.project.created_at, blocked_step.created_at],
+            "worker": "mock-worker",
+            "worker_identity": worker_identity(loop.config.workers[0]),
+            "submission_key": "permanent-rejection-claim",
+            "release_key": "permanent-rejection-release",
+            "claim_attempts": 0,
+            "summary_attempts": 0,
+            "commit_attempts": 0,
+            "created_at": time.time(),
+            "retry_after": 0,
+        }
+    )
+    summaries = client.list_projects()
+    loop._initialize_decide_checkpoints(summaries)
+
+    assert loop._try_dispatch_project(summaries[0]) is False
+    rejected = loop.step_recovery.load(project_id, first_id)
+    assert rejected is not None
+    assert rejected["status"] == "needs_attention"
+    assert rejected["reason"] == "claim_rejected"
+    assert rejected["last_claim_status"] == 409
+
+    summaries = client.list_projects()
+    assert loop._try_dispatch_project(summaries[0]) is True
+    assert len(loop.executor.calls) == 1
+    assert loop.executor.calls[0][0][6].id == second_id
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id = ? AND step_id = ?",
+            (project_id, first_id),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id = ? AND step_id = ?",
+            (project_id, second_id),
+        ).fetchone()[0] == 1
 
 
 def test_executor_submit_failure_exact_releases_and_quarantines_execution(

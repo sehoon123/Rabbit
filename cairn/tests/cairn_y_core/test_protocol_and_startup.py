@@ -6,8 +6,8 @@ import pytest
 
 from cairn.cli import main
 from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
-from cairn.dispatcher.runtime.startup_healthcheck import (
-    StartupHealthcheckResult,
+from cairn.dispatcher.scheduler.loop import resolve_runtime_root
+from cairn.dispatcher.runtime.startup_healthcheck import (    StartupHealthcheckResult,
     format_failure_summary,
 )
 from cairn.server import db
@@ -28,6 +28,17 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
     with db.get_conn() as conn:
         row = conn.execute("SELECT version, source_commit, migration_checksum FROM schema_migrations").fetchone()
     assert tuple(row) == (db.R1_SCHEMA_VERSION, db.R1_SOURCE_COMMIT, db.R1_MIGRATION_CHECKSUM)
+
+
+def test_runtime_root_uses_persistent_override_or_config_directory(tmp_path, monkeypatch) -> None:
+    config_path = tmp_path / "config" / "dispatch.yaml"
+    configured = tmp_path / "persistent-runtime"
+
+    monkeypatch.delenv("CAIRN_RUNTIME_ROOT", raising=False)
+    assert resolve_runtime_root(config_path) == config_path.parent / ".runtime"
+
+    monkeypatch.setenv("CAIRN_RUNTIME_ROOT", str(configured))
+    assert resolve_runtime_root(config_path) == configured.resolve()
 
 
 def test_client_request_failure_returns_status_zero() -> None:

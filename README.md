@@ -146,7 +146,7 @@ docker compose ps
 docker compose down
 ```
 
-数据库保存在 `./datas/cairn/`，报告证据保存在 Docker volume `rabbit-pentest-artifacts`。服务默认只绑定 `127.0.0.1:8000`。前端在 Docker 构建过程中自动构建，无需预先执行 npm 命令。Compose 的默认 Server command 不执行 migration；首次安装和升级必须单独运行 `cairn migrate`。普通 `cairn serve` 只校验 schema version/checksum，不会自动修改数据库。
+数据库保存在 `./datas/cairn/`，claim/recovery journal 保存在 `./datas/runtime/`，报告证据保存在 Docker volume `rabbit-pentest-artifacts`。服务默认只绑定 `127.0.0.1:8000`。前端在 Docker 构建过程中自动构建，无需预先执行 npm 命令。Compose 的默认 Server command 不执行 migration；首次安装和升级必须单独运行 `cairn migrate`。普通 `cairn serve` 只校验 schema version/checksum，不会自动修改数据库。
 
 > 修改 `dispatch.local.yaml` 后需要 `docker compose up -d --force-recreate pentest-dispatcher` 才会生效：它是单文件 bind mount，普通 `restart` 不会重新加载。
 

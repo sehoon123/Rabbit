@@ -23,7 +23,7 @@
 - 종료된 Step의 worker attribution과 기존 screenshot bytes/hash, Finding projection을 보존한다.
 - 새 Project의 명시적 `strict_v1` 및 0 revision/generation 저장.
 
-`POST /projects`에는 authenticated actor, RFC 8785 request hash, `Idempotency-Key`, 원래 201 response replay와 K/P/E response header를 domain row와 같은 transaction으로 연결했다. Operator Hint 생성도 Hint, scoped counter, `knowledge_revision`, `hint.created` event와 receipt를 한 transaction으로 commit한다. 아직 포함하지 않는 항목은 나머지 strict mutation의 receipt/revision, execution claim/fencing, Artifact upload, tool invocation과 새 endpoint다. 따라서 PR-02는 `in_progress`이며 두 경로만으로 R-AC-04/05/33 전체를 충족했다고 보지 않는다.
+`POST /projects`에는 authenticated actor, RFC 8785 request hash, `Idempotency-Key`, 원래 201 response replay와 K/P/E response header를 domain row와 같은 transaction으로 연결했다. Operator Hint 생성도 Hint, scoped counter, `knowledge_revision`, `hint.created` event와 receipt를 한 transaction으로 commit한다. 아직 포함하지 않는 항목은 나머지 strict mutation의 receipt/revision, conclude fencing, trusted reconciliation/cleanup, Artifact upload, tool invocation과 새 endpoint다. 따라서 PR-02는 `in_progress`이며 두 경로만으로 R-AC-04/05/33 전체를 충족했다고 보지 않는다.
 
 ## strict 활성화 gate
 
@@ -39,7 +39,7 @@ Execute claim의 서버 단위는 `/projects/{project_id}/steps/{step_id}/claim`
 
 Step heartbeat와 `/intents/{id}/heartbeat` alias는 동일한 공통 transition을 사용한다. host actor, `Idempotency-Key`, `X-Rabbit-Execution-Id`, `X-Rabbit-Project-Epoch`, `X-Rabbit-Generation`과 현재 owner/project/epoch/generation/active pointer/unexpired lease를 receipt 조회 전에 검사한다. 최초 heartbeat만 claimed→running과 `started_at` 설정을 수행하고 서버 시계로 lease와 Step heartbeat를 연장하며, 동일 key/body/identity replay는 저장 응답을 반환해 다시 연장하지 않는다. heartbeat는 K/P/E를 올리지 않는다.
 
-Dispatcher는 claim 호출 전에 `claim_pending` checkpoint에 worker identity, submission key, 시도 시각을 fsync/rename으로 저장한다. 응답 손실, 성공 응답의 malformed JSON, identity header 손실 뒤에는 replacement claim을 만들지 않고 같은 key의 receipt를 복구한다. 유효 identity를 얻은 뒤에만 checkpoint에 execution tuple과 별도 stable release key를 결합하고 task를 submit한다.
+Dispatcher는 claim 호출 전에 `claim_pending` checkpoint에 worker identity, submission key, 시도 시각을 fsync/rename으로 저장한다. Compose에서는 이 authority journal을 `./datas/runtime/`에 bind mount하고 `CAIRN_RUNTIME_ROOT=/cairn/.runtime`으로 고정한다. Native 기본값은 config directory의 `.runtime`이며, 다른 persistent root는 같은 환경변수로 지정한다. 응답 손실, 성공 응답의 malformed JSON, identity header 손실 뒤에는 replacement claim을 만들지 않고 같은 key의 receipt를 복구한다. 유효 identity를 얻은 뒤에만 checkpoint에 execution tuple과 별도 stable release key를 결합하고 task를 submit한다. Transport/5xx uncertainty만 같은 key로 backoff retry하며, definitive 4xx는 `needs_attention`으로 격리해 다른 Step 선택을 막지 않는다.
 
 Step release와 `/intents/{id}/release` alias는 host actor, idempotency key와 full execution tuple을 요구한다. 활성 execution만 cancel/revoke/finish하고 정확히 일치하는 Step pointer/worker/heartbeat를 지우며 generation을 증가시킨다. lifecycle event, response receipt와 domain transition은 한 transaction이고 같은 key replay는 terminalization 뒤에도 원 응답 metadata를 돌려준다. cleanup/effect certainty가 없으므로 `cleanup_confirmed=0`을 유지하고 `reconciliation_required=1`로 격리해 새 claim을 막는다.
 

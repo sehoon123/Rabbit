@@ -49,6 +49,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./${CAIRN_DISPATCH_CONFIG:-dispatch.local.yaml}:/cairn/dispatch.yaml
       - ./.rabbit:/cairn/.rabbit:ro
+      - ./datas/runtime/:/cairn/.runtime/
       - rabbit-pentest-artifacts:/audit-data
     env_file:
       - .env
@@ -57,6 +58,7 @@ services:
       CAIRN_DISPATCHER_INTERNAL_HOST: "0.0.0.0"
       CAIRN_DISPATCHER_INTERNAL_PORT: "8989"
       CAIRN_PROJECT_CONTEXT_ROOT: "/cairn/.rabbit/context"
+      CAIRN_RUNTIME_ROOT: "/cairn/.runtime"
       CAIRN_WORKER_EGRESS_PROXY_URL: ""
     depends_on:
       pentest-server:

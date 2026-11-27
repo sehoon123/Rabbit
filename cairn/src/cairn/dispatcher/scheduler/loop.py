@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 import subprocess
 import time
@@ -28,6 +29,13 @@ from cairn.dispatcher.tasks.execute import run_execute_task
 from cairn.server.models import ProjectDetail, ProjectSummary, Step
 
 LOG = logging.getLogger(__name__)
+
+
+def resolve_runtime_root(config_path: Path) -> Path:
+    configured = os.environ.get("CAIRN_RUNTIME_ROOT", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return config_path.resolve().parent / ".runtime"
 UNHEALTHY_RETRY_AFTER_SECONDS = 5
 REJECTED_RETRY_AFTER_SECONDS = 5
 FAILED_RETRY_BASE_SECONDS = 5
@@ -50,11 +58,10 @@ class DispatcherLoop:
         self.config = DispatchConfig.load(config_path)
         self.client = CairnClient(self.config.server)
         namespace = hashlib.sha256(str(self.config.server).encode()).hexdigest()[:16]
-        # Enabled in container mode too (unlike upstream Cairn-Y): Rabbit dispatches
-        # through worker containers, and the store only needs dispatcher-local disk.
-        # Records are transient; recreating the dispatcher container just re-runs steps.
+        # Claim and recovery keys are authority state. Keep them under an explicit
+        # persistent root so a process or container replacement can recover them.
         self.step_recovery = StepRecoveryStore(
-            config_path.resolve().parent / ".runtime" / "step-recovery" / namespace)
+            resolve_runtime_root(config_path) / "step-recovery" / namespace)
         if self.config.runtime.execution == "local":
             self.container_manager = LocalBackend(self.config.local or LocalConfig())
         else:
@@ -331,6 +338,9 @@ class DispatcherLoop:
             and s.concluded_at is None
             and s.id not in running_step_ids
             and not s.abandoned
+            and (store is None or self._step_ready(
+                project.project.id, s.id, project=project, step=s
+            ))
         ]
         if unclaimed_steps:
             # Sort by priority (desc) then created_at (asc)
@@ -497,11 +507,26 @@ class DispatcherLoop:
             record["submission_key"],
         )
         if not claim.ok:
-            record.update(
-                status="claim_pending",
-                reason="claim_outcome_uncertain" if claim.status_code == 0 or claim.uncertain else "claim_not_recovered",
-                last_claim_status=claim.status_code,
-            )
+            uncertain = claim.status_code == 0 or claim.uncertain or claim.status_code >= 500
+            if uncertain:
+                delay = (
+                    0
+                    if claim.status_code and claim.uncertain
+                    else min(60, 2 ** min(record.get("claim_attempts", 1), 5))
+                )
+                record.update(
+                    status="claim_pending",
+                    reason="claim_outcome_uncertain",
+                    last_claim_status=claim.status_code,
+                    retry_after=time.time() + delay,
+                )
+            else:
+                record.update(
+                    status="needs_attention",
+                    reason="claim_rejected",
+                    last_claim_status=claim.status_code,
+                    retry_after=0,
+                )
             if store:
                 store.save(record)
             return False
@@ -545,7 +570,13 @@ class DispatcherLoop:
             )
             if store:
                 store.save(record)
-            LOG.error("步骤恢复需要检查：新执行已精确释放 项目=%s 步骤=%s", project.project.id, step.id)
+            if release.ok:
+                LOG.error("步骤恢复需要检查：新执行已精确释放 项目=%s 步骤=%s", project.project.id, step.id)
+            else:
+                LOG.error(
+                    "步骤恢复需要检查：新执行释放未确认 项目=%s 步骤=%s 状态=%s 不确定=%s",
+                    project.project.id, step.id, release.status_code, release.uncertain,
+                )
             return False
 
         record.update(
