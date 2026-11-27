@@ -120,6 +120,21 @@ class ProjectMeta(BaseModel):
     decide: ProjectDecide | None = None
 
 
+class DecisionState(BaseModel):
+    project_id: str
+    execution_id: str
+    owner_actor: str
+    project_epoch: int = Field(ge=0)
+    generation: int = Field(ge=1)
+    status: Literal[
+        "claimed", "running", "succeeded", "failed", "rejected", "cancelled", "expired", "uncertain"
+    ]
+    reason: str | None = None
+    lease_expires_at: str | None = None
+    current: bool
+    project_status: Literal["active", "stopped", "completed"]
+
+
 class ProjectSummary(ProjectMeta):
     fact_count: int
     intent_count: int

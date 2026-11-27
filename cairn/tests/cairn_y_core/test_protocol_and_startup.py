@@ -405,7 +405,14 @@ def test_decision_identity_is_strict_and_claim_retries_same_key() -> None:
     class Session:
         def __init__(self):
             self.calls = []
-            self.responses = iter([Response(503, {}), Response(200, _project_meta())])
+            claimed = _project_meta() | {
+                "decide": {
+                    "worker": "planner", "trigger": "initial",
+                    "started_at": "2026-01-01T00:00:00Z",
+                    "last_heartbeat_at": "2026-01-01T00:00:00Z",
+                }
+            }
+            self.responses = iter([Response(503, {}), Response(200, claimed)])
         def request(self, method, url, **kwargs):
             self.calls.append((method, url, kwargs))
             return next(self.responses)
@@ -492,6 +499,75 @@ def test_apply_plan_retries_uncertain_success_with_identical_body_and_key() -> N
     assert result.ok and len(session.calls) == 2
     assert session.calls[0][2]["json"] == session.calls[1][2]["json"]
     assert {call[2]["headers"]["Idempotency-Key"] for call in session.calls} == {"stable-apply"}
+
+
+def test_heartbeat_extended_lease_apply_and_same_key_replay_use_immutable_fence() -> None:
+    identity = DecisionIdentity.from_headers(_decision_headers())
+    extended_headers = _decision_headers() | {
+        "X-Rabbit-Lease-Expires-At": "2099-01-01T00:01:00Z",
+    }
+    claimed_project = _project_meta() | {
+        "decide": {
+            "worker": "planner", "trigger": "initial",
+            "started_at": "2026-01-01T00:00:00Z", "last_heartbeat_at": "2026-01-01T00:00:01Z",
+        }
+    }
+    delta = PlanDeltaRequest.model_validate({
+        "basis": identity.basis(),
+        "steps": [{
+            "client_key": "step-000", "from": ["origin"],
+            "description": "inspect", "priority": 0,
+        }],
+    }, strict=True)
+    commit = {
+        "execution_id": identity.execution_id, "outcome": "planned",
+        "project": _project_meta(),
+        "created_steps": {"step-000": "s001"}, "created_goals": {},
+        "knowledge_revision": 4, "planning_revision": 6, "event_seq": 7,
+        "acknowledged_knowledge_revision": 4,
+        "acknowledged_decision_event_seq": 6,
+    }
+
+    class Response:
+        status_code = 200
+        text = "{}"
+        def __init__(self, payload):
+            self.payload = payload
+            self.headers = extended_headers
+        def json(self): return self.payload
+
+    class Session:
+        def __init__(self):
+            self.responses = iter([Response(claimed_project), Response(commit), Response(commit)])
+            self.calls = []
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            return next(self.responses)
+
+    client = CairnClient("http://server")
+    session = Session()
+    client._local.session = session
+    heartbeat = client.heartbeat_decision("proj_001", "planner", identity, "heartbeat-key")
+    assert heartbeat.ok
+    refreshed = DecisionIdentity.from_headers(heartbeat.headers)
+    assert refreshed.lease_expires_at != identity.lease_expires_at
+    assert refreshed.same_fence(identity)
+    assert client.apply_plan("proj_001", identity, delta, "stable-apply").ok
+    assert client.apply_plan("proj_001", identity, delta, "stable-apply").ok
+    apply_calls = session.calls[1:]
+    assert {call[2]["headers"]["Idempotency-Key"] for call in apply_calls} == {"stable-apply"}
+    assert apply_calls[0][2]["json"] == apply_calls[1][2]["json"]
+
+
+def test_decision_identity_rejects_noncanonical_wire_values() -> None:
+    headers = _decision_headers()
+    for replacement in (
+        {"X-Rabbit-Generation": "03"},
+        {"X-Rabbit-Project-Epoch": "+2"},
+        {"X-Rabbit-Lease-Expires-At": "2099-1-01T00:00:00Z"},
+    ):
+        with pytest.raises(ValueError, match="malformed Decision identity"):
+            DecisionIdentity.from_headers(headers | replacement)
 
 
 def test_apply_plan_does_not_retry_definitive_4xx() -> None:

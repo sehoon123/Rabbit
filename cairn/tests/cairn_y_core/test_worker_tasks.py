@@ -399,6 +399,91 @@ def test_decide_commit_pending_restart_replays_only_exact_plan(monkeypatch, tmp_
     assert client.applied_plans[0][3] == record["commit_key"]
 
 
+def test_decide_unreadable_success_then_invalid_receipt_preserves_exact_plan_and_key(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
+    delta = decide.normalize_plan_delta(
+        "steps", {"steps": [{"from": ["f001"], "description": "durable", "priority": 0}]}, identity,
+    )
+    expected = delta.model_dump(mode="json", by_alias=True)
+    record.update(status="commit_pending", plan_delta=expected)
+    store.save(record)
+    wire_outcomes = ["unreadable_success", "invalid_receipt"]
+    client.apply_plan = lambda *_args, **_kwargs: ApiResult(  # type: ignore[method-assign]
+        409, data={"detail": {"code": "INVALID_APPLY_RECEIPT"}}
+    )
+
+    assert decide.run_decision_receipt_recovery(client, store, store.load(project.project.id)) == "needs_attention"
+    assert wire_outcomes == ["unreadable_success", "invalid_receipt"]
+    saved = store.load(project.project.id)
+    assert saved["status"] == "needs_attention"
+    assert saved["plan_delta"] == expected
+    assert saved["commit_key"] == record["commit_key"]
+    assert client.released_decisions == []
+
+
+def test_decide_success_checkpoint_ambiguity_preserves_plan_and_never_releases(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
+    delta = decide.normalize_plan_delta(
+        "steps", {"steps": [{"from": ["f001"], "description": "durable", "priority": 0}]}, identity,
+    )
+    expected = delta.model_dump(mode="json", by_alias=True)
+    record.update(status="commit_pending", plan_delta=expected)
+    store.save(record)
+    original_save = store.save
+    failed = False
+
+    def ambiguous_save(value):
+        nonlocal failed
+        if value.get("status") == "done" and not failed:
+            failed = True
+            raise OSError("fsync outcome unknown")
+        original_save(value)
+
+    monkeypatch.setattr(store, "save", ambiguous_save)
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease())
+
+    outcome = decide.run_decide_task(
+        config, client, FakeContainerManager(), project, snapshot_bytes, config.workers[0],
+        identity, record["release_key"], record["commit_key"], TaskCancellation(), store,
+    )
+
+    assert outcome == "needs_attention"
+    saved = store.load(project.project.id)
+    assert saved["status"] == "needs_attention"
+    assert saved["plan_delta"] == expected
+    assert saved["commit_key"] == record["commit_key"]
+    assert client.released_decisions == []
+
+
+def test_decide_precommit_container_exception_durably_releases(monkeypatch, tmp_path) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
+    containers = FakeContainerManager()
+    containers.ensure_running = lambda *_args: (_ for _ in ()).throw(RuntimeError("start failed"))  # type: ignore[method-assign]
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease())
+
+    outcome = decide.run_decide_task(
+        config, client, containers, project, snapshot_bytes, config.workers[0],
+        identity, record["release_key"], record["commit_key"], TaskCancellation(), store,
+    )
+
+    assert outcome == "failed"
+    assert store.load(project.project.id)["status"] == "done"
+    assert client.released_decisions[0][3] == record["release_key"]
+
+
 def test_decide_parse_failure_releases_exact_identity_and_stable_key(monkeypatch, tmp_path) -> None:
     config = make_config()
     project = make_project()

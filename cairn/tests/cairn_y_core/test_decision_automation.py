@@ -88,6 +88,39 @@ def _apply(client: TestClient, project_id: str, claim, body: dict, key: str = "p
     )
 
 
+def test_exact_decision_state_reports_current_then_terminal_without_owning_state(client) -> None:
+    project_id = _create_project(client, title="state authority")
+    claim = _claim(client, project_id, key="state-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    path = f"/projects/{project_id}/decisions/{execution_id}/state"
+
+    current = client.get(path, headers=_identity_headers(claim))
+    assert current.status_code == 200, current.text
+    assert current.json() == {
+        "project_id": project_id,
+        "execution_id": execution_id,
+        "owner_actor": "service:dispatcher",
+        "project_epoch": int(claim.headers["X-Rabbit-Project-Epoch"]),
+        "generation": int(claim.headers["X-Rabbit-Generation"]),
+        "status": "claimed",
+        "reason": None,
+        "lease_expires_at": claim.headers["X-Rabbit-Lease-Expires-At"],
+        "current": True,
+        "project_status": "active",
+    }
+
+    released = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/release",
+        headers=_identity_headers(claim, key="state-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+    terminal = client.get(path, headers=_identity_headers(claim))
+    assert terminal.status_code == 200
+    assert terminal.json()["status"] == "cancelled"
+    assert terminal.json()["current"] is False
+
+
 def test_claim_persists_exact_non_ascii_snapshot_hash_identity_and_claim_event(client) -> None:
     project_id = _create_project(client)
     claim = _claim(client, project_id)

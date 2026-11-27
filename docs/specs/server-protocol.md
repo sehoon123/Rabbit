@@ -144,11 +144,12 @@ Rabbit 支持项目级 decide lease，用来表示“某个 Worker 正在对整�
 
 - `POST /projects/{project_id}/decisions/claim`
 - `GET /projects/{project_id}/decisions/{execution_id}/snapshot`
+- `GET /projects/{project_id}/decisions/{execution_id}/state`
 - `POST /projects/{project_id}/decisions/{execution_id}/heartbeat`
 - `POST /projects/{project_id}/decisions/{execution_id}/apply`
 - `POST /projects/{project_id}/decisions/{execution_id}/release`
 
-这些接口只接受 internal host 身份。所有 POST 都要求 `Idempotency-Key`；snapshot、heartbeat 和 release 要求 `X-Rabbit-Execution-Id`、`X-Rabbit-Project-Epoch` 和 `X-Rabbit-Generation`。claim/heartbeat/release 响应提供完整 execution/epoch/generation/lease、输入 K/P/E、snapshot SHA-256 和 receipt replay header。snapshot GET 不要求 lease header，返回 claim 时持久化的原始 UTF-8 JSON bytes，绝不从当前图重建。
+这些接口只接受 internal host 身份。`state` 是 exact project/execution/owner/epoch/generation 的只读 authority view，返回 stored status/reason/lease、current 判定和 Project status；它不拥有或推进 lifecycle。所有 POST 都要求 `Idempotency-Key`；snapshot、state、heartbeat 和 release 要求 `X-Rabbit-Execution-Id`、`X-Rabbit-Project-Epoch` 和 `X-Rabbit-Generation`。claim/heartbeat/release 响应提供完整 execution/epoch/generation/lease、输入 K/P/E、snapshot SHA-256 和 receipt replay header。snapshot GET 不要求 lease header，返回 claim 时持久化的原始 UTF-8 JSON bytes，绝不从当前图重建。
 
 claim 在一个写事务中建立 `kind=decide` execution、不可变 RFC 8785 `ProjectDetail` snapshot、display lease、`decision.claimed` event 和 receipt。同 actor/key/body replay 返回原始 body、身份和输入 revision，即使当前图或 execution 状态已经变化。Heartbeat、apply 和 release 以 execution tuple 而不是 worker 字符串为权威。
 
@@ -156,7 +157,11 @@ Apply 接受 strict `PlanDeltaRequest`：总操作最多 64，单项 source 最�
 
 每个 Decision event payload 的 canonical bytes 与实际 JSON UTF-8 bytes 都不得超过 16 KiB。`decision.applied`/`decision.incomplete` 在持有 `BEGIN IMMEDIATE` 时预测并断言下一 event sequence，先构造最终 `PlanCommit`，再提交 canonical request hash、submission-key SHA-256、完整 response SHA-256、identity/basis/result kind。Created-map event sample 只包含 `client_key_sha256` 与 server ID，并保留 exact `total_count`；完整 mapping 仅在 receipt/PlanCommit 中并由 response digest 绑定。Replay 先做 exact-type metadata/body/event validation，再验证这些独立 commitment；历史 replay 不与 live ProjectMeta 比较，因此 rename、reopen 或 successor 不会改写原始响应。
 
-旧 `/decide/*` 和 `/reason/*` 是兼容 display lease，不是自动化 PlanDelta 路径；它们仍可用，但不能与 active automated Decision 重叠。Dispatcher 尚未切换到新 apply 路径。
+Apply 的失败 detail 使用有界 code 区分 stale fence/identity、invalid PlanDelta、idempotency conflict、invalid existing receipt 与 unresolved authority。Dispatcher 只有在 proven stale 或 proven invalid plan 时 exact-release；receipt/idempotency/malformed success 保留 exact body/key 并隔离。
+
+旧 `/decide/*` 和 `/reason/*` 是兼容 display lease，不是自动化 PlanDelta 路径；它们仍可用，但不能与 active automated Decision 重叠。Dispatcher 已切换到 stored snapshot/atomic apply，并以 journal receipt recovery 为最高优先级。
+
+Decision success/release/expiry 都不会写 `cleanup_confirmed`。在可信 supervisor/operator 提供 cleanup evidence 前，terminal Decision 的 Project stop/resume rollout 仍被阻塞；协议没有自动确认或绕过路径。
 
 保留的 Step/intent/Goal/完成/reopen 写接口在语义状态变化时，于原事务内只增加一次 planning revision 并写一条有界 planning event；无变化 PATCH 不增加 revision。可变 ID 审计元数据保留精确总数和排序后的前 32 个 ID，graph relation 仍保存命令请求的全部 source。Reopen 因创建 Fact 还增加一次 knowledge revision。Event authority 来自已认证 actor，request 中的 `creator`/`worker` 仍只是显示字段。Project list 额外返回 current K/P/E、acknowledged K/E、decide generation 和服务端计算的 `decision_event_pending`；不存在 acknowledged P 字段。Relevant event 仅为 `step.finished`、`decision.released`、`decision.expired`、`decision.continue_required`；不得把原始 E 不等式当作调度条件。
 

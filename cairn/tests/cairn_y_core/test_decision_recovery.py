@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 
+import pytest
+
 from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.step_recovery import worker_identity
@@ -71,6 +73,40 @@ def test_decision_recovery_corruption_fails_closed_and_preserves_evidence(tmp_pa
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda value: value.pop("generation"),
+        lambda value: value.update(status=[]),
+        lambda value: value.update(generation=10**1000),
+    ],
+)
+def test_decision_recovery_malformed_fields_fail_closed_without_touching_bytes(
+    tmp_path, mutation,
+) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record, identity, content = _record(store, project)
+    record.update(
+        status="running",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=content.decode(),
+    )
+    mutation(record)
+    path = store._path(project.project.id)
+    path.write_text(__import__("json").dumps(record), encoding="utf-8")
+    before = path.read_bytes()
+    assert store.load(project.project.id)["reason"] == "checkpoint_unreadable"
+    assert path.read_bytes() == before
+
+
 def test_decision_recovery_archives_project_id_reuse(tmp_path) -> None:
     store = DecisionRecoveryStore(tmp_path / "decisions")
     old = make_project()
@@ -81,6 +117,30 @@ def test_decision_recovery_archives_project_id_reuse(tmp_path) -> None:
     assert store.for_project(new) is None
     assert len(list(store.root.glob("archived-*.json"))) == 1
     assert not store._path(old.project.id).exists()
+
+
+def test_decision_recovery_preserves_valid_delta_when_quarantined(tmp_path) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record, identity, content = _record(store, project)
+    record.update(
+        status="needs_attention",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=content.decode(),
+        plan_delta={
+            "basis": identity.basis(),
+            "no_op": {"kind": "terminal_limitation", "code": "blocked", "description": "bounded"},
+        },
+    )
+    store.save(record)
+    assert store.load(project.project.id)["plan_delta"] == record["plan_delta"]
 
 
 def test_decision_recovery_rejects_delta_before_commit_pending(tmp_path) -> None:

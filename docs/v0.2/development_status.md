@@ -8,7 +8,7 @@ R0 branch: `dot/r0-v02` at `3a8cd27`
 
 Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
 
-Current automation priority: implement S1/PR-03 Unit C Dispatcher claim → stored snapshot → one atomic PlanDelta apply on the GPT-6.2 accepted-with-notes Unit B and accepted planning-revision prerequisite. Unit A's final acceptance remains pending, but its review findings are fixed. S0 remains WIP and does not establish a performance gain.
+Current automation priority: re-review S1/PR-03 Unit C after its GPT-6.2 findings were fixed. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -29,7 +29,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | Automation / S0 | `implemented; WIP; review_findings_fixed` | caller-first architecture와 test-only offline scripted accepted/rejected oracle sample | final review pending; performance gain을 주장하지 않음 |
 | R0 / PR-01 | `complete` | source pin, 환경·lock hash, B0/B1/B2 baseline, frontend build, synthetic Finding projection fixture | Windows와 live gate는 R2/R3/R5에서 수행 |
 | R1 / PR-02 | `in_progress` | versioned additive migration, schema checksum, explicit migration, legacy 격리, receipts/events/artifacts storage, RFC 8785 hash, Project 생성 receipt, Hint K/event/receipt, bounded Project status receipt/CAS | 나머지 operator mutation receipt/revision, Artifact API |
-| R1 / PR-03 | `in_progress; Unit A review_findings_fixed; prerequisite_accepted; Unit B accepted_with_notes` | internal-host Decision claim/snapshot/heartbeat/release/apply, deterministic immutable RFC 8785 ProjectDetail bytes/hash, receipt/event replay validation, completion revocation, execution identity fence, retained planning-writer P/E와 accepted relevant-event summary policy, atomic bounded PlanDelta와 input-only K/E acknowledgement | Unit A final acceptance; Unit B independent review; Unit C Dispatcher 전환 |
+| R1 / PR-03 | `in_progress; Unit A review_findings_fixed; prerequisite_accepted; Unit B accepted_with_notes; Unit C review_findings_fixed` | internal-host Decision claim/snapshot/state/heartbeat/release/apply, deterministic immutable RFC 8785 ProjectDetail bytes/hash, receipt/event replay validation, completion revocation, execution identity fence, retained planning-writer P/E와 accepted relevant-event summary policy, atomic bounded PlanDelta, strict Dispatcher response validation과 receipt-first recovery | Unit A final acceptance; Unit C exact-model re-review; trusted Decision cleanup supervision |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
 | R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; receipt-backed stop/resume project-epoch CAS; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 worker-independent event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
 | R2 / PR-06 | `in_progress` | POSIX LocalProcess의 communicate 단일 signalling/reap owner, 비동기 cancel/kill request, clean EOF 관측, bounded TERM→KILL, container exec/stream 보수적 관측; Execute control outcome의 `runtime_terminal` 제출 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, `cleanup_confirmed` producer |
@@ -53,6 +53,14 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 - terminal/replay: accepted apply predicts/asserts terminal event sequence(s), builds the final PlanCommit before event insertion, terminalizes the exact Decision, clears only the exact display generation, and atomically stores the receipt. The at-most-16-KiB terminal event independently commits canonical request hash, submission-key SHA-256, full PlanCommit response SHA-256, identity/basis/result kind, and digest-only bounded created-map samples with exact counts. Replay exact-type-validates metadata/body/event before comparisons or headers, verifies those commitments, and returns historical ProjectMeta without comparing it to live rename/reopen/successor state. Receipt copy, coherent body/meta corruption, unsampled-map corruption and bool/int tricks fail closed with 409.
 - consumed limitation choice: typed `terminal_limitation` is an accepted review of stored input, acknowledges its K/E, returns incomplete and does not advance P. It is not scheduling-relevant; Unit C must backoff rather than spin on the same basis. `decision.applied`/`decision.incomplete` alone likewise do not set pending.
 - scope/status: DDL/schema/checksum, Dispatcher, live Fact, SDK, context/resources, security, cleanup and migration are unchanged. GPT-6.2 Sol Unit B rereview는 `accepted with notes`; apply identity headers의 parser/storage 범위는 signed-64-bit지만 canonical request envelope의 유효 범위는 I-JSON safe integer이며 초과 시 422다. 성능 향상은 주장하지 않는다.
+
+### S1/PR-03 Unit C Dispatcher recovery
+
+- response/authority: immutable execution/epoch/generation/input K/P/E/snapshot fence validation is separate from the mutable lease. Claim, snapshot, heartbeat/release and PlanCommit responses are strictly bound to their request, canonical integers/timestamps, expected display and exact created client-key maps. An internal-host exact Decision state read reports stored terminal/current authority without becoming a state owner; restart recovery checks it and immediately extends a still-current lease before rerunning a CLI.
+- recovery/order: journaled apply/release receipt recovery runs first and can run for inactive/completed/stopped Projects without a model, container or worker process. Existing Execute continuation and accepted claim recovery precede fresh Decision; new unclaimed Execute is last and is fenced by both Server display and unreaped local Decide futures. Terminal exact Decision state retires the old journal so the Server's relevant event can admit a successor; a bare 409 never proves terminal.
+- failure safety: bounded apply codes distinguish stale fence, invalid PlanDelta, idempotency conflict, invalid receipt and unresolved authority. Unresolved/malformed outcomes preserve exact PlanDelta/key in `needs_attention`; stale or proven-invalid plans take exact release, with invalid plans returning failure/backoff. Pre-commit runtime/submit exceptions durably enter exact release recovery, while post-commit ambiguity never releases. Corrupt journals preserve source bytes; valid quarantined PlanDelta is retained.
+- lifecycle gate: Decision success, release and expiry still do not set `cleanup_confirmed`. Stop/resume with a terminal Decision remains blocked until a trusted supervisor/operator can prove cleanup; this unit adds no workaround, cleanup producer, DDL, checksum, migration, live Fact, SDK, context/resource or security change.
+- verification: network-denied focused protocol/recovery/task/scheduler/mock/automation/planning `175 passed`, `0 failed`, `0 skipped`; network-denied full `639 passed` plus the preserved parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile and `git diff --check` pass. GPT-6.2 findings are fixed and exact-model re-review is `pending`.
 
 ### S1/PR-03 planning revision / relevant-event prerequisite
 
@@ -133,6 +141,9 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
+- S1/PR-03 Unit C finding-fix focused protocol/recovery/task/scheduler/mock/automation/planning, network denied: `175 passed`, `0 failed`, `0 skipped`
+- S1/PR-03 Unit C finding-fix network-denied full: `639 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
+- S1/PR-03 Unit C changed Python compile과 `git diff --check`: pass
 - S1/PR-03 Unit B post-fix decision automation: `64 passed`, `0 failed`, `0 skipped`
 - S1/PR-03 Unit B post-fix decision/planning/server/status/mock/migration focused, network denied: `172 passed`, `0 failed`, `0 skipped`
 - S1/PR-03 Unit B post-fix network-denied full: `618 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
@@ -167,7 +178,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 ## 실행하지 않은 검증
 
 - `not_run`: S1/PR-03 Unit A 마지막 historical status/release-lease binding 보정 뒤 final acceptance review; findings fixed 상태는 accepted release가 아님
-- `not_run`: Unit C Dispatcher 전환; Unit B atomic PlanDelta는 GPT-6.2 `accepted with notes`, retained planning-writer P/E와 relevant-event prerequisite는 `accepted`
+- `not_run`: Unit C GPT-6.2 finding fixes 뒤 exact-model re-review; 구현과 로컬 검증은 완료됐지만 accepted release를 주장하지 않음
 - `not_run`: Unit A actual provider/network/target, live Fact, SDK, cleanup/migration 변경과 performance comparison; 성능 향상을 주장하지 않음
 - `not_run`: automation architecture/S0 final acceptance review; findings는 수정·로컬 검증했지만 accepted release를 주장하지 않음
 - `not_run`: S0의 실제 model/provider/network/target 실행, CTF solve-rate, 반복 분포, production latency/performance 비교; mock 두 sample로 성능 향상을 주장하지 않음

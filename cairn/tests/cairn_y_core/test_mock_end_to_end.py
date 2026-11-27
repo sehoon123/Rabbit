@@ -20,6 +20,7 @@ from cairn.dispatcher.config import DispatchConfig
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
     ApiResult, DecisionClaim, DecisionIdentity, ExecuteIdentity,
+    validate_decision_project_response, validate_plan_commit_response,
 )
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
@@ -30,7 +31,7 @@ from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.server import app as server_app_module
 from cairn.server import db, report_agent_service
 from cairn.server.app import app
-from cairn.server.models import ProjectDetail, ProjectMeta, ProjectSummary, Settings
+from cairn.server.models import DecisionState, ProjectDetail, ProjectMeta, ProjectSummary, Settings
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
 
@@ -163,11 +164,15 @@ class InProcessClient:
             headers={"Idempotency-Key": idempotency_key},
         )
         if result.ok:
-            identity = DecisionIdentity.from_headers(result.headers)
-            result.data = DecisionClaim(
-                project=result.data if isinstance(result.data, ProjectMeta) else ProjectMeta.model_validate(result.data),
-                identity=identity,
+            project, identity = validate_decision_project_response(
+                result.data,
+                result.headers,
+                project_id=project_id,
+                worker=worker,
+                trigger=trigger,
+                require_display=True,
             )
+            result.data = DecisionClaim(project=project, identity=identity)
         return result
 
     def get_decision_snapshot(self, project_id: str, identity: DecisionIdentity) -> bytes:
@@ -177,34 +182,77 @@ class InProcessClient:
         )
         response.raise_for_status()
         assert hashlib.sha256(response.content).hexdigest() == identity.snapshot_sha256
+        snapshot = ProjectDetail.model_validate_json(response.content, strict=True)
+        assert snapshot.project.id == project_id
+        assert snapshot.project.project_epoch == identity.project_epoch
         return response.content
+
+    def get_decision_state(self, project_id: str, identity: DecisionIdentity) -> ApiResult:
+        response = self.http.get(
+            f"/projects/{project_id}/decisions/{identity.execution_id}/state",
+            headers=identity.request_headers(),
+        )
+        data = response.json() if response.headers.get("content-type", "").startswith("application/json") else None
+        result = ApiResult(response.status_code, data, response.text, response.headers.copy())
+        if result.ok:
+            result.data = DecisionState.model_validate(result.data, strict=True)
+        return result
 
     def heartbeat_decision(
         self, project_id: str, worker: str, identity: DecisionIdentity,
         idempotency_key: str | None = None,
     ) -> ApiResult:
-        return self._post(
+        result = self._post(
             f"/projects/{project_id}/decisions/{identity.execution_id}/heartbeat",
             {"worker": worker},
             headers=identity.request_headers() | {"Idempotency-Key": idempotency_key or uuid.uuid4().hex},
         )
+        if result.ok:
+            try:
+                result.data, _returned = validate_decision_project_response(
+                    result.data, result.headers, project_id=project_id, expected=identity,
+                )
+            except ValueError:
+                result.uncertain = True
+        return result
 
     def release_decision(
         self, project_id: str, worker: str, identity: DecisionIdentity,
         idempotency_key: str,
     ) -> ApiResult:
-        return self._post(
+        result = self._post(
             f"/projects/{project_id}/decisions/{identity.execution_id}/release",
             {"worker": worker},
             headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
         )
+        if result.ok:
+            try:
+                result.data, _returned = validate_decision_project_response(
+                    result.data, result.headers, project_id=project_id, expected=identity,
+                )
+            except ValueError:
+                result.uncertain = True
+        return result
 
     def apply_plan(self, project_id: str, identity: DecisionIdentity, delta, idempotency_key: str) -> ApiResult:
-        return self._post(
+        result = self._post(
             f"/projects/{project_id}/decisions/{identity.execution_id}/apply",
             delta.model_dump(mode="json", by_alias=True),
             headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
         )
+        if result.ok:
+            try:
+                commit, _returned = validate_plan_commit_response(
+                    result.data,
+                    result.headers,
+                    project_id=project_id,
+                    identity=identity,
+                    delta=delta,
+                )
+                result.data = commit
+            except ValueError:
+                result.uncertain = True
+        return result
 
     # ── Compatibility Decide ───────────────────────────────────────────
 

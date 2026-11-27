@@ -1,3 +1,4 @@
+# Rollout blocker: terminal Decision stop/resume requires trusted supervisor/operator cleanup evidence.
 server: http://rabbit-pentest-server:8000
 runtime:
   max_workers: 4

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from collections import deque
+import hashlib
 from concurrent.futures import Future
 from unittest.mock import patch
 
 from cairn.dispatcher.protocol.client import ApiResult
+from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop, WorkerSelection
-from cairn.server.models import ProjectDecide, ProjectMeta, ProjectSummary, Step
+from cairn.server.models import DecisionState, ProjectDecide, ProjectMeta, ProjectSummary, Step
 
 from conftest import (
     make_config,
@@ -128,6 +131,166 @@ def test_dispatch_execute_refuses_malformed_claim_identity_without_submitting() 
     project = make_project(steps=[make_step()])
 
     assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
+
+
+def test_existing_execute_continuation_precedes_fresh_decision() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    project = make_project(steps=[make_step()])
+    record = {"status": "summary_pending"}
+    loop.step_recovery = type(
+        "Store", (), {
+            "for_step": lambda _self, *_args: record,
+            "eligible": staticmethod(lambda _record: True),
+        },
+    )()
+    loop.decision_recovery = None
+    loop.client = type(
+        "Client", (), {
+            "get_project": lambda _self, _id: project,
+            "export_project": lambda _self, _id: "graph",
+        },
+    )()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    dispatched = []
+    loop._dispatch_execute = lambda *_args: dispatched.append("execute") or True
+    loop._dispatch_decision = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("fresh Decision must wait")
+    )
+
+    summary = _summary(
+        knowledge_revision=1,
+        acknowledged_knowledge_revision=0,
+        step_count=1,
+    )
+    assert loop._try_dispatch_project(summary) is True
+    assert dispatched == ["execute"]
+
+
+def test_unreaped_local_decide_future_blocks_new_execute() -> None:
+    from cairn.dispatcher.models import RunningTask
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop._cleanup_pending = set()
+    future = Future()
+    loop.futures = {
+        future: RunningTask(
+            "proj_001", "decide", "test-worker", None,
+            execution_identity=make_decision_identity(), release_key="release-key",
+        ),
+    }
+    project = make_project(steps=[make_step()])
+    loop.step_recovery = None
+    loop.decision_recovery = None
+    loop.client = type("Client", (), {"get_project": lambda _self, _id: project})()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    loop._dispatch_execute = lambda *_args: (_ for _ in ()).throw(
+        AssertionError("new Execute must wait for local Decide reap")
+    )
+
+    assert loop._try_dispatch_project(_summary(step_count=1, unclaimed_step_count=1)) is False
+
+
+def test_inactive_project_decision_receipt_recovery_is_admitted_without_worker() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._log_state = {}
+    identity = make_decision_identity()
+    worker = loop.config.workers[0]
+    record = {
+        "status": "commit_pending", "release_key": "release-key",
+        "worker": worker.name, "worker_identity": worker_identity(worker),
+    }
+    loop.decision_recovery = type(
+        "Store", (), {
+            "for_project": lambda _self, _summary: record,
+            "eligible": staticmethod(lambda _record: True),
+            "identity": staticmethod(lambda _record: identity),
+        },
+    )()
+    submitted = []
+    loop.executor = type(
+        "Executor", (), {
+            "submit": lambda _self, *args: submitted.append(args) or Future(),
+        },
+    )()
+    loop.client = object()
+
+    assert loop._try_dispatch_decision_receipt(_summary(status="completed")) is True
+    assert submitted[0][0].__name__ == "run_decision_receipt_recovery"
+    assert next(iter(loop.futures.values())).worker_name is None
+
+
+def test_terminal_authority_after_downtime_retires_running_journal_without_rerun(tmp_path) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    project = make_project()
+    content = project.model_dump_json(by_alias=True).encode()
+    identity = make_decision_identity()
+    identity = identity.__class__(
+        identity.execution_id, project.project.project_epoch, identity.generation,
+        identity.lease_expires_at, identity.knowledge_revision, identity.planning_revision,
+        identity.event_seq, hashlib.sha256(content).hexdigest(),
+    )
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    worker = loop.config.workers[0]
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        status="running",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=content.decode(),
+    )
+    store.save(record)
+    loop.decision_recovery = store
+    loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
+        worker=worker, blocked_busy=[], blocked_unhealthy=[], blocked_rejected=[],
+        blocked_failed=[], blocked_task_type=[],
+    )
+    terminal = DecisionState(
+        project_id=project.project.id,
+        execution_id=identity.execution_id,
+        owner_actor="service:dispatcher",
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        status="expired",
+        reason="lease_expired",
+        lease_expires_at=identity.lease_expires_at,
+        current=False,
+        project_status="active",
+    )
+    loop.client = type(
+        "Client", (), {
+            "get_decision_state": lambda _self, *_args: ApiResult(200, terminal),
+            "heartbeat_decision": lambda *_args: (_ for _ in ()).throw(
+                AssertionError("terminal authority must not heartbeat")
+            ),
+        },
+    )()
+    loop.executor = type(
+        "Executor", (), {"submit": lambda *_args: (_ for _ in ()).throw(
+            AssertionError("terminal authority must not rerun CLI")
+        )},
+    )()
+
+    assert loop._dispatch_decision(project, _summary(decision_event_pending=True), "event", record=record) is False
+    saved = store.load(project.project.id)
+    assert saved["status"] == "done"
+    assert saved["reason"] == "authority_terminal:expired"
 
 
 def test_active_decide_lease_blocks_new_execute_claims() -> None:

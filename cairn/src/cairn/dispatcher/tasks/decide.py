@@ -68,6 +68,14 @@ def _same_identity(record: dict, identity: DecisionIdentity) -> bool:
     )
 
 
+def _error_code(response) -> str | None:
+    data = response.data
+    if not isinstance(data, dict):
+        return None
+    detail = data.get("detail", data)
+    return detail.get("code") if isinstance(detail, dict) and isinstance(detail.get("code"), str) else None
+
+
 def _release_pending(
     client: CairnClient,
     store: DecisionRecoveryStore,
@@ -130,11 +138,13 @@ def _apply_pending(
         record["project_id"], identity, delta, record["commit_key"],
     )
     if response.ok:
-        record.pop("plan_delta", None)
-        record.update(status="done", reason="plan_committed", retry_after=0)
-        store.save(record)
+        completed = {**record, "status": "done", "reason": "plan_committed", "retry_after": 0}
+        completed.pop("plan_delta", None)
+        store.save(completed)
+        record.clear()
+        record.update(completed)
         return "success"
-    if response.status_code == 0 or response.uncertain or response.status_code >= 500:
+    if response.status_code == 0 or response.status_code >= 500:
         record.update(
             status="commit_pending",
             reason="apply_outcome_uncertain",
@@ -142,15 +152,43 @@ def _apply_pending(
         )
         store.save(record)
         return "commit_pending"
-    if response.status_code == 409:
+    code = _error_code(response)
+    if response.uncertain or code in {
+        "IDEMPOTENCY_CONFLICT", "INVALID_APPLY_RECEIPT", "UNRESOLVED_DECISION_AUTHORITY",
+    }:
+        record.update(
+            status="needs_attention",
+            reason=f"apply_unresolved:{code or 'malformed_success'}",
+            retry_after=0,
+        )
+        store.save(record)
+        return "needs_attention"
+    if code in {"STALE_DECISION_FENCE", "STALE_DECISION_IDENTITY"}:
         return _release_pending(client, store, record, identity, "stale_plan")
-    record.pop("plan_delta", None)
+    if code == "INVALID_PLAN_DELTA" or response.status_code == 422:
+        return _release_pending(client, store, record, identity, "invalid_plan")
     record.update(
         status="needs_attention",
-        reason=f"apply_rejected:{response.status_code}",
+        reason=f"apply_rejected:{response.status_code}:{code or 'unknown'}",
         retry_after=0,
     )
     store.save(record)
+    return "needs_attention"
+
+
+def run_decision_receipt_recovery(
+    client: CairnClient,
+    store: DecisionRecoveryStore,
+    record: dict,
+) -> str:
+    """Replay only a journaled apply/release; never starts worker runtime."""
+    identity = store.identity(record)
+    if record["status"] == "commit_pending":
+        return _apply_pending(client, store, record, identity)
+    if record["status"] == "release_pending":
+        return _release_pending(
+            client, store, record, identity, record.get("reason", "recovery"),
+        )
     return "needs_attention"
 
 
@@ -183,8 +221,10 @@ def run_decide_task(
     lease = HeartbeatLease.for_decision(
         client, project_id, worker.name, identity, config.runtime.interval,
     )
-    lease.start()
+    lease_started = False
     try:
+        lease.start()
+        lease_started = True
         if record["status"] == "commit_pending":
             return _apply_pending(client, recovery_store, record, identity)
         if record["status"] != "running":
@@ -277,5 +317,24 @@ def run_decide_task(
         )
         recovery_store.save(record)
         return _apply_pending(client, recovery_store, record, identity)
+    except Exception as exc:
+        LOG.exception("决策任务阶段失败 项目=%s 状态=%s", project_id, record.get("status"))
+        if record.get("status") == "commit_pending" or "plan_delta" in record:
+            record.update(
+                status="needs_attention",
+                reason=f"post_commit_exception:{type(exc).__name__}",
+                retry_after=0,
+            )
+            recovery_store.save(record)
+            return "needs_attention"
+        if record.get("status") == "release_pending":
+            record.update(reason="release_exception", retry_after=time.time() + 2)
+            recovery_store.save(record)
+            return "release_pending"
+        return _release_pending(
+            client, recovery_store, record, identity,
+            f"runtime_exception:{type(exc).__name__}",
+        )
     finally:
-        lease.stop()
+        if lease_started:
+            lease.stop()

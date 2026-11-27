@@ -11,11 +11,13 @@ from cairn.server.automation import (
     apply_plan_delta,
     claim_decision,
     get_decision_snapshot,
+    get_decision_state,
     heartbeat_decision,
     release_decision,
 )
 from cairn.server.models import (
     DecideClaimRequest,
+    DecisionState,
     HeartbeatRequest,
     PlanCommit,
     PlanDeltaRequest,
@@ -82,6 +84,28 @@ def claim(
     )
     _set_command_headers(response, result)
     return result.project
+
+
+@router.get(
+    "/projects/{project_id}/decisions/{execution_id}/state",
+    response_model=DecisionState,
+)
+def state(
+    project_id: str,
+    execution_id: UUID,
+    request: Request,
+    header_execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**63 - 1)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**63 - 1)],
+):
+    execution = _require_matching_execution(execution_id, header_execution_id)
+    return get_decision_state(
+        project_id=project_id,
+        execution_id=execution,
+        project_epoch=project_epoch,
+        generation=generation,
+        actor_id=_require_internal_actor(request),
+    )
 
 
 @router.get("/projects/{project_id}/decisions/{execution_id}/snapshot")
@@ -165,7 +189,13 @@ def apply(
     project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**63 - 1)],
     generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**63 - 1)],
 ):
-    execution = _require_matching_execution(execution_id, header_execution_id)
+    try:
+        execution = _require_matching_execution(execution_id, header_execution_id)
+    except HTTPException as exc:
+        raise HTTPException(
+            409,
+            {"code": "STALE_DECISION_IDENTITY", "message": "Decision execution header does not match path"},
+        ) from exc
     result = apply_plan_delta(
         project_id=project_id,
         execution_id=execution,

@@ -7,6 +7,7 @@ from typing import Any
 import hashlib
 import logging
 import os
+import re
 import threading
 import uuid
 
@@ -17,6 +18,7 @@ from requests.structures import CaseInsensitiveDict
 
 from cairn.server.models import (
     ConcludeResponse,
+    DecisionState,
     PlanCommit,
     PlanDeltaRequest,
     ProjectDetail,
@@ -38,6 +40,22 @@ class ProtocolError(RuntimeError):
 
 
 _IJSON_MAX_INTEGER = 2**53 - 1
+_CANONICAL_INTEGER = re.compile(r"0|[1-9][0-9]*")
+
+
+def _parse_canonical_integer(value: str) -> int:
+    if not isinstance(value, str) or _CANONICAL_INTEGER.fullmatch(value) is None:
+        raise ValueError("noncanonical integer")
+    return int(value)
+
+
+def _parse_canonical_timestamp(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("noncanonical timestamp")
+    parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
+        raise ValueError("noncanonical timestamp")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,14 +75,13 @@ class DecisionIdentity:
         try:
             execution_id = values["X-Rabbit-Execution-Id"]
             parsed_id = uuid.UUID(execution_id)
-            project_epoch = int(values["X-Rabbit-Project-Epoch"])
-            generation = int(values["X-Rabbit-Generation"])
-            lease_expires_at = values["X-Rabbit-Lease-Expires-At"]
-            knowledge_revision = int(values["X-Rabbit-Knowledge-Revision"])
-            planning_revision = int(values["X-Rabbit-Planning-Revision"])
-            event_seq = int(values["X-Rabbit-Event-Seq"])
+            project_epoch = _parse_canonical_integer(values["X-Rabbit-Project-Epoch"])
+            generation = _parse_canonical_integer(values["X-Rabbit-Generation"])
+            lease_expires_at = _parse_canonical_timestamp(values["X-Rabbit-Lease-Expires-At"])
+            knowledge_revision = _parse_canonical_integer(values["X-Rabbit-Knowledge-Revision"])
+            planning_revision = _parse_canonical_integer(values["X-Rabbit-Planning-Revision"])
+            event_seq = _parse_canonical_integer(values["X-Rabbit-Event-Seq"])
             snapshot_sha256 = values["X-Rabbit-Snapshot-SHA256"]
-            datetime.strptime(lease_expires_at, "%Y-%m-%dT%H:%M:%SZ")
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("claim response has malformed Decision identity headers") from exc
         revisions = (project_epoch, knowledge_revision, planning_revision, event_seq)
@@ -86,6 +103,25 @@ class DecisionIdentity:
             planning_revision,
             event_seq,
             snapshot_sha256,
+        )
+
+    def same_fence(self, other: "DecisionIdentity") -> bool:
+        return (
+            self.execution_id,
+            self.project_epoch,
+            self.generation,
+            self.knowledge_revision,
+            self.planning_revision,
+            self.event_seq,
+            self.snapshot_sha256,
+        ) == (
+            other.execution_id,
+            other.project_epoch,
+            other.generation,
+            other.knowledge_revision,
+            other.planning_revision,
+            other.event_seq,
+            other.snapshot_sha256,
         )
 
     def request_headers(self) -> dict[str, str]:
@@ -110,6 +146,72 @@ class DecisionClaim:
     identity: DecisionIdentity
 
 
+def validate_decision_project_response(
+    data: Any,
+    headers: Mapping[str, str],
+    *,
+    project_id: str,
+    expected: DecisionIdentity | None = None,
+    worker: str | None = None,
+    trigger: str | None = None,
+    require_display: bool = False,
+) -> tuple[ProjectMeta, DecisionIdentity]:
+    identity = DecisionIdentity.from_headers(headers)
+    project = ProjectMeta.model_validate(data, strict=True)
+    if project.id != project_id or project.project_epoch != identity.project_epoch:
+        raise ValueError("Decision project does not match identity")
+    if expected is not None and not identity.same_fence(expected):
+        raise ValueError("Decision response fence does not match request")
+    if require_display:
+        if (
+            project.status != "active"
+            or project.decide is None
+            or project.decide.worker != worker
+            or (trigger is not None and project.decide.trigger != trigger)
+        ):
+            raise ValueError("Decision response display does not match request")
+    return project, identity
+
+
+def validate_plan_commit_response(
+    data: Any,
+    headers: Mapping[str, str],
+    *,
+    project_id: str,
+    identity: DecisionIdentity,
+    delta: PlanDeltaRequest,
+) -> tuple[PlanCommit, DecisionIdentity]:
+    commit = PlanCommit.model_validate(data, strict=True)
+    returned = DecisionIdentity.from_headers(headers)
+    expected_step_keys = {step.client_key for step in delta.steps}
+    expected_goal_keys = {
+        change.client_key for change in delta.sub_goals if hasattr(change, "client_key")
+    }
+    is_terminal_limitation = delta.no_op is not None and delta.no_op.kind == "terminal_limitation"
+    advances_planning = bool(delta.steps or delta.step_updates or delta.sub_goals or delta.completion)
+    if (
+        not returned.same_fence(identity)
+        or commit.execution_id != identity.execution_id
+        or commit.project.id != project_id
+        or commit.project.decide is not None
+        or commit.outcome != ("incomplete" if is_terminal_limitation else "planned")
+        or set(commit.created_steps) != expected_step_keys
+        or set(commit.created_goals) != expected_goal_keys
+        or commit.acknowledged_knowledge_revision != identity.knowledge_revision
+        or commit.acknowledged_decision_event_seq != identity.event_seq
+        or commit.planning_revision != identity.planning_revision + int(advances_planning)
+        or commit.knowledge_revision < identity.knowledge_revision
+        or commit.event_seq <= identity.event_seq
+    ):
+        raise ValueError("PlanCommit does not match submitted Decision")
+    if delta.completion is not None and commit.project.status == "completed":
+        if commit.project.project_epoch != identity.project_epoch + 1:
+            raise ValueError("completed Project epoch does not match Decision")
+    elif commit.project.status != "active" or commit.project.project_epoch != identity.project_epoch:
+        raise ValueError("PlanCommit Project does not match Decision")
+    return commit, returned
+
+
 @dataclass(frozen=True, slots=True)
 class ExecuteIdentity:
     execution_id: str
@@ -122,11 +224,10 @@ class ExecuteIdentity:
         values = CaseInsensitiveDict(headers)
         try:
             execution_id = values["X-Rabbit-Execution-Id"]
-            project_epoch = int(values["X-Rabbit-Project-Epoch"])
-            generation = int(values["X-Rabbit-Generation"])
-            lease_expires_at = values["X-Rabbit-Lease-Expires-At"]
+            project_epoch = _parse_canonical_integer(values["X-Rabbit-Project-Epoch"])
+            generation = _parse_canonical_integer(values["X-Rabbit-Generation"])
+            lease_expires_at = _parse_canonical_timestamp(values["X-Rabbit-Lease-Expires-At"])
             parsed_id = uuid.UUID(execution_id)
-            datetime.strptime(lease_expires_at, "%Y-%m-%dT%H:%M:%SZ")
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("claim response has malformed Execute identity headers") from exc
         if str(parsed_id) != execution_id or project_epoch < 0 or generation < 1:
@@ -228,10 +329,14 @@ class CairnClient:
             result = self._request_json("POST", path, json=body, headers=headers)
             if result.ok:
                 try:
-                    identity = DecisionIdentity.from_headers(result.headers)
-                    project = ProjectMeta.model_validate(result.data, strict=True)
-                    if project.id != project_id:
-                        raise ValueError("claim project does not match request")
+                    project, identity = validate_decision_project_response(
+                        result.data,
+                        result.headers,
+                        project_id=project_id,
+                        worker=worker,
+                        trigger=trigger,
+                        require_display=True,
+                    )
                     result.data = DecisionClaim(project=project, identity=identity)
                 except ValueError:
                     result.uncertain = True
@@ -280,10 +385,13 @@ class CairnClient:
                 headers["X-Rabbit-Lease-Expires-At"] = identity.lease_expires_at
                 returned = DecisionIdentity.from_headers(headers)
                 snapshot = ProjectDetail.model_validate_json(content, strict=True)
-                if snapshot.project.id != project_id:
+                if (
+                    snapshot.project.id != project_id
+                    or snapshot.project.project_epoch != identity.project_epoch
+                ):
                     raise ValueError("snapshot project mismatch")
                 if (
-                    returned != identity
+                    not returned.same_fence(identity)
                     or hashlib.sha256(content).hexdigest() != identity.snapshot_sha256
                 ):
                     raise ValueError("identity or digest mismatch")
@@ -295,6 +403,34 @@ class CairnClient:
             return content
         assert last_error is not None
         raise last_error
+
+    def get_decision_state(
+        self, project_id: str, identity: DecisionIdentity,
+    ) -> ApiResult:
+        path = f"/projects/{project_id}/decisions/{identity.execution_id}/state"
+        try:
+            response = self._session().get(
+                self._url(path), headers=identity.request_headers(), timeout=self._timeout,
+            )
+        except requests.RequestException as exc:
+            return ApiResult(0, text=str(exc))
+        result = self._response_json(response)
+        if result.ok:
+            try:
+                state = DecisionState.model_validate(result.data, strict=True)
+                if (
+                    state.project_id != project_id
+                    or state.execution_id != identity.execution_id
+                    or state.project_epoch != identity.project_epoch
+                    or state.generation != identity.generation
+                ):
+                    raise ValueError("Decision state does not match request")
+                if state.lease_expires_at is not None:
+                    _parse_canonical_timestamp(state.lease_expires_at)
+                result.data = state
+            except ValueError:
+                result.uncertain = True
+        return result
 
     def heartbeat_decision(
         self,
@@ -347,14 +483,13 @@ class CairnClient:
             result = self._request_json("POST", path, json=body, headers=headers)
             if result.ok:
                 try:
-                    commit = PlanCommit.model_validate(result.data, strict=True)
-                    returned = DecisionIdentity.from_headers(result.headers)
-                    if (
-                        commit.execution_id != identity.execution_id
-                        or commit.project.id != project_id
-                        or returned != identity
-                    ):
-                        raise ValueError("PlanCommit does not match Decision")
+                    commit, _returned = validate_plan_commit_response(
+                        result.data,
+                        result.headers,
+                        project_id=project_id,
+                        identity=identity,
+                        delta=validated,
+                    )
                     result.data = commit
                 except ValueError:
                     result.uncertain = True
@@ -381,29 +516,12 @@ class CairnClient:
             result = self._request_json("POST", path, json=body, headers=headers)
             if result.ok and validate_project:
                 try:
-                    project = ProjectMeta.model_validate(result.data, strict=True)
-                    returned = DecisionIdentity.from_headers(result.headers)
-                    if (
-                        project.id != project_id
-                        or (
-                            returned.execution_id,
-                            returned.project_epoch,
-                            returned.generation,
-                            returned.knowledge_revision,
-                            returned.planning_revision,
-                            returned.event_seq,
-                            returned.snapshot_sha256,
-                        ) != (
-                            identity.execution_id,
-                            identity.project_epoch,
-                            identity.generation,
-                            identity.knowledge_revision,
-                            identity.planning_revision,
-                            identity.event_seq,
-                            identity.snapshot_sha256,
-                        )
-                    ):
-                        raise ValueError("Decision command response does not match request")
+                    project, _returned = validate_decision_project_response(
+                        result.data,
+                        result.headers,
+                        project_id=project_id,
+                        expected=identity,
+                    )
                 except ValueError:
                     result.uncertain = True
             return result
@@ -640,6 +758,10 @@ class CairnClient:
         except requests.RequestException as exc:
             LOG.warning("请求失败 method=%s path=%s 错误=%s", method, path, exc)
             return ApiResult(status_code=0, text=str(exc))
+        return self._response_json(response)
+
+    @staticmethod
+    def _response_json(response) -> ApiResult:
         data: Any | None = None
         uncertain = False
         response_headers = CaseInsensitiveDict(response.headers)

@@ -56,7 +56,10 @@ class DecisionRecoveryStore:
             value = json.loads(path.read_text(encoding="utf-8"))
             self._validate(value, project_id)
             return value
-        except (OSError, ValueError, ValidationError, UnicodeError):
+        except (
+            OSError, ValueError, ValidationError, UnicodeError,
+            KeyError, TypeError, OverflowError,
+        ):
             # Preserve corrupt evidence in place. The caller may not create a new
             # Decision until an operator resolves or archives it.
             return {
@@ -144,14 +147,17 @@ class DecisionRecoveryStore:
         )
 
     def _validate(self, value: object, project_id: object) -> None:
+        if not isinstance(value, dict) or set(value) - _ALLOWED_FIELDS:
+            raise ValueError("invalid Decision checkpoint")
+        status = value.get("status")
         if (
-            not isinstance(value, dict)
-            or set(value) - _ALLOWED_FIELDS
-            or value.get("version") != 1
+            type(value.get("version")) is not int
+            or value["version"] != 1
             or not isinstance(project_id, str)
             or not project_id
             or value.get("project_id") != project_id
-            or value.get("status") not in _STATUSES
+            or not isinstance(status, str)
+            or status not in _STATUSES
         ):
             raise ValueError("invalid Decision checkpoint")
         if not isinstance(value.get("project_instance"), list) or len(value["project_instance"]) != 1:
@@ -177,13 +183,20 @@ class DecisionRecoveryStore:
         ):
             raise ValueError("invalid model duration")
 
-        status = value["status"]
         pre_identity = status == "claim_pending" or (
             status == "needs_attention" and value.get("execution_id") is None
         )
         if not pre_identity:
+            for field in ("execution_id", "lease_expires_at", "snapshot_sha256"):
+                if not isinstance(value.get(field), str):
+                    raise ValueError(f"invalid {field}")
+            for field in (
+                "project_epoch", "generation", "knowledge_revision",
+                "planning_revision", "event_seq",
+            ):
+                if type(value.get(field)) is not int:
+                    raise ValueError(f"invalid {field}")
             identity = self.identity(value)
-            # Construction is intentionally followed by strict field validation.
             DecisionIdentity.from_headers({
                 **identity.request_headers(),
                 "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,
@@ -192,7 +205,9 @@ class DecisionRecoveryStore:
                 "X-Rabbit-Event-Seq": str(identity.event_seq),
                 "X-Rabbit-Snapshot-SHA256": identity.snapshot_sha256,
             })
-        if status in {"running", "commit_pending"}:
+        if status in {"running", "commit_pending"} or (
+            status == "needs_attention" and "plan_delta" in value
+        ):
             snapshot_json = value.get("snapshot_json")
             if not isinstance(snapshot_json, str):
                 raise ValueError("missing Decision snapshot")
@@ -200,10 +215,12 @@ class DecisionRecoveryStore:
             if hashlib.sha256(content).hexdigest() != value["snapshot_sha256"]:
                 raise ValueError("Decision snapshot digest mismatch")
             ProjectDetail.model_validate_json(content, strict=True)
-        if status == "commit_pending":
+        if status == "commit_pending" or (
+            status == "needs_attention" and "plan_delta" in value
+        ):
             PlanDeltaRequest.model_validate(value.get("plan_delta"), strict=True)
         elif "plan_delta" in value:
-            raise ValueError("PlanDelta is permitted only at commit_pending")
+            raise ValueError("PlanDelta is permitted only at commit_pending or needs_attention")
 
     def _fsync_directory(self) -> None:
         directory = os.open(self.root, os.O_RDONLY)

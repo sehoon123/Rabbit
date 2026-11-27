@@ -23,6 +23,7 @@ from cairn.server.commands import (
 from cairn.server.db import get_conn
 from cairn.server.models import (
     DecideClaimRequest,
+    DecisionState,
     HeartbeatRequest,
     PlanCommit,
     PlanDeltaRequest,
@@ -69,6 +70,58 @@ class PlanCommitResult:
     commit: PlanCommit
     metadata: dict[str, Any]
     replayed: bool
+
+
+def get_decision_state(
+    *,
+    project_id: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+    actor_id: str,
+) -> DecisionState:
+    """Return exact stored authority state without changing lifecycle ownership."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT e.*, p.status AS project_status, p.project_epoch AS current_project_epoch, "
+            "p.decide_generation, p.decide_worker FROM executions e "
+            "JOIN projects p ON p.id = e.project_id "
+            "WHERE e.execution_id = ? AND e.project_id = ? AND e.kind = 'decide' "
+            "AND e.owner_actor = ? AND e.project_epoch = ? AND e.generation = ?",
+            (execution_id, project_id, actor_id, project_epoch, generation),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                409,
+                {"code": "UNRESOLVED_DECISION_AUTHORITY", "message": "Decision identity is not owned by this host"},
+            )
+        now = utcnow()
+        current = bool(
+            row["project_status"] == "active"
+            and row["current_project_epoch"] == project_epoch
+            and row["decide_generation"] == generation
+            and row["decide_worker"] == row["worker"]
+            and row["status"] in {"claimed", "running"}
+            and row["revoked_at"] is None
+            and row["lease_expires_at"] is not None
+            and row["lease_expires_at"] > now
+        )
+        return DecisionState(
+            project_id=project_id,
+            execution_id=execution_id,
+            owner_actor=actor_id,
+            project_epoch=project_epoch,
+            generation=generation,
+            status=row["status"],
+            reason=row["reason"],
+            lease_expires_at=row["lease_expires_at"],
+            current=current,
+            project_status=row["project_status"],
+        )
+
+
+def _apply_error(status_code: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code, {"code": code, "message": message[:512]})
 
 
 def _now_and_expiry(timeout_seconds: int) -> tuple[str, str]:
@@ -1080,20 +1133,23 @@ def _load_apply_execution(
     generation: int,
     actor_id: str,
 ) -> sqlite3.Row:
-    row = require_owned_decision(
-        conn,
-        project_id=project_id,
-        execution_id=execution_id,
-        project_epoch=project_epoch,
-        generation=generation,
-        owner_actor=actor_id,
-    )
-    _decision_basis_from_execution(row)
+    try:
+        row = require_owned_decision(
+            conn,
+            project_id=project_id,
+            execution_id=execution_id,
+            project_epoch=project_epoch,
+            generation=generation,
+            owner_actor=actor_id,
+        )
+        _decision_basis_from_execution(row)
+    except HTTPException as exc:
+        raise _apply_error(409, "STALE_DECISION_IDENTITY", "Decision identity is stale") from exc
     return row
 
 
 def _invalid_apply_receipt() -> HTTPException:
-    return HTTPException(409, "Decision apply receipt is invalid")
+    return _apply_error(409, "INVALID_APPLY_RECEIPT", "Decision apply receipt is invalid")
 
 
 def _strict_equal(actual: Any, expected: Any) -> bool:
@@ -1354,7 +1410,7 @@ def apply_plan_delta(
     try:
         canonical_body = canonical_json_bytes(body_value)
         if len(canonical_body) > _MAX_PLAN_BODY_BYTES:
-            raise HTTPException(413, "PlanDelta request exceeds 1 MiB")
+            raise _apply_error(413, "INVALID_PLAN_DELTA", "PlanDelta request exceeds 1 MiB")
         request_hash = canonical_request_hash(
             method="POST",
             path=path,
@@ -1371,7 +1427,7 @@ def apply_plan_delta(
             expected_project_epoch=project_epoch,
         )
     except rfc8785.CanonicalizationError as exc:
-        raise HTTPException(422, "Request cannot be canonicalized") from exc
+        raise _apply_error(422, "INVALID_PLAN_DELTA", "Request cannot be canonicalized") from exc
 
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1412,10 +1468,13 @@ def apply_plan_delta(
         )
         basis = _decision_basis_from_execution(execution)
         if body.basis.model_dump(mode="json") != basis:
-            raise HTTPException(409, "PlanDelta basis does not match the stored Decision input")
-        snapshot = _parse_stored_snapshot(execution)
+            raise _apply_error(409, "STALE_DECISION_FENCE", "PlanDelta basis does not match the stored Decision input")
+        try:
+            snapshot = _parse_stored_snapshot(execution)
+        except HTTPException as exc:
+            raise _apply_error(409, "UNRESOLVED_DECISION_AUTHORITY", "Decision snapshot authority is invalid") from exc
         if snapshot.project.id != project_id or snapshot.project.project_epoch != project_epoch:
-            raise HTTPException(409, "Decision snapshot identity is invalid")
+            raise _apply_error(409, "STALE_DECISION_FENCE", "Decision snapshot identity is stale")
         quarantined_step_ids = {
             row["id"]
             for row in conn.execute(
@@ -1423,23 +1482,29 @@ def apply_plan_delta(
                 (project_id,),
             ).fetchall()
         }
-        result_kind = validate_plan_delta(
-            snapshot,
-            body,
-            quarantined_step_ids=quarantined_step_ids,
-        )
+        try:
+            result_kind = validate_plan_delta(
+                snapshot,
+                body,
+                quarantined_step_ids=quarantined_step_ids,
+            )
+        except HTTPException as exc:
+            raise _apply_error(409, "INVALID_PLAN_DELTA", str(exc.detail)) from exc
 
         now = utcnow()
-        require_active_decision(
-            conn,
-            project_id=project_id,
-            execution_id=execution_id,
-            project_epoch=project_epoch,
-            generation=generation,
-            owner_actor=actor_id,
-            worker=execution["worker"],
-            now=now,
-        )
+        try:
+            require_active_decision(
+                conn,
+                project_id=project_id,
+                execution_id=execution_id,
+                project_epoch=project_epoch,
+                generation=generation,
+                owner_actor=actor_id,
+                worker=execution["worker"],
+                now=now,
+            )
+        except HTTPException as exc:
+            raise _apply_error(409, "STALE_DECISION_FENCE", "Decision authority is no longer current") from exc
         advances_planning = result_kind in {"mutations", "completion"}
         project_cas = conn.execute(
             "UPDATE projects SET planning_revision = planning_revision + ?, "
@@ -1459,7 +1524,7 @@ def apply_plan_delta(
             ),
         )
         if project_cas.rowcount != 1:
-            raise HTTPException(409, "Decision planning basis is stale")
+            raise _apply_error(409, "STALE_DECISION_FENCE", "Decision planning basis is stale")
 
         created_steps: dict[str, str] = {}
         created_goals: dict[str, str] = {}
@@ -1503,7 +1568,7 @@ def apply_plan_delta(
                         (update.id, project_id),
                     )
                 if changed.rowcount != 1:
-                    raise HTTPException(409, f"Step {update.id} changed after the Decision snapshot")
+                    raise _apply_error(409, "INVALID_PLAN_DELTA", f"Step {update.id} changed after the Decision snapshot")
             for change in body.sub_goals:
                 if isinstance(change, PlanSubGoalCreate):
                     goal_id = next_goal_id(conn, project_id)
@@ -1532,7 +1597,7 @@ def apply_plan_delta(
                         (change.id, project_id, project_id, change.id, project_id, change.id),
                     )
                     if deleted.rowcount != 1:
-                        raise HTTPException(409, f"Goal {change.id} changed after the Decision snapshot")
+                        raise _apply_error(409, "INVALID_PLAN_DELTA", f"Goal {change.id} changed after the Decision snapshot")
         elif result_kind == "completion":
             assert body.completion is not None
             completed_goal_id = body.completion.goal_id
@@ -1549,7 +1614,7 @@ def apply_plan_delta(
                 ),
             )
             if completed.rowcount != 1:
-                raise HTTPException(409, "Completion Goal changed after the Decision snapshot")
+                raise _apply_error(409, "INVALID_PLAN_DELTA", "Completion Goal changed after the Decision snapshot")
             conn.executemany(
                 "INSERT INTO goal_sources (goal_id, project_id, fact_id) VALUES (?, ?, ?)",
                 [(completed_goal_id, project_id, fact_id) for fact_id in body.completion.from_],
@@ -1565,7 +1630,7 @@ def apply_plan_delta(
                     (project_id, project_epoch),
                 )
                 if completed_project.rowcount != 1:
-                    raise HTTPException(409, "Project status changed during completion")
+                    raise _apply_error(409, "STALE_DECISION_FENCE", "Project status changed during completion")
                 conn.execute(
                     "UPDATE steps SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",
                     (project_id,),
@@ -1596,7 +1661,7 @@ def apply_plan_delta(
             (project_id, generation, execution["worker"]),
         )
         if terminal.rowcount != 1 or display.rowcount != 1:
-            raise HTTPException(409, "Decision identity changed during apply")
+            raise _apply_error(409, "STALE_DECISION_FENCE", "Decision identity changed during apply")
 
         continuation_required = False
         if result_kind == "completion":
