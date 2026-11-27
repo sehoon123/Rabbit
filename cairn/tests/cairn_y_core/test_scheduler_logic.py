@@ -3,10 +3,11 @@ from __future__ import annotations
 from unittest.mock import patch
 
 from cairn.dispatcher.models import DecideCheckpoint
-from cairn.dispatcher.scheduler.loop import DispatcherLoop
+from cairn.dispatcher.protocol.client import ApiResult
+from cairn.dispatcher.scheduler.loop import DispatcherLoop, WorkerSelection
 from cairn.server.models import ProjectDecide, ProjectMeta, ProjectSummary, Step
 
-from conftest import make_config, make_step, make_project
+from conftest import make_config, make_execute_identity, make_step, make_project
 
 
 def test_decide_trigger_detects_new_facts_and_open_step_completion() -> None:
@@ -123,6 +124,36 @@ def test_new_fact_dispatches_decide_before_unclaimed_execute_step() -> None:
     assert project.project.decide is None
 
 
+def test_dispatch_execute_refuses_malformed_claim_identity_without_submitting() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = None
+    loop._clear_log_state = lambda _scope: None
+    loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
+        worker=loop.config.workers[0],
+        blocked_busy=[],
+        blocked_unhealthy=[],
+        blocked_rejected=[],
+        blocked_failed=[],
+        blocked_task_type=[],
+    )
+    loop.client = type(
+        "Client",
+        (),
+        {"claim_step": lambda _self, *_args: ApiResult(200, {}, headers={})},
+    )()
+    loop.executor = type(
+        "Executor",
+        (),
+        {"submit": lambda _self, *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("malformed claim must not submit")
+        )},
+    )()
+    project = make_project(steps=[make_step()])
+
+    assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
+
+
 def test_active_decide_lease_blocks_new_execute_claims() -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
@@ -181,7 +212,14 @@ def test_cancel_inactive_tasks_marks_stopped_and_deleted_projects() -> None:
     from cairn.dispatcher.runtime.cancellation import TaskCancellation
 
     task1 = RunningTask("proj_001", "decide", "w1", TaskCancellation())
-    task2 = RunningTask("proj_002", "execute", "w2", TaskCancellation(), step_id="s001")
+    task2 = RunningTask(
+        "proj_002",
+        "execute",
+        "w2",
+        TaskCancellation(),
+        execution_identity=make_execute_identity(),
+        step_id="s001",
+    )
     loop.futures = {0: task1, 1: task2}  # type: ignore
 
     from cairn.server.models import ProjectSummary

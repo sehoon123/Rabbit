@@ -15,6 +15,7 @@ from conftest import (
     FakeDriver,
     FakeLease,
     make_config,
+    make_execute_identity,
     make_step,
     make_project,
 )
@@ -79,7 +80,8 @@ def test_execute_early_plain_text_exit_uses_conclude_fallback(monkeypatch) -> No
     monkeypatch.setattr(execute, "_run_process", lambda *_args, **_kwargs: next(results))
 
     outcome = execute.run_execute_task(
-        config, client, containers, project, "facts:\n- id: f001\n", step, config.workers[0], TaskCancellation(),
+        config, client, containers, project, "facts:\n- id: f001\n", step, config.workers[0],
+        make_execute_identity(), TaskCancellation(),
     )
 
     assert outcome == "success"
@@ -115,7 +117,8 @@ def test_execute_conclude_fallback_preserves_finding(monkeypatch) -> None:
     monkeypatch.setattr(execute, "_run_process", lambda *_args, **_kwargs: next(results))
 
     outcome = execute.run_execute_task(
-        config, client, containers, project, "graph", step, config.workers[0], TaskCancellation(),
+        config, client, containers, project, "graph", step, config.workers[0],
+        make_execute_identity(), TaskCancellation(),
     )
 
     assert outcome == "success"
@@ -137,7 +140,8 @@ def test_execute_healthcheck_failure_releases_claim(monkeypatch) -> None:
     monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(lease))
 
     outcome = execute.run_execute_task(
-        config, client, containers, project, "graph", step, config.workers[0], TaskCancellation(),
+        config, client, containers, project, "graph", step, config.workers[0],
+        make_execute_identity(), TaskCancellation(),
     )
 
     assert outcome == "unhealthy"

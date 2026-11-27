@@ -8,7 +8,7 @@ PR 번호와 선행 조건은 가이드 `06_IMPLEMENTATION_BACKLOG.md`와 `contr
 | PR-02 | R1 | 01 | `in_progress` | migration/storage/legacy 격리, Project 생성 replay, Hint의 K/event/receipt 원자성을 구현했다. 나머지 strict mutation과 execution identity가 없어 parent promotion은 차단돼 있다. |
 | PR-03 | R1 | 02 | `not_started` | Decide 실행과 스케줄러를 변경하지 않았다. |
 | PR-04 | R1 | 02 | `not_started` | R0에서 기존 `confirmed` 투영을 관찰했다. 독립 검증 상태나 보고서 게이트는 추가하지 않았다. |
-| PR-05 | R1 | 02, 03 | `in_progress` | Execute claim의 서버 발급 execution/epoch/generation과 active-claim receipt 검증을 구현했다. Heartbeat/conclude/release, dispatcher propagation과 recovery fencing은 아직 없다. |
+| PR-05 | R1 | 02, 03 | `in_progress` | Execute claim identity를 dispatcher/RunningTask/task/heartbeat/recovery에 전달하고 Step·Intent heartbeat의 full-tuple fence와 원자 receipt replay를 구현했다. Release와 conclude fencing/receipt, stop·reclaim lifecycle, cleanup 정산은 아직 blocker라 promotion하지 않는다. |
 | PR-06 | R2 | 01, 05 | `not_started` | Windows native와 process tree 종료를 검증하지 않았다. |
 | PR-07 | R3 | 05, 06 | `not_started` | SDK sidecar 추가 없음. |
 | PR-08 | R3 | 07 | `not_started` | Pi/provider 연결이나 기본 adapter 변경 없음. |

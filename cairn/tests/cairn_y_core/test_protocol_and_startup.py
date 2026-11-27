@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import requests
 from click.testing import CliRunner
+import pytest
 
 from cairn.cli import main
-from cairn.dispatcher.protocol.client import CairnClient
+from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.startup_healthcheck import (
     StartupHealthcheckResult,
     format_failure_summary,
@@ -41,6 +42,74 @@ def test_client_request_failure_returns_status_zero() -> None:
 
     assert result.status_code == 0
     assert result.text == "offline"
+
+
+def test_claim_step_retries_transport_once_with_same_key_and_copies_headers() -> None:
+    response_headers = {
+        "Content-Type": "application/json",
+        "X-Rabbit-Execution-Id": "00000000-0000-4000-8000-000000000001",
+        "X-Rabbit-Project-Epoch": "2",
+        "X-Rabbit-Generation": "3",
+        "X-Rabbit-Lease-Expires-At": "2099-01-01T00:00:00Z",
+    }
+
+    class Response:
+        status_code = 200
+        text = '{}'
+        headers = response_headers
+
+        @staticmethod
+        def json():
+            return {}
+
+    class Session:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def request(self, *_args, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                raise requests.ConnectionError("response lost")
+            return Response()
+
+    client = CairnClient("http://server/")
+    session = Session()
+    client._local.session = session
+
+    result = client.claim_step("proj_001", "s001", "worker", "stable-key")
+    response_headers["X-Rabbit-Generation"] = "99"
+    identity = ExecuteIdentity.from_headers(result.headers)
+
+    assert result.ok
+    assert len(session.calls) == 2
+    assert [call["headers"]["Idempotency-Key"] for call in session.calls] == [
+        "stable-key",
+        "stable-key",
+    ]
+    assert identity.generation == 3
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {
+            "X-Rabbit-Execution-Id": "not-a-uuid",
+            "X-Rabbit-Project-Epoch": "0",
+            "X-Rabbit-Generation": "1",
+            "X-Rabbit-Lease-Expires-At": "2099-01-01T00:00:00Z",
+        },
+        {
+            "X-Rabbit-Execution-Id": "00000000-0000-4000-8000-000000000001",
+            "X-Rabbit-Project-Epoch": "0",
+            "X-Rabbit-Generation": "zero",
+            "X-Rabbit-Lease-Expires-At": "later",
+        },
+    ],
+)
+def test_execute_identity_rejects_malformed_claim_headers(headers) -> None:
+    with pytest.raises(ValueError, match="malformed Execute identity"):
+        ExecuteIdentity.from_headers(headers)
 
 
 def test_client_attaches_internal_service_token_to_each_thread_session() -> None:

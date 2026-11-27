@@ -14,7 +14,7 @@ import requests
 
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
 from cairn.dispatcher.models import DecideCheckpoint, RunningTask
-from cairn.dispatcher.protocol.client import CairnClient
+from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.local_backend import LocalBackend
@@ -437,15 +437,30 @@ class DispatcherLoop:
             LOG.error("步骤恢复需要检查：原工人配置已改变 项目=%s 步骤=%s", project.project.id, step.id)
             return False
         self._clear_log_state(f"project:{project.project.id}:worker:execute")
-        claim = self.client.step_heartbeat(project.project.id, step.id, worker.name)
+        claim = self.client.claim_step(project.project.id, step.id, worker.name)
         if claim.status_code in (403, 409):
             return False
         if not claim.ok:
             return False
         try:
+            identity = ExecuteIdentity.from_headers(claim.headers)
+        except ValueError:
+            LOG.error(
+                "执行 claim 缺少有效身份 项目=%s 步骤=%s",
+                project.project.id,
+                step.id,
+            )
+            return False
+        if record and not store.ready(record, identity):
+            record.update(status="needs_attention", reason="execution_identity_changed")
+            store.save(record)
+            LOG.error("步骤恢复需要检查：执行身份已改变 项目=%s 步骤=%s", project.project.id, step.id)
+            return False
+        try:
             future = self.executor.submit(
                 run_execute_task, self.config, self.client, self.container_manager,
-                project, export_yaml, step, worker, cancellation := TaskCancellation(),
+                project, export_yaml, step, worker, identity,
+                cancellation := TaskCancellation(),
                 **({"recovery_store": store} if store else {}),
             )
         except Exception:
@@ -453,8 +468,13 @@ class DispatcherLoop:
             self._best_effort_release(project.project.id, step.id, worker.name)
             return False
         self.futures[future] = RunningTask(
-            project.project.id, "execute", worker.name, cancellation,
-            step_id=step.id, intent_id=step.id,
+            project.project.id,
+            "execute",
+            worker.name,
+            cancellation,
+            execution_identity=identity,
+            step_id=step.id,
+            intent_id=step.id,
         )
         self.runtime_project_ids.add(project.project.id)
         self._clear_project_log_state(project.project.id)
@@ -466,7 +486,7 @@ class DispatcherLoop:
         if store is None:
             return True
         record = store.for_step(project, step) if project is not None else store.load(project_id, step_id)
-        ready = store.ready(record)
+        ready = store.eligible(record)
         if record and not ready and record.get("status") in {"needs_attention", "running"}:
             self._log_changed(f"recovery:{project_id}:{step_id}", logging.ERROR,
                 "步骤需要人工检查，禁止自动重跑 项目=%s 步骤=%s 状态=%s",

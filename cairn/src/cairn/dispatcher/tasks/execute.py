@@ -8,7 +8,7 @@ from cairn.dispatcher.contracts import parse_json_output, validate_execute_paylo
 from cairn.dispatcher.output_parser import serialization_diagnostic
 from cairn.dispatcher.prompting import load_prompt, render_prompt, operator_context, serialize_graph
 from cairn.dispatcher.runtime.diagnostics import response_failure_reason
-from cairn.dispatcher.protocol.client import CairnClient
+from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
@@ -32,19 +32,23 @@ LOG = logging.getLogger(__name__)
 
 
 def run_execute_task(config, client, container_manager, project, export_yaml, step,
-                     worker, cancellation, *, recovery_store=None) -> str:
+                     worker, identity: ExecuteIdentity, cancellation, *, recovery_store=None) -> str:
     if recovery_store is None:
         return _run_execute_task_once(config, client, container_manager, project,
-                                      export_yaml, step, worker, cancellation)
+                                      export_yaml, step, worker, identity, cancellation)
     pid = project.project.id
     record = recovery_store.for_step(project, step)
-    if record is not None and (not recovery_store.ready(record)
-            or record.get("worker_identity") != worker_identity(worker)):
+    if record is not None and not recovery_store.ready(record, identity):
+        return "needs_attention"
+    if record is not None and record.get("worker_identity") != worker_identity(worker):
         best_effort_release(client, pid, step.id, worker.name)
         return "needs_attention" if record.get("status") != "summary_pending" else "summary_pending"
     if record is None:
         record = {"project_id": pid, "step_id": step.id, "status": "running",
                   "instance": [project.project.created_at, step.created_at],
+                  "execution_id": identity.execution_id,
+                  "project_epoch": identity.project_epoch,
+                  "generation": identity.generation,
                   "worker": worker.name, "worker_identity": worker_identity(worker),
                   "session": None, "graph_yaml": export_yaml, "summary_attempts": 0,
                   "commit_attempts": 0, "created_at": time.time()}
@@ -56,7 +60,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
 
     try:
         result = _run_execute_task_once(config, client, container_manager, project,
-                    record["graph_yaml"], step, worker, cancellation,
+                    record["graph_yaml"], step, worker, identity, cancellation,
                     recovery=record, checkpoint=checkpoint)
     except Exception:
         LOG.exception("步骤检查点任务失败 项目=%s 步骤=%s", pid, step.id)
@@ -91,13 +95,21 @@ def _run_execute_task_once(
     export_yaml: str,
     step: Step,
     worker: WorkerConfig,
+    identity: ExecuteIdentity,
     cancellation: TaskCancellation,
     *, recovery=None, checkpoint=None,
 ) -> str:
     driver = get_driver(worker.type, config.runtime.execution)
     task_started = time.perf_counter()
     healthcheck_timeout = config.runtime.healthcheck_timeout
-    lease = HeartbeatLease.for_step(client, project.project.id, step.id, worker.name, config.runtime.interval)
+    lease = HeartbeatLease.for_step(
+        client,
+        project.project.id,
+        step.id,
+        worker.name,
+        identity,
+        config.runtime.interval,
+    )
     lease.start()
     try:
         container_name = container_manager.ensure_running(project.project.id)
@@ -114,7 +126,7 @@ def _run_execute_task_once(
                 best_effort_release(client, project.project.id, step.id, worker.name)
         if recovery and recovery.get("session"):
             return _try_conclude_fallback(config, client, container_manager, container_name,
-                worker, driver, project.project.id, step, export_yaml, recovery["session"],
+                worker, identity, driver, project.project.id, step, export_yaml, recovery["session"],
                 lease, cancellation, config.tasks.execute.conclude_timeout,
                 task_started=task_started, checkpoint=checkpoint, recovery=recovery)
 
@@ -198,7 +210,7 @@ def _run_execute_task_once(
                     project.project.id, step.id, exc,
                 )
                 return _try_conclude_fallback(
-                    config, client, container_manager, container_name, worker, driver,
+                    config, client, container_manager, container_name, worker, identity, driver,
                     project.project.id, step, export_yaml, session, lease, cancellation,
                     conclude_timeout, task_started=task_started, checkpoint=checkpoint, recovery=recovery,
                     interruption_reason=reason,
@@ -223,7 +235,7 @@ def _run_execute_task_once(
             else:
                 LOG.warning("执行超时 项目=%s 步骤=%s", project.project.id, step.id)
             return _try_conclude_fallback(
-                config, client, container_manager, container_name, worker, driver,
+                config, client, container_manager, container_name, worker, identity, driver,
                 project.project.id, step, export_yaml, session, lease, cancellation,
                 conclude_timeout, task_started=task_started, checkpoint=checkpoint, recovery=recovery,
                 interruption_reason="execution_timeout",
@@ -242,7 +254,8 @@ def _run_execute_task_once(
 
 
 def _try_conclude_fallback(
-    config, client, container_manager, container_name, worker, driver,
+    config, client, container_manager, container_name, worker,
+    identity: ExecuteIdentity, driver,
     project_id, step, export_yaml, session, lease, cancellation, conclude_timeout,
     *, task_started=None, checkpoint=None, recovery=None, interruption_reason=None,
 ) -> str:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from cairn.dispatcher.config import DispatchConfig
-from cairn.dispatcher.protocol.client import ApiResult
+from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity
 from cairn.dispatcher.workers.base import DriverResult
 from cairn.dispatcher.workers.health import HealthResult
 from cairn.server.models import (
@@ -86,6 +86,15 @@ def make_project(*, steps: list[Step] | None = None) -> ProjectDetail:
                 created_at="2026-01-01T00:00:01Z",
             )
         ],
+    )
+
+
+def make_execute_identity() -> ExecuteIdentity:
+    return ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=0,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
     )
 
 
@@ -175,7 +184,19 @@ class FakeClient:
 
     release_reason = release_decide
 
-    def step_heartbeat(self, _project_id: str, _step_id: str, _worker: str) -> ApiResult:
+    def claim_step(self, _project_id: str, _step_id: str, _worker: str) -> ApiResult:
+        identity = make_execute_identity()
+        return ApiResult(200, {}, headers=identity.request_headers() | {
+            "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,
+        })
+
+    def step_heartbeat(
+        self,
+        _project_id: str,
+        _step_id: str,
+        _worker: str,
+        _identity: ExecuteIdentity,
+    ) -> ApiResult:
         return ApiResult(200, {})
 
     heartbeat = step_heartbeat

@@ -6,6 +6,7 @@ import os
 import subprocess
 import threading
 from typing import Any
+import uuid
 
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
@@ -13,7 +14,7 @@ import pytest
 
 from cairn.dispatcher.config import DispatchConfig
 from cairn.dispatcher.models import DecideCheckpoint, RunningTask
-from cairn.dispatcher.protocol.client import ApiResult
+from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
@@ -53,8 +54,25 @@ class InProcessClient:
 
     # ── Steps ──────────────────────────────────────────────────────────
 
-    def step_heartbeat(self, project_id: str, step_id: str, worker: str) -> ApiResult:
-        return self._post(f"/projects/{project_id}/steps/{step_id}/heartbeat", {"worker": worker})
+    def claim_step(self, project_id: str, step_id: str, worker: str) -> ApiResult:
+        return self._post(
+            f"/projects/{project_id}/steps/{step_id}/claim",
+            {"worker": worker},
+            headers={"Idempotency-Key": uuid.uuid4().hex},
+        )
+
+    def step_heartbeat(
+        self,
+        project_id: str,
+        step_id: str,
+        worker: str,
+        identity: ExecuteIdentity,
+    ) -> ApiResult:
+        return self._post(
+            f"/projects/{project_id}/steps/{step_id}/heartbeat",
+            {"worker": worker},
+            headers=identity.request_headers() | {"Idempotency-Key": uuid.uuid4().hex},
+        )
 
     heartbeat = step_heartbeat  # backward compat
 
@@ -130,15 +148,21 @@ class InProcessClient:
             {"from": from_ids, "description": description, "worker": worker},
         )
 
-    def _post(self, path: str, payload: dict[str, Any], method: str = "POST") -> ApiResult:
+    def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        method: str = "POST",
+        headers: dict[str, str] | None = None,
+    ) -> ApiResult:
         if method == "PATCH":
-            response = self.http.patch(path, json=payload)
+            response = self.http.patch(path, json=payload, headers=headers)
         elif method == "DELETE":
-            response = self.http.delete(path)
+            response = self.http.delete(path, headers=headers)
         else:
-            response = self.http.post(path, json=payload)
+            response = self.http.post(path, json=payload, headers=headers)
         data = response.json() if response.headers.get("content-type", "").startswith("application/json") else None
-        return ApiResult(response.status_code, data, response.text)
+        return ApiResult(response.status_code, data, response.text, response.headers.copy())
 
 
 class LocalProcess:
@@ -413,7 +437,9 @@ def test_mock_scheduler_runs_decide_execute_decide_complete_chain(http_client: T
     seed = client.create_step(project_id, ["origin"], "seed step", "seed-worker", goal_id=goal_id)
     assert seed.ok
     sid = seed.data["id"] if seed.data else "s001"
-    client.step_heartbeat(project_id, sid, "seed-worker")
+    claim = client.claim_step(project_id, sid, "seed-worker")
+    assert claim.ok
+    ExecuteIdentity.from_headers(claim.headers)
     client.conclude_step(project_id, sid, "seed-worker", "seed fact")
 
     try:

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 import logging
 import os
 import threading
+import uuid
 
 from pydantic import TypeAdapter
 import requests
 from requests.adapters import HTTPAdapter
+from requests.structures import CaseInsensitiveDict
 
 from cairn.server.models import ProjectDetail, ProjectSummary, Settings
 
@@ -22,11 +26,46 @@ class ProtocolError(RuntimeError):
         self.response_text = response_text
 
 
+@dataclass(frozen=True, slots=True)
+class ExecuteIdentity:
+    execution_id: str
+    project_epoch: int
+    generation: int
+    lease_expires_at: str
+
+    @classmethod
+    def from_headers(cls, headers: Mapping[str, str]) -> "ExecuteIdentity":
+        values = CaseInsensitiveDict(headers)
+        try:
+            execution_id = values["X-Rabbit-Execution-Id"]
+            project_epoch = int(values["X-Rabbit-Project-Epoch"])
+            generation = int(values["X-Rabbit-Generation"])
+            lease_expires_at = values["X-Rabbit-Lease-Expires-At"]
+            parsed_id = uuid.UUID(execution_id)
+            datetime.strptime(lease_expires_at, "%Y-%m-%dT%H:%M:%SZ")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("claim response has malformed Execute identity headers") from exc
+        if str(parsed_id) != execution_id or project_epoch < 0 or generation < 1:
+            raise ValueError("claim response has malformed Execute identity headers")
+        return cls(execution_id, project_epoch, generation, lease_expires_at)
+
+    def request_headers(self) -> dict[str, str]:
+        return {
+            "X-Rabbit-Execution-Id": self.execution_id,
+            "X-Rabbit-Project-Epoch": str(self.project_epoch),
+            "X-Rabbit-Generation": str(self.generation),
+        }
+
+
 @dataclass(slots=True)
 class ApiResult:
     status_code: int
     data: Any | None = None
     text: str = ""
+    headers: CaseInsensitiveDict[str] = field(default_factory=CaseInsensitiveDict)
+
+    def __post_init__(self) -> None:
+        self.headers = CaseInsensitiveDict(self.headers)
 
     @property
     def ok(self) -> bool:
@@ -126,9 +165,46 @@ class CairnClient:
             body["abandoned"] = abandoned
         return self._request_json("PATCH", f"/projects/{project_id}/steps/{step_id}", json=body)
 
-    def step_heartbeat(self, project_id: str, step_id: str, worker: str) -> ApiResult:
-        return self._request_json("POST", f"/projects/{project_id}/steps/{step_id}/heartbeat",
-                                  json={"worker": worker})
+    def claim_step(
+        self,
+        project_id: str,
+        step_id: str,
+        worker: str,
+        idempotency_key: str | None = None,
+    ) -> ApiResult:
+        key = idempotency_key or uuid.uuid4().hex
+        headers = {"Idempotency-Key": key}
+        result = self._request_json(
+            "POST",
+            f"/projects/{project_id}/steps/{step_id}/claim",
+            json={"worker": worker},
+            headers=headers,
+        )
+        if result.status_code == 0:
+            result = self._request_json(
+                "POST",
+                f"/projects/{project_id}/steps/{step_id}/claim",
+                json={"worker": worker},
+                headers=headers,
+            )
+        return result
+
+    def step_heartbeat(
+        self,
+        project_id: str,
+        step_id: str,
+        worker: str,
+        identity: ExecuteIdentity,
+        idempotency_key: str | None = None,
+    ) -> ApiResult:
+        headers = identity.request_headers()
+        headers["Idempotency-Key"] = idempotency_key or uuid.uuid4().hex
+        return self._request_json(
+            "POST",
+            f"/projects/{project_id}/steps/{step_id}/heartbeat",
+            json={"worker": worker},
+            headers=headers,
+        )
 
     def release_step(self, project_id: str, step_id: str, worker: str) -> ApiResult:
         return self._request_json("POST", f"/projects/{project_id}/steps/{step_id}/release",
@@ -181,10 +257,20 @@ class CairnClient:
 
     # ── HTTP helpers ───────────────────────────────────────────────────
 
-    def _request_json(self, method: str, path: str, json: dict[str, Any]) -> ApiResult:
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        json: dict[str, Any],
+        headers: Mapping[str, str] | None = None,
+    ) -> ApiResult:
         try:
             response = self._session().request(
-                method, self._url(path), json=json, timeout=self._timeout,
+                method,
+                self._url(path),
+                json=json,
+                headers=dict(headers) if headers is not None else None,
+                timeout=self._timeout,
             )
         except requests.RequestException as exc:
             LOG.warning("请求失败 method=%s path=%s 错误=%s", method, path, exc)
@@ -192,7 +278,12 @@ class CairnClient:
         data: Any | None = None
         if response.headers.get("content-type", "").startswith("application/json"):
             data = response.json()
-        return ApiResult(status_code=response.status_code, data=data, text=response.text)
+        return ApiResult(
+            status_code=response.status_code,
+            data=data,
+            text=response.text,
+            headers=CaseInsensitiveDict(response.headers),
+        )
 
     def _url(self, path: str) -> str:
         return f"{self._base_url}{path}"

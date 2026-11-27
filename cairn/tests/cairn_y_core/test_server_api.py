@@ -300,9 +300,21 @@ def test_project_workflow_create_conclude_complete_and_reopen(client: TestClient
     assert response.status_code == 201
     assert response.json()["id"] == "s001"
 
-    # Heartbeat / claim
+    # Claim, then heartbeat the server-issued execution identity.
+    claim = client.post(
+        f"/projects/{project_id}/steps/s001/claim",
+        headers={"Idempotency-Key": "server-api-execute-claim"},
+        json={"worker": "executor"},
+    )
+    assert claim.status_code == 200
     response = client.post(
         f"/projects/{project_id}/steps/s001/heartbeat",
+        headers={
+            "Idempotency-Key": "server-api-execute-heartbeat",
+            "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Project-Epoch": claim.headers["X-Rabbit-Project-Epoch"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        },
         json={"worker": "executor"},
     )
     assert response.status_code == 200

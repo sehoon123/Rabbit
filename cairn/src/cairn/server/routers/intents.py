@@ -1,8 +1,12 @@
 """Backward-compat router: delegates all intents endpoints to steps."""
 
-from fastapi import APIRouter
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Header, Request, Response
 
 from cairn.server.db import get_conn
+from cairn.server.routers.steps import heartbeat_transition
 from cairn.server.models import (
     ConcludeRequest,
     ConcludeResponse,
@@ -67,22 +71,30 @@ def create_intent(project_id: str, body: CreateIntentRequest):
     "/projects/{project_id}/intents/{intent_id}/heartbeat",
     response_model=Intent,
 )
-def heartbeat(project_id: str, intent_id: str, body: HeartbeatRequest):
-    with get_conn() as conn:
-        check_project_active(conn, project_id)
-        get_claimable_open_step_or_404(conn, project_id, intent_id, body.worker)
-
-        now = utcnow()
-        conn.execute(
-            "UPDATE steps SET worker = ?, last_heartbeat_at = ? WHERE id = ? AND project_id = ?",
-            (body.worker, now, intent_id, project_id),
-        )
-
-        updated = conn.execute(
-            "SELECT * FROM steps WHERE id = ? AND project_id = ?",
-            (intent_id, project_id),
-        ).fetchone()
-        return step_to_model(conn, updated, project_id)
+def heartbeat(
+    project_id: str,
+    intent_id: str,
+    body: HeartbeatRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=0)],
+):
+    return heartbeat_transition(
+        project_id,
+        intent_id,
+        body,
+        request,
+        response,
+        submission_key,
+        execution_id,
+        project_epoch,
+        generation,
+    )
 
 
 @router.post(

@@ -17,7 +17,7 @@ from cairn.dispatcher.workers.adapters.codex import CodexDriver
 from cairn.dispatcher.workers.adapters.pi import PiDriver
 from cairn.dispatcher.workers.registry import get_driver
 
-from conftest import FakeClient, make_config, make_step, make_project
+from conftest import FakeClient, make_config, make_execute_identity, make_step, make_project
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -444,6 +444,7 @@ def test_explore_runs_real_local_cli_end_to_end(tmp_path: Path, monkeypatch) -> 
         "facts:\n- id: f001\n",
         step,
         config.workers[0],
+        make_execute_identity(),
         TaskCancellation(),
     )
 
@@ -477,6 +478,7 @@ def test_explore_local_cli_rejection_releases_intent(tmp_path: Path, monkeypatch
         "facts:\n- id: f001\n",
         step,
         config.workers[0],
+        make_execute_identity(),
         TaskCancellation(),
     )
 

@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from cairn.dispatcher.protocol.client import ApiResult, CairnClient
+from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.process import ExecProcess
 
 
@@ -40,19 +40,33 @@ class HeartbeatLease:
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     @classmethod
-    def for_step(cls, client: CairnClient, project_id: str, step_id: str,
-                 worker_name: str, interval: int) -> "HeartbeatLease":
+    def for_step(
+        cls,
+        client: CairnClient,
+        project_id: str,
+        step_id: str,
+        worker_name: str,
+        identity: ExecuteIdentity,
+        interval: int,
+    ) -> "HeartbeatLease":
         return cls(
-            heartbeat=lambda: client.step_heartbeat(project_id, step_id, worker_name),
+            heartbeat=lambda: client.step_heartbeat(project_id, step_id, worker_name, identity),
             scope=f"project={project_id} step={step_id}",
             worker_name=worker_name,
             interval=interval,
         )
 
     @classmethod
-    def for_intent(cls, client: CairnClient, project_id: str, intent_id: str,
-                   worker_name: str, interval: int) -> "HeartbeatLease":
-        return cls.for_step(client, project_id, intent_id, worker_name, interval)
+    def for_intent(
+        cls,
+        client: CairnClient,
+        project_id: str,
+        intent_id: str,
+        worker_name: str,
+        identity: ExecuteIdentity,
+        interval: int,
+    ) -> "HeartbeatLease":
+        return cls.for_step(client, project_id, intent_id, worker_name, identity, interval)
 
     @classmethod
     def for_decide(cls, client: CairnClient, project_id: str,

@@ -56,6 +56,15 @@ def _claim(client: TestClient, project_id: str, step_id: str, key: str, worker: 
     )
 
 
+def _heartbeat_headers(claim, key: str) -> dict[str, str]:
+    return {
+        "Idempotency-Key": key,
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Project-Epoch": claim.headers["X-Rabbit-Project-Epoch"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+
+
 def test_execute_claim_openapi_declares_required_idempotency_header() -> None:
     operation = app.openapi()["paths"]["/projects/{project_id}/steps/{step_id}/claim"]["post"]
     header = next(
@@ -116,8 +125,6 @@ def test_execute_claim_rejects_unknown_identity_fields(client: TestClient) -> No
 def test_execute_claim_issues_identity_and_replays_original_claim(
     client: TestClient, monkeypatch
 ) -> None:
-    from cairn.server.routers import steps
-
     project_id, step_id = _seed_step(client)
 
     assert client.post(
@@ -137,16 +144,15 @@ def test_execute_claim_issues_identity_and_replays_original_claim(
             "X-Rabbit-Event-Seq",
         )
     }
-    monkeypatch.setattr(steps, "utcnow", lambda: "2099-01-01T00:00:00Z")
     heartbeat = client.post(
         f"/projects/{project_id}/steps/{step_id}/heartbeat",
+        headers=_heartbeat_headers(first, "heartbeat-after-claim"),
         json={"worker": "executor"},
     )
     replay = _claim(client, project_id, step_id, "claim-replay")
     conflict = _claim(client, project_id, step_id, "claim-replay", worker="other")
 
     assert heartbeat.status_code == 200
-    assert heartbeat.json()["last_heartbeat_at"] != original_body["last_heartbeat_at"]
     assert first.status_code == replay.status_code == 200
     assert replay.json() == original_body
     assert {name: replay.headers[name] for name in original_headers} == original_headers
@@ -175,9 +181,9 @@ def test_execute_claim_issues_identity_and_replays_original_claim(
         ).fetchone()
     assert tuple(step) == (1, execution_id, "executor")
     assert (execution["status"], execution["owner_actor"], execution["generation"]) == (
-        "claimed", "service:dispatcher", 1
+        "running", "service:dispatcher", 1
     )
-    assert execution["started_at"] is None
+    assert execution["started_at"] is not None
     assert event["type"] == "execution.claimed"
     assert json.loads(event["payload_json"]) == {"step_id": step_id, "worker": "executor"}
     assert receipt["request_hash"] and receipt["execution_id"] == execution_id

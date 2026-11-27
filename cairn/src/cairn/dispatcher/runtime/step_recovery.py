@@ -15,6 +15,8 @@ import time
 import math
 import uuid
 
+from cairn.dispatcher.protocol.client import ExecuteIdentity
+
 
 class StepRecoveryStore:
     def __init__(self, root: Path):
@@ -39,6 +41,13 @@ class StepRecoveryStore:
             if any(not isinstance(value.get(k, 0), int) or value.get(k, 0) < 0
                    for k in ('summary_attempts', 'commit_attempts')):
                 raise ValueError('invalid attempts')
+            if (not isinstance(value.get('execution_id'), str)
+                    or not value['execution_id']
+                    or not isinstance(value.get('project_epoch'), int)
+                    or value['project_epoch'] < 0
+                    or not isinstance(value.get('generation'), int)
+                    or value['generation'] < 1):
+                raise ValueError('invalid execution identity')
             delay = value.get('retry_after', 0)
             if not isinstance(delay, (int, float)) or not math.isfinite(delay):
                 raise ValueError('invalid retry timestamp')
@@ -78,12 +87,26 @@ class StepRecoveryStore:
                 os.unlink(tmp)
 
     @staticmethod
-    def ready(record: dict | None) -> bool:
+    def eligible(record: dict | None) -> bool:
         if record is None:
             return True
         return (record.get('status') in {'summary_pending', 'commit_pending'}
                 and bool(record.get('session') or record.get('payload'))
                 and record.get('retry_after', 0) <= time.time())
+
+    @classmethod
+    def ready(cls, record: dict | None, current_identity: ExecuteIdentity) -> bool:
+        if record is None:
+            return True
+        return (
+            record.get('execution_id'),
+            record.get('project_epoch'),
+            record.get('generation'),
+        ) == (
+            current_identity.execution_id,
+            current_identity.project_epoch,
+            current_identity.generation,
+        ) and cls.eligible(record)
 
 
 def worker_identity(worker) -> str:

@@ -138,6 +138,110 @@ def claim_execute(
     )
 
 
+def require_active_execute(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+    owner_actor: str,
+    now: str,
+) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT e.*, p.knowledge_revision, p.planning_revision, p.event_seq "
+        "FROM executions e "
+        "JOIN projects p ON p.id = e.project_id "
+        "JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
+        "WHERE e.execution_id = ? AND e.project_id = ? AND e.step_id = ? "
+        "AND e.kind = 'execute' AND e.owner_actor = ? "
+        "AND e.project_epoch = ? AND p.project_epoch = ? "
+        "AND e.generation = ? AND s.generation = ? "
+        "AND s.active_execution_id = e.execution_id "
+        "AND e.status IN ('claimed', 'running') AND e.revoked_at IS NULL "
+        "AND e.lease_expires_at > ? "
+        "AND p.protocol_mode = 'strict_v1' AND p.status = 'active' "
+        "AND s.to_fact_id IS NULL AND s.concluded_at IS NULL AND s.abandoned = 0",
+        (
+            execution_id,
+            project_id,
+            step_id,
+            owner_actor,
+            project_epoch,
+            project_epoch,
+            generation,
+            generation,
+            now,
+        ),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(409, "Execute identity is not current")
+    return row
+
+
+def heartbeat_execute(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+    owner_actor: str,
+) -> tuple[sqlite3.Row, dict[str, int | str], str]:
+    now, lease_expires_at = _now_and_expiry(get_step_timeout(conn))
+    current = require_active_execute(
+        conn,
+        project_id=project_id,
+        step_id=step_id,
+        execution_id=execution_id,
+        project_epoch=project_epoch,
+        generation=generation,
+        owner_actor=owner_actor,
+        now=now,
+    )
+    execution = conn.execute(
+        "UPDATE executions SET status = 'running', started_at = COALESCE(started_at, ?), "
+        "lease_expires_at = ? WHERE execution_id = ? AND project_id = ? AND step_id = ? "
+        "AND kind = 'execute' AND owner_actor = ? AND project_epoch = ? AND generation = ? "
+        "AND status IN ('claimed', 'running') AND revoked_at IS NULL AND lease_expires_at > ?",
+        (
+            now,
+            lease_expires_at,
+            execution_id,
+            project_id,
+            step_id,
+            owner_actor,
+            project_epoch,
+            generation,
+            now,
+        ),
+    )
+    step = conn.execute(
+        "UPDATE steps SET last_heartbeat_at = ? WHERE id = ? AND project_id = ? "
+        "AND generation = ? AND active_execution_id = ? AND to_fact_id IS NULL "
+        "AND concluded_at IS NULL AND abandoned = 0",
+        (now, step_id, project_id, generation, execution_id),
+    )
+    if execution.rowcount != 1 or step.rowcount != 1:
+        raise HTTPException(409, "Execute identity is not current")
+    updated = conn.execute(
+        "SELECT * FROM steps WHERE id = ? AND project_id = ?",
+        (step_id, project_id),
+    ).fetchone()
+    metadata: dict[str, int | str] = {
+        "execution_id": execution_id,
+        "project_epoch": project_epoch,
+        "generation": generation,
+        "lease_expires_at": lease_expires_at,
+        "knowledge_revision": int(current["knowledge_revision"]),
+        "planning_revision": int(current["planning_revision"]),
+        "event_seq": int(current["event_seq"]),
+    }
+    return updated, metadata, now
+
+
 def require_current_claim_receipt(
     conn: sqlite3.Connection,
     *,
