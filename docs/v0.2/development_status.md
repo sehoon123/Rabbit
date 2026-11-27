@@ -1,6 +1,6 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T12:57:56Z
+마지막 갱신: 2026-11-27T13:09:27Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
@@ -53,9 +53,9 @@ Promotion을 막는 현재 항목은 실제 supervisor 관측을 만드는 runti
 - ownership 상태: waitid capability와 root ownership을 명시적으로 추적한다. waitid 사용 가능 시 cached group signal 직전에 WNOWAIT preflight를 수행하고, `ECHILD` 또는 예상하지 못한 waitid 오류는 ownership을 영구 상실한 것으로 처리해 cached PID/PGID와 root fallback signal을 모두 금지한다. `ENOSYS`/`EINVAL`/`ENOTSUP` 또는 waitid attribute 부재는 단일 `communicate()` owner의 bounded `Popen.wait()` fallback으로 영구 전환한다. Group signal 상수는 group branch 안에서만 평가하며 unavailable/unknown group은 `Popen.terminate()`/`kill()`을 직접 사용한다.
 - 관측 상태: stdout/stderr reader가 각각 clean EOF를 보고 thread가 끝난 경우만 `pipes_drained=true`다. Reap 뒤 group probe를 금지하므로 reuse-safe supervisor 없이 `processes_remaining=0`을 추정하지 않고, normal root exit와 root-exit child 모두 `None`으로 남긴다. Ownership 상실도 `reaped=false`, `processes_remaining=None`으로 보수적으로 보고한다. Root-exit child의 pipe 관측도 clean EOF가 없으면 false다.
 - ManagedProcess 상태: Docker exec exit code와 stream exhaustion을 실제 관측한 경우만 root/stream 관측을 true로 보고하며 child/sibling cleanup은 확정하지 않는다.
-- 기존 구현 commit: `013b43b`; PGID/FD/pipe evidence safety fix: `54e6c3e`; cancellation owner fix: `fc92141`. waitid ownership/portability fix와 이 status 갱신은 현재 단일 commit 범위이며 자체 SHA를 미리 기입하지 않는다.
+- 구현 commit: `013b43b`; PGID/FD/pipe evidence safety fix: `54e6c3e`; cancellation owner fix: `fc92141`; waitid ownership/portability fix: `89eb350`.
 - 검증: network-denied focused process/local/runtime/cancellation `62 passed`, `0 failed`, `0 skipped`; network-denied full `482 passed`, 아래 known failure `1 failed`, `0 skipped`.
-- 독립 리뷰: 최신 Sol re-review `ae77bc94`는 `fc92141`을 waitid ownership/runtime fallback, signal portability, finite fixture 문제로 `blocked` 판정했다. 해당 findings 수정 재리뷰는 `pending`이다.
+- 독립 리뷰: GPT-6.1 Sol `accepted with notes`. Runtime P1/P2는 해결됐고 waitid fake tests의 non-POSIX gating만 보정했다. Native Windows는 여전히 `not_run`이다.
 - 다음 action: waitid ownership/portability fix 재리뷰 후, root-exit child를 reuse-safe하게 소유할 supervisor wrapper/OS primitive를 별도 설계한다. 실제 관측이 없는 lifecycle event producer는 연결하지 않는다.
 
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
@@ -84,7 +84,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 - TaskCancellation/HeartbeatLease regression은 focused `test_runtime_logic.py`의 `6 passed`에 포함
 - 이전 lifecycle/event/server focused: `66 passed`
 - 이전 cleanup exact-type regression: `12 passed`
-- Independent review: 최신 Sol `ae77bc94`의 `fc92141` review는 `blocked`; 이 fix 재리뷰는 `pending`; 이전 `70d0d9e` + `0924441`은 GPT-6.1 Sol `accepted`
+- Independent review: LocalProcess ownership/portability fix GPT-6.1 Sol `accepted with notes`; lifecycle event unit도 `accepted`
 
 ## 실행하지 않은 검증
 

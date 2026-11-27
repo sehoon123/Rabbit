@@ -221,6 +221,7 @@ def test_cancel_and_kill_before_start_are_prompt_idempotent_requests() -> None:
     assert process._force_requested
 
 
+@POSIX_ONLY
 def test_concurrent_cancel_never_signals_group_after_root_is_reaped(monkeypatch) -> None:
     waiting = threading.Event()
 
@@ -272,6 +273,7 @@ def test_concurrent_cancel_never_signals_group_after_root_is_reaped(monkeypatch)
     assert signals == [(signal.SIGTERM, False)]
 
 
+@POSIX_ONLY
 def test_waitid_enosys_permanently_falls_back_to_popen_wait(monkeypatch) -> None:
     class FakeProcess:
         pid = 12345
@@ -329,6 +331,7 @@ def test_missing_waitid_attribute_uses_popen_wait_fallback(monkeypatch) -> None:
     assert process._waitid_state == "unsupported"
 
 
+@POSIX_ONLY
 def test_waitid_echild_permanently_disables_all_signalling(monkeypatch) -> None:
     class FakeProcess:
         pid = 12345
@@ -375,6 +378,7 @@ def test_waitid_echild_permanently_disables_all_signalling(monkeypatch) -> None:
     assert process._process_group is None
 
 
+@POSIX_ONLY
 def test_unexpected_waitid_error_fails_closed_without_signalling(monkeypatch) -> None:
     class FakeProcess:
         pid = 12345
@@ -411,6 +415,9 @@ def test_missing_sigkill_uses_popen_kill_without_group_signal(monkeypatch) -> No
         pid = 12345
         returncode = None
         kill_calls = 0
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("unused", timeout)
 
         def kill(self):
             self.kill_calls += 1
