@@ -427,14 +427,21 @@ def _get_goal_id(http: TestClient, project_id: str) -> str:
     return http.get(f"/projects/{project_id}").json()["goals"][0]["id"]
 
 
-_OFFLINE_SOURCE_REVISION = "07dc6afc8247e8035d953fd12d4026023dcc6d6c"
 _OFFLINE_ORACLE_EXPECTATIONS = {
     "accepts-scripted-evidence": "mock fact for s002",
     "rejects-scripted-evidence": "fixture-only proof not produced by the chain",
 }
 _OFFLINE_FIXTURE_DIGEST = "sha256:" + hashlib.sha256(
-    json.dumps(_OFFLINE_ORACLE_EXPECTATIONS, sort_keys=True, separators=(",", ":")).encode()
+    b"rabbit-offline-mock-decide-execute-decide/v1"
 ).hexdigest()
+
+
+def _offline_source_revision() -> str:
+    return subprocess.check_output(
+        ["git", "rev-parse", "HEAD"],
+        cwd=Path(__file__).resolve().parents[3],
+        text=True,
+    ).strip()
 
 
 class OfflineScriptedSampleManifest(BaseModel):
@@ -448,7 +455,7 @@ class OfflineScriptedSampleManifest(BaseModel):
     fixture_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     backend: Literal["mock"]
     seed: int = Field(ge=0)
-    source_revision_label: Literal["07dc6afc8247e8035d953fd12d4026023dcc6d6c"]
+    source_revision_label: str = Field(pattern=r"^[0-9a-f]{40}$")
     wall_cap_seconds: float = Field(gt=0)
 
 
@@ -627,7 +634,7 @@ def test_offline_scripted_samples_use_external_verdict_not_project_completion(
             fixture_digest=_OFFLINE_FIXTURE_DIGEST,
             backend="mock",
             seed=1729,
-            source_revision_label=_OFFLINE_SOURCE_REVISION,
+            source_revision_label=_offline_source_revision(),
             wall_cap_seconds=30.0,
         )
         for fixture_id in _OFFLINE_ORACLE_EXPECTATIONS
