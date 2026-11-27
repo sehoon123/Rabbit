@@ -6,7 +6,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
+from cairn.dispatcher.protocol.client import (
+    ApiResult,
+    CairnClient,
+    DecisionIdentity,
+    ExecuteIdentity,
+)
 from cairn.dispatcher.runtime.process import ExecProcess
 
 
@@ -69,8 +74,27 @@ class HeartbeatLease:
         return cls.for_step(client, project_id, intent_id, worker_name, identity, interval)
 
     @classmethod
+    def for_decision(
+        cls,
+        client: CairnClient,
+        project_id: str,
+        worker_name: str,
+        identity: DecisionIdentity,
+        interval: int,
+    ) -> "HeartbeatLease":
+        return cls(
+            heartbeat=lambda: client.heartbeat_decision(
+                project_id, worker_name, identity,
+            ),
+            scope=f"project={project_id} decision={identity.execution_id}",
+            worker_name=worker_name,
+            interval=interval,
+        )
+
+    @classmethod
     def for_decide(cls, client: CairnClient, project_id: str,
                    worker_name: str, interval: int) -> "HeartbeatLease":
+        """Compatibility heartbeat for callers still using /decide leases."""
         return cls(
             heartbeat=lambda: client.decide_heartbeat(project_id, worker_name),
             scope=f"project={project_id} decide",

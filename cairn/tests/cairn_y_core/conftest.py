@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from cairn.dispatcher.config import DispatchConfig
-from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity
+from cairn.dispatcher.protocol.client import ApiResult, DecisionIdentity, ExecuteIdentity
 from cairn.dispatcher.workers.base import DriverResult
 from cairn.dispatcher.workers.health import HealthResult
 from cairn.server.models import (
@@ -89,6 +89,19 @@ def make_project(*, steps: list[Step] | None = None) -> ProjectDetail:
     )
 
 
+def make_decision_identity() -> DecisionIdentity:
+    return DecisionIdentity(
+        execution_id="00000000-0000-4000-8000-000000000002",
+        project_epoch=0,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+        knowledge_revision=0,
+        planning_revision=0,
+        event_seq=1,
+        snapshot_sha256="0" * 64,
+    )
+
+
 def make_execute_identity() -> ExecuteIdentity:
     return ExecuteIdentity(
         execution_id="00000000-0000-4000-8000-000000000001",
@@ -154,6 +167,8 @@ class FakeClient:
     runtime_events: list[tuple[str, ExecuteIdentity, int, str, dict, str]] = field(
         default_factory=list
     )
+    applied_plans: list[tuple[str, DecisionIdentity, object, str]] = field(default_factory=list)
+    released_decisions: list[tuple[str, str, DecisionIdentity, str]] = field(default_factory=list)
 
     def get_project(self, _project_id: str) -> ProjectDetail:
         return self.project
@@ -224,6 +239,25 @@ class FakeClient:
     def release_decide(self, project_id: str, worker: str) -> ApiResult:
         self.released_decides.append((project_id, worker))
         return ApiResult(200, {})
+
+    def release_decision(
+        self, project_id: str, worker: str, identity: DecisionIdentity,
+        idempotency_key: str,
+    ) -> ApiResult:
+        self.released_decisions.append((project_id, worker, identity, idempotency_key))
+        return ApiResult(200, self.project.project.model_dump(mode="json"))
+
+    def heartbeat_decision(
+        self, _project_id: str, _worker: str, _identity: DecisionIdentity,
+        idempotency_key: str | None = None,
+    ) -> ApiResult:
+        return ApiResult(200, self.project.project.model_dump(mode="json"))
+
+    def apply_plan(
+        self, project_id: str, identity: DecisionIdentity, delta, idempotency_key: str,
+    ) -> ApiResult:
+        self.applied_plans.append((project_id, identity, delta, idempotency_key))
+        return ApiResult(200, {"execution_id": identity.execution_id})
 
     release_reason = release_decide
 

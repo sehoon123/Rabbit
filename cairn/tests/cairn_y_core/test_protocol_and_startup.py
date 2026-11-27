@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import requests
 from click.testing import CliRunner
 import pytest
 
 from cairn.cli import main
-from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
+from cairn.dispatcher.protocol.client import (
+    CairnClient, DecisionClaim, DecisionIdentity, ExecuteIdentity,
+)
 from cairn.dispatcher.scheduler.loop import resolve_runtime_root
 from cairn.dispatcher.runtime.startup_healthcheck import (    StartupHealthcheckResult,
     format_failure_summary,
 )
 from cairn.server import db
+from cairn.server.models import PlanDeltaRequest, ProjectDetail
 
 
 def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch) -> None:
@@ -353,3 +358,164 @@ def test_startup_healthcheck_failure_summary_includes_worker_details() -> None:
     assert summary == (
         "startup healthchecks failed for all workers: worker-a(http=401, detail=unauthorized)"
     )
+
+
+def _decision_headers(snapshot_sha256: str = "0" * 64) -> dict[str, str]:
+    return {
+        "Content-Type": "application/json",
+        "X-Rabbit-Execution-Id": "00000000-0000-4000-8000-000000000002",
+        "X-Rabbit-Project-Epoch": "2",
+        "X-Rabbit-Generation": "3",
+        "X-Rabbit-Lease-Expires-At": "2099-01-01T00:00:00Z",
+        "X-Rabbit-Knowledge-Revision": "4",
+        "X-Rabbit-Planning-Revision": "5",
+        "X-Rabbit-Event-Seq": "6",
+        "X-Rabbit-Snapshot-SHA256": snapshot_sha256,
+    }
+
+
+def _project_meta() -> dict:
+    return {
+        "id": "proj_001", "title": "test", "status": "active",
+        "project_epoch": 2, "bootstrap_enabled": True,
+        "created_at": "2026-01-01T00:00:00Z", "decide": None,
+    }
+
+
+def test_decision_identity_is_strict_and_claim_retries_same_key() -> None:
+    headers = _decision_headers()
+    identity = DecisionIdentity.from_headers(headers)
+    assert identity.basis() == {
+        "snapshot_sha256": "0" * 64,
+        "knowledge_revision": 4,
+        "planning_revision": 5,
+        "event_seq": 6,
+    }
+    with pytest.raises(ValueError, match="malformed Decision identity"):
+        DecisionIdentity.from_headers(headers | {"X-Rabbit-Event-Seq": str(2**53)})
+
+    class Response:
+        text = ""
+        def __init__(self, status_code, payload):
+            self.status_code, self.payload = status_code, payload
+            self.headers = headers
+        def json(self):
+            return self.payload
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+            self.responses = iter([Response(503, {}), Response(200, _project_meta())])
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            return next(self.responses)
+
+    client = CairnClient("http://server")
+    session = Session()
+    client._local.session = session
+    result = client.claim_decision("proj_001", "planner", "initial", "stable-claim")
+    assert result.ok and isinstance(result.data, DecisionClaim)
+    assert len(session.calls) == 2
+    assert all(call[2]["headers"]["Idempotency-Key"] == "stable-claim" for call in session.calls)
+    assert all(call[2]["json"] == {"worker": "planner", "trigger": "initial"} for call in session.calls)
+
+
+def test_decision_snapshot_returns_only_exact_validated_bytes() -> None:
+    detail = {
+        "project": _project_meta(), "facts": [], "steps": [], "goals": [],
+        "findings": [], "hints": [],
+    }
+    content = json.dumps(detail, separators=(",", ":")).encode()
+    identity = DecisionIdentity.from_headers(_decision_headers(hashlib.sha256(content).hexdigest()))
+
+    class Response:
+        status_code = 200
+        def __init__(self):
+            self.text = content.decode()
+            self.headers = {
+                key: value
+                for key, value in _decision_headers(identity.snapshot_sha256).items()
+                if key != "X-Rabbit-Lease-Expires-At"
+            }
+            self.content = content
+
+    class Session:
+        def get(self, *_args, **_kwargs):
+            return Response()
+
+    client = CairnClient("http://server")
+    client._local.session = Session()
+    returned = client.get_decision_snapshot("proj_001", identity)
+    assert returned == content
+    assert ProjectDetail.model_validate_json(returned).project.id == "proj_001"
+
+
+def test_apply_plan_retries_uncertain_success_with_identical_body_and_key() -> None:
+    identity = DecisionIdentity.from_headers(_decision_headers())
+    delta = PlanDeltaRequest.model_validate({
+        "basis": identity.basis(),
+        "steps": [{
+            "client_key": "step-000", "from": ["origin"],
+            "description": "inspect", "priority": 0,
+        }],
+    }, strict=True)
+    commit = {
+        "execution_id": identity.execution_id,
+        "outcome": "planned",
+        "project": _project_meta(),
+        "created_steps": {"step-000": "s001"},
+        "created_goals": {},
+        "knowledge_revision": 4,
+        "planning_revision": 6,
+        "event_seq": 7,
+        "acknowledged_knowledge_revision": 4,
+        "acknowledged_decision_event_seq": 6,
+    }
+
+    class Response:
+        headers = _decision_headers()
+        text = "{}"
+        status_code = 200
+        def __init__(self, payload): self.payload = payload
+        def json(self): return self.payload
+
+    class Session:
+        def __init__(self): self.calls = []
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            return Response({}) if len(self.calls) == 1 else Response(commit)
+
+    client = CairnClient("http://server")
+    session = Session()
+    client._local.session = session
+    result = client.apply_plan("proj_001", identity, delta, "stable-apply")
+    assert result.ok and len(session.calls) == 2
+    assert session.calls[0][2]["json"] == session.calls[1][2]["json"]
+    assert {call[2]["headers"]["Idempotency-Key"] for call in session.calls} == {"stable-apply"}
+
+
+def test_apply_plan_does_not_retry_definitive_4xx() -> None:
+    identity = DecisionIdentity.from_headers(_decision_headers())
+    delta = PlanDeltaRequest.model_validate({
+        "basis": identity.basis(), "no_op": {"kind": "terminal_limitation", "code": "blocked", "description": "bounded"},
+    }, strict=True)
+
+    class Response:
+        status_code = 409
+        headers = {"Content-Type": "application/json"}
+        text = '{"detail":"stale"}'
+        @staticmethod
+        def json(): return {"detail": "stale"}
+
+    class Session:
+        def __init__(self): self.calls = 0
+        def request(self, *_args, **_kwargs):
+            self.calls += 1
+            return Response()
+
+    client = CairnClient("http://server")
+    session = Session()
+    client._local.session = session
+    result = client.apply_plan("proj_001", identity, delta, "stable-apply")
+    assert result.status_code == 409
+    assert session.calls == 1

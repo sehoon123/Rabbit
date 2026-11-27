@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import time
 
-from cairn.dispatcher.protocol.client import ExecuteIdentity
+from cairn.dispatcher.protocol.client import DecisionIdentity, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 
 
@@ -13,7 +13,7 @@ class RunningTask:
     task_type: str
     worker_name: str | None
     cancellation: TaskCancellation | None
-    execution_identity: ExecuteIdentity | None = None
+    execution_identity: DecisionIdentity | ExecuteIdentity | None = None
     release_key: str | None = None
     started_at: float = 0.0
     step_id: str | None = None
@@ -25,22 +25,15 @@ class RunningTask:
     open_intent_count: int | None = None  # backward compat
 
     def __post_init__(self) -> None:
-        if self.task_type == "execute" and (
-            self.execution_identity is None or not self.release_key
+        expected_identity = {
+            "execute": ExecuteIdentity,
+            "decide": DecisionIdentity,
+        }.get(self.task_type)
+        if expected_identity is not None and (
+            not isinstance(self.execution_identity, expected_identity) or not self.release_key
         ):
-            raise ValueError("execute RunningTask requires execution identity and release key")
+            raise ValueError(
+                f"{self.task_type} RunningTask requires its execution identity and release key"
+            )
         if not self.started_at:
             self.started_at = time.time()
-
-
-@dataclass(slots=True)
-class DecideCheckpoint:
-    fact_count: int
-    hint_count: int
-    goal_count: int
-    open_step_count: int
-    graph_signature: tuple[object, ...] | None = None
-
-
-# Backward compat
-ReasonCheckpoint = DecideCheckpoint

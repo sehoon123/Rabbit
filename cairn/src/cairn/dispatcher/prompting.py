@@ -17,12 +17,8 @@ def render_prompt(template: str, replacements: dict[str, str]) -> str:
     return text
 
 
-def serialize_graph(project) -> str:
-    """Render exactly the same snapshot used for validation and its revision.
-
-    Do not make another HTTP export request: Execute may conclude between reads.
-    Include entity IDs so all references remain usable in later activities.
-    """
+def format_project_detail_yaml(project) -> str:
+    """Deterministically render one immutable ProjectDetail as the full graph."""
     data = project.model_dump(by_alias=True, mode="json")
     data["project"] = {
         "id": project.project.id, "title": project.project.title,
@@ -32,6 +28,10 @@ def serialize_graph(project) -> str:
     # not disappear behind hundreds of lines of accumulated evidence.
     ordered = {key: data[key] for key in ("project", "hints", "goals", "facts", "steps", "findings")}
     return yaml.safe_dump(ordered, allow_unicode=True, sort_keys=False)
+
+
+# Execute and external callers retain the established name.
+serialize_graph = format_project_detail_yaml
 
 
 def operator_context(project) -> str:

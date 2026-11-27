@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import hashlib
 import pytest
 
-from cairn.dispatcher.protocol.client import ApiResult
+from cairn.dispatcher.protocol.client import ApiResult, DecisionIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.process import ProcessResult
-from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
+from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.workers.health import HealthResult
 from cairn.dispatcher.tasks import decide, execute
 from cairn.dispatcher.tasks.common import write_conclude_result_with_fact_id
@@ -25,6 +27,39 @@ from conftest import (
 
 def _lease_factory(lease: FakeLease):
     return lambda *_args, **_kwargs: lease
+
+
+def _decision_context(tmp_path, project, config):
+    content = project.model_dump_json(by_alias=True).encode()
+    identity = DecisionIdentity(
+        execution_id="00000000-0000-4000-8000-000000000002",
+        project_epoch=0,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+        knowledge_revision=0,
+        planning_revision=0,
+        event_seq=1,
+        snapshot_sha256=hashlib.sha256(content).hexdigest(),
+    )
+    store = DecisionRecoveryStore(tmp_path / "decision-recovery")
+    record = store.new_record(
+        project.project, config.workers[0], "initial",
+        worker_identity(config.workers[0]),
+    )
+    record.update(
+        status="running",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=content.decode(),
+    )
+    store.save(record)
+    return content, identity, store, record
 
 
 @pytest.mark.parametrize(
@@ -59,17 +94,17 @@ def test_conclude_response_classification_preserves_uncertain_commands(
     assert client.released == []
 
 
-def test_decide_writes_graph_snapshot_and_creates_step(monkeypatch) -> None:
+def test_decide_writes_stored_snapshot_and_applies_one_atomic_plan(monkeypatch, tmp_path) -> None:
     config = make_config()
     project = make_project()
     client = FakeClient(project)
     containers = FakeContainerManager()
     driver = FakeDriver()
     lease = FakeLease()
-    graph_yaml = "project:\n  title: huge\n" + ("x" * 100_000)
+    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
 
     monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: driver)
-    monkeypatch.setattr(decide.HeartbeatLease, "for_decide", _lease_factory(lease))
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", _lease_factory(lease))
     monkeypatch.setattr(
         decide,
         "run_worker_process",
@@ -81,19 +116,24 @@ def test_decide_writes_graph_snapshot_and_creates_step(monkeypatch) -> None:
     )
 
     outcome = decide.run_decide_task(
-        config, client, containers, project, graph_yaml, config.workers[0], TaskCancellation(),
+        config, client, containers, project, snapshot_bytes, config.workers[0],
+        identity, record["release_key"], record["commit_key"], TaskCancellation(), store,
     )
 
     assert outcome == "success"
-    assert client.created_steps == [("proj_001", ["f001"], "next step", "test-worker")]
-    assert client.released_decides == [("proj_001", "test-worker")]
+    assert client.created_steps == []
+    assert len(client.applied_plans) == 1
+    delta = client.applied_plans[0][2]
+    assert delta.steps[0].client_key == "step-000"
+    assert delta.steps[0].description == "next step"
+    assert client.released_decisions == []
     assert lease.started and lease.stopped
     assert len(containers.writes) == 1
     container_name, path, content = containers.writes[0]
     assert container_name == "container-proj_001"
     assert path.startswith("/tmp/cairn-prompts/decide-")
     assert path.endswith("/graph.yaml")
-    assert content == graph_yaml
+    assert "title: test" in content
 
 
 def test_execute_early_plain_text_exit_uses_conclude_fallback(monkeypatch) -> None:
@@ -265,19 +305,16 @@ def test_commit_pending_restart_reuses_key_without_release_or_action_replay(
     assert final_record["runtime_seq"] == 1
 
 
-def test_decide_complete_treats_inactive_project_as_success(monkeypatch) -> None:
+def test_decide_complete_is_one_plan_completion(monkeypatch, tmp_path) -> None:
     config = make_config()
     project = make_project()
     client = FakeClient(project)
     containers = FakeContainerManager()
     lease = FakeLease()
+    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
 
-    def complete_goal(*_args, **_kwargs) -> ApiResult:
-        return ApiResult(403, text="inactive")
-
-    client.complete_goal = complete_goal  # type: ignore[method-assign]
     monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: FakeDriver())
-    monkeypatch.setattr(decide.HeartbeatLease, "for_decide", _lease_factory(lease))
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", _lease_factory(lease))
     monkeypatch.setattr(
         decide,
         "run_worker_process",
@@ -289,21 +326,23 @@ def test_decide_complete_treats_inactive_project_as_success(monkeypatch) -> None
     )
 
     outcome = decide.run_decide_task(
-        config, client, containers, project, "graph", config.workers[0], TaskCancellation(),
+        config, client, containers, project, snapshot_bytes, config.workers[0],
+        identity, record["release_key"], record["commit_key"], TaskCancellation(), store,
     )
 
     assert outcome == "success"
-    assert client.released_decides == [("proj_001", "test-worker")]
+    assert client.applied_plans[0][2].completion.goal_id == "g001"
+    assert client.completed == []
 
 
-def test_decide_startup_only_mode_skips_task_healthcheck(monkeypatch) -> None:
+def test_decide_startup_only_mode_skips_task_healthcheck(monkeypatch, tmp_path) -> None:
     config = make_config()
     config.runtime.worker_healthcheck = "startup_only"
     project = make_project()
     client = FakeClient(project)
     containers = FakeContainerManager()
     lease = FakeLease()
-
+    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
     driver = FakeDriver()
 
     def _boom(*_a, **_k):
@@ -311,7 +350,7 @@ def test_decide_startup_only_mode_skips_task_healthcheck(monkeypatch) -> None:
 
     driver.check_health = _boom  # type: ignore[method-assign]
     monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: driver)
-    monkeypatch.setattr(decide.HeartbeatLease, "for_decide", _lease_factory(lease))
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", _lease_factory(lease))
     monkeypatch.setattr(
         decide,
         "run_worker_process",
@@ -323,29 +362,90 @@ def test_decide_startup_only_mode_skips_task_healthcheck(monkeypatch) -> None:
     )
 
     outcome = decide.run_decide_task(
-        config, client, containers, project, "graph", config.workers[0], TaskCancellation(),
+        config, client, containers, project, snapshot_bytes, config.workers[0],
+        identity, record["release_key"], record["commit_key"], TaskCancellation(), store,
     )
 
     assert outcome == "success"
-    assert client.created_steps == [("proj_001", ["f001"], "next", "test-worker")]
+    assert client.applied_plans[0][2].steps[0].description == "next"
 
 
-def test_decide_rejects_claimed_step_mutation_before_writing() -> None:
-    step = make_step()
-    project = make_project(steps=[step])
-
-    with pytest.raises(ValueError, match="claimed step"):
-        decide.validate_mutations_against_graph(
-            {"step_updates": [{"id": step.id, "action": "abandon"}]},
-            project,
-        )
-
-
-def test_decide_rejects_unknown_fact_reference_before_writing() -> None:
+def test_decide_commit_pending_restart_replays_only_exact_plan(monkeypatch, tmp_path) -> None:
+    config = make_config()
     project = make_project()
+    client = FakeClient(project)
+    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
+    delta = decide.normalize_plan_delta(
+        "steps", {"steps": [{"from": ["f001"], "description": "durable", "priority": 0}]}, identity,
+    )
+    expected_delta = delta.model_dump(mode="json", by_alias=True)
+    record.update(status="commit_pending", plan_delta=expected_delta)
+    store.save(record)
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease())
+    monkeypatch.setattr(
+        decide, "get_driver",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("CLI must not rerun")),
+    )
 
-    with pytest.raises(ValueError, match="unknown facts"):
-        decide.validate_mutations_against_graph(
-            {"steps": [{"from": ["missing"], "description": "invalid", "priority": 0}]},
-            project,
-        )
+    outcome = decide.run_decide_task(
+        config, client, FakeContainerManager(), project, snapshot_bytes,
+        config.workers[0], identity, record["release_key"], record["commit_key"],
+        TaskCancellation(), store,
+    )
+
+    assert outcome == "success"
+    assert len(client.applied_plans) == 1
+    assert client.applied_plans[0][2].model_dump(mode="json", by_alias=True) == expected_delta
+    assert client.applied_plans[0][3] == record["commit_key"]
+
+
+def test_decide_parse_failure_releases_exact_identity_and_stable_key(monkeypatch, tmp_path) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
+    monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: FakeDriver())
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease())
+    monkeypatch.setattr(
+        decide, "run_worker_process", lambda *_a, **_k: ProcessResult(0, "{broken", ""),
+    )
+
+    outcome = decide.run_decide_task(
+        config, client, FakeContainerManager(), project, snapshot_bytes,
+        config.workers[0], identity, record["release_key"], record["commit_key"],
+        TaskCancellation(), store,
+    )
+
+    assert outcome == "failed"
+    assert client.released_decisions == [
+        (project.project.id, config.workers[0].name, identity, record["release_key"])
+    ]
+    assert store.load(project.project.id)["status"] == "done"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_kind"),
+    [
+        ('{"accepted":true,"data":{}}', "work_remains"),
+        ('{"accepted":true,"data":{"terminal_limitation":{"code":"blocked","description":"No valid action"}}}', "terminal_limitation"),
+    ],
+)
+def test_decide_normalizes_typed_no_op_results(
+    monkeypatch, tmp_path, payload: str, expected_kind: str,
+) -> None:
+    config = make_config()
+    project = make_project(steps=[make_step()]) if expected_kind == "work_remains" else make_project()
+    client = FakeClient(project)
+    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
+    monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: FakeDriver())
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease())
+    monkeypatch.setattr(
+        decide, "run_worker_process", lambda *_a, **_k: ProcessResult(0, payload, ""),
+    )
+
+    assert decide.run_decide_task(
+        config, client, FakeContainerManager(), project, snapshot_bytes,
+        config.workers[0], identity, record["release_key"], record["commit_key"],
+        TaskCancellation(), store,
+    ) == "success"
+    assert client.applied_plans[0][2].no_op.kind == expected_kind

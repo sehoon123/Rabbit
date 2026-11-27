@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import threading
 import time
+import tempfile
 from typing import Any, Callable, Literal
 import uuid
 
@@ -16,9 +17,12 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 import pytest
 
 from cairn.dispatcher.config import DispatchConfig
-from cairn.dispatcher.models import DecideCheckpoint, RunningTask
-from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity
+from cairn.dispatcher.models import RunningTask
+from cairn.dispatcher.protocol.client import (
+    ApiResult, DecisionClaim, DecisionIdentity, ExecuteIdentity,
+)
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
+from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
@@ -26,7 +30,7 @@ from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.server import app as server_app_module
 from cairn.server import db, report_agent_service
 from cairn.server.app import app
-from cairn.server.models import ProjectDetail, ProjectSummary, Settings
+from cairn.server.models import ProjectDetail, ProjectMeta, ProjectSummary, Settings
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
 
@@ -148,7 +152,61 @@ class InProcessClient:
             body["abandoned"] = abandoned
         return self._post(f"/projects/{project_id}/steps/{step_id}", body, method="PATCH")
 
-    # ── Decide ─────────────────────────────────────────────────────────
+    # ── Automated Decision ─────────────────────────────────────────────
+
+    def claim_decision(
+        self, project_id: str, worker: str, trigger: str, idempotency_key: str,
+    ) -> ApiResult:
+        result = self._post(
+            f"/projects/{project_id}/decisions/claim",
+            {"worker": worker, "trigger": trigger},
+            headers={"Idempotency-Key": idempotency_key},
+        )
+        if result.ok:
+            identity = DecisionIdentity.from_headers(result.headers)
+            result.data = DecisionClaim(
+                project=result.data if isinstance(result.data, ProjectMeta) else ProjectMeta.model_validate(result.data),
+                identity=identity,
+            )
+        return result
+
+    def get_decision_snapshot(self, project_id: str, identity: DecisionIdentity) -> bytes:
+        response = self.http.get(
+            f"/projects/{project_id}/decisions/{identity.execution_id}/snapshot",
+            headers=identity.request_headers(),
+        )
+        response.raise_for_status()
+        assert hashlib.sha256(response.content).hexdigest() == identity.snapshot_sha256
+        return response.content
+
+    def heartbeat_decision(
+        self, project_id: str, worker: str, identity: DecisionIdentity,
+        idempotency_key: str | None = None,
+    ) -> ApiResult:
+        return self._post(
+            f"/projects/{project_id}/decisions/{identity.execution_id}/heartbeat",
+            {"worker": worker},
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key or uuid.uuid4().hex},
+        )
+
+    def release_decision(
+        self, project_id: str, worker: str, identity: DecisionIdentity,
+        idempotency_key: str,
+    ) -> ApiResult:
+        return self._post(
+            f"/projects/{project_id}/decisions/{identity.execution_id}/release",
+            {"worker": worker},
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
+        )
+
+    def apply_plan(self, project_id: str, identity: DecisionIdentity, delta, idempotency_key: str) -> ApiResult:
+        return self._post(
+            f"/projects/{project_id}/decisions/{identity.execution_id}/apply",
+            delta.model_dump(mode="json", by_alias=True),
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
+        )
+
+    # ── Compatibility Decide ───────────────────────────────────────────
 
     def claim_decide(self, project_id: str, worker: str, trigger: str) -> ApiResult:
         return self._post(f"/projects/{project_id}/decide/claim", {"worker": worker, "trigger": trigger})
@@ -385,7 +443,7 @@ def _loop(config: DispatchConfig, client: InProcessClient, containers: LocalCont
     loop.cleanup_executor = ThreadPoolExecutor(max_workers=1)
     loop.futures = {}
     loop.cleanup_futures = {}
-    loop.decide_checkpoints = {}
+    loop.decision_recovery = DecisionRecoveryStore(Path(tempfile.mkdtemp()) / "decisions")
     loop.runtime_project_ids = set()
     loop.worker_unhealthy_until = {}
     loop.worker_rejected_until = {}
@@ -428,7 +486,6 @@ def _dispatch_and_wait(
 ) -> None:
     loop._reap_futures()
     summaries = loop.client.list_projects()
-    loop._initialize_decide_checkpoints(summaries)
     loop._refresh_runtime_projects(summaries)
     loop._cancel_inactive_tasks(summaries)
     loop._queue_container_cleanups(summaries)
@@ -1208,6 +1265,14 @@ def test_failed_task_uses_project_worker_backoff(http_client: TestClient) -> Non
     future.set_result("failed")
     loop.futures[future] = RunningTask(
         "proj_001", "decide", "mock-worker", TaskCancellation(),
+        execution_identity=DecisionIdentity(
+            execution_id="00000000-0000-4000-8000-000000000002",
+            project_epoch=0, generation=1,
+            lease_expires_at="2099-01-01T00:00:00Z",
+            knowledge_revision=0, planning_revision=0, event_seq=0,
+            snapshot_sha256="0" * 64,
+        ),
+        release_key="release-key",
     )
 
     try:
@@ -1325,6 +1390,13 @@ def _seed_open_execute_step(client: InProcessClient, http: TestClient) -> tuple[
     created = client.create_step(project_id, ["origin"], "execute me", "decider")
     assert created.ok
     assert isinstance(created.data, dict)
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET decide_generation = 1, "
+            "acknowledged_knowledge_revision = knowledge_revision, "
+            "acknowledged_decision_event_seq = event_seq WHERE id = ?",
+            (project_id,),
+        )
     return project_id, created.data["id"]
 
 
@@ -1353,7 +1425,6 @@ def test_scheduler_recovers_committed_claim_with_same_durable_key_after_restart(
     root = tmp_path / "recovery"
     loop = _prepare_execute_loop(client, root)
     summaries = client.list_projects()
-    loop._initialize_decide_checkpoints(summaries)
 
     assert loop._try_dispatch_project(summaries[0]) is False
     pending = loop.step_recovery.load(project_id, _step_id)
@@ -1404,6 +1475,12 @@ def test_definitive_claim_rejection_quarantines_step_without_starving_next_step(
             "WHERE project_id = ? AND id = ?",
             (project_id, first_id),
         )
+        conn.execute(
+            "UPDATE projects SET decide_generation = 1, "
+            "acknowledged_knowledge_revision = knowledge_revision, "
+            "acknowledged_decision_event_seq = event_seq WHERE id = ?",
+            (project_id,),
+        )
     loop = _prepare_execute_loop(client, tmp_path / "recovery")
     project = client.get_project(project_id)
     blocked_step = next(step for step in project.steps if step.id == first_id)
@@ -1429,7 +1506,6 @@ def test_definitive_claim_rejection_quarantines_step_without_starving_next_step(
         }
     )
     summaries = client.list_projects()
-    loop._initialize_decide_checkpoints(summaries)
 
     assert loop._try_dispatch_project(summaries[0]) is False
     rejected = loop.step_recovery.load(project_id, first_id)
@@ -1461,7 +1537,6 @@ def test_executor_submit_failure_exact_releases_and_quarantines_execution(
     loop = _prepare_execute_loop(client, tmp_path / "recovery")
     loop.executor = CaptureExecutor(fail=True)
     summaries = client.list_projects()
-    loop._initialize_decide_checkpoints(summaries)
 
     assert loop._try_dispatch_project(summaries[0]) is False
 
@@ -1646,7 +1721,6 @@ def test_scheduler_commit_recovery_submits_stored_identity_without_replacement_c
         }
     )
     summaries = client.list_projects()
-    loop._initialize_decide_checkpoints(summaries)
 
     assert loop._try_dispatch_project(summaries[0]) is True
 

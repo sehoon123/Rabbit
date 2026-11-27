@@ -15,10 +15,17 @@ from pathlib import Path
 import requests
 
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
-from cairn.dispatcher.models import DecideCheckpoint, RunningTask
-from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
+from cairn.dispatcher.models import RunningTask
+from cairn.dispatcher.protocol.client import (
+    ApiResult,
+    CairnClient,
+    DecisionClaim,
+    ExecuteIdentity,
+    ProtocolError,
+)
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
+from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.startup_healthcheck import format_failure_summary, run_startup_healthchecks
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
@@ -61,8 +68,11 @@ class DispatcherLoop:
         namespace = hashlib.sha256(str(self.config.server).encode()).hexdigest()[:16]
         # Claim and recovery keys are authority state. Keep them under an explicit
         # persistent root so a process or container replacement can recover them.
+        runtime_root = resolve_runtime_root(config_path)
         self.step_recovery = StepRecoveryStore(
-            resolve_runtime_root(config_path) / "step-recovery" / namespace)
+            runtime_root / "step-recovery" / namespace)
+        self.decision_recovery = DecisionRecoveryStore(
+            runtime_root / "decision-recovery" / namespace)
         if self.config.runtime.execution == "local":
             self.container_manager = LocalBackend(self.config.local or LocalConfig())
         else:
@@ -72,7 +82,6 @@ class DispatcherLoop:
         self.cleanup_executor = ThreadPoolExecutor(max_workers=max(1, min(8, self.config.runtime.max_workers)))
         self.futures: dict[Future[str], RunningTask] = {}
         self.cleanup_futures: dict[Future[bool], tuple[str, str | None, str | None]] = {}
-        self.decide_checkpoints: dict[str, DecideCheckpoint] = {}
         self.runtime_project_ids: set[str] = set()
         self.worker_unhealthy_until: dict[str, float] = {}
         self.worker_rejected_until: dict[tuple[str, str, str], float] = {}
@@ -142,7 +151,6 @@ class DispatcherLoop:
                     self._reap_futures()
                     self._reap_cleanup_futures()
                     summaries = self.client.list_projects()
-                    self._initialize_decide_checkpoints(summaries)
                     self._refresh_runtime_projects(summaries)
                     self._cancel_inactive_tasks(summaries)
                     self._queue_container_cleanups(summaries)
@@ -328,7 +336,6 @@ class DispatcherLoop:
         return True
 
     def _try_dispatch_project(self, summary: ProjectSummary) -> bool:
-        skip_scope = f"project:{summary.id}:skip"
         container_name = self.container_manager.container_name(summary.id)
         if container_name in self._cleanup_pending:
             return False
@@ -340,6 +347,40 @@ class DispatcherLoop:
             return False
 
         running_step_ids = self._project_running_execute_steps(summary.id)
+        decision_store = getattr(self, "decision_recovery", None)
+        decision_record = decision_store.for_project(project) if decision_store else None
+        pending_decision = decision_record and decision_record.get("status") in {
+            "claim_pending", "snapshot_pending", "running",
+            "commit_pending", "release_pending",
+        }
+        if pending_decision:
+            if self._project_has_running_decide(project.project.id):
+                return False
+            if decision_store.eligible(decision_record):
+                return self._dispatch_decision(
+                    project, summary, decision_record.get("trigger", "recovery"),
+                    record=decision_record,
+                )
+            return False
+        if decision_record and decision_record.get("status") == "needs_attention":
+            self._log_changed(
+                f"decision-recovery:{summary.id}", logging.ERROR,
+                "决策恢复需要人工检查 项目=%s 原因=%s",
+                summary.id, decision_record.get("reason"),
+            )
+            return False
+
+        # A Server Decision is a graph-mutation barrier. A local journal is
+        # required to recover its stable claim key and immutable snapshot.
+        if project.project.decide is not None:
+            return False
+
+        decide_trigger = self._decision_trigger(summary)
+        if decide_trigger is not None:
+            if self._project_has_running_decide(project.project.id):
+                return False
+            return self._dispatch_decision(project, summary, decide_trigger)
+
         store = getattr(self, "step_recovery", None)
         if store is not None:
             recovery_steps = [
@@ -354,25 +395,6 @@ class DispatcherLoop:
                 recovery_step = recovery_steps[0]
                 export_yaml = self.client.export_project(summary.id)
                 return self._dispatch_execute(project, export_yaml, recovery_step)
-
-        # Initial project → Decide
-        if self._is_initial_project(project):
-            if self._project_has_running_decide(project.project.id):
-                return False
-            export_yaml = self.client.export_project(summary.id)
-            return self._dispatch_decide(project, export_yaml, "initial")
-
-        # Graph changed → Decide
-        if project.project.decide is None:
-            decide_trigger = self._decide_trigger(project)
-            if decide_trigger is not None:
-                export_yaml = self.client.export_project(summary.id)
-                return self._dispatch_decide(project, export_yaml, decide_trigger)
-
-        # A Decide lease is a graph-mutation barrier: do not start new Execute
-        # claims from the snapshot while Decide is still evaluating it.
-        if project.project.decide is not None:
-            return False
 
         # A committed claim can make the server projection look claimed before
         # the dispatcher has recovered its response. Recover that exact key first.
@@ -411,57 +433,173 @@ class DispatcherLoop:
 
         return False
 
-    # ── Initial project detection ──────────────────────────────────────
-
-    def _is_initial_project(self, project: ProjectDetail) -> bool:
-        fact_ids = {fact.id for fact in project.facts}
-        if fact_ids != {"origin"} or len(project.facts) != 1:
-            return False
-        if not project.goals:
-            return False
-        if not project.steps:
-            return True
-        return False
-
     # ── Decide dispatch ────────────────────────────────────────────────
 
-    def _dispatch_decide(self, project: ProjectDetail, export_yaml: str, trigger: str) -> bool:
-        selection = self._select_worker(project.project.id, "decide")
+    def _dispatch_decision(
+        self,
+        project: ProjectDetail,
+        summary: ProjectSummary,
+        trigger: str,
+        *,
+        record: dict | None = None,
+    ) -> bool:
+        store = self.decision_recovery
+        preferred = record.get("worker") if record else None
+        selection = self._select_worker(
+            project.project.id, "decide", preferred_worker=preferred,
+        )
         worker = selection.worker
         if worker is None:
-            self._log_changed(
-                f"project:{project.project.id}:worker:decide", logging.INFO,
-                "no worker available for decide project=%s", project.project.id,
+            return False
+        current_worker_identity = worker_identity(worker)
+        if record and record.get("worker_identity") != current_worker_identity:
+            record.update(status="needs_attention", reason="worker_identity_changed")
+            store.save(record)
+            return False
+        if record is None or record.get("status") == "done":
+            record = store.new_record(
+                project.project, worker, trigger, current_worker_identity,
             )
+            store.save(record)  # All three logical command keys precede HTTP.
+
+        status = record["status"]
+        if status == "claim_pending":
+            record.update(
+                claim_attempts=record.get("claim_attempts", 0) + 1,
+                retry_after=0,
+            )
+            store.save(record)
+            claim = self.client.claim_decision(
+                project.project.id,
+                worker.name,
+                record["trigger"],
+                record["claim_key"],
+            )
+            if not claim.ok:
+                if claim.status_code == 0 or claim.uncertain or claim.status_code >= 500:
+                    record.update(
+                        status="claim_pending",
+                        reason="claim_outcome_uncertain",
+                        retry_after=time.time() + min(
+                            60, 2 ** min(record["claim_attempts"], 5)
+                        ),
+                    )
+                else:
+                    record.update(
+                        status="needs_attention",
+                        reason=f"claim_rejected:{claim.status_code}",
+                        retry_after=0,
+                    )
+                store.save(record)
+                return False
+            if not isinstance(claim.data, DecisionClaim):
+                record.update(status="claim_pending", reason="claim_identity_unreadable")
+                store.save(record)
+                return False
+            identity = claim.data.identity
+            previous_execution = record.get("execution_id")
+            if previous_execution is not None and not all(
+                record.get(field) == getattr(identity, field)
+                for field in ("execution_id", "project_epoch", "generation")
+            ):
+                self.client.release_decision(
+                    project.project.id, worker.name, identity, record["release_key"],
+                )
+                record.update(status="needs_attention", reason="decision_identity_changed")
+                store.save(record)
+                return False
+            record.update(
+                status="snapshot_pending",
+                execution_id=identity.execution_id,
+                project_epoch=identity.project_epoch,
+                generation=identity.generation,
+                lease_expires_at=identity.lease_expires_at,
+                knowledge_revision=identity.knowledge_revision,
+                planning_revision=identity.planning_revision,
+                event_seq=identity.event_seq,
+                snapshot_sha256=identity.snapshot_sha256,
+                reason="",
+                retry_after=0,
+            )
+            store.save(record)
+            status = "snapshot_pending"
+
+        identity = store.identity(record)
+        if status == "snapshot_pending":
+            try:
+                snapshot_bytes = self.client.get_decision_snapshot(
+                    project.project.id, identity,
+                )
+            except ProtocolError as exc:
+                if exc.status_code == 0 or exc.status_code >= 500:
+                    record.update(
+                        status="snapshot_pending",
+                        reason="snapshot_outcome_uncertain",
+                        retry_after=time.time() + 2,
+                    )
+                else:
+                    record.update(
+                        status="release_pending",
+                        reason=f"snapshot_rejected:{exc.status_code}",
+                        retry_after=0,
+                    )
+                store.save(record)
+                if record["status"] != "release_pending":
+                    return False
+                snapshot = project
+                snapshot_bytes = b""
+            else:
+                snapshot = ProjectDetail.model_validate_json(snapshot_bytes, strict=True)
+                record.update(
+                    status="running",
+                    snapshot_json=snapshot_bytes.decode("utf-8"),
+                    reason="",
+                    retry_after=0,
+                )
+                store.save(record)
+        elif status in {"running", "commit_pending"}:
+            snapshot_bytes = record["snapshot_json"].encode("utf-8")
+            snapshot = ProjectDetail.model_validate_json(snapshot_bytes, strict=True)
+        elif status == "release_pending":
+            snapshot = project
+            snapshot_bytes = b""
+        else:
             return False
-        self._clear_log_state(f"project:{project.project.id}:worker:decide")
-        claim = self.client.claim_decide(project.project.id, worker.name, trigger)
-        if claim.status_code in (403, 409):
-            level = logging.INFO if claim.status_code == 403 else logging.WARNING
-            LOG.log(level, "决策认领失败 项目=%s 工人=%s 状态=%s",
-                    project.project.id, worker.name, claim.status_code)
-            return False
-        if not claim.ok:
-            return False
+
         try:
             future = self.executor.submit(
-                run_decide_task, self.config, self.client, self.container_manager,
-                project, export_yaml, worker, cancellation := TaskCancellation(),
+                run_decide_task,
+                self.config,
+                self.client,
+                self.container_manager,
+                snapshot,
+                snapshot_bytes,
+                worker,
+                identity,
+                record["release_key"],
+                record["commit_key"],
+                cancellation := TaskCancellation(),
+                store,
             )
         except Exception:
             LOG.exception("提交决策任务失败 项目=%s", project.project.id)
-            self._best_effort_release_decide(project.project.id, worker.name)
+            record.update(reason="executor_submit_failed", retry_after=time.time() + 2)
+            store.save(record)
             return False
-        open_step_count = self._project_open_step_count(project)
         self.futures[future] = RunningTask(
-            project.project.id, "decide", worker.name, cancellation,
-            fact_count=len(project.facts), hint_count=len(project.hints),
-            goal_count=len(project.goals), open_step_count=open_step_count,
-            open_intent_count=open_step_count,
+            project.project.id,
+            "decide",
+            worker.name,
+            cancellation,
+            execution_identity=identity,
+            release_key=record["release_key"],
         )
         self.runtime_project_ids.add(project.project.id)
         self._clear_project_log_state(project.project.id)
-        LOG.info("派发决策 项目=%s 工人=%s 触发=%s", project.project.id, worker.name, trigger)
+        LOG.info(
+            "派发决策 项目=%s 工人=%s 触发=%s 恢复状态=%s",
+            project.project.id, worker.name, record["trigger"], status,
+        )
         return True
 
     def _project_has_running_decide(self, project_id: str) -> bool:
@@ -470,45 +608,19 @@ class DispatcherLoop:
             for task in self.futures.values()
         )
 
-    def _decide_trigger(self, project: ProjectDetail) -> str | None:
-        open_step_count = self._project_open_step_count(project)
-        checkpoint = self.decide_checkpoints.get(project.project.id)
-        if checkpoint is None:
-            return "initial"
-        changes: list[str] = []
-        if len(project.facts) > checkpoint.fact_count:
-            changes.append(f"facts:{checkpoint.fact_count}->{len(project.facts)}")
-        if len(project.hints) > checkpoint.hint_count:
-            changes.append(f"hints:{checkpoint.hint_count}->{len(project.hints)}")
-        if len(project.goals) > checkpoint.goal_count:
-            changes.append(f"goals:{checkpoint.goal_count}->{len(project.goals)}")
-        if checkpoint.open_step_count > 0 and open_step_count == 0:
-            changes.append(f"open_steps:{checkpoint.open_step_count}->0")
-        signature = self._graph_signature(project)
-        if checkpoint.graph_signature is not None and signature != checkpoint.graph_signature:
-            changes.append("graph_state")
-        if not changes:
-            return None
-        return ",".join(changes)
-
     @staticmethod
-    def _graph_signature(project: ProjectDetail) -> tuple[object, ...]:
-        """Graph changes excluding ephemeral Worker claims and heartbeats."""
-        goals = tuple(sorted(
-            (goal.id, goal.description, goal.parent_goal_id, goal.status, goal.priority)
-            for goal in project.goals
-        ))
-        steps = tuple(sorted(
-            (step.id, tuple(step.from_), step.to, step.description, step.goal_id, step.priority, step.abandoned)
-            for step in project.steps
-        ))
-        facts = tuple(sorted((fact.id, fact.description) for fact in project.facts))
-        hints = tuple(sorted((hint.id, hint.content) for hint in project.hints))
-        findings = tuple(sorted(
-            (finding.id, finding.title, finding.description, finding.severity, finding.fact_id)
-            for finding in project.findings
-        ))
-        return facts, goals, steps, hints, findings
+    def _decision_trigger(summary: ProjectSummary) -> str | None:
+        triggers: list[str] = []
+        if summary.decide_generation == 0:
+            triggers.append("initial")
+        if summary.knowledge_revision > summary.acknowledged_knowledge_revision:
+            triggers.append("knowledge")
+        if (
+            summary.event_seq > summary.acknowledged_decision_event_seq
+            and summary.decision_event_pending
+        ):
+            triggers.append("event")
+        return ",".join(triggers) if triggers else None
 
     # ── Execute dispatch ───────────────────────────────────────────────
 
@@ -824,9 +936,6 @@ class DispatcherLoop:
         active_ids = {summary.id for summary in summaries if summary.status == "active"}
         return len(self.runtime_project_ids & active_ids)
 
-    def _project_open_step_count(self, project: ProjectDetail) -> int:
-        return sum(1 for s in project.steps if s.to is None and s.concluded_at is None and not s.abandoned)
-
     # ── Future reaping ─────────────────────────────────────────────────
 
     def _reap_futures(self) -> None:
@@ -881,16 +990,6 @@ class DispatcherLoop:
                 else:
                     self.worker_failure_counts.pop(failure_key, None)
                     self.worker_failed_until.pop(failure_key, None)
-                if task.task_type == "decide" and outcome == "continue":
-                    self.decide_checkpoints.pop(task.project_id, None)
-                elif task.task_type == "decide" and outcome == "success":
-                    current = self.client.get_project(task.project_id)
-                    if current.project.status == "active":
-                        self.decide_checkpoints[task.project_id] = DecideCheckpoint(
-                            fact_count=len(current.facts), hint_count=len(current.hints),
-                            goal_count=len(current.goals), open_step_count=self._project_open_step_count(current),
-                            graph_signature=self._graph_signature(current),
-                        )
             except Exception:
                 self._record_task_history(task, "failed")
                 LOG.exception("任务崩溃 项目=%s 任务=%s 工人=%s", task.project_id, task.task_type, task.worker_name)
@@ -972,20 +1071,6 @@ class DispatcherLoop:
                 LOG.info("取消非活跃项目任务 项目=%s 任务=%s 工人=%s 状态=%s",
                          task.project_id, task.task_type, task.worker_name, status)
 
-    def _initialize_decide_checkpoints(self, summaries: list[ProjectSummary]) -> None:
-        for summary in summaries:
-            if summary.status != "active":
-                continue
-            if summary.id in self.decide_checkpoints:
-                continue
-            open_step_count = summary.working_step_count + summary.unclaimed_step_count
-            if open_step_count == 0:
-                continue
-            self.decide_checkpoints[summary.id] = DecideCheckpoint(
-                fact_count=summary.fact_count, hint_count=summary.hint_count,
-                goal_count=summary.goal_count, open_step_count=open_step_count,
-            )
-
     # ── Release helpers ────────────────────────────────────────────────
 
     def _best_effort_release(
@@ -1002,11 +1087,6 @@ class DispatcherLoop:
         if not response.ok and response.status_code not in (403, 409):
             LOG.warning("释放失败 项目=%s 步骤=%s 工人=%s 状态=%s", project_id, step_id, worker_name, response.status_code)
         return response
-
-    def _best_effort_release_decide(self, project_id: str, worker_name: str) -> None:
-        response = self.client.release_decide(project_id, worker_name)
-        if not response.ok and response.status_code not in (403, 409):
-            LOG.warning("决策释放失败 项目=%s 工人=%s 状态=%s", project_id, worker_name, response.status_code)
 
     # ── Log state helpers ──────────────────────────────────────────────
 

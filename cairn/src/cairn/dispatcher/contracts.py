@@ -129,6 +129,17 @@ def _validate_sub_goals(value: Any) -> list[dict[str, Any]]:
         raise ValueError(f"invalid sub-goal action at index {index}")
     return result
 
+def _validate_terminal_limitation(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict) or set(value) != {"code", "description"}:
+        raise ValueError("terminal_limitation must contain only code and description")
+    return {
+        "code": _non_empty_string(value["code"], "terminal_limitation.code"),
+        "description": _non_empty_string(
+            value["description"], "terminal_limitation.description"
+        ),
+    }
+
+
 def validate_decide_payload(
     payload: dict[str, Any], open_steps_empty: bool, max_steps: int,
 ) -> tuple[str, dict[str, Any] | None]:
@@ -143,7 +154,7 @@ def validate_decide_payload(
     if not isinstance(data, dict):
         raise ValueError("accepted must be true or false")
 
-    allowed = {"complete", "steps", "step_updates", "sub_goals"}
+    allowed = {"complete", "steps", "step_updates", "sub_goals", "terminal_limitation"}
     extra = set(data) - allowed
     if extra:
         raise ValueError(f"unexpected decide data keys: {', '.join(sorted(extra))}")
@@ -153,6 +164,12 @@ def validate_decide_payload(
         if set(data) != {"complete"}:
             raise ValueError("complete cannot coexist with graph mutations")
         return "complete", _validate_complete(complete)
+
+    terminal_limitation = data.get("terminal_limitation")
+    if terminal_limitation is not None:
+        if set(data) != {"terminal_limitation"}:
+            raise ValueError("terminal_limitation cannot coexist with graph mutations")
+        return "terminal_limitation", _validate_terminal_limitation(terminal_limitation)
 
     mutations: dict[str, Any] = {}
     if "steps" in data:

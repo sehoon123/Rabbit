@@ -4,43 +4,45 @@ from collections import deque
 from concurrent.futures import Future
 from unittest.mock import patch
 
-from cairn.dispatcher.models import DecideCheckpoint
 from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.scheduler.loop import DispatcherLoop, WorkerSelection
 from cairn.server.models import ProjectDecide, ProjectMeta, ProjectSummary, Step
 
-from conftest import make_config, make_execute_identity, make_step, make_project
+from conftest import (
+    make_config,
+    make_decision_identity,
+    make_execute_identity,
+    make_step,
+    make_project,
+)
 
 
-def test_decide_trigger_detects_new_facts_and_open_step_completion() -> None:
-    config = make_config()
-    loop = DispatcherLoop.__new__(DispatcherLoop)
-    loop.decide_checkpoints = {
-        "proj_001": DecideCheckpoint(
-            fact_count=2, hint_count=1, goal_count=1, open_step_count=0,
-        )
-    }
-
-    project = make_project(steps=[])
-    project.facts.append(project.facts[0].__class__(id="f002", description="new fact"))
-
-    trigger = loop._decide_trigger(project)
-    assert trigger is not None
-    assert "facts:2->3" in trigger
+def _summary(**changes) -> ProjectSummary:
+    values = dict(
+        id="proj_001", title="test", status="active", bootstrap_enabled=True,
+        created_at="2026-01-01T00:00:00Z", decide=None,
+        fact_count=1, intent_count=0, working_intent_count=0, unclaimed_intent_count=0,
+        step_count=0, working_step_count=0, unclaimed_step_count=0,
+        goal_count=1, finding_count=0, hint_count=0,
+        knowledge_revision=0, acknowledged_knowledge_revision=0,
+        planning_revision=0, event_seq=0, acknowledged_decision_event_seq=0,
+        decide_generation=1, decision_event_pending=False,
+    )
+    values.update(changes)
+    return ProjectSummary(**values)
 
 
-def test_decide_trigger_returns_none_when_graph_is_unchanged() -> None:
-    config = make_config()
-    loop = DispatcherLoop.__new__(DispatcherLoop)
-    loop.decide_checkpoints = {
-        "proj_001": DecideCheckpoint(
-            fact_count=2, hint_count=1, goal_count=1, open_step_count=0,
-        )
-    }
-
-    project = make_project(steps=[])
-    trigger = loop._decide_trigger(project)
-    assert trigger is None
+def test_decision_trigger_uses_durable_initial_knowledge_and_relevant_event_state() -> None:
+    assert DispatcherLoop._decision_trigger(_summary(decide_generation=0)) == "initial"
+    assert DispatcherLoop._decision_trigger(
+        _summary(knowledge_revision=2, acknowledged_knowledge_revision=1)
+    ) == "knowledge"
+    assert DispatcherLoop._decision_trigger(
+        _summary(event_seq=3, acknowledged_decision_event_seq=2, decision_event_pending=True)
+    ) == "event"
+    assert DispatcherLoop._decision_trigger(
+        _summary(event_seq=3, acknowledged_decision_event_seq=2, decision_event_pending=False)
+    ) is None
 
 
 def test_refresh_runtime_projects_discards_active_and_changed_cleanup_markers() -> None:
@@ -88,42 +90,14 @@ def test_choose_worker_prefers_priority_then_lower_running_count() -> None:
     assert ordered[0].name == "w3"
 
 
-def test_new_fact_dispatches_decide_before_unclaimed_execute_step() -> None:
-    """When a new fact appears AND there are unclaimed steps, Decide should fire first."""
-    from cairn.server.models import Fact
-    config = make_config()
-    loop = DispatcherLoop.__new__(DispatcherLoop)
-    loop.config = config
-
-    # Create a project with one unclaimed step, and a checkpoint behind on facts
-    project = make_project(steps=[make_step()])
-    project.steps[0].worker = None  # unclaimed
-    project.facts.append(Fact(id="f002", description="new fact"))
-
-    loop.decide_checkpoints = {
-        "proj_001": DecideCheckpoint(
-            fact_count=2, hint_count=1, goal_count=1, open_step_count=1,
-        )
-    }
-    loop.futures = {}
-    loop.runtime_project_ids = set()
-    loop._cleanup_pending = set()
-    loop._log_state = {}
-    loop.project_cursor = 0
-    loop._project_running_task_count = lambda _pid: 0
-    loop._project_has_running_decide = lambda _pid: False
-    loop._project_running_execute_steps = lambda _pid: set()
-
-    # _decide_trigger should fire because facts changed (2→3)
-    trigger = loop._decide_trigger(project)
-    assert trigger is not None
-    assert "facts:2->3" in trigger
-
-    # _is_initial_project should be False (has steps)
-    assert loop._is_initial_project(project) is False
-
-    # project.decide is None → decide path is open
-    assert project.project.decide is None
+def test_knowledge_due_precedes_existing_unclaimed_execute_step() -> None:
+    summary = _summary(
+        knowledge_revision=2,
+        acknowledged_knowledge_revision=1,
+        step_count=1,
+        unclaimed_step_count=1,
+    )
+    assert DispatcherLoop._decision_trigger(summary) == "knowledge"
 
 
 def test_dispatch_execute_refuses_malformed_claim_identity_without_submitting() -> None:
@@ -183,37 +157,16 @@ def test_active_decide_lease_blocks_new_execute_claims() -> None:
 
     assert loop._try_dispatch_project(summary) is False
 
-def test_is_initial_project_detects_new_project_without_steps() -> None:
-    from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta
-    config = make_config()
-    loop = DispatcherLoop.__new__(DispatcherLoop)
-    loop.config = config
-
-    # Initial: only origin fact, one goal, no steps
-    project = ProjectDetail(
-        project=ProjectMeta(id="proj_001", title="t", status="active", bootstrap_enabled=True,
-                            created_at="2026-01-01T00:00:00Z"),
-        facts=[Fact(id="origin", description="start")],
-        steps=[],
-        goals=[Goal(id="g001", description="finish", status="active", priority=0,
-                   created_at="2026-01-01T00:00:00Z")],
-        findings=[],
-        hints=[],
-    )
-    assert loop._is_initial_project(project) is True
-
-    # Not initial: has a step
-    project = make_project(steps=[make_step()])
-    assert loop._is_initial_project(project) is False
-
-
 def test_cancel_inactive_tasks_marks_stopped_and_deleted_projects() -> None:
     config = make_config()
     loop = DispatcherLoop.__new__(DispatcherLoop)
     from cairn.dispatcher.models import RunningTask
     from cairn.dispatcher.runtime.cancellation import TaskCancellation
 
-    task1 = RunningTask("proj_001", "decide", "w1", TaskCancellation())
+    task1 = RunningTask(
+        "proj_001", "decide", "w1", TaskCancellation(),
+        execution_identity=make_decision_identity(), release_key="decision-release-key",
+    )
     task2 = RunningTask(
         "proj_002",
         "execute",
@@ -246,36 +199,6 @@ def test_cancel_inactive_tasks_marks_stopped_and_deleted_projects() -> None:
     loop._cancel_inactive_tasks(summaries)
     assert task1.cancellation.reason == "stopped"
     assert task2.cancellation.reason is None
-
-
-def test_initialize_decide_checkpoint_only_for_active_projects_with_open_steps() -> None:
-    config = make_config()
-    loop = DispatcherLoop.__new__(DispatcherLoop)
-    loop.decide_checkpoints = {}
-
-    from cairn.server.models import ProjectSummary
-    summaries = [
-        ProjectSummary(
-            id="proj_001", title="a", status="active", bootstrap_enabled=True,
-            created_at="2026-01-01T00:00:00Z", decide=None,
-            fact_count=2, intent_count=0, working_intent_count=0, unclaimed_intent_count=0,
-            step_count=1, working_step_count=1, unclaimed_step_count=0,
-            goal_count=1, finding_count=0, hint_count=0,
-        ),
-        ProjectSummary(
-            id="proj_002", title="b", status="completed", bootstrap_enabled=True,
-            created_at="2026-01-01T00:00:00Z", decide=None,
-            fact_count=5, intent_count=0, working_intent_count=0, unclaimed_intent_count=0,
-            step_count=3, working_step_count=0, unclaimed_step_count=0,
-            goal_count=1, finding_count=0, hint_count=0,
-        ),
-    ]
-
-    loop._initialize_decide_checkpoints(summaries)
-    assert "proj_001" in loop.decide_checkpoints
-    assert "proj_002" not in loop.decide_checkpoints
-    assert loop.decide_checkpoints["proj_001"].open_step_count == 1
-    assert loop.decide_checkpoints["proj_001"].goal_count == 1
 
 
 def test_runtime_event_reap_does_not_change_worker_or_project_accounting() -> None:

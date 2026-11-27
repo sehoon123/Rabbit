@@ -27,9 +27,14 @@ If Goals have not been satisfied but new Steps should be proposed:
 {"accepted": true, "data": {"steps": [{"from": ["f001"], "description": "...", "goal_id": "g001", "priority": 1}]}}
 ```
 
-If Goals have not been satisfied and no new Steps should currently be proposed, return:
+If Goals have not been satisfied and existing useful open Steps already cover the work, return:
 ```json
 {"accepted": true, "data": {}}
+```
+
+If the immutable graph has no valid executable progress because of a bounded terminal limitation, return:
+```json
+{"accepted": true, "data": {"terminal_limitation": {"code": "bounded_code", "description": "Concise reason no valid progress can be planned from this snapshot"}}}
 ```
 
 To adjust existing Steps or manage Sub-Goals:
@@ -60,7 +65,8 @@ To adjust existing Steps or manage Sub-Goals:
 - Never update or abandon a Step that currently has a `worker`; it is already being executed.
 - Every created Sub-Goal must name an existing active `parent_goal_id`; it is not a new top-level completion condition.
 - Use `sub_goals` to create useful decomposition or delete an unused active Sub-Goal. Never delete a top-level Goal or a Sub-Goal already referenced by Steps.
-- `complete` is exclusive. `steps`, `step_updates`, and `sub_goals` may coexist in one response.
+- `complete` and `terminal_limitation` are each exclusive. `steps`, `step_updates`, and `sub_goals` may coexist in one response.
+- Use `terminal_limitation` only when no useful open Step exists and this snapshot cannot support a valid new Step or completion. Use a stable short code and a bounded description.
 
 ## Context
 ### Graph

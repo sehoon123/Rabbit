@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+import hashlib
+
+from cairn.dispatcher.protocol.client import DecisionIdentity
+from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.step_recovery import worker_identity
+from conftest import make_config, make_project
+
+
+def _record(store, project):
+    config = make_config()
+    content = project.model_dump_json(by_alias=True).encode()
+    identity = DecisionIdentity(
+        execution_id="00000000-0000-4000-8000-000000000002",
+        project_epoch=0,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+        knowledge_revision=0,
+        planning_revision=0,
+        event_seq=1,
+        snapshot_sha256=hashlib.sha256(content).hexdigest(),
+    )
+    record = store.new_record(
+        project.project, config.workers[0], "initial",
+        worker_identity(config.workers[0]),
+    )
+    return record, identity, content
+
+
+def test_decision_recovery_persists_strict_states_and_stable_keys(tmp_path) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record, identity, content = _record(store, project)
+    keys = tuple(record[name] for name in ("claim_key", "commit_key", "release_key"))
+    store.save(record)
+    loaded = store.load(project.project.id)
+    assert loaded is not None and loaded["status"] == "claim_pending"
+    assert tuple(loaded[name] for name in ("claim_key", "commit_key", "release_key")) == keys
+
+    loaded.update(
+        status="running",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=content.decode(),
+    )
+    store.save(loaded)
+    assert store.load(project.project.id)["status"] == "running"
+    assert not list(store.root.glob(".decision-*"))
+
+
+def test_decision_recovery_corruption_fails_closed_and_preserves_evidence(tmp_path) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    path = store._path(project.project.id)
+    path.write_text("{broken", encoding="utf-8")
+    before = path.read_bytes()
+    record = store.load(project.project.id)
+    assert record == {
+        "version": 1,
+        "project_id": project.project.id,
+        "status": "needs_attention",
+        "reason": "checkpoint_unreadable",
+    }
+    assert path.read_bytes() == before
+
+
+def test_decision_recovery_archives_project_id_reuse(tmp_path) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    old = make_project()
+    record, _identity, _content = _record(store, old)
+    store.save(record)
+    new = old.model_copy(deep=True)
+    new.project.created_at = "2027-01-01T00:00:00Z"
+    assert store.for_project(new) is None
+    assert len(list(store.root.glob("archived-*.json"))) == 1
+    assert not store._path(old.project.id).exists()
+
+
+def test_decision_recovery_rejects_delta_before_commit_pending(tmp_path) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record, _identity, _content = _record(store, project)
+    record["plan_delta"] = {"basis": {}}
+    try:
+        store.save(record)
+    except ValueError as exc:
+        assert "PlanDelta is permitted only at commit_pending" in str(exc)
+    else:
+        raise AssertionError("invalid pre-commit PlanDelta must not be persisted")

@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+import hashlib
 import logging
 import os
 import threading
@@ -16,7 +17,10 @@ from requests.structures import CaseInsensitiveDict
 
 from cairn.server.models import (
     ConcludeResponse,
+    PlanCommit,
+    PlanDeltaRequest,
     ProjectDetail,
+    ProjectMeta,
     ProjectSummary,
     RuntimeLifecycleEventRequest,
     RuntimeLifecycleEventResponse,
@@ -31,6 +35,79 @@ class ProtocolError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.response_text = response_text
+
+
+_IJSON_MAX_INTEGER = 2**53 - 1
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionIdentity:
+    execution_id: str
+    project_epoch: int
+    generation: int
+    lease_expires_at: str
+    knowledge_revision: int
+    planning_revision: int
+    event_seq: int
+    snapshot_sha256: str
+
+    @classmethod
+    def from_headers(cls, headers: Mapping[str, str]) -> "DecisionIdentity":
+        values = CaseInsensitiveDict(headers)
+        try:
+            execution_id = values["X-Rabbit-Execution-Id"]
+            parsed_id = uuid.UUID(execution_id)
+            project_epoch = int(values["X-Rabbit-Project-Epoch"])
+            generation = int(values["X-Rabbit-Generation"])
+            lease_expires_at = values["X-Rabbit-Lease-Expires-At"]
+            knowledge_revision = int(values["X-Rabbit-Knowledge-Revision"])
+            planning_revision = int(values["X-Rabbit-Planning-Revision"])
+            event_seq = int(values["X-Rabbit-Event-Seq"])
+            snapshot_sha256 = values["X-Rabbit-Snapshot-SHA256"]
+            datetime.strptime(lease_expires_at, "%Y-%m-%dT%H:%M:%SZ")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("claim response has malformed Decision identity headers") from exc
+        revisions = (project_epoch, knowledge_revision, planning_revision, event_seq)
+        if (
+            str(parsed_id) != execution_id
+            or generation < 1
+            or any(value < 0 or value > _IJSON_MAX_INTEGER for value in revisions)
+            or generation > _IJSON_MAX_INTEGER
+            or len(snapshot_sha256) != 64
+            or any(character not in "0123456789abcdef" for character in snapshot_sha256)
+        ):
+            raise ValueError("claim response has malformed Decision identity headers")
+        return cls(
+            execution_id,
+            project_epoch,
+            generation,
+            lease_expires_at,
+            knowledge_revision,
+            planning_revision,
+            event_seq,
+            snapshot_sha256,
+        )
+
+    def request_headers(self) -> dict[str, str]:
+        return {
+            "X-Rabbit-Execution-Id": self.execution_id,
+            "X-Rabbit-Project-Epoch": str(self.project_epoch),
+            "X-Rabbit-Generation": str(self.generation),
+        }
+
+    def basis(self) -> dict[str, object]:
+        return {
+            "snapshot_sha256": self.snapshot_sha256,
+            "knowledge_revision": self.knowledge_revision,
+            "planning_revision": self.planning_revision,
+            "event_seq": self.event_seq,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionClaim:
+    project: ProjectMeta
+    identity: DecisionIdentity
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +173,7 @@ class CairnClient:
         )
         self._summary_adapter = TypeAdapter(list[ProjectSummary])
         self._runtime_event_adapter = TypeAdapter(RuntimeLifecycleEventRequest)
+        self._plan_delta_adapter = TypeAdapter(PlanDeltaRequest)
         self._local = threading.local()
         self._sessions: dict[int, requests.Session] = {}
         self._sessions_lock = threading.Lock()
@@ -133,7 +211,209 @@ class CairnClient:
         response.raise_for_status()
         return response.text
 
-    # ── Decide (was Reason) ────────────────────────────────────────────
+    # ── Automated Decision ─────────────────────────────────────────────
+
+    def claim_decision(
+        self,
+        project_id: str,
+        worker: str,
+        trigger: str,
+        idempotency_key: str,
+    ) -> ApiResult:
+        path = f"/projects/{project_id}/decisions/claim"
+        body = {"worker": worker, "trigger": trigger}
+        headers = {"Idempotency-Key": idempotency_key}
+
+        def request() -> ApiResult:
+            result = self._request_json("POST", path, json=body, headers=headers)
+            if result.ok:
+                try:
+                    identity = DecisionIdentity.from_headers(result.headers)
+                    project = ProjectMeta.model_validate(result.data, strict=True)
+                    if project.id != project_id:
+                        raise ValueError("claim project does not match request")
+                    result.data = DecisionClaim(project=project, identity=identity)
+                except ValueError:
+                    result.uncertain = True
+            return result
+
+        result = request()
+        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+            result = request()
+        return result
+
+    def get_decision_snapshot(
+        self, project_id: str, identity: DecisionIdentity,
+    ) -> bytes:
+        path = f"/projects/{project_id}/decisions/{identity.execution_id}/snapshot"
+
+        def request():
+            try:
+                return self._session().get(
+                    self._url(path), headers=identity.request_headers(), timeout=self._timeout,
+                )
+            except requests.RequestException as exc:
+                LOG.warning("请求失败 method=GET path=%s 错误=%s", path, exc)
+                return None
+
+        last_error: ProtocolError | None = None
+        for _attempt in range(2):
+            response = request()
+            if response is None:
+                last_error = ProtocolError("Decision snapshot transport failed", 0)
+                continue
+            if response.status_code >= 500:
+                last_error = ProtocolError(
+                    "Decision snapshot server failure", response.status_code, response.text,
+                )
+                continue
+            if not 200 <= response.status_code < 300:
+                raise ProtocolError(
+                    "Decision snapshot request rejected", response.status_code, response.text,
+                )
+            content = bytes(response.content)
+            try:
+                response_headers = CaseInsensitiveDict(response.headers)
+                if not response_headers.get("content-type", "").startswith("application/json"):
+                    raise ValueError("unexpected snapshot content type")
+                headers = dict(response_headers)
+                headers["X-Rabbit-Lease-Expires-At"] = identity.lease_expires_at
+                returned = DecisionIdentity.from_headers(headers)
+                snapshot = ProjectDetail.model_validate_json(content, strict=True)
+                if snapshot.project.id != project_id:
+                    raise ValueError("snapshot project mismatch")
+                if (
+                    returned != identity
+                    or hashlib.sha256(content).hexdigest() != identity.snapshot_sha256
+                ):
+                    raise ValueError("identity or digest mismatch")
+            except ValueError:
+                last_error = ProtocolError(
+                    "Decision snapshot response is malformed", 200, response.text,
+                )
+                continue
+            return content
+        assert last_error is not None
+        raise last_error
+
+    def heartbeat_decision(
+        self,
+        project_id: str,
+        worker: str,
+        identity: DecisionIdentity,
+        idempotency_key: str | None = None,
+    ) -> ApiResult:
+        key = idempotency_key or uuid.uuid4().hex
+        return self._retry_decision_command(
+            project_id,
+            f"/projects/{project_id}/decisions/{identity.execution_id}/heartbeat",
+            {"worker": worker},
+            identity,
+            key,
+            validate_project=True,
+        )
+
+    def release_decision(
+        self,
+        project_id: str,
+        worker: str,
+        identity: DecisionIdentity,
+        idempotency_key: str,
+    ) -> ApiResult:
+        return self._retry_decision_command(
+            project_id,
+            f"/projects/{project_id}/decisions/{identity.execution_id}/release",
+            {"worker": worker},
+            identity,
+            idempotency_key,
+            validate_project=True,
+        )
+
+    def apply_plan(
+        self,
+        project_id: str,
+        identity: DecisionIdentity,
+        delta: PlanDeltaRequest | dict[str, Any],
+        idempotency_key: str,
+    ) -> ApiResult:
+        validated = self._plan_delta_adapter.validate_python(delta, strict=True)
+        body = validated.model_dump(mode="json", by_alias=True)
+        if body["basis"] != identity.basis():
+            raise ValueError("PlanDelta basis does not match Decision identity")
+        path = f"/projects/{project_id}/decisions/{identity.execution_id}/apply"
+        headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
+
+        def request() -> ApiResult:
+            result = self._request_json("POST", path, json=body, headers=headers)
+            if result.ok:
+                try:
+                    commit = PlanCommit.model_validate(result.data, strict=True)
+                    returned = DecisionIdentity.from_headers(result.headers)
+                    if (
+                        commit.execution_id != identity.execution_id
+                        or commit.project.id != project_id
+                        or returned != identity
+                    ):
+                        raise ValueError("PlanCommit does not match Decision")
+                    result.data = commit
+                except ValueError:
+                    result.uncertain = True
+            return result
+
+        result = request()
+        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+            result = request()
+        return result
+
+    def _retry_decision_command(
+        self,
+        project_id: str,
+        path: str,
+        body: dict[str, Any],
+        identity: DecisionIdentity,
+        idempotency_key: str,
+        *,
+        validate_project: bool,
+    ) -> ApiResult:
+        headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
+
+        def request() -> ApiResult:
+            result = self._request_json("POST", path, json=body, headers=headers)
+            if result.ok and validate_project:
+                try:
+                    project = ProjectMeta.model_validate(result.data, strict=True)
+                    returned = DecisionIdentity.from_headers(result.headers)
+                    if (
+                        project.id != project_id
+                        or (
+                            returned.execution_id,
+                            returned.project_epoch,
+                            returned.generation,
+                            returned.knowledge_revision,
+                            returned.planning_revision,
+                            returned.event_seq,
+                            returned.snapshot_sha256,
+                        ) != (
+                            identity.execution_id,
+                            identity.project_epoch,
+                            identity.generation,
+                            identity.knowledge_revision,
+                            identity.planning_revision,
+                            identity.event_seq,
+                            identity.snapshot_sha256,
+                        )
+                    ):
+                        raise ValueError("Decision command response does not match request")
+                except ValueError:
+                    result.uncertain = True
+            return result
+
+        result = request()
+        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+            result = request()
+        return result
+
+    # ── Compatibility Decide (was Reason) ─────────────────────────────
 
     def claim_decide(self, project_id: str, worker: str, trigger: str) -> ApiResult:
         return self._request_json("POST", f"/projects/{project_id}/decide/claim",
