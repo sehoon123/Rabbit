@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from cairn.server import db, report_agent_service
@@ -12,9 +12,14 @@ from cairn.server.report_agent_service import _apply_enrichments, _load_project_
 from cairn.server.routers import findings, steps
 
 
+def _host_actor(request: Request) -> None:
+    request.state.actor_id = "service:dispatcher"
+    request.state.auth_kind = "internal"
+
+
 def _client(temp_db) -> TestClient:
     app = FastAPI()
-    app.include_router(steps.router)
+    app.include_router(steps.router, dependencies=[Depends(_host_actor)])
     app.include_router(findings.router)
     return TestClient(app)
 
@@ -41,8 +46,21 @@ def _seed_project(*, with_step: bool = True) -> None:
 
 def test_execute_conclusion_atomically_creates_fact_finding_and_product_projection(temp_db):
     _seed_project()
-    response = _client(temp_db).post(
+    client = _client(temp_db)
+    claim = client.post(
+        "/projects/p1/steps/s001/claim",
+        headers={"Idempotency-Key": "product-claim"},
+        json={"worker": "worker-1"},
+    )
+    headers = {
+        "Idempotency-Key": "product-conclude",
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Project-Epoch": claim.headers["X-Rabbit-Project-Epoch"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    response = client.post(
         "/projects/p1/steps/s001/conclude",
+        headers=headers,
         json={
             "worker": "worker-1",
             "description": "reproducible result",
@@ -64,6 +82,10 @@ def test_execute_conclusion_atomically_creates_fact_finding_and_product_projecti
         projected = conn.execute(
             "SELECT finding_id, fact_id, title FROM vulnerabilities WHERE project_id='p1'"
         ).fetchone()
+        finding = conn.execute(
+            "SELECT verification_status FROM findings WHERE project_id='p1'"
+        ).fetchone()
+    assert finding["verification_status"] == "candidate"
     assert dict(projected) == {
         "finding_id": body["finding"]["id"],
         "fact_id": body["fact"]["id"],

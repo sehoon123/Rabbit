@@ -97,10 +97,17 @@ class InProcessClient:
 
     release = release_step
 
-    def conclude_step(self, project_id: str, step_id: str, worker: str, description: str, finding=None) -> ApiResult:
+    def conclude_step(
+        self, project_id: str, step_id: str, worker: str, description: str,
+        identity: ExecuteIdentity, idempotency_key: str, finding=None,
+    ) -> ApiResult:
+        body = {"worker": worker, "description": description}
+        if finding is not None:
+            body["finding"] = finding
         return self._post(
             f"/projects/{project_id}/steps/{step_id}/conclude",
-            {"worker": worker, "description": description},
+            body,
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
         )
 
     conclude = conclude_step
@@ -455,8 +462,8 @@ def test_mock_scheduler_runs_decide_execute_decide_complete_chain(http_client: T
     sid = seed.data["id"] if seed.data else "s001"
     claim = client.claim_step(project_id, sid, "seed-worker", "seed-claim")
     assert claim.ok
-    ExecuteIdentity.from_headers(claim.headers)
-    client.conclude_step(project_id, sid, "seed-worker", "seed fact")
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    client.conclude_step(project_id, sid, "seed-worker", "seed fact", identity, "seed-commit")
 
     try:
         # Round 1: Decide → steps (fact_count=2, will propose 1 step)
@@ -705,6 +712,7 @@ def test_scheduler_recovers_committed_claim_with_same_durable_key_after_restart(
     pending = loop.step_recovery.load(project_id, _step_id)
     assert pending is not None and pending["status"] == "claim_pending"
     first_key = pending["submission_key"]
+    first_commit_key = pending["commit_key"]
     with db.get_conn() as conn:
         assert conn.execute(
             "SELECT COUNT(*) FROM executions WHERE project_id = ? AND step_id = ?",
@@ -723,6 +731,7 @@ def test_scheduler_recovers_committed_claim_with_same_durable_key_after_restart(
     recovered = loop.step_recovery.load(project_id, _step_id)
     assert recovered is not None and recovered["status"] == "running"
     assert recovered["submission_key"] == first_key
+    assert recovered["commit_key"] == first_commit_key
     with db.get_conn() as conn:
         executions = conn.execute(
             "SELECT execution_id, status FROM executions WHERE project_id = ? AND step_id = ?",
@@ -761,6 +770,7 @@ def test_definitive_claim_rejection_quarantines_step_without_starving_next_step(
             "worker_identity": worker_identity(loop.config.workers[0]),
             "submission_key": "permanent-rejection-claim",
             "release_key": "permanent-rejection-release",
+            "commit_key": "permanent-rejection-commit",
             "claim_attempts": 0,
             "summary_attempts": 0,
             "commit_attempts": 0,
@@ -827,7 +837,7 @@ def test_executor_submit_failure_exact_releases_and_quarantines_execution(
     assert tuple(step) == (2, None, None, 1)
 
 
-def test_scheduler_recovery_mismatch_releases_new_claim_and_preserves_checkpoint_identity(
+def test_scheduler_commit_recovery_submits_stored_identity_without_replacement_claim(
     http_client: TestClient, tmp_path,
 ) -> None:
     client = InProcessClient(http_client)
@@ -845,6 +855,9 @@ def test_scheduler_recovery_mismatch_releases_new_claim_and_preserves_checkpoint
             "execution_id": original_execution_id,
             "project_epoch": 0,
             "generation": 7,
+            "commit_key": "old-commit-key",
+            "release_key": "old-release-key",
+            "lease_expires_at": "2099-01-01T00:00:00Z",
             "worker": "mock-worker",
             "worker_identity": worker_identity(loop.config.workers[0]),
             "payload": {"description": "old result"},
@@ -858,29 +871,24 @@ def test_scheduler_recovery_mismatch_releases_new_claim_and_preserves_checkpoint
     summaries = client.list_projects()
     loop._initialize_decide_checkpoints(summaries)
 
-    assert loop._try_dispatch_project(summaries[0]) is False
+    assert loop._try_dispatch_project(summaries[0]) is True
 
     record = loop.step_recovery.load(project_id, step_id)
     assert record is not None
-    assert record["status"] == "needs_attention"
+    assert record["status"] == "commit_pending"
     assert record["execution_id"] == original_execution_id
-    assert record["reason"] == "execution_identity_changed"
-    assert record["release_outcome"]["status_code"] == 200
-    acquired_id = record["acquired_execution_identity"]["execution_id"]
+    assert len(loop.executor.calls) == 1
+    args, _kwargs = loop.executor.calls[0]
+    submitted_identity = args[8]
+    assert submitted_identity.execution_id == original_execution_id
     with db.get_conn() as conn:
-        acquired = conn.execute(
-            "SELECT status FROM executions WHERE execution_id = ?", (acquired_id,)
-        ).fetchone()
-        step_row = conn.execute(
-            "SELECT active_execution_id, reconciliation_required FROM steps "
-            "WHERE project_id = ? AND id = ?",
+        assert conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id = ? AND step_id = ?",
             (project_id, step_id),
-        ).fetchone()
-    assert acquired["status"] == "cancelled"
-    assert tuple(step_row) == (None, 1)
+        ).fetchone()[0] == 0
 
 
-def test_task_recovery_mismatch_exact_releases_before_environment_action(
+def test_task_commit_recovery_mismatch_never_releases_current_execution(
     http_client: TestClient, tmp_path,
 ) -> None:
     from cairn.dispatcher.tasks.execute import run_execute_task
@@ -906,6 +914,9 @@ def test_task_recovery_mismatch_exact_releases_before_environment_action(
             "execution_id": original_execution_id,
             "project_epoch": 0,
             "generation": 8,
+            "commit_key": "old-commit-key",
+            "release_key": "old-release-key",
+            "lease_expires_at": "2099-01-01T00:00:00Z",
             "worker": "mock-worker",
             "worker_identity": worker_identity(config.workers[0]),
             "payload": {"description": "old result"},
@@ -927,6 +938,7 @@ def test_task_recovery_mismatch_exact_releases_before_environment_action(
         config.workers[0],
         identity,
         "task-mismatch-release",
+        "old-commit-key",
         TaskCancellation(),
         recovery_store=store,
     )
@@ -946,5 +958,5 @@ def test_task_recovery_mismatch_exact_releases_before_environment_action(
             "WHERE project_id = ? AND id = ?",
             (project_id, step_id),
         ).fetchone()
-    assert execution["status"] == "cancelled"
-    assert tuple(step_row) == (None, 1)
+    assert execution["status"] == "claimed"
+    assert tuple(step_row) == (identity.execution_id, 0)

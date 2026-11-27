@@ -1,4 +1,3 @@
-import json
 from typing import Annotated
 from uuid import UUID
 
@@ -15,29 +14,26 @@ from cairn.server.db import get_conn
 from cairn.server.executions import (
     check_execute_claim_target,
     claim_execute,
+    conclude_execute,
     heartbeat_execute,
     release_execute,
     require_active_execute,
     require_current_claim_receipt,
 )
-from cairn.server.finding_projection import sync_finding
 from cairn.server.models import (
     ConcludeRequest,
     ConcludeResponse,
     CreateStepRequest,
     ExecuteClaimRequest,
     Fact,
-    Finding,
     HeartbeatRequest,
     Step,
     UpdateStepRequest,
 )
 from cairn.server.services import (
     check_project_active,
-    get_claimable_open_step_or_404,
+    finding_to_model,
     get_step_or_404,
-    next_fact_id,
-    next_finding_id,
     next_step_id,
     step_to_model,
     utcnow,
@@ -512,57 +508,172 @@ def release(
     )
 
 
+def conclude_transition(
+    project_id: str,
+    step_id: str,
+    body: ConcludeRequest,
+    request: Request,
+    response: Response,
+    submission_key: str,
+    execution_id: UUID,
+    project_epoch: int,
+    generation: int,
+) -> ConcludeResponse:
+    actor_id = getattr(request.state, "actor_id", None)
+    if getattr(request.state, "auth_kind", None) != "internal" or not actor_id:
+        raise HTTPException(403, "Execute conclude requires authenticated host authority")
+    identity = {
+        "execution_id": str(execution_id),
+        "project_epoch": project_epoch,
+        "generation": generation,
+    }
+    path = request.url.path
+    try:
+        request_hash = canonical_request_hash(
+            method="POST",
+            path=path,
+            body=body.model_dump(mode="json"),
+            identity=identity,
+            expected_planning_revision=None,
+        )
+    except rfc8785.CanonicalizationError as exc:
+        raise HTTPException(422, "Request cannot be canonicalized") from exc
+
+    replayed = False
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        owned = conn.execute(
+            "SELECT e.status FROM executions e "
+            "JOIN projects p ON p.id = e.project_id "
+            "JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
+            "WHERE e.execution_id = ? AND e.project_id = ? AND e.step_id = ? "
+            "AND e.kind = 'execute' AND e.owner_actor = ? AND e.project_epoch = ? "
+            "AND e.generation = ? AND p.protocol_mode = 'strict_v1'",
+            (
+                str(execution_id),
+                project_id,
+                step_id,
+                actor_id,
+                project_epoch,
+                generation,
+            ),
+        ).fetchone()
+        if owned is None:
+            raise HTTPException(409, "Execute identity is not current")
+        try:
+            receipt = load_receipt(
+                conn,
+                scope_key=f"project:{project_id}",
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+            )
+        except IdempotencyConflict as exc:
+            raise HTTPException(409, "Execute identity is not current") from exc
+
+        if receipt is not None:
+            succeeded = conn.execute(
+                "SELECT 1 FROM executions e "
+                "JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
+                "JOIN facts f ON f.project_id = e.project_id AND f.id = s.to_fact_id "
+                "WHERE e.execution_id = ? AND e.project_id = ? AND e.step_id = ? "
+                "AND e.owner_actor = ? AND e.project_epoch = ? AND e.generation = ? "
+                "AND e.status = 'succeeded' AND f.producer_step_id = e.step_id "
+                "AND f.producer_execution_id = e.execution_id",
+                (
+                    str(execution_id),
+                    project_id,
+                    step_id,
+                    actor_id,
+                    project_epoch,
+                    generation,
+                ),
+            ).fetchone()
+            metadata = receipt.response_meta
+            if (
+                succeeded is None
+                or receipt.execution_id != str(execution_id)
+                or (
+                    metadata.get("execution_id"),
+                    metadata.get("project_epoch"),
+                    metadata.get("generation"),
+                )
+                != (str(execution_id), project_epoch, generation)
+            ):
+                raise HTTPException(409, "Execute identity is not current")
+            result = ConcludeResponse.model_validate(receipt.response_body)
+            response.status_code = receipt.status_code
+            replayed = True
+        else:
+            fact_row, step_row, finding_row, metadata, accepted_at = conclude_execute(
+                conn,
+                project_id=project_id,
+                step_id=step_id,
+                execution_id=str(execution_id),
+                project_epoch=project_epoch,
+                generation=generation,
+                owner_actor=actor_id,
+                worker=body.worker,
+                description=body.description,
+                finding=body.finding,
+            )
+            result = ConcludeResponse(
+                fact=Fact(id=fact_row["id"], description=fact_row["description"]),
+                step=step_to_model(conn, step_row, project_id),
+                finding=finding_to_model(finding_row) if finding_row is not None else None,
+            )
+            record_receipt(
+                conn,
+                scope_key=f"project:{project_id}",
+                project_id=project_id,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                method="POST",
+                path=path,
+                execution_id=str(execution_id),
+                status_code=200,
+                response_body=result.model_dump(mode="json", by_alias=True),
+                response_meta=metadata,
+                created_at=accepted_at,
+            )
+
+    response.headers["X-Rabbit-Execution-Id"] = str(metadata["execution_id"])
+    response.headers["X-Rabbit-Project-Epoch"] = str(metadata["project_epoch"])
+    response.headers["X-Rabbit-Generation"] = str(metadata["generation"])
+    response.headers["X-Rabbit-Lease-Expires-At"] = str(metadata["lease_expires_at"])
+    response.headers["X-Rabbit-Knowledge-Revision"] = str(metadata["knowledge_revision"])
+    response.headers["X-Rabbit-Planning-Revision"] = str(metadata["planning_revision"])
+    response.headers["X-Rabbit-Event-Seq"] = str(metadata["event_seq"])
+    response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
+    return result
+
+
 @router.post(
     "/projects/{project_id}/steps/{step_id}/conclude",
     response_model=ConcludeResponse,
 )
-def conclude(project_id: str, step_id: str, body: ConcludeRequest):
-    with get_conn() as conn:
-        check_project_active(conn, project_id)
-        get_claimable_open_step_or_404(conn, project_id, step_id, body.worker)
-
-        now = utcnow()
-        fid = next_fact_id(conn, project_id)
-
-        conn.execute(
-            "INSERT INTO facts (id, project_id, description) VALUES (?, ?, ?)",
-            (fid, project_id, body.description),
-        )
-        conn.execute(
-            "UPDATE steps SET to_fact_id = ?, worker = ?, last_heartbeat_at = ?, concluded_at = ? "
-            "WHERE id = ? AND project_id = ?",
-            (fid, body.worker, now, now, step_id, project_id),
-        )
-
-        updated = conn.execute(
-            "SELECT * FROM steps WHERE id = ? AND project_id = ?",
-            (step_id, project_id),
-        ).fetchone()
-
-        finding = None
-        if body.finding is not None:
-            vid = next_finding_id(conn, project_id)
-            conn.execute(
-                "INSERT INTO findings (id, project_id, title, description, severity, kind, data_json, fact_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (vid, project_id, body.finding.title, body.finding.description,
-                 body.finding.severity, body.finding.kind,
-                 json.dumps(body.finding.data, ensure_ascii=False), fid, now),
-            )
-            finding = Finding(
-                id=vid,
-                title=body.finding.title,
-                description=body.finding.description,
-                severity=body.finding.severity,
-                kind=body.finding.kind,
-                data=body.finding.data,
-                fact_id=fid,
-                created_at=now,
-            )
-            sync_finding(conn, project_id, vid)
-
-        return ConcludeResponse(
-            fact=Fact(id=fid, description=body.description),
-            step=step_to_model(conn, updated, project_id),
-            finding=finding,
-        )
+def conclude(
+    project_id: str,
+    step_id: str,
+    body: ConcludeRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1)],
+):
+    return conclude_transition(
+        project_id,
+        step_id,
+        body,
+        request,
+        response,
+        submission_key,
+        execution_id,
+        project_epoch,
+        generation,
+    )

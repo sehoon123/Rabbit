@@ -292,6 +292,21 @@ class DispatcherLoop:
         if project.project.status != "active":
             return False
 
+        running_step_ids = self._project_running_execute_steps(summary.id)
+        store = getattr(self, "step_recovery", None)
+        if store is not None:
+            recovery_steps = [
+                step for step in project.steps
+                if step.id not in running_step_ids
+                and (record := store.for_step(project, step)) is not None
+                and record.get("status") in {"summary_pending", "commit_pending"}
+                and store.eligible(record)
+            ]
+            if recovery_steps:
+                recovery_steps.sort(key=lambda s: (-s.priority, s.created_at))
+                export_yaml = self.client.export_project(summary.id)
+                return self._dispatch_execute(project, export_yaml, recovery_steps[0])
+
         # Initial project → Decide
         if self._is_initial_project(project):
             if self._project_has_running_decide(project.project.id):
@@ -313,8 +328,6 @@ class DispatcherLoop:
 
         # A committed claim can make the server projection look claimed before
         # the dispatcher has recovered its response. Recover that exact key first.
-        running_step_ids = self._project_running_execute_steps(summary.id)
-        store = getattr(self, "step_recovery", None)
         if store is not None:
             pending_steps = [
                 step for step in project.steps
@@ -468,6 +481,46 @@ class DispatcherLoop:
             LOG.error("步骤恢复需要检查：原工人配置已改变 项目=%s 步骤=%s", project.project.id, step.id)
             return False
 
+        if record and record.get("status") in {"summary_pending", "commit_pending"}:
+            lease_expires_at = record.get("lease_expires_at")
+            release_key = record.get("release_key")
+            if not isinstance(lease_expires_at, str) or not lease_expires_at or not release_key:
+                record.update(status="needs_attention", reason="recovery_authority_incomplete")
+                store.save(record)
+                return False
+            identity = ExecuteIdentity(
+                execution_id=record["execution_id"],
+                project_epoch=record["project_epoch"],
+                generation=record["generation"],
+                lease_expires_at=lease_expires_at,
+            )
+            try:
+                future = self.executor.submit(
+                    run_execute_task, self.config, self.client, self.container_manager,
+                    project, export_yaml, step, worker, identity, release_key,
+                    record["commit_key"], cancellation := TaskCancellation(),
+                    recovery_store=store,
+                )
+            except Exception:
+                LOG.exception("提交执行恢复任务失败 项目=%s 步骤=%s", project.project.id, step.id)
+                record.update(status="needs_attention", reason="recovery_submit_failed")
+                store.save(record)
+                return False
+            self.futures[future] = RunningTask(
+                project.project.id,
+                "execute",
+                worker.name,
+                cancellation,
+                execution_identity=identity,
+                release_key=release_key,
+                step_id=step.id,
+                intent_id=step.id,
+            )
+            self.runtime_project_ids.add(project.project.id)
+            self._clear_project_log_state(project.project.id)
+            LOG.info("恢复执行提交 项目=%s 步骤=%s 工人=%s", project.project.id, step.id, worker.name)
+            return True
+
         if record is None or record.get("status") != "claim_pending":
             previous_status = record.get("status") if record else None
             record = {
@@ -481,6 +534,7 @@ class DispatcherLoop:
                 "worker_identity": current_worker_identity,
                 "submission_key": uuid.uuid4().hex,
                 "release_key": uuid.uuid4().hex,
+                "commit_key": (record or {}).get("commit_key", uuid.uuid4().hex),
                 "claim_attempts": 0,
                 "session": (record or {}).get("session"),
                 "graph_yaml": (record or {}).get("graph_yaml", export_yaml),
@@ -592,7 +646,7 @@ class DispatcherLoop:
             future = self.executor.submit(
                 run_execute_task, self.config, self.client, self.container_manager,
                 project, export_yaml, step, worker, identity, release_key,
-                cancellation := TaskCancellation(),
+                record["commit_key"], cancellation := TaskCancellation(),
                 **({"recovery_store": store} if store else {}),
             )
         except Exception:

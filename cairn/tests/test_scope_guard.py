@@ -5,16 +5,18 @@ from fastapi.testclient import TestClient
 
 
 def _test_actor(request: Request) -> None:
-    request.state.actor_id = "user:test"
+    request.state.actor_id = "service:dispatcher"
+    request.state.auth_kind = "internal"
 
 
 def _app() -> FastAPI:
-    from cairn.server.routers import intents, projects
+    from cairn.server.routers import intents, projects, steps
 
     app = FastAPI()
     dependencies = [Depends(_test_actor)]
     app.include_router(projects.router, dependencies=dependencies)
     app.include_router(intents.router, dependencies=dependencies)
+    app.include_router(steps.router, dependencies=dependencies)
     return app
 
 
@@ -104,14 +106,25 @@ def test_scope_guard_preserves_conclusion_evidence(temp_db):
             "from": ["origin"],
             "description": "检查 202.194.20.64:80 是否存在代理行为",
             "creator": "worker-1",
-            "worker": "worker-1",
+            "worker": None,
         },
     )
     assert intent_response.status_code == 201
     intent_id = intent_response.json()["id"]
+    claim = client.post(
+        f"/projects/{project_id}/steps/{intent_id}/claim",
+        headers={"Idempotency-Key": "scope-claim"},
+        json={"worker": "worker-1"},
+    )
 
     conclude_response = client.post(
         f"/projects/{project_id}/intents/{intent_id}/conclude",
+        headers={
+            "Idempotency-Key": "scope-conclude",
+            "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Project-Epoch": claim.headers["X-Rabbit-Project-Epoch"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        },
         json={
             "worker": "worker-1",
             "description": "通过 202.194.20.64:80 可进一步访问 127.0.0.1:3000 宿主机服务。",

@@ -14,7 +14,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 
-from cairn.server.models import ProjectDetail, ProjectSummary, Settings
+from cairn.server.models import ConcludeResponse, ProjectDetail, ProjectSummary, Settings
 
 LOG = logging.getLogger(__name__)
 
@@ -223,12 +223,36 @@ class CairnClient:
             headers=headers,
         )
 
-    def conclude_step(self, project_id: str, step_id: str, worker: str, description: str,
-                      finding: dict | None = None) -> ApiResult:
+    def conclude_step(
+        self,
+        project_id: str,
+        step_id: str,
+        worker: str,
+        description: str,
+        identity: ExecuteIdentity,
+        idempotency_key: str,
+        finding: dict | None = None,
+    ) -> ApiResult:
         body: dict = {"worker": worker, "description": description}
         if finding is not None:
             body["finding"] = finding
-        return self._request_json("POST", f"/projects/{project_id}/steps/{step_id}/conclude", json=body)
+        headers = identity.request_headers()
+        headers["Idempotency-Key"] = idempotency_key
+        path = f"/projects/{project_id}/steps/{step_id}/conclude"
+
+        def request() -> ApiResult:
+            result = self._request_json("POST", path, json=body, headers=headers)
+            if result.ok:
+                try:
+                    ConcludeResponse.model_validate(result.data)
+                except ValueError:
+                    result.uncertain = True
+            return result
+
+        result = request()
+        if result.status_code == 0 or result.uncertain:
+            result = request()
+        return result
 
     # Backward compat
     heartbeat = step_heartbeat

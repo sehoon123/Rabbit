@@ -6,6 +6,7 @@ import pytest
 from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
 from cairn.dispatcher.workers.health import HealthResult
 from cairn.dispatcher.tasks import decide, execute
 
@@ -81,7 +82,7 @@ def test_execute_early_plain_text_exit_uses_conclude_fallback(monkeypatch) -> No
 
     outcome = execute.run_execute_task(
         config, client, containers, project, "facts:\n- id: f001\n", step, config.workers[0],
-        make_execute_identity(), "release-key", TaskCancellation(),
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(),
     )
 
     assert outcome == "success"
@@ -118,7 +119,7 @@ def test_execute_conclude_fallback_preserves_finding(monkeypatch) -> None:
 
     outcome = execute.run_execute_task(
         config, client, containers, project, "graph", step, config.workers[0],
-        make_execute_identity(), "release-key", TaskCancellation(),
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(),
     )
 
     assert outcome == "success"
@@ -141,12 +142,85 @@ def test_execute_healthcheck_failure_releases_claim(monkeypatch) -> None:
 
     outcome = execute.run_execute_task(
         config, client, containers, project, "graph", step, config.workers[0],
-        make_execute_identity(), "release-key", TaskCancellation(),
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(),
     )
 
     assert outcome == "unhealthy"
     assert client.released == [("proj_001", "s001", "test-worker")]
     assert containers.writes == []
+
+
+def test_commit_pending_restart_reuses_key_without_release_or_action_replay(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    containers = FakeContainerManager()
+    identity = make_execute_identity()
+    store = StepRecoveryStore(tmp_path / "recovery")
+    commit_keys: list[str] = []
+    responses = iter(
+        [
+            ApiResult(0, text="response lost"),
+            ApiResult(200, {"fact": {"id": "f002"}}),
+        ]
+    )
+
+    def conclude_step(
+        _project_id, _step_id, _worker, _description, _identity, idempotency_key,
+        finding=None,
+    ):
+        commit_keys.append(idempotency_key)
+        return next(responses)
+
+    client.conclude_step = conclude_step  # type: ignore[method-assign]
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: FakeDriver())
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", lambda *_a, **_k: FakeLease())
+    process_calls = 0
+
+    def process_once(*_args, **_kwargs):
+        nonlocal process_calls
+        process_calls += 1
+        return ProcessResult(
+            0,
+            '{"accepted":true,"data":{"description":"durable result"}}',
+            "",
+        )
+
+    monkeypatch.setattr(execute, "_run_process", process_once)
+    first = execute.run_execute_task(
+        config, client, containers, project, "graph", step, config.workers[0],
+        identity, "release-key", "durable-commit-key", TaskCancellation(),
+        recovery_store=store,
+    )
+    record = store.load(project.project.id, step.id)
+
+    assert first == "commit_pending"
+    assert record is not None and record["status"] == "commit_pending"
+    assert record["commit_key"] == "durable-commit-key"
+    assert record["payload"] == {"description": "durable result"}
+    assert client.released == []
+
+    record["retry_after"] = 0
+    store.save(record)
+
+    def action_replay(*_args, **_kwargs):
+        raise AssertionError("process action must not run during commit replay")
+
+    monkeypatch.setattr(execute, "_run_process", action_replay)
+    second = execute.run_execute_task(
+        config, client, containers, project, "new graph", step, config.workers[0],
+        identity, "release-key", "durable-commit-key", TaskCancellation(),
+        recovery_store=store,
+    )
+
+    assert second == "success"
+    assert process_calls == 1
+    assert commit_keys == ["durable-commit-key", "durable-commit-key"]
+    assert client.released == []
+    assert store.load(project.project.id, step.id)["status"] == "done"
 
 
 def test_decide_complete_treats_inactive_project_as_success(monkeypatch) -> None:

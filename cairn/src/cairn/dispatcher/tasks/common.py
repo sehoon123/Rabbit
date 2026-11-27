@@ -169,7 +169,7 @@ def write_conclude_result(
     worker_name: str,
     description: str,
     identity: ExecuteIdentity,
-    release_key: str,
+    commit_key: str,
     *,
     source: str,
     phase_ms: int | None = None,
@@ -177,7 +177,7 @@ def write_conclude_result(
     finding: dict | None = None,
 ) -> str:
     return write_conclude_result_with_fact_id(
-        client, project_id, step_id, worker_name, description, identity, release_key,
+        client, project_id, step_id, worker_name, description, identity, commit_key,
         source=source, phase_ms=phase_ms, total_ms=total_ms, finding=finding,
     ).status
 
@@ -189,14 +189,22 @@ def write_conclude_result_with_fact_id(
     worker_name: str,
     description: str,
     identity: ExecuteIdentity,
-    release_key: str,
+    commit_key: str,
     *,
     source: str,
     phase_ms: int | None = None,
     total_ms: int | None = None,
     finding: dict | None = None,
 ) -> ConcludeWriteResult:
-    response = client.conclude_step(project_id, step_id, worker_name, description, finding=finding)
+    response = client.conclude_step(
+        project_id,
+        step_id,
+        worker_name,
+        description,
+        identity,
+        commit_key,
+        finding=finding,
+    )
     if response.ok:
         fact_id: str | None = None
         if isinstance(response.data, dict):
@@ -211,9 +219,17 @@ def write_conclude_result_with_fact_id(
             f"{total_ms}ms" if total_ms is not None else "unknown",
         )
         return ConcludeWriteResult(status="success", fact_id=fact_id)
-    if response.status_code == 403:
-        LOG.info("项目已非活跃 步骤总结 项目=%s 步骤=%s", project_id, step_id)
-    else:
-        LOG.warning("步骤总结写入失败 项目=%s 步骤=%s 工人=%s 状态=%s", project_id, step_id, worker_name, response.status_code)
-    best_effort_release(client, project_id, step_id, worker_name, identity, release_key)
-    return ConcludeWriteResult(status="cancelled" if response.status_code == 403 else "failed", fact_id=None)
+    if response.status_code == 0 or response.uncertain:
+        LOG.warning(
+            "步骤总结提交结果不确定，保留相同 key 恢复 项目=%s 步骤=%s 工人=%s 状态=%s",
+            project_id, step_id, worker_name, response.status_code,
+        )
+        return ConcludeWriteResult(status="commit_pending", fact_id=None)
+    if response.status_code == 409:
+        LOG.error("步骤总结 fence 冲突，需要检查 项目=%s 步骤=%s 工人=%s", project_id, step_id, worker_name)
+        return ConcludeWriteResult(status="needs_attention", fact_id=None)
+    LOG.warning(
+        "步骤总结写入失败 项目=%s 步骤=%s 工人=%s 状态=%s",
+        project_id, step_id, worker_name, response.status_code,
+    )
+    return ConcludeWriteResult(status="failed", fact_id=None)

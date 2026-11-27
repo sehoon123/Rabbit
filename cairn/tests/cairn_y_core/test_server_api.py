@@ -323,6 +323,12 @@ def test_project_workflow_create_conclude_complete_and_reopen(client: TestClient
     # Conclude step → produces fact
     response = client.post(
         f"/projects/{project_id}/steps/s001/conclude",
+        headers={
+            "Idempotency-Key": "server-api-execute-conclude",
+            "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Project-Epoch": claim.headers["X-Rabbit-Project-Epoch"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        },
         json={"worker": "executor", "description": "new fact"},
     )
     assert response.status_code == 200
@@ -771,8 +777,19 @@ def test_goal_export_contains_evidence_and_timeline_follows_fact_production(clie
         f"/projects/{project_id}/steps",
         json={"from": ["origin"], "description": "produce proof", "creator": "decider"},
     ).json()["id"]
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "timeline-claim"},
+        json={"worker": "executor"},
+    )
     fact_id = client.post(
         f"/projects/{project_id}/steps/{step_id}/conclude",
+        headers={
+            "Idempotency-Key": "timeline-conclude",
+            "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Project-Epoch": claim.headers["X-Rabbit-Project-Epoch"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        },
         json={"worker": "executor", "description": "proof"},
     ).json()["fact"]["id"]
     client.post(

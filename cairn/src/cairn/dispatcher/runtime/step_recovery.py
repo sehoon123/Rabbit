@@ -41,6 +41,8 @@ class StepRecoveryStore:
             if any(not isinstance(value.get(k, 0), int) or value.get(k, 0) < 0
                    for k in ('claim_attempts', 'summary_attempts', 'commit_attempts')):
                 raise ValueError('invalid attempts')
+            if not isinstance(value.get('commit_key'), str) or not value['commit_key']:
+                raise ValueError('invalid commit key')
             pre_claim_record = (
                 value['status'] == 'claim_pending'
                 or (value['status'] == 'needs_attention' and value.get('execution_id') is None)

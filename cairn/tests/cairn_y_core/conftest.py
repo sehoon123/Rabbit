@@ -155,9 +155,19 @@ class FakeClient:
     def get_project(self, _project_id: str) -> ProjectDetail:
         return self.project
 
-    def conclude_step(self, project_id: str, step_id: str, worker: str, description: str, finding=None) -> ApiResult:
+    def conclude_step(
+        self, project_id: str, step_id: str, worker: str, description: str,
+        _identity: ExecuteIdentity, _idempotency_key: str, finding=None,
+    ) -> ApiResult:
         self.concluded.append((project_id, step_id, worker, description))
-        return ApiResult(200, {"fact": {"id": "f002"}})
+        return ApiResult(
+            200,
+            {
+                "fact": {"id": "f002", "description": description},
+                "step": self.project.steps[0].model_dump(mode="json", by_alias=True),
+                "finding": finding,
+            },
+        )
 
     conclude = conclude_step
 

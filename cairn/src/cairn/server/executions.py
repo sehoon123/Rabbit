@@ -8,10 +8,14 @@ import uuid
 
 from fastapi import HTTPException
 
+from cairn.server.finding_projection import sync_finding
+from cairn.server.models import CreateFindingRequest
 from cairn.server.services import (
     check_project_active,
     get_step_or_404,
     get_step_timeout,
+    next_fact_id,
+    next_finding_id,
 )
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -158,11 +162,12 @@ def require_active_execute(
         "AND e.kind = 'execute' AND e.owner_actor = ? "
         "AND e.project_epoch = ? AND p.project_epoch = ? "
         "AND e.generation = ? AND s.generation = ? "
-        "AND s.active_execution_id = e.execution_id "
+        "AND s.active_execution_id = e.execution_id AND s.worker = e.worker "
         "AND e.status IN ('claimed', 'running') AND e.revoked_at IS NULL "
         "AND e.lease_expires_at > ? "
         "AND p.protocol_mode = 'strict_v1' AND p.status = 'active' "
-        "AND s.to_fact_id IS NULL AND s.concluded_at IS NULL AND s.abandoned = 0",
+        "AND s.to_fact_id IS NULL AND s.concluded_at IS NULL AND s.abandoned = 0 "
+        "AND s.reconciliation_required = 0",
         (
             execution_id,
             project_id,
@@ -324,6 +329,144 @@ def release_execute(
         "event_seq": int(revisions["event_seq"]),
     }
     return updated, metadata, now
+
+
+def conclude_execute(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+    owner_actor: str,
+    worker: str,
+    description: str,
+    finding: CreateFindingRequest | None,
+) -> tuple[sqlite3.Row, sqlite3.Row, sqlite3.Row | None, dict[str, int | str], str]:
+    now = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
+    current = require_active_execute(
+        conn,
+        project_id=project_id,
+        step_id=step_id,
+        execution_id=execution_id,
+        project_epoch=project_epoch,
+        generation=generation,
+        owner_actor=owner_actor,
+        now=now,
+    )
+    if current["worker"] != worker:
+        raise HTTPException(409, "Execute identity is not current")
+
+    fact_id = next_fact_id(conn, project_id)
+    conn.execute(
+        "INSERT INTO facts "
+        "(id, project_id, description, producer_step_id, producer_execution_id, kind, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 'observation', ?)",
+        (fact_id, project_id, description, step_id, execution_id, now),
+    )
+    step_update = conn.execute(
+        "UPDATE steps SET to_fact_id = ?, active_execution_id = NULL, worker = ?, "
+        "last_heartbeat_at = ?, concluded_at = ? "
+        "WHERE id = ? AND project_id = ? AND generation = ? "
+        "AND active_execution_id = ? AND to_fact_id IS NULL AND concluded_at IS NULL "
+        "AND abandoned = 0 AND reconciliation_required = 0",
+        (fact_id, worker, now, now, step_id, project_id, generation, execution_id),
+    )
+    execution_update = conn.execute(
+        "UPDATE executions SET status = 'succeeded', finished_at = ?, cleanup_confirmed = 0 "
+        "WHERE execution_id = ? AND project_id = ? AND step_id = ? AND kind = 'execute' "
+        "AND owner_actor = ? AND project_epoch = ? AND generation = ? "
+        "AND status IN ('claimed', 'running') AND revoked_at IS NULL AND lease_expires_at > ?",
+        (
+            now,
+            execution_id,
+            project_id,
+            step_id,
+            owner_actor,
+            project_epoch,
+            generation,
+            now,
+        ),
+    )
+    if step_update.rowcount != 1 or execution_update.rowcount != 1:
+        raise HTTPException(409, "Execute identity is not current")
+
+    finding_id: str | None = None
+    if finding is not None:
+        finding_id = next_finding_id(conn, project_id)
+        conn.execute(
+            "INSERT INTO findings "
+            "(id, project_id, title, description, severity, kind, data_json, fact_id, "
+            "created_at, verification_status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate')",
+            (
+                finding_id,
+                project_id,
+                finding.title,
+                finding.description,
+                finding.severity,
+                finding.kind,
+                json.dumps(finding.data, ensure_ascii=False),
+                fact_id,
+                now,
+            ),
+        )
+        sync_finding(conn, project_id, finding_id)
+
+    project_update = conn.execute(
+        "UPDATE projects SET knowledge_revision = knowledge_revision + 1, "
+        "planning_revision = planning_revision + 1, event_seq = event_seq + 1 "
+        "WHERE id = ? AND protocol_mode = 'strict_v1' AND status = 'active' "
+        "AND project_epoch = ?",
+        (project_id, project_epoch),
+    )
+    if project_update.rowcount != 1:
+        raise HTTPException(409, "Execute identity is not current")
+    revisions = conn.execute(
+        "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+        (project_id,),
+    ).fetchone()
+    payload = {"step_id": step_id, "fact_id": fact_id}
+    if finding_id is not None:
+        payload["finding_id"] = finding_id
+    conn.execute(
+        "INSERT INTO events "
+        "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+        "VALUES (?, ?, 'step.finished', ?, ?, ?, ?)",
+        (
+            project_id,
+            revisions["event_seq"],
+            execution_id,
+            owner_actor,
+            now,
+            json.dumps(payload, separators=(",", ":")),
+        ),
+    )
+    fact_row = conn.execute(
+        "SELECT * FROM facts WHERE project_id = ? AND id = ?", (project_id, fact_id)
+    ).fetchone()
+    step_row = conn.execute(
+        "SELECT * FROM steps WHERE project_id = ? AND id = ?", (project_id, step_id)
+    ).fetchone()
+    finding_row = (
+        conn.execute(
+            "SELECT * FROM findings WHERE project_id = ? AND id = ?",
+            (project_id, finding_id),
+        ).fetchone()
+        if finding_id is not None
+        else None
+    )
+    metadata: dict[str, int | str] = {
+        "execution_id": execution_id,
+        "project_epoch": project_epoch,
+        "generation": generation,
+        "lease_expires_at": current["lease_expires_at"],
+        "knowledge_revision": int(revisions["knowledge_revision"]),
+        "planning_revision": int(revisions["planning_revision"]),
+        "event_seq": int(revisions["event_seq"]),
+    }
+    return fact_row, step_row, finding_row, metadata, now
 
 
 def require_current_claim_receipt(

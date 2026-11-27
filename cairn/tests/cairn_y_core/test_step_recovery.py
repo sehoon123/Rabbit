@@ -28,6 +28,7 @@ def test_claim_pending_round_trips_without_execution_identity(tmp_path) -> None:
             "worker_identity": "identity-hash",
             "submission_key": "stable-claim-key",
             "release_key": "stable-release-key",
+            "commit_key": "stable-commit-key",
             "claim_attempts": 1,
             "summary_attempts": 0,
             "commit_attempts": 0,
@@ -42,6 +43,7 @@ def test_claim_pending_round_trips_without_execution_identity(tmp_path) -> None:
     assert loaded is not None
     assert loaded["status"] == "claim_pending"
     assert loaded["submission_key"] == "stable-claim-key"
+    assert loaded["commit_key"] == "stable-commit-key"
     assert "execution_id" not in loaded
     assert StepRecoveryStore.eligible(loaded)
 
@@ -58,6 +60,7 @@ def test_ready_recovery_record_refuses_different_current_execution_identity(tmp_
             "execution_id": original.execution_id,
             "project_epoch": original.project_epoch,
             "generation": original.generation,
+            "commit_key": "stable-commit-key",
             "payload": {"description": "result"},
             "summary_attempts": 0,
             "commit_attempts": 1,

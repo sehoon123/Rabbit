@@ -338,6 +338,8 @@ class ConcludeRequest(BaseModel):
     description: str
     finding: CreateFindingRequest | None = None
 
+    model_config = {"extra": "forbid"}
+
     @field_validator("worker", "description")
     @classmethod
     def validate_non_empty_text(cls, value: str) -> str:
