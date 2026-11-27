@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,30 +49,31 @@ def test_local_process_reports_normal_observations() -> None:
 
 
 @POSIX_ONLY
-def test_local_process_cleans_child_that_outlives_parent_and_holds_pipes(tmp_path: Path) -> None:
+def test_local_process_reports_unknown_when_child_outlives_reaped_parent(tmp_path: Path) -> None:
     pid_file = tmp_path / "child.pid"
+    stop_file = tmp_path / "child.stop"
     child_code = """
 import os
-import signal
+import pathlib
 import sys
 import time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
     handle.write(str(os.getpid()))
-while True:
-    time.sleep(1)
+stop = pathlib.Path(sys.argv[2])
+while not stop.exists():
+    time.sleep(0.05)
 """
     parent_code = """
 import os
 import subprocess
 import sys
 import time
-subprocess.Popen([sys.executable, "-c", sys.argv[2], sys.argv[1]])
+subprocess.Popen([sys.executable, "-c", sys.argv[3], sys.argv[1], sys.argv[2]])
 while not os.path.exists(sys.argv[1]):
     time.sleep(0.01)
 """
     process = LocalProcess(
-        [sys.executable, "-c", parent_code, str(pid_file), child_code],
+        [sys.executable, "-c", parent_code, str(pid_file), str(stop_file), child_code],
         cwd=str(tmp_path),
         env=dict(os.environ),
         timeout_seconds=10,
@@ -83,11 +86,21 @@ while not os.path.exists(sys.argv[1]):
 
     assert time.monotonic() - started < 8
     child_pid = int(pid_file.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
+    os.kill(child_pid, 0)
     assert result.reaped
-    assert result.pipes_drained
-    assert result.processes_remaining == 0
+    assert not result.pipes_drained
+    assert result.processes_remaining is None
+
+    stop_file.write_text("stop", encoding="utf-8")
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(child_pid, signal.SIGKILL)
 
 
 @POSIX_ONLY
@@ -128,6 +141,61 @@ def test_local_process_cancel_reports_reason_and_cleanup_observations() -> None:
     assert result.reaped
     assert result.pipes_drained
     assert result.processes_remaining == 0
+
+
+def test_local_process_read_error_is_not_reported_as_clean_pipe_drain() -> None:
+    class ErrorPipe:
+        def read(self, _size):
+            raise OSError("synthetic read failure")
+
+        def close(self):
+            return None
+
+    class EofPipe:
+        def read(self, _size):
+            return ""
+
+        def close(self):
+            return None
+
+    process = LocalProcess(["unused"], cwd=".", env={})
+    stdout = ErrorPipe()
+    stderr = EofPipe()
+    process._stdout_thread = threading.Thread(
+        target=process._drain, args=(stdout, process._stdout_chunks, "stdout")
+    )
+    process._stderr_thread = threading.Thread(
+        target=process._drain, args=(stderr, process._stderr_chunks, "stderr")
+    )
+    process._stdout_thread.start()
+    process._stderr_thread.start()
+
+    assert not process._finish_readers()
+    assert not process._stdout_clean_eof
+    assert process._stderr_clean_eof
+
+
+def test_reaped_root_never_signals_a_reused_cached_process_group() -> None:
+    class FakeProcess:
+        returncode = None
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+    process = LocalProcess(["unused"], cwd=".", env={})
+    process._process = FakeProcess()  # type: ignore[assignment]
+    process._process_group = 424242
+    process._group_exists = lambda: True  # type: ignore[method-assign]
+    signals: list[int] = []
+    process._signal_group = signals.append  # type: ignore[method-assign]
+    process._finish_readers = lambda: True  # type: ignore[method-assign]
+
+    result = process.communicate(timeout=1)
+
+    assert result.reaped
+    assert result.processes_remaining is None
+    assert signals == []
 
 
 @POSIX_ONLY

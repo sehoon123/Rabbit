@@ -48,6 +48,8 @@ class LocalProcess:
         self._stderr_chunks: list[str] = []
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._stdout_clean_eof = False
+        self._stderr_clean_eof = False
         self._timed_out = False
         self._cancel_reason: str | None = None
         self._kill_lock = threading.Lock()
@@ -68,10 +70,14 @@ class LocalProcess:
             # start_new_session makes the child PID its stable, dispatcher-independent PGID.
             self._process_group = self._process.pid
         self._stdout_thread = threading.Thread(
-            target=self._drain, args=(self._process.stdout, self._stdout_chunks), daemon=True
+            target=self._drain,
+            args=(self._process.stdout, self._stdout_chunks, "stdout"),
+            daemon=True,
         )
         self._stderr_thread = threading.Thread(
-            target=self._drain, args=(self._process.stderr, self._stderr_chunks), daemon=True
+            target=self._drain,
+            args=(self._process.stderr, self._stderr_chunks, "stderr"),
+            daemon=True,
         )
         self._stdout_thread.start()
         self._stderr_thread.start()
@@ -85,8 +91,8 @@ class LocalProcess:
             self._timed_out = True
             self._terminate()
 
-        # The root may have exited while a child in its group still owns inherited pipes.
-        self._terminate()
+        # Never signal a cached numeric PGID after wait() has reaped its leader.
+        # A surviving child is reported as unknown until a reuse-safe supervisor owns it.
         with suppress(subprocess.TimeoutExpired):
             self._process.wait(timeout=FORCE_KILL_REAP_TIMEOUT_SECONDS)
 
@@ -118,6 +124,8 @@ class LocalProcess:
             process = self._process
             if process is None:
                 return
+            if process.returncode is not None:
+                return
             group_exists = self._group_exists()
             if group_exists is True:
                 self._signal_group(signal.SIGTERM)
@@ -126,7 +134,7 @@ class LocalProcess:
                 self._signal_group(signal.SIGKILL)
                 self._wait_for_group_exit(FORCE_KILL_REAP_TIMEOUT_SECONDS)
                 return
-            if group_exists is False or process.poll() is not None:
+            if group_exists is False:
                 return
 
             # Unsupported or ambiguous group probes cannot justify group signalling.
@@ -142,7 +150,6 @@ class LocalProcess:
         assert self._process is not None
         deadline = time.monotonic() + timeout
         while True:
-            self._process.poll()
             group_exists = self._group_exists()
             if group_exists is False:
                 return True
@@ -179,30 +186,34 @@ class LocalProcess:
 
     def _finish_readers(self) -> bool:
         readers = tuple(
-            (thread, pipe)
-            for thread, pipe in (
-                (self._stdout_thread, self._process.stdout if self._process else None),
-                (self._stderr_thread, self._process.stderr if self._process else None),
-            )
+            thread
+            for thread in (self._stdout_thread, self._stderr_thread)
             if thread is not None
         )
         deadline = time.monotonic() + STREAM_JOIN_TIMEOUT_SECONDS
-        for thread, _pipe in readers:
+        for thread in readers:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        for thread, pipe in readers:
-            if thread.is_alive() and pipe is not None:
-                with suppress(OSError, ValueError):
-                    os.close(pipe.fileno())
-                thread.join(timeout=GROUP_POLL_INTERVAL_SECONDS)
-        return all(not thread.is_alive() for thread, _pipe in readers)
+        return (
+            all(not thread.is_alive() for thread in readers)
+            and self._stdout_clean_eof
+            and self._stderr_clean_eof
+        )
 
-    @staticmethod
-    def _drain(pipe, sink: list[str]) -> None:
+    def _drain(self, pipe, sink: list[str], stream_name: str) -> None:
+        clean_eof = False
         try:
-            for chunk in iter(lambda: pipe.read(READ_CHUNK_SIZE), ""):
+            while True:
+                chunk = pipe.read(READ_CHUNK_SIZE)
+                if chunk == "":
+                    clean_eof = True
+                    break
                 sink.append(chunk)
         except (ValueError, OSError):
             pass
         finally:
+            if stream_name == "stdout":
+                self._stdout_clean_eof = clean_eof
+            else:
+                self._stderr_clean_eof = clean_eof
             with suppress(Exception):
                 pipe.close()
