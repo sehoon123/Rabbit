@@ -246,21 +246,27 @@ export default function App() {
   };
 
   const submitProjectStatus = useCallback(async (command) => {
+    const actorId = user?.id;
     if (
       !command
-      || command.actorId !== user?.id
-      || statusController.getPending(user.id, command.projectId) !== command
+      || command.actorId !== actorId
+      || statusController.getPending(actorId, command.projectId) !== command
+      || statusController.isInFlight(actorId, command.projectId)
     ) {
       return false;
     }
     try {
-      const outcome = await statusController.submit(user.id, command, (request) =>
-        runAction("项目状态已更新", () => apiRequest(request.path, request.options))
+      const outcome = await runAction("项目状态已更新", () =>
+        statusController.submit(actorId, command, (request) =>
+          apiRequest(request.path, request.options)
+        )
       );
       if (outcome.started) setStatusRefreshToken((token) => token + 1);
       return outcome.started;
     } catch (error) {
-      if (error?.status === 401) setUser(null);
+      if (error?.status === 401) {
+        setUser((current) => current?.id === actorId ? null : current);
+      }
       if (isDefinitiveProjectStatusError(error)) {
         setStatusRefreshToken((token) => token + 1);
       }
