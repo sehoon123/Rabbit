@@ -411,6 +411,20 @@ class CleanupConfirmedPayload(RuntimeLifecyclePayload):
     pipes_drained: bool
     note: str = Field(max_length=4096)
 
+    @field_validator("processes_remaining", mode="before")
+    @classmethod
+    def validate_exact_zero(cls, value: object) -> object:
+        if type(value) is not int or value != 0:
+            raise ValueError("must be the integer 0")
+        return value
+
+    @field_validator("reaped", mode="before")
+    @classmethod
+    def validate_exact_true(cls, value: object) -> object:
+        if type(value) is not bool or value is not True:
+            raise ValueError("must be the boolean true")
+        return value
+
     @field_validator("supervisor_id", "note")
     @classmethod
     def validate_non_empty_text(cls, value: str) -> str:

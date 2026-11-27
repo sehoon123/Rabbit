@@ -131,7 +131,10 @@ def test_runtime_event_models_are_strict_discriminated_and_bounded() -> None:
         _cleanup(1, payload={"supervisor_id": " "}),
         _cleanup(1, payload={"supervisor_id": "x" * 257}),
         _cleanup(1, payload={"processes_remaining": 1}),
+        _cleanup(1, payload={"processes_remaining": False}),
+        _cleanup(1, payload={"processes_remaining": 0.0}),
         _cleanup(1, payload={"reaped": False}),
+        _cleanup(1, payload={"reaped": 1}),
         _cleanup(1, payload={"pipes_drained": 1}),
         _cleanup(1, payload={"note": " "}),
     ]
@@ -148,11 +151,19 @@ def test_endpoint_rejects_unknown_fields_and_invalid_cleanup_constants(
     claim = _claim(client, project_id, step_id, "schema-claim")
     _conclude(client, project_id, step_id, claim, "schema-conclude")
 
+    with db.get_conn() as conn:
+        before_event_seq = conn.execute(
+            "SELECT event_seq FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()[0]
+
     invalid = [
         _terminal(1, extra=True),
         _terminal(1, payload={"unknown": True}),
         _cleanup(1, payload={"processes_remaining": 2}),
+        _cleanup(1, payload={"processes_remaining": False}),
+        _cleanup(1, payload={"processes_remaining": 0.0}),
         _cleanup(1, payload={"reaped": False}),
+        _cleanup(1, payload={"reaped": 1}),
     ]
     for index, body in enumerate(invalid):
         response = client.post(
@@ -161,6 +172,23 @@ def test_endpoint_rejects_unknown_fields_and_invalid_cleanup_constants(
             json=body,
         )
         assert response.status_code == 422
+
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT cleanup_confirmed FROM executions WHERE execution_id = ?",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT event_seq FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()[0] == before_event_seq
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE execution_id = ? "
+            "AND type IN ('runtime_terminal', 'cleanup_confirmed')",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM receipts WHERE path LIKE '%/executions/%/events'"
+        ).fetchone()[0] == 0
 
 
 def test_runtime_events_require_internal_host_not_authenticated_session(
