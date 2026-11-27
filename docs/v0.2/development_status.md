@@ -1,12 +1,12 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T13:55:52Z
+마지막 갱신: 2026-11-27T14:16:42Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
 R0 branch: `dot/r0-v02` at `3a8cd27`
 
-Latest WIP implementation: `runtime_terminal` event-only scheduler/accounting 보정 단위
+Latest WIP implementation: reviewed `runtime_terminal` producer/recovery foundation; 다음 단위는 trusted reconciliation 또는 Project status receipt/CAS
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -45,6 +45,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | `79b8d4d`, `1621eae` | Conclude atomic commit과 durable commit recovery | full 436 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `e64c26f`, `7b912a5` | Lease expiry와 Project stop/resume epoch fence | lifecycle 15 pass, full 451 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `70d0d9e`, `0924441`, `b86807b` | host-only runtime lifecycle event receipt, monotonic runtime sequence, cleanup false→true와 resume/quarantine 경계, cleanup constant exact-type 검증 | lifecycle/event/server focused 66 pass; type regression 12 pass; offline full 463 pass/1 known fail | GPT-6.1 Sol: accepted |
+| `b38e3c1`, `dde7e2f`, `d1b44aa` | receipt-backed `runtime_terminal` producer, worker-independent event-only recovery, legacy journal quarantine | focused 83 pass, B1 16 pass, full 501 pass/1 known fail | GPT-6.1 Sol: accepted; no findings in final review |
 
 ### R2/PR-06 POSIX process cleanup observation 단위
 
@@ -68,8 +69,9 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 - cleanup 경계: 이 단위는 `cleanup_confirmed`를 한 번도 emit하지 않고 reconciliation을 지우거나 reclaim을 열지 않는다. recovery store 없는 호출은 action 전에 만든 in-memory caller key로 best effort 제출하며 불확실 delivery를 durable이라고 부르지 않는다.
 - legacy journal 정책: guide 03 §7.2.7에 따라 이 변경 전 version 1 journal 중 identity/key/runtime fields 또는 `runtime_terminal_recorded`가 없는 파일은 자동 이행하지 않는다. 원본 bytes를 보존하고 `checkpoint_unreadable`/`needs_attention`으로 격리하며 scheduler뿐 아니라 direct store-backed task entry에서도 release, action, claim, event, replacement key를 만들거나 원본을 덮어쓰지 않는다. 운영자가 별도 검증 후 명시적으로 import하거나 attention 상태로 유지해야 한다.
 - 검증: network-denied focused protocol/scheduler/worker/recovery/mock/runtime-event `83 passed`, B1 mock subprocess `16 passed`, network-denied full `501 passed`와 아래 known failure `1 failed`; 새/변경 test는 removed/disabled/changed worker recovery, full runtime-project cap 불변, event future accounting 분리, Step in-flight dedup, inactive/concluded recovery, post-ack checkpoint failure의 same event/key 보존, pre-advanced sequence와 explicit terminal flag, legacy v1 byte 보존과 ineligible replay를 포함한다.
-- 독립 리뷰: 이전 `b38e3c1` producer review는 scheduler/accounting과 legacy 문서 회귀 때문에 block이었다. 이 보정 commit의 독립 재리뷰는 `pending`이다.
-- 다음 action: 이 scheduler/accounting 보정 재리뷰 후 trusted reconciliation 또는 Project status receipt/CAS. Unknown process가 남을 수 있는 상태에서 cleanup event emission을 다음 단위로 선택하지 않는다.
+- 구현 commit: producer `b38e3c1`; scheduler/accounting과 explicit terminal flag 보정 `dde7e2f`; direct legacy evidence 보존 `d1b44aa`.
+- 독립 리뷰: GPT-6.1 Sol 최종 재리뷰 `accepted`; bounded runtime-terminal producer/recovery foundation에 추가 finding 없음. 이는 physical cleanup certainty나 multi-writer sequence resynchronization 승인이 아니다.
+- 다음 action: trusted reconciliation 또는 Project status receipt/CAS. Unknown process가 남을 수 있는 상태에서 cleanup event emission을 다음 단위로 선택하지 않는다.
 
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
 
@@ -98,7 +100,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 - TaskCancellation/HeartbeatLease regression은 focused `test_runtime_logic.py`의 `6 passed`에 포함
 - 이전 lifecycle/event/server focused: `66 passed`
 - 이전 cleanup exact-type regression: `12 passed`
-- Independent review: LocalProcess ownership/portability fix GPT-6.1 Sol `accepted with notes`; lifecycle event unit도 `accepted`
+- Independent review: LocalProcess ownership/portability fix GPT-6.1 Sol `accepted with notes`; lifecycle event unit과 bounded runtime-terminal producer/recovery foundation도 `accepted`
 
 ## 실행하지 않은 검증
 

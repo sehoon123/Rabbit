@@ -53,7 +53,7 @@ Host lifecycle 수신 경로는 `POST /projects/{project_id}/executions/{executi
 
 `cleanup_confirmed`는 claimed/running execution에는 거부하고 terminal execution의 `cleanup_confirmed`를 false→true로만 바꾼다. 같은 key replay는 원 응답/metadata를 돌려주지만 true 상태의 새 key는 거부한다. Cleanup은 `steps.reconciliation_required`를 지우지 않는다. 따라서 succeeded execution의 clean Step은 cleanup 뒤 stopped Project resume guard를 통과할 수 있지만 cancelled/expired quarantined Step은 cleanup만으로 resume/reclaim할 수 없다.
 
-Lifecycle 수신 단위는 process supervisor나 cleanup caller를 연결하지 않았고 fake cleanup 관측도 만들지 않았다. 이후 단위 label `R1/PR-05 receipt-backed runtime_terminal producer`에서 Execute control outcome의 caller와 worker-independent event-only recovery만 연결했다. Parent promotion이나 PR-05/R1 전체 완료를 주장하지 않으며 scheduler/accounting 보정 독립 재리뷰는 pending이다.
+Lifecycle 수신 단위는 process supervisor나 cleanup caller를 연결하지 않았고 fake cleanup 관측도 만들지 않았다. 이후 단위 label `R1/PR-05 receipt-backed runtime_terminal producer`에서 Execute control outcome의 caller와 worker-independent event-only recovery만 연결했다. GPT-6.1 Sol 최종 재리뷰는 이 bounded producer/recovery foundation을 accepted로 판정했다. Parent promotion이나 PR-05/R1 전체 완료, physical cleanup certainty 또는 multi-writer sequence resynchronization을 주장하지 않는다.
 
 ## dispatcher runtime_terminal producer contract map
 
@@ -66,7 +66,7 @@ Lifecycle 수신 단위는 process supervisor나 cleanup caller를 연결하지 
 - Event delivery 상태는 domain outcome을 바꾸지 않는다. 성공 conclusion은 event가 durable pending이어도 `success`를 반환하고 checkpoint가 lifecycle 책임을 보존한다. Recovery store가 없는 경로는 action 전 만든 in-memory caller key로 best effort만 수행하며 durable delivery를 주장하지 않는다.
 - 이 producer는 `runtime_terminal`만 만든다. `cleanup_confirmed`, reconciliation clear, reclaim은 구현하지 않았다. Root-exit child, Windows Job/process tree와 container child/sibling의 reuse-safe 잔존 process 관측이 없으므로 cleanup producer는 `not_run`이다.
 - Legacy compatibility contract (guide 03 §7.2.7): 이 변경 전 version 1 journal에 필수 execution identity, authority keys, runtime fields 또는 `runtime_terminal_recorded`가 없으면 자동 migration이나 default 주입을 하지 않는다. Source file bytes를 그대로 보존하고 load 결과만 `needs_attention/checkpoint_unreadable`로 격리한다. Scheduler와 direct store-backed task entry 모두 해당 record로 release/action/event/claim/replacement key를 만들거나 source를 덮어쓰지 않는다. 검증된 운영자 import가 별도로 수행되기 전에는 attention 상태로 유지한다.
-- 검증 contract: network-denied focused protocol/scheduler/worker/recovery/mock/runtime-event `83 passed`; B1 `16 passed`; full `501 passed`와 보존된 parser/oracle known failure 1건. Fake/InProcess server에서 `runtime_terminal=1`, `cleanup_confirmed event=0`, `execution.cleanup_confirmed=0`을 확인했다. 이전 producer review findings를 반영한 이 보정의 독립 재리뷰는 `pending`이다.
+- 검증 contract: network-denied focused protocol/scheduler/worker/recovery/mock/runtime-event `83 passed`; B1 `16 passed`; full `501 passed`와 보존된 parser/oracle known failure 1건. Fake/InProcess server에서 `runtime_terminal=1`, `cleanup_confirmed event=0`, `execution.cleanup_confirmed=0`을 확인했다. 구현 commits는 `b38e3c1`, `dde7e2f`, `d1b44aa`이며 GPT-6.1 Sol 최종 재리뷰는 추가 finding 없이 bounded foundation을 `accepted`했다.
 - 다음 action은 trusted reconciliation 또는 Project status receipt/CAS이며 cleanup emission이 아니다. 실제 DB/provider/target/Docker daemon/Windows/exploit 검증은 `not_run`이다.
 
 Trusted reconciliation과 automatic reclaim, Decide execution identity, live Fact/finish 분리는 여전히 blocker다. Operator status endpoint도 아직 receipt-backed가 아니므로 unreadable success의 안전한 command replay를 제공하지 않는다.
