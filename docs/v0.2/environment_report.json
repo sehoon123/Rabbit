@@ -4,7 +4,7 @@
   "phase_status": "complete_with_known_baseline_failure",
   "source": {
     "repository": "https://github.com/Rabbit0007/Rabbit",
-    "checkout": "/Users/sehun/Projects/Rabbit",
+    "checkout": "<isolated-checkout>",
     "branch": "dot/r0-v02",
     "remote_default_ref": "refs/heads/main",
     "requested_sha": "bbb66eb8197fb667089509463a3a523abc9b15aa",
@@ -53,7 +53,7 @@
     "product_test_home": "temporary isolated HOME"
   },
   "existing_data": {
-    "default_db_path": "/Users/sehun/.local/share/cairn/cairn.db",
+    "default_db_path": "~/.local/share/cairn/cairn.db",
     "default_db_present": true,
     "default_db_size_bytes": 229376,
     "default_db_opened_or_copied": false,

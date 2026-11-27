@@ -5,7 +5,7 @@ R0의 PR-01 기준선을 완료했다. 원본, 가이드, B0/B1/B2 제품 시험
 ## 원본과 데이터
 
 - `Rabbit0007/Rabbit`의 원격 `HEAD`는 `refs/heads/main`이었다. 원격 `main`, 새 체크아웃의 `origin/main`, 작업 시작점과 가이드 기준이 모두 `bbb66eb8197fb667089509463a3a523abc9b15aa`였다. 시작점과 원격 추적 브랜치의 커밋 차이는 양쪽 모두 0이었다. `contracts/source_lock.json`을 갱신할 근거가 없다.
-- `/Users/sehun/Projects/Rabbit`에 새로 체크아웃하고 `dot/r0-v02`에서 작업했다. 제한된 검색에서 Git 루트 63곳의 로컬 원격 설정을 확인했으나 Rabbit 체크아웃이나 인계할 v0.1 작업을 찾지 못했다. 다른 저장소는 변경하지 않았으며 `reuse_inventory.md`는 만들지 않았다.
+- 격리된 로컬 checkout에서 `dot/r0-v02`를 만들어 작업했다. 제한된 검색에서 Git 루트 63곳의 로컬 원격 설정을 확인했으나 Rabbit checkout이나 인계할 v0.1 작업을 찾지 못했다. 다른 저장소는 변경하지 않았으며 `reuse_inventory.md`는 만들지 않았다.
 - `cairn/src/cairn/server/db.py`가 지정한 기본 위치 `~/.local/share/cairn/cairn.db`에 기존 파일이 있다. 이 체크아웃의 DB라고 가정하지 않았다. 파일 존재와 크기만 확인했으며, DB나 인증 데이터를 열거나 복사하지 않았다. `docker-compose.yaml`의 호스트 마운트 경로 `datas/cairn/` 아래에는 이 체크아웃의 DB 파일이 없었다.
 
 실제 모듈은 `cairn/src/cairn/` 아래에 있다. DB와 투영은 `server/db.py`, `server/product_db.py`, `server/finding_projection.py`에 있다. 프런트엔드는 `cairn/frontend/`, 기존 시험은 `cairn/tests/`에 있다. 런타임 파일 `dispatcher/runtime/local_backend.py`와 `dispatcher/runtime/step_recovery.py`의 위치도 확인했지만 실행하지 않았다.
@@ -44,7 +44,7 @@ sandbox-exec -p '(version 1) (allow default) (deny network*)' \
   cairn/tests/test_cairn_y_product_integration.py
 ```
 
-원본에서는 같은 네 파일을 두 묶음으로 실행해 29개와 5개가 통과했다. 가이드 검증기는 ZIP을 푼 디렉터리에서 `tools/requirements-docs.txt`의 `jsonschema==4.26.0`을 사용해 `python -I tools/validate_guide.py --repository-checkout "Rabbit0007/Rabbit=/Users/sehun/Projects/Rabbit"`로 실행했다.
+원본에서는 같은 네 파일을 두 묶음으로 실행해 29개와 5개가 통과했다. 가이드 검증기는 ZIP을 푼 디렉터리에서 `tools/requirements-docs.txt`의 `jsonschema==4.26.0`을 사용해 `python -I tools/validate_guide.py --repository-checkout "Rabbit0007/Rabbit=<checkout>"`로 실행했다.
 
 ## 원본 기준선 실패
 

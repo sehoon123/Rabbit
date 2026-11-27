@@ -1,0 +1,404 @@
+# Rabbit automation architecture
+
+This is the implementation contract for evidence-measured Rabbit automation. Labels distinguish support from design:
+
+- **[PUBLIC]** directly supported by the supplied public Cairn/Cairn_Y/CyberRadix research; it does not disclose private implementation details.
+- **[REPO]** observed in Rabbit at source revision `07dc6afc8247e8035d953fd12d4026023dcc6d6c`.
+- **[HYPOTHESIS]** a possible performance improvement that remains feature-flagged until measured.
+- **[ASSUMPTION]** a chosen contract that must be validated during implementation.
+
+## Usage (caller's view)
+
+Callers use three domain interfaces. They do not coordinate SQLite revisions, mutation endpoints, Pi wire events, tool replay, or evaluator credentials.
+
+### Run a measured objective
+
+```python
+manifest = OfflineRunManifest.load(path)
+objective = objective_registry.open(manifest.objective, manifest.seed)
+
+result = ExperimentRunner(
+    automation=RabbitAutomation.from_manifest(manifest),
+    recorder=RunRecorder(output_dir),
+).run(manifest, objective)
+
+assert result.manifest_digest == manifest.digest
+# `solved` comes only from objective.evaluate/finalize.
+```
+
+The runner provisions a fresh authorized fixture, creates the Rabbit Project, enforces the declared wall budget, obtains an external verdict, tears the fixture down, and writes a redacted result. The generic solver never sees the expected flag/proof or adapter credentials.
+
+### Decide from one immutable snapshot
+
+Proposed replacement shape for the orchestration in `dispatcher/tasks/decide.py`:
+
+```python
+claim = automation.claim_decision(project_id, actor_id, claim_key)
+if claim is None:
+    return "no_work"
+
+plan = decision_runner.run(
+    claim.input,
+    backend=session_backends.for_mode(run_profile.pi_integration),
+    context_mode=run_profile.context_mode,
+)
+return automation.apply_plan(claim.identity, plan, commit_key)
+```
+
+`claim.input` is persisted and immutable. `apply_plan` is one bounded transaction and acknowledges only the knowledge revision in that input. The caller cannot refresh the snapshot during the session or issue a prefix of Step/Goal mutations.
+
+### Execute and publish evidence
+
+Proposed replacement shape for the model/process portion of `dispatcher/tasks/execute.py`:
+
+```python
+claim = automation.claim_step(project_id, step_id, actor_id, claim_key)
+outcome = execution_runner.run(
+    claim.input,
+    backend=session_backends.for_mode(run_profile.pi_integration),
+    tools=tool_dispatcher.for_execution(claim.identity),
+)
+return automation.finish_step(claim.identity, outcome, commit_key)
+```
+
+An Execute may call `publish_observation` zero or more times while running. Its finish references exactly one existing Fact produced by that execution **or** atomically creates one final Fact. It never duplicates a live result merely to close the Step.
+
+## Problem
+
+**[REPO]** Rabbit already has canonical FastAPI/SQLite Fact/Goal/Step/Finding state, K/P/E revision columns, execution fencing, receipts, events, artifacts, a Python dispatcher, and useful per-Step recovery. The score-critical loop is still difficult to measure and loosely revisioned: Decide reads Project detail and export separately, applies mutations through sequential HTTP calls, and the scheduler relies on process-local checkpoints; Execute parses one terminal response; the model receives the full graph; Pi is a terminal CLI subprocess; and cap-based concurrency has no dependency or target-resource model. **[PUBLIC]** The target principles are externalized state, one short serial Decide over a clean snapshot, parallel Execute activities, intermediate observations, and controller state as truth. The design must add those properties without moving scheduling or durable state into Pi, without a rewrite, and without attributing public CyberRadix results to undisclosed prompts, routing, worker counts, or code.
+
+## Shape
+
+### Recommended architecture
+
+```text
+ExperimentRunner ── ObjectiveAdapter / external evaluator
+       │
+       ▼
+FastAPI AutomationState ── SQLite graph, K/P/E, receipts, evidence
+       ▲
+       │ domain commands
+Python Dispatcher ── admission policy ── DecisionRunner
+       │
+       └── ExecutionRunner ── SessionBackend(managed_cli | sdk)
+                       ▲                 │ normalized events only
+                       │                 ▼
+                 ToolDispatcher ◄── optional one-session Node sidecar
+```
+
+The load-bearing loop is:
+
+1. The Server atomically persists one immutable Decision input and identity.
+2. Decide returns one bounded `PlanDelta`; the Server validates and applies all or none.
+3. Apply acknowledges the input knowledge revision, never the current revision.
+4. Independent ready Steps execute in parallel under explicit dependency/resource constraints.
+5. Execute may commit live evidence-linked Facts and then one terminal Fact reference/creation.
+6. New Facts schedule a later Decide from an unconsumed revision; they do not mutate an in-flight input.
+7. An objective adapter, not model prose or Rabbit Project status, decides benchmark success.
+
+### Core types
+
+The sketches are transport-neutral domain types. HTTP bodies, SQLite rows, Pi JSONL, and SDK messages stay private to adapters.
+
+```python
+@dataclass(frozen=True, slots=True)
+class Revision:
+    knowledge: int
+    planning: int
+    event: int
+
+@dataclass(frozen=True, slots=True)
+class SnapshotRef:
+    project_id: str
+    project_epoch: int
+    revision: Revision
+    sha256: str
+
+@dataclass(frozen=True, slots=True)
+class DecisionInput:
+    identity: "DecisionIdentity"
+    snapshot: SnapshotRef
+    graph: "ProjectGraph"
+
+@dataclass(frozen=True, slots=True)
+class StepProposal:
+    client_key: str
+    goal_id: str
+    source_fact_ids: tuple[str, ...]
+    after_step_ids: tuple[str, ...]
+    resources: tuple["ResourceRequest", ...]
+    description: str
+    stop_condition: str
+    priority: int
+
+@dataclass(frozen=True, slots=True)
+class PlanDelta:
+    basis: SnapshotRef
+    new_steps: tuple[StepProposal, ...] = ()
+    step_updates: tuple["StepUpdate", ...] = ()
+    subgoal_changes: tuple["SubgoalChange", ...] = ()
+    completion: "GoalCompletion | None" = None
+```
+
+Boundary validation limits operation and text sizes, requires all referenced Facts/Goals/Steps in the snapshot, rejects cyclic same-delta dependencies and unknown resource keys, and prevents updates to claimed/terminal Steps. Completion is exclusive with graph mutations. A no-op is accepted only when useful work remains or the typed result records a bounded terminal limitation; silent empty-frontier stalls are rejected.
+
+```python
+@dataclass(frozen=True, slots=True)
+class ObservationDraft:
+    observation_key: str
+    kind: Literal["observation", "inference", "negative_result"]
+    description: str
+    source_fact_ids: tuple[str, ...]
+    artifact_ids: tuple[str, ...]
+    invocation_id: str | None = None
+
+@dataclass(frozen=True, slots=True)
+class FinalOutcome:
+    status: Literal["answered", "blocked"]
+    summary: str
+    primary_fact_id: str | None
+    final_fact: ObservationDraft | None
+    findings: tuple["FindingDraft", ...] = ()
+```
+
+Exactly one of `primary_fact_id` and `final_fact` is present. A referenced Fact must belong to the finishing execution. Observation and negative-result Facts require evidence or a trusted deterministic evaluator; inference requires source Facts. Infrastructure failure is controller state, not a model-authored domain Fact. Findings remain separate outputs linked to committed Facts/artifacts.
+
+```python
+class AutomationState(Protocol):
+    def claim_decision(
+        self, project_id: str, actor_id: str, key: str
+    ) -> DecisionInput | None: ...
+
+    def apply_plan(
+        self, identity: "DecisionIdentity", delta: PlanDelta, key: str
+    ) -> "PlanCommit": ...
+
+    def claim_step(
+        self, project_id: str, step_id: str, actor_id: str, key: str
+    ) -> "ExecutionInput": ...
+
+    def publish_observation(
+        self, identity: "ExecutionIdentity", draft: ObservationDraft, key: str
+    ) -> "FactCommit": ...
+
+    def finish_step(
+        self, identity: "ExecutionIdentity", outcome: FinalOutcome, key: str
+    ) -> "StepCommit": ...
+```
+
+Each call owns one complete domain transaction. Routers adapt authentication/serialization only; callers never assemble revision headers or sequence CRUD operations.
+
+### Snapshot and revision invariants
+
+- One logical Decide identity exists for `(project, epoch, input K, input P, snapshot digest)`, and at most one Decide is active for a Project.
+- Recovery reuses that identity and stored bytes. Only one accepted plan receipt exists.
+- Plan apply verifies its exact stored basis and applies all mutations or none.
+- A Fact arriving while Decide runs advances current K but not the stored input. Successful apply acknowledges only input K, leaving `current K > acknowledged K` and another Decide due.
+- PlanDelta writes advance P but do not create knowledge or self-trigger Decide.
+- Step close advances P and schedules reconsideration even when it references an already-published Fact; closing the last frontier can itself matter.
+- Facts and evidence artifacts are immutable. Evidence bytes/hashes are artifacts; Fact prose is not evidence storage.
+
+These K/P semantics are **[ASSUMPTION]**, not a claim about private Cairn implementations.
+
+### Dependencies and resources
+
+`source_fact_ids` are epistemic prerequisites. `after_step_ids` express ordering only and never imply a future result is true. Resource requests use non-secret aliases such as `instance:fixture-17`, `account:player`, `host:web`, and `lane:destructive`.
+
+A Step is ready only when it is open, all sources exist, all predecessors are terminal with a Fact, no Decision barrier is pending, budgets permit it, a healthy worker/slot exists, and its resources fit. Shared reads may coexist up to declared capacity; exclusive access conflicts with every access to the same key. The objective adapter injects mandatory instance/account constraints. Tools may require stricter resources but may not widen scope dynamically.
+
+The first policy is deterministic greedy packing by priority, unblock count, ready time, and ID. Existing global/project/worker caps remain hard ceilings. The Dispatcher selects; the Server atomically rechecks dependencies and resources while claiming. Uncertain effects quarantine exclusive resources until reconciliation. **[HYPOTHESIS]** Resource-aware packing improves throughput and reduces contention; it is not a default-performance claim.
+
+### Sessions and managed tools
+
+```python
+class SessionBackend(Protocol):
+    def run(
+        self, request: "AgentRunRequest", tools: "AgentToolPort",
+        sink: "SessionEventSink",
+    ) -> "PlanDelta | FinalOutcome": ...
+
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    name: str
+    version: str
+    capability: str
+    side_effect: Literal[
+        "read_only", "workspace_write", "external_idempotent",
+        "external_non_idempotent", "destructive"
+    ]
+    replay: Literal["safe", "same_invocation_key", "never_auto"]
+    timeout_seconds: int
+    max_output_bytes: int
+    input_schema: dict[str, object]
+
+class ToolDispatcher:
+    def invoke(
+        self, identity: "ExecutionIdentity", call: "ToolCall"
+    ) -> "ToolResult": ...
+```
+
+One registry derives model schemas, prompt summaries, validation, and digests. Initial managed profiles contain controller tools (`publish_observation`, `lookup_context`, `submit_candidate`, bounded artifact read) and safe local/read-only fixture actions. They do not auto-import remote MCP catalogs or expose unrestricted target writes.
+
+The Python ToolDispatcher validates schema, execution fence, authorized scope, budget, resource coverage, timeout, output bound, and replay policy; records start before effect; stores evidence as artifacts; and returns a bounded typed observation. A Node sidecar may own one Pi session and normalized event stream only. It never owns SQLite, scheduling, judging, resources, credentials, or world-tool execution.
+
+### Context
+
+The canonical graph remains complete. `full_graph` is the baseline. **[HYPOTHESIS]** `context_v1` reduces token use or duplicate work without reducing externally judged outcomes. It deterministically includes the objective/focus, source Facts, direct ancestry/results, dependency results, open sibling summaries, hints, recent adjacent evidence, and lazy artifact handles under a byte/entity budget. Omitted counts and included IDs are recorded. Explicit lookup is pinned to the Decision snapshot; misses and returned bytes are telemetry. No vector database is introduced before deterministic selection is measured.
+
+### Objective and benchmark boundary
+
+```python
+class ObjectiveAdapter(Protocol):
+    def open(self, case_id: str, seed: int, run_id: str) -> "ObjectiveLease": ...
+    def evaluate(
+        self, lease: "ObjectiveLease", candidate: "Candidate", key: str
+    ) -> "ExternalVerdict": ...
+    def finalize(
+        self, lease: "ObjectiveLease", evidence: "RunEvidence"
+    ) -> "ExternalVerdict": ...
+    def close(self, lease: "ObjectiveLease") -> None: ...
+```
+
+Adapters own fixture/challenge lifecycle, login/session protocol, evaluator secrets, candidate submission, and milestone judgment. Core automation sees a secret-free Objective and normalized verdict. Rabbit completion never overrides a rejected oracle.
+
+A resolved manifest fixes source revision/schema, case/fixture digest, seed/repetition, prompt and model-visible context digests, provider/model, Pi integration, tool-schema digest, context mode, scheduler policy, concurrency, live-observation mode, and wall/token/tool/cost budgets. Secrets, expected flags, credentials, user databases, target data, and private transcripts are forbidden.
+
+Raw results retain:
+
+- external verdict, solve and weighted milestone outcomes;
+- monotonic time to first externally valid result and total elapsed time;
+- provider input/cache/output usage and cost when available, otherwise `null`;
+- tool calls/failures/timeouts/retries when observable, otherwise `null`;
+- exact duplicate action/hypothesis proxies and external duplicate effects;
+- context bytes/tokens/lookups/misses;
+- Fact-to-Decide latency, queue wait, slot utilization, contention, and recovery outcome.
+
+Timeouts and unsolved samples remain in denominators and are explicitly censored. UTC timestamps support audit; monotonic offsets define durations. P50/P95 require repeated samples and report sample count; one offline scripted sample is never called a solve-rate or latency baseline.
+
+### CLI/SDK parity and experiments
+
+The raw current CLI path remains B0/fallback. A later `managed_cli` and `sdk_sidecar` comparison is valid only when both use the same resolved prompt digest, model-visible context digest, and generated tool-schema digest. Generated run IDs, execution identities, lease timestamps, and transport envelopes are excluded from parity. If managed CLI cannot provide the same session/tool contract, B1 is explicitly `not_run`, never approximated.
+
+| Experiment | Changed dimension | Required controls |
+|---|---|---|
+| B0 | none; pinned current CLI/full graph/terminal/cap reference | fixed case, seed, model, prompt, tools, budgets |
+| C0 | Rabbit versus one native Pi session | same model-visible objective/context/tools/budgets; bundle comparison only |
+| B1 | managed CLI versus SDK | parity digests above; live mode and concurrency fixed |
+| B2 | full graph versus `context_v1` | integration/tools/scheduler/budgets fixed |
+| B3 | concurrency 1/2/4/8, then scheduler policy | one axis per registered comparison |
+| B4 | terminal-only versus live observation | integration/context/scheduler/tools fixed |
+| B5 | current versus managed replay policy | same deterministic failure schedule |
+
+## Module map and ownership
+
+| Module | Owns | Must not own |
+|---|---|---|
+| `server/automation.py` | snapshot claim, PlanDelta apply, live/final Fact transactions, receipts | prompts, worker selection, Pi sessions |
+| `server/db.py` | additive canonical storage/indexes | scheduling policy |
+| thin automation router/client | authenticated transport adaptation | duplicate transition rules |
+| `dispatcher/scheduler/admission.py` | deterministic readiness/ranking policy | authoritative leases or graph writes |
+| `dispatcher/context.py` | full/context views and lookup telemetry | canonical state |
+| `dispatcher/tasks/decide.py` | one Decision activity | mutation choreography |
+| `dispatcher/tasks/execute.py` | one execution/recovery activity | DB or evaluator credentials |
+| `dispatcher/sessions.py` | CLI/SDK implementations of one contract | scheduling and judging |
+| `dispatcher/tools.py` | one registry, effect execution, replay, artifact capture | planning and target lifecycle |
+| `dispatcher/objectives/` | target lifecycle and external judgment | graph mutation authority |
+| `benchmark/` | manifests, isolation, budgets, raw results, comparisons | production scheduling truth |
+| optional Node sidecar | one Pi SDK session | DB, scheduler, evaluator, world effects |
+| React/report projection | state consumption | orchestration authority |
+
+FastAPI/SQLite is the sole writer of domain state. The Python Dispatcher owns scheduling and attempt lifecycle. ToolDispatcher owns managed effects. Objective adapters own target/evaluator protocol. The benchmark runner owns manifests and sample lifecycle. Interfaces are deep because each hides transaction, replay, transport, and validation complexity behind a complete domain operation; only genuine policy—objective, budgets, context, integration, and concurrency—remains exposed.
+
+## End-to-end sequence
+
+1. The benchmark runner resolves and persists a redacted manifest before provisioning.
+2. The objective adapter opens a fresh authorized fixture and returns a secret-free Objective, milestone catalog, and resource aliases.
+3. Rabbit creates the existing Project/origin/root Goal.
+4. Server claims one immutable Decision snapshot and identity.
+5. ContextBuilder derives full graph or a deterministic view from those stored bytes.
+6. A clean short-lived Decide session returns one bounded PlanDelta and exits.
+7. Server validates and atomically applies the plan, acknowledging only input K.
+8. Dispatcher packs and claims independent dependency/resource-safe Steps.
+9. Each Execute gets its own immutable initial input. Managed tool effects go through ToolDispatcher and artifact storage.
+10. Execute may publish an evidence-linked live Fact. K advances while the Step remains active.
+11. A later short Decide consumes a new snapshot; no running session is implicitly mutated.
+12. Execute finishes by referencing one owned live Fact or creating one final Fact, then releases or quarantines resources.
+13. Candidate submission goes through the objective adapter. The normalized external verdict is controller evidence.
+14. Goal/Project completion may follow, but the benchmark result still comes only from the adapter verdict.
+15. Runner finalizes and closes the objective in `finally`, then writes redacted manifest/result/events.
+
+## Recovery and idempotency
+
+| Boundary | Stable identity | Recovery rule |
+|---|---|---|
+| Decision claim | project/epoch/input revisions/snapshot digest + key | replay the stored identity and bytes; never refresh in place |
+| Plan apply | Decision identity + key + body digest | receipt replay; conflict rejects the entire delta |
+| Step claim | existing execution tuple + key | preserve current fencing and durable pre-send checkpoint |
+| Tool call | execution + invocation ID + arguments digest | follow `safe`/`same_invocation_key`/`never_auto`; never infer success from silence |
+| Live Fact | execution + observation key | replay one Fact ID and one K increment |
+| Step finish | execution + key | replay the exact primary/final Fact outcome; never duplicate a live Fact |
+| Candidate | adapter effect key | query/replay only as supported; unknown acceptance stays unknown |
+| Resource release | terminal execution + effect certainty | quarantine uncertain exclusive effects |
+
+A provider/process failure before a managed effect starts may be retried. After a durable start, registry policy controls recovery. Sidecar loss is reconstructed only from Python journals and Server receipts; transport is not switched after an uncertain action. Existing Step recovery remains the base rather than introducing a second recovery engine.
+
+## Implementation sequence
+
+### S0 — tiny offline false-solve measurement
+
+Add one test-only, safe, scripted Decide → Execute → Decide sample around the existing mock chain. Use fresh temporary databases, a strict redacted manifest/result pair, fixed seed, explicit mock backend, fixture digest, source revision, unique sample IDs, wall cap, external verdict, weighted milestone, timeout, monotonic elapsed/first-valid timing, and `null` unavailable provider/cost/tool usage. Run an accepted and a rejected oracle case that both reach Rabbit `completed`; expected proof remains test-oracle data. This is an offline scripted sample, not a CTF solve-rate or production-latency benchmark. It adds no production schema, scheduler, API, provider, or network path.
+
+### S1 — PR-03 immutable Decision snapshot and atomic PlanDelta
+
+Wire existing revision/execution snapshot/receipt foundations into one claim/apply transaction. Replace local Decide authority and sequential mutations while retaining the current CLI and full graph. Prove that knowledge arriving during Decide is absent from its input and remains pending after apply. This is the first production automation change.
+
+### S2 — controlled CLI live Fact
+
+Add the managed CLI parity path, minimal controller tools, artifact links, terminal Fact invariant, and one execution-fenced live observation command. Prove a Fact is visible before execution finishes and schedules a later immutable Decide. Do not wait for or bundle a Node SDK.
+
+Then add dependency/resource admission, deterministic context view/lookup telemetry, and finally SDK parity. There is no SDK-first live slice. “Benchmark-first” means S0's minimal regression measurement, not a benchmark platform, DB table, C0 launcher, or provider integration.
+
+## Synthesis decision
+
+Candidate A is the base because its Server-owned snapshot, atomic PlanDelta, consumed-K rule, narrow session input, and reuse of existing Rabbit R1 storage fit the current code with the smallest production surface. Candidate B contributes the exact terminal Fact invariant: finish references one existing Fact owned by the execution or creates one final Fact. B also contributes the managed-CLI parity control. Candidate C contributes the explicit `not_run` outcome when transport parity cannot be established.
+
+The synthesis rejects B's long-lived `legacy_http | atomic_v1` production planner switch, broad claim/graph-bearing session API, and extra acknowledged-P/snapshot-platform requirements. It rejects C's universal run capsule and latest-state implicit context source. It also rejects A's SDK-first live slice and A/B/C proposals to build a benchmark platform before the first measurement. The cross-judge favored this combination because it corrects the highest-leverage revision seam, preserves one owner per state/effect, and allows valid transport experiments without widening S0.
+
+**[PUBLIC]** Public CyberRadix material supports the external-state/serial-Decide/parallel-Execute/intermediate-observation principles and a strong public result. It does not establish this K/P scheme, these tool/resource contracts, private prompts, implementation identity, or score parity. **[HYPOTHESIS]** Context selection, resource-aware parallelism, live observations, managed tools, and SDK integration must each earn adoption through isolated measurement.
+
+## Tradeoffs accepted
+
+- We accept persisted immutable input bytes in exchange for exact replay and defensible consumed-revision semantics.
+- We accept one short Decision barrier in exchange for a single coherent planning writer; already-running Execute activities continue.
+- We accept deterministic graph/lexical context selection in exchange for no vector database and observable misses.
+- We accept conservative resource quarantine after uncertain effects in exchange for minimizing duplicate external actions.
+- We accept a controlled CLI extension in exchange for a valid later CLI/SDK-only comparison.
+- We accept local scripted fixtures first in exchange for safe, repeatable external judging; they do not establish real-target performance.
+- We accept fixed, simple greedy admission in exchange for inspectable scheduling behavior before adaptive policies are measured.
+
+## Alternatives considered
+
+- **Event-sourced rewrite with a distributed queue:** rejected because offsets, replay, projections, migration, and operations would become caller-visible complexity while SQLite transactions and receipts already provide the needed authority.
+- **Long-lived multi-planner/shared-chat swarm:** rejected because it adds planning writers, transcript-dependent truth, merge policy, and unrepeatable routing; parallel Execute sessions provide useful concurrency without that surface.
+- **Pi/Node as scheduler, DB client, and tool host:** rejected because session failure would become state/scheduling failure and transport experiments would change orchestration and effects simultaneously.
+- **Direct model access to Rabbit CRUD, competition endpoints, and remote MCP:** rejected because prompts would own credentials, idempotency, replay, and evidence rules; the implementation is short but the caller interface is shallow and unsafe.
+- **SDK-first implementation:** rejected because it cannot correct snapshot consumption or establish tool parity and would confound transport with new live/tool behavior.
+
+## Implementation reconciliation
+
+S0 is intentionally test-only and does not implement the proposed production benchmark modules. Its manifest/result types may live beside the existing mock end-to-end test because the acceptance question is only whether Rabbit completion can produce a false solve under an independent oracle. S1 must reconcile the signatures above with the existing execution headers and snapshot columns before adding storage. Any accepted change to Fact ownership, consumed-K, parity digests, or external-verdict authority must update this document before the next slice. Local transport/storage naming that preserves those contracts is not an architectural deviation.
+
+## Open questions and risks
+
+- Can the selected Pi managed CLI expose custom-tool request/response ordering equivalent to the pinned SDK, or must B1 remain `not_run`?
+- Which providers expose trustworthy cache/input/output usage and cost fields, and which must remain `null`?
+- Which objective resource aliases are sufficient for real instance/account/host contention without leaking credentials?
+- What snapshot/artifact retention bound preserves replay value without making SQLite growth dominate longer suites?
+- Does deterministic `context_v1` omit decisive evidence often enough to reduce external outcomes despite lower context size?
+- Can rapid live Facts cause excessive Decision churn, or is poll-time coalescing sufficient under measured Fact-to-Decide latency?
+- Which safe fixture set and repetition count justify any P50/P95 or solve-rate statement beyond S0?
+- What additional authorization review is required before any remote write/destructive tool profile is enabled?
+
+## Next implementation step
+
+Land and independently review S0's two-case offline scripted false-solve sample, then implement PR-03 immutable snapshot consumption and atomic PlanDelta without changing Pi integration.
