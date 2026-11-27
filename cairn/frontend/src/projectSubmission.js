@@ -1,8 +1,10 @@
-export function prepareProjectSubmission(previous, body, makeKey = () => crypto.randomUUID()) {
+export function prepareSubmission(previous, body, makeKey = () => crypto.randomUUID()) {
   const signature = JSON.stringify(body);
   if (previous?.signature === signature) return previous;
   return { signature, key: makeKey() };
 }
+
+export const prepareProjectSubmission = prepareSubmission;
 
 export function projectIdFromCreation(detail) {
   const projectId = detail?.project?.id;

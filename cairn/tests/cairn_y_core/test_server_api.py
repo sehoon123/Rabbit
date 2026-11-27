@@ -271,7 +271,12 @@ def test_migrated_legacy_projects_reject_normal_mutation_and_resume_paths(client
         }),
     ]
     for method, path, payload in requests:
-        response = client.request(method, path, json=payload)
+        response = client.request(
+            method,
+            path,
+            headers={"Idempotency-Key": "legacy-quarantine-probe"},
+            json=payload,
+        )
         assert response.status_code == 409, (method, path, response.text)
         assert "explicit strict_v1 upgrade" in response.json()["detail"]
 
@@ -334,6 +339,90 @@ def test_project_workflow_create_conclude_complete_and_reopen(client: TestClient
     assert payload["fact"] == {"id": "f002", "description": "human correction"}
 
 
+def test_hint_creation_is_atomic_idempotent_and_advances_knowledge(client: TestClient) -> None:
+    project_id = _create_project(client)
+    path = f"/projects/{project_id}/hints"
+    payload = {"content": "operator evidence", "creator": "human"}
+    headers = {"Idempotency-Key": "hint-create-replay"}
+
+    assert client.post(path, json=payload).status_code == 422
+    first = client.post(path, headers=headers, json=payload)
+    replay = client.post(path, headers=headers, json=payload)
+    conflict = client.post(
+        path,
+        headers=headers,
+        json={"content": "different evidence", "creator": "human"},
+    )
+
+    assert first.status_code == replay.status_code == 201
+    assert replay.json() == first.json()
+    assert first.headers["X-Rabbit-Receipt-Replayed"] == "false"
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert first.headers["X-Rabbit-Knowledge-Revision"] == "1"
+    assert first.headers["X-Rabbit-Planning-Revision"] == "0"
+    assert first.headers["X-Rabbit-Event-Seq"] == "1"
+    assert conflict.status_code == 409
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        event = conn.execute(
+            "SELECT type, actor_id, payload_json FROM events WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        assert conn.execute(
+            "SELECT COUNT(*) FROM hints WHERE project_id = ?", (project_id,)
+        ).fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT COUNT(*) FROM receipts WHERE project_id = ? AND scope_key = ?",
+            (project_id, f"project:{project_id}"),
+        ).fetchone()[0] == 1
+    assert tuple(project) == (1, 0, 1)
+    assert (event["type"], event["actor_id"]) == ("hint.created", "service:dispatcher")
+    assert event["payload_json"] == f'{{"hint_id":"{first.json()["id"]}"}}'
+
+
+def test_hint_creation_rolls_back_revision_event_and_counter_on_receipt_failure(
+    client: TestClient, monkeypatch
+) -> None:
+    from cairn.server.routers import hints
+
+    project_id = _create_project(client)
+
+    def fail_receipt(*_args, **_kwargs):
+        raise RuntimeError("injected hint receipt failure")
+
+    monkeypatch.setattr(hints, "record_receipt", fail_receipt)
+    with pytest.raises(RuntimeError, match="injected hint receipt failure"):
+        client.post(
+            f"/projects/{project_id}/hints",
+            headers={"Idempotency-Key": "hint-create-rollback"},
+            json={"content": "rollback", "creator": "human"},
+        )
+
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        assert conn.execute(
+            "SELECT COUNT(*) FROM hints WHERE project_id = ?", (project_id,)
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,)
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM receipts WHERE project_id = ? AND scope_key = ?",
+            (project_id, f"project:{project_id}"),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT value FROM scoped_counters WHERE project_id = ? AND kind = 'hint'",
+            (project_id,),
+        ).fetchone()[0] == 1
+    assert tuple(project) == (0, 0, 0)
+
+
 def test_stopping_project_releases_claims_and_decide_but_keeps_hints_writable(client: TestClient) -> None:
     project_id = _create_project(client)
     client.post(
@@ -353,6 +442,7 @@ def test_stopping_project_releases_claims_and_decide_but_keeps_hints_writable(cl
     assert detail["steps"][0]["worker"] is None
     assert client.post(
         f"/projects/{project_id}/hints",
+        headers={"Idempotency-Key": "stopped-project-hint"},
         json={"content": "manual note", "creator": "human"},
     ).status_code == 201
     assert client.post(

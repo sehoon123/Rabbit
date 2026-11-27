@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { prepareProjectSubmission, projectIdFromCreation } from "../src/projectSubmission.js";
+import {
+  prepareProjectSubmission,
+  prepareSubmission,
+  projectIdFromCreation,
+} from "../src/projectSubmission.js";
 
 
 test("an unreadable committed response keeps the key for an unchanged retry", () => {
@@ -13,6 +17,15 @@ test("an unreadable committed response keeps the key for an unchanged retry", ()
 
   assert.strictEqual(retry, pending);
   assert.equal(retry.key, "submission-1");
+});
+
+
+test("an unchanged text action keeps its submission key after failure", () => {
+  const pending = prepareSubmission(null, { text: "evidence" }, () => "hint-key-1");
+  const retry = prepareSubmission(pending, { text: "evidence" }, () => "hint-key-2");
+
+  assert.strictEqual(retry, pending);
+  assert.equal(retry.key, "hint-key-1");
 });
 
 

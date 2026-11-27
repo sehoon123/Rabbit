@@ -15,9 +15,21 @@ export async function apiRequest(path, options = {}) {
   }
 
   const contentType = response.headers.get("content-type") || "";
-  const payload = contentType.includes("application/json")
-    ? await response.json().catch(() => null)
-    : await response.text().catch(() => "");
+  let payload;
+  if (contentType.includes("application/json")) {
+    try {
+      payload = await response.json();
+    } catch {
+      if (response.ok) {
+        const error = new Error("服务器响应不完整，请使用原提交重试");
+        error.status = response.status;
+        throw error;
+      }
+      payload = null;
+    }
+  } else {
+    payload = await response.text().catch(() => "");
+  }
 
   if (!response.ok) {
     const detail = payload?.detail ?? payload?.message ?? payload;

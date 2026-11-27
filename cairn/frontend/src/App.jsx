@@ -55,7 +55,7 @@ import {
   X,
 } from "lucide-react";
 import { apiRequest, downloadFromApi } from "./api";
-import { prepareProjectSubmission, projectIdFromCreation } from "./projectSubmission";
+import { prepareProjectSubmission, prepareSubmission, projectIdFromCreation } from "./projectSubmission";
 import { buildFactGraph, fitFactGraph } from "./graphModel";
 import NotificationBell from "./components/notifications/NotificationBell";
 import {
@@ -2221,9 +2221,13 @@ function ProjectWorkspace({ projectId, runAction, setToast, confirmAction }) {
           title="添加项目提示"
           label="提示内容"
           onClose={() => setModal(null)}
-          onSubmit={async (content) => {
+          onSubmit={async (content, submissionKey) => {
             await runAction("提示已添加", () =>
-              apiRequest(`/projects/${project.id}/hints`, { method: "POST", body: { content, creator: HUMAN_WORKER } }),
+              apiRequest(`/projects/${project.id}/hints`, {
+                method: "POST",
+                body: { content, creator: HUMAN_WORKER },
+                headers: { "Idempotency-Key": submissionKey },
+              }),
             );
             setModal(null);
             await load();
@@ -3350,11 +3354,13 @@ function TextActionModal({
 }) {
   const [text, setText] = useState(defaultValue);
   const [saving, setSaving] = useState(false);
+  const pendingSubmission = useRef(null);
   const submit = async (event) => {
     event.preventDefault();
+    pendingSubmission.current = prepareSubmission(pendingSubmission.current, { text });
     setSaving(true);
     try {
-      await onSubmit(text);
+      await onSubmit(text, pendingSubmission.current.key);
     } finally {
       setSaving(false);
     }

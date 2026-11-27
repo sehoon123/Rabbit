@@ -23,7 +23,7 @@
 - 종료된 Step의 worker attribution과 기존 screenshot bytes/hash, Finding projection을 보존한다.
 - 새 Project의 명시적 `strict_v1` 및 0 revision/generation 저장.
 
-최초 `POST /projects`에는 authenticated actor, RFC 8785 request hash, `Idempotency-Key`, 원래 201 response replay와 K/P/E response header를 domain row와 같은 transaction으로 연결했다. 아직 포함하지 않는 항목은 나머지 strict mutation의 receipt/revision, execution claim/fencing, Artifact upload, tool invocation과 새 endpoint다. 따라서 PR-02는 `in_progress`이며 Project 생성 경로 하나로 R-AC-04/05/33 전체를 충족했다고 보지 않는다.
+`POST /projects`에는 authenticated actor, RFC 8785 request hash, `Idempotency-Key`, 원래 201 response replay와 K/P/E response header를 domain row와 같은 transaction으로 연결했다. Operator Hint 생성도 Hint, scoped counter, `knowledge_revision`, `hint.created` event와 receipt를 한 transaction으로 commit한다. 아직 포함하지 않는 항목은 나머지 strict mutation의 receipt/revision, execution claim/fencing, Artifact upload, tool invocation과 새 endpoint다. 따라서 PR-02는 `in_progress`이며 두 경로만으로 R-AC-04/05/33 전체를 충족했다고 보지 않는다.
 
 ## strict 활성화 gate
 
@@ -31,7 +31,7 @@
 
 일관된 구현 순서는 다음과 같다.
 
-1. PR-02에서 operator와 최초 Project 생성의 actor, RFC 8785 hash, receipt와 revision 원자성을 구현한다. 최초 Project 생성 경로는 연결을 완료했다.
+1. PR-02에서 operator와 최초 Project 생성의 actor, RFC 8785 hash, receipt와 revision 원자성을 구현한다. Project 생성과 operator Hint 경로는 연결을 완료했다.
 2. execution-scoped Goal/Step/Finding/Decide mutation은 PR-05 identity가 연결될 때까지 fail closed 한다.
 3. PR-05에서 claim이 발급한 execution/epoch/generation을 공통 validator에 연결한 뒤 dispatcher 경로를 연다.
 
