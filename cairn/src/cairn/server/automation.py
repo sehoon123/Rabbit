@@ -21,17 +21,33 @@ from cairn.server.commands import (
     record_receipt,
 )
 from cairn.server.db import get_conn
-from cairn.server.models import DecideClaimRequest, HeartbeatRequest, ProjectDetail, ProjectMeta
+from cairn.server.models import (
+    DecideClaimRequest,
+    HeartbeatRequest,
+    PlanCommit,
+    PlanDeltaRequest,
+    PlanStepUpdate,
+    PlanSubGoalCreate,
+    PlanSubGoalDelete,
+    PlanTerminalLimitation,
+    ProjectDetail,
+    ProjectMeta,
+)
 from cairn.server.services import (
     build_project_detail,
     check_project_active,
     expire_decide_leases,
     get_decide_timeout,
+    next_goal_id,
+    next_step_id,
     project_meta_from_row,
+    utcnow,
 )
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
+_MAX_PLAN_BODY_BYTES = 1024 * 1024
+_CREATED_MAP_SAMPLE_LIMIT = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +61,13 @@ class DecisionCommandResult:
 class StoredDecisionSnapshot:
     content: bytes
     metadata: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class PlanCommitResult:
+    commit: PlanCommit
+    metadata: dict[str, Any]
+    replayed: bool
 
 
 def _now_and_expiry(timeout_seconds: int) -> tuple[str, str]:
@@ -878,3 +901,686 @@ def release_decision(
             created_at=now,
         )
         return DecisionCommandResult(project=project, metadata=metadata, replayed=False)
+
+
+def _decision_basis_from_execution(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        return {
+            "snapshot_sha256": row["input_snapshot_sha256"],
+            "knowledge_revision": int(row["input_knowledge_revision"]),
+            "planning_revision": int(row["input_planning_revision"]),
+            "event_seq": int(row["input_event_seq"]),
+        }
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(409, "Decision input is invalid") from exc
+
+
+def _created_map_metadata(created: dict[str, str]) -> dict[str, Any]:
+    return {
+        "total_count": len(created),
+        "sample": [
+            {"client_key": key, "id": created[key]}
+            for key in sorted(created)[:_CREATED_MAP_SAMPLE_LIMIT]
+        ],
+    }
+
+
+def _plan_event_payload(
+    *,
+    execution_id: str,
+    outcome: str,
+    result_kind: str,
+    basis: dict[str, Any],
+    created_steps: dict[str, str],
+    created_goals: dict[str, str],
+) -> dict[str, Any]:
+    return {
+        "execution_id": execution_id,
+        "outcome": outcome,
+        "result_kind": result_kind,
+        "input_basis": basis,
+        "created_steps": _created_map_metadata(created_steps),
+        "created_goals": _created_map_metadata(created_goals),
+    }
+
+
+def _parse_stored_snapshot(row: sqlite3.Row) -> ProjectDetail:
+    snapshot_json = row["input_snapshot_json"]
+    snapshot_sha256 = row["input_snapshot_sha256"]
+    if not isinstance(snapshot_json, str) or not isinstance(snapshot_sha256, str):
+        raise HTTPException(409, "Decision snapshot is unavailable")
+    content = snapshot_json.encode("utf-8")
+    if hashlib.sha256(content).hexdigest() != snapshot_sha256:
+        raise HTTPException(409, "Decision snapshot digest is invalid")
+    try:
+        snapshot = ProjectDetail.model_validate_json(content, strict=True)
+        if canonical_json_bytes(snapshot.model_dump(mode="json", by_alias=True)) != content:
+            raise HTTPException(409, "Decision snapshot bytes are not canonical")
+    except (ValidationError, rfc8785.CanonicalizationError) as exc:
+        raise HTTPException(409, "Decision snapshot is invalid") from exc
+    return snapshot
+
+
+def validate_plan_delta(snapshot: ProjectDetail, delta: PlanDeltaRequest) -> str:
+    """Validate all graph authority against the immutable Decision snapshot."""
+    facts = {fact.id for fact in snapshot.facts}
+    goals = {goal.id: goal for goal in snapshot.goals}
+    steps = {step.id: step for step in snapshot.steps}
+
+    for proposed in delta.steps:
+        missing = [fact_id for fact_id in proposed.from_ if fact_id not in facts]
+        if missing:
+            raise HTTPException(409, f"Step source Fact {missing[0]} is not in the Decision snapshot")
+        if proposed.goal_id is not None:
+            goal = goals.get(proposed.goal_id)
+            if goal is None or goal.status != "active":
+                raise HTTPException(409, f"Step target Goal {proposed.goal_id} is not active in the Decision snapshot")
+
+    for update in delta.step_updates:
+        step = steps.get(update.id)
+        if (
+            step is None
+            or step.to is not None
+            or step.concluded_at is not None
+            or step.abandoned
+            or step.worker is not None
+        ):
+            raise HTTPException(409, f"Step {update.id} is not snapshot-open and unclaimed")
+        if update.priority is not None and update.priority == step.priority:
+            raise HTTPException(409, f"Step {update.id} priority is unchanged")
+
+    deleted_goal_ids: set[str] = set()
+    for change in delta.sub_goals:
+        if isinstance(change, PlanSubGoalCreate):
+            parent = goals.get(change.parent_goal_id)
+            if parent is None or parent.status != "active":
+                raise HTTPException(409, f"Parent Goal {change.parent_goal_id} is not active in the Decision snapshot")
+        else:
+            goal = goals.get(change.id)
+            if goal is None or goal.status != "active" or goal.parent_goal_id is None:
+                raise HTTPException(409, f"Goal {change.id} is not an active snapshot sub-goal")
+            if any(candidate.parent_goal_id == change.id for candidate in snapshot.goals):
+                raise HTTPException(409, f"Goal {change.id} has a snapshot child")
+            if any(step.goal_id == change.id for step in snapshot.steps):
+                raise HTTPException(409, f"Goal {change.id} has a snapshot Step reference")
+            deleted_goal_ids.add(change.id)
+
+    for proposed in delta.steps:
+        if proposed.goal_id in deleted_goal_ids:
+            raise HTTPException(409, "A new Step cannot target a Goal deleted by the same delta")
+    for change in delta.sub_goals:
+        if isinstance(change, PlanSubGoalCreate) and change.parent_goal_id in deleted_goal_ids:
+            raise HTTPException(409, "A new sub-goal cannot target a Goal deleted by the same delta")
+
+    if delta.completion is not None:
+        goal = goals.get(delta.completion.goal_id)
+        if goal is None or goal.status != "active":
+            raise HTTPException(409, "Completion Goal is not active in the Decision snapshot")
+        missing = [fact_id for fact_id in delta.completion.from_ if fact_id not in facts]
+        if missing:
+            raise HTTPException(409, f"Completion Fact {missing[0]} is not in the Decision snapshot")
+        return "completion"
+
+    useful_steps = {
+        step.id
+        for step in snapshot.steps
+        if step.to is None and step.concluded_at is None and not step.abandoned
+    }
+    for update in delta.step_updates:
+        if update.action == "abandon":
+            useful_steps.discard(update.id)
+    useful_count = len(useful_steps) + len(delta.steps)
+
+    if delta.no_op is not None:
+        if delta.no_op.kind == "work_remains":
+            if useful_count == 0:
+                raise HTTPException(409, "work_remains requires an existing useful open Step")
+            return "work_remains"
+        return "terminal_limitation"
+
+    if useful_count == 0:
+        raise HTTPException(409, "Plan mutations must preserve or create a useful frontier")
+    return "mutations"
+
+
+def _load_apply_execution(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+    actor_id: str,
+) -> sqlite3.Row:
+    row = require_owned_decision(
+        conn,
+        project_id=project_id,
+        execution_id=execution_id,
+        project_epoch=project_epoch,
+        generation=generation,
+        owner_actor=actor_id,
+    )
+    _decision_basis_from_execution(row)
+    return row
+
+
+def _invalid_apply_receipt() -> HTTPException:
+    return HTTPException(409, "Decision apply receipt is invalid")
+
+
+def _validate_apply_replay(
+    conn: sqlite3.Connection,
+    *,
+    receipt: StoredReceipt,
+    project_id: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+    actor_id: str,
+    submission_key: str,
+    request_hash: str,
+    path: str,
+) -> tuple[PlanCommit, dict[str, Any]]:
+    if (
+        receipt.scope_key != f"project:{project_id}"
+        or receipt.project_id != project_id
+        or receipt.actor_id != actor_id
+        or receipt.submission_key != submission_key
+        or receipt.request_hash != request_hash
+        or receipt.method != "POST"
+        or receipt.path != path
+        or receipt.execution_id != execution_id
+        or receipt.status_code != 200
+        or not isinstance(receipt.response_meta, dict)
+    ):
+        raise _invalid_apply_receipt()
+    row = _load_apply_execution(
+        conn,
+        project_id=project_id,
+        execution_id=execution_id,
+        project_epoch=project_epoch,
+        generation=generation,
+        actor_id=actor_id,
+    )
+    metadata = receipt.response_meta
+    _parse_stored_snapshot(row)
+    try:
+        commit = PlanCommit.model_validate(receipt.response_body, strict=True)
+        basis = _decision_basis_from_execution(row)
+        immutable = _metadata_from_execution(row)
+        response_sha256 = hashlib.sha256(
+            canonical_json_bytes(commit.model_dump(mode="json", by_alias=True))
+        ).hexdigest()
+    except (ValidationError, TypeError, ValueError, rfc8785.CanonicalizationError) as exc:
+        raise _invalid_apply_receipt() from exc
+
+    outcome = row["outcome"]
+    event_type = "decision.incomplete" if outcome == "incomplete" else "decision.applied"
+    reason = event_type
+    if row["status"] != "succeeded" or row["reason"] != reason or row["finished_at"] != receipt.created_at:
+        raise _invalid_apply_receipt()
+    if commit.execution_id != execution_id or commit.outcome != outcome:
+        raise _invalid_apply_receipt()
+    if commit.project.id != project_id or commit.project.decide is not None:
+        raise _invalid_apply_receipt()
+    result_kind = metadata.get("result_kind")
+    if result_kind not in {"mutations", "completion", "work_remains", "terminal_limitation"}:
+        raise _invalid_apply_receipt()
+    if (outcome == "incomplete") != (result_kind == "terminal_limitation"):
+        raise _invalid_apply_receipt()
+    expected_planning_revision = basis["planning_revision"] + int(
+        result_kind in {"mutations", "completion"}
+    )
+    if (
+        commit.planning_revision != expected_planning_revision
+        or commit.knowledge_revision < basis["knowledge_revision"]
+        or (result_kind != "mutations" and (commit.created_steps or commit.created_goals))
+    ):
+        raise _invalid_apply_receipt()
+    if result_kind == "completion":
+        if commit.project.status == "completed":
+            if commit.project.project_epoch != project_epoch + 1:
+                raise _invalid_apply_receipt()
+        elif commit.project.status != "active" or commit.project.project_epoch != project_epoch:
+            raise _invalid_apply_receipt()
+    elif commit.project.status != "active" or commit.project.project_epoch != project_epoch:
+        raise _invalid_apply_receipt()
+
+    for key in (
+        "execution_id",
+        "project_epoch",
+        "generation",
+        "knowledge_revision",
+        "planning_revision",
+        "event_seq",
+        "snapshot_sha256",
+        "lease_expires_at",
+    ):
+        if metadata.get(key) != immutable[key]:
+            raise _invalid_apply_receipt()
+    expected_metadata = {
+        "command": "apply",
+        "outcome": outcome,
+        "event_type": event_type,
+        "input_basis": basis,
+        "created_steps": commit.created_steps,
+        "created_goals": commit.created_goals,
+        "result_knowledge_revision": commit.knowledge_revision,
+        "result_planning_revision": commit.planning_revision,
+        "result_event_seq": commit.event_seq,
+        "acknowledged_knowledge_revision": commit.acknowledged_knowledge_revision,
+        "acknowledged_decision_event_seq": commit.acknowledged_decision_event_seq,
+        "result_project": commit.project.model_dump(mode="json"),
+        "response_sha256": response_sha256,
+    }
+    if any(metadata.get(key) != value for key, value in expected_metadata.items()):
+        raise _invalid_apply_receipt()
+    if (
+        commit.acknowledged_knowledge_revision != basis["knowledge_revision"]
+        or commit.acknowledged_decision_event_seq != basis["event_seq"]
+    ):
+        raise _invalid_apply_receipt()
+
+    applied_events = conn.execute(
+        "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
+        "AND type IN ('decision.applied', 'decision.incomplete') ORDER BY event_seq",
+        (project_id, execution_id),
+    ).fetchall()
+    if len(applied_events) != 1:
+        raise _invalid_apply_receipt()
+    applied = applied_events[0]
+    if (
+        applied["type"] != event_type
+        or applied["event_seq"] != metadata.get("applied_event_seq")
+        or applied["actor_id"] != actor_id
+        or applied["created_at"] != receipt.created_at
+    ):
+        raise _invalid_apply_receipt()
+    try:
+        event_payload = json.loads(applied["payload_json"])
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise _invalid_apply_receipt() from exc
+    expected_payload = _plan_event_payload(
+        execution_id=execution_id,
+        outcome=outcome,
+        result_kind=result_kind,
+        basis=basis,
+        created_steps=commit.created_steps,
+        created_goals=commit.created_goals,
+    )
+    if event_payload != expected_payload:
+        raise _invalid_apply_receipt()
+
+    continuation = conn.execute(
+        "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
+        "AND type = 'decision.continue_required' ORDER BY event_seq",
+        (project_id, execution_id),
+    ).fetchall()
+    continue_event_seq = metadata.get("continue_event_seq")
+    expected_result_event_seq = continue_event_seq or metadata.get("applied_event_seq")
+    if commit.event_seq != expected_result_event_seq:
+        raise _invalid_apply_receipt()
+    if continue_event_seq is None:
+        if continuation:
+            raise _invalid_apply_receipt()
+    elif (
+        len(continuation) != 1
+        or continuation[0]["event_seq"] != continue_event_seq
+        or continuation[0]["actor_id"] != actor_id
+        or continuation[0]["created_at"] != receipt.created_at
+    ):
+        raise _invalid_apply_receipt()
+    else:
+        try:
+            continuation_payload = json.loads(continuation[0]["payload_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise _invalid_apply_receipt() from exc
+        if continuation_payload != {
+            "reason": "active_goals_without_frontier",
+            "completed_goal_id": metadata.get("completed_goal_id"),
+        }:
+            raise _invalid_apply_receipt()
+    return commit, metadata
+
+
+def apply_plan_delta(
+    *,
+    project_id: str,
+    execution_id: str,
+    body: PlanDeltaRequest,
+    project_epoch: int,
+    generation: int,
+    actor_id: str,
+    submission_key: str,
+) -> PlanCommitResult:
+    path = f"/projects/{project_id}/decisions/{execution_id}/apply"
+    body_value = body.model_dump(mode="json", by_alias=True)
+    try:
+        canonical_body = canonical_json_bytes(body_value)
+        if len(canonical_body) > _MAX_PLAN_BODY_BYTES:
+            raise HTTPException(413, "PlanDelta request exceeds 1 MiB")
+        request_hash = canonical_request_hash(
+            method="POST",
+            path=path,
+            body=body_value,
+            identity={
+                "execution_id": execution_id,
+                "project_epoch": project_epoch,
+                "generation": generation,
+                "snapshot_sha256": body.basis.snapshot_sha256,
+                "knowledge_revision": body.basis.knowledge_revision,
+                "event_seq": body.basis.event_seq,
+            },
+            expected_planning_revision=body.basis.planning_revision,
+            expected_project_epoch=project_epoch,
+        )
+    except rfc8785.CanonicalizationError as exc:
+        raise HTTPException(422, "Request cannot be canonicalized") from exc
+
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            receipt = load_receipt(
+                conn,
+                scope_key=f"project:{project_id}",
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+            )
+        except IdempotencyConflict as exc:
+            raise _idempotency_conflict(exc) from exc
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise _invalid_apply_receipt() from exc
+        if receipt is not None:
+            commit, metadata = _validate_apply_replay(
+                conn,
+                receipt=receipt,
+                project_id=project_id,
+                execution_id=execution_id,
+                project_epoch=project_epoch,
+                generation=generation,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                path=path,
+            )
+            return PlanCommitResult(commit=commit, metadata=metadata, replayed=True)
+
+        execution = _load_apply_execution(
+            conn,
+            project_id=project_id,
+            execution_id=execution_id,
+            project_epoch=project_epoch,
+            generation=generation,
+            actor_id=actor_id,
+        )
+        basis = _decision_basis_from_execution(execution)
+        if body.basis.model_dump(mode="json") != basis:
+            raise HTTPException(409, "PlanDelta basis does not match the stored Decision input")
+        snapshot = _parse_stored_snapshot(execution)
+        if snapshot.project.id != project_id or snapshot.project.project_epoch != project_epoch:
+            raise HTTPException(409, "Decision snapshot identity is invalid")
+        result_kind = validate_plan_delta(snapshot, body)
+
+        now = utcnow()
+        require_active_decision(
+            conn,
+            project_id=project_id,
+            execution_id=execution_id,
+            project_epoch=project_epoch,
+            generation=generation,
+            owner_actor=actor_id,
+            worker=execution["worker"],
+            now=now,
+        )
+        advances_planning = result_kind in {"mutations", "completion"}
+        project_cas = conn.execute(
+            "UPDATE projects SET planning_revision = planning_revision + ?, "
+            "acknowledged_knowledge_revision = ?, acknowledged_decision_event_seq = ? "
+            "WHERE id = ? AND protocol_mode = 'strict_v1' AND status = 'active' "
+            "AND project_epoch = ? AND planning_revision = ? AND decide_generation = ? "
+            "AND decide_worker = ?",
+            (
+                int(advances_planning),
+                basis["knowledge_revision"],
+                basis["event_seq"],
+                project_id,
+                project_epoch,
+                basis["planning_revision"],
+                generation,
+                execution["worker"],
+            ),
+        )
+        if project_cas.rowcount != 1:
+            raise HTTPException(409, "Decision planning basis is stale")
+
+        created_steps: dict[str, str] = {}
+        created_goals: dict[str, str] = {}
+        completed_goal_id: str | None = None
+        if result_kind == "mutations":
+            for proposed in body.steps:
+                step_id = next_step_id(conn, project_id)
+                created_steps[proposed.client_key] = step_id
+                conn.execute(
+                    "INSERT INTO steps "
+                    "(id, project_id, to_fact_id, description, goal_id, priority, creator, worker, "
+                    "last_heartbeat_at, created_at, concluded_at, abandoned) "
+                    "VALUES (?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0)",
+                    (
+                        step_id,
+                        project_id,
+                        proposed.description,
+                        proposed.goal_id,
+                        proposed.priority,
+                        execution["worker"],
+                        now,
+                    ),
+                )
+                conn.executemany(
+                    "INSERT INTO step_sources (step_id, project_id, fact_id) VALUES (?, ?, ?)",
+                    [(step_id, project_id, fact_id) for fact_id in proposed.from_],
+                )
+            for update in body.step_updates:
+                if update.priority is not None:
+                    changed = conn.execute(
+                        "UPDATE steps SET priority = ? WHERE id = ? AND project_id = ? "
+                        "AND to_fact_id IS NULL AND concluded_at IS NULL AND abandoned = 0 "
+                        "AND worker IS NULL",
+                        (update.priority, update.id, project_id),
+                    )
+                else:
+                    changed = conn.execute(
+                        "UPDATE steps SET abandoned = 1 WHERE id = ? AND project_id = ? "
+                        "AND to_fact_id IS NULL AND concluded_at IS NULL AND abandoned = 0 "
+                        "AND worker IS NULL",
+                        (update.id, project_id),
+                    )
+                if changed.rowcount != 1:
+                    raise HTTPException(409, f"Step {update.id} changed after the Decision snapshot")
+            for change in body.sub_goals:
+                if isinstance(change, PlanSubGoalCreate):
+                    goal_id = next_goal_id(conn, project_id)
+                    created_goals[change.client_key] = goal_id
+                    conn.execute(
+                        "INSERT INTO goals "
+                        "(id, project_id, description, parent_goal_id, status, priority, created_at, completed_at) "
+                        "VALUES (?, ?, ?, ?, 'active', ?, ?, NULL)",
+                        (
+                            goal_id,
+                            project_id,
+                            change.description,
+                            change.parent_goal_id,
+                            change.priority,
+                            now,
+                        ),
+                    )
+                else:
+                    deleted = conn.execute(
+                        "DELETE FROM goals WHERE id = ? AND project_id = ? AND status = 'active' "
+                        "AND parent_goal_id IS NOT NULL "
+                        "AND NOT EXISTS (SELECT 1 FROM goals child WHERE child.project_id = ? "
+                        "AND child.parent_goal_id = ?) "
+                        "AND NOT EXISTS (SELECT 1 FROM steps WHERE steps.project_id = ? "
+                        "AND steps.goal_id = ?)",
+                        (change.id, project_id, project_id, change.id, project_id, change.id),
+                    )
+                    if deleted.rowcount != 1:
+                        raise HTTPException(409, f"Goal {change.id} changed after the Decision snapshot")
+        elif result_kind == "completion":
+            assert body.completion is not None
+            completed_goal_id = body.completion.goal_id
+            completed = conn.execute(
+                "UPDATE goals SET status = 'completed', completed_at = ?, "
+                "completion_description = ?, completed_by = ? "
+                "WHERE id = ? AND project_id = ? AND status = 'active'",
+                (
+                    now,
+                    body.completion.description,
+                    execution["worker"],
+                    completed_goal_id,
+                    project_id,
+                ),
+            )
+            if completed.rowcount != 1:
+                raise HTTPException(409, "Completion Goal changed after the Decision snapshot")
+            conn.executemany(
+                "INSERT INTO goal_sources (goal_id, project_id, fact_id) VALUES (?, ?, ?)",
+                [(completed_goal_id, project_id, fact_id) for fact_id in body.completion.from_],
+            )
+            active_goal = conn.execute(
+                "SELECT 1 FROM goals WHERE project_id = ? AND status = 'active' LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if active_goal is None:
+                completed_project = conn.execute(
+                    "UPDATE projects SET status = 'completed', project_epoch = project_epoch + 1 "
+                    "WHERE id = ? AND status = 'active' AND project_epoch = ?",
+                    (project_id, project_epoch),
+                )
+                if completed_project.rowcount != 1:
+                    raise HTTPException(409, "Project status changed during completion")
+                conn.execute(
+                    "UPDATE steps SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",
+                    (project_id,),
+                )
+
+        outcome = "incomplete" if result_kind == "terminal_limitation" else "planned"
+        event_type = "decision.incomplete" if outcome == "incomplete" else "decision.applied"
+        terminal = conn.execute(
+            "UPDATE executions SET status = 'succeeded', outcome = ?, reason = ?, finished_at = ? "
+            "WHERE execution_id = ? AND project_id = ? AND kind = 'decide' "
+            "AND owner_actor = ? AND project_epoch = ? AND generation = ? "
+            "AND status IN ('claimed', 'running') AND revoked_at IS NULL",
+            (
+                outcome,
+                event_type,
+                now,
+                execution_id,
+                project_id,
+                actor_id,
+                project_epoch,
+                generation,
+            ),
+        )
+        display = conn.execute(
+            "UPDATE projects SET decide_worker = NULL, decide_trigger = NULL, "
+            "decide_started_at = NULL, decide_last_heartbeat_at = NULL "
+            "WHERE id = ? AND decide_generation = ? AND decide_worker = ?",
+            (project_id, generation, execution["worker"]),
+        )
+        if terminal.rowcount != 1 or display.rowcount != 1:
+            raise HTTPException(409, "Decision identity changed during apply")
+
+        applied_event_seq = _record_decision_event(
+            conn,
+            project_id=project_id,
+            event_type=event_type,
+            execution_id=execution_id,
+            actor_id=actor_id,
+            created_at=now,
+            payload=_plan_event_payload(
+                execution_id=execution_id,
+                outcome=outcome,
+                result_kind=result_kind,
+                basis=basis,
+                created_steps=created_steps,
+                created_goals=created_goals,
+            ),
+        )
+        continue_event_seq: int | None = None
+        if result_kind == "completion":
+            has_active_goal = conn.execute(
+                "SELECT 1 FROM goals WHERE project_id = ? AND status = 'active' LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            has_frontier = conn.execute(
+                "SELECT 1 FROM steps WHERE project_id = ? AND to_fact_id IS NULL "
+                "AND concluded_at IS NULL AND abandoned = 0 LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if has_active_goal is not None and has_frontier is None:
+                continue_event_seq = _record_decision_event(
+                    conn,
+                    project_id=project_id,
+                    event_type="decision.continue_required",
+                    execution_id=execution_id,
+                    actor_id=actor_id,
+                    created_at=now,
+                    payload={
+                        "reason": "active_goals_without_frontier",
+                        "completed_goal_id": completed_goal_id,
+                    },
+                )
+
+        project_row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        project = project_meta_from_row(project_row)
+        commit = PlanCommit(
+            execution_id=execution_id,
+            outcome=outcome,
+            project=project,
+            created_steps=created_steps,
+            created_goals=created_goals,
+            knowledge_revision=int(project_row["knowledge_revision"]),
+            planning_revision=int(project_row["planning_revision"]),
+            event_seq=int(project_row["event_seq"]),
+            acknowledged_knowledge_revision=int(project_row["acknowledged_knowledge_revision"]),
+            acknowledged_decision_event_seq=int(project_row["acknowledged_decision_event_seq"]),
+        )
+        metadata = {
+            **_metadata_from_execution(execution),
+            "command": "apply",
+            "outcome": outcome,
+            "event_type": event_type,
+            "result_kind": result_kind,
+            "input_basis": basis,
+            "applied_event_seq": applied_event_seq,
+            "continue_event_seq": continue_event_seq,
+            "completed_goal_id": completed_goal_id,
+            "created_steps": created_steps,
+            "created_goals": created_goals,
+            "result_knowledge_revision": commit.knowledge_revision,
+            "result_planning_revision": commit.planning_revision,
+            "result_event_seq": commit.event_seq,
+            "acknowledged_knowledge_revision": commit.acknowledged_knowledge_revision,
+            "acknowledged_decision_event_seq": commit.acknowledged_decision_event_seq,
+            "result_project": project.model_dump(mode="json"),
+            "response_sha256": hashlib.sha256(
+                canonical_json_bytes(commit.model_dump(mode="json", by_alias=True))
+            ).hexdigest(),
+        }
+        record_receipt(
+            conn,
+            scope_key=f"project:{project_id}",
+            project_id=project_id,
+            actor_id=actor_id,
+            submission_key=submission_key,
+            request_hash=request_hash,
+            method="POST",
+            path=path,
+            execution_id=execution_id,
+            status_code=200,
+            response_body=commit.model_dump(mode="json", by_alias=True),
+            response_meta=metadata,
+            created_at=now,
+        )
+        return PlanCommitResult(commit=commit, metadata=metadata, replayed=False)

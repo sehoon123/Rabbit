@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cairn.server.text_normalization import normalize_hint_content
 
@@ -147,6 +147,191 @@ class ProjectDetail(BaseModel):
     goals: list[Goal]
     findings: list[Finding]
     hints: list[Hint]
+
+
+class _StrictPlanModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class DecisionBasis(_StrictPlanModel):
+    snapshot_sha256: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    knowledge_revision: int = Field(ge=0, le=2**63 - 1)
+    planning_revision: int = Field(ge=0, le=2**63 - 1)
+    event_seq: int = Field(ge=0, le=2**63 - 1)
+
+
+class PlanStepCreate(_StrictPlanModel):
+    client_key: str = Field(min_length=1, max_length=256)
+    from_: list[str] = Field(alias="from", min_length=1, max_length=64)
+    description: str = Field(min_length=1, max_length=16 * 1024)
+    goal_id: str | None = Field(default=None, min_length=1, max_length=256)
+    priority: int = Field(default=0, ge=-(2**63), le=2**63 - 1)
+
+    @field_validator("client_key", "description", "goal_id")
+    @classmethod
+    def validate_text(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("from_")
+    @classmethod
+    def validate_sources(cls, value: list[str]) -> list[str]:
+        if any(not source.strip() or len(source) > 256 for source in value):
+            raise ValueError("source ids must be non-blank and at most 256 characters")
+        if len(value) != len(set(value)):
+            raise ValueError("source ids must not contain duplicates")
+        return value
+
+
+class PlanStepUpdate(_StrictPlanModel):
+    id: str = Field(min_length=1, max_length=256)
+    priority: int | None = Field(default=None, ge=-(2**63), le=2**63 - 1)
+    action: Literal["abandon"] | None = None
+
+    @model_validator(mode="after")
+    def validate_exact_action(self) -> "PlanStepUpdate":
+        if (self.priority is None) == (self.action is None):
+            raise ValueError("exactly one of priority or action=abandon is required")
+        return self
+
+
+class PlanSubGoalCreate(_StrictPlanModel):
+    action: Literal["create"]
+    client_key: str = Field(min_length=1, max_length=256)
+    description: str = Field(min_length=1, max_length=16 * 1024)
+    parent_goal_id: str = Field(min_length=1, max_length=256)
+    priority: int = Field(default=0, ge=-(2**63), le=2**63 - 1)
+
+    @field_validator("client_key", "description", "parent_goal_id")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+
+class PlanSubGoalDelete(_StrictPlanModel):
+    action: Literal["delete"]
+    id: str = Field(min_length=1, max_length=256)
+
+
+PlanSubGoalChange = Annotated[
+    PlanSubGoalCreate | PlanSubGoalDelete,
+    Field(discriminator="action"),
+]
+
+
+class PlanCompletion(_StrictPlanModel):
+    goal_id: str = Field(min_length=1, max_length=256)
+    from_: list[str] = Field(alias="from", min_length=1, max_length=64)
+    description: str = Field(min_length=1, max_length=16 * 1024)
+
+    @field_validator("goal_id", "description")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("from_")
+    @classmethod
+    def validate_sources(cls, value: list[str]) -> list[str]:
+        if any(not source.strip() or len(source) > 256 for source in value):
+            raise ValueError("source ids must be non-blank and at most 256 characters")
+        if len(value) != len(set(value)):
+            raise ValueError("source ids must not contain duplicates")
+        return value
+
+
+class PlanWorkRemains(_StrictPlanModel):
+    kind: Literal["work_remains"]
+
+
+class PlanTerminalLimitation(_StrictPlanModel):
+    kind: Literal["terminal_limitation"]
+    code: str = Field(min_length=1, max_length=256)
+    description: str = Field(min_length=1, max_length=16 * 1024)
+
+    @field_validator("code", "description")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+
+PlanNoOp = Annotated[
+    PlanWorkRemains | PlanTerminalLimitation,
+    Field(discriminator="kind"),
+]
+
+
+class PlanDeltaRequest(_StrictPlanModel):
+    basis: DecisionBasis
+    steps: list[PlanStepCreate] = Field(default_factory=list, max_length=64)
+    step_updates: list[PlanStepUpdate] = Field(default_factory=list, max_length=64)
+    sub_goals: list[PlanSubGoalChange] = Field(default_factory=list, max_length=64)
+    completion: PlanCompletion | None = None
+    no_op: PlanNoOp | None = None
+
+    @model_validator(mode="after")
+    def validate_result_shape(self) -> "PlanDeltaRequest":
+        mutation_count = len(self.steps) + len(self.step_updates) + len(self.sub_goals)
+        operation_count = mutation_count + int(self.completion is not None) + int(self.no_op is not None)
+        if operation_count > 64:
+            raise ValueError("plan delta exceeds 64 operations")
+        if sum((mutation_count > 0, self.completion is not None, self.no_op is not None)) != 1:
+            raise ValueError("exactly one of mutations, completion, or no_op is required")
+        client_keys = [step.client_key for step in self.steps] + [
+            change.client_key for change in self.sub_goals if isinstance(change, PlanSubGoalCreate)
+        ]
+        if len(client_keys) != len(set(client_keys)):
+            raise ValueError("client keys must not contain duplicates")
+        step_targets = [update.id for update in self.step_updates]
+        goal_targets = [
+            change.id for change in self.sub_goals if isinstance(change, PlanSubGoalDelete)
+        ]
+        if len(step_targets) != len(set(step_targets)) or len(goal_targets) != len(set(goal_targets)):
+            raise ValueError("mutation targets must not contain duplicates")
+        return self
+
+
+class PlanCommit(_StrictPlanModel):
+    execution_id: str = Field(min_length=1, max_length=256)
+    outcome: Literal["planned", "incomplete"]
+    project: ProjectMeta
+    created_steps: dict[str, str]
+    created_goals: dict[str, str]
+    knowledge_revision: int = Field(ge=0, le=2**63 - 1)
+    planning_revision: int = Field(ge=0, le=2**63 - 1)
+    event_seq: int = Field(ge=0, le=2**63 - 1)
+    acknowledged_knowledge_revision: int = Field(ge=0, le=2**63 - 1)
+    acknowledged_decision_event_seq: int = Field(ge=0, le=2**63 - 1)
+
+    @field_validator("project", mode="before")
+    @classmethod
+    def validate_project_shape(cls, value: object) -> object:
+        if isinstance(value, dict) and set(value) != set(ProjectMeta.model_fields):
+            raise ValueError("project must have exactly the ProjectMeta fields")
+        return value
+
+    @field_validator("created_steps", "created_goals")
+    @classmethod
+    def validate_created_maps(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 64:
+            raise ValueError("created map exceeds 64 entries")
+        if any(
+            not key.strip()
+            or not identifier.strip()
+            or len(key) > 256
+            or len(identifier) > 256
+            for key, identifier in value.items()
+        ):
+            raise ValueError("created map keys and ids must be non-blank and at most 256 characters")
+        if len(value.values()) != len(set(value.values())):
+            raise ValueError("created ids must not contain duplicates")
+        return value
 
 
 # ── Backward-compat: expose intents as steps ───────────────────────────

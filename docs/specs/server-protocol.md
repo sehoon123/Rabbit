@@ -145,13 +145,16 @@ Rabbit 支持项目级 decide lease，用来表示“某个 Worker 正在对整�
 - `POST /projects/{project_id}/decisions/claim`
 - `GET /projects/{project_id}/decisions/{execution_id}/snapshot`
 - `POST /projects/{project_id}/decisions/{execution_id}/heartbeat`
+- `POST /projects/{project_id}/decisions/{execution_id}/apply`
 - `POST /projects/{project_id}/decisions/{execution_id}/release`
 
 这些接口只接受 internal host 身份。所有 POST 都要求 `Idempotency-Key`；snapshot、heartbeat 和 release 要求 `X-Rabbit-Execution-Id`、`X-Rabbit-Project-Epoch` 和 `X-Rabbit-Generation`。claim/heartbeat/release 响应提供完整 execution/epoch/generation/lease、输入 K/P/E、snapshot SHA-256 和 receipt replay header。snapshot GET 不要求 lease header，返回 claim 时持久化的原始 UTF-8 JSON bytes，绝不从当前图重建。
 
-claim 在一个写事务中建立 `kind=decide` execution、不可变 RFC 8785 `ProjectDetail` snapshot、display lease、`decision.claimed` event 和 receipt。同 actor/key/body replay 返回原始 body、身份和输入 revision，即使当前图或 execution 状态已经变化。Heartbeat 和 release 以 execution tuple 而不是 worker 字符串为权威。
+claim 在一个写事务中建立 `kind=decide` execution、不可变 RFC 8785 `ProjectDetail` snapshot、display lease、`decision.claimed` event 和 receipt。同 actor/key/body replay 返回原始 body、身份和输入 revision，即使当前图或 execution 状态已经变化。Heartbeat、apply 和 release 以 execution tuple 而不是 worker 字符串为权威。
 
-旧 `/decide/*` 和 `/reason/*` 是兼容 display lease，不是自动化 PlanDelta 路径；它们仍可用，但不能与 active automated Decision 重叠。本 Unit 尚未提供 PlanDelta apply。
+Apply 接受 strict `PlanDeltaRequest`：总操作最多 64，单项 source 最多 64，ID/client key 最多 256 字符，description 最多 16 KiB，canonical body 最多 1 MiB；mutations、completion、typed no-op 三种逻辑结果必须且只能选择一个。所有引用都以 stored snapshot 为准。Apply 在一个 `BEGIN IMMEDIATE` 中以 input P/epoch/owner/generation/display/unexpired lease 做 CAS，直接应用全部 graph mutation、只增加一次 P（typed no-op 不增加），记录 bounded terminal event，acknowledge stored input K/E，terminalize execution 并保存 `PlanCommit` receipt。Current K/E 的并发增长不会拒绝 apply，且不会被越过 acknowledge。Typed `terminal_limitation` 返回 `succeeded/incomplete`、不增加 P，并代表已审阅 stored input；Dispatcher Unit C 必须 backoff，不能从同一 basis 自旋。Completion 后若仍有 active Goal 且无 frontier，会另记 scheduling-relevant `decision.continue_required`。
+
+旧 `/decide/*` 和 `/reason/*` 是兼容 display lease，不是自动化 PlanDelta 路径；它们仍可用，但不能与 active automated Decision 重叠。Dispatcher 尚未切换到新 apply 路径。
 
 保留的 Step/intent/Goal/完成/reopen 写接口在语义状态变化时，于原事务内只增加一次 planning revision 并写一条有界 planning event；无变化 PATCH 不增加 revision。可变 ID 审计元数据保留精确总数和排序后的前 32 个 ID，graph relation 仍保存命令请求的全部 source。Reopen 因创建 Fact 还增加一次 knowledge revision。Event authority 来自已认证 actor，request 中的 `creator`/`worker` 仍只是显示字段。Project list 额外返回 current K/P/E、acknowledged K/E、decide generation 和服务端计算的 `decision_event_pending`；不存在 acknowledged P 字段。Relevant event 仅为 `step.finished`、`decision.released`、`decision.expired`、`decision.continue_required`；不得把原始 E 不等式当作调度条件。
 

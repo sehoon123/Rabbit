@@ -7,12 +7,20 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 
 from cairn.server.automation import (
     DecisionCommandResult,
+    PlanCommitResult,
+    apply_plan_delta,
     claim_decision,
     get_decision_snapshot,
     heartbeat_decision,
     release_decision,
 )
-from cairn.server.models import DecideClaimRequest, HeartbeatRequest, ProjectMeta
+from cairn.server.models import (
+    DecideClaimRequest,
+    HeartbeatRequest,
+    PlanCommit,
+    PlanDeltaRequest,
+    ProjectMeta,
+)
 
 router = APIRouter(tags=["automation"])
 
@@ -25,6 +33,19 @@ def _require_internal_actor(request: Request) -> str:
 
 
 def _set_command_headers(response: Response, result: DecisionCommandResult) -> None:
+    metadata = result.metadata
+    response.headers["X-Rabbit-Execution-Id"] = str(metadata["execution_id"])
+    response.headers["X-Rabbit-Project-Epoch"] = str(metadata["project_epoch"])
+    response.headers["X-Rabbit-Generation"] = str(metadata["generation"])
+    response.headers["X-Rabbit-Lease-Expires-At"] = str(metadata["lease_expires_at"])
+    response.headers["X-Rabbit-Knowledge-Revision"] = str(metadata["knowledge_revision"])
+    response.headers["X-Rabbit-Planning-Revision"] = str(metadata["planning_revision"])
+    response.headers["X-Rabbit-Event-Seq"] = str(metadata["event_seq"])
+    response.headers["X-Rabbit-Snapshot-SHA256"] = str(metadata["snapshot_sha256"])
+    response.headers["X-Rabbit-Receipt-Replayed"] = str(result.replayed).lower()
+
+
+def _set_apply_headers(response: Response, result: PlanCommitResult) -> None:
     metadata = result.metadata
     response.headers["X-Rabbit-Execution-Id"] = str(metadata["execution_id"])
     response.headers["X-Rabbit-Project-Epoch"] = str(metadata["project_epoch"])
@@ -125,6 +146,37 @@ def heartbeat(
     )
     _set_command_headers(response, result)
     return result.project
+
+
+@router.post(
+    "/projects/{project_id}/decisions/{execution_id}/apply",
+    response_model=PlanCommit,
+)
+def apply(
+    project_id: str,
+    execution_id: UUID,
+    body: PlanDeltaRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    header_execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**63 - 1)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**63 - 1)],
+):
+    execution = _require_matching_execution(execution_id, header_execution_id)
+    result = apply_plan_delta(
+        project_id=project_id,
+        execution_id=execution,
+        body=body,
+        project_epoch=project_epoch,
+        generation=generation,
+        actor_id=_require_internal_actor(request),
+        submission_key=submission_key,
+    )
+    _set_apply_headers(response, result)
+    return result.commit
 
 
 @router.post(
