@@ -5,6 +5,7 @@ import logging
 import shutil
 import subprocess
 import time
+import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ import requests
 
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
 from cairn.dispatcher.models import DecideCheckpoint, RunningTask
-from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
+from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.local_backend import LocalBackend
@@ -303,8 +304,27 @@ class DispatcherLoop:
         if project.project.decide is not None:
             return False
 
-        # Unclaimed steps → Execute
+        # A committed claim can make the server projection look claimed before
+        # the dispatcher has recovered its response. Recover that exact key first.
         running_step_ids = self._project_running_execute_steps(summary.id)
+        store = getattr(self, "step_recovery", None)
+        if store is not None:
+            pending_steps = [
+                step for step in project.steps
+                if step.id not in running_step_ids
+                and step.to is None
+                and step.concluded_at is None
+                and not step.abandoned
+                and (record := store.for_step(project, step)) is not None
+                and record.get("status") == "claim_pending"
+                and store.eligible(record)
+            ]
+            if pending_steps:
+                pending_steps.sort(key=lambda s: (-s.priority, s.created_at))
+                export_yaml = self.client.export_project(summary.id)
+                return self._dispatch_execute(project, export_yaml, pending_steps[0])
+
+        # Unclaimed steps → Execute
         unclaimed_steps = [
             s for s in project.steps
             if s.to is None and s.worker is None
@@ -424,48 +444,138 @@ class DispatcherLoop:
     def _dispatch_execute(self, project: ProjectDetail, export_yaml: str, step: Step) -> bool:
         store = getattr(self, "step_recovery", None)
         record = store.for_step(project, step) if store else None
-        if store and not self._step_ready(project.project.id, step.id):
+        if store and not self._step_ready(project.project.id, step.id, project=project, step=step):
             return False
         preferred = record.get("worker") if record else None
         selection = self._select_worker(project.project.id, "execute", preferred_worker=preferred)
         worker = selection.worker
         if worker is None:
             return False
-        if record and record.get("worker_identity") != worker_identity(worker):
+        current_worker_identity = worker_identity(worker)
+        if record and record.get("worker_identity") != current_worker_identity:
             record.update(status="needs_attention", reason="worker_identity_changed")
             store.save(record)
             LOG.error("步骤恢复需要检查：原工人配置已改变 项目=%s 步骤=%s", project.project.id, step.id)
             return False
+
+        if record is None or record.get("status") != "claim_pending":
+            previous_status = record.get("status") if record else None
+            record = {
+                **(record or {}),
+                "project_id": project.project.id,
+                "step_id": step.id,
+                "status": "claim_pending",
+                "resume_status": previous_status,
+                "instance": [project.project.created_at, step.created_at],
+                "worker": worker.name,
+                "worker_identity": current_worker_identity,
+                "submission_key": uuid.uuid4().hex,
+                "release_key": uuid.uuid4().hex,
+                "claim_attempts": 0,
+                "session": (record or {}).get("session"),
+                "graph_yaml": (record or {}).get("graph_yaml", export_yaml),
+                "summary_attempts": (record or {}).get("summary_attempts", 0),
+                "commit_attempts": (record or {}).get("commit_attempts", 0),
+                "created_at": (record or {}).get("created_at", time.time()),
+                "retry_after": 0,
+            }
+            if store:
+                store.save(record)  # Claim authority and key are durable before HTTP send.
+
+        record.update(
+            claim_attempts=record.get("claim_attempts", 0) + 1,
+            last_claim_attempt=time.time(),
+            retry_after=0,
+        )
+        if store:
+            store.save(record)
         self._clear_log_state(f"project:{project.project.id}:worker:execute")
-        claim = self.client.claim_step(project.project.id, step.id, worker.name)
-        if claim.status_code in (403, 409):
-            return False
+        claim = self.client.claim_step(
+            project.project.id,
+            step.id,
+            worker.name,
+            record["submission_key"],
+        )
         if not claim.ok:
+            record.update(
+                status="claim_pending",
+                reason="claim_outcome_uncertain" if claim.status_code == 0 or claim.uncertain else "claim_not_recovered",
+                last_claim_status=claim.status_code,
+            )
+            if store:
+                store.save(record)
             return False
         try:
             identity = ExecuteIdentity.from_headers(claim.headers)
         except ValueError:
+            record.update(status="claim_pending", reason="claim_identity_unreadable")
+            if store:
+                store.save(record)
             LOG.error(
-                "执行 claim 缺少有效身份 项目=%s 步骤=%s",
+                "执行 claim 缺少有效身份；保留原 key 重试 项目=%s 步骤=%s",
                 project.project.id,
                 step.id,
             )
             return False
-        if record and not store.ready(record, identity):
-            record.update(status="needs_attention", reason="execution_identity_changed")
-            store.save(record)
-            LOG.error("步骤恢复需要检查：执行身份已改变 项目=%s 步骤=%s", project.project.id, step.id)
+
+        original_identity = (
+            record.get("execution_id"),
+            record.get("project_epoch"),
+            record.get("generation"),
+        )
+        acquired_identity = (
+            identity.execution_id,
+            identity.project_epoch,
+            identity.generation,
+        )
+        release_key = record["release_key"]
+        if original_identity[0] is not None and original_identity != acquired_identity:
+            release = self._best_effort_release(
+                project.project.id, step.id, worker.name, identity, release_key,
+            )
+            record.update(
+                status="needs_attention",
+                reason="execution_identity_changed",
+                acquired_execution_identity={
+                    "execution_id": identity.execution_id,
+                    "project_epoch": identity.project_epoch,
+                    "generation": identity.generation,
+                },
+                release_outcome={"status_code": release.status_code, "uncertain": release.uncertain},
+            )
+            if store:
+                store.save(record)
+            LOG.error("步骤恢复需要检查：新执行已精确释放 项目=%s 步骤=%s", project.project.id, step.id)
             return False
+
+        record.update(
+            status=record.get("resume_status") or "running",
+            execution_id=identity.execution_id,
+            project_epoch=identity.project_epoch,
+            generation=identity.generation,
+            lease_expires_at=identity.lease_expires_at,
+        )
+        if store:
+            store.save(record)  # Bind the accepted identity before task submission.
         try:
             future = self.executor.submit(
                 run_execute_task, self.config, self.client, self.container_manager,
-                project, export_yaml, step, worker, identity,
+                project, export_yaml, step, worker, identity, release_key,
                 cancellation := TaskCancellation(),
                 **({"recovery_store": store} if store else {}),
             )
         except Exception:
             LOG.exception("提交执行任务失败 项目=%s 步骤=%s", project.project.id, step.id)
-            self._best_effort_release(project.project.id, step.id, worker.name)
+            release = self._best_effort_release(
+                project.project.id, step.id, worker.name, identity, release_key,
+            )
+            record.update(
+                status="needs_attention",
+                reason="executor_submit_failed",
+                release_outcome={"status_code": release.status_code, "uncertain": release.uncertain},
+            )
+            if store:
+                store.save(record)
             return False
         self.futures[future] = RunningTask(
             project.project.id,
@@ -473,6 +583,7 @@ class DispatcherLoop:
             worker.name,
             cancellation,
             execution_identity=identity,
+            release_key=release_key,
             step_id=step.id,
             intent_id=step.id,
         )
@@ -712,10 +823,20 @@ class DispatcherLoop:
 
     # ── Release helpers ────────────────────────────────────────────────
 
-    def _best_effort_release(self, project_id: str, step_id: str, worker_name: str) -> None:
-        response = self.client.release_step(project_id, step_id, worker_name)
+    def _best_effort_release(
+        self,
+        project_id: str,
+        step_id: str,
+        worker_name: str,
+        identity: ExecuteIdentity,
+        release_key: str,
+    ) -> ApiResult:
+        response = self.client.release_step(
+            project_id, step_id, worker_name, identity, release_key,
+        )
         if not response.ok and response.status_code not in (403, 409):
             LOG.warning("释放失败 项目=%s 步骤=%s 工人=%s 状态=%s", project_id, step_id, worker_name, response.status_code)
+        return response
 
     def _best_effort_release_decide(self, project_id: str, worker_name: str) -> None:
         response = self.client.release_decide(project_id, worker_name)

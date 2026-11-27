@@ -17,10 +17,12 @@ from cairn.dispatcher.models import DecideCheckpoint, RunningTask
 from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.server import db
 from cairn.server.app import app
 from cairn.server.models import ProjectDetail, ProjectSummary, Settings
+from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
 
 
@@ -54,11 +56,13 @@ class InProcessClient:
 
     # ── Steps ──────────────────────────────────────────────────────────
 
-    def claim_step(self, project_id: str, step_id: str, worker: str) -> ApiResult:
+    def claim_step(
+        self, project_id: str, step_id: str, worker: str, idempotency_key: str,
+    ) -> ApiResult:
         return self._post(
             f"/projects/{project_id}/steps/{step_id}/claim",
             {"worker": worker},
-            headers={"Idempotency-Key": uuid.uuid4().hex},
+            headers={"Idempotency-Key": idempotency_key},
         )
 
     def step_heartbeat(
@@ -76,8 +80,19 @@ class InProcessClient:
 
     heartbeat = step_heartbeat  # backward compat
 
-    def release_step(self, project_id: str, step_id: str, worker: str) -> ApiResult:
-        return self._post(f"/projects/{project_id}/steps/{step_id}/release", {"worker": worker})
+    def release_step(
+        self,
+        project_id: str,
+        step_id: str,
+        worker: str,
+        identity: ExecuteIdentity,
+        idempotency_key: str,
+    ) -> ApiResult:
+        return self._post(
+            f"/projects/{project_id}/steps/{step_id}/release",
+            {"worker": worker},
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
+        )
 
     release = release_step
 
@@ -437,7 +452,7 @@ def test_mock_scheduler_runs_decide_execute_decide_complete_chain(http_client: T
     seed = client.create_step(project_id, ["origin"], "seed step", "seed-worker", goal_id=goal_id)
     assert seed.ok
     sid = seed.data["id"] if seed.data else "s001"
-    claim = client.claim_step(project_id, sid, "seed-worker")
+    claim = client.claim_step(project_id, sid, "seed-worker", "seed-claim")
     assert claim.ok
     ExecuteIdentity.from_headers(claim.headers)
     client.conclude_step(project_id, sid, "seed-worker", "seed fact")
@@ -615,3 +630,259 @@ def test_unhealthy_worker_fails_over_to_healthy_worker(http_client: TestClient) 
 
     assert project.project.status == "completed"
     assert project.goals[0].completed_by == "good"
+
+
+class CaptureExecutor:
+    def __init__(self, *, fail: bool = False):
+        self.fail = fail
+        self.calls: list[tuple[tuple, dict]] = []
+
+    def submit(self, *args, **kwargs):
+        if self.fail:
+            raise RuntimeError("injected submit failure")
+        self.calls.append((args, kwargs))
+        return Future()
+
+
+class UncertainClaimClient:
+    def __init__(self, delegate: InProcessClient, mode: str):
+        self.delegate = delegate
+        self.mode = mode
+        self.claim_keys: list[str] = []
+        self.first = True
+
+    def __getattr__(self, name):
+        return getattr(self.delegate, name)
+
+    def claim_step(self, project_id: str, step_id: str, worker: str, key: str) -> ApiResult:
+        self.claim_keys.append(key)
+        committed = self.delegate.claim_step(project_id, step_id, worker, key)
+        if self.first:
+            self.first = False
+            if self.mode == "stripped":
+                return ApiResult(committed.status_code, committed.data, committed.text, headers={})
+            return ApiResult(committed.status_code, None, "{broken", committed.headers, uncertain=True)
+        return committed
+
+
+def _seed_open_execute_step(client: InProcessClient, http: TestClient) -> tuple[str, str]:
+    project_id = _create_project(http)
+    created = client.create_step(project_id, ["origin"], "execute me", "decider")
+    assert created.ok
+    assert isinstance(created.data, dict)
+    return project_id, created.data["id"]
+
+
+def _prepare_execute_loop(client, recovery_root) -> DispatcherLoop:
+    loop = _loop(
+        _config(
+            decide=_phase("complete", all_outcomes=_DECIDE_OUTCOMES),
+            execute=_phase("fact", all_outcomes=_EXECUTE_OUTCOMES),
+        ),
+        client,
+        LocalContainerManager(),
+    )
+    loop.executor.shutdown(wait=True)
+    loop.executor = CaptureExecutor()
+    loop.step_recovery = StepRecoveryStore(recovery_root)
+    return loop
+
+
+@pytest.mark.parametrize("mode", ["stripped", "malformed_json"])
+def test_scheduler_recovers_committed_claim_with_same_durable_key_after_restart(
+    http_client: TestClient, tmp_path, mode: str,
+) -> None:
+    delegate = InProcessClient(http_client)
+    client = UncertainClaimClient(delegate, mode)
+    project_id, _step_id = _seed_open_execute_step(delegate, http_client)
+    root = tmp_path / "recovery"
+    loop = _prepare_execute_loop(client, root)
+    summaries = client.list_projects()
+    loop._initialize_decide_checkpoints(summaries)
+
+    assert loop._try_dispatch_project(summaries[0]) is False
+    pending = loop.step_recovery.load(project_id, _step_id)
+    assert pending is not None and pending["status"] == "claim_pending"
+    first_key = pending["submission_key"]
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id = ? AND step_id = ?",
+            (project_id, _step_id),
+        ).fetchone()[0] == 1
+
+    # A fresh dispatcher store instance must recover the server receipt even
+    # though the normal unclaimed-worker filter no longer matches this Step.
+    loop.step_recovery = StepRecoveryStore(root)
+    summaries = client.list_projects()
+    assert summaries[0].working_step_count == 1
+    assert loop._try_dispatch_project(summaries[0]) is True
+
+    assert client.claim_keys == [first_key, first_key]
+    assert len(loop.executor.calls) == 1
+    recovered = loop.step_recovery.load(project_id, _step_id)
+    assert recovered is not None and recovered["status"] == "running"
+    assert recovered["submission_key"] == first_key
+    with db.get_conn() as conn:
+        executions = conn.execute(
+            "SELECT execution_id, status FROM executions WHERE project_id = ? AND step_id = ?",
+            (project_id, _step_id),
+        ).fetchall()
+    assert len(executions) == 1
+    assert executions[0]["execution_id"] == recovered["execution_id"]
+
+
+def test_executor_submit_failure_exact_releases_and_quarantines_execution(
+    http_client: TestClient, tmp_path,
+) -> None:
+    client = InProcessClient(http_client)
+    project_id, step_id = _seed_open_execute_step(client, http_client)
+    loop = _prepare_execute_loop(client, tmp_path / "recovery")
+    loop.executor = CaptureExecutor(fail=True)
+    summaries = client.list_projects()
+    loop._initialize_decide_checkpoints(summaries)
+
+    assert loop._try_dispatch_project(summaries[0]) is False
+
+    record = loop.step_recovery.load(project_id, step_id)
+    assert record is not None
+    assert record["status"] == "needs_attention"
+    assert record["reason"] == "executor_submit_failed"
+    assert record["release_outcome"]["status_code"] == 200
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status, revoked_at, finished_at, cleanup_confirmed FROM executions "
+            "WHERE execution_id = ?",
+            (record["execution_id"],),
+        ).fetchone()
+        step = conn.execute(
+            "SELECT generation, active_execution_id, worker, reconciliation_required "
+            "FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert execution["status"] == "cancelled"
+    assert execution["revoked_at"] and execution["finished_at"]
+    assert execution["cleanup_confirmed"] == 0
+    assert tuple(step) == (2, None, None, 1)
+
+
+def test_scheduler_recovery_mismatch_releases_new_claim_and_preserves_checkpoint_identity(
+    http_client: TestClient, tmp_path,
+) -> None:
+    client = InProcessClient(http_client)
+    project_id, step_id = _seed_open_execute_step(client, http_client)
+    loop = _prepare_execute_loop(client, tmp_path / "recovery")
+    project = client.get_project(project_id)
+    step = next(item for item in project.steps if item.id == step_id)
+    original_execution_id = "00000000-0000-4000-8000-000000000077"
+    loop.step_recovery.save(
+        {
+            "project_id": project_id,
+            "step_id": step_id,
+            "status": "commit_pending",
+            "instance": [project.project.created_at, step.created_at],
+            "execution_id": original_execution_id,
+            "project_epoch": 0,
+            "generation": 7,
+            "worker": "mock-worker",
+            "worker_identity": worker_identity(loop.config.workers[0]),
+            "payload": {"description": "old result"},
+            "graph_yaml": "old graph",
+            "summary_attempts": 0,
+            "commit_attempts": 1,
+            "created_at": 1.0,
+            "retry_after": 0,
+        }
+    )
+    summaries = client.list_projects()
+    loop._initialize_decide_checkpoints(summaries)
+
+    assert loop._try_dispatch_project(summaries[0]) is False
+
+    record = loop.step_recovery.load(project_id, step_id)
+    assert record is not None
+    assert record["status"] == "needs_attention"
+    assert record["execution_id"] == original_execution_id
+    assert record["reason"] == "execution_identity_changed"
+    assert record["release_outcome"]["status_code"] == 200
+    acquired_id = record["acquired_execution_identity"]["execution_id"]
+    with db.get_conn() as conn:
+        acquired = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?", (acquired_id,)
+        ).fetchone()
+        step_row = conn.execute(
+            "SELECT active_execution_id, reconciliation_required FROM steps "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert acquired["status"] == "cancelled"
+    assert tuple(step_row) == (None, 1)
+
+
+def test_task_recovery_mismatch_exact_releases_before_environment_action(
+    http_client: TestClient, tmp_path,
+) -> None:
+    from cairn.dispatcher.tasks.execute import run_execute_task
+
+    client = InProcessClient(http_client)
+    project_id, step_id = _seed_open_execute_step(client, http_client)
+    config = _config(
+        decide=_phase("complete", all_outcomes=_DECIDE_OUTCOMES),
+        execute=_phase("fact", all_outcomes=_EXECUTE_OUTCOMES),
+    )
+    project = client.get_project(project_id)
+    step = next(item for item in project.steps if item.id == step_id)
+    claim = client.claim_step(project_id, step_id, "mock-worker", "task-mismatch-claim")
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    store = StepRecoveryStore(tmp_path / "recovery")
+    original_execution_id = "00000000-0000-4000-8000-000000000088"
+    store.save(
+        {
+            "project_id": project_id,
+            "step_id": step_id,
+            "status": "commit_pending",
+            "instance": [project.project.created_at, step.created_at],
+            "execution_id": original_execution_id,
+            "project_epoch": 0,
+            "generation": 8,
+            "worker": "mock-worker",
+            "worker_identity": worker_identity(config.workers[0]),
+            "payload": {"description": "old result"},
+            "graph_yaml": "old graph",
+            "summary_attempts": 0,
+            "commit_attempts": 1,
+            "created_at": 1.0,
+            "retry_after": 0,
+        }
+    )
+
+    outcome = run_execute_task(
+        config,
+        client,
+        LocalContainerManager(),
+        project,
+        "new graph",
+        step,
+        config.workers[0],
+        identity,
+        "task-mismatch-release",
+        TaskCancellation(),
+        recovery_store=store,
+    )
+
+    assert outcome == "needs_attention"
+    record = store.load(project_id, step_id)
+    assert record is not None
+    assert record["execution_id"] == original_execution_id
+    assert record["reason"] == "task_execution_identity_changed"
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?",
+            (identity.execution_id,),
+        ).fetchone()
+        step_row = conn.execute(
+            "SELECT active_execution_id, reconciliation_required FROM steps "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert execution["status"] == "cancelled"
+    assert tuple(step_row) == (None, 1)

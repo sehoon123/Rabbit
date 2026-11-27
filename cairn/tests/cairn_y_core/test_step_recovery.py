@@ -15,6 +15,37 @@ def _identity(execution_id: str, generation: int) -> ExecuteIdentity:
     )
 
 
+def test_claim_pending_round_trips_without_execution_identity(tmp_path) -> None:
+    root = tmp_path / "recovery"
+    first = StepRecoveryStore(root)
+    first.save(
+        {
+            "project_id": "proj_001",
+            "step_id": "s001",
+            "status": "claim_pending",
+            "instance": ["2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z"],
+            "worker": "worker-a",
+            "worker_identity": "identity-hash",
+            "submission_key": "stable-claim-key",
+            "release_key": "stable-release-key",
+            "claim_attempts": 1,
+            "summary_attempts": 0,
+            "commit_attempts": 0,
+            "created_at": time.time(),
+            "last_claim_attempt": time.time(),
+            "retry_after": 0,
+        }
+    )
+
+    loaded = StepRecoveryStore(root).load("proj_001", "s001")
+
+    assert loaded is not None
+    assert loaded["status"] == "claim_pending"
+    assert loaded["submission_key"] == "stable-claim-key"
+    assert "execution_id" not in loaded
+    assert StepRecoveryStore.eligible(loaded)
+
+
 def test_ready_recovery_record_refuses_different_current_execution_identity(tmp_path) -> None:
     original = _identity("00000000-0000-4000-8000-000000000001", 1)
     successor = _identity("00000000-0000-4000-8000-000000000002", 2)

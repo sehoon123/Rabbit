@@ -32,16 +32,29 @@ LOG = logging.getLogger(__name__)
 
 
 def run_execute_task(config, client, container_manager, project, export_yaml, step,
-                     worker, identity: ExecuteIdentity, cancellation, *, recovery_store=None) -> str:
+                     worker, identity: ExecuteIdentity, release_key: str, cancellation,
+                     *, recovery_store=None) -> str:
     if recovery_store is None:
         return _run_execute_task_once(config, client, container_manager, project,
-                                      export_yaml, step, worker, identity, cancellation)
+                                      export_yaml, step, worker, identity, release_key, cancellation)
     pid = project.project.id
     record = recovery_store.for_step(project, step)
     if record is not None and not recovery_store.ready(record, identity):
+        release = best_effort_release(client, pid, step.id, worker.name, identity, release_key)
+        record.update(
+            status="needs_attention",
+            reason="task_execution_identity_changed",
+            acquired_execution_identity={
+                "execution_id": identity.execution_id,
+                "project_epoch": identity.project_epoch,
+                "generation": identity.generation,
+            },
+            release_outcome={"status_code": release.status_code, "uncertain": release.uncertain},
+        )
+        recovery_store.save(record)
         return "needs_attention"
     if record is not None and record.get("worker_identity") != worker_identity(worker):
-        best_effort_release(client, pid, step.id, worker.name)
+        best_effort_release(client, pid, step.id, worker.name, identity, release_key)
         return "needs_attention" if record.get("status") != "summary_pending" else "summary_pending"
     if record is None:
         record = {"project_id": pid, "step_id": step.id, "status": "running",
@@ -60,11 +73,11 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
 
     try:
         result = _run_execute_task_once(config, client, container_manager, project,
-                    record["graph_yaml"], step, worker, identity, cancellation,
+                    record["graph_yaml"], step, worker, identity, release_key, cancellation,
                     recovery=record, checkpoint=checkpoint)
     except Exception:
         LOG.exception("步骤检查点任务失败 项目=%s 步骤=%s", pid, step.id)
-        best_effort_release(client, pid, step.id, worker.name)
+        best_effort_release(client, pid, step.id, worker.name, identity, release_key)
         result = "failed"
     if result == "success":
         checkpoint(status="done")
@@ -96,6 +109,7 @@ def _run_execute_task_once(
     step: Step,
     worker: WorkerConfig,
     identity: ExecuteIdentity,
+    release_key: str,
     cancellation: TaskCancellation,
     *, recovery=None, checkpoint=None,
 ) -> str:
@@ -114,19 +128,20 @@ def _run_execute_task_once(
     try:
         container_name = container_manager.ensure_running(project.project.id)
         if cancellation.is_cancelled or project.project.status != "active":
-            best_effort_release(client, project.project.id, step.id, worker.name)
+            best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
             return "cancelled"
         if recovery and recovery.get("payload"):
             checkpoint(commit_attempts=recovery.get("commit_attempts", 0) + 1)
             _, data = validate_execute_payload({"accepted": True, "data": recovery["payload"]})
             try:
                 return write_conclude_result(client, project.project.id, step.id, worker.name,
-                    data["description"], finding=data.get("finding"), source="commit_replay")
+                    data["description"], identity, release_key,
+                    finding=data.get("finding"), source="commit_replay")
             finally:
-                best_effort_release(client, project.project.id, step.id, worker.name)
+                best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         if recovery and recovery.get("session"):
             return _try_conclude_fallback(config, client, container_manager, container_name,
-                worker, identity, driver, project.project.id, step, export_yaml, recovery["session"],
+                worker, identity, release_key, driver, project.project.id, step, export_yaml, recovery["session"],
                 lease, cancellation, config.tasks.execute.conclude_timeout,
                 task_started=task_started, checkpoint=checkpoint, recovery=recovery)
 
@@ -137,13 +152,13 @@ def _run_execute_task_once(
             )
             health = driver.check_health(worker, timeout=healthcheck_timeout)
             if cancellation.is_cancelled:
-                best_effort_release(client, project.project.id, step.id, worker.name)
+                best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
                 return "cancelled"
             if lease.failure is not None:
-                best_effort_release(client, project.project.id, step.id, worker.name)
+                best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
                 return lease_failure_outcome(lease)
             if not health.ok:
-                best_effort_release(client, project.project.id, step.id, worker.name)
+                best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
                 return "unhealthy"
 
         execute_timeout = config.tasks.execute.timeout if config.tasks.execute else 300
@@ -193,10 +208,10 @@ def _run_execute_task_once(
         if cancelled is not None:
             if checkpoint:
                 checkpoint(interruption_reason=cancellation.reason or "cancelled")
-            best_effort_release(client, project.project.id, step.id, worker.name)
+            best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
             return "cancelled"
         if lease.failure is not None:
-            best_effort_release(client, project.project.id, step.id, worker.name)
+            best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
             return lease_failure_outcome(lease)
         if not did_timeout(first) and first.returncode == 0:
             try:
@@ -210,19 +225,19 @@ def _run_execute_task_once(
                     project.project.id, step.id, exc,
                 )
                 return _try_conclude_fallback(
-                    config, client, container_manager, container_name, worker, identity, driver,
+                    config, client, container_manager, container_name, worker, identity, release_key, driver,
                     project.project.id, step, export_yaml, session, lease, cancellation,
                     conclude_timeout, task_started=task_started, checkpoint=checkpoint, recovery=recovery,
                     interruption_reason=reason,
                 )
             if kind == "rejected":
-                best_effort_release(client, project.project.id, step.id, worker.name)
+                best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
                 return "rejected"
             if checkpoint:
                 checkpoint(payload=data, status="commit_pending", commit_attempts=1)
             return write_conclude_result(
                 client, project.project.id, step.id, worker.name,
-                data["description"],
+                data["description"], identity, release_key,
                 source="execute",
                 phase_ms=execute_ms,
                 total_ms=int((time.perf_counter() - task_started) * 1000),
@@ -235,7 +250,7 @@ def _run_execute_task_once(
             else:
                 LOG.warning("执行超时 项目=%s 步骤=%s", project.project.id, step.id)
             return _try_conclude_fallback(
-                config, client, container_manager, container_name, worker, identity, driver,
+                config, client, container_manager, container_name, worker, identity, release_key, driver,
                 project.project.id, step, export_yaml, session, lease, cancellation,
                 conclude_timeout, task_started=task_started, checkpoint=checkpoint, recovery=recovery,
                 interruption_reason="execution_timeout",
@@ -243,11 +258,11 @@ def _run_execute_task_once(
         LOG.warning("执行命令失败 项目=%s 步骤=%s 返回码=%s", project.project.id, step.id, first.returncode)
         if checkpoint:
             checkpoint(interruption_reason="process_exit")
-        best_effort_release(client, project.project.id, step.id, worker.name)
+        best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "failed"
     except Exception:
         LOG.exception("执行任务崩溃 项目=%s 步骤=%s", project.project.id, step.id)
-        best_effort_release(client, project.project.id, step.id, worker.name)
+        best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "failed"
     finally:
         lease.stop()
@@ -255,7 +270,7 @@ def _run_execute_task_once(
 
 def _try_conclude_fallback(
     config, client, container_manager, container_name, worker,
-    identity: ExecuteIdentity, driver,
+    identity: ExecuteIdentity, release_key: str, driver,
     project_id, step, export_yaml, session, lease, cancellation, conclude_timeout,
     *, task_started=None, checkpoint=None, recovery=None, interruption_reason=None,
 ) -> str:
@@ -267,14 +282,14 @@ def _try_conclude_fallback(
     if not driver.supports_conclude() or not session:
         LOG.warning("收尾不可用 项目=%s 步骤=%s 原因=%s", project_id, step.id,
                     "no_session" if not session else "unsupported_driver")
-        best_effort_release(client, project_id, step.id, worker.name)
+        best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "failed"
     if lease.failure is not None or cancellation.is_cancelled:
-        best_effort_release(client, project_id, step.id, worker.name)
+        best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
 
     if not project_allows_conclude_fallback(client, project_id, worker_name=worker.name, step_id=step.id):
-        best_effort_release(client, project_id, step.id, worker.name)
+        best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "cancelled"
 
     container_name = container_manager.ensure_running(project_id)
@@ -282,7 +297,7 @@ def _try_conclude_fallback(
     # without replaying any action from the persisted original graph.
     latest_project = client.get_project(project_id)
     if latest_project.project.status != "active":
-        best_effort_release(client, project_id, step.id, worker.name)
+        best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "cancelled"
     export_yaml = serialize_graph(latest_project)
     prompt = render_prompt(
@@ -319,22 +334,22 @@ def _try_conclude_fallback(
         if cancelled is not None:
             if checkpoint and cancellation.reason:
                 checkpoint(interruption_reason=cancellation.reason)
-            best_effort_release(client, project_id, step.id, worker.name)
+            best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
             return "cancelled"
         if lease.failure is not None:
-            best_effort_release(client, project_id, step.id, worker.name)
+            best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
             return lease_failure_outcome(lease)
         if did_timeout(result) or result.returncode != 0:
             LOG.warning("收尾失败 项目=%s 步骤=%s 原因=%s 返回码=%s 耗时=%sms",
                         project_id, step.id, "timeout" if did_timeout(result) else "process_exit",
                         result.returncode, int((time.perf_counter() - conclude_started) * 1000))
-            best_effort_release(client, project_id, step.id, worker.name)
+            best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
             return "failed"
         try:
             model_output = driver.extract_response_text(result.stdout, result.stderr)
         except Exception as exc:
             LOG.warning("收尾响应读取失败 项目=%s 步骤=%s 错误=%s", project_id, step.id, exc)
-            best_effort_release(client, project_id, step.id, worker.name)
+            best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
             return "failed"
         try:
             payload = parse_json_output(model_output)
@@ -345,7 +360,7 @@ def _try_conclude_fallback(
             LOG.warning("收尾解析失败 项目=%s 步骤=%s 错误=%s 修复次数=%s 剩余=%ss",
                         project_id, step.id, exc, attempt, remaining)
             if attempt >= format_retries or remaining < 1:
-                best_effort_release(client, project_id, step.id, worker.name)
+                best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
                 return "failed"
             repair = (
                 "Your summary failed JSON/schema validation. Return one COMPLETE raw JSON "
@@ -362,12 +377,12 @@ def _try_conclude_fallback(
                 lease=lease, cancellation=cancellation,
             )
     if kind == "rejected":
-        best_effort_release(client, project_id, step.id, worker.name)
+        best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "rejected"
     if checkpoint:
         checkpoint(payload=data, status="commit_pending", commit_attempts=1)
     return write_conclude_result(
-        client, project_id, step.id, worker.name, data["description"],
+        client, project_id, step.id, worker.name, data["description"], identity, release_key,
         source="execute_conclude",
         phase_ms=int((time.perf_counter() - conclude_started) * 1000),
         total_ms=int((time.perf_counter() - task_started) * 1000),

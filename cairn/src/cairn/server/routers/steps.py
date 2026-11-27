@@ -16,6 +16,7 @@ from cairn.server.executions import (
     check_execute_claim_target,
     claim_execute,
     heartbeat_execute,
+    release_execute,
     require_active_execute,
     require_current_claim_receipt,
 )
@@ -35,7 +36,6 @@ from cairn.server.services import (
     check_project_active,
     get_claimable_open_step_or_404,
     get_step_or_404,
-    get_releasable_open_step_or_404,
     next_fact_id,
     next_finding_id,
     next_step_id,
@@ -383,26 +383,133 @@ def heartbeat(
     )
 
 
+def release_transition(
+    project_id: str,
+    step_id: str,
+    body: HeartbeatRequest,
+    request: Request,
+    response: Response,
+    submission_key: str,
+    execution_id: UUID,
+    project_epoch: int,
+    generation: int,
+) -> Step:
+    actor_id = getattr(request.state, "actor_id", None)
+    if getattr(request.state, "auth_kind", None) != "internal" or not actor_id:
+        raise HTTPException(403, "Execute release requires authenticated host authority")
+    identity = {
+        "execution_id": str(execution_id),
+        "project_epoch": project_epoch,
+        "generation": generation,
+    }
+    path = request.url.path
+    try:
+        request_hash = canonical_request_hash(
+            method="POST",
+            path=path,
+            body=body.model_dump(mode="json"),
+            identity=identity,
+            expected_planning_revision=None,
+        )
+    except rfc8785.CanonicalizationError as exc:
+        raise HTTPException(422, "Request cannot be canonicalized") from exc
+
+    replayed = False
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        owned = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ? AND project_id = ? "
+            "AND step_id = ? AND kind = 'execute' AND owner_actor = ? "
+            "AND project_epoch = ? AND generation = ?",
+            (str(execution_id), project_id, step_id, actor_id, project_epoch, generation),
+        ).fetchone()
+        if owned is None:
+            raise HTTPException(409, "Execute identity is not current")
+        try:
+            receipt = load_receipt(
+                conn,
+                scope_key=f"project:{project_id}",
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+            )
+        except IdempotencyConflict as exc:
+            raise HTTPException(
+                409,
+                {"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
+            ) from exc
+        if receipt is not None:
+            if receipt.execution_id != str(execution_id) or owned["status"] != "cancelled":
+                raise HTTPException(409, "Execute identity is not current")
+            result = Step.model_validate(receipt.response_body)
+            metadata = receipt.response_meta
+            replayed = True
+        else:
+            row, metadata, accepted_at = release_execute(
+                conn,
+                project_id=project_id,
+                step_id=step_id,
+                execution_id=str(execution_id),
+                project_epoch=project_epoch,
+                generation=generation,
+                owner_actor=actor_id,
+            )
+            result = step_to_model(conn, row, project_id)
+            record_receipt(
+                conn,
+                scope_key=f"project:{project_id}",
+                project_id=project_id,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                method="POST",
+                path=path,
+                execution_id=str(execution_id),
+                status_code=200,
+                response_body=result.model_dump(mode="json", by_alias=True),
+                response_meta=metadata,
+                created_at=accepted_at,
+            )
+
+    response.headers["X-Rabbit-Execution-Id"] = str(metadata["execution_id"])
+    response.headers["X-Rabbit-Project-Epoch"] = str(metadata["project_epoch"])
+    response.headers["X-Rabbit-Generation"] = str(metadata["generation"])
+    response.headers["X-Rabbit-Lease-Expires-At"] = str(metadata["lease_expires_at"])
+    response.headers["X-Rabbit-Knowledge-Revision"] = str(metadata["knowledge_revision"])
+    response.headers["X-Rabbit-Planning-Revision"] = str(metadata["planning_revision"])
+    response.headers["X-Rabbit-Event-Seq"] = str(metadata["event_seq"])
+    response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
+    return result
+
+
 @router.post(
     "/projects/{project_id}/steps/{step_id}/release",
     response_model=Step,
 )
-def release(project_id: str, step_id: str, body: HeartbeatRequest):
-    with get_conn() as conn:
-        check_project_active(conn, project_id)
-        row = get_releasable_open_step_or_404(conn, project_id, step_id, body.worker)
-
-        if row["worker"] == body.worker:
-            conn.execute(
-                "UPDATE steps SET worker = NULL WHERE id = ? AND project_id = ?",
-                (step_id, project_id),
-            )
-            row = conn.execute(
-                "SELECT * FROM steps WHERE id = ? AND project_id = ?",
-                (step_id, project_id),
-            ).fetchone()
-
-        return step_to_model(conn, row, project_id)
+def release(
+    project_id: str,
+    step_id: str,
+    body: HeartbeatRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1)],
+):
+    return release_transition(
+        project_id,
+        step_id,
+        body,
+        request,
+        response,
+        submission_key,
+        execution_id,
+        project_epoch,
+        generation,
+    )
 
 
 @router.post(

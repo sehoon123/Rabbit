@@ -36,12 +36,23 @@ class StepRecoveryStore:
             value = json.loads(path.read_text())
             if (not isinstance(value, dict) or value.get('project_id') != project_id
                     or value.get('step_id') != step_id or value.get('version') != 1
-                    or value.get('status') not in {'running', 'summary_pending', 'commit_pending', 'needs_attention', 'done'}):
+                    or value.get('status') not in {'claim_pending', 'running', 'summary_pending', 'commit_pending', 'needs_attention', 'done'}):
                 raise ValueError('invalid checkpoint')
             if any(not isinstance(value.get(k, 0), int) or value.get(k, 0) < 0
-                   for k in ('summary_attempts', 'commit_attempts')):
+                   for k in ('claim_attempts', 'summary_attempts', 'commit_attempts')):
                 raise ValueError('invalid attempts')
-            if (not isinstance(value.get('execution_id'), str)
+            if value['status'] == 'claim_pending':
+                if (not isinstance(value.get('instance'), list)
+                        or len(value['instance']) != 2
+                        or not all(isinstance(item, str) and item for item in value['instance'])
+                        or not isinstance(value.get('worker'), str) or not value['worker']
+                        or not isinstance(value.get('worker_identity'), str) or not value['worker_identity']
+                        or not isinstance(value.get('submission_key'), str) or not value['submission_key']
+                        or not isinstance(value.get('release_key'), str) or not value['release_key']
+                        or not isinstance(value.get('created_at'), (int, float))
+                        or not math.isfinite(value['created_at'])):
+                    raise ValueError('invalid pending claim')
+            elif (not isinstance(value.get('execution_id'), str)
                     or not value['execution_id']
                     or not isinstance(value.get('project_epoch'), int)
                     or value['project_epoch'] < 0
@@ -90,6 +101,8 @@ class StepRecoveryStore:
     def eligible(record: dict | None) -> bool:
         if record is None:
             return True
+        if record.get('status') == 'claim_pending':
+            return record.get('retry_after', 0) <= time.time()
         return (record.get('status') in {'summary_pending', 'commit_pending'}
                 and bool(record.get('session') or record.get('payload'))
                 and record.get('retry_after', 0) <= time.time())
@@ -106,7 +119,7 @@ class StepRecoveryStore:
             current_identity.execution_id,
             current_identity.project_epoch,
             current_identity.generation,
-        ) and cls.eligible(record)
+        ) and (record.get('status') == 'running' or cls.eligible(record))
 
 
 def worker_identity(worker) -> str:

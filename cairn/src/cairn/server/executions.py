@@ -242,6 +242,90 @@ def heartbeat_execute(
     return updated, metadata, now
 
 
+def release_execute(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+    owner_actor: str,
+    reason: str = "dispatcher_release",
+) -> tuple[sqlite3.Row, dict[str, int | str], str]:
+    now = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
+    current = require_active_execute(
+        conn,
+        project_id=project_id,
+        step_id=step_id,
+        execution_id=execution_id,
+        project_epoch=project_epoch,
+        generation=generation,
+        owner_actor=owner_actor,
+        now=now,
+    )
+    execution = conn.execute(
+        "UPDATE executions SET status = 'cancelled', finished_at = ?, revoked_at = ?, "
+        "reason = ? WHERE execution_id = ? AND project_id = ? AND step_id = ? "
+        "AND owner_actor = ? AND project_epoch = ? AND generation = ? "
+        "AND status IN ('claimed', 'running') AND revoked_at IS NULL",
+        (
+            now,
+            now,
+            reason,
+            execution_id,
+            project_id,
+            step_id,
+            owner_actor,
+            project_epoch,
+            generation,
+        ),
+    )
+    step = conn.execute(
+        "UPDATE steps SET generation = generation + 1, active_execution_id = NULL, "
+        "worker = NULL, last_heartbeat_at = NULL, reconciliation_required = 1 "
+        "WHERE id = ? AND project_id = ? AND generation = ? AND active_execution_id = ?",
+        (step_id, project_id, generation, execution_id),
+    )
+    if execution.rowcount != 1 or step.rowcount != 1:
+        raise HTTPException(409, "Execute identity is not current")
+    conn.execute(
+        "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ?",
+        (project_id,),
+    )
+    revisions = conn.execute(
+        "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+        (project_id,),
+    ).fetchone()
+    conn.execute(
+        "INSERT INTO events "
+        "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+        "VALUES (?, ?, 'execution.cancelled', ?, ?, ?, ?)",
+        (
+            project_id,
+            revisions["event_seq"],
+            execution_id,
+            owner_actor,
+            now,
+            json.dumps({"step_id": step_id, "reason": reason}, separators=(",", ":")),
+        ),
+    )
+    updated = conn.execute(
+        "SELECT * FROM steps WHERE id = ? AND project_id = ?",
+        (step_id, project_id),
+    ).fetchone()
+    metadata: dict[str, int | str] = {
+        "execution_id": execution_id,
+        "project_epoch": project_epoch,
+        "generation": generation,
+        "lease_expires_at": current["lease_expires_at"],
+        "knowledge_revision": int(revisions["knowledge_revision"]),
+        "planning_revision": int(revisions["planning_revision"]),
+        "event_seq": int(revisions["event_seq"]),
+    }
+    return updated, metadata, now
+
+
 def require_current_claim_receipt(
     conn: sqlite3.Connection,
     *,

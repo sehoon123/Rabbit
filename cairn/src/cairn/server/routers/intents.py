@@ -6,7 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Header, Request, Response
 
 from cairn.server.db import get_conn
-from cairn.server.routers.steps import heartbeat_transition
+from cairn.server.routers.steps import heartbeat_transition, release_transition
 from cairn.server.models import (
     ConcludeRequest,
     ConcludeResponse,
@@ -18,7 +18,6 @@ from cairn.server.models import (
 from cairn.server.services import (
     check_project_active,
     get_claimable_open_step_or_404,
-    get_releasable_open_step_or_404,
     next_fact_id,
     next_step_id,
     step_to_model,
@@ -101,22 +100,30 @@ def heartbeat(
     "/projects/{project_id}/intents/{intent_id}/release",
     response_model=Intent,
 )
-def release(project_id: str, intent_id: str, body: HeartbeatRequest):
-    with get_conn() as conn:
-        check_project_active(conn, project_id)
-        row = get_releasable_open_step_or_404(conn, project_id, intent_id, body.worker)
-
-        if row["worker"] == body.worker:
-            conn.execute(
-                "UPDATE steps SET worker = NULL WHERE id = ? AND project_id = ?",
-                (intent_id, project_id),
-            )
-            row = conn.execute(
-                "SELECT * FROM steps WHERE id = ? AND project_id = ?",
-                (intent_id, project_id),
-            ).fetchone()
-
-        return step_to_model(conn, row, project_id)
+def release(
+    project_id: str,
+    intent_id: str,
+    body: HeartbeatRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1)],
+):
+    return release_transition(
+        project_id,
+        intent_id,
+        body,
+        request,
+        response,
+        submission_key,
+        execution_id,
+        project_epoch,
+        generation,
+    )
 
 
 @router.post(

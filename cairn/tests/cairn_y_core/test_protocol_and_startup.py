@@ -89,6 +89,31 @@ def test_claim_step_retries_transport_once_with_same_key_and_copies_headers() ->
     assert identity.generation == 3
 
 
+def test_claim_step_returns_uncertain_for_malformed_success_json() -> None:
+    class Response:
+        status_code = 200
+        text = "{broken"
+        headers = {"Content-Type": "application/json"}
+
+        @staticmethod
+        def json():
+            raise ValueError("malformed")
+
+    class Session:
+        def request(self, *_args, **_kwargs):
+            return Response()
+
+    client = CairnClient("http://server/")
+    client._local.session = Session()
+
+    result = client.claim_step("proj_001", "s001", "worker", "stable-key")
+
+    assert result.status_code == 200
+    assert result.uncertain
+    assert not result.ok
+    assert result.text == "{broken"
+
+
 @pytest.mark.parametrize(
     "headers",
     [

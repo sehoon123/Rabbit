@@ -63,13 +63,14 @@ class ApiResult:
     data: Any | None = None
     text: str = ""
     headers: CaseInsensitiveDict[str] = field(default_factory=CaseInsensitiveDict)
+    uncertain: bool = False
 
     def __post_init__(self) -> None:
         self.headers = CaseInsensitiveDict(self.headers)
 
     @property
     def ok(self) -> bool:
-        return 200 <= self.status_code < 300
+        return 200 <= self.status_code < 300 and not self.uncertain
 
 
 class CairnClient:
@@ -170,10 +171,9 @@ class CairnClient:
         project_id: str,
         step_id: str,
         worker: str,
-        idempotency_key: str | None = None,
+        idempotency_key: str,
     ) -> ApiResult:
-        key = idempotency_key or uuid.uuid4().hex
-        headers = {"Idempotency-Key": key}
+        headers = {"Idempotency-Key": idempotency_key}
         result = self._request_json(
             "POST",
             f"/projects/{project_id}/steps/{step_id}/claim",
@@ -206,9 +206,22 @@ class CairnClient:
             headers=headers,
         )
 
-    def release_step(self, project_id: str, step_id: str, worker: str) -> ApiResult:
-        return self._request_json("POST", f"/projects/{project_id}/steps/{step_id}/release",
-                                  json={"worker": worker})
+    def release_step(
+        self,
+        project_id: str,
+        step_id: str,
+        worker: str,
+        identity: ExecuteIdentity,
+        idempotency_key: str,
+    ) -> ApiResult:
+        headers = identity.request_headers()
+        headers["Idempotency-Key"] = idempotency_key
+        return self._request_json(
+            "POST",
+            f"/projects/{project_id}/steps/{step_id}/release",
+            json={"worker": worker},
+            headers=headers,
+        )
 
     def conclude_step(self, project_id: str, step_id: str, worker: str, description: str,
                       finding: dict | None = None) -> ApiResult:
@@ -276,13 +289,19 @@ class CairnClient:
             LOG.warning("请求失败 method=%s path=%s 错误=%s", method, path, exc)
             return ApiResult(status_code=0, text=str(exc))
         data: Any | None = None
-        if response.headers.get("content-type", "").startswith("application/json"):
-            data = response.json()
+        uncertain = False
+        response_headers = CaseInsensitiveDict(response.headers)
+        if response_headers.get("content-type", "").startswith("application/json"):
+            try:
+                data = response.json()
+            except ValueError:
+                uncertain = 200 <= response.status_code < 300
         return ApiResult(
             status_code=response.status_code,
             data=data,
             text=response.text,
-            headers=CaseInsensitiveDict(response.headers),
+            headers=response_headers,
+            uncertain=uncertain,
         )
 
     def _url(self, path: str) -> str:

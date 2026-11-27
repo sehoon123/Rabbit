@@ -172,7 +172,14 @@ class FakeClient:
 
     create_intent = create_step
 
-    def release_step(self, project_id: str, step_id: str, worker: str) -> ApiResult:
+    def release_step(
+        self,
+        project_id: str,
+        step_id: str,
+        worker: str,
+        _identity: ExecuteIdentity,
+        _idempotency_key: str,
+    ) -> ApiResult:
         self.released.append((project_id, step_id, worker))
         return ApiResult(200, {})
 
@@ -184,7 +191,9 @@ class FakeClient:
 
     release_reason = release_decide
 
-    def claim_step(self, _project_id: str, _step_id: str, _worker: str) -> ApiResult:
+    def claim_step(
+        self, _project_id: str, _step_id: str, _worker: str, _idempotency_key: str,
+    ) -> ApiResult:
         identity = make_execute_identity()
         return ApiResult(200, {}, headers=identity.request_headers() | {
             "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,

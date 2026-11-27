@@ -81,7 +81,7 @@ def test_execute_early_plain_text_exit_uses_conclude_fallback(monkeypatch) -> No
 
     outcome = execute.run_execute_task(
         config, client, containers, project, "facts:\n- id: f001\n", step, config.workers[0],
-        make_execute_identity(), TaskCancellation(),
+        make_execute_identity(), "release-key", TaskCancellation(),
     )
 
     assert outcome == "success"
@@ -118,7 +118,7 @@ def test_execute_conclude_fallback_preserves_finding(monkeypatch) -> None:
 
     outcome = execute.run_execute_task(
         config, client, containers, project, "graph", step, config.workers[0],
-        make_execute_identity(), TaskCancellation(),
+        make_execute_identity(), "release-key", TaskCancellation(),
     )
 
     assert outcome == "success"
@@ -141,7 +141,7 @@ def test_execute_healthcheck_failure_releases_claim(monkeypatch) -> None:
 
     outcome = execute.run_execute_task(
         config, client, containers, project, "graph", step, config.workers[0],
-        make_execute_identity(), TaskCancellation(),
+        make_execute_identity(), "release-key", TaskCancellation(),
     )
 
     assert outcome == "unhealthy"

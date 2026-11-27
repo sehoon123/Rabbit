@@ -218,6 +218,7 @@ def test_cancel_inactive_tasks_marks_stopped_and_deleted_projects() -> None:
         "w2",
         TaskCancellation(),
         execution_identity=make_execute_identity(),
+        release_key="release-key",
         step_id="s001",
     )
     loop.futures = {0: task1, 1: task2}  # type: ignore

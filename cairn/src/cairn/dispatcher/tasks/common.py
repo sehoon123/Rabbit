@@ -7,7 +7,7 @@ from cairn.dispatcher.runtime.diagnostics import pi_run_metrics
 from dataclasses import dataclass
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
-from cairn.dispatcher.protocol.client import CairnClient
+from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
@@ -144,12 +144,20 @@ best_effort_release_reason = best_effort_release_decide
 
 # ── Step release ───────────────────────────────────────────────────────
 
-def best_effort_release(client: CairnClient, project_id: str, step_id: str, worker_name: str) -> None:
-    response = client.release_step(project_id, step_id, worker_name)
+def best_effort_release(
+    client: CairnClient,
+    project_id: str,
+    step_id: str,
+    worker_name: str,
+    identity: ExecuteIdentity,
+    release_key: str,
+) -> ApiResult:
+    response = client.release_step(project_id, step_id, worker_name, identity, release_key)
     if not response.ok and response.status_code not in (403, 409):
         LOG.warning("释放失败 项目=%s 步骤=%s 工人=%s 状态=%s", project_id, step_id, worker_name, response.status_code)
     elif response.ok:
         LOG.info("释放步骤 项目=%s 步骤=%s 工人=%s", project_id, step_id, worker_name)
+    return response
 
 
 # ── Conclude write ─────────────────────────────────────────────────────
@@ -160,6 +168,8 @@ def write_conclude_result(
     step_id: str,
     worker_name: str,
     description: str,
+    identity: ExecuteIdentity,
+    release_key: str,
     *,
     source: str,
     phase_ms: int | None = None,
@@ -167,7 +177,7 @@ def write_conclude_result(
     finding: dict | None = None,
 ) -> str:
     return write_conclude_result_with_fact_id(
-        client, project_id, step_id, worker_name, description,
+        client, project_id, step_id, worker_name, description, identity, release_key,
         source=source, phase_ms=phase_ms, total_ms=total_ms, finding=finding,
     ).status
 
@@ -178,6 +188,8 @@ def write_conclude_result_with_fact_id(
     step_id: str,
     worker_name: str,
     description: str,
+    identity: ExecuteIdentity,
+    release_key: str,
     *,
     source: str,
     phase_ms: int | None = None,
@@ -203,5 +215,5 @@ def write_conclude_result_with_fact_id(
         LOG.info("项目已非活跃 步骤总结 项目=%s 步骤=%s", project_id, step_id)
     else:
         LOG.warning("步骤总结写入失败 项目=%s 步骤=%s 工人=%s 状态=%s", project_id, step_id, worker_name, response.status_code)
-    best_effort_release(client, project_id, step_id, worker_name)
+    best_effort_release(client, project_id, step_id, worker_name, identity, release_key)
     return ConcludeWriteResult(status="cancelled" if response.status_code == 403 else "failed", fact_id=None)

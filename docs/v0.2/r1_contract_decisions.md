@@ -39,7 +39,11 @@ Execute claim의 서버 단위는 `/projects/{project_id}/steps/{step_id}/claim`
 
 Step heartbeat와 `/intents/{id}/heartbeat` alias는 동일한 공통 transition을 사용한다. host actor, `Idempotency-Key`, `X-Rabbit-Execution-Id`, `X-Rabbit-Project-Epoch`, `X-Rabbit-Generation`과 현재 owner/project/epoch/generation/active pointer/unexpired lease를 receipt 조회 전에 검사한다. 최초 heartbeat만 claimed→running과 `started_at` 설정을 수행하고 서버 시계로 lease와 Step heartbeat를 연장하며, 동일 key/body/identity replay는 저장 응답을 반환해 다시 연장하지 않는다. heartbeat는 K/P/E를 올리지 않는다.
 
-이 bounded 단위에서는 release와 conclude의 기존 signature와 worker 기반 동작을 의도적으로 바꾸지 않았다. 따라서 stale release/conclude fencing, conclude receipt/원자성, stop/reclaim lifecycle과 cleanup 정산은 여전히 blocker이며 parent promotion이나 PR-05/R1 전체 완료를 주장하지 않는다.
+Dispatcher는 claim 호출 전에 `claim_pending` checkpoint에 worker identity, submission key, 시도 시각을 fsync/rename으로 저장한다. 응답 손실, 성공 응답의 malformed JSON, identity header 손실 뒤에는 replacement claim을 만들지 않고 같은 key의 receipt를 복구한다. 유효 identity를 얻은 뒤에만 checkpoint에 execution tuple과 별도 stable release key를 결합하고 task를 submit한다.
+
+Step release와 `/intents/{id}/release` alias는 host actor, idempotency key와 full execution tuple을 요구한다. 활성 execution만 cancel/revoke/finish하고 정확히 일치하는 Step pointer/worker/heartbeat를 지우며 generation을 증가시킨다. lifecycle event, response receipt와 domain transition은 한 transaction이고 같은 key replay는 terminalization 뒤에도 원 응답 metadata를 돌려준다. cleanup/effect certainty가 없으므로 `cleanup_confirmed=0`을 유지하고 `reconciliation_required=1`로 격리해 새 claim을 막는다.
+
+Conclude의 기존 worker 기반 signature와 동작은 이 단위에서 의도적으로 바꾸지 않았다. 따라서 conclude fencing/receipt/원자성, trusted reconciliation과 cleanup 확인, stop·expiry·reclaim lifecycle은 여전히 blocker이며 parent promotion이나 PR-05/R1 전체 완료를 주장하지 않는다.
 
 ## receipt 기반 결정
 

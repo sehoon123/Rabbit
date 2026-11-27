@@ -445,6 +445,7 @@ def test_explore_runs_real_local_cli_end_to_end(tmp_path: Path, monkeypatch) -> 
         step,
         config.workers[0],
         make_execute_identity(),
+        "release-key",
         TaskCancellation(),
     )
 
@@ -479,6 +480,7 @@ def test_explore_local_cli_rejection_releases_intent(tmp_path: Path, monkeypatch
         step,
         config.workers[0],
         make_execute_identity(),
+        "release-key",
         TaskCancellation(),
     )
 
