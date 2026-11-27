@@ -20,6 +20,7 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
+from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.server import db
 from cairn.server.app import app
 from cairn.server.models import ProjectDetail, ProjectSummary, Settings
@@ -802,6 +803,7 @@ def test_definitive_claim_rejection_quarantines_step_without_starving_next_step(
             "release_key": "permanent-rejection-release",
             "commit_key": "permanent-rejection-commit",
             "runtime_seq": 0,
+            "runtime_terminal_recorded": False,
             "runtime_terminal_key": "permanent-rejection-runtime-terminal",
             "claim_attempts": 0,
             "summary_attempts": 0,
@@ -869,8 +871,9 @@ def test_executor_submit_failure_exact_releases_and_quarantines_execution(
     assert tuple(step) == (2, None, None, 1)
 
 
-def test_scheduler_prioritizes_concluded_step_runtime_event_without_new_claim(
-    http_client: TestClient, tmp_path,
+@pytest.mark.parametrize("worker_state", ["removed", "disabled", "changed"])
+def test_scheduler_recovers_concluded_inactive_runtime_event_without_worker(
+    http_client: TestClient, tmp_path, worker_state: str,
 ) -> None:
     client = InProcessClient(http_client)
     project_id, step_id = _seed_open_execute_step(client, http_client)
@@ -902,6 +905,7 @@ def test_scheduler_prioritizes_concluded_step_runtime_event_without_new_claim(
             "commit_key": "event-commit-key",
             "release_key": "event-release-key",
             "runtime_seq": 0,
+            "runtime_terminal_recorded": False,
             "runtime_terminal_key": "event-runtime-terminal-key",
             "runtime_event": {
                 "runtime_seq": 1,
@@ -920,23 +924,65 @@ def test_scheduler_prioritizes_concluded_step_runtime_event_without_new_claim(
             "retry_after": 0,
         }
     )
+    if worker_state == "removed":
+        loop.config.workers.clear()
+    elif worker_state == "disabled":
+        loop.config.workers[0].enabled = False
+    else:
+        loop.config.workers[0].env["PI_MODEL"] = "changed-after-execution"
+    loop.config.runtime.max_project_workers = 2
+    occupied = http_client.post(
+        "/projects",
+        headers={"Idempotency-Key": f"occupied-{worker_state}"},
+        json={"title": "occupied", "origin": "start", "goal": "finish"},
+    )
+    assert occupied.status_code == 201
+    occupied_project_id = occupied.json()["project"]["id"]
+    loop.runtime_project_ids = {occupied_project_id}
     assert http_client.put(
         f"/projects/{project_id}/status", json={"status": "stopped"}
     ).status_code == 200
     summaries = client.list_projects()
-    assert summaries[0].status == "stopped"
+    event_summary = next(summary for summary in summaries if summary.id == project_id)
+    assert event_summary.status == "stopped"
+    assert next(
+        summary for summary in summaries if summary.id == occupied_project_id
+    ).status == "active"
+    assert loop._running_project_count(summaries) == 1
 
     loop._dispatch_available(summaries)
 
     assert len(loop.executor.calls) == 1
     args, kwargs = loop.executor.calls[0]
-    assert args[6].id == step_id
-    assert args[8] == identity
-    assert kwargs["recovery_store"] is loop.step_recovery
+    assert args == (
+        run_runtime_event_task,
+        client,
+        project_id,
+        step_id,
+        loop.step_recovery,
+    )
+    assert kwargs == {}
+    task = next(iter(loop.futures.values()))
+    assert task.task_type == "runtime_event"
+    assert task.worker_name is None
+    assert task.release_key is None
+    assert loop._worker_counts() == {}
+    assert loop.runtime_project_ids == {occupied_project_id}
+    assert loop._try_dispatch_runtime_event(event_summary) is False
+
+    assert args[0](*args[1:]) == "delivered"
+    recovered = loop.step_recovery.load(project_id, step_id)
+    assert recovered is not None
+    assert recovered["status"] == "done"
+    assert recovered["runtime_terminal_recorded"] is True
     with db.get_conn() as conn:
         assert conn.execute(
             "SELECT COUNT(*) FROM executions WHERE project_id = ? AND step_id = ?",
             (project_id, step_id),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'runtime_terminal'",
+            (project_id,),
         ).fetchone()[0] == 1
         assert conn.execute(
             "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'cleanup_confirmed'",
@@ -964,6 +1010,7 @@ def test_scheduler_commit_recovery_submits_stored_identity_without_replacement_c
             "generation": 7,
             "commit_key": "old-commit-key",
             "runtime_seq": 0,
+            "runtime_terminal_recorded": False,
             "runtime_terminal_key": "old-runtime-terminal-key",
             "release_key": "old-release-key",
             "lease_expires_at": "2099-01-01T00:00:00Z",
@@ -1025,6 +1072,7 @@ def test_task_commit_recovery_mismatch_never_releases_current_execution(
             "generation": 8,
             "commit_key": "old-commit-key",
             "runtime_seq": 0,
+            "runtime_terminal_recorded": False,
             "runtime_terminal_key": "old-runtime-terminal-key",
             "release_key": "old-release-key",
             "lease_expires_at": "2099-01-01T00:00:00Z",

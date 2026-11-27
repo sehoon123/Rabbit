@@ -31,6 +31,8 @@ def report_runtime_terminal(
     task_outcome: str,
     checkpoint: Callable[..., None],
 ) -> ApiResult:
+    if record["runtime_terminal_recorded"]:
+        raise ValueError("runtime terminal already recorded")
     if record.get("status") != "runtime_event_pending":
         event = {
             "runtime_seq": record["runtime_seq"] + 1,
@@ -59,6 +61,7 @@ def report_runtime_terminal(
         checkpoint(
             status=record["post_event_status"],
             runtime_seq=event["runtime_seq"],
+            runtime_terminal_recorded=True,
             retry_after=0,
             last_runtime_event_status=result.status_code,
         )

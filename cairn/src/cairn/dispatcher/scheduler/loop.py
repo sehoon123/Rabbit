@@ -26,6 +26,7 @@ from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.dispatcher.tasks.decide import run_decide_task
 from cairn.dispatcher.tasks.execute import run_execute_task
+from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.server.models import ProjectDetail, ProjectSummary, Step
 
 LOG = logging.getLogger(__name__)
@@ -302,7 +303,29 @@ class DispatcherLoop:
         if not pending_steps:
             return False
         pending_steps.sort(key=lambda step: (-step.priority, step.created_at))
-        return self._dispatch_execute(project, "", pending_steps[0])
+        step = pending_steps[0]
+        try:
+            future = self.executor.submit(
+                run_runtime_event_task, self.client, project.project.id, step.id, store,
+            )
+        except Exception:
+            LOG.exception(
+                "提交 runtime_terminal 恢复任务失败 项目=%s 步骤=%s",
+                project.project.id,
+                step.id,
+            )
+            return False
+        self.futures[future] = RunningTask(
+            project.project.id,
+            "runtime_event",
+            None,
+            None,
+            step_id=step.id,
+            intent_id=step.id,
+        )
+        self._clear_project_log_state(project.project.id)
+        LOG.info("提交 runtime_terminal 恢复 项目=%s 步骤=%s", project.project.id, step.id)
+        return True
 
     def _try_dispatch_project(self, summary: ProjectSummary) -> bool:
         skip_scope = f"project:{summary.id}:skip"
@@ -323,24 +346,13 @@ class DispatcherLoop:
                 step for step in project.steps
                 if step.id not in running_step_ids
                 and (record := store.for_step(project, step)) is not None
-                and record.get("status") in {
-                    "runtime_event_pending", "summary_pending", "commit_pending"
-                }
+                and record.get("status") in {"summary_pending", "commit_pending"}
                 and store.eligible(record)
             ]
             if recovery_steps:
-                recovery_steps.sort(key=lambda s: (
-                    store.for_step(project, s).get("status") != "runtime_event_pending",
-                    -s.priority,
-                    s.created_at,
-                ))
+                recovery_steps.sort(key=lambda s: (-s.priority, s.created_at))
                 recovery_step = recovery_steps[0]
-                recovery_record = store.for_step(project, recovery_step)
-                export_yaml = (
-                    recovery_record.get("graph_yaml", "")
-                    if recovery_record.get("status") == "runtime_event_pending"
-                    else self.client.export_project(summary.id)
-                )
+                export_yaml = self.client.export_project(summary.id)
                 return self._dispatch_execute(project, export_yaml, recovery_step)
 
         # Initial project → Decide
@@ -517,9 +529,7 @@ class DispatcherLoop:
             LOG.error("步骤恢复需要检查：原工人配置已改变 项目=%s 步骤=%s", project.project.id, step.id)
             return False
 
-        if record and record.get("status") in {
-            "runtime_event_pending", "summary_pending", "commit_pending"
-        }:
+        if record and record.get("status") in {"summary_pending", "commit_pending"}:
             lease_expires_at = record.get("lease_expires_at")
             release_key = record.get("release_key")
             if not isinstance(lease_expires_at, str) or not lease_expires_at or not release_key:
@@ -574,6 +584,9 @@ class DispatcherLoop:
                 "release_key": uuid.uuid4().hex,
                 "commit_key": (record or {}).get("commit_key", uuid.uuid4().hex),
                 "runtime_seq": (record or {}).get("runtime_seq", 0),
+                "runtime_terminal_recorded": (
+                    record["runtime_terminal_recorded"] if record else False
+                ),
                 "runtime_terminal_key": (record or {}).get(
                     "runtime_terminal_key", uuid.uuid4().hex
                 ),
@@ -724,6 +737,8 @@ class DispatcherLoop:
         if store is None:
             return True
         record = store.for_step(project, step) if project is not None else store.load(project_id, step_id)
+        if record and record.get("status") == "runtime_event_pending":
+            return False
         ready = store.eligible(record)
         if record and not ready and record.get("status") in {"needs_attention", "running"}:
             self._log_changed(f"recovery:{project_id}:{step_id}", logging.ERROR,
@@ -739,7 +754,9 @@ class DispatcherLoop:
         return {
             task.step_id
             for task in self.futures.values()
-            if task.project_id == project_id and task.task_type == "execute" and task.step_id is not None
+            if task.project_id == project_id
+            and task.task_type in {"execute", "runtime_event"}
+            and task.step_id is not None
         }
 
     # ── Worker selection ───────────────────────────────────────────────
@@ -793,6 +810,8 @@ class DispatcherLoop:
     def _worker_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         for task in self.futures.values():
+            if task.task_type not in {"decide", "execute"} or task.worker_name is None:
+                continue
             counts[task.worker_name] = counts.get(task.worker_name, 0) + 1
         return counts
 
@@ -814,6 +833,24 @@ class DispatcherLoop:
         done = [future for future in self.futures if future.done()]
         for future in done:
             task = self.futures.pop(future)
+            if task.task_type == "runtime_event":
+                try:
+                    outcome = future.result()
+                    LOG.log(
+                        logging.INFO if outcome == "delivered" else logging.WARNING,
+                        "runtime_terminal 恢复完成 项目=%s 步骤=%s 结果=%s",
+                        task.project_id,
+                        task.step_id,
+                        outcome,
+                    )
+                except Exception:
+                    LOG.exception(
+                        "runtime_terminal 恢复崩溃 项目=%s 步骤=%s",
+                        task.project_id,
+                        task.step_id,
+                    )
+                self._clear_project_log_state(task.project_id)
+                continue
             try:
                 outcome = future.result()
                 self._record_task_history(task, outcome)
@@ -930,7 +967,8 @@ class DispatcherLoop:
         status_by_project = {summary.id: summary.status for summary in summaries}
         for task in self.futures.values():
             status = status_by_project.get(task.project_id, "deleted")
-            if status != "active" and task.cancellation.cancel(status):
+            if (status != "active" and task.cancellation is not None
+                    and task.cancellation.cancel(status)):
                 LOG.info("取消非活跃项目任务 项目=%s 任务=%s 工人=%s 状态=%s",
                          task.project_id, task.task_type, task.worker_name, status)
 

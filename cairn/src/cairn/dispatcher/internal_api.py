@@ -381,6 +381,8 @@ def build_status_snapshot(loop: "DispatcherLoop") -> dict[str, Any]:
     # Per-worker running counts.
     running_counts: dict[str, int] = {}
     for task in running_tasks:
+        if task.task_type not in {"decide", "execute"} or task.worker_name is None:
+            continue
         running_counts[task.worker_name] = running_counts.get(task.worker_name, 0) + 1
 
     workers_payload: list[dict[str, Any]] = []
@@ -425,7 +427,7 @@ def build_status_snapshot(loop: "DispatcherLoop") -> dict[str, Any]:
             {
                 "project_id": task.project_id,
                 "task_type": task.task_type,
-                "worker_name": task.worker_name,
+                "worker_name": task.worker_name or "-",
                 "step_id": step_id,
                 "intent_id": step_id,
                 "current_task": _truncate(description),

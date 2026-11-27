@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.process import ProcessResult
-from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
+from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.tasks import execute
+from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 
 from conftest import (
     FakeClient,
@@ -74,6 +77,7 @@ def test_success_records_one_runtime_terminal_and_keeps_cleanup_unconfirmed(
     assert record is not None
     assert record["status"] == "done"
     assert record["runtime_seq"] == 1
+    assert record["runtime_terminal_recorded"] is True
     assert len(client.runtime_events) == 1
     _, identity, runtime_seq, event_type, payload, key = client.runtime_events[0]
     assert identity == make_execute_identity()
@@ -142,27 +146,20 @@ def test_response_loss_then_restart_replays_only_same_runtime_event(
         )
 
     client.record_runtime_event = replay_receipt  # type: ignore[method-assign]
-    second = execute.run_execute_task(
-        config,
+    second = run_runtime_event_task(
         client,
-        FakeContainerManager(),
-        project,
-        "new graph",
-        step,
-        config.workers[0],
-        make_execute_identity(),
-        "release-key",
-        "commit-key",
-        TaskCancellation(),
-        recovery_store=StepRecoveryStore(tmp_path / "recovery"),
+        project.project.id,
+        step.id,
+        StepRecoveryStore(tmp_path / "recovery"),
     )
 
     recovered = store.load(project.project.id, step.id)
-    assert second == "success"
+    assert second == "delivered"
     assert sent_keys == [stable_key, stable_key]
     assert recovered is not None
     assert recovered["status"] == "done"
     assert recovered["runtime_seq"] == 1
+    assert recovered["runtime_terminal_recorded"] is True
 
 
 @pytest.mark.parametrize(
@@ -264,15 +261,17 @@ def test_commit_pending_event_recovery_restores_commit_then_concludes_without_ac
             AssertionError("process action must not replay")
         ),
     )
-    second = execute.run_execute_task(
-        config, client, FakeContainerManager(), project, "new graph", step,
-        config.workers[0], identity, "release-key", "commit-key",
-        TaskCancellation(), recovery_store=StepRecoveryStore(tmp_path / "recovery"),
+    second = run_runtime_event_task(
+        client,
+        project.project.id,
+        step.id,
+        StepRecoveryStore(tmp_path / "recovery"),
     )
     restored = store.load(project.project.id, step.id)
-    assert second == "commit_pending"
+    assert second == "delivered"
     assert restored is not None and restored["status"] == "commit_pending"
     assert restored["runtime_seq"] == 1
+    assert restored["runtime_terminal_recorded"] is True
     restored["retry_after"] = 0
     store.save(restored)
 
@@ -353,3 +352,224 @@ def test_cancelled_and_failed_terminal_mapping(
         "reason": expected_reason,
     }
     assert client.runtime_events[0][3] == "runtime_terminal"
+
+
+def _save_running_record(
+    store: StepRecoveryStore,
+    config,
+    project,
+    step,
+    *,
+    runtime_seq: int,
+    runtime_terminal_recorded: bool,
+) -> None:
+    identity = make_execute_identity()
+    store.save(
+        {
+            "project_id": project.project.id,
+            "step_id": step.id,
+            "status": "running",
+            "instance": [project.project.created_at, step.created_at],
+            "execution_id": identity.execution_id,
+            "project_epoch": identity.project_epoch,
+            "generation": identity.generation,
+            "lease_expires_at": identity.lease_expires_at,
+            "worker": config.workers[0].name,
+            "worker_identity": worker_identity(config.workers[0]),
+            "release_key": "release-key",
+            "commit_key": "commit-key",
+            "runtime_seq": runtime_seq,
+            "runtime_terminal_recorded": runtime_terminal_recorded,
+            "runtime_terminal_key": "runtime-terminal-key",
+            "session": None,
+            "graph_yaml": "graph",
+            "summary_attempts": 0,
+            "commit_attempts": 0,
+            "created_at": time.time(),
+            "retry_after": 0,
+        }
+    )
+
+
+def test_preadvanced_runtime_sequence_emits_terminal_at_next_sequence(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    store = StepRecoveryStore(tmp_path / "recovery")
+    _save_running_record(
+        store,
+        config,
+        project,
+        step,
+        runtime_seq=7,
+        runtime_terminal_recorded=False,
+    )
+    _install_runtime(
+        monkeypatch,
+        ProcessResult(
+            0,
+            '{"accepted":true,"data":{"description":"durable result"}}',
+            "",
+        ),
+    )
+
+    outcome = execute.run_execute_task(
+        config, client, FakeContainerManager(), project, "graph", step,
+        config.workers[0], make_execute_identity(), "release-key", "commit-key",
+        TaskCancellation(), recovery_store=store,
+    )
+
+    record = store.load(project.project.id, step.id)
+    assert outcome == "success"
+    assert record is not None
+    assert record["runtime_seq"] == 8
+    assert record["runtime_terminal_recorded"] is True
+    assert client.runtime_events[0][2] == 8
+
+
+def test_recorded_terminal_is_not_emitted_again(monkeypatch, tmp_path) -> None:
+    config = make_config()
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    store = StepRecoveryStore(tmp_path / "recovery")
+    _save_running_record(
+        store,
+        config,
+        project,
+        step,
+        runtime_seq=7,
+        runtime_terminal_recorded=True,
+    )
+    _install_runtime(
+        monkeypatch,
+        ProcessResult(
+            0,
+            '{"accepted":true,"data":{"description":"durable result"}}',
+            "",
+        ),
+    )
+
+    outcome = execute.run_execute_task(
+        config, client, FakeContainerManager(), project, "graph", step,
+        config.workers[0], make_execute_identity(), "release-key", "commit-key",
+        TaskCancellation(), recovery_store=store,
+    )
+
+    record = store.load(project.project.id, step.id)
+    assert outcome == "success"
+    assert record is not None
+    assert record["runtime_seq"] == 7
+    assert record["runtime_terminal_recorded"] is True
+    assert client.runtime_events == []
+
+
+def test_post_ack_checkpoint_failure_retains_pending_event_and_key(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    store = StepRecoveryStore(tmp_path / "recovery")
+    identity = make_execute_identity()
+    event = {
+        "runtime_seq": 4,
+        "type": "runtime_terminal",
+        "payload": {"outcome": "failed", "exit_code": None, "reason": "failed"},
+    }
+    store.save(
+        {
+            "project_id": project.project.id,
+            "step_id": step.id,
+            "status": "runtime_event_pending",
+            "instance": [project.project.created_at, step.created_at],
+            "execution_id": identity.execution_id,
+            "project_epoch": identity.project_epoch,
+            "generation": identity.generation,
+            "lease_expires_at": identity.lease_expires_at,
+            "worker": config.workers[0].name,
+            "worker_identity": worker_identity(config.workers[0]),
+            "release_key": "release-key",
+            "commit_key": "commit-key",
+            "runtime_seq": 3,
+            "runtime_terminal_recorded": False,
+            "runtime_terminal_key": "stable-event-key",
+            "runtime_event": event,
+            "post_event_status": "needs_attention",
+            "runtime_event_outcome": "failed",
+            "summary_attempts": 0,
+            "commit_attempts": 0,
+            "created_at": time.time(),
+            "retry_after": 0,
+        }
+    )
+    save = store.save
+    calls = 0
+
+    def fail_first_save(value):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("injected post-ack persistence failure")
+        save(value)
+
+    monkeypatch.setattr(store, "save", fail_first_save)
+
+    outcome = run_runtime_event_task(client, project.project.id, step.id, store)
+
+    record = StepRecoveryStore(tmp_path / "recovery").load(project.project.id, step.id)
+    assert outcome == "pending"
+    assert record is not None
+    assert record["status"] == "runtime_event_pending"
+    assert record["runtime_event"] == event
+    assert record["runtime_terminal_key"] == "stable-event-key"
+    assert record["runtime_terminal_recorded"] is False
+    assert client.runtime_events[0][5] == "stable-event-key"
+
+
+def test_runtime_event_task_rejects_unreadable_stored_identity_before_send(
+    tmp_path,
+) -> None:
+    config = make_config()
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    store = StepRecoveryStore(tmp_path / "recovery")
+    identity = make_execute_identity()
+    store.save(
+        {
+            "project_id": project.project.id,
+            "step_id": step.id,
+            "status": "runtime_event_pending",
+            "instance": [project.project.created_at, step.created_at],
+            "execution_id": identity.execution_id,
+            "project_epoch": identity.project_epoch,
+            "generation": identity.generation,
+            "lease_expires_at": "not-a-timestamp",
+            "commit_key": "commit-key",
+            "runtime_seq": 0,
+            "runtime_terminal_recorded": False,
+            "runtime_terminal_key": "stable-event-key",
+            "runtime_event": {
+                "runtime_seq": 1,
+                "type": "runtime_terminal",
+                "payload": {"outcome": "failed", "exit_code": None, "reason": "failed"},
+            },
+            "post_event_status": "needs_attention",
+            "runtime_event_outcome": "failed",
+            "retry_after": 0,
+        }
+    )
+
+    outcome = run_runtime_event_task(client, project.project.id, step.id, store)
+
+    record = store.load(project.project.id, step.id)
+    assert outcome == "needs_attention"
+    assert record is not None
+    assert record["status"] == "needs_attention"
+    assert record["reason"] == "runtime_event_identity_unreadable"
+    assert client.runtime_events == []

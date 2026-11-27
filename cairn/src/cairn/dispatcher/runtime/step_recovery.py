@@ -53,6 +53,8 @@ class StepRecoveryStore:
             if (type(runtime_seq) is not int or runtime_seq < 0
                     or runtime_seq > 2**53 - 1):
                 raise ValueError('invalid runtime sequence')
+            if type(value.get('runtime_terminal_recorded')) is not bool:
+                raise ValueError('invalid runtime terminal state')
             runtime_terminal_key = value.get('runtime_terminal_key')
             if (not isinstance(runtime_terminal_key, str) or not runtime_terminal_key
                     or len(runtime_terminal_key) > 128):
@@ -84,6 +86,7 @@ class StepRecoveryStore:
                     value.get('runtime_event'), strict=True,
                 )
                 if (event.type != 'runtime_terminal'
+                        or value['runtime_terminal_recorded']
                         or event.runtime_seq != runtime_seq + 1
                         or value.get('post_event_status') not in {
                             'commit_pending', 'needs_attention', 'done'

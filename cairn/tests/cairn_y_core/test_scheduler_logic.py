@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import Future
 from unittest.mock import patch
 
 from cairn.dispatcher.models import DecideCheckpoint
@@ -274,3 +276,34 @@ def test_initialize_decide_checkpoint_only_for_active_projects_with_open_steps()
     assert "proj_002" not in loop.decide_checkpoints
     assert loop.decide_checkpoints["proj_001"].open_step_count == 1
     assert loop.decide_checkpoints["proj_001"].goal_count == 1
+
+
+def test_runtime_event_reap_does_not_change_worker_or_project_accounting() -> None:
+    from cairn.dispatcher.models import RunningTask
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.runtime_project_ids = {"occupied"}
+    loop.worker_unhealthy_until = {"worker-a": 11.0}
+    loop.worker_rejected_until = {("p", "execute", "worker-a"): 12.0}
+    loop.worker_failed_until = {("p", "execute", "worker-a"): 13.0}
+    loop.worker_failure_counts = {("p", "execute", "worker-a"): 2}
+    loop.task_history = deque(maxlen=10)
+    loop._log_state = {}
+    futures: list[Future[str]] = []
+    for outcome in ("failed", "unhealthy"):
+        future: Future[str] = Future()
+        future.set_result(outcome)
+        futures.append(future)
+        loop.futures = {
+            future: RunningTask(
+                "proj_001", "runtime_event", None, None, step_id="s001",
+            )
+        }
+        loop._reap_futures()
+
+    assert loop.runtime_project_ids == {"occupied"}
+    assert loop.worker_unhealthy_until == {"worker-a": 11.0}
+    assert loop.worker_rejected_until == {("p", "execute", "worker-a"): 12.0}
+    assert loop.worker_failed_until == {("p", "execute", "worker-a"): 13.0}
+    assert loop.worker_failure_counts == {("p", "execute", "worker-a"): 2}
+    assert list(loop.task_history) == []

@@ -1,12 +1,12 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T13:26:46Z
+마지막 갱신: 2026-11-27T13:55:52Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
 R0 branch: `dot/r0-v02` at `3a8cd27`
 
-Latest WIP implementation: receipt-backed Execute `runtime_terminal` producer 단위
+Latest WIP implementation: `runtime_terminal` event-only scheduler/accounting 보정 단위
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -28,7 +28,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | R1 / PR-02 | `in_progress` | versioned additive migration, schema checksum, explicit migration, legacy 격리, receipts/events/artifacts storage, RFC 8785 hash, Project 생성 receipt, Hint K/event/receipt | 나머지 operator mutation receipt/revision, status CAS, Artifact API |
 | R1 / PR-03 | `not_started` | 없음 | Decide input snapshot K/P/E, acknowledgement, lost-notification recovery |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
-| R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; stop/resume epoch fence; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation, status command receipt/CAS |
+| R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; stop/resume epoch fence; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 worker-independent event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation, status command receipt/CAS |
 | R2 / PR-06 | `in_progress` | POSIX LocalProcess의 communicate 단일 signalling/reap owner, 비동기 cancel/kill request, clean EOF 관측, bounded TERM→KILL, container exec/stream 보수적 관측; Execute control outcome의 `runtime_terminal` 제출 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, `cleanup_confirmed` producer |
 | R3 이후 | `not_started` | 기존 Pi CLI baseline 보존 | SDK sidecar, parity, live Fact, auth/evidence/Burp, 평가 |
 
@@ -62,13 +62,14 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 
 - 단위 label: `R1/PR-05 receipt-backed runtime_terminal producer`.
 - 구현 상태: `CairnClient.record_runtime_event`가 exact execution event path, full Execute identity header와 caller-owned key를 사용하고 strict response를 검증한다. Transport/unreadable success/5xx만 같은 key로 최대 한 번 즉시 재시도한다.
-- durable 상태: `claim_pending` 전에 `runtime_seq=0`과 stable `runtime_terminal_key`를 저장하고 모든 Step recovery 상태에서 검증·보존한다. 전송 전에 exact body, `last+1` sequence와 `post_event_status`를 `runtime_event_pending`으로 fsync한다. 불확실 응답은 event command만 재시도하고 definitive 4xx는 `needs_attention`이다.
-- scheduler/task 상태: concluded/claimed Step과 inactive Project의 pending event를 우선 제출하며 새 claim, process action, container, heartbeat, conclude, release를 실행하지 않는다. 성공 domain 결과는 event pending이어도 `success`를 유지한다. `summary_pending`에는 event를 만들지 않고 `commit_pending`에는 terminal event 후 원래 commit recovery 상태를 복원한다.
+- durable 상태: `claim_pending` 전에 `runtime_seq=0`, explicit `runtime_terminal_recorded=false`와 stable `runtime_terminal_key`를 저장하고 모든 새 Step recovery 상태에서 검증·보존한다. 전송 전에 exact body, `last+1` sequence와 `post_event_status`를 `runtime_event_pending`으로 fsync한다. accepted terminal은 flag를 true로 바꾸며, sequence가 이미 전진했어도 flag가 false이면 다음 sequence에 terminal을 만든다. 불확실 응답은 event command만 재시도하고 definitive 4xx는 `needs_attention`이다.
+- scheduler/task 상태: dedicated `run_runtime_event_task`가 project/step journal을 직접 load하고 stored Execute identity를 검증한 뒤 terminal receipt만 전송한다. concluded/claimed Step과 inactive Project의 pending event를 우선 제출하며 WorkerConfig/worker identity 선택, 새 claim, driver/process action, container, heartbeat, conclude, release, cancellation을 요구하지 않는다. `runtime_event` future는 runtime-project admission, worker busy/history/health/rejection/failure accounting에서 제외되고 Step별 in-flight 중복만 막는다. 성공 domain 결과는 event pending이어도 `success`를 유지한다. `summary_pending`에는 event를 만들지 않고 `commit_pending`에는 terminal event 후 원래 commit recovery 상태를 복원한다.
 - mapping: success와 commit-pending control completion은 `settled`; cancellation은 bounded reason의 `cancelled`; failed/unhealthy/rejected/needs-attention은 bounded reason의 `failed`; 모든 producer event의 `exit_code`는 관측을 과장하지 않도록 `null`이다.
 - cleanup 경계: 이 단위는 `cleanup_confirmed`를 한 번도 emit하지 않고 reconciliation을 지우거나 reclaim을 열지 않는다. recovery store 없는 호출은 action 전에 만든 in-memory caller key로 best effort 제출하며 불확실 delivery를 durable이라고 부르지 않는다.
-- 검증: network-denied focused protocol/scheduler/worker/recovery/mock/runtime-event `75 passed`, B1 mock subprocess `14 passed`, network-denied full `493 passed`와 아래 known failure `1 failed`; 새/변경 test는 client same-key retry/strict validation, exact-once success, response-loss restart, 5xx/4xx 분류, commit-pending event→commit recovery, summary suppression, cancelled/failed mapping, stable monotonic sequence/key, inactive/concluded scheduler recovery와 in-process server의 cleanup 0을 포함한다.
-- 독립 리뷰: `pending`.
-- 다음 action: trusted reconciliation 또는 Project status receipt/CAS. Unknown process가 남을 수 있는 상태에서 cleanup event emission을 다음 단위로 선택하지 않는다.
+- legacy journal 정책: guide 03 §7.2.7에 따라 이 변경 전 version 1 journal 중 identity/key/runtime fields 또는 `runtime_terminal_recorded`가 없는 파일은 자동 이행하지 않는다. 원본 bytes를 보존하고 `checkpoint_unreadable`/`needs_attention`으로 격리하며 action, claim, replacement key를 만들지 않는다. 운영자가 별도 검증 후 명시적으로 import하거나 attention 상태로 유지해야 한다.
+- 검증: network-denied focused protocol/scheduler/worker/recovery/mock/runtime-event `83 passed`, B1 mock subprocess `16 passed`, network-denied full `501 passed`와 아래 known failure `1 failed`; 새/변경 test는 removed/disabled/changed worker recovery, full runtime-project cap 불변, event future accounting 분리, Step in-flight dedup, inactive/concluded recovery, post-ack checkpoint failure의 same event/key 보존, pre-advanced sequence와 explicit terminal flag, legacy v1 byte 보존과 ineligible replay를 포함한다.
+- 독립 리뷰: 이전 `b38e3c1` producer review는 scheduler/accounting과 legacy 문서 회귀 때문에 block이었다. 이 보정 commit의 독립 재리뷰는 `pending`이다.
+- 다음 action: 이 scheduler/accounting 보정 재리뷰 후 trusted reconciliation 또는 Project status receipt/CAS. Unknown process가 남을 수 있는 상태에서 cleanup event emission을 다음 단위로 선택하지 않는다.
 
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
 
@@ -89,9 +90,9 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
-- Network-denied protocol/scheduler/worker/recovery/mock/runtime-event focused: `75 passed`, `0 failed`, `0 skipped`
-- B1 mock subprocess: `14 passed`, `0 failed`, `0 skipped`
-- Network-denied full `cairn/tests`: `493 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
+- Network-denied protocol/scheduler/worker/recovery/mock/runtime-event focused: `83 passed`, `0 failed`, `0 skipped`
+- B1 mock subprocess: `16 passed`, `0 failed`, `0 skipped`
+- Network-denied full `cairn/tests`: `501 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
 - 이전 process/local/runtime/cancellation focused: `62 passed`, `0 failed`, `0 skipped`
 - Process observation tests: `19 passed`; fake-only ENOSYS fallback, missing waitid attribute, ECHILD/unexpected-error fail-closed, missing SIGKILL root fallback, concurrent cancel ordering, before/after request, timeout/read-error evidence를 포함
 - TaskCancellation/HeartbeatLease regression은 focused `test_runtime_logic.py`의 `6 passed`에 포함

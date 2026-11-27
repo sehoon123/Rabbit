@@ -63,44 +63,6 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
         recovery_store.save(updated)
         record.update(updates)
 
-    if record is not None and record.get("status") == "runtime_event_pending":
-        stored_identity = (
-            record.get("execution_id"),
-            record.get("project_epoch"),
-            record.get("generation"),
-        )
-        current_identity = (
-            identity.execution_id,
-            identity.project_epoch,
-            identity.generation,
-        )
-        if stored_identity != current_identity:
-            checkpoint(status="needs_attention", reason="task_execution_identity_changed")
-            return "needs_attention"
-        outcome = record["runtime_event_outcome"]
-        try:
-            report_runtime_terminal(
-                client,
-                pid,
-                identity,
-                record,
-                record["runtime_event"]["payload"],
-                record["post_event_status"],
-                outcome,
-                checkpoint,
-            )
-        except Exception:
-            LOG.exception(
-                "runtime_terminal recovery failed project=%s step=%s", pid, step.id,
-            )
-            if record.get("status") != "runtime_event_pending":
-                raise
-            checkpoint(
-                status="runtime_event_pending",
-                retry_after=time.time() + 5,
-            )
-        return outcome
-
     if record is not None and not recovery_store.ready(record, identity):
         updates = {
             "status": "needs_attention",
@@ -135,10 +97,13 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
             "execution_id": identity.execution_id,
             "project_epoch": identity.project_epoch,
             "generation": identity.generation,
+            "lease_expires_at": identity.lease_expires_at,
             "worker": worker.name,
             "worker_identity": worker_identity(worker),
+            "release_key": release_key,
             "commit_key": commit_key,
             "runtime_seq": 0,
+            "runtime_terminal_recorded": False,
             "runtime_terminal_key": uuid.uuid4().hex,
             "session": None,
             "graph_yaml": export_yaml,
@@ -205,7 +170,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
         )
         return pending
 
-    if record["runtime_seq"] == 0:
+    if not record["runtime_terminal_recorded"]:
         record["last_outcome"] = result
         reason = record.get("interruption_reason") or cancellation.reason
         try:

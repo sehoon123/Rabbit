@@ -11,8 +11,8 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 class RunningTask:
     project_id: str
     task_type: str
-    worker_name: str
-    cancellation: TaskCancellation
+    worker_name: str | None
+    cancellation: TaskCancellation | None
     execution_identity: ExecuteIdentity | None = None
     release_key: str | None = None
     started_at: float = 0.0
