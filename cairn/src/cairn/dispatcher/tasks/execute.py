@@ -57,6 +57,8 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
         return result
 
     record = recovery_store.for_step(project, step)
+    if record is not None and record.get("reason") == "checkpoint_unreadable":
+        return "needs_attention"
 
     def checkpoint(**updates):
         updated = {**record, **updates}

@@ -4,8 +4,12 @@ import json
 import time
 
 from cairn.dispatcher.protocol.client import ExecuteIdentity
+from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
+from cairn.dispatcher.tasks.execute import run_execute_task
 from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
+
+from conftest import make_config, make_project, make_step
 
 
 def _identity(execution_id: str, generation: int) -> ExecuteIdentity:
@@ -101,14 +105,32 @@ def test_legacy_v1_journal_is_preserved_and_never_authorizes_replay(tmp_path) ->
     path.write_bytes(source)
     calls: list[tuple] = []
 
-    class RefuseActionClient:
+    class RefuseActions:
         def record_runtime_event(self, *args):
             calls.append(args)
             raise AssertionError("legacy journal must not authorize an event")
 
+        def __getattr__(self, name):
+            raise AssertionError(f"legacy journal must not authorize {name}")
+
+    client = RefuseActions()
     record = store.load("proj_001", "s001")
-    outcome = run_runtime_event_task(
-        RefuseActionClient(), "proj_001", "s001", store,
+    event_outcome = run_runtime_event_task(client, "proj_001", "s001", store)
+    config = make_config()
+    project = make_project(steps=[make_step()])
+    execute_outcome = run_execute_task(
+        config,
+        client,
+        RefuseActions(),
+        project,
+        "graph",
+        project.steps[0],
+        config.workers[0],
+        _identity(legacy["execution_id"], legacy["generation"]),
+        "replacement-release-key",
+        legacy["commit_key"],
+        TaskCancellation(),
+        recovery_store=store,
     )
 
     assert record == {
@@ -118,7 +140,8 @@ def test_legacy_v1_journal_is_preserved_and_never_authorizes_replay(tmp_path) ->
         "step_id": "s001",
     }
     assert not store.eligible(record)
-    assert outcome == "needs_attention"
+    assert event_outcome == "needs_attention"
+    assert execute_outcome == "needs_attention"
     assert calls == []
     assert path.read_bytes() == source
     assert "runtime_terminal_key" not in json.loads(path.read_text())
