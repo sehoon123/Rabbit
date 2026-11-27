@@ -1894,22 +1894,30 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
     hints: initial?.hints?.map((hint) => hint.content).join("\n") || "",
   });
   const [saving, setSaving] = useState(false);
+  const pendingSubmission = useRef(null);
 
   const submit = async (event) => {
     event.preventDefault();
+    const body = {
+      title: form.title,
+      origin: form.origin,
+      goal: form.goal,
+      hints: parseHintLines(form.hints, HUMAN_WORKER),
+    };
+    const signature = JSON.stringify(body);
+    if (pendingSubmission.current?.signature !== signature) {
+      pendingSubmission.current = { signature, key: crypto.randomUUID() };
+    }
     setSaving(true);
     try {
       const detail = await runAction("项目已创建", () =>
         apiRequest("/projects", {
           method: "POST",
-          body: {
-            title: form.title,
-            origin: form.origin,
-            goal: form.goal,
-            hints: parseHintLines(form.hints, HUMAN_WORKER),
-          },
+          body,
+          headers: { "Idempotency-Key": pendingSubmission.current.key },
         }),
       );
+      pendingSubmission.current = null;
       onCreated(detail.project.id);
     } finally {
       setSaving(false);

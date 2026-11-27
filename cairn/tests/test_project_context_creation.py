@@ -3,15 +3,19 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
+
+
+def _test_actor(request: Request) -> None:
+    request.state.actor_id = "user:test"
 
 
 def _app() -> FastAPI:
     from cairn.server.routers import projects
 
     app = FastAPI()
-    app.include_router(projects.router)
+    app.include_router(projects.router, dependencies=[Depends(_test_actor)])
     return app
 
 
@@ -27,6 +31,7 @@ def test_create_project_auto_generates_project_context_file(temp_db, tmp_path, m
     client = TestClient(_app())
     response = client.post(
         "/projects",
+        headers={"Idempotency-Key": "context-create"},
         json={
             "title": "Context project",
             "origin": "公网可达但属于授权测试环境",
@@ -75,6 +80,7 @@ def test_create_project_does_not_overwrite_existing_project_context_file(temp_db
     client = TestClient(_app())
     response = client.post(
         "/projects",
+        headers={"Idempotency-Key": "context-existing"},
         json={
             "title": "Existing context project",
             "origin": "新 origin",
@@ -96,6 +102,7 @@ def test_create_project_still_succeeds_when_context_file_generation_fails(temp_d
     client = TestClient(_app())
     response = client.post(
         "/projects",
+        headers={"Idempotency-Key": "context-failure"},
         json={
             "title": "Best effort context project",
             "origin": "origin fact",

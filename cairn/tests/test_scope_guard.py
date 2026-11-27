@@ -1,21 +1,27 @@
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
+
+
+def _test_actor(request: Request) -> None:
+    request.state.actor_id = "user:test"
 
 
 def _app() -> FastAPI:
     from cairn.server.routers import intents, projects
 
     app = FastAPI()
-    app.include_router(projects.router)
-    app.include_router(intents.router)
+    dependencies = [Depends(_test_actor)]
+    app.include_router(projects.router, dependencies=dependencies)
+    app.include_router(intents.router, dependencies=dependencies)
     return app
 
 
 def _create_scoped_project(client: TestClient) -> dict:
     response = client.post(
         "/projects",
+        headers={"Idempotency-Key": "scope-create"},
         json={
             "title": "Scoped project",
             "origin": "http://202.194.20.64/ 授权测试目标",
@@ -54,6 +60,7 @@ def test_scope_text_does_not_block_newly_reported_targets_at_api_boundary(temp_d
     client = TestClient(_app())
     response = client.post(
         "/projects",
+        headers={"Idempotency-Key": "scope-strict-create"},
         json={
             "title": "Strict by default",
             "origin": "http://10.102.35.135/ http://10.102.35.134/",

@@ -1,6 +1,15 @@
-from fastapi import APIRouter, HTTPException
+from typing import Annotated
+
+from fastapi import APIRouter, Header, HTTPException, Request, Response
+import rfc8785
 
 from cairn.project_context_files import ensure_project_context_file
+from cairn.server.commands import (
+    IdempotencyConflict,
+    canonical_request_hash,
+    load_receipt,
+    record_receipt,
+)
 from cairn.server.db import get_conn
 from cairn.server.models import (
     CompleteRequest,
@@ -87,60 +96,135 @@ def list_projects():
 
 
 @router.post("/projects", response_model=ProjectDetail, status_code=201)
-def create_project(body: CreateProjectRequest):
+def create_project(
+    body: CreateProjectRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+):
+    actor_id = getattr(request.state, "actor_id", None)
+    if not actor_id:
+        raise HTTPException(401, "Authenticated actor required")
+    try:
+        request_hash = canonical_request_hash(
+            method="POST",
+            path="/projects",
+            body=body.model_dump(mode="json"),
+            identity=None,
+            expected_planning_revision=None,
+        )
+    except rfc8785.CanonicalizationError as exc:
+        raise HTTPException(422, "Request cannot be canonicalized") from exc
+
+    replayed = False
     with get_conn() as conn:
-        pid = next_project_id(conn)
-        now = utcnow()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            receipt = load_receipt(
+                conn,
+                scope_key="project-create",
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+            )
+        except IdempotencyConflict as exc:
+            raise HTTPException(
+                409,
+                {"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
+            ) from exc
 
-        conn.execute(
-            "INSERT INTO projects (id, title, status, bootstrap_enabled, created_at, protocol_mode, "
-            "project_epoch, decide_generation, knowledge_revision, planning_revision, "
-            "acknowledged_knowledge_revision, event_seq, acknowledged_decision_event_seq) "
-            "VALUES (?, ?, 'active', 1, ?, 'strict_v1', 0, 0, 0, 0, 0, 0, 0)",
-            (pid, body.title, now),
-        )
-        conn.execute(
-            "INSERT INTO facts (id, project_id, description, producer_step_id, producer_execution_id, kind, created_at) "
-            "VALUES (?, ?, ?, NULL, NULL, 'observation', ?)",
-            ("origin", pid, body.origin, now),
-        )
-
-        # Create the main goal (no longer a Fact)
-        gid = next_goal_id(conn, pid)
-        conn.execute(
-            "INSERT INTO goals (id, project_id, description, parent_goal_id, status, priority, created_at, completed_at) "
-            "VALUES (?, ?, ?, NULL, 'active', 0, ?, NULL)",
-            (gid, pid, body.goal, now),
-        )
-
-        hints = []
-        if body.hints:
-            for h in body.hints:
-                hid = next_hint_id(conn, pid)
+        if receipt is not None:
+            result = ProjectDetail.model_validate(receipt.response_body)
+            metadata = receipt.response_meta
+            replayed = True
+        else:
+            pid = next_project_id(conn)
+            now = utcnow()
+            conn.execute(
+                "INSERT INTO projects (id, title, status, bootstrap_enabled, created_at, protocol_mode, "
+                "project_epoch, decide_generation, knowledge_revision, planning_revision, "
+                "acknowledged_knowledge_revision, event_seq, acknowledged_decision_event_seq) "
+                "VALUES (?, ?, 'active', 1, ?, 'strict_v1', 0, 0, 0, 0, 0, 0, 0)",
+                (pid, body.title, now),
+            )
+            conn.execute(
+                "INSERT INTO facts (id, project_id, description, producer_step_id, "
+                "producer_execution_id, kind, created_at) "
+                "VALUES (?, ?, ?, NULL, NULL, 'observation', ?)",
+                ("origin", pid, body.origin, now),
+            )
+            gid = next_goal_id(conn, pid)
+            conn.execute(
+                "INSERT INTO goals (id, project_id, description, parent_goal_id, status, "
+                "priority, created_at, completed_at) "
+                "VALUES (?, ?, ?, NULL, 'active', 0, ?, NULL)",
+                (gid, pid, body.goal, now),
+            )
+            hints = []
+            for hint in body.hints or []:
+                hint_id = next_hint_id(conn, pid)
                 conn.execute(
-                    "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (hid, pid, h.content, h.creator, now),
+                    "INSERT INTO hints (id, project_id, content, creator, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (hint_id, pid, hint.content, hint.creator, now),
                 )
-                hints.append(Hint(id=hid, content=h.content, creator=h.creator, created_at=now))
-
-        ensure_project_context_file(pid, body.origin, body.goal)
-
-        return ProjectDetail(
-            project=ProjectMeta(
-                id=pid,
-                title=body.title,
-                status="active",
-                bootstrap_enabled=True,
+                hints.append(
+                    Hint(id=hint_id, content=hint.content, creator=hint.creator, created_at=now)
+                )
+            result = ProjectDetail(
+                project=ProjectMeta(
+                    id=pid,
+                    title=body.title,
+                    status="active",
+                    bootstrap_enabled=True,
+                    created_at=now,
+                    decide=None,
+                ),
+                facts=[Fact(id="origin", description=body.origin)],
+                steps=[],
+                goals=[
+                    Goal(
+                        id=gid,
+                        description=body.goal,
+                        parent_goal_id=None,
+                        status="active",
+                        priority=0,
+                        created_at=now,
+                        completed_at=None,
+                    )
+                ],
+                findings=[],
+                hints=hints,
+            )
+            metadata = {
+                "knowledge_revision": 0,
+                "planning_revision": 0,
+                "event_seq": 0,
+            }
+            record_receipt(
+                conn,
+                scope_key="project-create",
+                project_id=pid,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                method="POST",
+                path="/projects",
+                execution_id=None,
+                status_code=201,
+                response_body=result.model_dump(mode="json", by_alias=True),
+                response_meta=metadata,
                 created_at=now,
-                decide=None,
-            ),
-            facts=[Fact(id="origin", description=body.origin)],
-            steps=[],
-            goals=[Goal(id=gid, description=body.goal, parent_goal_id=None,
-                        status="active", priority=0, created_at=now, completed_at=None)],
-            findings=[],
-            hints=hints,
-        )
+            )
+
+    ensure_project_context_file(result.project.id, body.origin, body.goal)
+    response.headers["X-Rabbit-Knowledge-Revision"] = str(metadata["knowledge_revision"])
+    response.headers["X-Rabbit-Planning-Revision"] = str(metadata["planning_revision"])
+    response.headers["X-Rabbit-Event-Seq"] = str(metadata["event_seq"])
+    response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
+    return result
 
 
 @router.get("/projects/{project_id}", response_model=ProjectDetail)

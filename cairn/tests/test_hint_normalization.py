@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import yaml
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
 from cairn.server import db
@@ -23,13 +23,18 @@ def _insert_project(project_id: str, title: str = "Project One") -> None:
         )
 
 
+def _test_actor(request: Request) -> None:
+    request.state.actor_id = "user:test"
+
+
 def _app() -> FastAPI:
     from cairn.server.routers import export, hints, projects
 
     app = FastAPI()
-    app.include_router(projects.router)
-    app.include_router(hints.router)
-    app.include_router(export.router)
+    dependencies = [Depends(_test_actor)]
+    app.include_router(projects.router, dependencies=dependencies)
+    app.include_router(hints.router, dependencies=dependencies)
+    app.include_router(export.router, dependencies=dependencies)
     return app
 
 
@@ -38,6 +43,7 @@ def test_create_project_normalizes_inline_hint_content(temp_db):
 
     response = client.post(
         "/projects",
+        headers={"Idempotency-Key": "hint-normalization-create"},
         json={
             "title": "Hint project",
             "origin": "origin fact",

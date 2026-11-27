@@ -351,6 +351,7 @@ def _dispatch_and_wait(loop: DispatcherLoop) -> None:
 def _create_project(http: TestClient) -> str:
     response = http.post(
         "/projects",
+        headers={"Idempotency-Key": "mock-e2e-create-project"},
         json={"title": "integration", "origin": "start", "goal": "finish"},
     )
     assert response.status_code == 201

@@ -1,18 +1,24 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import threading
+
 from fastapi.testclient import TestClient
 import pytest
 import yaml
 
 from cairn.server import db
 from cairn.server.app import app
-from conftest import configure_authenticated_test_client
+from conftest import TEST_INTERNAL_TOKEN, configure_authenticated_test_client
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch) -> TestClient:
     monkeypatch.setattr(db, "_db_path", None)
     db.migrate(tmp_path / "cairn.db")
+    context_root = tmp_path / "context"
+    context_root.mkdir()
+    monkeypatch.setenv("CAIRN_PROJECT_CONTEXT_ROOT", str(context_root))
     headers = configure_authenticated_test_client(monkeypatch)
     with TestClient(app, headers=headers) as test_client:
         yield test_client
@@ -21,6 +27,7 @@ def client(tmp_path, monkeypatch) -> TestClient:
 def _create_project(client: TestClient) -> str:
     response = client.post(
         "/projects",
+        headers={"Idempotency-Key": "server-api-create-project"},
         json={
             "title": "test",
             "origin": "starting point",
@@ -54,6 +61,136 @@ def test_new_project_persists_strict_protocol_with_zero_revisions(client: TestCl
         row["event_seq"],
         row["acknowledged_decision_event_seq"],
     ) == (0, 0, 0, 0, 0, 0, 0)
+
+
+def test_project_creation_openapi_declares_required_idempotency_header() -> None:
+    operation = app.openapi()["paths"]["/projects"]["post"]
+    header = next(
+        item for item in operation["parameters"] if item["name"] == "Idempotency-Key"
+    )
+
+    assert header["in"] == "header"
+    assert header["required"] is True
+    assert header["schema"]["minLength"] == 1
+    assert header["schema"]["maxLength"] == 128
+
+
+def test_project_creation_requires_idempotency_key(client: TestClient) -> None:
+    response = client.post(
+        "/projects",
+        json={"title": "missing key", "origin": "start", "goal": "finish"},
+    )
+
+    assert response.status_code == 422
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0
+
+
+def test_project_creation_replays_original_committed_response(client: TestClient) -> None:
+    payload = {"title": "idempotent", "origin": "start", "goal": "finish"}
+    headers = {"Idempotency-Key": "project-create-replay"}
+
+    first = client.post("/projects", headers=headers, json=payload)
+    replay = client.post("/projects", headers=headers, json=payload)
+
+    assert first.status_code == replay.status_code == 201
+    assert replay.json() == first.json()
+    assert first.headers["X-Rabbit-Receipt-Replayed"] == "false"
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    for name in (
+        "X-Rabbit-Knowledge-Revision",
+        "X-Rabbit-Planning-Revision",
+        "X-Rabbit-Event-Seq",
+    ):
+        assert first.headers[name] == replay.headers[name] == "0"
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM goals").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 1
+        assert conn.execute("SELECT value FROM counters WHERE name = 'project'").fetchone()[0] == 1
+        receipt = conn.execute("SELECT * FROM receipts").fetchone()
+    assert (receipt["scope_key"], receipt["actor_id"], receipt["project_id"]) == (
+        "project-create", "service:dispatcher", first.json()["project"]["id"]
+    )
+
+
+def test_project_creation_rejects_key_reuse_with_different_body(client: TestClient) -> None:
+    headers = {"Idempotency-Key": "project-create-conflict"}
+    first = client.post(
+        "/projects",
+        headers=headers,
+        json={"title": "first", "origin": "start", "goal": "finish"},
+    )
+    conflict = client.post(
+        "/projects",
+        headers=headers,
+        json={"title": "second", "origin": "start", "goal": "finish"},
+    )
+
+    assert first.status_code == 201
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 1
+
+
+def test_project_creation_rolls_back_domain_rows_when_receipt_fails(
+    client: TestClient, monkeypatch, tmp_path
+) -> None:
+    from cairn.server.routers import projects
+
+    def fail_receipt(*_args, **_kwargs):
+        raise RuntimeError("injected receipt failure")
+
+    monkeypatch.setattr(projects, "record_receipt", fail_receipt)
+    with pytest.raises(RuntimeError, match="injected receipt failure"):
+        client.post(
+            "/projects",
+            headers={"Idempotency-Key": "project-create-rollback"},
+            json={"title": "rollback", "origin": "start", "goal": "finish"},
+        )
+
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM goals").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 0
+        assert conn.execute("SELECT value FROM counters WHERE name = 'project'").fetchone()[0] == 0
+    assert list((tmp_path / "context" / "projects").glob("*.yaml")) == []
+
+
+def test_concurrent_project_creation_with_same_key_commits_once(client: TestClient) -> None:
+    payload = {"title": "concurrent", "origin": "start", "goal": "finish"}
+    barrier = threading.Barrier(2)
+
+    def submit():
+        contender = TestClient(
+            client.app,
+            headers={"X-Cairn-Internal-Token": TEST_INTERNAL_TOKEN},
+        )
+        try:
+            barrier.wait(timeout=5)
+            return contender.post(
+                "/projects",
+                headers={"Idempotency-Key": "project-create-concurrent"},
+                json=payload,
+            )
+        finally:
+            contender.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = [future.result(timeout=10) for future in [pool.submit(submit), pool.submit(submit)]]
+
+    assert [response.status_code for response in responses] == [201, 201]
+    assert responses[0].json() == responses[1].json()
+    assert {response.headers["X-Rabbit-Receipt-Replayed"] for response in responses} == {
+        "false", "true"
+    }
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 1
 
 
 def test_migrated_legacy_projects_reject_normal_mutation_and_resume_paths(client: TestClient) -> None:
