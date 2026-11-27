@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import hashlib
 import json
 import os
@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import threading
 import time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 import uuid
 
 from fastapi.testclient import TestClient
@@ -23,7 +23,8 @@ from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
-from cairn.server import db
+from cairn.server import app as server_app_module
+from cairn.server import db, report_agent_service
 from cairn.server.app import app
 from cairn.server.models import ProjectDetail, ProjectSummary, Settings
 from cairn.server.services import utcnow
@@ -399,7 +400,14 @@ def _loop(config: DispatchConfig, client: InProcessClient, containers: LocalCont
     return loop
 
 
-def _dispatch_and_wait(loop: DispatcherLoop) -> None:
+class _DispatchWaitTimeout(Exception):
+    pass
+
+
+def _dispatch_and_wait(
+    loop: DispatcherLoop, timeout_seconds: float | None = None,
+) -> None:
+    wait_started = time.monotonic() if timeout_seconds is not None else None
     loop._reap_futures()
     summaries = loop.client.list_projects()
     loop._initialize_decide_checkpoints(summaries)
@@ -409,7 +417,16 @@ def _dispatch_and_wait(loop: DispatcherLoop) -> None:
     loop._dispatch_available(summaries)
     if loop.futures:
         for future in list(loop.futures):
-            future.result(timeout=5)
+            timeout = 5.0
+            if timeout_seconds is not None:
+                assert wait_started is not None
+                timeout = max(0.0, timeout_seconds - (time.monotonic() - wait_started))
+            try:
+                future.result(timeout=timeout)
+            except FutureTimeoutError as exc:
+                if timeout_seconds is None or future.done():
+                    raise
+                raise _DispatchWaitTimeout from exc
         loop._reap_futures()
 
 
@@ -431,9 +448,40 @@ _OFFLINE_ORACLE_EXPECTATIONS = {
     "accepts-scripted-evidence": "mock fact for s002",
     "rejects-scripted-evidence": "fixture-only proof not produced by the chain",
 }
-_OFFLINE_FIXTURE_DIGEST = "sha256:" + hashlib.sha256(
-    b"rabbit-offline-mock-decide-execute-decide/v1"
-).hexdigest()
+
+
+def _offline_public_fixture() -> dict[str, Any]:
+    """Return the public workload used to configure and seed every S0 sample."""
+    config = _config(
+        decide=_phase(
+            "steps",
+            all_outcomes=_DECIDE_OUTCOMES,
+            rules=[{"fact_ids_gte": 3, "force": "complete"}],
+        ),
+        execute=_phase("fact", all_outcomes=_EXECUTE_OUTCOMES),
+    )
+    return {
+        "schema_version": "rabbit-offline-public-fixture/v1",
+        "fixture_id": "mock-decide-execute-decide",
+        "sample_seed": 1729,
+        "project": {"title": "integration", "origin": "start", "goal": "finish"},
+        "seed_step": {
+            "from": ["origin"],
+            "description": "seed step",
+            "creator": "seed-worker",
+            "fact": "seed fact",
+        },
+        "backend": "mock",
+        "profile": "mock",
+        "dispatch_config": config.model_dump(mode="json"),
+    }
+
+
+def _offline_fixture_digest(public_fixture: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        public_fixture, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 
 def _offline_source_revision() -> str:
@@ -447,33 +495,35 @@ def _offline_source_revision() -> str:
 class OfflineScriptedSampleManifest(BaseModel):
     """Resolved, secret-free identity for one test-only scripted workload."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
 
     schema_version: Literal["rabbit-offline-scripted-sample/v1"]
     sample_kind: Literal["offline_scripted"]
-    fixture_id: Literal["accepts-scripted-evidence", "rejects-scripted-evidence"]
+    fixture_id: Literal["mock-decide-execute-decide"]
     fixture_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     backend: Literal["mock"]
     seed: int = Field(ge=0)
     source_revision_label: str = Field(pattern=r"^[0-9a-f]{40}$")
     wall_cap_seconds: float = Field(gt=0)
+    cutoff_semantics: Literal["between_dispatch_rounds"]
 
 
 class OfflineScriptedSampleResult(BaseModel):
     """Externally judged result; unavailable runtime telemetry must stay null."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
 
     schema_version: Literal["rabbit-offline-scripted-result/v1"]
     sample_id: str = Field(pattern=r"^offline-[0-9a-f]{32}$")
     manifest_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     project_status: Literal["active", "completed"]
-    external_verdict: Literal["accepted", "rejected"]
+    external_verdict: Literal["accepted", "rejected", "censored"]
     solved: bool
     milestone_id: Literal["exact-scripted-evidence"]
     milestone_weight: float = Field(gt=0)
     weighted_milestone_achieved: float = Field(ge=0)
     timeout: bool
+    cutoff_semantics: Literal["between_dispatch_rounds"]
     elapsed_monotonic_seconds: float = Field(ge=0)
     first_observed_valid_monotonic_seconds: float | None = Field(default=None, ge=0)
     provider_input_tokens: None
@@ -486,8 +536,10 @@ class OfflineScriptedSampleResult(BaseModel):
     @model_validator(mode="after")
     def _validate_external_verdict(self) -> "OfflineScriptedSampleResult":
         accepted = self.external_verdict == "accepted"
+        if self.timeout != (self.external_verdict == "censored"):
+            raise ValueError("timeout results must be censored and only timeout results are censored")
         if self.solved != accepted:
-            raise ValueError("solved must come from the external verdict")
+            raise ValueError("solved must come from a non-timeout accepted verdict")
         if accepted != (self.first_observed_valid_monotonic_seconds is not None):
             raise ValueError("only an accepted verdict has a first valid observation")
         if self.weighted_milestone_achieved != (self.milestone_weight if accepted else 0.0):
@@ -497,9 +549,25 @@ class OfflineScriptedSampleResult(BaseModel):
             and self.first_observed_valid_monotonic_seconds > self.elapsed_monotonic_seconds
         ):
             raise ValueError("first valid observation cannot follow sample completion")
-        if self.timeout and self.project_status == "completed":
-            raise ValueError("a completed scripted sample cannot be marked timeout")
         return self
+
+
+def _offline_manifest(
+    public_fixture: dict[str, Any],
+    *,
+    wall_cap_seconds: float = 30.0,
+) -> OfflineScriptedSampleManifest:
+    return OfflineScriptedSampleManifest(
+        schema_version="rabbit-offline-scripted-sample/v1",
+        sample_kind="offline_scripted",
+        fixture_id=public_fixture["fixture_id"],
+        fixture_digest=_offline_fixture_digest(public_fixture),
+        backend="mock",
+        seed=public_fixture["sample_seed"],
+        source_revision_label=_offline_source_revision(),
+        wall_cap_seconds=wall_cap_seconds,
+        cutoff_semantics="between_dispatch_rounds",
+    )
 
 
 def _offline_manifest_digest(manifest: OfflineScriptedSampleManifest) -> str:
@@ -509,16 +577,34 @@ def _offline_manifest_digest(manifest: OfflineScriptedSampleManifest) -> str:
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 
-def _offline_oracle(fixture_id: str, project: ProjectDetail) -> bool:
-    expected = _OFFLINE_ORACLE_EXPECTATIONS[fixture_id]
+def _offline_oracle(oracle_case: str, project: ProjectDetail) -> bool:
+    expected = _OFFLINE_ORACLE_EXPECTATIONS[oracle_case]
     return any(fact.description == expected for fact in project.facts)
+
+
+def _stop_and_join_report_agent() -> None:
+    report_agent_service.stop_report_agent()
+    thread = report_agent_service._thread
+    if thread is not None:
+        thread.join(timeout=2.0)
+        assert not thread.is_alive(), "report agent did not stop before isolated S0 sample"
 
 
 def _run_offline_scripted_sample(
     root: Path,
     monkeypatch: pytest.MonkeyPatch,
     manifest: OfflineScriptedSampleManifest,
+    oracle_case: Literal["accepts-scripted-evidence", "rejects-scripted-evidence"],
+    *,
+    public_fixture: dict[str, Any] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> OfflineScriptedSampleResult:
+    public_fixture = public_fixture or _offline_public_fixture()
+    assert manifest.fixture_digest == _offline_fixture_digest(public_fixture)
+    assert manifest.fixture_id == public_fixture["fixture_id"]
+    assert manifest.backend == public_fixture["backend"] == "mock"
+    assert manifest.seed == public_fixture["sample_seed"]
+    assert public_fixture["profile"] == public_fixture["dispatch_config"]["runtime"]["prompt_group"]
     sample_id = f"offline-{uuid.uuid4().hex}"
     sample_root = root / sample_id
     sample_root.mkdir()
@@ -530,72 +616,111 @@ def _run_offline_scripted_sample(
     manifest_digest = _offline_manifest_digest(manifest)
     assert _offline_manifest_digest(resolved) == manifest_digest
 
-    monkeypatch.setattr(db, "_db_path", None)
-    db.migrate(sample_root / "cairn.db")
-    headers = configure_authenticated_test_client(monkeypatch)
-    started = time.monotonic()
-    first_observed_valid: float | None = None
-    timed_out = False
+    _stop_and_join_report_agent()
+    with monkeypatch.context() as sample_patch:
+        sample_patch.setattr(server_app_module, "start_report_agent", lambda: None)
+        sample_patch.setattr(server_app_module, "stop_report_agent", lambda: None)
+        sample_patch.setattr(db, "_db_path", None)
+        db.migrate(sample_root / "cairn.db")
+        headers = configure_authenticated_test_client(sample_patch)
+        started = monotonic()
+        deadline = started + manifest.wall_cap_seconds
+        measurement_ended = started
+        first_observed_valid: float | None = None
+        timed_out = False
 
-    with TestClient(app, headers=headers) as http:
-        client = InProcessClient(http)
-        loop = _loop(
-            _config(
-                decide=_phase(
-                    "steps",
-                    all_outcomes=_DECIDE_OUTCOMES,
-                    rules=[{"fact_ids_gte": 3, "force": "complete"}],
-                ),
-                execute=_phase("fact", all_outcomes=_EXECUTE_OUTCOMES),
-            ),
-            client,
-            LocalContainerManager(),
-        )
-        project_id = _create_project(http)
-        goal_id = _get_goal_id(http, project_id)
-        seed = client.create_step(
-            project_id, ["origin"], "seed step", "seed-worker", goal_id=goal_id
-        )
-        assert seed.ok and seed.data
-        claim = client.claim_step(project_id, seed.data["id"], "seed-worker", "seed-claim")
-        assert claim.ok
-        identity = ExecuteIdentity.from_headers(claim.headers)
-        assert client.conclude_step(
-            project_id, seed.data["id"], "seed-worker", "seed fact", identity, "seed-commit"
-        ).ok
-        # The oracle's exact expected value is not part of the Objective or initial graph.
-        assert _OFFLINE_ORACLE_EXPECTATIONS[manifest.fixture_id] not in client.export_project(project_id)
+        with TestClient(app, headers=headers) as http:
+            client = InProcessClient(http)
+            loop = _loop(
+                DispatchConfig.model_validate(public_fixture["dispatch_config"]),
+                client,
+                LocalContainerManager(),
+            )
+            project_definition = public_fixture["project"]
+            response = http.post(
+                "/projects",
+                headers={"Idempotency-Key": "mock-e2e-create-project"},
+                json=project_definition,
+            )
+            assert response.status_code == 201
+            project_id = response.json()["project"]["id"]
+            goal_id = _get_goal_id(http, project_id)
+            seed_definition = public_fixture["seed_step"]
+            seed = client.create_step(
+                project_id,
+                seed_definition["from"],
+                seed_definition["description"],
+                seed_definition["creator"],
+                goal_id=goal_id,
+            )
+            assert seed.ok and seed.data
+            claim = client.claim_step(
+                project_id, seed.data["id"], seed_definition["creator"], "seed-claim"
+            )
+            assert claim.ok
+            identity = ExecuteIdentity.from_headers(claim.headers)
+            assert client.conclude_step(
+                project_id,
+                seed.data["id"],
+                seed_definition["creator"],
+                seed_definition["fact"],
+                identity,
+                "seed-commit",
+            ).ok
+            # The oracle's exact expected value is not part of the Objective or initial graph.
+            assert (
+                _OFFLINE_ORACLE_EXPECTATIONS[oracle_case]
+                not in client.export_project(project_id)
+            )
 
-        try:
-            project = client.get_project(project_id)
-            for _round in range(3):
-                if time.monotonic() - started >= manifest.wall_cap_seconds:
-                    timed_out = True
-                    break
-                _dispatch_and_wait(loop)
+            try:
                 project = client.get_project(project_id)
-                if first_observed_valid is None and _offline_oracle(manifest.fixture_id, project):
-                    first_observed_valid = time.monotonic() - started
-                if project.project.status == "completed":
-                    break
-            if time.monotonic() - started >= manifest.wall_cap_seconds:
-                timed_out = True
-        finally:
-            loop.close()
+                oracle_accepted = _offline_oracle(oracle_case, project)
+                for _round in range(3):
+                    before_round = monotonic()
+                    if before_round >= deadline:
+                        timed_out = True
+                        measurement_ended = before_round
+                        break
+                    try:
+                        _dispatch_and_wait(loop, timeout_seconds=deadline - before_round)
+                    except _DispatchWaitTimeout:
+                        timed_out = True
+                        # The timed task is not cancelled; retain the latest state the API can expose.
+                        try:
+                            project = client.get_project(project_id)
+                        except Exception:
+                            pass
+                        oracle_accepted = _offline_oracle(oracle_case, project)
+                        measurement_ended = monotonic()
+                        break
+                    project = client.get_project(project_id)
+                    measurement_ended = monotonic()
+                    oracle_accepted = _offline_oracle(oracle_case, project)
+                    if first_observed_valid is None and oracle_accepted:
+                        first_observed_valid = measurement_ended - started
+                    if measurement_ended >= deadline:
+                        timed_out = True
+                    if project.project.status == "completed" or timed_out:
+                        break
+            finally:
+                loop.close()
 
-    elapsed = time.monotonic() - started
-    accepted = not timed_out and _offline_oracle(manifest.fixture_id, project)
+    elapsed = measurement_ended - started
+    accepted = not timed_out and oracle_accepted
+    verdict = "censored" if timed_out else ("accepted" if oracle_accepted else "rejected")
     result = OfflineScriptedSampleResult(
         schema_version="rabbit-offline-scripted-result/v1",
         sample_id=sample_id,
         manifest_digest=manifest_digest,
         project_status=project.project.status,
-        external_verdict="accepted" if accepted else "rejected",
+        external_verdict=verdict,
         solved=accepted,
         milestone_id="exact-scripted-evidence",
         milestone_weight=1.0,
         weighted_milestone_achieved=1.0 if accepted else 0.0,
         timeout=timed_out,
+        cutoff_semantics=manifest.cutoff_semantics,
         elapsed_monotonic_seconds=elapsed,
         first_observed_valid_monotonic_seconds=first_observed_valid if accepted else None,
         provider_input_tokens=None,
@@ -613,6 +738,7 @@ def _run_offline_scripted_sample(
 
     public_pair = manifest_path.read_text() + result_path.read_text()
     assert all(expected not in public_pair for expected in _OFFLINE_ORACLE_EXPECTATIONS.values())
+    assert all(label not in public_pair for label in _OFFLINE_ORACLE_EXPECTATIONS)
     assert "secret" not in public_pair.lower()
     return loaded
 
@@ -626,22 +752,18 @@ def test_offline_scripted_samples_use_external_verdict_not_project_completion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """This measures scripted false solves, not model solve rate or production latency."""
-    manifests = [
-        OfflineScriptedSampleManifest(
-            schema_version="rabbit-offline-scripted-sample/v1",
-            sample_kind="offline_scripted",
-            fixture_id=fixture_id,
-            fixture_digest=_OFFLINE_FIXTURE_DIGEST,
-            backend="mock",
-            seed=1729,
-            source_revision_label=_offline_source_revision(),
-            wall_cap_seconds=30.0,
-        )
-        for fixture_id in _OFFLINE_ORACLE_EXPECTATIONS
-    ]
+    public_fixture = _offline_public_fixture()
+    oracle_cases = list(_OFFLINE_ORACLE_EXPECTATIONS)
+    manifests = [_offline_manifest(public_fixture) for _oracle_case in oracle_cases]
     results = [
-        _run_offline_scripted_sample(tmp_path, monkeypatch, manifest)
-        for manifest in manifests
+        _run_offline_scripted_sample(
+            tmp_path,
+            monkeypatch,
+            manifest,
+            oracle_case,
+            public_fixture=public_fixture,
+        )
+        for manifest, oracle_case in zip(manifests, oracle_cases, strict=True)
     ]
 
     assert [result.project_status for result in results] == ["completed", "completed"]
@@ -649,6 +771,7 @@ def test_offline_scripted_samples_use_external_verdict_not_project_completion(
     assert [result.solved for result in results] == [True, False]
     assert [result.weighted_milestone_achieved for result in results] == [1.0, 0.0]
     assert all(not result.timeout for result in results)
+    assert all(result.cutoff_semantics == "between_dispatch_rounds" for result in results)
     assert results[0].first_observed_valid_monotonic_seconds is not None
     assert (
         results[0].first_observed_valid_monotonic_seconds
@@ -667,8 +790,162 @@ def test_offline_scripted_samples_use_external_verdict_not_project_completion(
             result.unavailable_tool_count,
         )
     )
+    assert manifests[0].fixture_digest == manifests[1].fixture_digest
     assert results[0].sample_id != results[1].sample_id
-    assert results[0].manifest_digest != results[1].manifest_digest
+    assert results[0].manifest_digest == results[1].manifest_digest
+    assert {
+        (tmp_path / result.sample_id / "cairn.db").resolve() for result in results
+    } == {path.resolve() for path in tmp_path.glob("offline-*/cairn.db")}
+    assert server_app_module.start_report_agent is report_agent_service.start_report_agent
+    assert server_app_module.stop_report_agent is report_agent_service.stop_report_agent
+
+
+def test_offline_public_fixture_digest_is_stable_and_covers_rules_and_seed() -> None:
+    first = _offline_public_fixture()
+    identical = _offline_public_fixture()
+    changed_seed = json.loads(json.dumps(first))
+    changed_seed["sample_seed"] = 1730
+    changed_seed_fact = json.loads(json.dumps(first))
+    changed_seed_fact["seed_step"]["fact"] = "different public seed fact"
+    changed_rule = json.loads(json.dumps(first))
+    decide = json.loads(changed_rule["dispatch_config"]["workers"][0]["env"]["MOCK_DECIDE"])
+    decide["rules"][0]["fact_ids_gte"] = 4
+    changed_rule["dispatch_config"]["workers"][0]["env"]["MOCK_DECIDE"] = json.dumps(decide)
+
+    digest = _offline_fixture_digest(first)
+    assert _offline_fixture_digest(identical) == digest
+    assert _offline_fixture_digest(changed_seed) != digest
+    assert _offline_fixture_digest(changed_seed_fact) != digest
+    assert _offline_fixture_digest(changed_rule) != digest
+    assert all(
+        expected not in json.dumps(first)
+        for expected in _OFFLINE_ORACLE_EXPECTATIONS.values()
+    )
+
+
+def test_offline_completed_after_deadline_is_serialized_as_censored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeClock:
+        now = 100.0
+
+        def __call__(self) -> float:
+            return self.now
+
+        def advance(self, seconds: float) -> None:
+            self.now += seconds
+
+    public_fixture = _offline_public_fixture()
+    manifest = _offline_manifest(public_fixture, wall_cap_seconds=3.0)
+    clock = FakeClock()
+    dispatch = _dispatch_and_wait
+    rounds = 0
+
+    def dispatch_and_advance(loop: DispatcherLoop, timeout_seconds: float | None = None) -> None:
+        nonlocal rounds
+        dispatch(loop, timeout_seconds)
+        rounds += 1
+        clock.advance(2.0 if rounds == 3 else 1.0)
+
+    monkeypatch.setitem(globals(), "_dispatch_and_wait", dispatch_and_advance)
+    result = _run_offline_scripted_sample(
+        tmp_path,
+        monkeypatch,
+        manifest,
+        "accepts-scripted-evidence",
+        public_fixture=public_fixture,
+        monotonic=clock,
+    )
+
+    assert rounds == 3
+    assert result.project_status == "completed"
+    assert result.external_verdict == "censored"
+    assert result.timeout is True
+    assert result.solved is False
+    assert result.weighted_milestone_achieved == 0.0
+    assert result.first_observed_valid_monotonic_seconds is None
+    assert result.elapsed_monotonic_seconds == 4.0
+    assert OfflineScriptedSampleResult.model_validate_json(
+        (tmp_path / result.sample_id / "result.json").read_text()
+    ) == result
+
+
+def test_offline_future_timeout_still_serializes_censored_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    public_fixture = _offline_public_fixture()
+    manifest = _offline_manifest(public_fixture)
+
+    def time_out(_loop: DispatcherLoop, timeout_seconds: float | None = None) -> None:
+        assert timeout_seconds is not None
+        raise _DispatchWaitTimeout
+
+    monkeypatch.setitem(globals(), "_dispatch_and_wait", time_out)
+    result = _run_offline_scripted_sample(
+        tmp_path,
+        monkeypatch,
+        manifest,
+        "accepts-scripted-evidence",
+        public_fixture=public_fixture,
+    )
+
+    assert result.project_status == "active"
+    assert result.external_verdict == "censored"
+    assert result.timeout is True
+    assert result.solved is False
+    assert (tmp_path / result.sample_id / "result.json").is_file()
+
+    def execution_error(_loop: DispatcherLoop, timeout_seconds: float | None = None) -> None:
+        raise RuntimeError("execution failed")
+
+    monkeypatch.setitem(globals(), "_dispatch_and_wait", execution_error)
+    with pytest.raises(RuntimeError, match="execution failed"):
+        _run_offline_scripted_sample(
+            tmp_path,
+            monkeypatch,
+            manifest,
+            "accepts-scripted-evidence",
+            public_fixture=public_fixture,
+        )
+
+
+def test_offline_schemas_reject_non_finite_timing() -> None:
+    public_fixture = _offline_public_fixture()
+    manifest_data = _offline_manifest(public_fixture).model_dump()
+    for value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            OfflineScriptedSampleManifest.model_validate(
+                manifest_data | {"wall_cap_seconds": value}
+            )
+
+    result_data = {
+        "schema_version": "rabbit-offline-scripted-result/v1",
+        "sample_id": "offline-" + "0" * 32,
+        "manifest_digest": "sha256:" + "0" * 64,
+        "project_status": "completed",
+        "external_verdict": "accepted",
+        "solved": True,
+        "milestone_id": "exact-scripted-evidence",
+        "milestone_weight": 1.0,
+        "weighted_milestone_achieved": 1.0,
+        "timeout": False,
+        "cutoff_semantics": "between_dispatch_rounds",
+        "elapsed_monotonic_seconds": 1.0,
+        "first_observed_valid_monotonic_seconds": 1.0,
+        "provider_input_tokens": None,
+        "provider_cache_input_tokens": None,
+        "provider_output_tokens": None,
+        "provider_cost_usd": None,
+        "tool_call_count": None,
+        "unavailable_tool_count": None,
+    }
+    for field in (
+        "elapsed_monotonic_seconds",
+        "first_observed_valid_monotonic_seconds",
+    ):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError):
+                OfflineScriptedSampleResult.model_validate(result_data | {field: value})
 
 
 def test_mock_scheduler_decide_completes_project_end_to_end(http_client: TestClient) -> None:
