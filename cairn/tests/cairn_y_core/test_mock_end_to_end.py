@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError, wait
 import hashlib
 import json
 import os
@@ -404,10 +404,28 @@ class _DispatchWaitTimeout(Exception):
     pass
 
 
-def _dispatch_and_wait(
-    loop: DispatcherLoop, timeout_seconds: float | None = None,
+def _wait_for_futures(
+    futures: list[Future[str]],
+    *,
+    deadline: float | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> None:
-    wait_started = time.monotonic() if timeout_seconds is not None else None
+    timeout = 5.0 if deadline is None else max(0.0, deadline - monotonic())
+    _done, pending = wait(futures, timeout=timeout)
+    if pending:
+        raise _DispatchWaitTimeout
+    # Retrieve results only after wait classified the whole set. A task-raised
+    # TimeoutError remains an execution error rather than a wait timeout.
+    for future in futures:
+        future.result()
+
+
+def _dispatch_and_wait(
+    loop: DispatcherLoop,
+    *,
+    deadline: float | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> None:
     loop._reap_futures()
     summaries = loop.client.list_projects()
     loop._initialize_decide_checkpoints(summaries)
@@ -416,17 +434,9 @@ def _dispatch_and_wait(
     loop._queue_container_cleanups(summaries)
     loop._dispatch_available(summaries)
     if loop.futures:
-        for future in list(loop.futures):
-            timeout = 5.0
-            if timeout_seconds is not None:
-                assert wait_started is not None
-                timeout = max(0.0, timeout_seconds - (time.monotonic() - wait_started))
-            try:
-                future.result(timeout=timeout)
-            except FutureTimeoutError as exc:
-                if timeout_seconds is None or future.done():
-                    raise
-                raise _DispatchWaitTimeout from exc
+        _wait_for_futures(
+            list(loop.futures), deadline=deadline, monotonic=monotonic,
+        )
         loop._reap_futures()
 
 
@@ -683,16 +693,19 @@ def _run_offline_scripted_sample(
                         measurement_ended = before_round
                         break
                     try:
-                        _dispatch_and_wait(loop, timeout_seconds=deadline - before_round)
+                        _dispatch_and_wait(
+                            loop, deadline=deadline, monotonic=monotonic,
+                        )
                     except _DispatchWaitTimeout:
                         timed_out = True
-                        # The timed task is not cancelled; retain the latest state the API can expose.
+                        # Capture the measurement boundary before any best-effort
+                        # status read or cleanup performed after the cutoff.
+                        measurement_ended = monotonic()
                         try:
                             project = client.get_project(project_id)
                         except Exception:
                             pass
-                        oracle_accepted = _offline_oracle(oracle_case, project)
-                        measurement_ended = monotonic()
+                        oracle_accepted = False
                         break
                     project = client.get_project(project_id)
                     measurement_ended = monotonic()
@@ -841,9 +854,14 @@ def test_offline_completed_after_deadline_is_serialized_as_censored(
     dispatch = _dispatch_and_wait
     rounds = 0
 
-    def dispatch_and_advance(loop: DispatcherLoop, timeout_seconds: float | None = None) -> None:
+    def dispatch_and_advance(
+        loop: DispatcherLoop,
+        *,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         nonlocal rounds
-        dispatch(loop, timeout_seconds)
+        dispatch(loop, deadline=deadline, monotonic=monotonic)
         rounds += 1
         clock.advance(2.0 if rounds == 3 else 1.0)
 
@@ -870,32 +888,110 @@ def test_offline_completed_after_deadline_is_serialized_as_censored(
     ) == result
 
 
+def test_wait_for_futures_uses_absolute_deadline_and_preserves_error_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeClock:
+        now = 10.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = FakeClock()
+    completed: Future[str] = Future()
+    completed.set_result("done")
+    observed_timeouts: list[float] = []
+    original_wait = wait
+
+    def capture_wait(futures, *, timeout):
+        observed_timeouts.append(timeout)
+        return set(futures), set()
+
+    monkeypatch.setitem(globals(), "wait", capture_wait)
+    clock.now = 12.0  # Work before the wait consumed two seconds of the budget.
+    _wait_for_futures([completed], deadline=15.0, monotonic=clock)
+    assert observed_timeouts == [3.0]
+
+    raced: Future[str] = Future()
+
+    def finish_after_wait_snapshot(futures, *, timeout):
+        raced.set_result("late")
+        return set(), set(futures)
+
+    monkeypatch.setitem(globals(), "wait", finish_after_wait_snapshot)
+    with pytest.raises(_DispatchWaitTimeout):
+        _wait_for_futures([raced], deadline=15.0, monotonic=clock)
+
+    monkeypatch.setitem(globals(), "wait", original_wait)
+    task_timeout: Future[str] = Future()
+    task_timeout.set_exception(FutureTimeoutError())
+    with pytest.raises(FutureTimeoutError):
+        _wait_for_futures([task_timeout])
+
+
 def test_offline_future_timeout_still_serializes_censored_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    public_fixture = _offline_public_fixture()
-    manifest = _offline_manifest(public_fixture)
+    class FakeClock:
+        now = 10.0
 
-    def time_out(_loop: DispatcherLoop, timeout_seconds: float | None = None) -> None:
-        assert timeout_seconds is not None
+        def __call__(self) -> float:
+            return self.now
+
+        def advance(self, seconds: float) -> None:
+            self.now += seconds
+
+    public_fixture = _offline_public_fixture()
+    manifest = _offline_manifest(public_fixture, wall_cap_seconds=30.0)
+    clock = FakeClock()
+
+    def time_out(
+        _loop: DispatcherLoop,
+        *,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        assert deadline == 40.0
+        assert monotonic is clock
+        clock.advance(3.0)
         raise _DispatchWaitTimeout
 
+    original_get_project = InProcessClient.get_project
+    project_reads = 0
+
+    def slow_timeout_status_read(self: InProcessClient, project_id: str) -> ProjectDetail:
+        nonlocal project_reads
+        project = original_get_project(self, project_id)
+        project_reads += 1
+        if project_reads == 2:  # Best-effort read after the timeout boundary.
+            clock.advance(20.0)
+        return project
+
     monkeypatch.setitem(globals(), "_dispatch_and_wait", time_out)
+    monkeypatch.setattr(InProcessClient, "get_project", slow_timeout_status_read)
     result = _run_offline_scripted_sample(
         tmp_path,
         monkeypatch,
         manifest,
         "accepts-scripted-evidence",
         public_fixture=public_fixture,
+        monotonic=clock,
     )
 
     assert result.project_status == "active"
     assert result.external_verdict == "censored"
     assert result.timeout is True
     assert result.solved is False
+    assert result.elapsed_monotonic_seconds == 3.0
+    assert clock.now == 33.0
     assert (tmp_path / result.sample_id / "result.json").is_file()
 
-    def execution_error(_loop: DispatcherLoop, timeout_seconds: float | None = None) -> None:
+    def execution_error(
+        _loop: DispatcherLoop,
+        *,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         raise RuntimeError("execution failed")
 
     monkeypatch.setitem(globals(), "_dispatch_and_wait", execution_error)
@@ -906,6 +1002,7 @@ def test_offline_future_timeout_still_serializes_censored_result(
             manifest,
             "accepts-scripted-evidence",
             public_fixture=public_fixture,
+            monotonic=clock,
         )
 
 

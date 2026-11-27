@@ -20,11 +20,11 @@ PR 번호와 선행 조건은 가이드 `06_IMPLEMENTATION_BACKLOG.md`와 `contr
 
 ## 현재 automation 우선순위와 다음 작업
 
-1. [automation architecture](automation_architecture.md)를 caller-facing contract로 사용하고 S0 test-only offline scripted sample의 첫 GPT-6.2 timing/digest/isolation finding 보정을 follow-up review한다. 보정 완료는 review acceptance가 아니다.
+1. [automation architecture](automation_architecture.md)를 caller-facing contract로 사용해 S1/PR-03 immutable Decide snapshot, consumed-K acknowledgement와 atomic PlanDelta를 구현한다. S0의 두 GPT-6.2 timing/digest/isolation review finding은 보정했지만 final acceptance를 주장하지 않는다.
 2. S1은 PR-03 immutable Decide snapshot, atomic `PlanDelta`, consumed-K와 lost-notification recovery다. Platform status CAS는 `in_progress`와 fifth-review `pending`을 유지하지만 이 순서에서는 뒤로 미뤘다.
 3. S2는 SDK-first가 아니라 controlled managed-CLI live Fact와 finish의 existing-owned-Fact-or-one-final-Fact invariant다. 기존 PR-09 선행 조건/release gate를 충족했다고 보지 않으며 구현 전에 backlog mapping을 조정한다.
 4. 이후 resource/dependency admission, context view, managed-CLI/SDK parity 순으로 측정한다. prompt/model-visible context/tool-schema digest parity가 성립하지 않으면 B1은 `not_run`이다.
 
-S0 검증은 focused mock end-to-end `21 passed`, network-denied full `525 passed`와 보존된 parser/oracle known failure `1 failed`, test module `py_compile`와 `git diff --check` pass다. 첫 GPT-6.2 timing/digest/isolation finding은 보정했으며 independent follow-up review는 `pending`이라 accepted를 주장하지 않는다. 실제 provider/network/target, CTF solve-rate, 반복 분포, production latency/performance와 managed-CLI/SDK parity는 `not_run`이다. S0는 두 개의 offline scripted sample에서 Rabbit `completed`와 external accepted/rejected verdict 분리 및 deadline 뒤 completed의 censored 처리를 검증할 뿐 성능 향상이나 PR 완료를 주장하지 않는다.
+S0 검증은 focused mock end-to-end `22 passed`, network-denied full `526 passed`와 보존된 parser/oracle known failure `1 failed`, test module compile과 `git diff --check` pass다. 두 GPT-6.2 timing/digest/isolation review에서 확인된 finding은 absolute deadline, `wait()` snapshot, cutoff-before-status-read와 회귀로 보정했지만 final acceptance를 주장하지 않는다. 실제 provider/network/target, CTF solve-rate, 반복 분포, production latency/performance와 managed-CLI/SDK parity는 `not_run`이다. S0는 두 개의 offline scripted sample에서 Rabbit `completed`와 external accepted/rejected verdict 분리 및 deadline 뒤 completed의 censored 처리를 검증할 뿐 성능 향상이나 PR 완료를 주장하지 않는다.
 
 실행 명령과 실제 결과는 [R0 기준선](baseline_report.md)에 있다. 자율 침투 실행, 익스플로잇과 대상 접근 관련 구현은 이 작업 범위에 넣지 않았다.
