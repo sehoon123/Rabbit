@@ -313,6 +313,10 @@ class HeartbeatRequest(BaseModel):
         return text
 
 
+class ExecuteClaimRequest(HeartbeatRequest):
+    model_config = {"extra": "forbid"}
+
+
 class DecideClaimRequest(BaseModel):
     worker: str
     trigger: str

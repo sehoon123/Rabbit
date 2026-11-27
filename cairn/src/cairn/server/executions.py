@@ -12,7 +12,6 @@ from cairn.server.services import (
     check_project_active,
     get_step_or_404,
     get_step_timeout,
-    step_to_model,
 )
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -171,8 +170,3 @@ def require_current_claim_receipt(
         generation=int(row["generation"]),
         lease_expires_at=row["lease_expires_at"],
     )
-
-
-def claimed_step_model(conn: sqlite3.Connection, project_id: str, step_id: str):
-    row = get_step_or_404(conn, project_id, step_id)
-    return step_to_model(conn, row, project_id)

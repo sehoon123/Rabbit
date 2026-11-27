@@ -90,18 +90,66 @@ def test_execute_claim_rejects_non_host_actor(client: TestClient) -> None:
         assert conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
 
 
-def test_execute_claim_issues_identity_and_replays_current_claim(client: TestClient) -> None:
+def test_execute_claim_rejects_unknown_identity_fields(client: TestClient) -> None:
+    project_id, step_id = _seed_step(client)
+
+    response = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "claim-unknown-fields"},
+        json={"worker": "executor", "execution_id": "caller-value", "generation": 99},
+    )
+
+    assert response.status_code == 422
+    with db.get_conn() as conn:
+        step = conn.execute(
+            "SELECT generation, active_execution_id, worker FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+        assert conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM receipts WHERE scope_key = ?", (f"project:{project_id}",)
+        ).fetchone()[0] == 0
+    assert tuple(step) == (0, None, None)
+
+
+def test_execute_claim_issues_identity_and_replays_original_claim(
+    client: TestClient, monkeypatch
+) -> None:
+    from cairn.server.routers import steps
+
     project_id, step_id = _seed_step(client)
 
     assert client.post(
         f"/projects/{project_id}/steps/{step_id}/claim", json={"worker": "executor"}
     ).status_code == 422
     first = _claim(client, project_id, step_id, "claim-replay")
+    original_body = first.json()
+    original_headers = {
+        name: first.headers[name]
+        for name in (
+            "X-Rabbit-Execution-Id",
+            "X-Rabbit-Project-Epoch",
+            "X-Rabbit-Generation",
+            "X-Rabbit-Lease-Expires-At",
+            "X-Rabbit-Knowledge-Revision",
+            "X-Rabbit-Planning-Revision",
+            "X-Rabbit-Event-Seq",
+        )
+    }
+    monkeypatch.setattr(steps, "utcnow", lambda: "2099-01-01T00:00:00Z")
+    heartbeat = client.post(
+        f"/projects/{project_id}/steps/{step_id}/heartbeat",
+        json={"worker": "executor"},
+    )
     replay = _claim(client, project_id, step_id, "claim-replay")
     conflict = _claim(client, project_id, step_id, "claim-replay", worker="other")
 
+    assert heartbeat.status_code == 200
+    assert heartbeat.json()["last_heartbeat_at"] != original_body["last_heartbeat_at"]
     assert first.status_code == replay.status_code == 200
-    assert replay.json() == first.json()
+    assert replay.json() == original_body
+    assert {name: replay.headers[name] for name in original_headers} == original_headers
     assert first.headers["X-Rabbit-Receipt-Replayed"] == "false"
     assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
     assert first.headers["X-Rabbit-Execution-Id"] == replay.headers["X-Rabbit-Execution-Id"]
