@@ -11,7 +11,17 @@ from cairn.server import db
 from cairn.server.app_extensions import include_extension_routers
 from cairn.server.middleware.auth import require_auth
 from cairn.server.report_agent_service import start_report_agent, stop_report_agent
-from cairn.server.routers import export, findings, goals, hints, intents, projects, settings, steps
+from cairn.server.routers import (
+    export,
+    findings,
+    goals,
+    hints,
+    intents,
+    projects,
+    runtime_events,
+    settings,
+    steps,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 API_DOCS_ENABLED = os.environ.get("CAIRN_ENABLE_API_DOCS", "").strip().lower() in {"1", "true", "yes", "on"}
@@ -43,6 +53,7 @@ app.include_router(projects.router, dependencies=_protected)
 app.include_router(hints.router, dependencies=_protected)
 app.include_router(intents.router, dependencies=_protected)
 app.include_router(steps.router, dependencies=_protected)
+app.include_router(runtime_events.router, dependencies=_protected)
 app.include_router(goals.router, dependencies=_protected)
 app.include_router(findings.router, dependencies=_protected)
 app.include_router(export.router, dependencies=_protected)

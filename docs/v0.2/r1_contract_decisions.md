@@ -47,7 +47,13 @@ Step conclude와 `/intents/{id}/conclude` alias는 하나의 공통 transition�
 
 Claim·heartbeat·release·conclude fencing에 더해 strict Execute expiry와 Project stop/resume epoch fence를 연결했다. Expiry는 authoritative `executions.lease_expires_at`만 사용해 active execution을 원자적으로 `expired` 처리하고, 정확히 일치하는 Step tuple만 generation 증가·reconciliation 격리하며 execution별 bounded event를 남긴다. Project stop은 한 transaction에서 epoch를 증가시키고 active execution을 revoke/cancel한 뒤 matching Step을 격리하며, clean resume만 epoch를 다시 증가시킨다. 늦은 tuple은 409로 거절되고 자동 reclaim은 하지 않는다.
 
-`cleanup_confirmed=0`은 그대로 유지하며 process cleanup을 주장하지 않는다. trusted reconciliation/cleanup 확인과 자동 reclaim, Decide execution identity, live Fact/finish 분리는 여전히 blocker다. Operator status endpoint도 아직 receipt-backed가 아니므로 unreadable success의 안전한 command replay를 제공하지 않는다. 따라서 parent promotion이나 PR-05/R1 전체 완료를 주장하지 않는다.
+Host lifecycle 수신 경로는 `POST /projects/{project_id}/executions/{execution_id}/events`로 확정했다. Production auth를 통과한 internal host actor만 caller-owned `Idempotency-Key`와 canonical execution ID, stored epoch/generation을 제출할 수 있다. 이 경로는 historical lifecycle 예외라 현재 Project epoch/status, lease, active Step pointer를 요구하지 않지만 저장된 execution owner tuple은 receipt 조회 전에 검사한다. RFC 8785 request hash에는 검증된 discriminated body, path, full execution identity가 들어가며 receipt는 execution에 FK로 묶인다.
+
+현재 허용 type은 `runtime_terminal`과 `cleanup_confirmed`뿐이다. 두 type은 execution별 하나의 `runtime_seq`를 공유하며 write lock 아래 기존 typed envelope의 최대값 다음 번호만 받는다. Event payload는 `{runtime_seq,payload}`로 제한하고 actor는 별도 column에 저장한다. 이 write는 Project E만 증가시키며 K/P를 바꾸지 않는다. `runtime_terminal`은 관측 기록일 뿐 succeeded domain 결과, Step quarantine, cleanup 상태를 수정하지 않는다.
+
+`cleanup_confirmed`는 claimed/running execution에는 거부하고 terminal execution의 `cleanup_confirmed`를 false→true로만 바꾼다. 같은 key replay는 원 응답/metadata를 돌려주지만 true 상태의 새 key는 거부한다. Cleanup은 `steps.reconciliation_required`를 지우지 않는다. 따라서 succeeded execution의 clean Step은 cleanup 뒤 stopped Project resume guard를 통과할 수 있지만 cancelled/expired quarantined Step은 cleanup만으로 resume/reclaim할 수 없다.
+
+이번 단위는 실제 process supervisor나 runtime caller를 연결하지 않았고 fake cleanup 관측도 만들지 않았다. 실제 supervisor producer, trusted reconciliation과 자동 reclaim, Decide execution identity, live Fact/finish 분리는 여전히 blocker다. Operator status endpoint도 아직 receipt-backed가 아니므로 unreadable success의 안전한 command replay를 제공하지 않는다. 따라서 parent promotion이나 PR-05/R1 전체 완료를 주장하지 않으며 독립 리뷰는 pending이다.
 
 ## receipt 기반 결정
 

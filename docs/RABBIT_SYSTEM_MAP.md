@@ -63,6 +63,8 @@ Server 保存持久化业务状态；Dispatcher 的 Future、检查点、Worker 
 
 `db.get_conn()` 使用 WAL、启用外键，并在成功时提交、异常时回滚。strict Step conclude 使用当前 execution tuple 作 fence，在一个事务中创建带 Step/execution 来源与时间戳的 Fact、结束 Step/execution、创建可选 candidate Finding 并同步漏洞投影，同时写入 revisions、event 和 receipt。Execute 超时以 `executions.lease_expires_at` 为权威，过期和 Project stop 会撤销旧 tuple、递增匹配 Step generation 并要求 reconciliation；只有没有活动、uncertain、待 reconciliation 或待 cleanup execution 的 stopped Project 才能递增 epoch 并恢复。
 
+Host lifecycle API `POST /projects/{project_id}/executions/{execution_id}/events` 只接受 internal host 提交的 `runtime_terminal` 与 `cleanup_confirmed` typed event。它用 stored owner/epoch/generation、RFC 8785 receipt 和 execution 级单调 `runtime_seq`保护历史事件；写入只递增 Project event sequence。Terminal 事件仅记录观测，cleanup 只能 false→true，且不会清除 Step reconciliation quarantine。当前尚未接入真实 process supervisor producer，也没有自动 reclaim。
+
 新 strict conclude Fact 包含明确的 kind、创建时间和 producer provenance；迁移前的 Fact 这些字段可为空。Goal 已从旧版特殊 Fact 中分离出来。
 
 `Intent = Step`、旧 reason 接口以及旧配置名称仍有兼容层。数据库初始化包含旧 Intent 到 Step、旧 Goal Fact 到 Goal 的迁移，旧任务名称在配置加载时转换为 decide/execute。
@@ -225,6 +227,7 @@ Server 负责代理内部请求并记录产品层操作信息。Dispatcher 验�
 | --- | --- |
 | 决策质量、探索维度、结果输出 | `dispatcher/prompts/default/`、`dispatcher/contracts.py`、`dispatcher/tasks/` |
 | 调度、重复执行、并发和重试 | `dispatcher/scheduler/loop.py`、`runtime/heartbeat.py`、`server/services.py` |
+| execution lifecycle receipt 与 cleanup 边界 | `server/routers/runtime_events.py`、`server/models.py`、`server/commands.py`、`server/routers/projects.py` |
 | 模型切换、Worker 热更新 | `dispatch.yaml`、`dispatcher/config.py`、`dispatcher/internal_api.py`、`server/routers/workers.py` |
 | 漏洞遗漏、分类和证据来源 | `server/finding_projection.py`、`server/routers/steps.py`、`server/routers/vulnerabilities.py` |
 | 报告措辞、模型选择和客户模板 | `report_agent_service.py`、`report_composer_service.py`、`report_template_service.py` |

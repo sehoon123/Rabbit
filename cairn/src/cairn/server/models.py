@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cairn.server.text_normalization import normalize_hint_content
 
@@ -382,6 +382,74 @@ class ConcludeResponse(BaseModel):
     fact: Fact | None = None
     step: Step | None = None
     finding: Finding | None = None
+
+
+class RuntimeLifecyclePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class RuntimeTerminalPayload(RuntimeLifecyclePayload):
+    outcome: Literal["settled", "cancelled", "failed", "lost"]
+    exit_code: int | None
+    reason: str | None = Field(max_length=4096)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be empty")
+        return value
+
+
+class CleanupConfirmedPayload(RuntimeLifecyclePayload):
+    supervisor_id: str = Field(max_length=256)
+    processes_remaining: Literal[0]
+    reaped: Literal[True]
+    pipes_drained: bool
+    note: str = Field(max_length=4096)
+
+    @field_validator("supervisor_id", "note")
+    @classmethod
+    def validate_non_empty_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be empty")
+        return value
+
+
+class RuntimeLifecycleEvent(BaseModel):
+    runtime_seq: int = Field(ge=1, le=2**53 - 1)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class RuntimeTerminalEvent(RuntimeLifecycleEvent):
+    type: Literal["runtime_terminal"]
+    payload: RuntimeTerminalPayload
+
+
+class CleanupConfirmedEvent(RuntimeLifecycleEvent):
+    type: Literal["cleanup_confirmed"]
+    payload: CleanupConfirmedPayload
+
+
+RuntimeLifecycleEventRequest = Annotated[
+    RuntimeTerminalEvent | CleanupConfirmedEvent,
+    Field(discriminator="type"),
+]
+
+
+class RuntimeLifecycleEventResponse(BaseModel):
+    execution_id: str
+    runtime_seq: int
+    type: Literal["runtime_terminal", "cleanup_confirmed"]
+    event_seq: int
+    cleanup_confirmed: bool
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class UpdateProjectStatusRequest(BaseModel):

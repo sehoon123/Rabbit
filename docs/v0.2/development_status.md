@@ -1,6 +1,6 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T11:34:45Z
+마지막 갱신: 2026-11-27T11:43:08Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
@@ -18,7 +18,7 @@ R1 WIP branch: `dot/r1-pr02-wip` at `7b912a5`
 - 원격 push: `not_done`
 - 제품 전체 완료: `not_complete`
 
-Promotion을 막는 현재 항목은 trusted cleanup/reconciliation, automatic reclaim, Decide identity/snapshot, Project status receipt/CAS다. Windows native와 실제 provider/target/Burp 검증도 남아 있다.
+Promotion을 막는 현재 항목은 실제 supervisor 관측을 만드는 runtime 연동, trusted reconciliation, automatic reclaim, Decide identity/snapshot, Project status receipt/CAS다. Windows native와 실제 provider/target/Burp 검증도 남아 있다.
 
 ## 단계별 진행
 
@@ -28,7 +28,7 @@ Promotion을 막는 현재 항목은 trusted cleanup/reconciliation, automatic r
 | R1 / PR-02 | `in_progress` | versioned additive migration, schema checksum, explicit migration, legacy 격리, receipts/events/artifacts storage, RFC 8785 hash, Project 생성 receipt, Hint K/event/receipt | 나머지 operator mutation receipt/revision, status CAS, Artifact API |
 | R1 / PR-03 | `not_started` | 없음 | Decide input snapshot K/P/E, acknowledgement, lost-notification recovery |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
-| R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit keys; stale-write fence; response-loss recovery; lease expiry; stop/resume epoch fence | cleanup confirmation, trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
+| R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit keys; stale-write fence; response-loss recovery; lease expiry; stop/resume epoch fence; host-only receipt-backed `runtime_terminal`/`cleanup_confirmed` 수신과 historical tuple fence | 실제 supervisor producer, trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
 | R2 / PR-06 | `not_started` | 기존 macOS local baseline만 실행 | Windows native process tree와 cleanup confirmation |
 | R3 이후 | `not_started` | 기존 Pi CLI baseline 보존 | SDK sidecar, parity, live Fact, auth/evidence/Burp, 평가 |
 
@@ -44,6 +44,7 @@ Promotion을 막는 현재 항목은 trusted cleanup/reconciliation, automatic r
 | `bb8c9aa`, `faeeb0e`, `efc98b1` | Heartbeat/release fence와 durable claim recovery | full 418 pass/1 known fail, Compose config pass | GPT-6.1 Sol: accepted after persistence/rejection fixes |
 | `79b8d4d`, `1621eae` | Conclude atomic commit과 durable commit recovery | full 436 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `e64c26f`, `7b912a5` | Lease expiry와 Project stop/resume epoch fence | lifecycle 15 pass, full 451 pass/1 known fail | GPT-6.1 Sol: accepted |
+| 작업 commit | host-only runtime lifecycle event receipt, monotonic runtime sequence, cleanup false→true와 resume/quarantine 경계 | lifecycle/event/server focused 66 pass; offline full 463 pass/1 known fail | `pending` |
 
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
 
@@ -56,24 +57,26 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 다음 작업 순서
 
-1. Host-only `runtime_terminal`과 `cleanup_confirmed` typed event를 receipt-backed command로 구현한다.
-2. 실제 supervisor 관측이 없는 cleanup 요청을 거부하고 `cleanup_confirmed`를 false→true로만 전이한다.
-3. Cleanup과 외부 효과 reconciliation을 분리한다. Cleanup만으로 uncertain/cancelled Step의 `reconciliation_required`를 지우지 않는다.
-4. Verification/reconciliation 근거가 있는 Step만 quarantine에서 해제한다.
+1. 실제 host process supervisor가 관측한 종료/pipe drain만 caller-owned key와 정확한 execution tuple로 새 endpoint에 제출하도록 연결한다.
+2. Cleanup과 외부 효과 reconciliation을 분리한다. Cleanup만으로 uncertain/cancelled Step의 `reconciliation_required`를 지우지 않는다.
+3. Verification/reconciliation 근거가 있는 Step만 quarantine에서 해제한다.
+4. Automatic reclaim은 cleanup과 reconciliation 근거가 모두 확정된 뒤 별도 단위로 구현한다.
 5. Project status endpoint에 actor·idempotency·expected revision을 적용한다.
 6. PR-03 Decide snapshot과 acknowledgement를 구현한 뒤 Decide identity를 연결한다.
 
 ## 최근 검증
 
-- Backend full suite: `451 passed`, `1 known failed`, `0 skipped`
-- Lifecycle focused: `15 passed`
-- Frontend Node tests: `11 passed`
-- Frontend production build: `passed`
-- Compose configuration: `passed`
-- Source worktree: `clean`
+- `cd cairn && uv run pytest -q tests/cairn_y_core/test_runtime_lifecycle_events.py tests/cairn_y_core/test_execution_lifecycle.py tests/cairn_y_core/test_server_api.py tests/cairn_y_core/test_submission_receipts.py`: `66 passed`
+- `cd cairn && UV_OFFLINE=1 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost,testserver uv run pytest -q tests`: `463 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
+- `cd cairn && uv run python -m compileall -q src/cairn/server tests/cairn_y_core/test_runtime_lifecycle_events.py`: `passed`
+- Independent review: `pending`
+- Source worktree: 이 단위 commit 후 clean 확인
 
 ## 실행하지 않은 검증
 
+- `not_run`: 실제 process supervisor가 생성한 `runtime_terminal`/`cleanup_confirmed`
+- `not_run`: runtime supervisor/client integration (이번 단위는 host endpoint만 구현)
+- `not_run`: 독립 리뷰 (`pending`)
 - `not_run`: Windows native process tree cleanup
 - `not_run`: 실제 Pi/Daybreak 또는 다른 provider
 - `not_run`: 실제 TSecBench 평가
