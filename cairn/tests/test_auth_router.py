@@ -330,12 +330,10 @@ def test_me_returns_current_user_with_valid_session(client):
     assert me.json()["id"] == reg.json()["id"]
 
 
-def test_me_without_session_returns_401(new_auth_client):
+def test_me_without_session_returns_cookie_neutral_401(new_auth_client):
     response = new_auth_client().get("/api/auth/me")
     assert response.status_code == 401
-    cleared_cookie = _session_set_cookie(response)
-    assert cleared_cookie is not None
-    assert "max-age=0" in cleared_cookie.lower()
+    assert _set_cookie_headers(response) == []
 
 
 def test_me_with_expired_session_returns_401(client):
@@ -350,9 +348,7 @@ def test_me_with_expired_session_returns_401(client):
 
     response = client.get("/api/auth/me")
     assert response.status_code == 401
-    cleared_cookie = _session_set_cookie(response)
-    assert cleared_cookie is not None
-    assert "max-age=0" in cleared_cookie.lower()
+    assert _set_cookie_headers(response) == []
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +398,7 @@ def test_password_change_with_wrong_current_password_is_rejected_and_no_change(c
 
     response = change_password(client, "totallywrong", VALID_NEW_PASSWORD)
     assert response.status_code == 401
+    assert _set_cookie_headers(response) == []
 
     with db.get_conn() as conn:
         unchanged = conn.execute(
@@ -410,6 +407,55 @@ def test_password_change_with_wrong_current_password_is_rejected_and_no_change(c
         ).fetchone()["password_hash"]
     # Requirement 4.2: stored hash must not be modified on failure.
     assert unchanged == old_hash
+
+
+def test_password_change_without_valid_session_returns_cookie_neutral_401(
+    new_auth_client,
+):
+    response = change_password(new_auth_client(), VALID_PASSWORD, VALID_NEW_PASSWORD)
+
+    assert response.status_code == 401
+    assert _set_cookie_headers(response) == []
+
+
+def test_delayed_auth_rejections_cannot_disturb_a_later_login_cookie(
+    client,
+    new_auth_client,
+):
+    register(client, username="alice", password=VALID_PASSWORD)
+    register(client, username="bob", password="bobpassword1")
+
+    for path, method, payload in [
+        ("/api/auth/me", "GET", None),
+        (
+            "/api/auth/password",
+            "PUT",
+            {"current_password": VALID_PASSWORD, "new_password": VALID_NEW_PASSWORD},
+        ),
+    ]:
+        browser = new_auth_client()
+        browser.cookies.set(
+            SESSION_COOKIE_NAME,
+            "old-invalid-session",
+            domain="testserver.local",
+            path="/",
+        )
+        old_rejection = browser.request(method, path, json=payload)
+        assert old_rejection.status_code == 401
+        assert _set_cookie_headers(old_rejection) == []
+
+        admitted = login(browser, username="bob", password="bobpassword1")
+        assert admitted.status_code == 200
+        new_token = browser.cookies.get(SESSION_COOKIE_NAME)
+        assert new_token
+
+        # Applying the old response's cookie jar after login is a no-op because
+        # invalid-session responses do not own cookie mutation.
+        browser.cookies.update(old_rejection.cookies)
+        assert browser.cookies.get(SESSION_COOKIE_NAME) == new_token
+        current = browser.get("/api/auth/me")
+        assert current.status_code == 200
+        assert current.json()["username"] == "bob"
 
 
 def test_password_change_rejects_non_policy_compliant_new_password(client):

@@ -76,11 +76,11 @@ graph TB
 
 ### Request Flow
 
-1. Browser sends request with session cookie
-2. Auth middleware validates session token against `sessions` table
-3. If valid: extends session TTL, passes request to router
-4. If invalid/missing: returns 401 (API) or 302 redirect to login (HTML)
-5. Auth-exempt routes (login, register, static assets) bypass middleware
+1. Browser sends the fixed-window session cookie created by register or login
+2. Auth middleware validates the session token against the `sessions` table
+3. If valid: extends the authoritative database TTL without reissuing the cookie, then passes the request to the router
+4. If invalid/missing: returns a cookie-neutral 401 (API) or 302 redirect to login (HTML); `/api/auth/me` and `/api/auth/password` rejections are also cookie-neutral
+5. Explicit logout invalidates the session and owns cookie clearing; auth-exempt routes (login, register, static assets) bypass middleware
 
 ## Components and Interfaces
 
@@ -459,13 +459,13 @@ Worker status is determined by:
 
 ### Property 7: Invalid session tokens are rejected
 
-*For any* random string that is not a valid session token in the store, OR *for any* session token whose `expires_at` is in the past, making an authenticated request should return a 401 status code and a Set-Cookie header that clears the session cookie.
+*For any* random string that is not a valid session token in the store, OR *for any* session token whose `expires_at` is in the past, making an authenticated request (including `/api/auth/me` and `/api/auth/password`) should return a 401 status code without a Set-Cookie header. Only explicit logout clears the cookie.
 
 **Validates: Requirements 3.2, 3.6, 5.4**
 
 ### Property 8: Session sliding expiration
 
-*For any* valid session, making an authenticated request should update the session's `expires_at` to be approximately `now + configured_period`, where the new expiration is strictly later than the previous expiration (assuming the request occurs before the original expiry).
+*For any* valid session, making an authenticated request should update the database session's `expires_at` to be approximately `now + configured_period`, where the new expiration is strictly later than the previous expiration (assuming the request occurs before the original expiry), without changing the browser cookie's fixed register/login `Max-Age` cap.
 
 **Validates: Requirements 3.5**
 
@@ -594,7 +594,7 @@ Worker status is determined by:
 | Username taken | 409 | `{"detail": "Username already taken"}` |
 | Invalid credentials (login) | 401 | `{"detail": "Invalid credentials"}` |
 | Rate limited | 429 | `{"detail": "Too many attempts. Try again later."}` |
-| Expired/invalid session | 401 | `{"detail": "Authentication required"}` + clear cookie |
+| Expired/invalid session | 401 | Cookie-neutral `{"detail": "Authentication required"}`; explicit logout owns cookie clearing |
 | Wrong current password (change) | 401 | `{"detail": "Invalid current credentials"}` |
 | New password policy failure | 422 | Validation error with policy requirements |
 

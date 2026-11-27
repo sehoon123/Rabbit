@@ -1,12 +1,12 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T19:12:01Z
+마지막 갱신: 2026-11-27T19:35:20Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
 R0 branch: `dot/r0-v02` at `3a8cd27`
 
-Latest WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + auth-generation/cookie-neutral refresh follow-ups); fourth GPT-6.2 Sol re-review pending
+Latest WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -18,7 +18,7 @@ Latest WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + auth-
 - 원격 push: `not_done`
 - 제품 전체 완료: `not_complete`
 
-Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, Decide identity/snapshot과 reuse-safe cleanup supervision이다. bounded Project status receipt/CAS의 첫 GPT-6.2 Sol review는 frontend response-loss retry 경로를, 두 번째 review는 navigation과 auth-before-receipt recovery를, 세 번째 review는 protected response cookie race와 auth-generation/confirmation 및 Workspace draft refresh 경로를 blocker로 판정했다. 해당 보정을 구현했으며 네 번째 exact-model re-review가 pending이다. Windows native와 실제 provider/target/Burp 검증도 남아 있다.
+Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, Decide identity/snapshot과 reuse-safe cleanup supervision이다. bounded Project status receipt/CAS의 첫 GPT-6.2 Sol review는 frontend response-loss retry 경로를, 두 번째 review는 navigation과 auth-before-receipt recovery를, 세 번째 review는 protected response cookie race와 auth-generation/confirmation 및 Workspace draft refresh 경로를, 네 번째 review는 auth-router cookie ownership, boot probe single-flight, per-project refresh retention, confirmed Delete fencing과 load/toast generation 경로를 blocker로 판정했다. 네 번째 finding 보정을 구현했으며 다섯 번째 exact-model re-review가 pending이다. Windows native와 실제 provider/target/Burp 검증도 남아 있다.
 
 ## 단계별 진행
 
@@ -46,7 +46,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | `e64c26f`, `7b912a5` | Lease expiry와 Project stop/resume epoch fence | lifecycle 15 pass, full 451 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `70d0d9e`, `0924441`, `b86807b` | host-only runtime lifecycle event receipt, monotonic runtime sequence, cleanup false→true와 resume/quarantine 경계, cleanup constant exact-type 검증 | lifecycle/event/server focused 66 pass; type regression 12 pass; offline full 463 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `b38e3c1`, `dde7e2f`, `d1b44aa` | receipt-backed `runtime_terminal` producer, worker-independent event-only recovery, legacy journal quarantine | focused 83 pass, B1 16 pass, full 501 pass/1 known fail | GPT-6.1 Sol: accepted; no findings in final review |
-| `43e3b9d` + recovery/auth-generation follow-ups | bounded receipt-backed Project status stop/resume with project-epoch CAS, durable actor/project-scoped original-command retry, auth-generation UI fencing and completion/reopen ABA closure | status/lifecycle/receipt/server/mock focused 98 pass; auth middleware/router 36 pass; frontend 21 pass and temporary-output production build pass; full 518 pass/1 known fail | first through third GPT-6.2 Sol reviews blocked frontend/auth recovery paths; latest fixes implemented, fourth exact-model re-review pending |
+| `43e3b9d` + recovery/auth-generation follow-ups | bounded receipt-backed Project status stop/resume with project-epoch CAS, durable actor/project-scoped original-command retry, auth-generation UI fencing and completion/reopen ABA closure | status/lifecycle/receipt/server/mock focused 98 pass; auth middleware/router 38 pass; frontend 25 pass and temporary-output production build pass; full 520 pass/1 known fail | first through fourth GPT-6.2 Sol reviews blocked frontend/auth recovery paths; fourth findings fixed, fifth exact-model re-review pending |
 
 ### R2/PR-06 POSIX process cleanup observation 단위
 
@@ -79,9 +79,9 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 - `PUT /projects/{project_id}/status`는 authenticated actor, `Idempotency-Key`, expected project epoch를 요구하고 actor/project scope receipt를 current epoch/status 검사보다 먼저 복구한다. 동일 command replay는 저장한 ProjectMeta와 project/K/P/E header를 반환하며 state, event, execution, Step 또는 lease를 변경하지 않는다.
 - exact-epoch same-status는 event/epoch 변화 없는 receipt-backed 200이다. stale epoch는 현재 상태를 노출하지 않는 `PROJECT_EPOCH_CONFLICT`, same key의 target/epoch 변경은 `IDEMPOTENCY_CONFLICT`다. legacy와 completed guard는 receipt를 만들지 않는다.
 - 실제 stop/resume은 기존 execution revoke, Step generation fence/quarantine, Decide clear, cleanup/reconciliation resume guard를 유지하고 transition/event/response metadata/receipt를 하나의 transaction에 둔다. Goal/legacy completion과 reopen은 actual status transition마다 epoch를 한 번 올려 ABA를 닫는다.
-- ProjectMeta/Summary에 additive `project_epoch`를 노출한다. Signed-in App은 full original command(`actorId`, `projectId`, target status, expected epoch, signature/key)와 single-flight ownership을 actor/project key로 보존한다. Projects list와 Workspace는 현재 actor/project의 command만 표시·재시도하고 displayed state와 독립된 explicit retry를 제공한다. Request는 pending command만으로 만들며 exact `expected+1` response만 success로 인정한다. 401/403과 transport/unreadable success/5xx에서는 command를 유지하고 definitive route 4xx 또는 validated response에서만 같은 pending object를 지운다. Status submission은 actor/auth generation을 capture하며 stale completion은 toast, refresh 또는 sign-out을 바꾸지 않는다. Logout은 App-level single-flight transition이고 auth change는 outstanding confirmation을 false로 resolve한다. Refresh notice는 actor/project scoped이며 Workspace status refresh는 detail/selection/modal draft를 reset하지 않는다. Confirmed Project deletion만 해당 actor/project command를 discard한다.
-- 일반 protected middleware response는 성공과 401/302 모두 cookie-neutral이다. 제시된 cookie는 계속 검증하고 expired DB session은 삭제하며 valid session의 authoritative `sessions.expires_at`은 sliding extension한다. Browser cookie `Max-Age`는 register/login 시 발급된 fixed cap이며 protected response가 재발급하지 않는다. Cookie create/clear는 explicit auth router에 남아 있어 delayed protected response가 새 login cookie를 overwrite/clear하지 않는다.
-- 첫 GPT-6.2 Sol review는 same-view response-loss 경로를, 두 번째 review는 A/B/list navigation과 auth-before-receipt recovery를, 세 번째 review는 cookie/auth-confirm/draft 경로를 blocker로 판정했다. Auth-generation guard, synchronous logout transition, confirmation cancellation/recheck, scoped background refresh와 cookie-neutral middleware를 보정했다. Focused backend `98 passed`; auth middleware/router `36 passed`; frontend `21 passed`; temporary `VITE_OUT_DIR` production build pass; network-denied full `518 passed`와 아래 known failure `1 failed`. 네 번째 exact-model re-review는 `pending`이며 accepted를 주장하지 않는다.
+- ProjectMeta/Summary에 additive `project_epoch`를 노출한다. Signed-in App은 full original command(`actorId`, `projectId`, target status, expected epoch, signature/key)와 single-flight ownership을 actor/project key로 보존한다. Projects list와 Workspace는 현재 actor/project의 command만 표시·재시도하고 displayed state와 독립된 explicit retry를 제공한다. Request는 pending command만으로 만들며 exact `expected+1` response만 success로 인정한다. 401/403과 transport/unreadable success/5xx에서는 command를 유지하고 definitive route 4xx 또는 validated response에서만 같은 pending object를 지운다. Status submission은 actor/auth generation을 capture하며 stale completion은 toast, refresh 또는 sign-out을 바꾸지 않는다. App boot `/me`는 request identity를 가진 single-flight이고 login 후 probe는 이전 probe가 끝난 뒤 시작한다. Logout은 App-level single-flight transition이고 auth change는 outstanding confirmation을 false로 resolve한다. Refresh registry는 actor와 actor/project별 최신 단조 sequence를 각각 보존해 다른 Project 완료가 Workspace의 미소비 notice를 덮지 않는다. List/detail load는 latest-request, unmount와 auth generation을 검사하며 background refresh는 detail/selection/modal draft를 reset하지 않는다. Confirmed Project deletion은 dispatch 전후 origin auth를 검사하고 성공 response에서는 origin actor/project command만 항상 discard하며 stale completion의 toast/load/navigation을 차단한다.
+- 일반 protected middleware response와 `/api/auth/me`, `/api/auth/password`의 invalid-session 401은 cookie-neutral이다. 제시된 cookie는 계속 검증하고 expired DB session은 삭제하며 valid session의 authoritative `sessions.expires_at`은 sliding extension한다. Browser cookie `Max-Age`는 register/login 시 발급된 fixed cap이며 protected response가 재발급하지 않는다. Cookie 생성은 register/login, clearing은 explicit logout만 소유하므로 delayed rejection이 새 login cookie를 overwrite/clear하지 않는다. Wrong-current-password 401과 password 성공도 현재 cookie를 변경하지 않는다.
+- 첫 GPT-6.2 Sol review는 same-view response-loss 경로를, 두 번째 review는 A/B/list navigation과 auth-before-receipt recovery를, 세 번째 review는 cookie/auth-confirm/draft 경로를, 네 번째 review는 auth-router cookie ownership, boot/refresh/delete/load/toast generation 경로를 blocker로 판정했다. 네 번째 finding을 cookie-neutral auth rejection, App-level auth probe, retained refresh registry, fenced Delete/load/toast와 dependency-free regression으로 보정했다. Focused backend `98 passed`; auth middleware/router `38 passed`; frontend `25 passed`; temporary `VITE_OUT_DIR` production build pass; network-denied full `520 passed`와 아래 known failure `1 failed`. 다섯 번째 exact-model re-review는 `pending`이며 accepted를 주장하지 않는다.
 - 이 단위는 cleanup producer, trusted reconciliation clear, reclaim, RBAC ownership, Decide identity, multi-writer event resync를 추가하지 않았으며 PR-05/R1 전체 완료를 뜻하지 않는다.
 
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
@@ -95,7 +95,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 다음 작업 순서
 
-1. Cookie/auth-confirm/draft finding을 보정한 bounded Project status receipt/CAS를 네 번째 independent exact-model GPT-6.2 Sol re-review한다; 현재 accepted를 주장하지 않는다.
+1. 네 번째 finding을 보정한 bounded Project status receipt/CAS를 다섯 번째 independent exact-model GPT-6.2 Sol re-review한다; 현재 accepted를 주장하지 않는다.
 2. Cleanup과 외부 효과 reconciliation을 분리한다. Cleanup만으로 uncertain/cancelled Step의 `reconciliation_required`를 지우지 않는다.
 3. Root-exit child와 container child를 reuse-safe하게 관측하는 supervisor가 생기기 전에는 `cleanup_confirmed` producer를 추가하지 않는다.
 4. Automatic reclaim은 cleanup과 reconciliation 근거가 모두 확정된 뒤 별도 단위로 구현한다.
@@ -104,9 +104,9 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 ## 최근 검증
 
 - Network-denied status/lifecycle/receipt/server/mock focused: `98 passed`, `0 failed`, `0 skipped`
-- Auth middleware/router: `36 passed`, `0 failed`, `0 skipped`
-- Frontend unit: `21 passed`, `0 failed`; temporary external `VITE_OUT_DIR` production build pass (chunk-size warning only)
-- Network-denied full `cairn/tests`: `518 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
+- Auth middleware/router: `38 passed`, `0 failed`, `0 skipped`
+- Frontend unit: `25 passed`, `0 failed`; temporary external `VITE_OUT_DIR` production build pass (chunk-size warning only)
+- Network-denied full `cairn/tests`: `520 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
 - Network-denied protocol/scheduler/worker/recovery/mock/runtime-event focused: `83 passed`, `0 failed`, `0 skipped`
 - B1 mock subprocess: `16 passed`, `0 failed`, `0 skipped`
 - 이전 network-denied full `cairn/tests`: `501 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
@@ -115,12 +115,12 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 - TaskCancellation/HeartbeatLease regression은 focused `test_runtime_logic.py`의 `6 passed`에 포함
 - 이전 lifecycle/event/server focused: `66 passed`
 - 이전 cleanup exact-type regression: `12 passed`
-- Independent review: Project status receipt/CAS 첫 review는 response-loss path, 두 번째는 navigation/auth receipt recovery, 세 번째 GPT-6.2 Sol review는 cookie/auth-confirm/draft path로 `blocked`; latest fixes implemented, fourth exact-model re-review `pending`. LocalProcess ownership/portability fix GPT-6.1 Sol은 `accepted with notes`; lifecycle event unit과 bounded runtime-terminal producer/recovery foundation은 `accepted`
+- Independent review: Project status receipt/CAS 첫 review는 response-loss path, 두 번째는 navigation/auth receipt recovery, 세 번째는 cookie/auth-confirm/draft path, 네 번째 GPT-6.2 Sol review는 auth-router cookie ownership과 boot/refresh/delete/load/toast generation path로 `blocked`; fourth findings fixed, fifth exact-model re-review `pending`. LocalProcess ownership/portability fix GPT-6.1 Sol은 `accepted with notes`; lifecycle event unit과 bounded runtime-terminal producer/recovery foundation은 `accepted`
 
 ## 실행하지 않은 검증
 
-- `not_run`: bounded Project status receipt/CAS cookie/auth-confirm/draft fixes의 네 번째 independent exact-model GPT-6.2 Sol re-review; 현재 `pending`
-- `not_run`: 실제 browser multi-user cookie ordering, mounted React confirmation/draft와 실제 운영 DB status response-loss replay; in-process authenticated clients와 dependency-free frontend unit/build만 검증
+- `not_run`: bounded Project status receipt/CAS fourth-review fixes의 다섯 번째 independent exact-model GPT-6.2 Sol re-review; 현재 `pending`
+- `not_run`: 실제 browser multi-user cookie ordering, mounted React confirmation/draft와 실제 운영 DB status response-loss replay; in-process cookie-jar ordering, authenticated clients와 dependency-free frontend unit/build만 검증
 - `not_run`: 실제 supervisor 관측에 근거한 `cleanup_confirmed` producer; root-exit/Windows/container 잔존 process가 unknown임
 - `not_run`: real DB 또는 실제 provider/target을 사용한 runtime-terminal 전송; fake와 in-process server만 검증
 - `not_run`: root-exit child를 reuse-safe하게 소유·reap하는 supervisor wrapper

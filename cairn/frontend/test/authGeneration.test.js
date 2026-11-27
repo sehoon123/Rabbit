@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAuthGenerationController } from "../src/authGeneration.js";
+import {
+  createAuthGenerationController,
+  createAuthProbeController,
+  executeAuthFencedDelete,
+} from "../src/authGeneration.js";
 
 
 test("delayed status effects are rejected after another actor or a new same-actor login", () => {
@@ -40,6 +44,90 @@ test("logout is single-flight, blocks login admission, and keeps its generation 
   assert.equal(auth.canAdmitActor(), true);
   assert.equal(auth.capture().actorId, "user-a");
   assert.equal(auth.isCurrent(beforeLogout), false);
+});
+
+
+test("auth probes are single-flight and obsolete success or failure cannot replace a newer actor", async () => {
+  const auth = createAuthGenerationController();
+  const pending = [];
+  const probes = createAuthProbeController(auth, () => new Promise((resolve, reject) => {
+    pending.push({ resolve, reject });
+  }));
+
+  const first = probes.load();
+  assert.strictEqual(probes.load(), first);
+  assert.equal(pending.length, 1);
+  auth.admitActor("user-b");
+  pending.shift().resolve({ id: "user-a" });
+  assert.equal((await first).accepted, false);
+  assert.equal(auth.capture().actorId, "user-b");
+
+  const failed = probes.load();
+  auth.admitActor("user-c");
+  pending.shift().reject(new Error("old 401"));
+  assert.equal((await failed).accepted, false);
+  assert.equal(auth.capture().actorId, "user-c");
+});
+
+
+test("a post-login probe waits for an older probe before sending", async () => {
+  const auth = createAuthGenerationController();
+  const pending = [];
+  const probes = createAuthProbeController(auth, () => new Promise((resolve) => {
+    pending.push(resolve);
+  }));
+
+  const boot = probes.load();
+  const afterLogin = probes.loadAfterAuthMutation();
+  assert.equal(pending.length, 1);
+  pending.shift()({ id: "user-a" });
+  await boot;
+  await Promise.resolve();
+  assert.equal(pending.length, 1);
+  pending.shift()({ id: "user-b" });
+
+  assert.deepEqual(await afterLogin, {
+    accepted: true,
+    user: { id: "user-b" },
+  });
+  assert.equal(auth.capture().actorId, "user-b");
+});
+
+
+test("an old confirmed delete discards only its origin command and cannot affect the new actor UI", async () => {
+  const auth = createAuthGenerationController();
+  auth.admitActor("user-a");
+  const snapshot = auth.capture();
+  let finishDelete;
+  const discarded = [];
+  const ui = { actor: "user-a", draft: "", route: "project-a", toasts: [] };
+
+  const deletion = executeAuthFencedDelete(auth, snapshot, {
+    actorId: "user-a",
+    projectId: "project-a",
+    send: () => new Promise((resolve) => { finishDelete = resolve; }),
+    discard: (...identity) => discarded.push(identity),
+    onCurrentSuccess: () => {
+      ui.toasts.push("deleted");
+      ui.route = "projects";
+    },
+    onCurrentError: () => ui.toasts.push("failed"),
+  });
+
+  auth.admitActor("user-b");
+  ui.actor = "user-b";
+  ui.draft = "B unsaved draft";
+  ui.route = "project-b";
+  finishDelete();
+
+  assert.equal(await deletion, false);
+  assert.deepEqual(discarded, [["user-a", "project-a"]]);
+  assert.deepEqual(ui, {
+    actor: "user-b",
+    draft: "B unsaved draft",
+    route: "project-b",
+    toasts: [],
+  });
 });
 
 

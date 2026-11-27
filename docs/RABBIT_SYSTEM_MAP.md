@@ -194,7 +194,7 @@ Server 负责代理内部请求并记录产品层操作信息。Dispatcher 验�
 
 ## 11. 身份与上下文的实现边界
 
-浏览器认证使用服务端 Session 和 HttpOnly Cookie，密码使用 bcrypt；登录包含验证码和失败次数限制。服务间使用内部 Token，Server 和 Dispatcher 内部 API 的认证 Header 名称不同。
+浏览器认证使用服务端 Session 和 HttpOnly Cookie，密码使用 bcrypt；登录包含验证码和失败次数限制。Register/login 创建 Cookie，并以当时配置的 `Max-Age` 形成固定浏览器登录上限；受保护请求只滑动延长数据库中的 Session 有效期，不重发 Cookie。受保护接口及 `/api/auth/me`、`/api/auth/password` 的无效 Session 拒绝不修改 Cookie，只有显式 logout 清除 Cookie。服务间使用内部 Token，Server 和 Dispatcher 内部 API 的认证 Header 名称不同。
 
 当前项目表和主要项目路由未体现项目级 owner/成员隔离，整体更接近共享工作台。自定义项目模板则按用户隔离。不能将“有登录”直接等同于完整的多租户 RBAC。
 

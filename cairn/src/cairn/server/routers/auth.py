@@ -366,11 +366,7 @@ from cairn.server.auth_models import PasswordChangeRequest  # noqa: E402
 
 
 def _clear_session_cookie(response: Response, request: Request) -> None:
-    """Remove the session cookie, matching the attributes used when setting it.
-
-    Used on logout (requirement 3.3) and when rejecting requests carrying an
-    invalid/expired session token (requirements 3.2, 3.6).
-    """
+    """Remove the session cookie on an explicit logout response."""
     response.delete_cookie(
         key=SESSION_COOKIE_NAME,
         path="/",
@@ -380,14 +376,12 @@ def _clear_session_cookie(response: Response, request: Request) -> None:
     )
 
 
-def _unauthorized_response(request: Request) -> JSONResponse:
-    """Build a 401 response that also clears the (invalid) session cookie."""
-    response = JSONResponse(
+def _unauthorized_response() -> JSONResponse:
+    """Build a cookie-neutral 401 response for an invalid session."""
+    return JSONResponse(
         status_code=401,
         content={"detail": "Authentication required"},
     )
-    _clear_session_cookie(response, request)
-    return response
 
 
 def _authenticate_session(conn, token: str | None, now: datetime):
@@ -441,15 +435,14 @@ def me(request: Request):
     """Return the current authenticated user (requirement 3.3 session lookup).
 
     Resolves the user from the session cookie. Missing, unknown, or expired
-    tokens are rejected with a 401 and the stale cookie is cleared
-    (requirements 3.2, 3.6).
+    tokens are rejected with a cookie-neutral 401 (requirements 3.2, 3.6).
     """
     token = request.cookies.get(SESSION_COOKIE_NAME)
     now = datetime.now(timezone.utc)
     with get_conn() as conn:
         user = _authenticate_session(conn, token, now)
     if user is None:
-        return _unauthorized_response(request)
+        return _unauthorized_response()
     return UserResponse(
         id=user["id"],
         username=user["username"],
@@ -474,7 +467,7 @@ def change_password(body: PasswordChangeRequest, request: Request) -> Response:
     with get_conn() as conn:
         user = _authenticate_session(conn, token, now)
         if user is None:
-            return _unauthorized_response(request)
+            return _unauthorized_response()
 
         current_ok = verify_password(body.current_password, user["password_hash"])
         if not current_ok:

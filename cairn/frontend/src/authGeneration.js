@@ -91,3 +91,56 @@ export function createAuthGenerationController(onConfirmationChange = () => {}) 
     resolveConfirmation,
   };
 }
+
+export function createAuthProbeController(authController, requestCurrentUser) {
+  let inFlight = null;
+
+  const load = () => {
+    if (inFlight) return inFlight;
+    const origin = authController.capture();
+    let request;
+    request = (async () => {
+      try {
+        const user = await requestCurrentUser();
+        if (!authController.isCurrent(origin) || !authController.admitActor(user.id)) {
+          return { accepted: false, user: null };
+        }
+        return { accepted: true, user };
+      } catch (error) {
+        if (!authController.isCurrent(origin) || !authController.admitActor(null)) {
+          return { accepted: false, user: null, error };
+        }
+        return { accepted: true, user: null, error };
+      } finally {
+        if (inFlight === request) inFlight = null;
+      }
+    })();
+    inFlight = request;
+    return request;
+  };
+
+  const loadAfterAuthMutation = async () => {
+    if (inFlight) await inFlight;
+    return load();
+  };
+
+  return { load, loadAfterAuthMutation };
+}
+
+export async function executeAuthFencedDelete(
+  authController,
+  snapshot,
+  { actorId, projectId, send, discard, onCurrentSuccess, onCurrentError },
+) {
+  if (snapshot?.actorId !== actorId || !authController.isCurrent(snapshot)) return false;
+  try {
+    await send();
+    discard(actorId, projectId);
+    if (!authController.isCurrent(snapshot)) return false;
+    await onCurrentSuccess();
+    return true;
+  } catch (error) {
+    if (authController.isCurrent(snapshot)) await onCurrentError(error);
+    return false;
+  }
+}

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   createProjectStatusController,
+  createProjectStatusRefreshRegistry,
   prepareProjectStatusSubmission,
   prepareProjectSubmission,
   prepareSubmission,
@@ -151,6 +152,28 @@ test("creating a status command refuses to replace the actor and project pending
   assert.equal(controller.create("user-a", "proj_001", "active", 5, () => "status-2"), null);
   assert.strictEqual(controller.getPending("user-a", "proj_001"), first);
   assert.equal(controller.getPending("user-b", "proj_001"), undefined);
+});
+
+
+test("project refresh sequences retain X while a later Y notice arrives", () => {
+  const registry = createProjectStatusRefreshRegistry();
+  const initialX = registry.getProjectSequence("user-a", "project-x");
+  let xLoading = true;
+  let consumedX = initialX;
+
+  const xSequence = registry.publish("user-a", "project-x");
+  if (!xLoading) consumedX = registry.getProjectSequence("user-a", "project-x");
+  const ySequence = registry.publish("user-a", "project-y");
+  xLoading = false;
+  consumedX = registry.getProjectSequence("user-a", "project-x");
+
+  assert.ok(xSequence > initialX);
+  assert.ok(ySequence > xSequence);
+  assert.equal(consumedX, xSequence);
+  assert.equal(registry.getProjectSequence("user-a", "project-x"), xSequence);
+  assert.equal(registry.getProjectSequence("user-a", "project-y"), ySequence);
+  assert.equal(registry.getActorSequence("user-a"), ySequence);
+  assert.equal(registry.getActorSequence("user-b"), 0);
 });
 
 

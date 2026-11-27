@@ -54,12 +54,12 @@ This document defines the requirements for transforming Rabbit from a developer-
 
 #### Acceptance Criteria
 
-1. THE Auth_Service SHALL issue session tokens with a configurable expiration period defaulting to 24 hours, where the configurable period is between 1 hour and 720 hours inclusive
-2. WHEN a request is made with an expired session token, THE Auth_Service SHALL reject the request with an authentication error and remove the session cookie from the response
-3. WHEN a user logs out, THE Auth_Service SHALL invalidate the associated Session within 1 second of receiving the logout request
+1. THE Auth_Service SHALL issue session tokens with a configurable expiration period defaulting to 24 hours, where the configurable period is between 1 hour and 720 hours inclusive; the browser cookie SHALL receive that fixed `Max-Age` when register or login succeeds
+2. WHEN a request is made with an expired session token, THE Auth_Service SHALL reject the request with a cookie-neutral authentication error
+3. WHEN a user logs out, THE Auth_Service SHALL invalidate the associated Session within 1 second of receiving the logout request and clear the session cookie
 4. THE Platform SHALL store session tokens in HTTP-only, Secure, SameSite cookies to prevent client-side script access and cross-site transmission over insecure connections
-5. WHEN an authenticated request is made, THE Auth_Service SHALL extend the session expiration by the configured period
-6. IF a request is made with a session token that is malformed, tampered with, or not found in the session store, THEN THE Auth_Service SHALL reject the request with an authentication error and remove the session cookie from the response
+5. WHEN an authenticated request is made, THE Auth_Service SHALL extend the authoritative database session expiration by the configured period without reissuing the browser cookie; the original browser `Max-Age` remains a fixed login-window cap
+6. IF a request is made with a session token that is malformed, tampered with, or not found in the session store, THEN THE Auth_Service SHALL reject the request with a cookie-neutral authentication error; protected routes, `/api/auth/me`, and `/api/auth/password` SHALL NOT create or clear cookies on rejection
 
 ### Requirement 4: Password Change
 

@@ -60,6 +60,27 @@ function projectStatusRegistryKey(actorId, projectId) {
   return JSON.stringify([actorId, projectId]);
 }
 
+export function createProjectStatusRefreshRegistry(onChange = () => {}) {
+  let sequence = 0;
+  const latestByActor = new Map();
+  const latestByActorProject = new Map();
+
+  const publish = (actorId, projectId) => {
+    sequence += 1;
+    latestByActor.set(actorId, sequence);
+    latestByActorProject.set(projectStatusRegistryKey(actorId, projectId), sequence);
+    onChange();
+    return sequence;
+  };
+
+  return {
+    getActorSequence: (actorId) => latestByActor.get(actorId) || 0,
+    getProjectSequence: (actorId, projectId) =>
+      latestByActorProject.get(projectStatusRegistryKey(actorId, projectId)) || 0,
+    publish,
+  };
+}
+
 export function createProjectStatusController(onChange = () => {}) {
   const pendingByActorProject = new Map();
   const inFlightByActorProject = new Map();
