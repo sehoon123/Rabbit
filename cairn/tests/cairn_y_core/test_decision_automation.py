@@ -1224,3 +1224,449 @@ def test_apply_enforces_total_operation_and_canonical_body_bounds(client) -> Non
     with db.get_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM steps WHERE project_id = ?", (project_id,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM receipts WHERE project_id = ? AND path LIKE '%/apply'", (project_id,)).fetchone()[0] == 0
+
+
+def test_apply_event_independently_binds_request_key_and_full_response(client) -> None:
+    project_id = _create_project(client, title="apply-independent-binding")
+    claim = _claim(client, project_id)
+    body = {
+        "steps": [
+            {
+                "client_key": f"key-{index:02d}",
+                "from": ["origin"],
+                "description": f"work {index}",
+                "priority": index,
+            }
+            for index in range(17)
+        ]
+    }
+    original = _apply(client, project_id, claim, body, "bound-apply")
+    assert original.status_code == 200, original.text
+
+    with db.get_conn() as conn:
+        receipt = conn.execute(
+            "SELECT * FROM receipts WHERE project_id = ? AND submission_key = 'bound-apply'",
+            (project_id,),
+        ).fetchone()
+        event = conn.execute(
+            "SELECT payload_json FROM events WHERE execution_id = ? AND type = 'decision.applied'",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()
+        payload = json.loads(event["payload_json"])
+        assert payload["request_hash"] == receipt["request_hash"]
+        assert payload["submission_key_sha256"] == hashlib.sha256(b"bound-apply").hexdigest()
+        assert payload["response_sha256"] == hashlib.sha256(
+            automation.canonical_json_bytes(json.loads(receipt["response_body_json"]))
+        ).hexdigest()
+        conn.execute(
+            "INSERT INTO receipts (scope_key, project_id, actor_id, submission_key, request_hash, "
+            "method, path, execution_id, status_code, response_body_json, response_meta_json, created_at) "
+            "VALUES (?, ?, ?, 'copied-apply', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                receipt["scope_key"],
+                receipt["project_id"],
+                receipt["actor_id"],
+                receipt["request_hash"],
+                receipt["method"],
+                receipt["path"],
+                receipt["execution_id"],
+                receipt["status_code"],
+                receipt["response_body_json"],
+                receipt["response_meta_json"],
+                receipt["created_at"],
+            ),
+        )
+    assert _apply(client, project_id, claim, body, "copied-apply").status_code == 409
+
+    with db.get_conn() as conn:
+        response_body = json.loads(receipt["response_body_json"])
+        metadata = json.loads(receipt["response_meta_json"])
+        response_body["project"]["title"] = "forged historical title"
+        metadata["result_project"] = response_body["project"]
+        metadata["response_sha256"] = hashlib.sha256(
+            automation.canonical_json_bytes(response_body)
+        ).hexdigest()
+        conn.execute(
+            "UPDATE receipts SET response_body_json = ?, response_meta_json = ? "
+            "WHERE project_id = ? AND submission_key = 'bound-apply'",
+            (json.dumps(response_body), json.dumps(metadata), project_id),
+        )
+    assert _apply(client, project_id, claim, body, "bound-apply").status_code == 409
+
+    unsampled_project = _create_project(client, title="unsampled-binding")
+    unsampled_claim = _claim(client, unsampled_project)
+    unsampled = _apply(client, unsampled_project, unsampled_claim, body, "unsampled-apply")
+    assert unsampled.status_code == 200, unsampled.text
+    with db.get_conn() as conn:
+        receipt = conn.execute(
+            "SELECT response_body_json, response_meta_json FROM receipts "
+            "WHERE project_id = ? AND submission_key = 'unsampled-apply'",
+            (unsampled_project,),
+        ).fetchone()
+        response_body = json.loads(receipt["response_body_json"])
+        metadata = json.loads(receipt["response_meta_json"])
+        response_body["created_steps"]["key-16"] = "s999"
+        metadata["created_steps"] = response_body["created_steps"]
+        metadata["response_sha256"] = hashlib.sha256(
+            automation.canonical_json_bytes(response_body)
+        ).hexdigest()
+        conn.execute(
+            "UPDATE receipts SET response_body_json = ?, response_meta_json = ? "
+            "WHERE project_id = ? AND submission_key = 'unsampled-apply'",
+            (json.dumps(response_body), json.dumps(metadata), unsampled_project),
+        )
+    assert _apply(
+        client, unsampled_project, unsampled_claim, body, "unsampled-apply"
+    ).status_code == 409
+
+
+def test_apply_historical_replay_ignores_live_title_and_successor(client) -> None:
+    project_id = _create_project(client, title="historical apply title")
+    claim = _claim(client, project_id, "historical-apply-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "historical result",
+        }
+    }
+    first = _apply(client, project_id, claim, body, "historical-apply")
+    assert first.status_code == 200, first.text
+    original = first.json()
+    with db.get_conn() as conn:
+        conn.execute("UPDATE projects SET title = 'renamed live title' WHERE id = ?", (project_id,))
+    successor = _claim(client, project_id, "historical-successor")
+    assert successor.status_code == 200, successor.text
+    replay = _apply(client, project_id, claim, body, "historical-apply")
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == original
+    assert replay.json()["project"]["title"] == "historical apply title"
+
+
+def test_apply_historical_completion_replay_survives_reopen(client) -> None:
+    project_id = _create_project(client, title="historical completion")
+    claim = _claim(client, project_id, "historical-completion-claim")
+    body = {
+        "completion": {
+            "goal_id": "g001",
+            "from": ["origin"],
+            "description": "completed historically",
+        }
+    }
+    first = _apply(client, project_id, claim, body, "historical-completion")
+    assert first.status_code == 200, first.text
+    assert client.post(
+        f"/projects/{project_id}/reopen",
+        json={"description": "new live work", "creator": "operator"},
+    ).status_code == 200
+    replay = _apply(client, project_id, claim, body, "historical-completion")
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == first.json()
+    assert replay.json()["project"]["status"] == "completed"
+
+
+def _claim_execute(client: TestClient, project_id: str, step_id: str, key: str):
+    response = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": key},
+        json={"worker": "executor"},
+    )
+    assert response.status_code == 200, response.text
+    return response
+
+
+def _release_execute(client: TestClient, project_id: str, step_id: str, claim, key: str):
+    return client.post(
+        f"/projects/{project_id}/steps/{step_id}/release",
+        headers={
+            "Idempotency-Key": key,
+            "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Project-Epoch": claim.headers["X-Rabbit-Project-Epoch"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        },
+        json={"worker": "executor"},
+    )
+
+
+def test_apply_frontier_uses_live_execute_quarantine_state(client) -> None:
+    project_id = _create_project(client, title="quarantined work remains")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "only work", "priority": 0, "creator": "operator"},
+    ).json()
+    decision = _claim(client, project_id, "quarantine-decision")
+    execute = _claim_execute(client, project_id, step["id"], "quarantine-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "quarantine-release"
+    ).status_code == 200
+    rejected = _apply(
+        client,
+        project_id,
+        decision,
+        {"no_op": {"kind": "work_remains"}},
+        "quarantine-work-remains",
+    )
+    assert rejected.status_code == 409
+
+    running_project = _create_project(client, title="running useful work")
+    running_step = client.post(
+        f"/projects/{running_project}/steps",
+        json={"from": ["origin"], "description": "running work", "priority": 0, "creator": "operator"},
+    ).json()
+    running_decision = _claim(client, running_project, "running-decision")
+    _claim_execute(client, running_project, running_step["id"], "running-execute")
+    accepted = _apply(
+        client,
+        running_project,
+        running_decision,
+        {"no_op": {"kind": "work_remains"}},
+        "running-work-remains",
+    )
+    assert accepted.status_code == 200, accepted.text
+
+
+def test_completion_ignores_quarantined_step_and_requests_continuation(client) -> None:
+    project_id = _create_project(client, title="quarantined completion frontier")
+    root = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    client.post(
+        f"/projects/{project_id}/goals",
+        json={"description": "active child", "parent_goal_id": root, "priority": 0, "creator": "operator"},
+    )
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "quarantine me", "priority": 0, "creator": "operator"},
+    ).json()
+    decision = _claim(client, project_id, "completion-quarantine-decision")
+    execute = _claim_execute(client, project_id, step["id"], "completion-quarantine-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "completion-quarantine-release"
+    ).status_code == 200
+    completed = _apply(
+        client,
+        project_id,
+        decision,
+        {"completion": {"goal_id": root, "from": ["origin"], "description": "root done"}},
+        "completion-quarantine-apply",
+    )
+    assert completed.status_code == 200, completed.text
+    with db.get_conn() as conn:
+        event_types = [
+            row["type"]
+            for row in conn.execute(
+                "SELECT type FROM events WHERE execution_id = ? ORDER BY event_seq",
+                (decision.headers["X-Rabbit-Execution-Id"],),
+            ).fetchall()
+        ]
+    assert event_types[-2:] == ["decision.applied", "decision.continue_required"]
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "value"),
+    [
+        ("metadata", "result_kind", []),
+        ("metadata", "project_epoch", False),
+        ("metadata", "result_event_seq", "2"),
+        ("metadata", "input_basis", []),
+        ("event_basis", "event_seq", False),
+        ("event", "created_steps", []),
+    ],
+)
+def test_apply_replay_rejects_strict_type_corruption(client, target, field, value) -> None:
+    project_id = _create_project(client, title=f"strict replay {target} {field}")
+    claim = _claim(client, project_id)
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "strict replay",
+        }
+    }
+    assert _apply(client, project_id, claim, body, "strict-replay").status_code == 200
+    with db.get_conn() as conn:
+        if target == "metadata":
+            receipt = conn.execute(
+                "SELECT response_meta_json FROM receipts WHERE project_id = ? "
+                "AND submission_key = 'strict-replay'",
+                (project_id,),
+            ).fetchone()
+            metadata = json.loads(receipt["response_meta_json"])
+            metadata[field] = value
+            conn.execute(
+                "UPDATE receipts SET response_meta_json = ? WHERE project_id = ? "
+                "AND submission_key = 'strict-replay'",
+                (json.dumps(metadata), project_id),
+            )
+        else:
+            event = conn.execute(
+                "SELECT payload_json FROM events WHERE execution_id = ? "
+                "AND type = 'decision.incomplete'",
+                (claim.headers["X-Rabbit-Execution-Id"],),
+            ).fetchone()
+            payload = json.loads(event["payload_json"])
+            if target == "event_basis":
+                payload["input_basis"][field] = value
+            else:
+                payload[field] = value
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE execution_id = ? "
+                "AND type = 'decision.incomplete'",
+                (json.dumps(payload), claim.headers["X-Rabbit-Execution-Id"]),
+            )
+    replay = _apply(client, project_id, claim, body, "strict-replay")
+    assert replay.status_code == 409
+    assert "X-Rabbit-Project-Epoch" not in replay.headers
+
+
+@pytest.mark.parametrize(
+    ("description", "expected_status"),
+    [("é" * 8192, 200), ("é" * 8193, 422)],
+)
+def test_plan_description_limit_is_utf8_bytes(client, description, expected_status) -> None:
+    project_id = _create_project(client, title=f"description bytes {len(description)}")
+    claim = _claim(client, project_id)
+    response = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "steps": [
+                {
+                    "client_key": "byte-boundary",
+                    "from": ["origin"],
+                    "description": description,
+                    "priority": 0,
+                }
+            ]
+        },
+        "description-byte-boundary",
+    )
+    assert response.status_code == expected_status, response.text
+
+
+@pytest.mark.parametrize(
+    ("priority", "expected_status"),
+    [
+        (2**53 - 1, 200),
+        (2**53, 422),
+        (-(2**53 - 1), 200),
+        (-(2**53), 422),
+    ],
+)
+def test_plan_priority_uses_ijson_integer_range(client, priority, expected_status) -> None:
+    project_id = _create_project(client, title=f"priority boundary {priority}")
+    claim = _claim(client, project_id)
+    response = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "steps": [
+                {
+                    "client_key": "numeric-boundary",
+                    "from": ["origin"],
+                    "description": "bounded priority",
+                    "priority": priority,
+                }
+            ]
+        },
+        "priority-boundary",
+    )
+    assert response.status_code == expected_status, response.text
+
+
+def test_max_operations_with_escaped_client_keys_keep_event_under_budget(client) -> None:
+    project_id = _create_project(client, title="escaped event budget")
+    root = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    claim = _claim(client, project_id)
+
+    def escaped_key(kind: str, index: int) -> str:
+        suffix = f"{kind}{index:02d}"
+        return "\x01" * (256 - len(suffix)) + suffix
+
+    body = {
+        "steps": [
+            {
+                "client_key": escaped_key("s", index),
+                "from": ["origin"],
+                "description": "work",
+                "priority": 0,
+            }
+            for index in range(32)
+        ],
+        "sub_goals": [
+            {
+                "action": "create",
+                "client_key": escaped_key("g", index),
+                "description": "condition",
+                "parent_goal_id": root,
+                "priority": 0,
+            }
+            for index in range(32)
+        ],
+    }
+    response = _apply(client, project_id, claim, body, "escaped-event-budget")
+    assert response.status_code == 200, response.text
+    assert len(response.json()["created_steps"]) == len(response.json()["created_goals"]) == 32
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT payload_json FROM events WHERE execution_id = ? AND type = 'decision.applied'",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()
+    payload = json.loads(event["payload_json"])
+    assert len(event["payload_json"].encode("utf-8")) <= 16 * 1024
+    assert payload["created_steps"]["total_count"] == 32
+    assert payload["created_goals"]["total_count"] == 32
+    assert all("client_key" not in sample for sample in payload["created_steps"]["sample"])
+    assert "\\u0001" not in event["payload_json"]
+
+
+def test_plan_basis_and_result_revisions_use_ijson_integer_range() -> None:
+    from pydantic import ValidationError
+
+    from cairn.server.models import DecisionBasis, PlanCommit
+
+    maximum = 2**53 - 1
+    basis = DecisionBasis(
+        snapshot_sha256="0" * 64,
+        knowledge_revision=maximum,
+        planning_revision=maximum,
+        event_seq=maximum,
+    )
+    assert basis.event_seq == maximum
+    for field in ("knowledge_revision", "planning_revision", "event_seq"):
+        values = basis.model_dump()
+        values[field] = maximum + 1
+        with pytest.raises(ValidationError):
+            DecisionBasis.model_validate(values)
+
+    commit_value = {
+        "execution_id": "execution",
+        "outcome": "planned",
+        "project": {
+            "id": "project",
+            "title": "title",
+            "status": "active",
+            "project_epoch": 0,
+            "bootstrap_enabled": True,
+            "created_at": "2026-01-01T00:00:00Z",
+            "decide": None,
+        },
+        "created_steps": {},
+        "created_goals": {},
+        "knowledge_revision": maximum,
+        "planning_revision": maximum,
+        "event_seq": maximum,
+        "acknowledged_knowledge_revision": maximum,
+        "acknowledged_decision_event_seq": maximum,
+    }
+    assert PlanCommit.model_validate(commit_value, strict=True).event_seq == maximum
+    for field in (
+        "knowledge_revision",
+        "planning_revision",
+        "event_seq",
+        "acknowledged_knowledge_revision",
+        "acknowledged_decision_event_seq",
+    ):
+        invalid = commit_value | {field: maximum + 1}
+        with pytest.raises(ValidationError):
+            PlanCommit.model_validate(invalid, strict=True)

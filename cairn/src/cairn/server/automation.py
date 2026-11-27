@@ -47,6 +47,7 @@ from cairn.server.services import (
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 _MAX_PLAN_BODY_BYTES = 1024 * 1024
+_MAX_DECISION_EVENT_PAYLOAD_BYTES = 16 * 1024
 _CREATED_MAP_SAMPLE_LIMIT = 16
 
 
@@ -106,6 +107,13 @@ def _record_decision_event(
             "SELECT event_seq FROM projects WHERE id = ?", (project_id,)
         ).fetchone()["event_seq"]
     )
+    payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    try:
+        canonical_payload = canonical_json_bytes(payload)
+    except rfc8785.CanonicalizationError as exc:
+        raise RuntimeError("Decision event payload is not canonicalizable") from exc
+    if max(len(payload_json.encode("utf-8")), len(canonical_payload)) > _MAX_DECISION_EVENT_PAYLOAD_BYTES:
+        raise RuntimeError("Decision event payload exceeds 16 KiB")
     conn.execute(
         "INSERT INTO events "
         "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
@@ -117,7 +125,7 @@ def _record_decision_event(
             execution_id,
             actor_id,
             created_at,
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            payload_json,
         ),
     )
     return event_seq
@@ -919,7 +927,10 @@ def _created_map_metadata(created: dict[str, str]) -> dict[str, Any]:
     return {
         "total_count": len(created),
         "sample": [
-            {"client_key": key, "id": created[key]}
+            {
+                "client_key_sha256": hashlib.sha256(key.encode("utf-8")).hexdigest(),
+                "id": created[key],
+            }
             for key in sorted(created)[:_CREATED_MAP_SAMPLE_LIMIT]
         ],
     }
@@ -933,12 +944,18 @@ def _plan_event_payload(
     basis: dict[str, Any],
     created_steps: dict[str, str],
     created_goals: dict[str, str],
+    request_hash: str,
+    submission_key_sha256: str,
+    response_sha256: str,
 ) -> dict[str, Any]:
     return {
         "execution_id": execution_id,
         "outcome": outcome,
         "result_kind": result_kind,
         "input_basis": basis,
+        "request_hash": request_hash,
+        "submission_key_sha256": submission_key_sha256,
+        "response_sha256": response_sha256,
         "created_steps": _created_map_metadata(created_steps),
         "created_goals": _created_map_metadata(created_goals),
     }
@@ -961,8 +978,14 @@ def _parse_stored_snapshot(row: sqlite3.Row) -> ProjectDetail:
     return snapshot
 
 
-def validate_plan_delta(snapshot: ProjectDetail, delta: PlanDeltaRequest) -> str:
-    """Validate all graph authority against the immutable Decision snapshot."""
+def validate_plan_delta(
+    snapshot: ProjectDetail,
+    delta: PlanDeltaRequest,
+    *,
+    quarantined_step_ids: set[str] | None = None,
+) -> str:
+    """Validate graph authority against the snapshot and current Step quarantine state."""
+    quarantined_step_ids = quarantined_step_ids or set()
     facts = {fact.id for fact in snapshot.facts}
     goals = {goal.id: goal for goal in snapshot.goals}
     steps = {step.id: step for step in snapshot.steps}
@@ -1024,7 +1047,12 @@ def validate_plan_delta(snapshot: ProjectDetail, delta: PlanDeltaRequest) -> str
     useful_steps = {
         step.id
         for step in snapshot.steps
-        if step.to is None and step.concluded_at is None and not step.abandoned
+        if (
+            step.to is None
+            and step.concluded_at is None
+            and not step.abandoned
+            and step.id not in quarantined_step_ids
+        )
     }
     for update in delta.step_updates:
         if update.action == "abandon":
@@ -1068,6 +1096,57 @@ def _invalid_apply_receipt() -> HTTPException:
     return HTTPException(409, "Decision apply receipt is invalid")
 
 
+def _strict_equal(actual: Any, expected: Any) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return set(actual) == set(expected) and all(
+            _strict_equal(actual[key], value) for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _strict_equal(left, right) for left, right in zip(actual, expected, strict=True)
+        )
+    return actual == expected
+
+
+def _validate_plan_commit_wire_shape(value: Any) -> None:
+    if type(value) is not dict or type(value.get("project")) is not dict:
+        raise _invalid_apply_receipt()
+    for key in (
+        "knowledge_revision",
+        "planning_revision",
+        "event_seq",
+        "acknowledged_knowledge_revision",
+        "acknowledged_decision_event_seq",
+    ):
+        if type(value.get(key)) is not int:
+            raise _invalid_apply_receipt()
+    project = value["project"]
+    if type(project.get("project_epoch")) is not int or type(project.get("bootstrap_enabled")) is not bool:
+        raise _invalid_apply_receipt()
+    for key in ("id", "title", "status", "created_at"):
+        if type(project.get(key)) is not str:
+            raise _invalid_apply_receipt()
+    decide = project.get("decide")
+    if decide is not None:
+        if type(decide) is not dict or any(
+            type(decide.get(key)) is not str
+            for key in ("worker", "trigger", "started_at", "last_heartbeat_at")
+        ):
+            raise _invalid_apply_receipt()
+    for key in ("execution_id", "outcome"):
+        if type(value.get(key)) is not str:
+            raise _invalid_apply_receipt()
+    for key in ("created_steps", "created_goals"):
+        mapping = value.get(key)
+        if type(mapping) is not dict or any(
+            type(client_key) is not str or type(identifier) is not str
+            for client_key, identifier in mapping.items()
+        ):
+            raise _invalid_apply_receipt()
+
+
 def _validate_apply_replay(
     conn: sqlite3.Connection,
     *,
@@ -1090,8 +1169,9 @@ def _validate_apply_replay(
         or receipt.method != "POST"
         or receipt.path != path
         or receipt.execution_id != execution_id
+        or type(receipt.status_code) is not int
         or receipt.status_code != 200
-        or not isinstance(receipt.response_meta, dict)
+        or type(receipt.response_meta) is not dict
     ):
         raise _invalid_apply_receipt()
     row = _load_apply_execution(
@@ -1105,26 +1185,47 @@ def _validate_apply_replay(
     metadata = receipt.response_meta
     _parse_stored_snapshot(row)
     try:
+        _validate_plan_commit_wire_shape(receipt.response_body)
         commit = PlanCommit.model_validate(receipt.response_body, strict=True)
+        commit_body = commit.model_dump(mode="json", by_alias=True)
+        if not _strict_equal(receipt.response_body, commit_body):
+            raise _invalid_apply_receipt()
         basis = _decision_basis_from_execution(row)
         immutable = _metadata_from_execution(row)
-        response_sha256 = hashlib.sha256(
-            canonical_json_bytes(commit.model_dump(mode="json", by_alias=True))
-        ).hexdigest()
+        response_sha256 = hashlib.sha256(canonical_json_bytes(commit_body)).hexdigest()
+    except HTTPException:
+        raise
     except (ValidationError, TypeError, ValueError, rfc8785.CanonicalizationError) as exc:
         raise _invalid_apply_receipt() from exc
 
     outcome = row["outcome"]
+    if type(outcome) is not str or outcome not in {"planned", "incomplete"}:
+        raise _invalid_apply_receipt()
     event_type = "decision.incomplete" if outcome == "incomplete" else "decision.applied"
-    reason = event_type
-    if row["status"] != "succeeded" or row["reason"] != reason or row["finished_at"] != receipt.created_at:
+    if (
+        row["status"] != "succeeded"
+        or row["reason"] != event_type
+        or row["finished_at"] != receipt.created_at
+        or commit.execution_id != execution_id
+        or commit.outcome != outcome
+        or commit.project.id != project_id
+        or commit.project.decide is not None
+    ):
         raise _invalid_apply_receipt()
-    if commit.execution_id != execution_id or commit.outcome != outcome:
-        raise _invalid_apply_receipt()
-    if commit.project.id != project_id or commit.project.decide is not None:
-        raise _invalid_apply_receipt()
+
     result_kind = metadata.get("result_kind")
-    if result_kind not in {"mutations", "completion", "work_remains", "terminal_limitation"}:
+    if type(result_kind) is not str or result_kind not in {
+        "mutations", "completion", "work_remains", "terminal_limitation"
+    }:
+        raise _invalid_apply_receipt()
+    applied_event_seq = metadata.get("applied_event_seq")
+    continue_event_seq = metadata.get("continue_event_seq")
+    completed_goal_id = metadata.get("completed_goal_id")
+    if (
+        type(applied_event_seq) is not int
+        or (continue_event_seq is not None and type(continue_event_seq) is not int)
+        or (completed_goal_id is not None and type(completed_goal_id) is not str)
+    ):
         raise _invalid_apply_receipt()
     if (outcome == "incomplete") != (result_kind == "terminal_limitation"):
         raise _invalid_apply_receipt()
@@ -1135,6 +1236,8 @@ def _validate_apply_replay(
         commit.planning_revision != expected_planning_revision
         or commit.knowledge_revision < basis["knowledge_revision"]
         or (result_kind != "mutations" and (commit.created_steps or commit.created_goals))
+        or commit.acknowledged_knowledge_revision != basis["knowledge_revision"]
+        or commit.acknowledged_decision_event_seq != basis["event_seq"]
     ):
         raise _invalid_apply_receipt()
     if result_kind == "completion":
@@ -1146,23 +1249,16 @@ def _validate_apply_replay(
     elif commit.project.status != "active" or commit.project.project_epoch != project_epoch:
         raise _invalid_apply_receipt()
 
-    for key in (
-        "execution_id",
-        "project_epoch",
-        "generation",
-        "knowledge_revision",
-        "planning_revision",
-        "event_seq",
-        "snapshot_sha256",
-        "lease_expires_at",
-    ):
-        if metadata.get(key) != immutable[key]:
-            raise _invalid_apply_receipt()
-    expected_metadata = {
+    validated_metadata = {
+        **immutable,
         "command": "apply",
         "outcome": outcome,
         "event_type": event_type,
+        "result_kind": result_kind,
         "input_basis": basis,
+        "applied_event_seq": applied_event_seq,
+        "continue_event_seq": continue_event_seq,
+        "completed_goal_id": completed_goal_id,
         "created_steps": commit.created_steps,
         "created_goals": commit.created_goals,
         "result_knowledge_revision": commit.knowledge_revision,
@@ -1173,12 +1269,7 @@ def _validate_apply_replay(
         "result_project": commit.project.model_dump(mode="json"),
         "response_sha256": response_sha256,
     }
-    if any(metadata.get(key) != value for key, value in expected_metadata.items()):
-        raise _invalid_apply_receipt()
-    if (
-        commit.acknowledged_knowledge_revision != basis["knowledge_revision"]
-        or commit.acknowledged_decision_event_seq != basis["event_seq"]
-    ):
+    if not _strict_equal(metadata, validated_metadata):
         raise _invalid_apply_receipt()
 
     applied_events = conn.execute(
@@ -1191,7 +1282,7 @@ def _validate_apply_replay(
     applied = applied_events[0]
     if (
         applied["type"] != event_type
-        or applied["event_seq"] != metadata.get("applied_event_seq")
+        or applied["event_seq"] != applied_event_seq
         or applied["actor_id"] != actor_id
         or applied["created_at"] != receipt.created_at
     ):
@@ -1207,8 +1298,11 @@ def _validate_apply_replay(
         basis=basis,
         created_steps=commit.created_steps,
         created_goals=commit.created_goals,
+        request_hash=request_hash,
+        submission_key_sha256=hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+        response_sha256=response_sha256,
     )
-    if event_payload != expected_payload:
+    if not _strict_equal(event_payload, expected_payload):
         raise _invalid_apply_receipt()
 
     continuation = conn.execute(
@@ -1216,8 +1310,7 @@ def _validate_apply_replay(
         "AND type = 'decision.continue_required' ORDER BY event_seq",
         (project_id, execution_id),
     ).fetchall()
-    continue_event_seq = metadata.get("continue_event_seq")
-    expected_result_event_seq = continue_event_seq or metadata.get("applied_event_seq")
+    expected_result_event_seq = continue_event_seq if continue_event_seq is not None else applied_event_seq
     if commit.event_seq != expected_result_event_seq:
         raise _invalid_apply_receipt()
     if continue_event_seq is None:
@@ -1235,12 +1328,15 @@ def _validate_apply_replay(
             continuation_payload = json.loads(continuation[0]["payload_json"])
         except (TypeError, json.JSONDecodeError) as exc:
             raise _invalid_apply_receipt() from exc
-        if continuation_payload != {
-            "reason": "active_goals_without_frontier",
-            "completed_goal_id": metadata.get("completed_goal_id"),
-        }:
+        if not _strict_equal(
+            continuation_payload,
+            {
+                "reason": "active_goals_without_frontier",
+                "completed_goal_id": completed_goal_id,
+            },
+        ):
             raise _invalid_apply_receipt()
-    return commit, metadata
+    return commit, validated_metadata
 
 
 def apply_plan_delta(
@@ -1320,7 +1416,18 @@ def apply_plan_delta(
         snapshot = _parse_stored_snapshot(execution)
         if snapshot.project.id != project_id or snapshot.project.project_epoch != project_epoch:
             raise HTTPException(409, "Decision snapshot identity is invalid")
-        result_kind = validate_plan_delta(snapshot, body)
+        quarantined_step_ids = {
+            row["id"]
+            for row in conn.execute(
+                "SELECT id FROM steps WHERE project_id = ? AND reconciliation_required = 1",
+                (project_id,),
+            ).fetchall()
+        }
+        result_kind = validate_plan_delta(
+            snapshot,
+            body,
+            quarantined_step_ids=quarantined_step_ids,
+        )
 
         now = utcnow()
         require_active_decision(
@@ -1491,7 +1598,41 @@ def apply_plan_delta(
         if terminal.rowcount != 1 or display.rowcount != 1:
             raise HTTPException(409, "Decision identity changed during apply")
 
-        applied_event_seq = _record_decision_event(
+        continuation_required = False
+        if result_kind == "completion":
+            has_active_goal = conn.execute(
+                "SELECT 1 FROM goals WHERE project_id = ? AND status = 'active' LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            has_frontier = conn.execute(
+                "SELECT 1 FROM steps WHERE project_id = ? AND to_fact_id IS NULL "
+                "AND concluded_at IS NULL AND abandoned = 0 "
+                "AND reconciliation_required = 0 LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            continuation_required = has_active_goal is not None and has_frontier is None
+
+        project_row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        applied_event_seq = int(project_row["event_seq"]) + 1
+        continue_event_seq = applied_event_seq + 1 if continuation_required else None
+        result_event_seq = continue_event_seq if continue_event_seq is not None else applied_event_seq
+        project = project_meta_from_row(project_row)
+        commit = PlanCommit(
+            execution_id=execution_id,
+            outcome=outcome,
+            project=project,
+            created_steps=created_steps,
+            created_goals=created_goals,
+            knowledge_revision=int(project_row["knowledge_revision"]),
+            planning_revision=int(project_row["planning_revision"]),
+            event_seq=result_event_seq,
+            acknowledged_knowledge_revision=int(project_row["acknowledged_knowledge_revision"]),
+            acknowledged_decision_event_seq=int(project_row["acknowledged_decision_event_seq"]),
+        )
+        response_sha256 = hashlib.sha256(
+            canonical_json_bytes(commit.model_dump(mode="json", by_alias=True))
+        ).hexdigest()
+        recorded_applied_event_seq = _record_decision_event(
             conn,
             project_id=project_id,
             event_type=event_type,
@@ -1505,47 +1646,34 @@ def apply_plan_delta(
                 basis=basis,
                 created_steps=created_steps,
                 created_goals=created_goals,
+                request_hash=request_hash,
+                submission_key_sha256=hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+                response_sha256=response_sha256,
             ),
         )
-        continue_event_seq: int | None = None
-        if result_kind == "completion":
-            has_active_goal = conn.execute(
-                "SELECT 1 FROM goals WHERE project_id = ? AND status = 'active' LIMIT 1",
-                (project_id,),
-            ).fetchone()
-            has_frontier = conn.execute(
-                "SELECT 1 FROM steps WHERE project_id = ? AND to_fact_id IS NULL "
-                "AND concluded_at IS NULL AND abandoned = 0 LIMIT 1",
-                (project_id,),
-            ).fetchone()
-            if has_active_goal is not None and has_frontier is None:
-                continue_event_seq = _record_decision_event(
-                    conn,
-                    project_id=project_id,
-                    event_type="decision.continue_required",
-                    execution_id=execution_id,
-                    actor_id=actor_id,
-                    created_at=now,
-                    payload={
-                        "reason": "active_goals_without_frontier",
-                        "completed_goal_id": completed_goal_id,
-                    },
-                )
+        if recorded_applied_event_seq != applied_event_seq:
+            raise RuntimeError("Decision apply event sequence changed inside transaction")
+        if continuation_required:
+            recorded_continue_event_seq = _record_decision_event(
+                conn,
+                project_id=project_id,
+                event_type="decision.continue_required",
+                execution_id=execution_id,
+                actor_id=actor_id,
+                created_at=now,
+                payload={
+                    "reason": "active_goals_without_frontier",
+                    "completed_goal_id": completed_goal_id,
+                },
+            )
+            if recorded_continue_event_seq != continue_event_seq:
+                raise RuntimeError("Decision continuation event sequence changed inside transaction")
+        actual_event_seq = conn.execute(
+            "SELECT event_seq FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()["event_seq"]
+        if actual_event_seq != result_event_seq:
+            raise RuntimeError("Decision result event sequence changed inside transaction")
 
-        project_row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-        project = project_meta_from_row(project_row)
-        commit = PlanCommit(
-            execution_id=execution_id,
-            outcome=outcome,
-            project=project,
-            created_steps=created_steps,
-            created_goals=created_goals,
-            knowledge_revision=int(project_row["knowledge_revision"]),
-            planning_revision=int(project_row["planning_revision"]),
-            event_seq=int(project_row["event_seq"]),
-            acknowledged_knowledge_revision=int(project_row["acknowledged_knowledge_revision"]),
-            acknowledged_decision_event_seq=int(project_row["acknowledged_decision_event_seq"]),
-        )
         metadata = {
             **_metadata_from_execution(execution),
             "command": "apply",
@@ -1564,9 +1692,7 @@ def apply_plan_delta(
             "acknowledged_knowledge_revision": commit.acknowledged_knowledge_revision,
             "acknowledged_decision_event_seq": commit.acknowledged_decision_event_seq,
             "result_project": project.model_dump(mode="json"),
-            "response_sha256": hashlib.sha256(
-                canonical_json_bytes(commit.model_dump(mode="json", by_alias=True))
-            ).hexdigest(),
+            "response_sha256": response_sha256,
         }
         record_receipt(
             conn,

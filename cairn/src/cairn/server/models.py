@@ -153,11 +153,23 @@ class _StrictPlanModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+_IJSON_MAX_INTEGER = 2**53 - 1
+_MAX_PLAN_DESCRIPTION_BYTES = 16 * 1024
+
+
+def _validate_plan_description(value: str) -> str:
+    if not value.strip():
+        raise ValueError("must not be blank")
+    if len(value.encode("utf-8")) > _MAX_PLAN_DESCRIPTION_BYTES:
+        raise ValueError("must be at most 16 KiB in UTF-8")
+    return value
+
+
 class DecisionBasis(_StrictPlanModel):
     snapshot_sha256: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
-    knowledge_revision: int = Field(ge=0, le=2**63 - 1)
-    planning_revision: int = Field(ge=0, le=2**63 - 1)
-    event_seq: int = Field(ge=0, le=2**63 - 1)
+    knowledge_revision: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    planning_revision: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    event_seq: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
 
 
 class PlanStepCreate(_StrictPlanModel):
@@ -165,14 +177,19 @@ class PlanStepCreate(_StrictPlanModel):
     from_: list[str] = Field(alias="from", min_length=1, max_length=64)
     description: str = Field(min_length=1, max_length=16 * 1024)
     goal_id: str | None = Field(default=None, min_length=1, max_length=256)
-    priority: int = Field(default=0, ge=-(2**63), le=2**63 - 1)
+    priority: int = Field(default=0, ge=-_IJSON_MAX_INTEGER, le=_IJSON_MAX_INTEGER)
 
-    @field_validator("client_key", "description", "goal_id")
+    @field_validator("client_key", "goal_id")
     @classmethod
     def validate_text(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
             raise ValueError("must not be blank")
         return value
+
+    @field_validator("description")
+    @classmethod
+    def validate_description(cls, value: str) -> str:
+        return _validate_plan_description(value)
 
     @field_validator("from_")
     @classmethod
@@ -186,7 +203,7 @@ class PlanStepCreate(_StrictPlanModel):
 
 class PlanStepUpdate(_StrictPlanModel):
     id: str = Field(min_length=1, max_length=256)
-    priority: int | None = Field(default=None, ge=-(2**63), le=2**63 - 1)
+    priority: int | None = Field(default=None, ge=-_IJSON_MAX_INTEGER, le=_IJSON_MAX_INTEGER)
     action: Literal["abandon"] | None = None
 
     @model_validator(mode="after")
@@ -201,14 +218,19 @@ class PlanSubGoalCreate(_StrictPlanModel):
     client_key: str = Field(min_length=1, max_length=256)
     description: str = Field(min_length=1, max_length=16 * 1024)
     parent_goal_id: str = Field(min_length=1, max_length=256)
-    priority: int = Field(default=0, ge=-(2**63), le=2**63 - 1)
+    priority: int = Field(default=0, ge=-_IJSON_MAX_INTEGER, le=_IJSON_MAX_INTEGER)
 
-    @field_validator("client_key", "description", "parent_goal_id")
+    @field_validator("client_key", "parent_goal_id")
     @classmethod
     def validate_text(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("must not be blank")
         return value
+
+    @field_validator("description")
+    @classmethod
+    def validate_description(cls, value: str) -> str:
+        return _validate_plan_description(value)
 
 
 class PlanSubGoalDelete(_StrictPlanModel):
@@ -227,12 +249,17 @@ class PlanCompletion(_StrictPlanModel):
     from_: list[str] = Field(alias="from", min_length=1, max_length=64)
     description: str = Field(min_length=1, max_length=16 * 1024)
 
-    @field_validator("goal_id", "description")
+    @field_validator("goal_id")
     @classmethod
     def validate_text(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("must not be blank")
         return value
+
+    @field_validator("description")
+    @classmethod
+    def validate_description(cls, value: str) -> str:
+        return _validate_plan_description(value)
 
     @field_validator("from_")
     @classmethod
@@ -253,12 +280,17 @@ class PlanTerminalLimitation(_StrictPlanModel):
     code: str = Field(min_length=1, max_length=256)
     description: str = Field(min_length=1, max_length=16 * 1024)
 
-    @field_validator("code", "description")
+    @field_validator("code")
     @classmethod
     def validate_text(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("must not be blank")
         return value
+
+    @field_validator("description")
+    @classmethod
+    def validate_description(cls, value: str) -> str:
+        return _validate_plan_description(value)
 
 
 PlanNoOp = Annotated[
@@ -303,11 +335,11 @@ class PlanCommit(_StrictPlanModel):
     project: ProjectMeta
     created_steps: dict[str, str]
     created_goals: dict[str, str]
-    knowledge_revision: int = Field(ge=0, le=2**63 - 1)
-    planning_revision: int = Field(ge=0, le=2**63 - 1)
-    event_seq: int = Field(ge=0, le=2**63 - 1)
-    acknowledged_knowledge_revision: int = Field(ge=0, le=2**63 - 1)
-    acknowledged_decision_event_seq: int = Field(ge=0, le=2**63 - 1)
+    knowledge_revision: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    planning_revision: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    event_seq: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    acknowledged_knowledge_revision: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    acknowledged_decision_event_seq: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
 
     @field_validator("project", mode="before")
     @classmethod
