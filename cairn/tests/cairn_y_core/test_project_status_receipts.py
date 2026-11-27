@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
+from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 import pytest
 
@@ -313,12 +314,48 @@ def test_concurrent_same_key_performs_one_transition(client: TestClient) -> None
         ).fetchone()[0] == 1
 
 
-def test_receipt_failure_rolls_back_stop_and_resume(client: TestClient, monkeypatch) -> None:
+def test_receipt_failure_rolls_back_claimed_step_stop(client: TestClient, monkeypatch) -> None:
     from cairn.server.routers import projects
 
     project_id, _ = _project(client)
+    step_id = _step(project_id)
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "rollback-stop-claim"},
+        json={"worker": "executor"},
+    )
+    assert claim.status_code == 200, claim.text
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
 
-    original_record_receipt = projects.record_receipt
+    def snapshot():
+        with db.get_conn() as conn:
+            return {
+                "project": tuple(conn.execute(
+                    "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+                    (project_id,),
+                ).fetchone()),
+                "execution": tuple(conn.execute(
+                    "SELECT status, finished_at, revoked_at, reason FROM executions "
+                    "WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()),
+                "step": tuple(conn.execute(
+                    "SELECT generation, active_execution_id, worker, reconciliation_required "
+                    "FROM steps WHERE id = ? AND project_id = ?",
+                    (step_id, project_id),
+                ).fetchone()),
+                "event_count": conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,)
+                ).fetchone()[0],
+            }
+
+    before = snapshot()
+    assert before == {
+        "project": ("active", 0, 1),
+        "execution": ("claimed", None, None, None),
+        "step": (1, execution_id, "executor", 0),
+        "event_count": 1,
+    }
 
     def fail_receipt(*_args, **_kwargs):
         raise RuntimeError("injected status receipt failure")
@@ -326,24 +363,110 @@ def test_receipt_failure_rolls_back_stop_and_resume(client: TestClient, monkeypa
     monkeypatch.setattr(projects, "record_receipt", fail_receipt)
     with pytest.raises(RuntimeError, match="injected status receipt failure"):
         _status(client, project_id, "stopped", "rollback-stop", 0)
-    current = client.get(f"/projects/{project_id}").json()["project"]
-    assert (current["status"], current["project_epoch"]) == ("active", 0)
-    assert _receipt_count(project_id) == 0
 
-    monkeypatch.setattr(projects, "record_receipt", original_record_receipt)
+    assert snapshot() == before
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM receipts WHERE scope_key = ? AND submission_key = ?",
+            (f"project:{project_id}", "rollback-stop"),
+        ).fetchone()[0] == 0
+
+
+def test_receipt_failure_rolls_back_clean_resume(client: TestClient, monkeypatch) -> None:
+    from cairn.server.routers import projects
+
+    project_id, _ = _project(client)
     assert _status(client, project_id, "stopped", "prepare-resume", 0).status_code == 200
+
+    def fail_receipt(*_args, **_kwargs):
+        raise RuntimeError("injected status receipt failure")
+
     monkeypatch.setattr(projects, "record_receipt", fail_receipt)
     with pytest.raises(RuntimeError, match="injected status receipt failure"):
         _status(client, project_id, "active", "rollback-resume", 1)
-    current = client.get(f"/projects/{project_id}").json()["project"]
-    assert (current["status"], current["project_epoch"]) == ("stopped", 1)
+
     with db.get_conn() as conn:
-        assert [
-            row["type"]
-            for row in conn.execute(
-                "SELECT type FROM events WHERE project_id = ? ORDER BY event_seq", (project_id,)
-            ).fetchall()
-        ] == ["project.stopped"]
+        project = conn.execute(
+            "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        events = conn.execute(
+            "SELECT type FROM events WHERE project_id = ? ORDER BY event_seq", (project_id,)
+        ).fetchall()
+        resume_receipts = conn.execute(
+            "SELECT COUNT(*) FROM receipts WHERE scope_key = ? AND submission_key = ?",
+            (f"project:{project_id}", "rollback-resume"),
+        ).fetchone()[0]
+    assert tuple(project) == ("stopped", 1, 1)
+    assert [row["type"] for row in events] == ["project.stopped"]
+    assert resume_receipts == 0
+
+
+def test_status_route_scopes_same_textual_key_by_actor_project_and_command(
+    client: TestClient,
+) -> None:
+    from cairn.server.routers import hints, projects
+
+    first_project, _ = _project(client, "scope-first-project")
+    second_project, _ = _project(client, "scope-second-project")
+
+    def actor_client(actor_id: str) -> TestClient:
+        def set_actor(request: Request) -> None:
+            request.state.actor_id = actor_id
+            request.state.auth_kind = "session"
+
+        actor_app = FastAPI()
+        dependency = [Depends(set_actor)]
+        actor_app.include_router(projects.router, dependencies=dependency)
+        actor_app.include_router(hints.router, dependencies=dependency)
+        return TestClient(actor_app)
+
+    with actor_client("user:scope-a") as actor_a, actor_client("user:scope-b") as actor_b:
+        actor_a_first = _status(actor_a, first_project, "active", "same-text-key", 0)
+        actor_b_first = _status(actor_b, first_project, "active", "same-text-key", 0)
+        actor_a_second = _status(actor_a, second_project, "active", "same-text-key", 0)
+        assert [response.status_code for response in (
+            actor_a_first, actor_b_first, actor_a_second
+        )] == [200, 200, 200]
+        assert [response.headers["X-Rabbit-Receipt-Replayed"] for response in (
+            actor_a_first, actor_b_first, actor_a_second
+        )] == ["false", "false", "false"]
+        assert _status(
+            actor_a, first_project, "active", "same-text-key", 0
+        ).headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+        hint = actor_a.post(
+            f"/projects/{first_project}/hints",
+            headers={"Idempotency-Key": "cross-route-key"},
+            json={"content": "private hint body", "creator": "human"},
+        )
+        assert hint.status_code == 201, hint.text
+        collision = _status(actor_a, first_project, "active", "cross-route-key", 0)
+        assert collision.status_code == 409
+        assert collision.json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
+        assert hint.json()["id"] not in collision.text
+        assert "private hint body" not in collision.text
+
+    with db.get_conn() as conn:
+        scoped = conn.execute(
+            "SELECT actor_id, project_id, submission_key FROM receipts "
+            "WHERE submission_key = 'same-text-key' ORDER BY actor_id, project_id"
+        ).fetchall()
+        collision_receipt = conn.execute(
+            "SELECT method, path, response_body_json FROM receipts "
+            "WHERE scope_key = ? AND actor_id = 'user:scope-a' "
+            "AND submission_key = 'cross-route-key'",
+            (f"project:{first_project}",),
+        ).fetchone()
+    assert [tuple(row) for row in scoped] == [
+        ("user:scope-a", first_project, "same-text-key"),
+        ("user:scope-a", second_project, "same-text-key"),
+        ("user:scope-b", first_project, "same-text-key"),
+    ]
+    assert (collision_receipt["method"], collision_receipt["path"]) == (
+        "POST", f"/projects/{first_project}/hints"
+    )
+    assert "private hint body" in collision_receipt["response_body_json"]
 
 
 def test_legacy_noop_and_completed_commands_are_blocked_without_receipts(client: TestClient) -> None:

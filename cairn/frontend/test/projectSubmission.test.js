@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  buildProjectStatusRequest,
   prepareProjectStatusSubmission,
   prepareProjectSubmission,
   prepareSubmission,
@@ -31,43 +32,51 @@ test("an unchanged text action keeps its submission key after failure", () => {
 });
 
 
-test("project status retries reuse a key only for the same canonical inputs", () => {
-  const first = prepareProjectStatusSubmission(null, "proj_001", "stopped", 4, () => "status-1");
+test("project status retries retain the original command after displayed state changes", () => {
+  const pending = prepareProjectStatusSubmission(null, "proj_001", "stopped", 0, () => "status-1");
+  const displayedAfterPoll = { id: "proj_001", status: "stopped", project_epoch: 1 };
+  const retry = buildProjectStatusRequest(pending);
+
+  assert.deepEqual(displayedAfterPoll, { id: "proj_001", status: "stopped", project_epoch: 1 });
+  assert.deepEqual(retry, {
+    path: "/projects/proj_001/status",
+    options: {
+      method: "PUT",
+      body: { status: "stopped" },
+      headers: {
+        "Idempotency-Key": "status-1",
+        "X-Rabbit-Expected-Project-Epoch": "0",
+      },
+      receiptBacked: true,
+    },
+  });
   assert.strictEqual(
-    prepareProjectStatusSubmission(first, "proj_001", "stopped", 4, () => "status-2"),
-    first,
-  );
-  assert.equal(
-    prepareProjectStatusSubmission(first, "proj_001", "active", 4, () => "status-2").key,
-    "status-2",
-  );
-  assert.equal(
-    prepareProjectStatusSubmission(first, "proj_001", "stopped", 5, () => "status-3").key,
-    "status-3",
-  );
-  assert.equal(
-    prepareProjectStatusSubmission(first, "proj_002", "stopped", 4, () => "status-4").key,
-    "status-4",
+    prepareProjectStatusSubmission(pending, "proj_001", "stopped", 0, () => "status-2"),
+    pending,
   );
 });
 
 
-test("project status response validation accepts only the requested bounded epoch", () => {
-  assert.equal(
-    validateProjectStatusResponse(
-      { id: "proj_001", status: "active", project_epoch: 7 },
-      "proj_001",
-      "active",
-      7,
-    ).project_epoch,
-    7,
-  );
+test("project status command signature changes with every canonical input", () => {
+  const first = prepareProjectStatusSubmission(null, "proj_001", "stopped", 4, () => "status-1");
+  for (const [projectId, status, epoch, key] of [
+    ["proj_001", "active", 4, "status-2"],
+    ["proj_001", "stopped", 5, "status-3"],
+    ["proj_002", "stopped", 4, "status-4"],
+  ]) {
+    const changed = prepareProjectStatusSubmission(first, projectId, status, epoch, () => key);
+    assert.notEqual(changed.signature, first.signature);
+    assert.equal(changed.key, key);
+  }
+});
+
+
+test("project status response validation requires the exact increment and matching data", () => {
+  const command = prepareProjectStatusSubmission(null, "proj_001", "stopped", 7, () => "status-1");
   assert.equal(
     validateProjectStatusResponse(
       { id: "proj_001", status: "stopped", project_epoch: 8 },
-      "proj_001",
-      "stopped",
-      7,
+      command,
     ).project_epoch,
     8,
   );
@@ -76,12 +85,12 @@ test("project status response validation accepts only the requested bounded epoc
     { id: "other", status: "stopped", project_epoch: 8 },
     { id: "proj_001", status: "active", project_epoch: 8 },
     { id: "proj_001", status: "stopped" },
-    { id: "proj_001", status: "stopped", project_epoch: -1 },
-    { id: "proj_001", status: "stopped", project_epoch: 7.5 },
+    { id: "proj_001", status: "stopped", project_epoch: 7 },
+    { id: "proj_001", status: "stopped", project_epoch: 8.5 },
     { id: "proj_001", status: "stopped", project_epoch: 9 },
   ]) {
     assert.throws(
-      () => validateProjectStatusResponse(invalid, "proj_001", "stopped", 7),
+      () => validateProjectStatusResponse(invalid, command),
       (error) => error.uncertain === true,
     );
   }

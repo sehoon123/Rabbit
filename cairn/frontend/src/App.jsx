@@ -56,6 +56,7 @@ import {
 } from "lucide-react";
 import { apiRequest, downloadFromApi } from "./api";
 import {
+  buildProjectStatusRequest,
   prepareProjectStatusSubmission,
   prepareProjectSubmission,
   prepareSubmission,
@@ -1381,7 +1382,10 @@ function ProjectsPage({ runAction, setToast, confirmAction }) {
   const [searchTerm, setSearchTerm] = useState("");
   const [pageSize, setPageSize] = useState(10);
   const [page, setPage] = useState(1);
-  const pendingStatusSubmissions = useRef(new Map());
+  const [pendingStatusSubmissions, setPendingStatusSubmissions] = useState(new Map());
+  const pendingStatusSubmissionsRef = useRef(new Map());
+  const statusSubmissionsInFlight = useRef(new Set());
+  const [statusInFlightProjectIds, setStatusInFlightProjectIds] = useState(new Set());
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1512,35 +1516,57 @@ function ProjectsPage({ runAction, setToast, confirmAction }) {
     await load();
   };
 
-  const updateStatus = async (project, status) => {
-    const pending = prepareProjectStatusSubmission(
-      pendingStatusSubmissions.current.get(project.id),
-      project.id,
-      status,
-      project.project_epoch,
-    );
-    pendingStatusSubmissions.current.set(project.id, pending);
+  const rememberStatusSubmission = (projectId, pending) => {
+    const next = new Map(pendingStatusSubmissionsRef.current);
+    if (pending) next.set(projectId, pending);
+    else next.delete(projectId);
+    pendingStatusSubmissionsRef.current = next;
+    setPendingStatusSubmissions(next);
+  };
+
+  const submitStatus = async (pending) => {
+    const { projectId } = pending;
+    const current = pendingStatusSubmissionsRef.current.get(projectId);
+    if (statusSubmissionsInFlight.current.has(projectId) || (current && current !== pending)) return;
+    if (!current) rememberStatusSubmission(projectId, pending);
+    statusSubmissionsInFlight.current.add(projectId);
+    setStatusInFlightProjectIds((ids) => new Set(ids).add(projectId));
     try {
       await runAction("项目状态已更新", async () => {
-        const result = await apiRequest(`/projects/${project.id}/status`, {
-          method: "PUT",
-          body: { status },
-          headers: {
-            "Idempotency-Key": pending.key,
-            "X-Rabbit-Expected-Project-Epoch": String(project.project_epoch),
-          },
-          receiptBacked: true,
-        });
-        return validateProjectStatusResponse(result, project.id, status, project.project_epoch);
+        const request = buildProjectStatusRequest(pending);
+        const result = await apiRequest(request.path, request.options);
+        return validateProjectStatusResponse(result, pending);
       });
-      pendingStatusSubmissions.current.delete(project.id);
+      if (pendingStatusSubmissionsRef.current.get(projectId) === pending) {
+        rememberStatusSubmission(projectId, null);
+      }
       await load();
     } catch (error) {
       if (error?.status >= 400 && error.status < 500) {
-        pendingStatusSubmissions.current.delete(project.id);
+        if (pendingStatusSubmissionsRef.current.get(projectId) === pending) {
+          rememberStatusSubmission(projectId, null);
+        }
         await load();
       }
+    } finally {
+      statusSubmissionsInFlight.current.delete(projectId);
+      setStatusInFlightProjectIds((ids) => {
+        const next = new Set(ids);
+        next.delete(projectId);
+        return next;
+      });
     }
+  };
+
+  const updateStatus = (project, targetStatus) => {
+    if (pendingStatusSubmissionsRef.current.has(project.id)) return;
+    const pending = prepareProjectStatusSubmission(
+      null,
+      project.id,
+      targetStatus,
+      project.project_epoch,
+    );
+    return submitStatus(pending);
   };
 
   const reopenProject = (project) => {
@@ -1662,9 +1688,12 @@ function ProjectsPage({ runAction, setToast, confirmAction }) {
                 project={project}
                 campaign={campaignByProjectId[project.id]}
                 campaignLoading={Boolean(campaignLoadingByProjectId[project.id])}
+                pendingStatus={pendingStatusSubmissions.get(project.id)}
+                statusInFlight={statusInFlightProjectIds.has(project.id)}
                 onDelete={() => deleteProject(project)}
                 onStop={() => updateStatus(project, "stopped")}
                 onStart={() => updateStatus(project, "active")}
+                onRetryStatus={() => submitStatus(pendingStatusSubmissionsRef.current.get(project.id))}
                 onReopen={() => reopenProject(project)}
               />
             ))}
@@ -1738,7 +1767,18 @@ function ProjectsPage({ runAction, setToast, confirmAction }) {
   );
 }
 
-function ProjectCard({ project, campaign, campaignLoading, onDelete, onStop, onStart, onReopen }) {
+function ProjectCard({
+  project,
+  campaign,
+  campaignLoading,
+  pendingStatus,
+  statusInFlight,
+  onDelete,
+  onStop,
+  onStart,
+  onRetryStatus,
+  onReopen,
+}) {
   const statusMeta =
     {
       active: { label: "运行中", tone: "success" },
@@ -1772,23 +1812,34 @@ function ProjectCard({ project, campaign, campaignLoading, onDelete, onStop, onS
               <Eye size={15} />
               打开项目
             </button>
-            {project.status === "active" && (
-              <button type="button" onClick={onStop}>
-                <Square size={15} />
-                停止项目
+            {pendingStatus ? (
+              <button type="button" disabled={statusInFlight} onClick={onRetryStatus}>
+                {statusInFlight ? <Loader2 className="spin" size={15} /> : <RefreshCw size={15} />}
+                {statusInFlight
+                  ? "正在重试原状态命令"
+                  : `重试${pendingStatus.targetStatus === "stopped" ? "停止" : "继续"}命令`}
               </button>
-            )}
-            {project.status === "stopped" && (
-              <button type="button" onClick={onStart}>
-                <Play size={15} />
-                继续运行
-              </button>
-            )}
-            {project.status === "completed" && (
-              <button type="button" onClick={onReopen}>
-                <RefreshCw size={15} />
-                重新打开
-              </button>
+            ) : (
+              <>
+                {project.status === "active" && (
+                  <button type="button" onClick={onStop}>
+                    <Square size={15} />
+                    停止项目
+                  </button>
+                )}
+                {project.status === "stopped" && (
+                  <button type="button" onClick={onStart}>
+                    <Play size={15} />
+                    继续运行
+                  </button>
+                )}
+                {project.status === "completed" && (
+                  <button type="button" onClick={onReopen}>
+                    <RefreshCw size={15} />
+                    重新打开
+                  </button>
+                )}
+              </>
             )}
             <button type="button" className="danger" onClick={onDelete}>
               <Trash2 size={15} />
@@ -1838,23 +1889,39 @@ function ProjectCard({ project, campaign, campaignLoading, onDelete, onStop, onS
           <Eye size={16} />
           打开
         </button>
-        {project.status === "active" && (
-          <button className="ghost-button compact warning project-action-button" type="button" onClick={onStop}>
-            <Square size={16} />
-            停止
+        {pendingStatus ? (
+          <button
+            className="ghost-button compact warning project-action-button"
+            type="button"
+            disabled={statusInFlight}
+            onClick={onRetryStatus}
+          >
+            {statusInFlight ? <Loader2 className="spin" size={16} /> : <RefreshCw size={16} />}
+            {statusInFlight
+              ? "正在重试"
+              : `重试${pendingStatus.targetStatus === "stopped" ? "停止" : "继续"}`}
           </button>
-        )}
-        {project.status === "stopped" && (
-          <button className="ghost-button compact project-action-button" type="button" onClick={onStart}>
-            <Play size={16} />
-            继续
-          </button>
-        )}
-        {project.status === "completed" && (
-          <button className="ghost-button compact project-action-button" type="button" onClick={onReopen}>
-            <RefreshCw size={16} />
-            重新打开
-          </button>
+        ) : (
+          <>
+            {project.status === "active" && (
+              <button className="ghost-button compact warning project-action-button" type="button" onClick={onStop}>
+                <Square size={16} />
+                停止
+              </button>
+            )}
+            {project.status === "stopped" && (
+              <button className="ghost-button compact project-action-button" type="button" onClick={onStart}>
+                <Play size={16} />
+                继续
+              </button>
+            )}
+            {project.status === "completed" && (
+              <button className="ghost-button compact project-action-button" type="button" onClick={onReopen}>
+                <RefreshCw size={16} />
+                重新打开
+              </button>
+            )}
+          </>
         )}
         <button className="ghost-button compact danger project-action-button" type="button" onClick={onDelete}>
           <Trash2 size={16} />
@@ -2014,8 +2081,11 @@ function ProjectWorkspace({ projectId, runAction, setToast, confirmAction }) {
   const [tab, setTab] = useState("details");
   const [modal, setModal] = useState(null);
   const [layout, setLayout] = useState("dagre_tb");
-  const [statusUncertain, setStatusUncertain] = useState(false);
-  const pendingStatusSubmission = useRef(null);
+  const [pendingStatusSubmission, setPendingStatusSubmission] = useState(null);
+  const pendingStatusSubmissionRef = useRef(null);
+  const statusSubmissionInFlightRef = useRef(false);
+  const [statusSubmissionInFlight, setStatusSubmissionInFlight] = useState(false);
+  const statusPollTimer = useRef(null);
 
   const load = useCallback(async () => {
     try {
@@ -2042,10 +2112,16 @@ function ProjectWorkspace({ projectId, runAction, setToast, confirmAction }) {
   }, [load]);
 
   useEffect(() => {
-    if (detail?.project?.status !== "active" || statusUncertain) return undefined;
+    if (statusPollTimer.current) window.clearInterval(statusPollTimer.current);
+    statusPollTimer.current = null;
+    if (detail?.project?.status !== "active" || pendingStatusSubmission) return undefined;
     const timer = window.setInterval(load, 5000);
-    return () => window.clearInterval(timer);
-  }, [detail?.project?.status, load, statusUncertain]);
+    statusPollTimer.current = timer;
+    return () => {
+      window.clearInterval(timer);
+      if (statusPollTimer.current === timer) statusPollTimer.current = null;
+    };
+  }, [detail?.project?.status, load, pendingStatusSubmission]);
 
   const project = detail?.project;
   const facts = detail?.facts || [];
@@ -2069,40 +2145,49 @@ function ProjectWorkspace({ projectId, runAction, setToast, confirmAction }) {
     await load();
   };
 
-  const updateStatus = async (status) => {
-    const expectedEpoch = project.project_epoch;
-    const pending = prepareProjectStatusSubmission(
-      pendingStatusSubmission.current,
-      project.id,
-      status,
-      expectedEpoch,
-    );
-    pendingStatusSubmission.current = pending;
+  const rememberStatusSubmission = (pending) => {
+    pendingStatusSubmissionRef.current = pending;
+    setPendingStatusSubmission(pending);
+  };
+
+  const submitStatus = async (pending) => {
+    if (!pending || statusSubmissionInFlightRef.current) return;
+    const current = pendingStatusSubmissionRef.current;
+    if (current && current !== pending) return;
+    if (!current) rememberStatusSubmission(pending);
+    if (statusPollTimer.current) {
+      window.clearInterval(statusPollTimer.current);
+      statusPollTimer.current = null;
+    }
+    statusSubmissionInFlightRef.current = true;
+    setStatusSubmissionInFlight(true);
     try {
       await runAction("项目状态已更新", async () => {
-        const result = await apiRequest(`/projects/${project.id}/status`, {
-          method: "PUT",
-          body: { status },
-          headers: {
-            "Idempotency-Key": pending.key,
-            "X-Rabbit-Expected-Project-Epoch": String(expectedEpoch),
-          },
-          receiptBacked: true,
-        });
-        return validateProjectStatusResponse(result, project.id, status, expectedEpoch);
+        const request = buildProjectStatusRequest(pending);
+        const result = await apiRequest(request.path, request.options);
+        return validateProjectStatusResponse(result, pending);
       });
-      pendingStatusSubmission.current = null;
-      setStatusUncertain(false);
+      if (pendingStatusSubmissionRef.current === pending) rememberStatusSubmission(null);
       await load();
     } catch (error) {
       if (error?.status >= 400 && error.status < 500) {
-        pendingStatusSubmission.current = null;
-        setStatusUncertain(false);
+        if (pendingStatusSubmissionRef.current === pending) rememberStatusSubmission(null);
         await load();
-      } else {
-        setStatusUncertain(true);
       }
+    } finally {
+      statusSubmissionInFlightRef.current = false;
+      setStatusSubmissionInFlight(false);
     }
+  };
+
+  const updateStatus = (targetStatus) => {
+    if (pendingStatusSubmissionRef.current || statusSubmissionInFlightRef.current) return;
+    return submitStatus(prepareProjectStatusSubmission(
+      null,
+      project.id,
+      targetStatus,
+      project.project_epoch,
+    ));
   };
 
   const deleteProject = async () => {
@@ -2167,7 +2252,21 @@ function ProjectWorkspace({ projectId, runAction, setToast, confirmAction }) {
             <Clock size={16} />
             时间线
           </button>
-          {project.status === "active" ? (
+          {pendingStatusSubmission ? (
+            <button
+              className="ghost-button compact warning"
+              type="button"
+              disabled={statusSubmissionInFlight}
+              onClick={() => submitStatus(pendingStatusSubmissionRef.current)}
+            >
+              {statusSubmissionInFlight
+                ? <Loader2 className="spin" size={16} />
+                : <RefreshCw size={16} />}
+              {statusSubmissionInFlight
+                ? "正在重试原状态命令"
+                : `重试${pendingStatusSubmission.targetStatus === "stopped" ? "停止" : "继续"}命令`}
+            </button>
+          ) : project.status === "active" ? (
             <button className="ghost-button compact warning" type="button" onClick={() => updateStatus("stopped")}>
               <Square size={16} />
               停止
