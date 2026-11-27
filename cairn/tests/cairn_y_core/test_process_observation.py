@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -45,7 +46,7 @@ def test_local_process_reports_normal_observations() -> None:
     assert result.stdout.strip() == "done"
     assert result.reaped
     assert result.pipes_drained
-    assert result.processes_remaining == 0
+    assert result.processes_remaining is None
 
 
 @POSIX_ONLY
@@ -60,7 +61,8 @@ import time
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
     handle.write(str(os.getpid()))
 stop = pathlib.Path(sys.argv[2])
-while not stop.exists():
+deadline = time.monotonic() + 7
+while not stop.exists() and time.monotonic() < deadline:
     time.sleep(0.05)
 """
     parent_code = """
@@ -82,25 +84,16 @@ while not os.path.exists(sys.argv[1]):
     process.start()
     started = time.monotonic()
 
-    result = process.communicate(timeout=20)
+    try:
+        result = process.communicate(timeout=20)
 
-    assert time.monotonic() - started < 8
-    child_pid = int(pid_file.read_text())
-    os.kill(child_pid, 0)
-    assert result.reaped
-    assert not result.pipes_drained
-    assert result.processes_remaining is None
-
-    stop_file.write_text("stop", encoding="utf-8")
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline:
-        try:
-            os.kill(child_pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        os.kill(child_pid, signal.SIGKILL)
+        assert time.monotonic() - started < 8
+        assert pid_file.read_text().strip()
+        assert result.reaped
+        assert not result.pipes_drained
+        assert result.processes_remaining is None
+    finally:
+        stop_file.write_text("stop", encoding="utf-8")
 
 
 @POSIX_ONLY
@@ -117,9 +110,11 @@ def test_local_process_timeout_reports_cleanup_observations() -> None:
     result = process.communicate(timeout=20)
 
     assert result.timed_out
+    assert not result.cancelled
+    assert result.cancel_reason is None
     assert result.reaped
     assert result.pipes_drained
-    assert result.processes_remaining == 0
+    assert result.processes_remaining is None
 
 
 @POSIX_ONLY
@@ -140,7 +135,7 @@ def test_local_process_cancel_reports_reason_and_cleanup_observations() -> None:
     assert result.cancel_reason == "project stopped"
     assert result.reaped
     assert result.pipes_drained
-    assert result.processes_remaining == 0
+    assert result.processes_remaining is None
 
 
 def test_local_process_read_error_is_not_reported_as_clean_pipe_drain() -> None:
@@ -192,10 +187,118 @@ def test_reaped_root_never_signals_a_reused_cached_process_group() -> None:
     process._finish_readers = lambda: True  # type: ignore[method-assign]
 
     result = process.communicate(timeout=1)
+    process.cancel("too late")
+    process.kill()
 
     assert result.reaped
     assert result.processes_remaining is None
     assert signals == []
+
+
+def test_cancel_and_kill_before_start_are_prompt_idempotent_requests() -> None:
+    process = LocalProcess(["unused"], cwd=".", env={})
+
+    started = time.monotonic()
+    process.cancel("first reason")
+    process.cancel("second reason")
+    process.kill()
+    process.kill()
+
+    assert time.monotonic() - started < 0.1
+    assert process._cancel_reason == "first reason"
+    assert process._force_requested
+
+
+def test_concurrent_cancel_never_signals_group_after_root_is_reaped() -> None:
+    waiting = threading.Event()
+    term_sent = threading.Event()
+
+    class FakeProcess:
+        returncode = None
+        reaped = False
+
+        def wait(self, timeout=None):
+            waiting.set()
+            if term_sent.wait(timeout):
+                self.returncode = 0
+                self.reaped = True
+                return 0
+            raise subprocess.TimeoutExpired("unused", timeout)
+
+    fake = FakeProcess()
+    process = LocalProcess(["unused"], cwd=".", env={}, term_grace_seconds=1)
+    process._process = fake  # type: ignore[assignment]
+    process._process_group = 424242
+    process._group_exists = lambda: True  # type: ignore[method-assign]
+    process._finish_readers = lambda: True  # type: ignore[method-assign]
+    signals: list[tuple[int, bool]] = []
+
+    def capture_signal(sig: int) -> None:
+        signals.append((sig, fake.reaped))
+        if sig == signal.SIGTERM:
+            term_sent.set()
+
+    process._signal_group = capture_signal  # type: ignore[method-assign]
+    results: list[ProcessResult] = []
+    communicate_thread = threading.Thread(target=lambda: results.append(process.communicate(10)))
+    communicate_thread.start()
+    assert waiting.wait(1)
+
+    started = time.monotonic()
+    process.cancel("project stopped")
+    assert time.monotonic() - started < 0.1
+    communicate_thread.join(timeout=2)
+    assert not communicate_thread.is_alive()
+
+    process.kill()
+    assert results[0].reaped
+    assert results[0].cancel_reason == "project stopped"
+    assert signals == [(signal.SIGTERM, False)]
+
+
+def test_concurrent_kill_returns_promptly_and_forces_directly() -> None:
+    waiting = threading.Event()
+    killed = threading.Event()
+
+    class FakeProcess:
+        returncode = None
+        reaped = False
+
+        def wait(self, timeout=None):
+            waiting.set()
+            if killed.wait(timeout):
+                self.returncode = -signal.SIGKILL
+                self.reaped = True
+                return self.returncode
+            raise subprocess.TimeoutExpired("unused", timeout)
+
+    fake = FakeProcess()
+    process = LocalProcess(["unused"], cwd=".", env={})
+    process._process = fake  # type: ignore[assignment]
+    process._process_group = 424242
+    process._group_exists = lambda: True  # type: ignore[method-assign]
+    process._finish_readers = lambda: True  # type: ignore[method-assign]
+    signals: list[tuple[int, bool]] = []
+
+    def capture_signal(sig: int) -> None:
+        signals.append((sig, fake.reaped))
+        killed.set()
+
+    process._signal_group = capture_signal  # type: ignore[method-assign]
+    results: list[ProcessResult] = []
+    communicate_thread = threading.Thread(target=lambda: results.append(process.communicate(10)))
+    communicate_thread.start()
+    assert waiting.wait(1)
+
+    started = time.monotonic()
+    process.kill()
+    assert time.monotonic() - started < 0.1
+    communicate_thread.join(timeout=2)
+
+    assert not communicate_thread.is_alive()
+    assert results[0].reaped
+    assert not results[0].cancelled
+    assert signals == [(signal.SIGKILL, False)]
 
 
 @POSIX_ONLY

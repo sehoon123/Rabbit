@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import time
 from pathlib import Path
 
@@ -72,12 +73,17 @@ def test_local_process_times_out_and_kills_within_grace() -> None:
 
 
 def test_local_process_kill_terminates_child_process_group(tmp_path: Path) -> None:
-    pid_file = tmp_path / "child.pid"
-    script = f"sleep 30 & echo $! > {pid_file}; wait"
+    stopped_file = tmp_path / "child.stopped"
+    child_script = (
+        "trap 'printf stopped > \"$STOP_MARKER\"; exit 0' TERM; "
+        "while :; do sleep 1; done"
+    )
+    script = f"sh -c {shlex.quote(child_script)} & wait"
+    env = {**os.environ, "STOP_MARKER": str(stopped_file)}
     process = LocalProcess(
         ["sh", "-c", script],
         cwd=str(tmp_path),
-        env=dict(os.environ),
+        env=env,
         timeout_seconds=1,
         term_grace_seconds=2,
     )
@@ -85,16 +91,10 @@ def test_local_process_kill_terminates_child_process_group(tmp_path: Path) -> No
     result = process.communicate(timeout=30)
 
     assert result.timed_out
-    child_pid = int(pid_file.read_text().strip())
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        try:
-            os.kill(child_pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
-    else:
-        raise AssertionError(f"child process {child_pid} survived the group kill")
+    deadline = time.monotonic() + 3
+    while not stopped_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert stopped_file.read_text() == "stopped"
 
 
 def test_local_process_cancel_records_reason() -> None:

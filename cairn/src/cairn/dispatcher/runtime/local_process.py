@@ -16,16 +16,16 @@ LOG = logging.getLogger(__name__)
 READ_CHUNK_SIZE = 65536
 STREAM_JOIN_TIMEOUT_SECONDS = 5.0
 FORCE_KILL_REAP_TIMEOUT_SECONDS = 2.0
-GROUP_POLL_INTERVAL_SECONDS = 0.05
+WAIT_SLICE_SECONDS = 0.05
 
 
 class LocalProcess:
     """Runs a worker command as a host subprocess.
 
     Mirrors the container ManagedProcess surface (start/communicate/kill/cancel) but
-    executes on the dispatcher host: its own process group so POSIX children are killed
-    as a group, a Python-enforced timeout instead of the ``timeout`` coreutil, and a
-    SIGTERM -> grace -> SIGKILL shutdown so the CLI can flush its session before dying.
+    executes on the dispatcher host. Cancellation and kill are asynchronous requests;
+    the communicate thread alone signals and reaps the process. A kill request skips
+    the SIGTERM grace period, while cancellation and timeout use bounded TERM -> KILL.
     """
 
     def __init__(
@@ -52,7 +52,11 @@ class LocalProcess:
         self._stderr_clean_eof = False
         self._timed_out = False
         self._cancel_reason: str | None = None
-        self._kill_lock = threading.Lock()
+        self._force_requested = False
+        self._request_lock = threading.Lock()
+        self._request_event = threading.Event()
+        self._communicate_started = False
+        self._finished = False
 
     def start(self) -> None:
         self._process = subprocess.Popen(
@@ -83,79 +87,141 @@ class LocalProcess:
         self._stderr_thread.start()
 
     def communicate(self, timeout: float | None) -> ProcessResult:
-        assert self._process is not None
-        wait_for = float(self._timeout_seconds) if self._timeout_seconds is not None else timeout
-        try:
-            self._process.wait(timeout=wait_for)
-        except subprocess.TimeoutExpired:
-            self._timed_out = True
-            self._terminate()
+        process = self._process
+        assert process is not None
+        with self._request_lock:
+            if self._communicate_started:
+                raise RuntimeError("communicate() may only be called once")
+            self._communicate_started = True
 
-        # Never signal a cached numeric PGID after wait() has reaped its leader.
-        # A surviving child is reported as unknown until a reuse-safe supervisor owns it.
-        with suppress(subprocess.TimeoutExpired):
-            self._process.wait(timeout=FORCE_KILL_REAP_TIMEOUT_SECONDS)
+        wait_for = float(self._timeout_seconds) if self._timeout_seconds is not None else timeout
+        wait_deadline = None if wait_for is None else time.monotonic() + wait_for
+        shutdown_kind: str | None = None
+        escalation_deadline: float | None = None
+        reap_deadline: float | None = None
+        kill_sent = False
+
+        while process.returncode is None:
+            now = time.monotonic()
+            with self._request_lock:
+                force_requested = self._force_requested
+                cancel_requested = self._cancel_reason is not None
+
+            if shutdown_kind is None:
+                if force_requested:
+                    shutdown_kind = "kill"
+                    self._signal_owned_process(force=True)
+                    kill_sent = True
+                    reap_deadline = now + FORCE_KILL_REAP_TIMEOUT_SECONDS
+                elif cancel_requested:
+                    shutdown_kind = "cancel"
+                    self._signal_owned_process(force=False)
+                    escalation_deadline = now + self._term_grace
+                elif wait_deadline is not None and now >= wait_deadline:
+                    shutdown_kind = "timeout"
+                    self._timed_out = True
+                    self._signal_owned_process(force=False)
+                    escalation_deadline = now + self._term_grace
+            elif force_requested and not kill_sent:
+                self._signal_owned_process(force=True)
+                kill_sent = True
+                reap_deadline = now + FORCE_KILL_REAP_TIMEOUT_SECONDS
+            elif not kill_sent and escalation_deadline is not None and now >= escalation_deadline:
+                self._signal_owned_process(force=True)
+                kill_sent = True
+                reap_deadline = now + FORCE_KILL_REAP_TIMEOUT_SECONDS
+            elif kill_sent and reap_deadline is not None and now >= reap_deadline:
+                break
+
+            next_deadline = (
+                reap_deadline if kill_sent else escalation_deadline if shutdown_kind else wait_deadline
+            )
+            wait_slice = WAIT_SLICE_SECONDS
+            if next_deadline is not None:
+                wait_slice = min(wait_slice, max(0.0, next_deadline - time.monotonic()))
+            if self._wait_root_slice(wait_slice):
+                break
+
+        # Stop accepting requests as soon as root ownership is gone or this owner gives up.
+        # Reader joins cannot extend the period in which a cached PID/PGID may be used.
+        with self._request_lock:
+            self._finished = True
+            cancel_reason = self._cancel_reason
 
         pipes_drained = self._finish_readers()
-        group_exists = self._group_exists()
-        returncode = self._process.returncode
+        returncode = process.returncode
         return ProcessResult(
             returncode=(137 if self._timed_out else 1) if returncode is None else returncode,
             stdout="".join(self._stdout_chunks),
             stderr="".join(self._stderr_chunks),
             timed_out=self._timed_out,
-            cancelled=self._cancel_reason is not None,
-            cancel_reason=self._cancel_reason,
+            cancelled=cancel_reason is not None,
+            cancel_reason=cancel_reason,
             reaped=returncode is not None,
             pipes_drained=pipes_drained,
-            processes_remaining=0 if group_exists is False else None,
+            processes_remaining=0 if self._group_absent_observed else None,
         )
 
     def kill(self) -> None:
-        self._terminate()
+        with self._request_lock:
+            if self._finished:
+                return
+            self._force_requested = True
+        self._request_event.set()
 
     def cancel(self, reason: str) -> None:
-        if self._cancel_reason is None:
-            self._cancel_reason = reason
-        self._terminate()
+        with self._request_lock:
+            if self._finished:
+                return
+            if self._cancel_reason is None:
+                self._cancel_reason = reason
+        self._request_event.set()
 
-    def _terminate(self) -> None:
-        with self._kill_lock:
-            process = self._process
-            if process is None:
-                return
-            if process.returncode is not None:
-                return
-            group_exists = self._group_exists()
-            if group_exists is True:
-                self._signal_group(signal.SIGTERM)
-                if self._wait_for_group_exit(self._term_grace):
-                    return
-                self._signal_group(signal.SIGKILL)
-                self._wait_for_group_exit(FORCE_KILL_REAP_TIMEOUT_SECONDS)
-                return
-            if group_exists is False:
-                return
-
-            # Unsupported or ambiguous group probes cannot justify group signalling.
-            with suppress(ProcessLookupError, PermissionError, ValueError):
-                process.terminate()
-            try:
-                process.wait(timeout=self._term_grace)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError, PermissionError, ValueError):
-                    process.kill()
-
-    def _wait_for_group_exit(self, timeout: float) -> bool:
+    def _wait_root_slice(self, timeout: float) -> bool:
+        """Wait briefly, observing POSIX exit without reaping until the final group probe."""
         assert self._process is not None
-        deadline = time.monotonic() + timeout
-        while True:
-            group_exists = self._group_exists()
-            if group_exists is False:
+        process = self._process
+        pid = getattr(process, "pid", None)
+        can_wait_without_reaping = (
+            os.name == "posix"
+            and isinstance(pid, int)
+            and hasattr(os, "waitid")
+            and hasattr(os, "WNOWAIT")
+        )
+        if can_wait_without_reaping:
+            try:
+                exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except (ChildProcessError, OSError):
+                exited = None
+            if exited is not None:
+                # This is the last safe cached-PGID operation: wait() below reaps the root.
+                self._group_exists()
+                process.wait(timeout=0)
                 return True
-            if group_exists is None or time.monotonic() >= deadline:
-                return False
-            time.sleep(min(GROUP_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
+            self._request_event.wait(timeout)
+            self._request_event.clear()
+            return False
+
+        try:
+            process.wait(timeout=timeout)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
+    def _signal_owned_process(self, *, force: bool) -> None:
+        assert self._process is not None
+        group_exists = self._group_exists()
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        if group_exists is True:
+            self._signal_group(sig)
+            return
+        if group_exists is False:
+            return
+
+        # Unsupported or ambiguous group probes cannot justify group signalling.
+        action = self._process.kill if force else self._process.terminate
+        with suppress(ProcessLookupError, PermissionError, ValueError):
+            action()
 
     def _group_exists(self) -> bool | None:
         if self._group_absent_observed:

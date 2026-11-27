@@ -1,12 +1,12 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T12:21:06Z
+마지막 갱신: 2026-11-27T12:34:59Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
 R0 branch: `dot/r0-v02` at `3a8cd27`
 
-Latest WIP implementation: process observation `013b43b` + safety fix `54e6c3e`
+Latest WIP implementation: process observation `013b43b` + safety fix `54e6c3e` + `R2/PR-06 LocalProcess cancellation owner safety` 단위
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -29,7 +29,7 @@ Promotion을 막는 현재 항목은 실제 supervisor 관측을 만드는 runti
 | R1 / PR-03 | `not_started` | 없음 | Decide input snapshot K/P/E, acknowledgement, lost-notification recovery |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
 | R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit keys; stale-write fence; response-loss recovery; lease expiry; stop/resume epoch fence; host-only receipt-backed `runtime_terminal`/`cleanup_confirmed` 수신과 historical tuple fence | 실제 supervisor producer, trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
-| R2 / PR-06 | `in_progress` | POSIX local root reap과 clean EOF 관측, timeout/cancel 중 소유 group bounded TERM→KILL, container exec/stream 보수적 관측 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, lifecycle event producer integration |
+| R2 / PR-06 | `in_progress` | POSIX LocalProcess의 communicate 단일 signalling/reap owner, 비동기 cancel/kill request, clean EOF 관측, bounded TERM→KILL, container exec/stream 보수적 관측 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, lifecycle event producer integration |
 | R3 이후 | `not_started` | 기존 Pi CLI baseline 보존 | SDK sidecar, parity, live Fact, auth/evidence/Burp, 평가 |
 
 ## 완료된 개발 단위
@@ -48,13 +48,14 @@ Promotion을 막는 현재 항목은 실제 supervisor 관측을 만드는 runti
 
 ### R2/PR-06 POSIX process cleanup observation 단위
 
-- 단위 label: `R2/PR-06 POSIX process cleanup observation`
-- 구현 상태: root ownership이 유지된 timeout/cancel에서는 POSIX process group을 bounded TERM→KILL한다. Normal root exit 뒤에는 cached PGID를 signal하지 않는다. stdout/stderr가 각각 clean EOF에 도달한 경우만 `pipes_drained=true`이며, group 부재를 실제 확인한 경우만 `processes_remaining=0`이다. Root가 먼저 종료하고 child가 남거나 probe가 불명확하면 false/`None`으로 남긴다.
+- 단위 label: `R2/PR-06 LocalProcess cancellation owner safety`
+- 구현 상태: `cancel(reason)`과 `kill()`은 lock 보호 request/event만 기록하고 즉시 반환한다. `communicate()` thread만 root/group을 probe·signal하고 root를 reap하며, 짧은 interruptible slice로 cancel/force/timeout을 관측한다. Cancel/timeout은 bounded TERM→KILL, kill request는 즉시 KILL을 요청한다. Root wait/reap 성공 뒤에는 cached PID/PGID를 probe하거나 signal하지 않는다. 이 비동기 request 처리가 기존 synchronous cancel/kill 대비 명시적 semantic change다.
+- 관측 상태: stdout/stderr reader가 각각 clean EOF를 보고 thread가 끝난 경우만 `pipes_drained=true`다. Reap 뒤 group probe를 금지하므로 reuse-safe supervisor 없이 `processes_remaining=0`을 추정하지 않고, normal root exit와 root-exit child 모두 `None`으로 남긴다. Root-exit child의 pipe 관측도 clean EOF가 없으면 false다.
 - ManagedProcess 상태: Docker exec exit code와 stream exhaustion을 실제 관측한 경우만 root/stream 관측을 true로 보고하며 child/sibling cleanup은 확정하지 않는다.
-- 구현 commit: `013b43b`; PGID/FD/pipe evidence safety fix: `54e6c3e`.
-- 검증: network-denied focused local/runtime `36 passed`, `0 failed`, `0 skipped`; network-denied full `474 passed`, 아래 known failure `1 failed`, `0 skipped`.
-- 독립 리뷰: `013b43b` blocked on three P1s; fix `54e6c3e` re-review `pending`.
-- 다음 action: fix 재리뷰 후, root-exit child를 reuse-safe하게 소유할 supervisor wrapper/OS primitive를 별도 설계한다. 실제 관측이 없는 lifecycle event producer는 연결하지 않는다.
+- 기존 구현 commit: `013b43b`; PGID/FD/pipe evidence safety fix: `54e6c3e`. Cancellation owner fix와 이 status 갱신은 현재 단일 commit 범위다.
+- 검증: network-denied focused process/local/runtime/cancellation `57 passed`, `0 failed`, `0 skipped`; network-denied full `477 passed`, 아래 known failure `1 failed`, `0 skipped`.
+- 독립 리뷰: 최신 Sol re-review `b9071732`의 concurrent PGID ownership/fixture findings를 수정했다. 이 단위 재리뷰는 `pending`이다.
+- 다음 action: owner fix 재리뷰 후, root-exit child를 reuse-safe하게 소유할 supervisor wrapper/OS primitive를 별도 설계한다. 실제 관측이 없는 lifecycle event producer는 연결하지 않는다.
 
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
 
@@ -76,12 +77,13 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
-- Network-denied POSIX local/runtime focused after `54e6c3e`: `36 passed`, `0 failed`, `0 skipped`
-- Network-denied full `cairn/tests` after `54e6c3e`: `474 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
-- 이 단위에서 추가/갱신한 process observation tests: `11 passed`, POSIX 항목은 Windows에서 skip하도록 표시
+- Network-denied process/local/runtime/cancellation focused: `57 passed`, `0 failed`, `0 skipped`
+- Network-denied full `cairn/tests`: `477 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
+- Process observation tests: `14 passed`; fake-only concurrent cancel/root-reap와 force-kill regression, prompt/idempotent request, timeout/read-error evidence를 포함하고 POSIX 항목은 Windows에서 skip하도록 표시
+- TaskCancellation/HeartbeatLease regression은 focused `test_runtime_logic.py`의 `6 passed`에 포함
 - 이전 lifecycle/event/server focused: `66 passed`
 - 이전 cleanup exact-type regression: `12 passed`
-- Independent review: `013b43b` P1 3건 확인, fix `54e6c3e` re-review `pending`; 이전 `70d0d9e` + `0924441`은 GPT-6.1 Sol `accepted`
+- Independent review: 최신 Sol `b9071732` findings 수정 후 재리뷰 `pending`; 이전 `70d0d9e` + `0924441`은 GPT-6.1 Sol `accepted`
 
 ## 실행하지 않은 검증
 
