@@ -1,12 +1,12 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T12:05:21Z
+마지막 갱신: 2026-11-27T12:21:06Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
 R0 branch: `dot/r0-v02` at `3a8cd27`
 
-R1 WIP implementation: `70d0d9e` + cleanup type fix `0924441`
+Latest WIP implementation: process observation `013b43b` + safety fix `54e6c3e`
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -29,7 +29,7 @@ Promotion을 막는 현재 항목은 실제 supervisor 관측을 만드는 runti
 | R1 / PR-03 | `not_started` | 없음 | Decide input snapshot K/P/E, acknowledgement, lost-notification recovery |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
 | R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit keys; stale-write fence; response-loss recovery; lease expiry; stop/resume epoch fence; host-only receipt-backed `runtime_terminal`/`cleanup_confirmed` 수신과 historical tuple fence | 실제 supervisor producer, trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
-| R2 / PR-06 | `in_progress` | POSIX local root reap·pipe drain·동일 process group 잔존 확인과 bounded TERM→KILL, container exec/stream의 보수적 관측 필드 | Windows Job/process tree, container child cleanup certainty, lifecycle event producer integration |
+| R2 / PR-06 | `in_progress` | POSIX local root reap과 clean EOF 관측, timeout/cancel 중 소유 group bounded TERM→KILL, container exec/stream 보수적 관측 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, lifecycle event producer integration |
 | R3 이후 | `not_started` | 기존 Pi CLI baseline 보존 | SDK sidecar, parity, live Fact, auth/evidence/Burp, 평가 |
 
 ## 완료된 개발 단위
@@ -49,11 +49,12 @@ Promotion을 막는 현재 항목은 실제 supervisor 관측을 만드는 runti
 ### R2/PR-06 POSIX process cleanup observation 단위
 
 - 단위 label: `R2/PR-06 POSIX process cleanup observation`
-- 구현 상태: POSIX local process group을 시작 시 소유 group으로 고정하고 root가 먼저 종료해도 같은 group의 pipe 보유 child를 bounded TERM→KILL한다. root return code, 양쪽 reader 종료, 실제 group 부재 probe만 각각 `reaped`, `pipes_drained`, `processes_remaining=0`으로 보고한다. permission/unsupported/ambiguous probe와 container child 잔존 여부는 `None`이다.
+- 구현 상태: root ownership이 유지된 timeout/cancel에서는 POSIX process group을 bounded TERM→KILL한다. Normal root exit 뒤에는 cached PGID를 signal하지 않는다. stdout/stderr가 각각 clean EOF에 도달한 경우만 `pipes_drained=true`이며, group 부재를 실제 확인한 경우만 `processes_remaining=0`이다. Root가 먼저 종료하고 child가 남거나 probe가 불명확하면 false/`None`으로 남긴다.
 - ManagedProcess 상태: Docker exec exit code와 stream exhaustion을 실제 관측한 경우만 root/stream 관측을 true로 보고하며 child/sibling cleanup은 확정하지 않는다.
-- 검증: network-denied focused local/runtime `34 passed`, `0 failed`, `0 skipped`; network-denied full `472 passed`, 아래 known failure `1 failed`, `0 skipped`.
-- 독립 리뷰: `pending`.
-- 다음 action: 이 단위의 독립 리뷰를 먼저 완료한 뒤, 별도 단위에서 caller-owned key와 정확한 execution tuple을 사용하는 lifecycle event producer를 연결한다.
+- 구현 commit: `013b43b`; PGID/FD/pipe evidence safety fix: `54e6c3e`.
+- 검증: network-denied focused local/runtime `36 passed`, `0 failed`, `0 skipped`; network-denied full `474 passed`, 아래 known failure `1 failed`, `0 skipped`.
+- 독립 리뷰: `013b43b` blocked on three P1s; fix `54e6c3e` re-review `pending`.
+- 다음 action: fix 재리뷰 후, root-exit child를 reuse-safe하게 소유할 supervisor wrapper/OS primitive를 별도 설계한다. 실제 관측이 없는 lifecycle event producer는 연결하지 않는다.
 
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
 
@@ -75,17 +76,18 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
-- Network-denied POSIX local/runtime focused: `34 passed`, `0 failed`, `0 skipped`
-- Network-denied full `cairn/tests`: `472 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
-- 이 단위에서 추가/갱신한 process observation tests: `9 passed`, POSIX 항목은 Windows에서 skip하도록 표시
+- Network-denied POSIX local/runtime focused after `54e6c3e`: `36 passed`, `0 failed`, `0 skipped`
+- Network-denied full `cairn/tests` after `54e6c3e`: `474 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
+- 이 단위에서 추가/갱신한 process observation tests: `11 passed`, POSIX 항목은 Windows에서 skip하도록 표시
 - 이전 lifecycle/event/server focused: `66 passed`
 - 이전 cleanup exact-type regression: `12 passed`
-- Independent review: 이 POSIX process observation 단위는 `pending`; 이전 `70d0d9e` + `0924441`은 GPT-6.1 Sol `accepted`
+- Independent review: `013b43b` P1 3건 확인, fix `54e6c3e` re-review `pending`; 이전 `70d0d9e` + `0924441`은 GPT-6.1 Sol `accepted`
 
 ## 실행하지 않은 검증
 
 - `not_run`: 실제 process supervisor가 생성한 `runtime_terminal`/`cleanup_confirmed`; 이 단위는 event producer나 endpoint caller를 추가하지 않음
 - `not_run`: runtime supervisor/client integration
+- `not_run`: root-exit child를 reuse-safe하게 소유·reap하는 supervisor wrapper
 - `not_run`: Windows Job/native process tree cleanup; POSIX 결과를 Windows 통과로 간주하지 않음
 - `not_run`: Docker exec child/sibling cleanup certainty와 Docker daemon 기반 검증; ManagedProcess의 `processes_remaining`은 `None`
 - `not_run`: 실제 Pi/Daybreak 또는 다른 provider
