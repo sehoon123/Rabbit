@@ -35,7 +35,7 @@
 2. execution-scoped Goal/Step/Finding/Decide mutation은 PR-05 identity가 연결될 때까지 fail closed 한다.
 3. PR-05에서 claim이 발급한 execution/epoch/generation을 공통 validator에 연결한 뒤 dispatcher 경로를 연다.
 
-현재 storage commit은 이 gate를 아직 구현하지 않았으므로 parent branch로 promotion하지 않는다. `strict_v1`이라는 label만으로 기존 worker-string mutation을 허용하지 않는 것이 다음 구현 단위의 필수 조건이다.
+Execute claim의 첫 서버 단위는 `/projects/{project_id}/steps/{step_id}/claim`에서 host actor와 key를 검증하고 `execution_id/project_epoch/generation/lease_expires_at`을 서버가 발급한다. 같은 claim replay는 현재 execution이 여전히 active일 때만 원래 Step과 metadata를 반환한다. 아직 기존 heartbeat/conclude/release와 dispatcher가 이 identity를 사용하지 않으므로 parent branch로 promotion하지 않는다. `strict_v1`이라는 label만으로 기존 worker-string mutation을 허용하지 않는 것이 다음 구현 단위의 필수 조건이다.
 
 ## receipt 기반 결정
 

@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import json
+import sqlite3
+import uuid
+
+from fastapi import HTTPException
+
+from cairn.server.services import (
+    check_project_active,
+    get_step_or_404,
+    get_step_timeout,
+    step_to_model,
+)
+
+_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+@dataclass(frozen=True, slots=True)
+class ExecuteIdentity:
+    execution_id: str
+    project_epoch: int
+    generation: int
+    lease_expires_at: str
+
+
+def _now_and_expiry(timeout_seconds: int) -> tuple[str, str]:
+    now = datetime.now(timezone.utc)
+    return (
+        now.strftime(_TIMESTAMP_FORMAT),
+        (now + timedelta(seconds=timeout_seconds)).strftime(_TIMESTAMP_FORMAT),
+    )
+
+
+def check_execute_claim_target(
+    conn: sqlite3.Connection, project_id: str, step_id: str
+) -> tuple[sqlite3.Row, sqlite3.Row]:
+    project = check_project_active(conn, project_id)
+    step = get_step_or_404(conn, project_id, step_id)
+    if step["to_fact_id"] is not None or step["concluded_at"] is not None:
+        raise HTTPException(409, "Step already concluded")
+    if step["abandoned"]:
+        raise HTTPException(409, "Step is abandoned")
+    if step["reconciliation_required"]:
+        raise HTTPException(409, "Step requires reconciliation before a new execution")
+    return project, step
+
+
+def claim_execute(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    worker: str,
+    owner_actor: str,
+) -> tuple[sqlite3.Row, ExecuteIdentity, dict[str, int], str]:
+    project, step = check_execute_claim_target(conn, project_id, step_id)
+    if step["active_execution_id"] is not None or step["worker"] is not None:
+        raise HTTPException(409, "Step already has an active execution")
+
+    execution_id = str(uuid.uuid4())
+    generation = int(step["generation"]) + 1
+    now, lease_expires_at = _now_and_expiry(get_step_timeout(conn))
+    updated = conn.execute(
+        "UPDATE steps SET generation = ?, active_execution_id = ?, worker = ?, "
+        "last_heartbeat_at = ? WHERE id = ? AND project_id = ? AND generation = ? "
+        "AND active_execution_id IS NULL AND worker IS NULL AND to_fact_id IS NULL "
+        "AND concluded_at IS NULL AND abandoned = 0 AND reconciliation_required = 0",
+        (
+            generation,
+            execution_id,
+            worker,
+            now,
+            step_id,
+            project_id,
+            step["generation"],
+        ),
+    )
+    if updated.rowcount != 1:
+        raise HTTPException(409, "Step claim changed concurrently")
+    conn.execute(
+        "INSERT INTO executions "
+        "(execution_id, project_id, kind, step_id, worker, owner_actor, project_epoch, "
+        "generation, status, lease_expires_at, started_at, cleanup_confirmed) "
+        "VALUES (?, ?, 'execute', ?, ?, ?, ?, ?, 'claimed', ?, NULL, 0)",
+        (
+            execution_id,
+            project_id,
+            step_id,
+            worker,
+            owner_actor,
+            project["project_epoch"],
+            generation,
+            lease_expires_at,
+        ),
+    )
+    conn.execute(
+        "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ?",
+        (project_id,),
+    )
+    revisions = conn.execute(
+        "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+        (project_id,),
+    ).fetchone()
+    conn.execute(
+        "INSERT INTO events "
+        "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+        "VALUES (?, ?, 'execution.claimed', ?, ?, ?, ?)",
+        (
+            project_id,
+            revisions["event_seq"],
+            execution_id,
+            owner_actor,
+            now,
+            json.dumps({"step_id": step_id, "worker": worker}, separators=(",", ":")),
+        ),
+    )
+    current = conn.execute(
+        "SELECT * FROM steps WHERE id = ? AND project_id = ?",
+        (step_id, project_id),
+    ).fetchone()
+    metadata = {
+        "knowledge_revision": int(revisions["knowledge_revision"]),
+        "planning_revision": int(revisions["planning_revision"]),
+        "event_seq": int(revisions["event_seq"]),
+    }
+    return (
+        current,
+        ExecuteIdentity(
+            execution_id=execution_id,
+            project_epoch=int(project["project_epoch"]),
+            generation=generation,
+            lease_expires_at=lease_expires_at,
+        ),
+        metadata,
+        now,
+    )
+
+
+def require_current_claim_receipt(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    execution_id: str | None,
+    owner_actor: str,
+) -> ExecuteIdentity:
+    if execution_id is None:
+        raise HTTPException(409, "Claim receipt has no execution identity")
+    now = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
+    row = conn.execute(
+        "SELECT e.execution_id, e.project_epoch, e.generation, e.lease_expires_at "
+        "FROM executions e "
+        "JOIN projects p ON p.id = e.project_id "
+        "JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
+        "WHERE e.execution_id = ? AND e.project_id = ? AND e.step_id = ? "
+        "AND e.kind = 'execute' AND e.owner_actor = ? "
+        "AND e.status IN ('claimed', 'running') AND e.revoked_at IS NULL "
+        "AND e.lease_expires_at > ? "
+        "AND e.project_epoch = p.project_epoch AND e.generation = s.generation "
+        "AND s.active_execution_id = e.execution_id",
+        (execution_id, project_id, step_id, owner_actor, now),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(409, "Claim is no longer active")
+    return ExecuteIdentity(
+        execution_id=row["execution_id"],
+        project_epoch=int(row["project_epoch"]),
+        generation=int(row["generation"]),
+        lease_expires_at=row["lease_expires_at"],
+    )
+
+
+def claimed_step_model(conn: sqlite3.Connection, project_id: str, step_id: str):
+    row = get_step_or_404(conn, project_id, step_id)
+    return step_to_model(conn, row, project_id)
