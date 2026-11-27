@@ -148,6 +148,64 @@ def test_execute_identity_rejects_malformed_claim_headers(headers) -> None:
         ExecuteIdentity.from_headers(headers)
 
 
+def test_conclude_step_retries_5xx_once_with_same_key() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=0,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    body = {
+        "fact": {"id": "f001", "description": "result"},
+        "step": {
+            "id": "s001",
+            "from": ["origin"],
+            "to": "f001",
+            "description": "inspect",
+            "creator": "decider",
+            "worker": "executor",
+            "created_at": "2026-01-01T00:00:00Z",
+            "concluded_at": "2026-01-01T00:00:01Z",
+            "abandoned": False,
+        },
+        "finding": None,
+    }
+
+    class Response:
+        text = ""
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+            self.responses = iter([Response(503, {"detail": "unknown"}), Response(200, body)])
+
+        def request(self, *_args, **kwargs):
+            self.calls.append(kwargs)
+            return next(self.responses)
+
+    client = CairnClient("http://server/")
+    session = Session()
+    client._local.session = session
+
+    result = client.conclude_step(
+        "proj_001", "s001", "executor", "result", identity, "stable-commit-key"
+    )
+
+    assert result.ok
+    assert len(session.calls) == 2
+    assert [call["headers"]["Idempotency-Key"] for call in session.calls] == [
+        "stable-commit-key", "stable-commit-key"
+    ]
+
+
 def test_client_attaches_internal_service_token_to_each_thread_session() -> None:
     client = CairnClient("http://server/", internal_token="shared-token")
 

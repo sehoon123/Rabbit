@@ -219,14 +219,17 @@ def write_conclude_result_with_fact_id(
             f"{total_ms}ms" if total_ms is not None else "unknown",
         )
         return ConcludeWriteResult(status="success", fact_id=fact_id)
-    if response.status_code == 0 or response.uncertain:
+    if response.status_code == 0 or response.uncertain or response.status_code >= 500:
         LOG.warning(
             "步骤总结提交结果不确定，保留相同 key 恢复 项目=%s 步骤=%s 工人=%s 状态=%s",
             project_id, step_id, worker_name, response.status_code,
         )
         return ConcludeWriteResult(status="commit_pending", fact_id=None)
-    if response.status_code == 409:
-        LOG.error("步骤总结 fence 冲突，需要检查 项目=%s 步骤=%s 工人=%s", project_id, step_id, worker_name)
+    if 400 <= response.status_code < 500:
+        LOG.error(
+            "步骤总结被明确拒绝，需要检查 项目=%s 步骤=%s 工人=%s 状态=%s",
+            project_id, step_id, worker_name, response.status_code,
+        )
         return ConcludeWriteResult(status="needs_attention", fact_id=None)
     LOG.warning(
         "步骤总结写入失败 项目=%s 步骤=%s 工人=%s 状态=%s",

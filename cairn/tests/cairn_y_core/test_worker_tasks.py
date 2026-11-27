@@ -9,6 +9,7 @@ from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
 from cairn.dispatcher.workers.health import HealthResult
 from cairn.dispatcher.tasks import decide, execute
+from cairn.dispatcher.tasks.common import write_conclude_result_with_fact_id
 
 from conftest import (
     FakeClient,
@@ -24,6 +25,38 @@ from conftest import (
 
 def _lease_factory(lease: FakeLease):
     return lambda *_args, **_kwargs: lease
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (ApiResult(0, text="transport lost"), "commit_pending"),
+        (ApiResult(200, text="{broken", uncertain=True), "commit_pending"),
+        (ApiResult(503, text="upstream error"), "commit_pending"),
+        (ApiResult(403, text="inactive"), "needs_attention"),
+        (ApiResult(409, text="stale"), "needs_attention"),
+        (ApiResult(422, text="invalid"), "needs_attention"),
+    ],
+)
+def test_conclude_response_classification_preserves_uncertain_commands(
+    response: ApiResult, expected: str,
+) -> None:
+    client = FakeClient(make_project(steps=[make_step()]))
+    client.conclude_step = lambda *_args, **_kwargs: response  # type: ignore[method-assign]
+
+    result = write_conclude_result_with_fact_id(
+        client,
+        "proj_001",
+        "s001",
+        "test-worker",
+        "result",
+        make_execute_identity(),
+        "stable-commit-key",
+        source="classification-test",
+    )
+
+    assert result.status == expected
+    assert client.released == []
 
 
 def test_decide_writes_graph_snapshot_and_creates_step(monkeypatch) -> None:
@@ -150,10 +183,12 @@ def test_execute_healthcheck_failure_releases_claim(monkeypatch) -> None:
     assert containers.writes == []
 
 
+@pytest.mark.parametrize("first_status", [0, 503])
 def test_commit_pending_restart_reuses_key_without_release_or_action_replay(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, first_status: int,
 ) -> None:
     config = make_config()
+    config.tasks.execute.recovery_attempts = 1
     step = make_step()
     project = make_project(steps=[step])
     client = FakeClient(project)
@@ -163,7 +198,7 @@ def test_commit_pending_restart_reuses_key_without_release_or_action_replay(
     commit_keys: list[str] = []
     responses = iter(
         [
-            ApiResult(0, text="response lost"),
+            ApiResult(first_status, text="response uncertain"),
             ApiResult(200, {"fact": {"id": "f002"}}),
         ]
     )

@@ -250,7 +250,7 @@ class CairnClient:
             return result
 
         result = request()
-        if result.status_code == 0 or result.uncertain:
+        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
             result = request()
         return result
 

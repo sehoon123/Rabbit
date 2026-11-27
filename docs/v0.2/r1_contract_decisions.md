@@ -23,7 +23,7 @@
 - 종료된 Step의 worker attribution과 기존 screenshot bytes/hash, Finding projection을 보존한다.
 - 새 Project의 명시적 `strict_v1` 및 0 revision/generation 저장.
 
-`POST /projects`에는 authenticated actor, RFC 8785 request hash, `Idempotency-Key`, 원래 201 response replay와 K/P/E response header를 domain row와 같은 transaction으로 연결했다. Operator Hint 생성도 Hint, scoped counter, `knowledge_revision`, `hint.created` event와 receipt를 한 transaction으로 commit한다. 아직 포함하지 않는 항목은 나머지 strict mutation의 receipt/revision, conclude fencing, trusted reconciliation/cleanup, Artifact upload, tool invocation과 새 endpoint다. 따라서 PR-02는 `in_progress`이며 두 경로만으로 R-AC-04/05/33 전체를 충족했다고 보지 않는다.
+`POST /projects`에는 authenticated actor, RFC 8785 request hash, `Idempotency-Key`, 원래 201 response replay와 K/P/E response header를 domain row와 같은 transaction으로 연결했다. Operator Hint 생성도 Hint, scoped counter, `knowledge_revision`, `hint.created` event와 receipt를 한 transaction으로 commit한다. 아직 포함하지 않는 항목은 나머지 operator/Decide strict mutation의 receipt/revision, trusted reconciliation/cleanup, Artifact upload, tool invocation과 새 endpoint다. 따라서 PR-02는 `in_progress`이며 두 경로만으로 R-AC-04/05/33 전체를 충족했다고 보지 않는다.
 
 ## strict 활성화 gate
 
@@ -43,7 +43,7 @@ Dispatcher는 claim 호출 전에 `claim_pending` checkpoint에 worker identity,
 
 Step release와 `/intents/{id}/release` alias는 host actor, idempotency key와 full execution tuple을 요구한다. 활성 execution만 cancel/revoke/finish하고 정확히 일치하는 Step pointer/worker/heartbeat를 지우며 generation을 증가시킨다. lifecycle event, response receipt와 domain transition은 한 transaction이고 같은 key replay는 terminalization 뒤에도 원 응답 metadata를 돌려준다. cleanup/effect certainty가 없으므로 `cleanup_confirmed=0`을 유지하고 `reconciliation_required=1`로 격리해 새 claim을 막는다.
 
-Step conclude와 `/intents/{id}/conclude` alias는 하나의 공통 transition을 사용하며 host actor, idempotency key, full execution tuple과 만료되지 않은 현재 lease를 요구한다. Fact provenance, 선택적 candidate Finding과 기존 취약점 projection, Step·execution 종료, K/P/E 증가, `step.finished` event와 receipt는 하나의 `BEGIN IMMEDIATE` transaction에서 commit한다. 성공 뒤 응답이 유실되면 현재 authenticated owner만 동일 execution·body·key로 원래 receipt를 복구할 수 있고, 새 key나 stale identity는 successor 정보를 노출하지 않는 409를 받는다. Dispatcher는 action 전 durable `commit_key`를 checkpoint하고 불확실한 conclude를 release하지 않으며 동일 command만 replay한다.
+Step conclude와 `/intents/{id}/conclude` alias는 하나의 공통 transition을 사용하며 host actor, idempotency key, full execution tuple과 만료되지 않은 현재 lease를 요구한다. Fact provenance, 선택적 candidate Finding과 기존 취약점 projection, Step·execution 종료, K/P/E 증가, `step.finished` event와 receipt는 하나의 `BEGIN IMMEDIATE` transaction에서 commit한다. 성공 뒤 응답이 유실되면 현재 authenticated owner만 동일 execution·body·key로 원래 receipt를 복구할 수 있고, 새 key나 stale identity는 successor 정보를 노출하지 않는 409를 받는다. Dispatcher는 action 전 durable `commit_key`를 checkpoint하고 불확실한 conclude를 release하지 않으며 동일 command만 replay한다. Transport, malformed success와 5xx는 `commit_pending`으로 같은 key recovery를 계속하고, definitive 4xx는 즉시 `needs_attention`으로 격리한다.
 
 Claim·heartbeat·release·conclude fencing은 연결됐지만 `cleanup_confirmed=0`을 유지한다. trusted reconciliation과 cleanup 확인, stop·expiry·reclaim lifecycle, Decide identity는 여전히 blocker이며 live Fact/finish 분리는 포함하지 않았다. 따라서 parent promotion이나 PR-05/R1 전체 완료를 주장하지 않는다.
 
