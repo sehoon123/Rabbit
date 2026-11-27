@@ -1,12 +1,12 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T11:43:08Z
+마지막 갱신: 2026-11-27T11:56:35Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
 R0 branch: `dot/r0-v02` at `3a8cd27`
 
-R1 WIP branch: `dot/r1-pr02-wip` at `7b912a5`
+R1 WIP implementation: `70d0d9e` + cleanup type fix `0924441`
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -44,7 +44,7 @@ Promotion을 막는 현재 항목은 실제 supervisor 관측을 만드는 runti
 | `bb8c9aa`, `faeeb0e`, `efc98b1` | Heartbeat/release fence와 durable claim recovery | full 418 pass/1 known fail, Compose config pass | GPT-6.1 Sol: accepted after persistence/rejection fixes |
 | `79b8d4d`, `1621eae` | Conclude atomic commit과 durable commit recovery | full 436 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `e64c26f`, `7b912a5` | Lease expiry와 Project stop/resume epoch fence | lifecycle 15 pass, full 451 pass/1 known fail | GPT-6.1 Sol: accepted |
-| 작업 commit | host-only runtime lifecycle event receipt, monotonic runtime sequence, cleanup false→true와 resume/quarantine 경계 | lifecycle/event/server focused 66 pass; offline full 463 pass/1 known fail | `pending` |
+| `70d0d9e`, `0924441` | host-only runtime lifecycle event receipt, monotonic runtime sequence, cleanup false→true와 resume/quarantine 경계, cleanup constant exact-type 검증 | lifecycle/event/server focused 66 pass; type regression 12 pass; offline full 463 pass/1 known fail | GPT-6.1 Sol: 기반 승인, cleanup Literal P1 수정 `0924441` 재리뷰 pending |
 
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
 
@@ -66,17 +66,18 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
-- `cd cairn && uv run pytest -q tests/cairn_y_core/test_runtime_lifecycle_events.py tests/cairn_y_core/test_execution_lifecycle.py tests/cairn_y_core/test_server_api.py tests/cairn_y_core/test_submission_receipts.py`: `66 passed`
-- `cd cairn && UV_OFFLINE=1 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost,testserver uv run pytest -q tests`: `463 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
-- `cd cairn && uv run python -m compileall -q src/cairn/server tests/cairn_y_core/test_runtime_lifecycle_events.py`: `passed`
-- Independent review: `pending`
-- Source worktree: 이 단위 commit 후 clean 확인
+- Lifecycle/event/server focused: `66 passed`
+- Cleanup exact-type regression: `12 passed`
+- Network-denied backend full suite after `0924441`: `463 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
+- Import/compile check: `passed`
+- Independent review: `70d0d9e` reviewed, P1 fix `0924441` re-review `pending`
+- Source worktree: code fix commit 후 clean, 이 status-sync 문서만 갱신
 
 ## 실행하지 않은 검증
 
 - `not_run`: 실제 process supervisor가 생성한 `runtime_terminal`/`cleanup_confirmed`
 - `not_run`: runtime supervisor/client integration (이번 단위는 host endpoint만 구현)
-- `not_run`: 독립 리뷰 (`pending`)
+- `not_run`: cleanup exact-type fix `0924441` 독립 재리뷰 (`pending`)
 - `not_run`: Windows native process tree cleanup
 - `not_run`: 실제 Pi/Daybreak 또는 다른 provider
 - `not_run`: 실제 TSecBench 평가
