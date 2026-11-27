@@ -1,12 +1,12 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-27T14:16:42Z
+마지막 갱신: 2026-11-27T18:13:35Z
 
 기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
 
 R0 branch: `dot/r0-v02` at `3a8cd27`
 
-Latest WIP implementation: reviewed `runtime_terminal` producer/recovery foundation; 다음 단위는 trusted reconciliation 또는 Project status receipt/CAS
+Latest WIP implementation: bounded Project status receipt/CAS (`43e3b9d`); independent GPT-6.2 Sol review pending
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -18,17 +18,17 @@ Latest WIP implementation: reviewed `runtime_terminal` producer/recovery foundat
 - 원격 push: `not_done`
 - 제품 전체 완료: `not_complete`
 
-Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, Decide identity/snapshot, Project status receipt/CAS와 reuse-safe cleanup supervision이다. Windows native와 실제 provider/target/Burp 검증도 남아 있다.
+Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, Decide identity/snapshot과 reuse-safe cleanup supervision이다. bounded Project status receipt/CAS는 구현됐지만 independent GPT-6.2 Sol review가 pending이며, Windows native와 실제 provider/target/Burp 검증도 남아 있다.
 
 ## 단계별 진행
 
 | 단계 / PR | 상태 | 완료한 범위 | 남은 범위 |
 |---|---|---|---|
 | R0 / PR-01 | `complete` | source pin, 환경·lock hash, B0/B1/B2 baseline, frontend build, synthetic Finding projection fixture | Windows와 live gate는 R2/R3/R5에서 수행 |
-| R1 / PR-02 | `in_progress` | versioned additive migration, schema checksum, explicit migration, legacy 격리, receipts/events/artifacts storage, RFC 8785 hash, Project 생성 receipt, Hint K/event/receipt | 나머지 operator mutation receipt/revision, status CAS, Artifact API |
+| R1 / PR-02 | `in_progress` | versioned additive migration, schema checksum, explicit migration, legacy 격리, receipts/events/artifacts storage, RFC 8785 hash, Project 생성 receipt, Hint K/event/receipt, bounded Project status receipt/CAS | 나머지 operator mutation receipt/revision, Artifact API |
 | R1 / PR-03 | `not_started` | 없음 | Decide input snapshot K/P/E, acknowledgement, lost-notification recovery |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
-| R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; stop/resume epoch fence; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 worker-independent event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation, status command receipt/CAS |
+| R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; receipt-backed stop/resume project-epoch CAS; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 worker-independent event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
 | R2 / PR-06 | `in_progress` | POSIX LocalProcess의 communicate 단일 signalling/reap owner, 비동기 cancel/kill request, clean EOF 관측, bounded TERM→KILL, container exec/stream 보수적 관측; Execute control outcome의 `runtime_terminal` 제출 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, `cleanup_confirmed` producer |
 | R3 이후 | `not_started` | 기존 Pi CLI baseline 보존 | SDK sidecar, parity, live Fact, auth/evidence/Burp, 평가 |
 
@@ -46,6 +46,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | `e64c26f`, `7b912a5` | Lease expiry와 Project stop/resume epoch fence | lifecycle 15 pass, full 451 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `70d0d9e`, `0924441`, `b86807b` | host-only runtime lifecycle event receipt, monotonic runtime sequence, cleanup false→true와 resume/quarantine 경계, cleanup constant exact-type 검증 | lifecycle/event/server focused 66 pass; type regression 12 pass; offline full 463 pass/1 known fail | GPT-6.1 Sol: accepted |
 | `b38e3c1`, `dde7e2f`, `d1b44aa` | receipt-backed `runtime_terminal` producer, worker-independent event-only recovery, legacy journal quarantine | focused 83 pass, B1 16 pass, full 501 pass/1 known fail | GPT-6.1 Sol: accepted; no findings in final review |
+| `43e3b9d` | bounded receipt-backed Project status stop/resume with project-epoch CAS and completion/reopen ABA closure | status/lifecycle/receipt/server/mock focused 96 pass; frontend 13 pass and production build pass; full 515 pass/1 known fail | independent GPT-6.2 Sol review pending |
 
 ### R2/PR-06 POSIX process cleanup observation 단위
 
@@ -73,6 +74,15 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 - 독립 리뷰: GPT-6.1 Sol 최종 재리뷰 `accepted`; bounded runtime-terminal producer/recovery foundation에 추가 finding 없음. 이는 physical cleanup certainty나 multi-writer sequence resynchronization 승인이 아니다.
 - 다음 action: trusted reconciliation 또는 Project status receipt/CAS. Unknown process가 남을 수 있는 상태에서 cleanup event emission을 다음 단위로 선택하지 않는다.
 
+### R1 bounded Project status receipt/CAS 단위
+
+- `PUT /projects/{project_id}/status`는 authenticated actor, `Idempotency-Key`, expected project epoch를 요구하고 actor/project scope receipt를 current epoch/status 검사보다 먼저 복구한다. 동일 command replay는 저장한 ProjectMeta와 project/K/P/E header를 반환하며 state, event, execution, Step 또는 lease를 변경하지 않는다.
+- exact-epoch same-status는 event/epoch 변화 없는 receipt-backed 200이다. stale epoch는 현재 상태를 노출하지 않는 `PROJECT_EPOCH_CONFLICT`, same key의 target/epoch 변경은 `IDEMPOTENCY_CONFLICT`다. legacy와 completed guard는 receipt를 만들지 않는다.
+- 실제 stop/resume은 기존 execution revoke, Step generation fence/quarantine, Decide clear, cleanup/reconciliation resume guard를 유지하고 transition/event/response metadata/receipt를 하나의 transaction에 둔다. Goal/legacy completion과 reopen은 actual status transition마다 epoch를 한 번 올려 ABA를 닫는다.
+- ProjectMeta/Summary에 additive `project_epoch`를 노출한다. Projects list와 Workspace는 displayed epoch와 stable key를 보내고 uncertain transport/malformed success/5xx에서 key를 보존한다. Workspace polling은 uncertain command 중 멈추며 validated response/replay 뒤 refresh한다.
+- 구현 commit: `43e3b9d`. Focused backend `96 passed`; frontend `13 passed`; production build pass; network-denied full `515 passed`와 아래 known failure `1 failed`. 독립 GPT-6.2 Sol review는 `pending`이다.
+- 이 단위는 cleanup producer, trusted reconciliation clear, reclaim, RBAC ownership, Decide identity, multi-writer event resync를 추가하지 않았으며 PR-05/R1 전체 완료를 뜻하지 않는다.
+
 `known fail`은 원본 parser와 기존 oracle의 충돌이다.
 
 ```text
@@ -84,7 +94,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 다음 작업 순서
 
-1. Trusted reconciliation 근거가 있는 Step만 quarantine에서 해제하거나, Project status endpoint에 actor·idempotency·expected revision을 적용한다.
+1. Independent GPT-6.2 Sol review로 bounded Project status receipt/CAS를 검토하고 finding이 있으면 같은 범위에서 보정한다.
 2. Cleanup과 외부 효과 reconciliation을 분리한다. Cleanup만으로 uncertain/cancelled Step의 `reconciliation_required`를 지우지 않는다.
 3. Root-exit child와 container child를 reuse-safe하게 관측하는 supervisor가 생기기 전에는 `cleanup_confirmed` producer를 추가하지 않는다.
 4. Automatic reclaim은 cleanup과 reconciliation 근거가 모두 확정된 뒤 별도 단위로 구현한다.
@@ -92,18 +102,23 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
+- Network-denied status/lifecycle/receipt/server/mock focused: `96 passed`, `0 failed`, `0 skipped`
+- Frontend unit: `13 passed`, `0 failed`; production build pass (chunk-size warning only)
+- Network-denied full `cairn/tests`: `515 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
 - Network-denied protocol/scheduler/worker/recovery/mock/runtime-event focused: `83 passed`, `0 failed`, `0 skipped`
 - B1 mock subprocess: `16 passed`, `0 failed`, `0 skipped`
-- Network-denied full `cairn/tests`: `501 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
+- 이전 network-denied full `cairn/tests`: `501 passed`, 아래 원본 known failure `1 failed`, `0 skipped`
 - 이전 process/local/runtime/cancellation focused: `62 passed`, `0 failed`, `0 skipped`
 - Process observation tests: `19 passed`; fake-only ENOSYS fallback, missing waitid attribute, ECHILD/unexpected-error fail-closed, missing SIGKILL root fallback, concurrent cancel ordering, before/after request, timeout/read-error evidence를 포함
 - TaskCancellation/HeartbeatLease regression은 focused `test_runtime_logic.py`의 `6 passed`에 포함
 - 이전 lifecycle/event/server focused: `66 passed`
 - 이전 cleanup exact-type regression: `12 passed`
-- Independent review: LocalProcess ownership/portability fix GPT-6.1 Sol `accepted with notes`; lifecycle event unit과 bounded runtime-terminal producer/recovery foundation도 `accepted`
+- Independent review: Project status receipt/CAS GPT-6.2 Sol `pending`; LocalProcess ownership/portability fix GPT-6.1 Sol `accepted with notes`; lifecycle event unit과 bounded runtime-terminal producer/recovery foundation은 `accepted`
 
 ## 실행하지 않은 검증
 
+- `not_run`: bounded Project status receipt/CAS의 independent GPT-6.2 Sol review; 현재 `pending`
+- `not_run`: 실제 browser multi-user 세션과 실제 운영 DB에서의 status response-loss replay; in-process authenticated clients와 frontend unit/build만 검증
 - `not_run`: 실제 supervisor 관측에 근거한 `cleanup_confirmed` producer; root-exit/Windows/container 잔존 process가 unknown임
 - `not_run`: real DB 또는 실제 provider/target을 사용한 runtime-terminal 전송; fake와 in-process server만 검증
 - `not_run`: root-exit child를 reuse-safe하게 소유·reap하는 supervisor wrapper

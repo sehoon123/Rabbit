@@ -69,7 +69,19 @@ Lifecycle 수신 단위는 process supervisor나 cleanup caller를 연결하지 
 - 검증 contract: network-denied focused protocol/scheduler/worker/recovery/mock/runtime-event `83 passed`; B1 `16 passed`; full `501 passed`와 보존된 parser/oracle known failure 1건. Fake/InProcess server에서 `runtime_terminal=1`, `cleanup_confirmed event=0`, `execution.cleanup_confirmed=0`을 확인했다. 구현 commits는 `b38e3c1`, `dde7e2f`, `d1b44aa`이며 GPT-6.1 Sol 최종 재리뷰는 추가 finding 없이 bounded foundation을 `accepted`했다.
 - 다음 action은 trusted reconciliation 또는 Project status receipt/CAS이며 cleanup emission이 아니다. 실제 DB/provider/target/Docker daemon/Windows/exploit 검증은 `not_run`이다.
 
-Trusted reconciliation과 automatic reclaim, Decide execution identity, live Fact/finish 분리는 여전히 blocker다. Operator status endpoint도 아직 receipt-backed가 아니므로 unreadable success의 안전한 command replay를 제공하지 않는다.
+## bounded Project status receipt/CAS contract map
+
+- Commit `43e3b9d`는 기존 `PUT /projects/{project_id}/status` body/ProjectMeta 형태를 유지하고 required `Idempotency-Key`와 nonnegative `X-Rabbit-Expected-Project-Epoch`를 추가했다. Authenticated `request.state.actor_id`가 없으면 open mode에서도 401이며 system actor fallback은 없다.
+- RFC 8785 envelope는 optional `expected_project_epoch`를 supplied인 경우만 포함하므로 기존 canonical fixture/digest는 바뀌지 않는다. Status hash는 null identity/null expected planning revision과 expected project epoch를 포함한다.
+- 하나의 `BEGIN IMMEDIATE`에서 strict project quarantine 확인 뒤 actor-scoped `project:{id}` receipt를 epoch/status 검사보다 먼저 조회한다. Replay는 original ProjectMeta와 project/K/P/E metadata를 반환하고 mutation/expiry/guard를 실행하지 않는다. Same key의 target/epoch 변경은 idempotency conflict다.
+- Receipt miss는 exact project epoch를 비교한다. Stale는 current state를 공개하지 않는 bounded conflict이고 receipt를 만들지 않는다. Exact-epoch same-status는 event/epoch/domain 변화 없는 200 receipt다. Legacy와 completed command는 receipt를 만들지 않는다.
+- Actual stop은 기존 execution cancellation/revoke, matching Step generation fence와 reconciliation quarantine, compatibility display clear와 Decide clear를 보존한다. Resume은 active/uncertain/reconciliation/cleanup guard를 그대로 유지한다. Transition, lifecycle/status events, ProjectMeta metadata와 receipt는 함께 commit/rollback한다.
+- Goal route와 legacy Project completion의 active→completed, reopen의 completed→active는 current-status predicate로 `project_epoch`를 actual transition마다 한 번 증가시켜 ABA를 닫는다. `/status` body에는 completed를 추가하지 않았다.
+- ProjectMeta/Summary는 additive nonnegative `project_epoch`를 노출한다. Projects list와 Workspace frontend는 `prepareSubmission` 기반 signature로 project/status/epoch가 같을 때 key를 보존하고 receipt-backed request를 보낸다. Valid success는 matching ID/status와 safe epoch expected 또는 expected+1을 요구한다. Transport/unreadable success/5xx는 key를 유지하고 definitive 4xx 또는 valid success만 clear한다. Workspace poll은 uncertain command 중 중지하고 valid replay 뒤 refresh한다.
+- 검증은 focused backend `96 passed`, frontend `13 passed`, production build pass, network-denied full `515 passed`와 기존 parser/oracle known failure 1건이다. Independent GPT-6.2 Sol review는 `pending`이다.
+- 이 bounded unit은 cleanup producer, trusted reconciliation clear, reclaim, RBAC claim, Decide work 또는 multi-writer event resync를 구현하지 않았고 PR-05/R1 전체 완료가 아니다.
+
+Trusted reconciliation과 automatic reclaim, Decide execution identity, live Fact/finish 분리는 여전히 blocker다.
 
 ## receipt 기반 결정
 

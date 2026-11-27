@@ -61,7 +61,7 @@ Server 保存持久化业务状态；Dispatcher 的 Future、检查点、Worker 
 
 核心表是 `projects / facts / goals / steps / step_sources / goal_sources / findings / hints`。产品和认证表也位于同一个 SQLite 数据库，包括用户、会话、漏洞投影、模板、报告附件、审计记录和通知。
 
-`db.get_conn()` 使用 WAL、启用外键，并在成功时提交、异常时回滚。strict Step conclude 使用当前 execution tuple 作 fence，在一个事务中创建带 Step/execution 来源与时间戳的 Fact、结束 Step/execution、创建可选 candidate Finding 并同步漏洞投影，同时写入 revisions、event 和 receipt。Execute 超时以 `executions.lease_expires_at` 为权威，过期和 Project stop 会撤销旧 tuple、递增匹配 Step generation 并要求 reconciliation；只有没有活动、uncertain、待 reconciliation 或待 cleanup execution 的 stopped Project 才能递增 epoch 并恢复。
+`db.get_conn()` 使用 WAL、启用外键，并在成功时提交、异常时回滚。strict Step conclude 使用当前 execution tuple 作 fence，在一个事务中创建带 Step/execution 来源与时间戳的 Fact、结束 Step/execution、创建可选 candidate Finding 并同步漏洞投影，同时写入 revisions、event 和 receipt。Execute 超时以 `executions.lease_expires_at` 为权威，过期和 Project stop 会撤销旧 tuple、递增匹配 Step generation 并要求 reconciliation；只有没有活动、uncertain、待 reconciliation 或待 cleanup execution 的 stopped Project 才能恢复。Project status 命令要求 authenticated actor、稳定 idempotency key 和 expected project epoch，并把 stop/resume、事件、响应元数据和 receipt 放在同一事务中；same-state exact-epoch 是无事件 receipt no-op，completion/reopen 也递增 epoch 以关闭 ABA。前端 Projects/Workspace 在不确定响应后保留原 key，Workspace 暂停轮询直到 receipt replay 或 definitive 4xx。该 bounded 单元提交为 `43e3b9d`，focused backend 96 pass、frontend 13 pass、production build pass、full 515 pass/1 个既有 known fail；独立 GPT-6.2 Sol review pending，不代表 PR-05/R1 完成。
 
 Host lifecycle API `POST /projects/{project_id}/executions/{execution_id}/events` 只接受 internal host 提交的 `runtime_terminal` 与 `cleanup_confirmed` typed event。它用 stored owner/epoch/generation、RFC 8785 receipt 和 execution 级单调 `runtime_seq`保护历史事件；写入只递增 Project event sequence。Terminal 事件仅记录观测，cleanup 只能 false→true，且不会清除 Step reconciliation quarantine。当前尚未接入真实 process supervisor producer，也没有自动 reclaim。
 
@@ -227,7 +227,7 @@ Server 负责代理内部请求并记录产品层操作信息。Dispatcher 验�
 | --- | --- |
 | 决策质量、探索维度、结果输出 | `dispatcher/prompts/default/`、`dispatcher/contracts.py`、`dispatcher/tasks/` |
 | 调度、重复执行、并发和重试 | `dispatcher/scheduler/loop.py`、`runtime/heartbeat.py`、`server/services.py` |
-| execution lifecycle receipt 与 cleanup 边界 | `server/routers/runtime_events.py`、`server/models.py`、`server/commands.py`、`server/routers/projects.py` |
+| execution lifecycle receipt、Project status epoch CAS 与 cleanup 边界 | `server/routers/runtime_events.py`、`server/models.py`、`server/commands.py`、`server/routers/projects.py`、`frontend/src/projectSubmission.js` |
 | 模型切换、Worker 热更新 | `dispatch.yaml`、`dispatcher/config.py`、`dispatcher/internal_api.py`、`server/routers/workers.py` |
 | 漏洞遗漏、分类和证据来源 | `server/finding_projection.py`、`server/routers/steps.py`、`server/routers/vulnerabilities.py` |
 | 报告措辞、模型选择和客户模板 | `report_agent_service.py`、`report_composer_service.py`、`report_template_service.py` |
