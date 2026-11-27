@@ -303,6 +303,9 @@ def test_logout_invalidates_session_and_subsequent_authed_call_fails(client):
 
     logout = client.post("/api/auth/logout")
     assert logout.status_code == 204
+    cleared_cookie = _session_set_cookie(logout)
+    assert cleared_cookie is not None
+    assert "max-age=0" in cleared_cookie.lower()
 
     # The session row is gone.
     with db.get_conn() as conn:
@@ -330,6 +333,9 @@ def test_me_returns_current_user_with_valid_session(client):
 def test_me_without_session_returns_401(new_auth_client):
     response = new_auth_client().get("/api/auth/me")
     assert response.status_code == 401
+    cleared_cookie = _session_set_cookie(response)
+    assert cleared_cookie is not None
+    assert "max-age=0" in cleared_cookie.lower()
 
 
 def test_me_with_expired_session_returns_401(client):
@@ -342,7 +348,11 @@ def test_me_with_expired_session_returns_401(client):
             "UPDATE sessions SET expires_at = ? WHERE token = ?", (past, token)
         )
 
-    assert client.get("/api/auth/me").status_code == 401
+    response = client.get("/api/auth/me")
+    assert response.status_code == 401
+    cleared_cookie = _session_set_cookie(response)
+    assert cleared_cookie is not None
+    assert "max-age=0" in cleared_cookie.lower()
 
 
 # ---------------------------------------------------------------------------

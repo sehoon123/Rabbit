@@ -94,6 +94,14 @@ export function createProjectStatusController(onChange = () => {}) {
     return true;
   };
 
+  const discard = (actorId, projectId) => {
+    const registryKey = projectStatusRegistryKey(actorId, projectId);
+    if (!pendingByActorProject.has(registryKey)) return false;
+    pendingByActorProject.delete(registryKey);
+    onChange();
+    return true;
+  };
+
   const submit = async (actorId, command, send) => {
     const registryKey = projectStatusRegistryKey(command.actorId, command.projectId);
     if (
@@ -124,7 +132,7 @@ export function createProjectStatusController(onChange = () => {}) {
     }
   };
 
-  return { clear, create, getPending, isInFlight, submit };
+  return { clear, create, discard, getPending, isInFlight, submit };
 }
 
 export function projectIdFromCreation(detail) {

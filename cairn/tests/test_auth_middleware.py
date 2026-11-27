@@ -13,7 +13,9 @@ Covers requirements 5.1-5.4 plus the dual-auth / dispatcher-safe behaviour:
   bypass auth.
 - Browser navigation (``Accept: text/html``) to a protected path while
   unauthenticated -> 302 redirect to the login page.
+- Protected success and rejection responses never emit ``Set-Cookie``.
 - Expired session -> 401 and the dead session row is removed.
+- Valid sessions still extend their authoritative database expiry.
 
 The real app's lifespan calls ``db.configure(db.DEFAULT_DB)``; because
 ``db.configure`` is idempotent, configuring a temp DB *first* (via the
@@ -126,6 +128,7 @@ def test_no_auth_returns_401_when_token_configured(app_client, monkeypatch):
     response = fresh.get(PROTECTED_PATH)
     assert response.status_code == 401
     assert "authentication" in response.json()["detail"].lower()
+    assert "set-cookie" not in response.headers
 
 
 def test_valid_session_cookie_returns_200_when_token_configured(
@@ -136,6 +139,7 @@ def test_valid_session_cookie_returns_200_when_token_configured(
     _register(app_client)  # registration sets the session cookie on app_client
     response = app_client.get(PROTECTED_PATH)
     assert response.status_code == 200
+    assert "set-cookie" not in response.headers
 
 
 def test_valid_internal_token_header_returns_200(app_client, monkeypatch):
@@ -232,6 +236,7 @@ def test_browser_navigation_unauthenticated_redirects_to_login(
     )
     assert response.status_code == 302
     assert response.headers["location"] == "/"
+    assert "set-cookie" not in response.headers
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +259,7 @@ def test_expired_session_returns_401_and_removes_session_row(app_client, monkeyp
 
     response = app_client.get(PROTECTED_PATH)
     assert response.status_code == 401
+    assert "set-cookie" not in response.headers
 
     # The dead session row must be deleted by the middleware (requirement 3.2).
     with db.get_conn() as conn:
@@ -261,6 +267,27 @@ def test_expired_session_returns_401_and_removes_session_row(app_client, monkeyp
             "SELECT COUNT(*) AS c FROM sessions WHERE token = ?", (token,)
         ).fetchone()
     assert row["c"] == 0
+
+
+def test_expired_browser_navigation_redirect_is_cookie_neutral(app_client, monkeypatch):
+    monkeypatch.setenv(INTERNAL_TOKEN_ENV, "secret-internal-token")
+    _register(app_client)
+    token = app_client.cookies.get(SESSION_COOKIE_NAME)
+    past = format_timestamp(datetime.now(timezone.utc) - timedelta(hours=1))
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE sessions SET expires_at = ? WHERE token = ?", (past, token)
+        )
+
+    response = app_client.get(
+        PROTECTED_PATH,
+        headers={"accept": "text/html"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "/"
+    assert "set-cookie" not in response.headers
 
 
 def test_valid_session_extends_expiration_sliding_window(app_client, monkeypatch):
@@ -275,7 +302,9 @@ def test_valid_session_extends_expiration_sliding_window(app_client, monkeypatch
             "UPDATE sessions SET expires_at = ? WHERE token = ?", (soon, token)
         )
 
-    assert app_client.get(PROTECTED_PATH).status_code == 200
+    response = app_client.get(PROTECTED_PATH)
+    assert response.status_code == 200
+    assert "set-cookie" not in response.headers
 
     # After an authenticated request, expiry is pushed out well beyond 1 minute.
     with db.get_conn() as conn:

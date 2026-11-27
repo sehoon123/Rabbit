@@ -11,15 +11,16 @@ Behaviour (requirements 3.1, 3.2, 3.4, 3.5, 3.6, 5.1, 5.2, 5.3, 5.4):
 - Validates the token against the ``sessions`` table created by
   :mod:`cairn.server.auth_db`. A session is valid when the token exists and its
   ``expires_at`` is strictly in the future.
-- On a valid session, extends the expiration by the configured period (sliding
-  window, requirement 3.5), refreshes the cookie's ``Max-Age``, and injects the
-  user onto ``request.state``.
-- On a missing, malformed, expired, or unknown token, rejects the request and
-  clears the (stale) session cookie (requirements 3.2, 3.6, 5.4):
+- On a valid session, extends the authoritative database expiration by the
+  configured period (sliding window, requirement 3.5) and injects the user onto
+  ``request.state``. Protected responses never mutate the browser cookie; its
+  fixed ``Max-Age`` remains the cap issued by register/login.
+- On a missing, malformed, expired, or unknown token, rejects the request without
+  mutating the browser cookie. Expired database rows are still deleted:
     - browser navigation requests (``Accept: text/html``) receive a 302 redirect
       to the login page (requirement 5.3);
     - all other requests receive a 401 with a JSON ``detail`` body (requirements
-      5.1, 5.4).
+      5.1, 5.4). Explicit auth endpoints own cookie creation and clearing.
 - Exempt paths bypass authentication entirely (requirement 5.2): the register and
   login endpoints, anything served under the ``/static`` mount, and the root path
   (which serves the login/SPA shell).
@@ -50,15 +51,11 @@ import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Request, Response
+from fastapi import Request
 from fastapi.exceptions import HTTPException
 
 from cairn.server.db import get_conn
-from cairn.server.routers.auth import (
-    DEFAULT_SESSION_DURATION,
-    SESSION_COOKIE_NAME,
-    cookie_secure_for_request,
-)
+from cairn.server.routers.auth import DEFAULT_SESSION_DURATION, SESSION_COOKIE_NAME
 from cairn.server.settings_service import load_settings
 
 # Path the browser is redirected to when an unauthenticated navigation request is
@@ -163,49 +160,19 @@ def _has_valid_internal_token(request: Request) -> bool:
     return secrets.compare_digest(presented, configured)
 
 
-def _clear_cookie_header(request: Request) -> str:
-    """Build a ``Set-Cookie`` header value that clears the session cookie.
-
-    Uses a throwaway :class:`Response` so the cleared cookie matches exactly the
-    attributes (path, HttpOnly, Secure, SameSite) used when the auth router sets
-    it, ensuring the browser actually removes it.
-    """
-    scratch = Response()
-    scratch.delete_cookie(
-        key=SESSION_COOKIE_NAME,
-        path="/",
-        httponly=True,
-        secure=cookie_secure_for_request(request),
-        samesite="strict",
-    )
-    return scratch.headers["set-cookie"]
-
-
 def _reject(request: Request) -> "HTTPException":
-    """Build the rejection error for an unauthenticated request.
-
-    Browser navigation requests (``Accept: text/html``) get a 302 redirect to the
-    login page (requirement 5.3); everything else gets a 401 (requirements 5.1,
-    5.4). In both cases the stale session cookie is cleared (requirements 3.2,
-    3.6).
-    """
-    headers = {"set-cookie": _clear_cookie_header(request)}
+    """Build a cookie-neutral rejection for an unauthenticated request."""
     accept = request.headers.get("accept", "")
     if "text/html" in accept:
-        headers["location"] = LOGIN_PATH
         return HTTPException(
             status_code=302,
             detail="Authentication required",
-            headers=headers,
+            headers={"location": LOGIN_PATH},
         )
-    return HTTPException(
-        status_code=401,
-        detail="Authentication required",
-        headers=headers,
-    )
+    return HTTPException(status_code=401, detail="Authentication required")
 
 
-def require_auth(request: Request, response: Response) -> sqlite3.Row:
+def require_auth(request: Request) -> sqlite3.Row:
     """FastAPI dependency enforcing an authenticated session.
 
     Returns the authenticated user row and injects it onto ``request.state.user``
@@ -270,18 +237,6 @@ def require_auth(request: Request, response: Response) -> sqlite3.Row:
 
     if user_row is None:
         raise _reject(request)
-
-    # Refresh the cookie's Max-Age so the sliding window is reflected client-side
-    # too, preserving the HTTP-only/Secure/SameSite attributes (requirement 3.4).
-    response.set_cookie(
-        key=SESSION_COOKIE_NAME,
-        value=token,
-        max_age=int(session_duration.total_seconds()),
-        httponly=True,
-        secure=cookie_secure_for_request(request),
-        samesite="strict",
-        path="/",
-    )
 
     request.state.user = {
         "id": user_row["id"],

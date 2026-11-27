@@ -154,6 +154,40 @@ test("creating a status command refuses to replace the actor and project pending
 });
 
 
+test("confirmed project deletion discards only that actor and project command", () => {
+  const controller = createProjectStatusController();
+  controller.create("user-a", "project-a", "stopped", 1, () => "a-1");
+  const otherProject = controller.create("user-a", "project-b", "stopped", 2, () => "a-2");
+  const otherActor = controller.create("user-b", "project-a", "stopped", 3, () => "b-1");
+
+  assert.equal(controller.discard("user-a", "project-a"), true);
+  assert.equal(controller.getPending("user-a", "project-a"), undefined);
+  assert.strictEqual(controller.getPending("user-a", "project-b"), otherProject);
+  assert.strictEqual(controller.getPending("user-b", "project-a"), otherActor);
+  assert.equal(controller.discard("user-a", "project-a"), false);
+});
+
+
+test("discard keeps in-flight identity cleanup from deleting a later command", async () => {
+  const controller = createProjectStatusController();
+  const first = controller.create("user-a", "project-a", "stopped", 1, () => "a-1");
+  let finishFirst;
+  const firstAttempt = controller.submit("user-a", first, () => new Promise((resolve) => {
+    finishFirst = resolve;
+  }));
+
+  assert.equal(controller.discard("user-a", "project-a"), true);
+  const replacement = controller.create("user-a", "project-a", "active", 2, () => "a-2");
+  assert.ok(replacement);
+  assert.equal(controller.isInFlight("user-a", "project-a"), true);
+  finishFirst({ id: "project-a", status: "stopped", project_epoch: 2 });
+  await firstAttempt;
+
+  assert.strictEqual(controller.getPending("user-a", "project-a"), replacement);
+  assert.equal(controller.isInFlight("user-a", "project-a"), false);
+});
+
+
 test("project status command signature changes with every canonical input", () => {
   const first = prepareProjectStatusSubmission(null, "user-a", "proj_001", "stopped", 4, () => "status-1");
   for (const [actorId, projectId, status, epoch, key] of [

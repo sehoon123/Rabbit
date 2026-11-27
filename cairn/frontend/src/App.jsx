@@ -55,6 +55,7 @@ import {
   X,
 } from "lucide-react";
 import { apiRequest, downloadFromApi } from "./api";
+import { createAuthGenerationController } from "./authGeneration";
 import {
   createProjectStatusController,
   isDefinitiveProjectStatusError,
@@ -170,6 +171,7 @@ export default function App() {
   const route = useRoute();
   const [user, setUser] = useState(null);
   const [authChecked, setAuthChecked] = useState(false);
+  const [authTransitioning, setAuthTransitioning] = useState(false);
   const [toast, setToast] = useState(null);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -182,14 +184,21 @@ export default function App() {
   });
   const runAction = useAsyncAction(setToast);
   const [, setStatusRegistryVersion] = useState(0);
-  const [statusRefreshToken, setStatusRefreshToken] = useState(0);
+  const [statusRefreshNotice, setStatusRefreshNotice] = useState(null);
+  const statusRefreshSequence = useRef(0);
   const statusControllerRef = useRef(null);
+  const authControllerRef = useRef(null);
+  const logoutPromiseRef = useRef(null);
   if (!statusControllerRef.current) {
     statusControllerRef.current = createProjectStatusController(() => {
       setStatusRegistryVersion((version) => version + 1);
     });
   }
+  if (!authControllerRef.current) {
+    authControllerRef.current = createAuthGenerationController(setConfirmState);
+  }
   const statusController = statusControllerRef.current;
+  const authController = authControllerRef.current;
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -200,35 +209,30 @@ export default function App() {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   }, []);
 
-  // Promise-based confirm: pages call confirmAction(...) and await a boolean.
   const confirmAction = useCallback(
-    (options) =>
-      new Promise((resolve) => {
-        setConfirmState({ options: options || {}, resolve });
-      }),
-    [],
+    (options) => authController.confirm(options),
+    [authController],
   );
 
   const resolveConfirm = useCallback(
-    (result) => {
-      setConfirmState((current) => {
-        if (current) current.resolve(result);
-        return null;
-      });
-    },
-    [],
+    (result) => authController.resolveConfirmation(result),
+    [authController],
   );
 
   const loadUser = useCallback(async () => {
+    if (!authController.canAdmitActor()) return false;
     try {
       const me = await apiRequest("/api/auth/me");
+      if (!authController.admitActor(me.id)) return false;
       setUser(me);
+      return true;
     } catch {
-      setUser(null);
+      if (authController.admitActor(null)) setUser(null);
+      return false;
     } finally {
       setAuthChecked(true);
     }
-  }, []);
+  }, [authController]);
 
   useEffect(() => {
     loadUser();
@@ -240,13 +244,42 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const logout = async () => {
-    await runAction(null, () => apiRequest("/api/auth/logout", { method: "POST" }));
-    setUser(null);
-  };
+  const logout = useCallback(() => {
+    if (logoutPromiseRef.current) return logoutPromiseRef.current;
+    const ticket = authController.beginLogout();
+    if (!ticket) return Promise.resolve(false);
+    setAuthTransitioning(true);
+    const request = (async () => {
+      try {
+        await apiRequest("/api/auth/logout", { method: "POST" });
+        if (authController.completeLogout(ticket, true)) setUser(null);
+        return true;
+      } catch (error) {
+        authController.completeLogout(ticket, false);
+        setToast({ type: "danger", message: error.message || "退出登录失败" });
+        return false;
+      } finally {
+        logoutPromiseRef.current = null;
+        setAuthTransitioning(false);
+      }
+    })();
+    logoutPromiseRef.current = request;
+    return request;
+  }, [authController]);
+
+  const publishStatusRefresh = useCallback((snapshot, projectId) => {
+    if (!authController.isCurrent(snapshot)) return;
+    statusRefreshSequence.current += 1;
+    setStatusRefreshNotice({
+      actorId: snapshot.actorId,
+      projectId,
+      seq: statusRefreshSequence.current,
+    });
+  }, [authController]);
 
   const submitProjectStatus = useCallback(async (command) => {
-    const actorId = user?.id;
+    const snapshot = authController.capture();
+    const actorId = snapshot.actorId;
     if (
       !command
       || command.actorId !== actorId
@@ -256,29 +289,36 @@ export default function App() {
       return false;
     }
     try {
-      const outcome = await runAction("项目状态已更新", () =>
-        statusController.submit(actorId, command, (request) =>
-          apiRequest(request.path, request.options)
-        )
+      const outcome = await statusController.submit(actorId, command, (request) =>
+        apiRequest(request.path, request.options)
       );
-      if (outcome.started) setStatusRefreshToken((token) => token + 1);
+      if (outcome.started && authController.isCurrent(snapshot)) {
+        setToast({ type: "success", message: "项目状态已更新" });
+        publishStatusRefresh(snapshot, command.projectId);
+      }
       return outcome.started;
     } catch (error) {
+      if (!authController.isCurrent(snapshot)) return false;
       if (error?.status === 401) {
-        setUser((current) => current?.id === actorId ? null : current);
+        if (authController.expire(snapshot)) {
+          setToast({ type: "danger", message: "登录状态已失效，请重新登录" });
+          setUser(null);
+        }
+        return false;
       }
+      setToast({ type: "danger", message: error.message || "操作失败" });
       if (isDefinitiveProjectStatusError(error)) {
-        setStatusRefreshToken((token) => token + 1);
+        publishStatusRefresh(snapshot, command.projectId);
       }
       return false;
     }
-  }, [runAction, statusController, user?.id]);
+  }, [authController, publishStatusRefresh, statusController]);
 
-  if (!authChecked) {
+  if (!authChecked || authTransitioning) {
     return (
       <div className="boot-screen">
         <Loader2 className="spin" size={28} />
-        <span>正在载入 Rabbit</span>
+        <span>{authTransitioning ? "正在退出 Rabbit" : "正在载入 Rabbit"}</span>
       </div>
     );
   }
@@ -307,7 +347,7 @@ export default function App() {
             actorId={user.id}
             statusController={statusController}
             submitProjectStatus={submitProjectStatus}
-            statusRefreshToken={statusRefreshToken}
+            statusRefreshNotice={statusRefreshNotice}
             runAction={runAction}
             setToast={setToast}
             confirmAction={confirmAction}
@@ -325,7 +365,7 @@ export default function App() {
             actorId={user.id}
             statusController={statusController}
             submitProjectStatus={submitProjectStatus}
-            statusRefreshToken={statusRefreshToken}
+            statusRefreshNotice={statusRefreshNotice}
             runAction={runAction}
             setToast={setToast}
             confirmAction={confirmAction}
@@ -1425,7 +1465,7 @@ function ProjectsPage({
   actorId,
   statusController,
   submitProjectStatus,
-  statusRefreshToken,
+  statusRefreshNotice,
   runAction,
   setToast,
   confirmAction,
@@ -1440,6 +1480,7 @@ function ProjectsPage({
   const [searchTerm, setSearchTerm] = useState("");
   const [pageSize, setPageSize] = useState(10);
   const [page, setPage] = useState(1);
+  const lastStatusRefreshSequence = useRef(statusRefreshNotice?.seq);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1456,7 +1497,17 @@ function ProjectsPage({
 
   useEffect(() => {
     load();
-  }, [load, statusRefreshToken]);
+  }, [load]);
+
+  useEffect(() => {
+    if (
+      !statusRefreshNotice
+      || statusRefreshNotice.seq === lastStatusRefreshSequence.current
+      || statusRefreshNotice.actorId !== actorId
+    ) return;
+    lastStatusRefreshSequence.current = statusRefreshNotice.seq;
+    load();
+  }, [actorId, load, statusRefreshNotice]);
 
   useEffect(() => {
     const preset = consumeRoutePreset(PROJECT_PRESET_STORAGE_KEY);
@@ -1567,6 +1618,7 @@ function ProjectsPage({
     });
     if (!ok) return;
     await runAction("项目已删除", () => apiRequest(`/projects/${project.id}`, { method: "DELETE" }));
+    statusController.discard(actorId, project.id);
     await load();
   };
 
@@ -2094,7 +2146,7 @@ function ProjectWorkspace({
   actorId,
   statusController,
   submitProjectStatus,
-  statusRefreshToken,
+  statusRefreshNotice,
   runAction,
   setToast,
   confirmAction,
@@ -2109,12 +2161,13 @@ function ProjectWorkspace({
   const [layout, setLayout] = useState("dagre_tb");
   const statusPollTimer = useRef(null);
   const detailRequestGeneration = useRef(0);
+  const lastStatusRefreshSequence = useRef(statusRefreshNotice?.seq);
   const currentProjectId = useRef(projectId);
   currentProjectId.current = projectId;
   const pendingStatusSubmission = statusController.getPending(actorId, projectId);
   const statusSubmissionInFlight = statusController.isInFlight(actorId, projectId);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async ({ finishLoading = false } = {}) => {
     const requestedProjectId = projectId;
     const generation = ++detailRequestGeneration.current;
     const isCurrentRequest = () =>
@@ -2135,7 +2188,7 @@ function ProjectWorkspace({
       setCampaign(null);
       setToast({ type: "danger", message: error.message || "项目加载失败" });
     } finally {
-      if (isCurrentRequest()) setLoading(false);
+      if (finishLoading && isCurrentRequest()) setLoading(false);
     }
   }, [projectId, setToast]);
 
@@ -2145,8 +2198,20 @@ function ProjectWorkspace({
     setCampaign(null);
     setTimeline([]);
     setSelected(null);
+    load({ finishLoading: true });
+  }, [load]);
+
+  useEffect(() => {
+    if (
+      loading
+      || !statusRefreshNotice
+      || statusRefreshNotice.seq === lastStatusRefreshSequence.current
+      || statusRefreshNotice.actorId !== actorId
+      || statusRefreshNotice.projectId !== projectId
+    ) return;
+    lastStatusRefreshSequence.current = statusRefreshNotice.seq;
     load();
-  }, [load, statusRefreshToken]);
+  }, [actorId, load, loading, projectId, statusRefreshNotice]);
 
   useEffect(() => {
     if (statusPollTimer.current) window.clearInterval(statusPollTimer.current);
@@ -2210,6 +2275,7 @@ function ProjectWorkspace({
     });
     if (!ok) return;
     await runAction("项目已删除", () => apiRequest(`/projects/${project.id}`, { method: "DELETE" }));
+    statusController.discard(actorId, project.id);
     go("#/projects");
   };
 
