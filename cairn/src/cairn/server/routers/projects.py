@@ -343,19 +343,27 @@ def _stop_project(
         if cancelled.rowcount != 1:
             continue
         if execution["kind"] == "execute":
-            conn.execute(
-                "UPDATE steps SET generation = generation + 1, active_execution_id = NULL, "
-                "worker = NULL, last_heartbeat_at = NULL, reconciliation_required = 1 "
-                "WHERE id = ? AND project_id = ? AND generation = ? "
-                "AND active_execution_id = ? AND worker = ?",
-                (
-                    execution["step_id"],
-                    project_id,
-                    execution["generation"],
-                    execution["execution_id"],
-                    execution["worker"],
-                ),
-            )
+            step_state = conn.execute(
+                "SELECT generation, active_execution_id FROM steps WHERE id = ? AND project_id = ?",
+                (execution["step_id"], project_id),
+            ).fetchone()
+            if step_state is not None and step_state["active_execution_id"] == execution["execution_id"]:
+                if step_state["generation"] != execution["generation"]:
+                    raise RuntimeError("active execution generation mismatch during stop")
+                fenced = conn.execute(
+                    "UPDATE steps SET generation = generation + 1, active_execution_id = NULL, "
+                    "worker = NULL, last_heartbeat_at = NULL, reconciliation_required = 1 "
+                    "WHERE id = ? AND project_id = ? AND generation = ? "
+                    "AND active_execution_id = ?",
+                    (
+                        execution["step_id"],
+                        project_id,
+                        execution["generation"],
+                        execution["execution_id"],
+                    ),
+                )
+                if fenced.rowcount != 1:
+                    raise RuntimeError("active execution pointer changed during stop")
         _record_lifecycle_event(
             conn,
             project_id=project_id,

@@ -163,6 +163,93 @@ def test_legacy_timestamp_cleanup_cannot_clear_strict_active_execution(
     assert execution["status"] == "claimed"
 
 
+def test_expiry_fences_matching_pointer_after_display_worker_is_cleared(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "expiry-cleared-worker")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "expiry-cleared-worker-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET worker = NULL WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        )
+    _expire([execution_id])
+
+    client.get(f"/projects/{project_id}")
+
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?", (execution_id,)
+        ).fetchone()
+        step = conn.execute(
+            "SELECT generation, active_execution_id, worker, reconciliation_required "
+            "FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert execution["status"] == "expired"
+    assert tuple(step) == (2, None, None, 1)
+
+
+def test_stop_fences_matching_pointer_after_display_worker_is_cleared(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "stop-cleared-worker")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "stop-cleared-worker-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET worker = NULL WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        )
+
+    response = client.put(f"/projects/{project_id}/status", json={"status": "stopped"})
+
+    assert response.status_code == 200
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status, reason FROM executions WHERE execution_id = ?", (execution_id,)
+        ).fetchone()
+        step = conn.execute(
+            "SELECT generation, active_execution_id, worker, reconciliation_required "
+            "FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert tuple(execution) == ("cancelled", "project_stopped")
+    assert tuple(step) == (2, None, None, 1)
+
+
+def test_expiry_never_clears_a_different_execution_pointer(client: TestClient) -> None:
+    project_id = _project(client, "expiry-successor-pointer")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "expiry-successor-pointer-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    successor_id = "00000000-0000-4000-8000-000000000099"
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET generation = 2, active_execution_id = ?, worker = 'successor' "
+            "WHERE project_id = ? AND id = ?",
+            (successor_id, project_id, step_id),
+        )
+    _expire([execution_id])
+
+    client.get(f"/projects/{project_id}")
+
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?", (execution_id,)
+        ).fetchone()
+        step = conn.execute(
+            "SELECT generation, active_execution_id, worker, reconciliation_required "
+            "FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert execution["status"] == "expired"
+    assert tuple(step) == (2, successor_id, "successor", 0)
+
+
 def test_multiple_expiries_receive_unique_monotonic_event_sequences(client: TestClient) -> None:
     project_id = _project(client, "multiple-expiry-project")
     step_ids = [_step(project_id, f"inspect-{index}") for index in range(2)]

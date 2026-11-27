@@ -430,19 +430,27 @@ def expire_workers(conn: sqlite3.Connection, project_id: str | None = None) -> N
         )
         if expired.rowcount != 1:
             continue
-        conn.execute(
-            "UPDATE steps SET generation = generation + 1, active_execution_id = NULL, "
-            "worker = NULL, last_heartbeat_at = NULL, reconciliation_required = 1 "
-            "WHERE id = ? AND project_id = ? AND generation = ? "
-            "AND active_execution_id = ? AND worker = ?",
-            (
-                execution["step_id"],
-                execution["project_id"],
-                execution["generation"],
-                execution["execution_id"],
-                execution["worker"],
-            ),
-        )
+        step_state = conn.execute(
+            "SELECT generation, active_execution_id FROM steps WHERE id = ? AND project_id = ?",
+            (execution["step_id"], execution["project_id"]),
+        ).fetchone()
+        if step_state is not None and step_state["active_execution_id"] == execution["execution_id"]:
+            if step_state["generation"] != execution["generation"]:
+                raise RuntimeError("active execution generation mismatch during expiry")
+            fenced = conn.execute(
+                "UPDATE steps SET generation = generation + 1, active_execution_id = NULL, "
+                "worker = NULL, last_heartbeat_at = NULL, reconciliation_required = 1 "
+                "WHERE id = ? AND project_id = ? AND generation = ? "
+                "AND active_execution_id = ?",
+                (
+                    execution["step_id"],
+                    execution["project_id"],
+                    execution["generation"],
+                    execution["execution_id"],
+                ),
+            )
+            if fenced.rowcount != 1:
+                raise RuntimeError("active execution pointer changed during expiry")
         conn.execute(
             "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ?",
             (execution["project_id"],),
