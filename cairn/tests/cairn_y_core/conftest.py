@@ -151,6 +151,9 @@ class FakeClient:
     released: list[tuple[str, str, str]] = field(default_factory=list)
     released_decides: list[tuple[str, str]] = field(default_factory=list)
     released_reasons: list[tuple[str, str]] = field(default_factory=list)
+    runtime_events: list[tuple[str, ExecuteIdentity, int, str, dict, str]] = field(
+        default_factory=list
+    )
 
     def get_project(self, _project_id: str) -> ProjectDetail:
         return self.project
@@ -170,6 +173,29 @@ class FakeClient:
         )
 
     conclude = conclude_step
+
+    def record_runtime_event(
+        self,
+        project_id: str,
+        identity: ExecuteIdentity,
+        runtime_seq: int,
+        type: str,
+        payload: dict,
+        idempotency_key: str,
+    ) -> ApiResult:
+        self.runtime_events.append(
+            (project_id, identity, runtime_seq, type, payload, idempotency_key)
+        )
+        return ApiResult(
+            200,
+            {
+                "execution_id": identity.execution_id,
+                "runtime_seq": runtime_seq,
+                "type": type,
+                "event_seq": runtime_seq,
+                "cleanup_confirmed": False,
+            },
+        )
 
     def complete(self, project_id: str, from_ids: list[str], description: str, worker: str) -> ApiResult:
         self.completed.append((project_id, from_ids, description, worker))

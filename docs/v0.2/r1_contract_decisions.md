@@ -53,7 +53,21 @@ Host lifecycle 수신 경로는 `POST /projects/{project_id}/executions/{executi
 
 `cleanup_confirmed`는 claimed/running execution에는 거부하고 terminal execution의 `cleanup_confirmed`를 false→true로만 바꾼다. 같은 key replay는 원 응답/metadata를 돌려주지만 true 상태의 새 key는 거부한다. Cleanup은 `steps.reconciliation_required`를 지우지 않는다. 따라서 succeeded execution의 clean Step은 cleanup 뒤 stopped Project resume guard를 통과할 수 있지만 cancelled/expired quarantined Step은 cleanup만으로 resume/reclaim할 수 없다.
 
-이번 단위는 실제 process supervisor나 runtime caller를 연결하지 않았고 fake cleanup 관측도 만들지 않았다. 실제 supervisor producer, trusted reconciliation과 자동 reclaim, Decide execution identity, live Fact/finish 분리는 여전히 blocker다. Operator status endpoint도 아직 receipt-backed가 아니므로 unreadable success의 안전한 command replay를 제공하지 않는다. 따라서 parent promotion이나 PR-05/R1 전체 완료를 주장하지 않으며 독립 리뷰는 pending이다.
+Lifecycle 수신 단위는 process supervisor나 runtime caller를 연결하지 않았고 fake cleanup 관측도 만들지 않았다. 이후 단위 label `R1/PR-05 receipt-backed runtime_terminal producer`에서 Execute control outcome의 caller만 연결했다. Parent promotion이나 PR-05/R1 전체 완료를 주장하지 않으며 producer 독립 리뷰는 pending이다.
+
+## dispatcher runtime_terminal producer contract map
+
+- `CairnClient.record_runtime_event(project_id, identity, runtime_seq, type, payload, idempotency_key)`는 `/projects/{project_id}/executions/{execution_id}/events`, full identity headers와 caller-owned key를 그대로 사용한다. 성공 response는 strict response model과 요청 execution/sequence/type 일치를 검증한다. Transport, uncertain success, 5xx만 같은 key로 최대 한 번 즉시 재시도한다.
+- Step authority record는 claim HTTP 전에 `runtime_seq=0`과 stable `runtime_terminal_key`를 저장하며 모든 recovery 상태에서 두 필드를 검증·보존한다. Event send 전 `runtime_event_pending`에 exact body, target `last+1`, `post_event_status`, 원래 task outcome을 fsync한다.
+- Accepted/replayed response는 returned sequence를 저장하고 post status를 복원한다. Transport/uncertain/5xx는 event command만 later retry하며 process action, conclude와 release를 replay하지 않는다. Definitive 4xx는 `needs_attention`이다.
+- Scheduler는 active/inactive Project와 claimed/concluded Step의 eligible event checkpoint를 다른 Decide/Execute work보다 먼저 제출하고 stored execution tuple/key를 사용한다. `run_execute_task`는 pending event를 driver/container/heartbeat 전에 처리한다.
+- Actual terminal mapping은 success/commit-pending→`settled`, cancellation→`cancelled`, failed/unhealthy/rejected/needs-attention→`failed`이며 reason은 4096자로 제한하고 `exit_code=null`이다. `summary_pending`에는 emit하지 않는다. `commit_pending` event 성공 뒤에는 `commit_pending`을 복원해 domain receipt만 복구한다. 이미 증가한 `runtime_seq`는 같은 execution의 terminal 중복 emit을 막는다.
+- Event delivery 상태는 domain outcome을 바꾸지 않는다. 성공 conclusion은 event가 durable pending이어도 `success`를 반환하고 checkpoint가 lifecycle 책임을 보존한다. Recovery store가 없는 경로는 action 전 만든 in-memory caller key로 best effort만 수행하며 durable delivery를 주장하지 않는다.
+- 이 producer는 `runtime_terminal`만 만든다. `cleanup_confirmed`, reconciliation clear, reclaim은 구현하지 않았다. Root-exit child, Windows Job/process tree와 container child/sibling의 reuse-safe 잔존 process 관측이 없으므로 cleanup producer는 `not_run`이다.
+- 검증 contract: network-denied focused protocol/scheduler/worker/recovery/mock/runtime-event `75 passed`; B1 `14 passed`; full `493 passed`와 보존된 parser/oracle known failure 1건. Fake/InProcess server에서 `runtime_terminal=1`, `cleanup_confirmed event=0`, `execution.cleanup_confirmed=0`을 확인했다. 독립 리뷰는 `pending`이다.
+- 다음 action은 trusted reconciliation 또는 Project status receipt/CAS이며 cleanup emission이 아니다. 실제 DB/provider/target/Docker daemon/Windows/exploit 검증은 `not_run`이다.
+
+Trusted reconciliation과 automatic reclaim, Decide execution identity, live Fact/finish 분리는 여전히 blocker다. Operator status endpoint도 아직 receipt-backed가 아니므로 unreadable success의 안전한 command replay를 제공하지 않는다.
 
 ## receipt 기반 결정
 

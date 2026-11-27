@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.contracts import parse_json_output, validate_execute_payload
@@ -14,6 +15,11 @@ from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.runtime.local_backend import LocalBackend
+from cairn.dispatcher.runtime.runtime_terminal import (
+    report_runtime_terminal,
+    report_runtime_terminal_best_effort,
+    terminal_payload,
+)
 from cairn.dispatcher.tasks.common import (
     best_effort_release,
     cancel_reason,
@@ -34,12 +40,67 @@ LOG = logging.getLogger(__name__)
 def run_execute_task(config, client, container_manager, project, export_yaml, step,
                      worker, identity: ExecuteIdentity, release_key: str, commit_key: str,
                      cancellation, *, recovery_store=None) -> str:
-    if recovery_store is None:
-        return _run_execute_task_once(config, client, container_manager, project,
-                                      export_yaml, step, worker, identity, release_key,
-                                      commit_key, cancellation)
     pid = project.project.id
+    if recovery_store is None:
+        runtime_terminal_key = uuid.uuid4().hex
+        result = _run_execute_task_once(
+            config, client, container_manager, project, export_yaml, step, worker,
+            identity, release_key, commit_key, cancellation,
+        )
+        report_runtime_terminal_best_effort(
+            client,
+            pid,
+            identity,
+            runtime_terminal_key,
+            terminal_payload(result, cancellation.reason),
+        )
+        return result
+
     record = recovery_store.for_step(project, step)
+
+    def checkpoint(**updates):
+        updated = {**record, **updates}
+        recovery_store.save(updated)
+        record.update(updates)
+
+    if record is not None and record.get("status") == "runtime_event_pending":
+        stored_identity = (
+            record.get("execution_id"),
+            record.get("project_epoch"),
+            record.get("generation"),
+        )
+        current_identity = (
+            identity.execution_id,
+            identity.project_epoch,
+            identity.generation,
+        )
+        if stored_identity != current_identity:
+            checkpoint(status="needs_attention", reason="task_execution_identity_changed")
+            return "needs_attention"
+        outcome = record["runtime_event_outcome"]
+        try:
+            report_runtime_terminal(
+                client,
+                pid,
+                identity,
+                record,
+                record["runtime_event"]["payload"],
+                record["post_event_status"],
+                outcome,
+                checkpoint,
+            )
+        except Exception:
+            LOG.exception(
+                "runtime_terminal recovery failed project=%s step=%s", pid, step.id,
+            )
+            if record.get("status") != "runtime_event_pending":
+                raise
+            checkpoint(
+                status="runtime_event_pending",
+                retry_after=time.time() + 5,
+            )
+        return outcome
+
     if record is not None and not recovery_store.ready(record, identity):
         updates = {
             "status": "needs_attention",
@@ -56,37 +117,53 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
                 "status_code": release.status_code,
                 "uncertain": release.uncertain,
             }
-        record.update(updates)
-        recovery_store.save(record)
+        checkpoint(**updates)
         return "needs_attention"
     if record is not None and record.get("worker_identity") != worker_identity(worker):
         if not record.get("payload") and not record.get("session"):
             best_effort_release(client, pid, step.id, worker.name, identity, release_key)
         return "needs_attention" if record.get("status") != "summary_pending" else "summary_pending"
     if record is not None and record.get("commit_key") != commit_key:
-        record.update(status="needs_attention", reason="commit_key_changed")
-        recovery_store.save(record)
+        checkpoint(status="needs_attention", reason="commit_key_changed")
         return "needs_attention"
     if record is None:
-        record = {"project_id": pid, "step_id": step.id, "status": "running",
-                  "instance": [project.project.created_at, step.created_at],
-                  "execution_id": identity.execution_id,
-                  "project_epoch": identity.project_epoch,
-                  "generation": identity.generation,
-                  "worker": worker.name, "worker_identity": worker_identity(worker),
-                  "commit_key": commit_key,
-                  "session": None, "graph_yaml": export_yaml, "summary_attempts": 0,
-                  "commit_attempts": 0, "created_at": time.time()}
+        record = {
+            "project_id": pid,
+            "step_id": step.id,
+            "status": "running",
+            "instance": [project.project.created_at, step.created_at],
+            "execution_id": identity.execution_id,
+            "project_epoch": identity.project_epoch,
+            "generation": identity.generation,
+            "worker": worker.name,
+            "worker_identity": worker_identity(worker),
+            "commit_key": commit_key,
+            "runtime_seq": 0,
+            "runtime_terminal_key": uuid.uuid4().hex,
+            "session": None,
+            "graph_yaml": export_yaml,
+            "summary_attempts": 0,
+            "commit_attempts": 0,
+            "created_at": time.time(),
+        }
         recovery_store.save(record)  # Before any environment action.
 
-    def checkpoint(**updates):
-        record.update(updates)
-        recovery_store.save(record)
-
     try:
-        result = _run_execute_task_once(config, client, container_manager, project,
-                    record["graph_yaml"], step, worker, identity, release_key, commit_key,
-                    cancellation, recovery=record, checkpoint=checkpoint)
+        result = _run_execute_task_once(
+            config,
+            client,
+            container_manager,
+            project,
+            record["graph_yaml"],
+            step,
+            worker,
+            identity,
+            release_key,
+            commit_key,
+            cancellation,
+            recovery=record,
+            checkpoint=checkpoint,
+        )
     except Exception:
         LOG.exception("步骤检查点任务失败 项目=%s 步骤=%s", pid, step.id)
         if record.get("payload"):
@@ -94,10 +171,14 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
         else:
             best_effort_release(client, pid, step.id, worker.name, identity, release_key)
             result = "failed"
+
     if result == "success":
-        checkpoint(status="done")
-        return result
-    if record.get("payload"):
+        pending = "done"
+        attempts = 0
+    elif result == "cancelled":
+        pending = "needs_attention"
+        attempts = 0
+    elif record.get("payload"):
         pending = "commit_pending"
         attempts = record.get("commit_attempts", 0)
     elif record.get("session") and worker.type == "pi":
@@ -105,17 +186,60 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
         attempts = record.get("summary_attempts", 0)
     else:
         pending, attempts = "needs_attention", 0
+
     if result in {"rejected", "needs_attention"} or (
         result != "commit_pending" and attempts >= config.tasks.execute.recovery_attempts
     ):
         pending = "needs_attention"
     delay = min(300, 5 * (2 ** min(attempts, 6)))
-    checkpoint(status=pending, retry_after=time.time() + delay, last_outcome=result)
-    LOG.log(logging.ERROR if pending == "needs_attention" else logging.INFO,
-            "步骤恢复状态 项目=%s 步骤=%s 状态=%s 尝试=%s 重试=%ss 不重新执行原动作",
-            pid, step.id, pending, attempts, delay)
-    return "cancelled" if result == "cancelled" else pending
 
+    if pending == "summary_pending":
+        checkpoint(
+            status=pending,
+            retry_after=time.time() + delay,
+            last_outcome=result,
+        )
+        LOG.info(
+            "步骤恢复状态 项目=%s 步骤=%s 状态=%s 尝试=%s 重试=%ss 不重新执行原动作",
+            pid, step.id, pending, attempts, delay,
+        )
+        return pending
+
+    if record["runtime_seq"] == 0:
+        record["last_outcome"] = result
+        reason = record.get("interruption_reason") or cancellation.reason
+        try:
+            report_runtime_terminal(
+                client,
+                pid,
+                identity,
+                record,
+                terminal_payload(result, reason),
+                pending,
+                result,
+                checkpoint,
+            )
+        except Exception:
+            LOG.exception("runtime_terminal send failed project=%s step=%s", pid, step.id)
+            if record.get("status") != "runtime_event_pending":
+                raise
+            checkpoint(
+                status="runtime_event_pending",
+                retry_after=time.time() + 5,
+            )
+    else:
+        checkpoint(
+            status=pending,
+            retry_after=0 if pending in {"done", "needs_attention"} else time.time() + delay,
+            last_outcome=result,
+        )
+
+    LOG.log(
+        logging.ERROR if pending == "needs_attention" else logging.INFO,
+        "步骤恢复状态 项目=%s 步骤=%s 状态=%s 尝试=%s 重试=%ss 不重新执行原动作",
+        pid, step.id, pending, attempts, delay,
+    )
+    return result
 
 def _run_execute_task_once(
     config: DispatchConfig,

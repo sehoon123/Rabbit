@@ -15,7 +15,13 @@ import time
 import math
 import uuid
 
+from pydantic import TypeAdapter, ValidationError
+
 from cairn.dispatcher.protocol.client import ExecuteIdentity
+from cairn.server.models import RuntimeLifecycleEventRequest
+
+
+_RUNTIME_EVENT_ADAPTER = TypeAdapter(RuntimeLifecycleEventRequest)
 
 
 class StepRecoveryStore:
@@ -36,13 +42,21 @@ class StepRecoveryStore:
             value = json.loads(path.read_text())
             if (not isinstance(value, dict) or value.get('project_id') != project_id
                     or value.get('step_id') != step_id or value.get('version') != 1
-                    or value.get('status') not in {'claim_pending', 'running', 'summary_pending', 'commit_pending', 'needs_attention', 'done'}):
+                    or value.get('status') not in {'claim_pending', 'running', 'summary_pending', 'commit_pending', 'runtime_event_pending', 'needs_attention', 'done'}):
                 raise ValueError('invalid checkpoint')
             if any(not isinstance(value.get(k, 0), int) or value.get(k, 0) < 0
                    for k in ('claim_attempts', 'summary_attempts', 'commit_attempts')):
                 raise ValueError('invalid attempts')
             if not isinstance(value.get('commit_key'), str) or not value['commit_key']:
                 raise ValueError('invalid commit key')
+            runtime_seq = value.get('runtime_seq')
+            if (type(runtime_seq) is not int or runtime_seq < 0
+                    or runtime_seq > 2**53 - 1):
+                raise ValueError('invalid runtime sequence')
+            runtime_terminal_key = value.get('runtime_terminal_key')
+            if (not isinstance(runtime_terminal_key, str) or not runtime_terminal_key
+                    or len(runtime_terminal_key) > 128):
+                raise ValueError('invalid runtime terminal key')
             pre_claim_record = (
                 value['status'] == 'claim_pending'
                 or (value['status'] == 'needs_attention' and value.get('execution_id') is None)
@@ -65,11 +79,25 @@ class StepRecoveryStore:
                     or not isinstance(value.get('generation'), int)
                     or value['generation'] < 1):
                 raise ValueError('invalid execution identity')
+            if value['status'] == 'runtime_event_pending':
+                event = _RUNTIME_EVENT_ADAPTER.validate_python(
+                    value.get('runtime_event'), strict=True,
+                )
+                if (event.type != 'runtime_terminal'
+                        or event.runtime_seq != runtime_seq + 1
+                        or value.get('post_event_status') not in {
+                            'commit_pending', 'needs_attention', 'done'
+                        }
+                        or value.get('runtime_event_outcome') not in {
+                            'success', 'commit_pending', 'cancelled', 'failed',
+                            'unhealthy', 'rejected', 'needs_attention'
+                        }):
+                    raise ValueError('invalid pending runtime event')
             delay = value.get('retry_after', 0)
             if not isinstance(delay, (int, float)) or not math.isfinite(delay):
                 raise ValueError('invalid retry timestamp')
             return value
-        except (ValueError, OSError):
+        except (ValueError, ValidationError, OSError):
             # Fail closed; never turn a corrupt journal into permission to rerun.
             return {'status': 'needs_attention', 'reason': 'checkpoint_unreadable',
                     'project_id': project_id, 'step_id': step_id}
@@ -108,6 +136,8 @@ class StepRecoveryStore:
         if record is None:
             return True
         if record.get('status') == 'claim_pending':
+            return record.get('retry_after', 0) <= time.time()
+        if record.get('status') == 'runtime_event_pending':
             return record.get('retry_after', 0) <= time.time()
         return (record.get('status') in {'summary_pending', 'commit_pending'}
                 and bool(record.get('session') or record.get('payload'))

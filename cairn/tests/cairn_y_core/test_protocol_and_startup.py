@@ -206,6 +206,119 @@ def test_conclude_step_retries_5xx_once_with_same_key() -> None:
     ]
 
 
+def test_runtime_event_retries_5xx_once_with_same_key_path_headers_and_body() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=2,
+        generation=3,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    payload = {
+        "execution_id": identity.execution_id,
+        "runtime_seq": 1,
+        "type": "runtime_terminal",
+        "event_seq": 9,
+        "cleanup_confirmed": False,
+    }
+
+    class Response:
+        headers = {"Content-Type": "application/json"}
+        text = ""
+
+        def __init__(self, status_code, data):
+            self.status_code = status_code
+            self.data = data
+
+        def json(self):
+            return self.data
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+            self.responses = iter([Response(503, {}), Response(200, payload)])
+
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            return next(self.responses)
+
+    client = CairnClient("http://server/")
+    session = Session()
+    client._local.session = session
+
+    result = client.record_runtime_event(
+        "proj_001",
+        identity,
+        1,
+        "runtime_terminal",
+        {"outcome": "settled", "exit_code": None, "reason": None},
+        "stable-runtime-key",
+    )
+
+    assert result.ok
+    assert len(session.calls) == 2
+    for method, url, call in session.calls:
+        assert method == "POST"
+        assert url == (
+            "http://server/projects/proj_001/executions/"
+            "00000000-0000-4000-8000-000000000001/events"
+        )
+        assert call["headers"] == identity.request_headers() | {
+            "Idempotency-Key": "stable-runtime-key"
+        }
+        assert call["json"] == {
+            "runtime_seq": 1,
+            "type": "runtime_terminal",
+            "payload": {"outcome": "settled", "exit_code": None, "reason": None},
+        }
+
+
+def test_runtime_event_malformed_success_retries_once_then_remains_uncertain() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=0,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class Response:
+        status_code = 200
+        headers = {"Content-Type": "application/json"}
+        text = "{}"
+
+        @staticmethod
+        def json():
+            return {"runtime_seq": 1}
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, *_args, **kwargs):
+            self.calls.append(kwargs)
+            return Response()
+
+    client = CairnClient("http://server/")
+    session = Session()
+    client._local.session = session
+
+    result = client.record_runtime_event(
+        "proj_001",
+        identity,
+        1,
+        "runtime_terminal",
+        {"outcome": "settled", "exit_code": None, "reason": None},
+        "stable-runtime-key",
+    )
+
+    assert result.status_code == 200
+    assert result.uncertain
+    assert not result.ok
+    assert len(session.calls) == 2
+    assert {call["headers"]["Idempotency-Key"] for call in session.calls} == {
+        "stable-runtime-key"
+    }
+
+
 def test_client_attaches_internal_service_token_to_each_thread_session() -> None:
     client = CairnClient("http://server/", internal_token="shared-token")
 

@@ -236,6 +236,10 @@ def test_commit_pending_restart_reuses_key_without_release_or_action_replay(
     assert record is not None and record["status"] == "commit_pending"
     assert record["commit_key"] == "durable-commit-key"
     assert record["payload"] == {"description": "durable result"}
+    assert record["runtime_seq"] == 1
+    assert record["post_event_status"] == "commit_pending"
+    assert len(client.runtime_events) == 1
+    assert client.runtime_events[0][3] == "runtime_terminal"
     assert client.released == []
 
     record["retry_after"] = 0
@@ -255,7 +259,10 @@ def test_commit_pending_restart_reuses_key_without_release_or_action_replay(
     assert process_calls == 1
     assert commit_keys == ["durable-commit-key", "durable-commit-key"]
     assert client.released == []
-    assert store.load(project.project.id, step.id)["status"] == "done"
+    assert len(client.runtime_events) == 1
+    final_record = store.load(project.project.id, step.id)
+    assert final_record["status"] == "done"
+    assert final_record["runtime_seq"] == 1
 
 
 def test_decide_complete_treats_inactive_project_as_success(monkeypatch) -> None:

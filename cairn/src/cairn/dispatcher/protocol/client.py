@@ -14,7 +14,14 @@ import requests
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 
-from cairn.server.models import ConcludeResponse, ProjectDetail, ProjectSummary, Settings
+from cairn.server.models import (
+    ConcludeResponse,
+    ProjectDetail,
+    ProjectSummary,
+    RuntimeLifecycleEventRequest,
+    RuntimeLifecycleEventResponse,
+    Settings,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -88,6 +95,7 @@ class CairnClient:
             else os.environ.get("CAIRN_INTERNAL_TOKEN")
         )
         self._summary_adapter = TypeAdapter(list[ProjectSummary])
+        self._runtime_event_adapter = TypeAdapter(RuntimeLifecycleEventRequest)
         self._local = threading.local()
         self._sessions: dict[int, requests.Session] = {}
         self._sessions_lock = threading.Lock()
@@ -245,6 +253,46 @@ class CairnClient:
             if result.ok:
                 try:
                     ConcludeResponse.model_validate(result.data)
+                except ValueError:
+                    result.uncertain = True
+            return result
+
+        result = request()
+        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+            result = request()
+        return result
+
+    def record_runtime_event(
+        self,
+        project_id: str,
+        identity: ExecuteIdentity,
+        runtime_seq: int,
+        type: str,
+        payload: dict[str, Any],
+        idempotency_key: str,
+    ) -> ApiResult:
+        body = self._runtime_event_adapter.validate_python(
+            {"runtime_seq": runtime_seq, "type": type, "payload": payload},
+            strict=True,
+        ).model_dump(mode="json")
+        headers = identity.request_headers()
+        headers["Idempotency-Key"] = idempotency_key
+        path = f"/projects/{project_id}/executions/{identity.execution_id}/events"
+
+        def request() -> ApiResult:
+            result = self._request_json("POST", path, json=body, headers=headers)
+            if result.ok:
+                try:
+                    response = RuntimeLifecycleEventResponse.model_validate(
+                        result.data, strict=True,
+                    )
+                    if (
+                        response.execution_id != identity.execution_id
+                        or response.runtime_seq != runtime_seq
+                        or response.type != type
+                    ):
+                        raise ValueError("runtime event response does not match request")
+                    result.data = response.model_dump(mode="json")
                 except ValueError:
                     result.uncertain = True
             return result

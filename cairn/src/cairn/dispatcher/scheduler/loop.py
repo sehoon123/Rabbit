@@ -238,6 +238,12 @@ class DispatcherLoop:
             self._log_changed("dispatch/global", logging.INFO,
                               "跳过调度 max_workers 已满 运行任务=%s", len(self.futures))
             return
+        store = getattr(self, "step_recovery", None)
+        if store is not None:
+            for summary in self._ordered_projects(summaries):
+                if self._try_dispatch_runtime_event(summary):
+                    if len(self.futures) >= self.config.runtime.max_workers:
+                        return
         active = [summary for summary in summaries if summary.status == "active"]
         if not active:
             self._log_changed("dispatch/global", logging.INFO, "跳过调度 没有活跃项目")
@@ -280,6 +286,24 @@ class DispatcherLoop:
         self.project_cursor += 1
         return [by_id[project_id] for project_id in ordered_ids]
 
+    def _try_dispatch_runtime_event(self, summary: ProjectSummary) -> bool:
+        if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
+            return False
+        project = self.client.get_project(summary.id)
+        running_step_ids = self._project_running_execute_steps(summary.id)
+        store = self.step_recovery
+        pending_steps = [
+            step for step in project.steps
+            if step.id not in running_step_ids
+            and (record := store.for_step(project, step)) is not None
+            and record.get("status") == "runtime_event_pending"
+            and store.eligible(record)
+        ]
+        if not pending_steps:
+            return False
+        pending_steps.sort(key=lambda step: (-step.priority, step.created_at))
+        return self._dispatch_execute(project, "", pending_steps[0])
+
     def _try_dispatch_project(self, summary: ProjectSummary) -> bool:
         skip_scope = f"project:{summary.id}:skip"
         container_name = self.container_manager.container_name(summary.id)
@@ -299,13 +323,25 @@ class DispatcherLoop:
                 step for step in project.steps
                 if step.id not in running_step_ids
                 and (record := store.for_step(project, step)) is not None
-                and record.get("status") in {"summary_pending", "commit_pending"}
+                and record.get("status") in {
+                    "runtime_event_pending", "summary_pending", "commit_pending"
+                }
                 and store.eligible(record)
             ]
             if recovery_steps:
-                recovery_steps.sort(key=lambda s: (-s.priority, s.created_at))
-                export_yaml = self.client.export_project(summary.id)
-                return self._dispatch_execute(project, export_yaml, recovery_steps[0])
+                recovery_steps.sort(key=lambda s: (
+                    store.for_step(project, s).get("status") != "runtime_event_pending",
+                    -s.priority,
+                    s.created_at,
+                ))
+                recovery_step = recovery_steps[0]
+                recovery_record = store.for_step(project, recovery_step)
+                export_yaml = (
+                    recovery_record.get("graph_yaml", "")
+                    if recovery_record.get("status") == "runtime_event_pending"
+                    else self.client.export_project(summary.id)
+                )
+                return self._dispatch_execute(project, export_yaml, recovery_step)
 
         # Initial project → Decide
         if self._is_initial_project(project):
@@ -481,7 +517,9 @@ class DispatcherLoop:
             LOG.error("步骤恢复需要检查：原工人配置已改变 项目=%s 步骤=%s", project.project.id, step.id)
             return False
 
-        if record and record.get("status") in {"summary_pending", "commit_pending"}:
+        if record and record.get("status") in {
+            "runtime_event_pending", "summary_pending", "commit_pending"
+        }:
             lease_expires_at = record.get("lease_expires_at")
             release_key = record.get("release_key")
             if not isinstance(lease_expires_at, str) or not lease_expires_at or not release_key:
@@ -535,6 +573,10 @@ class DispatcherLoop:
                 "submission_key": uuid.uuid4().hex,
                 "release_key": uuid.uuid4().hex,
                 "commit_key": (record or {}).get("commit_key", uuid.uuid4().hex),
+                "runtime_seq": (record or {}).get("runtime_seq", 0),
+                "runtime_terminal_key": (record or {}).get(
+                    "runtime_terminal_key", uuid.uuid4().hex
+                ),
                 "claim_attempts": 0,
                 "session": (record or {}).get("session"),
                 "graph_yaml": (record or {}).get("graph_yaml", export_yaml),

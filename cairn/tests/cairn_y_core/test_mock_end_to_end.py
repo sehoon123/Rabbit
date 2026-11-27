@@ -112,6 +112,21 @@ class InProcessClient:
 
     conclude = conclude_step
 
+    def record_runtime_event(
+        self,
+        project_id: str,
+        identity: ExecuteIdentity,
+        runtime_seq: int,
+        type: str,
+        payload: dict[str, Any],
+        idempotency_key: str,
+    ) -> ApiResult:
+        return self._post(
+            f"/projects/{project_id}/executions/{identity.execution_id}/events",
+            {"runtime_seq": runtime_seq, "type": type, "payload": payload},
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
+        )
+
     def create_step(self, project_id: str, from_ids: list[str], description: str, creator: str,
                     goal_id=None, priority=0) -> ApiResult:
         body: dict = {"from": from_ids, "description": description, "creator": creator, "worker": None}
@@ -484,6 +499,21 @@ def test_mock_scheduler_runs_decide_execute_decide_complete_chain(http_client: T
 
     assert project.project.status == "completed"
     assert [g.status for g in project.goals] == ["completed"]
+    with db.get_conn() as conn:
+        runtime_terminal_count = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'runtime_terminal'",
+            (project_id,),
+        ).fetchone()[0]
+        cleanup_event_count = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'cleanup_confirmed'",
+            (project_id,),
+        ).fetchone()[0]
+        cleanup_confirmed_count = conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id = ? AND cleanup_confirmed = 1",
+            (project_id,),
+        ).fetchone()[0]
+    assert runtime_terminal_count == 1
+    assert cleanup_event_count == cleanup_confirmed_count == 0
 
 
 def test_config_rejects_missing_decide_activity_worker() -> None:
@@ -771,6 +801,8 @@ def test_definitive_claim_rejection_quarantines_step_without_starving_next_step(
             "submission_key": "permanent-rejection-claim",
             "release_key": "permanent-rejection-release",
             "commit_key": "permanent-rejection-commit",
+            "runtime_seq": 0,
+            "runtime_terminal_key": "permanent-rejection-runtime-terminal",
             "claim_attempts": 0,
             "summary_attempts": 0,
             "commit_attempts": 0,
@@ -837,6 +869,81 @@ def test_executor_submit_failure_exact_releases_and_quarantines_execution(
     assert tuple(step) == (2, None, None, 1)
 
 
+def test_scheduler_prioritizes_concluded_step_runtime_event_without_new_claim(
+    http_client: TestClient, tmp_path,
+) -> None:
+    client = InProcessClient(http_client)
+    project_id, step_id = _seed_open_execute_step(client, http_client)
+    claim = client.claim_step(project_id, step_id, "mock-worker", "event-claim")
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    assert client.conclude_step(
+        project_id,
+        step_id,
+        "mock-worker",
+        "domain committed",
+        identity,
+        "event-conclude",
+    ).ok
+    loop = _prepare_execute_loop(client, tmp_path / "recovery")
+    project = client.get_project(project_id)
+    step = next(item for item in project.steps if item.id == step_id)
+    loop.step_recovery.save(
+        {
+            "project_id": project_id,
+            "step_id": step_id,
+            "status": "runtime_event_pending",
+            "instance": [project.project.created_at, step.created_at],
+            "execution_id": identity.execution_id,
+            "project_epoch": identity.project_epoch,
+            "generation": identity.generation,
+            "lease_expires_at": identity.lease_expires_at,
+            "worker": "mock-worker",
+            "worker_identity": worker_identity(loop.config.workers[0]),
+            "commit_key": "event-commit-key",
+            "release_key": "event-release-key",
+            "runtime_seq": 0,
+            "runtime_terminal_key": "event-runtime-terminal-key",
+            "runtime_event": {
+                "runtime_seq": 1,
+                "type": "runtime_terminal",
+                "payload": {
+                    "outcome": "settled",
+                    "exit_code": None,
+                    "reason": None,
+                },
+            },
+            "post_event_status": "done",
+            "runtime_event_outcome": "success",
+            "summary_attempts": 0,
+            "commit_attempts": 1,
+            "created_at": 1.0,
+            "retry_after": 0,
+        }
+    )
+    assert http_client.put(
+        f"/projects/{project_id}/status", json={"status": "stopped"}
+    ).status_code == 200
+    summaries = client.list_projects()
+    assert summaries[0].status == "stopped"
+
+    loop._dispatch_available(summaries)
+
+    assert len(loop.executor.calls) == 1
+    args, kwargs = loop.executor.calls[0]
+    assert args[6].id == step_id
+    assert args[8] == identity
+    assert kwargs["recovery_store"] is loop.step_recovery
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id = ? AND step_id = ?",
+            (project_id, step_id),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'cleanup_confirmed'",
+            (project_id,),
+        ).fetchone()[0] == 0
+
+
 def test_scheduler_commit_recovery_submits_stored_identity_without_replacement_claim(
     http_client: TestClient, tmp_path,
 ) -> None:
@@ -856,6 +963,8 @@ def test_scheduler_commit_recovery_submits_stored_identity_without_replacement_c
             "project_epoch": 0,
             "generation": 7,
             "commit_key": "old-commit-key",
+            "runtime_seq": 0,
+            "runtime_terminal_key": "old-runtime-terminal-key",
             "release_key": "old-release-key",
             "lease_expires_at": "2099-01-01T00:00:00Z",
             "worker": "mock-worker",
@@ -915,6 +1024,8 @@ def test_task_commit_recovery_mismatch_never_releases_current_execution(
             "project_epoch": 0,
             "generation": 8,
             "commit_key": "old-commit-key",
+            "runtime_seq": 0,
+            "runtime_terminal_key": "old-runtime-terminal-key",
             "release_key": "old-release-key",
             "lease_expires_at": "2099-01-01T00:00:00Z",
             "worker": "mock-worker",
