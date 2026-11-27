@@ -8,7 +8,7 @@ R0 branch: `dot/r0-v02` at `3a8cd27`
 
 Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
 
-Current automation priority: review the implemented S1/PR-03 Unit B prerequisite for retained planning-writer P/E and relevant-event eligibility, then implement atomic PlanDelta separately. Unit A is implemented without schema or Dispatcher changes; all GPT-6.2 review findings, including historical status/release-lease binding, are fixed and locally verified, while final acceptance remains pending. S0 remains WIP and does not establish a performance gain.
+Current automation priority: implement S1/PR-03 Unit B atomic PlanDelta and consumed-K on the accepted retained planning-writer P/E and relevant-event prerequisite. Unit A is implemented without schema or Dispatcher changes; all GPT-6.2 review findings are fixed and locally verified, while final acceptance remains pending. S0 remains WIP and does not establish a performance gain.
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -29,7 +29,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | Automation / S0 | `implemented; WIP; review_findings_fixed` | caller-first architecture와 test-only offline scripted accepted/rejected oracle sample | final review pending; performance gain을 주장하지 않음 |
 | R0 / PR-01 | `complete` | source pin, 환경·lock hash, B0/B1/B2 baseline, frontend build, synthetic Finding projection fixture | Windows와 live gate는 R2/R3/R5에서 수행 |
 | R1 / PR-02 | `in_progress` | versioned additive migration, schema checksum, explicit migration, legacy 격리, receipts/events/artifacts storage, RFC 8785 hash, Project 생성 receipt, Hint K/event/receipt, bounded Project status receipt/CAS | 나머지 operator mutation receipt/revision, Artifact API |
-| R1 / PR-03 | `in_progress; Unit A review_findings_fixed; prerequisite_implemented_review_pending` | internal-host Decision claim/snapshot/heartbeat/release, deterministic immutable RFC 8785 ProjectDetail bytes/hash, receipt/event replay validation, completion revocation, execution identity fence, retained planning-writer P/E와 relevant-event summary policy | Unit A/prerequisite independent review; Unit B atomic PlanDelta/consumed-K; Unit C Dispatcher 전환 |
+| R1 / PR-03 | `in_progress; Unit A review_findings_fixed; prerequisite_accepted` | internal-host Decision claim/snapshot/heartbeat/release, deterministic immutable RFC 8785 ProjectDetail bytes/hash, receipt/event replay validation, completion revocation, execution identity fence, retained planning-writer P/E와 accepted relevant-event summary policy | Unit A final acceptance; Unit B atomic PlanDelta/consumed-K; Unit C Dispatcher 전환 |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
 | R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; receipt-backed stop/resume project-epoch CAS; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 worker-independent event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
 | R2 / PR-06 | `in_progress` | POSIX LocalProcess의 communicate 단일 signalling/reap owner, 비동기 cancel/kill request, clean EOF 관측, bounded TERM→KILL, container exec/stream 보수적 관측; Execute control outcome의 `runtime_terminal` 제출 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, `cleanup_confirmed` producer |
@@ -43,7 +43,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 - deterministic/completion: shared projection은 Facts를 origin-first/id 순서로, Goals/Steps/Findings/Hints를 기존 primary sort 뒤 unique ID로 정렬하고 source ordering을 SQL로 고정한다. Final Goal과 compatibility completion은 같은 transaction에서 active automated Decision을 `project_completed`로 terminalize하고 exact display generation/worker만 지운다. Snapshot/heartbeat/release identity header는 signed SQLite 범위로 제한한다.
 - compatibility/storage: `/decide/*`와 `/reason/*`는 유지하되 automated active Decision과 overlap하지 않는다. Existing execution/event/receipt schema와 partial index를 재사용하고 migration checksum은 변경하지 않았다. Export/YAML, PlanDelta, Dispatcher, live Fact, SDK, target, cleanup은 변경하지 않았다.
 - 검증: Unit A decision regression `30 passed`; decision/server/goals/status/migration/mock focused `111 passed`; execution/status compatibility focused `70 passed`; network-denied full `556 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile과 `git diff --check` pass. GPT-6.2 review findings는 수정했고 final acceptance는 `pending`이다.
-- Unit B prerequisite: retained planning writer의 P/E revision과 Decision lifecycle own-event를 제외하는 relevant-event eligibility를 구현했고 GPT-6.2 finding을 수정했으며 rereview는 pending이다. Raw E inequality는 input-only E acknowledgement와 함께 self-trigger loop를 만들므로 금지한다.
+- Unit B prerequisite: retained planning writer의 P/E revision과 Decision lifecycle own-event를 제외하는 relevant-event eligibility를 구현했고 GPT-6.2 Sol rereview에서 `accepted`됐다. Raw E inequality는 input-only E acknowledgement와 함께 self-trigger loop를 만들므로 금지한다.
 
 ### S1/PR-03 planning revision / relevant-event prerequisite
 
@@ -51,7 +51,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 - authority/events: route boundary의 authenticated actor가 event authority다. Request의 `creator`/`worker`는 기존 표시/완료 필드로만 유지한다. Event payload는 action, primary IDs, sorted changed fields와 variable ID의 exact count/첫 32개 sorted sample만 포함하며 자유 서술문이나 credential은 포함하지 않는다. Command relation은 요청된 source 전체를 저장한다. Compatibility completion도 canonical `goal.completed`, intent alias도 canonical `step.created`를 쓴다. Completion이 active Decision을 terminalize하면 `decision.cancelled`와 planning event는 서로 다른 E entry이고 P는 planning command 때문에 한 번만 증가한다.
 - relevant policy: Server allowlist는 정확히 `step.finished`, `decision.released`, `decision.expired`, `decision.continue_required`다. `decision.claimed/applied/incomplete/cancelled`, planning CRUD, heartbeat/runtime telemetry와 replay는 제외한다. Project list는 event PK `(project_id,event_seq)` 범위의 `EXISTS`로 acknowledged E보다 새 allowlisted event가 있는지 계산하고 current K/P/E, acknowledged K/E, generation과 `decision_event_pending`을 additive default field로 반환하며 acknowledged P field는 없다.
 - compatibility/storage: 기존 route path/body/response와 Execute conclude의 authoritative one K/P/E `step.finished` behavior를 유지했다. DDL, schema version/checksum, table/index, Dispatcher, PlanDelta, Fact API, SDK, migration/security는 변경하지 않았다.
-- verification: dedicated planning/relevant-event `28 passed`; GPT-6.2 recheck planning/server/automation focused `91 passed`; network-denied full `584 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`. Changed Python compile과 `git diff --check`는 pass했다. Relevant-event query plan은 existing events PK index `(project_id,event_seq)`를 사용한다. Independent rereview는 pending이고 performance 향상을 주장하지 않는다.
+- verification: dedicated planning/relevant-event `28 passed`; GPT-6.2 recheck planning/server/automation focused `91 passed`; network-denied full `584 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`. Changed Python compile과 `git diff --check`는 pass했다. Relevant-event query plan은 existing events PK index `(project_id,event_seq)`를 사용한다. GPT-6.2 Sol rereview `accepted`; performance 향상을 주장하지 않는다.
 
 ## 완료된 개발 단위
 
@@ -116,7 +116,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 다음 작업 순서
 
-1. 구현된 planning-writer P/E와 relevant-event prerequisite를 독립 review한다. Unit A review findings는 보정했지만 final accepted release를 주장하지 않는다.
+1. Accepted planning-writer P/E와 relevant-event prerequisite 위에 Unit B atomic PlanDelta, consumed-K/E acknowledgement와 typed incomplete/no-op 결과를 구현한다. Unit A review findings는 보정했지만 final accepted release를 주장하지 않는다.
 2. Review 뒤 atomic `PlanDelta`, consumed-K와 lost-notification recovery를 별도 단위로 구현한다. 현재 CLI/full graph를 유지하고 raw E inequality를 eligibility로 사용하지 않는다.
 3. 그 다음 Unit C에서만 Dispatcher를 atomic path로 전환한다.
 4. S2에서 SDK보다 먼저 controlled managed-CLI live Fact와 terminal Fact reference-or-create invariant를 구현한다. 이후 resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
@@ -154,7 +154,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 ## 실행하지 않은 검증
 
 - `not_run`: S1/PR-03 Unit A 마지막 historical status/release-lease binding 보정 뒤 final acceptance review; findings fixed 상태는 accepted release가 아님
-- `not_run`: Unit B/C atomic PlanDelta, consumed-K와 Dispatcher 전환; retained planning-writer P/E와 relevant-event eligibility prerequisite는 implemented/review pending
+- `not_run`: Unit B/C atomic PlanDelta, consumed-K와 Dispatcher 전환; retained planning-writer P/E와 relevant-event eligibility prerequisite는 implemented/accepted
 - `not_run`: Unit A actual provider/network/target, live Fact, SDK, cleanup/migration 변경과 performance comparison; 성능 향상을 주장하지 않음
 - `not_run`: automation architecture/S0 final acceptance review; findings는 수정·로컬 검증했지만 accepted release를 주장하지 않음
 - `not_run`: S0의 실제 model/provider/network/target 실행, CTF solve-rate, 반복 분포, production latency/performance 비교; mock 두 sample로 성능 향상을 주장하지 않음
