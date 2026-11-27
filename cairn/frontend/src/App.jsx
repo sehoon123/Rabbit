@@ -55,6 +55,7 @@ import {
   X,
 } from "lucide-react";
 import { apiRequest, downloadFromApi } from "./api";
+import { prepareProjectSubmission, projectIdFromCreation } from "./projectSubmission";
 import { buildFactGraph, fitFactGraph } from "./graphModel";
 import NotificationBell from "./components/notifications/NotificationBell";
 import {
@@ -1904,10 +1905,7 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
       goal: form.goal,
       hints: parseHintLines(form.hints, HUMAN_WORKER),
     };
-    const signature = JSON.stringify(body);
-    if (pendingSubmission.current?.signature !== signature) {
-      pendingSubmission.current = { signature, key: crypto.randomUUID() };
-    }
+    pendingSubmission.current = prepareProjectSubmission(pendingSubmission.current, body);
     setSaving(true);
     try {
       const detail = await runAction("项目已创建", () =>
@@ -1917,8 +1915,9 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
           headers: { "Idempotency-Key": pendingSubmission.current.key },
         }),
       );
+      const projectId = projectIdFromCreation(detail);
       pendingSubmission.current = null;
-      onCreated(detail.project.id);
+      onCreated(projectId);
     } finally {
       setSaving(false);
     }

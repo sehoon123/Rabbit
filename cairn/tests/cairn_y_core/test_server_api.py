@@ -136,6 +136,42 @@ def test_project_creation_rejects_key_reuse_with_different_body(client: TestClie
         assert conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 1
 
 
+def test_deleted_project_keeps_creation_key_tombstone(
+    client: TestClient, tmp_path
+) -> None:
+    key = {"Idempotency-Key": "project-create-delete-tombstone"}
+    payload = {"title": "deleted", "origin": "start", "goal": "finish"}
+    created = client.post("/projects", headers=key, json=payload)
+    project_id = created.json()["project"]["id"]
+
+    context_path = tmp_path / "context" / "projects" / f"{project_id}.project-context.yaml"
+    assert context_path.exists()
+    deleted = client.delete(f"/projects/{project_id}")
+    context_path.unlink()
+    replay = client.post("/projects", headers=key, json=payload)
+    conflict = client.post(
+        "/projects",
+        headers=key,
+        json={"title": "different", "origin": "start", "goal": "finish"},
+    )
+
+    assert created.status_code == replay.status_code == 201
+    assert deleted.status_code == 204
+    assert replay.json() == created.json()
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert conflict.status_code == 409
+    assert not context_path.exists()
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0
+        assert conn.execute("SELECT value FROM counters WHERE name = 'project'").fetchone()[0] == 1
+        receipt = conn.execute(
+            "SELECT project_id, response_body_json FROM receipts WHERE submission_key = ?",
+            (key["Idempotency-Key"],),
+        ).fetchone()
+    assert receipt["project_id"] is None
+    assert project_id in receipt["response_body_json"]
+
+
 def test_project_creation_rolls_back_domain_rows_when_receipt_fails(
     client: TestClient, monkeypatch, tmp_path
 ) -> None:

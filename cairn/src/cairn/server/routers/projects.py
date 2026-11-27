@@ -139,6 +139,9 @@ def create_project(
             result = ProjectDetail.model_validate(receipt.response_body)
             metadata = receipt.response_meta
             replayed = True
+            project_exists = conn.execute(
+                "SELECT 1 FROM projects WHERE id = ?", (result.project.id,)
+            ).fetchone() is not None
         else:
             pid = next_project_id(conn)
             now = utcnow()
@@ -203,6 +206,7 @@ def create_project(
                 "planning_revision": 0,
                 "event_seq": 0,
             }
+            project_exists = True
             record_receipt(
                 conn,
                 scope_key="project-create",
@@ -219,7 +223,8 @@ def create_project(
                 created_at=now,
             )
 
-    ensure_project_context_file(result.project.id, body.origin, body.goal)
+    if project_exists:
+        ensure_project_context_file(result.project.id, body.origin, body.goal)
     response.headers["X-Rabbit-Knowledge-Revision"] = str(metadata["knowledge_revision"])
     response.headers["X-Rabbit-Planning-Revision"] = str(metadata["planning_revision"])
     response.headers["X-Rabbit-Event-Seq"] = str(metadata["event_seq"])
@@ -255,6 +260,11 @@ def get_project(project_id: str):
 def delete_project(project_id: str):
     with get_conn() as conn:
         check_project_mutable(conn, project_id)
+        conn.execute(
+            "UPDATE receipts SET project_id = NULL "
+            "WHERE scope_key = 'project-create' AND project_id = ?",
+            (project_id,),
+        )
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
 
 
