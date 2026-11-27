@@ -6,7 +6,10 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 import rfc8785
 
 from cairn.project_context_files import ensure_project_context_file
-from cairn.server.automation import expire_decision_executions
+from cairn.server.automation import (
+    expire_decision_executions,
+    terminalize_decisions_for_project_completion,
+)
 from cairn.server.commands import (
     IdempotencyConflict,
     canonical_request_hash,
@@ -669,10 +672,11 @@ def complete_project(project_id: str, body: CompleteRequest):
             )
 
         if check_all_top_goals_completed(conn, project_id):
+            terminalize_decisions_for_project_completion(
+                conn, project_id=project_id, actor_id=body.worker, now=now
+            )
             completed = conn.execute(
-                "UPDATE projects SET status = 'completed', project_epoch = project_epoch + 1, "
-                "decide_worker = NULL, decide_trigger = NULL, "
-                "decide_started_at = NULL, decide_last_heartbeat_at = NULL "
+                "UPDATE projects SET status = 'completed', project_epoch = project_epoch + 1 "
                 "WHERE id = ? AND status = 'active'",
                 (project_id,),
             )

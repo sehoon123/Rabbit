@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Response
 
+from cairn.server.automation import terminalize_decisions_for_project_completion
 from cairn.server.db import get_conn
 from cairn.server.models import (
     CompleteGoalRequest,
@@ -10,7 +11,6 @@ from cairn.server.models import (
 from cairn.server.services import (
     check_project_active,
     check_all_top_goals_completed,
-    clear_project_decide,
     goal_to_model,
     get_goal_or_404,
     next_goal_id,
@@ -136,6 +136,9 @@ def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
 
         # The project terminates only when every current completion condition is met.
         if check_all_top_goals_completed(conn, project_id):
+            terminalize_decisions_for_project_completion(
+                conn, project_id=project_id, actor_id=body.worker, now=now
+            )
             completed = conn.execute(
                 "UPDATE projects SET status = 'completed', project_epoch = project_epoch + 1 "
                 "WHERE id = ? AND status = 'active'",
@@ -143,7 +146,6 @@ def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
             )
             if completed.rowcount != 1:
                 raise HTTPException(409, "Project status changed concurrently")
-            clear_project_decide(conn, project_id)
             conn.execute(
                 "UPDATE steps SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",
                 (project_id,),

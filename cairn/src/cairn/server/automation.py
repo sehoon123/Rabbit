@@ -9,10 +9,12 @@ import uuid
 from typing import Any
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 import rfc8785
 
 from cairn.server.commands import (
     IdempotencyConflict,
+    StoredReceipt,
     canonical_json_bytes,
     canonical_request_hash,
     load_receipt,
@@ -227,25 +229,102 @@ def expire_decision_executions(
     return expired_count
 
 
-def _validate_claim_receipt(
+def _invalid_receipt(command: str) -> HTTPException:
+    return HTTPException(409, f"Decision {command} receipt is invalid")
+
+
+def _parse_timestamp(value: Any, command: str) -> datetime:
+    if not isinstance(value, str):
+        raise _invalid_receipt(command)
+    try:
+        parsed = datetime.strptime(value, _TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise _invalid_receipt(command) from exc
+    if parsed.strftime(_TIMESTAMP_FORMAT) != value:
+        raise _invalid_receipt(command)
+    return parsed
+
+
+def _claim_event(
+    conn: sqlite3.Connection, row: sqlite3.Row, command: str
+) -> tuple[sqlite3.Row, dict[str, Any]]:
+    events = conn.execute(
+        "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
+        "AND type = 'decision.claimed' ORDER BY event_seq",
+        (row["project_id"], row["execution_id"]),
+    ).fetchall()
+    if len(events) != 1:
+        raise _invalid_receipt(command)
+    event = events[0]
+    try:
+        payload = json.loads(event["payload_json"])
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise _invalid_receipt(command) from exc
+    if not isinstance(payload, dict):
+        raise _invalid_receipt(command)
+    try:
+        expected = {
+            "worker": row["worker"],
+            "input_knowledge_revision": int(row["input_knowledge_revision"]),
+            "input_planning_revision": int(row["input_planning_revision"]),
+            "input_event_seq": int(row["input_event_seq"]),
+            "snapshot_sha256": row["input_snapshot_sha256"],
+        }
+    except (TypeError, ValueError) as exc:
+        raise _invalid_receipt(command) from exc
+    if any(payload.get(key) != value for key, value in expected.items()):
+        raise _invalid_receipt(command)
+    if event["event_seq"] != row["input_event_seq"] or event["actor_id"] != row["owner_actor"]:
+        raise _invalid_receipt(command)
+    for key in ("trigger", "request_hash", "submission_key_sha256", "lease_expires_at"):
+        if not isinstance(payload.get(key), str):
+            raise _invalid_receipt(command)
+    return event, payload
+
+
+def _validate_decision_replay(
     conn: sqlite3.Connection,
     *,
+    receipt: StoredReceipt,
+    command: str,
     project_id: str,
     actor_id: str,
-    execution_id: str | None,
-    metadata: dict[str, Any],
-) -> sqlite3.Row:
-    if execution_id is None:
-        raise HTTPException(409, "Decision claim receipt has no execution identity")
+    submission_key: str,
+    request_hash: str,
+    path: str,
+    worker: str,
+    execution_id: str | None = None,
+    claim_trigger: str | None = None,
+) -> tuple[ProjectMeta, dict[str, Any]]:
+    expected_execution_id = execution_id or receipt.execution_id
+    if (
+        receipt.scope_key != f"project:{project_id}"
+        or receipt.project_id != project_id
+        or receipt.actor_id != actor_id
+        or receipt.submission_key != submission_key
+        or receipt.request_hash != request_hash
+        or receipt.method != "POST"
+        or receipt.path != path
+        or receipt.status_code != 200
+        or receipt.execution_id != expected_execution_id
+        or expected_execution_id is None
+        or not isinstance(receipt.response_meta, dict)
+    ):
+        raise _invalid_receipt(command)
     row = conn.execute(
         "SELECT * FROM executions WHERE execution_id = ? AND project_id = ? "
         "AND kind = 'decide' AND owner_actor = ?",
-        (execution_id, project_id, actor_id),
+        (expected_execution_id, project_id, actor_id),
     ).fetchone()
-    if row is None:
-        raise HTTPException(409, "Decision claim receipt identity is invalid")
-    expected = _metadata_from_execution(row)
-    # Lease expiry is mutable after heartbeat; the claim receipt keeps its original lease.
+    if row is None or row["worker"] != worker:
+        raise _invalid_receipt(command)
+
+    event, claim_payload = _claim_event(conn, row, command)
+    metadata = receipt.response_meta
+    try:
+        immutable = _metadata_from_execution(row)
+    except (TypeError, ValueError) as exc:
+        raise _invalid_receipt(command) from exc
     for key in (
         "execution_id",
         "project_epoch",
@@ -255,11 +334,69 @@ def _validate_claim_receipt(
         "event_seq",
         "snapshot_sha256",
     ):
-        if metadata.get(key) != expected[key]:
-            raise HTTPException(409, "Decision claim receipt metadata is invalid")
-    if not isinstance(metadata.get("lease_expires_at"), str):
-        raise HTTPException(409, "Decision claim receipt metadata is invalid")
-    return row
+        if metadata.get(key) != immutable[key]:
+            raise _invalid_receipt(command)
+    created_at = _parse_timestamp(receipt.created_at, command)
+    lease_expires_at = _parse_timestamp(metadata.get("lease_expires_at"), command)
+    if lease_expires_at <= created_at:
+        raise _invalid_receipt(command)
+
+    try:
+        project = ProjectMeta.model_validate(receipt.response_body)
+    except ValidationError as exc:
+        raise _invalid_receipt(command) from exc
+    if project.id != project_id or project.project_epoch != int(row["project_epoch"]):
+        raise _invalid_receipt(command)
+
+    if command == "release":
+        if (
+            project.decide is not None
+            or row["status"] != "cancelled"
+            or row["reason"] != "dispatcher_release"
+        ):
+            raise _invalid_receipt(command)
+        released = conn.execute(
+            "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'decision.released' ORDER BY event_seq",
+            (project_id, expected_execution_id),
+        ).fetchall()
+        if (
+            len(released) != 1
+            or released[0]["actor_id"] != actor_id
+            or released[0]["created_at"] != receipt.created_at
+        ):
+            raise _invalid_receipt(command)
+        try:
+            release_payload = json.loads(released[0]["payload_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise _invalid_receipt(command) from exc
+        if release_payload != {"reason": "dispatcher_release"}:
+            raise _invalid_receipt(command)
+    else:
+        expected_decide = {
+            "worker": row["worker"],
+            "trigger": claim_payload["trigger"],
+            "started_at": event["created_at"],
+            "last_heartbeat_at": event["created_at"] if command == "claim" else receipt.created_at,
+        }
+        if project.decide is None or project.decide.model_dump(mode="json") != expected_decide:
+            raise _invalid_receipt(command)
+
+    if command == "claim":
+        expected_claim = {
+            "request_hash": request_hash,
+            "submission_key_sha256": hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+            "lease_expires_at": metadata["lease_expires_at"],
+            "trigger": claim_trigger,
+        }
+        if any(claim_payload.get(key) != value for key, value in expected_claim.items()):
+            raise _invalid_receipt(command)
+        if event["created_at"] != receipt.created_at:
+            raise _invalid_receipt(command)
+
+    validated_metadata = dict(immutable)
+    validated_metadata["lease_expires_at"] = metadata["lease_expires_at"]
+    return project, validated_metadata
 
 
 def claim_decision(
@@ -293,21 +430,22 @@ def claim_decision(
             )
         except IdempotencyConflict as exc:
             raise _idempotency_conflict(exc) from exc
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise _invalid_receipt("claim") from exc
         if receipt is not None:
-            if receipt.project_id != project_id:
-                raise HTTPException(409, "Decision claim receipt project is invalid")
-            _validate_claim_receipt(
+            project, metadata = _validate_decision_replay(
                 conn,
+                receipt=receipt,
+                command="claim",
                 project_id=project_id,
                 actor_id=actor_id,
-                execution_id=receipt.execution_id,
-                metadata=receipt.response_meta,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                path=path,
+                worker=body.worker,
+                claim_trigger=body.trigger,
             )
-            return DecisionCommandResult(
-                project=ProjectMeta.model_validate(receipt.response_body),
-                metadata=receipt.response_meta,
-                replayed=True,
-            )
+            return DecisionCommandResult(project=project, metadata=metadata, replayed=True)
 
         expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
@@ -362,6 +500,9 @@ def claim_decision(
             actor_id=actor_id,
             created_at=now,
             payload={
+                "request_hash": request_hash,
+                "submission_key_sha256": hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+                "lease_expires_at": lease_expires_at,
                 "worker": body.worker,
                 "trigger": body.trigger,
                 "input_knowledge_revision": int(project["knowledge_revision"]),
@@ -396,6 +537,51 @@ def claim_decision(
             created_at=now,
         )
         return DecisionCommandResult(project=result, metadata=metadata, replayed=False)
+
+
+def terminalize_decisions_for_project_completion(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    actor_id: str,
+    now: str,
+) -> None:
+    executions = conn.execute(
+        "SELECT * FROM executions WHERE project_id = ? AND kind = 'decide' "
+        "AND status IN ('claimed', 'running') ORDER BY rowid",
+        (project_id,),
+    ).fetchall()
+    if not executions:
+        conn.execute(
+            "UPDATE projects SET decide_worker = NULL, decide_trigger = NULL, "
+            "decide_started_at = NULL, decide_last_heartbeat_at = NULL WHERE id = ?",
+            (project_id,),
+        )
+        return
+    for execution in executions:
+        terminal = conn.execute(
+            "UPDATE executions SET status = 'cancelled', finished_at = ?, revoked_at = ?, "
+            "reason = 'project_completed' WHERE execution_id = ? AND project_id = ? "
+            "AND kind = 'decide' AND status IN ('claimed', 'running')",
+            (now, now, execution["execution_id"], project_id),
+        )
+        if terminal.rowcount != 1:
+            continue
+        conn.execute(
+            "UPDATE projects SET decide_worker = NULL, decide_trigger = NULL, "
+            "decide_started_at = NULL, decide_last_heartbeat_at = NULL "
+            "WHERE id = ? AND decide_generation = ? AND decide_worker = ?",
+            (project_id, execution["generation"], execution["worker"]),
+        )
+        _record_decision_event(
+            conn,
+            project_id=project_id,
+            event_type="decision.cancelled",
+            execution_id=execution["execution_id"],
+            actor_id=actor_id,
+            created_at=now,
+            payload={"reason": "project_completed"},
+        )
 
 
 def get_decision_snapshot(
@@ -490,14 +676,22 @@ def heartbeat_decision(
             )
         except IdempotencyConflict as exc:
             raise _idempotency_conflict(exc) from exc
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise _invalid_receipt("heartbeat") from exc
         if receipt is not None:
-            if receipt.execution_id != execution_id:
-                raise HTTPException(409, "Decision heartbeat receipt identity is invalid")
-            return DecisionCommandResult(
-                project=ProjectMeta.model_validate(receipt.response_body),
-                metadata=receipt.response_meta,
-                replayed=True,
+            project, metadata = _validate_decision_replay(
+                conn,
+                receipt=receipt,
+                command="heartbeat",
+                project_id=project_id,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                path=path,
+                execution_id=execution_id,
+                worker=body.worker,
             )
+            return DecisionCommandResult(project=project, metadata=metadata, replayed=True)
 
         now, lease_expires_at = _now_and_expiry(get_decide_timeout(conn))
         require_active_decision(
@@ -580,7 +774,7 @@ def release_decision(
     )
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        owned = require_owned_decision(
+        require_owned_decision(
             conn,
             project_id=project_id,
             execution_id=execution_id,
@@ -598,14 +792,22 @@ def release_decision(
             )
         except IdempotencyConflict as exc:
             raise _idempotency_conflict(exc) from exc
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise _invalid_receipt("release") from exc
         if receipt is not None:
-            if receipt.execution_id != execution_id or owned["status"] != "cancelled":
-                raise HTTPException(409, "Decision release receipt identity is invalid")
-            return DecisionCommandResult(
-                project=ProjectMeta.model_validate(receipt.response_body),
-                metadata=receipt.response_meta,
-                replayed=True,
+            project, metadata = _validate_decision_replay(
+                conn,
+                receipt=receipt,
+                command="release",
+                project_id=project_id,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                path=path,
+                execution_id=execution_id,
+                worker=body.worker,
             )
+            return DecisionCommandResult(project=project, metadata=metadata, replayed=True)
 
         now = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
         current = require_active_decision(

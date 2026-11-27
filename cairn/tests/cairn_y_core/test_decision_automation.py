@@ -419,23 +419,358 @@ def test_r1_migration_checksum_is_unchanged() -> None:
     )
 
 
-def test_openapi_declares_automation_identity_and_idempotency_headers() -> None:
+def test_openapi_declares_automation_identity_and_idempotency_headers(client) -> None:
     schema = app.openapi()["paths"]
     claim_parameters = schema["/projects/{project_id}/decisions/claim"]["post"]["parameters"]
     assert {item["name"] for item in claim_parameters} >= {"Idempotency-Key"}
 
+    project_id = _create_project(client, title="header-bounds")
+    claim = _claim(client, project_id)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
     for suffix, method in (("snapshot", "get"), ("heartbeat", "post"), ("release", "post")):
         operation = schema[
             f"/projects/{{project_id}}/decisions/{{execution_id}}/{suffix}"
         ][method]
-        headers = {
-            item["name"] for item in operation["parameters"] if item["in"] == "header"
+        parameters = {
+            item["name"]: item for item in operation["parameters"] if item["in"] == "header"
         }
         assert {
             "X-Rabbit-Execution-Id",
             "X-Rabbit-Project-Epoch",
             "X-Rabbit-Generation",
-        } <= headers
+        } <= set(parameters)
+        assert parameters["X-Rabbit-Project-Epoch"]["schema"]["maximum"] == 2**63 - 1
+        assert parameters["X-Rabbit-Generation"]["schema"]["maximum"] == 2**63 - 1
         if method == "post":
-            assert "Idempotency-Key" in headers
-        assert "X-Rabbit-Lease-Expires-At" not in headers
+            assert "Idempotency-Key" in parameters
+        assert "X-Rabbit-Lease-Expires-At" not in parameters
+
+        path = f"/projects/{project_id}/decisions/{execution_id}/{suffix}"
+        for header_name in ("X-Rabbit-Project-Epoch", "X-Rabbit-Generation"):
+            headers = _identity_headers(claim, key=f"bound-{suffix}-{header_name}") | {
+                header_name: str(2**63)
+            }
+            response = client.request(
+                method.upper(),
+                path,
+                headers=headers,
+                json={"worker": "planner"} if method == "post" else None,
+            )
+            assert response.status_code == 422
+
+
+def test_project_detail_snapshot_order_is_total_under_reversed_scans(client) -> None:
+    project_id = _create_project(client, title="canonical-order")
+    with db.get_conn() as conn:
+        created_at = conn.execute(
+            "SELECT created_at FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()[0]
+        conn.executemany(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES (?, ?, ?, 'observation', ?)",
+            [("f010", project_id, "ten", created_at), ("f002", project_id, "two", created_at)],
+        )
+        conn.executemany(
+            "INSERT INTO steps (id, project_id, description, priority, creator, created_at) "
+            "VALUES (?, ?, ?, 7, 'planner', ?)",
+            [("s010", project_id, "ten", created_at), ("s002", project_id, "two", created_at)],
+        )
+        conn.executemany(
+            "INSERT INTO step_sources (step_id, project_id, fact_id) VALUES (?, ?, ?)",
+            [("s002", project_id, "f010"), ("s002", project_id, "origin")],
+        )
+        conn.execute(
+            "INSERT INTO goals (id, project_id, description, status, priority, created_at) "
+            "VALUES ('g010', ?, 'tied', 'active', 0, ?)",
+            (project_id, created_at),
+        )
+        conn.executemany(
+            "INSERT INTO goal_sources (goal_id, project_id, fact_id) VALUES (?, ?, ?)",
+            [("g010", project_id, "f010"), ("g010", project_id, "origin")],
+        )
+        conn.executemany(
+            "INSERT INTO findings (id, project_id, title, description, created_at) "
+            "VALUES (?, ?, ?, 'same', ?)",
+            [("v010", project_id, "ten", created_at), ("v002", project_id, "two", created_at)],
+        )
+        conn.executemany(
+            "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'op', ?)",
+            [("h010", project_id, "ten", created_at), ("h002", project_id, "two", created_at)],
+        )
+        project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        conn.execute("PRAGMA reverse_unordered_selects = OFF")
+        forward, forward_hash, detail = automation.build_decision_snapshot(conn, project)
+        conn.execute("PRAGMA reverse_unordered_selects = ON")
+        reversed_bytes, reversed_hash, reversed_detail = automation.build_decision_snapshot(conn, project)
+
+    assert forward == reversed_bytes
+    assert forward_hash == reversed_hash == hashlib.sha256(forward).hexdigest()
+    assert detail == reversed_detail
+    assert [fact.id for fact in detail.facts] == ["origin", "f002", "f010"]
+    assert [step.id for step in detail.steps] == ["s002", "s010"]
+    assert [goal.id for goal in detail.goals] == ["g001", "g010"]
+    assert [finding.id for finding in detail.findings] == ["v002", "v010"]
+    assert [hint.id for hint in detail.hints] == ["h001", "h002", "h010"]
+    assert detail.steps[0].from_ == ["f010", "origin"]
+    assert detail.goals[1].from_ == ["f010", "origin"]
+
+    ordinary = client.get(f"/projects/{project_id}")
+    claim = _claim(client, project_id, "ordered-claim")
+    snapshot = _snapshot(client, project_id, claim)
+    assert ordinary.status_code == claim.status_code == snapshot.status_code == 200
+    assert snapshot.content == automation.canonical_json_bytes(ordinary.json())
+
+
+def test_claim_event_commits_request_key_lease_and_inputs_and_historical_lease(client, monkeypatch) -> None:
+    times = iter(
+        [
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:00:15Z"),
+            ("2026-01-01T00:00:05Z", "2026-01-01T00:00:20Z"),
+        ]
+    )
+    monkeypatch.setattr(automation, "_now_and_expiry", lambda _timeout: next(times))
+    project_id = _create_project(client, title="claim-commitment")
+    key = "secret-submission-key"
+    claim = _claim(client, project_id, key)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    heartbeat = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/heartbeat",
+        headers=_identity_headers(claim, key="later-heartbeat"),
+        json={"worker": "planner"},
+    )
+    replay = _claim(client, project_id, key)
+    assert heartbeat.status_code == replay.status_code == 200
+    assert heartbeat.headers["X-Rabbit-Lease-Expires-At"] == "2026-01-01T00:00:20Z"
+    assert replay.headers["X-Rabbit-Lease-Expires-At"] == "2026-01-01T00:00:15Z"
+
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT payload_json FROM events WHERE execution_id = ? AND type = 'decision.claimed'",
+            (execution_id,),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT request_hash FROM receipts WHERE submission_key = ?", (key,)
+        ).fetchone()
+    payload = json.loads(event["payload_json"])
+    assert payload == {
+        "request_hash": receipt["request_hash"],
+        "submission_key_sha256": hashlib.sha256(key.encode()).hexdigest(),
+        "lease_expires_at": "2026-01-01T00:00:15Z",
+        "worker": "planner",
+        "trigger": "graph_changed",
+        "input_knowledge_revision": 0,
+        "input_planning_revision": 0,
+        "input_event_seq": 1,
+        "snapshot_sha256": claim.headers["X-Rabbit-Snapshot-SHA256"],
+    }
+    assert key not in event["payload_json"]
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("method", "PUT"),
+        ("path", "/wrong"),
+        ("response_meta_json", json.dumps({
+            "execution_id": "00000000-0000-4000-8000-000000000001",
+            "project_epoch": 0,
+            "generation": 1,
+            "lease_expires_at": "2026-01-01T00:00:15Z",
+            "knowledge_revision": 0,
+            "planning_revision": 0,
+            "event_seq": 1,
+            "snapshot_sha256": "0" * 64,
+        })),
+        ("response_meta_json", "not-json"),
+    ],
+)
+def test_heartbeat_replay_rejects_corrupt_envelope_or_swapped_metadata(client, column, value) -> None:
+    project_id = _create_project(client, title=f"corrupt-{column}-{hashlib.sha256(str(value).encode()).hexdigest()[:8]}")
+    claim = _claim(client, project_id)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    path = f"/projects/{project_id}/decisions/{execution_id}/heartbeat"
+    headers = _identity_headers(claim, key="corrupt-heartbeat")
+    assert client.post(path, headers=headers, json={"worker": "planner"}).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            f"UPDATE receipts SET {column} = ? WHERE project_id = ? AND submission_key = 'corrupt-heartbeat'",
+            (value, project_id),
+        )
+    assert client.post(path, headers=headers, json={"worker": "planner"}).status_code == 409
+
+
+@pytest.mark.parametrize("corruption", ["id", "epoch", "display", "lease"])
+def test_claim_replay_rejects_corrupt_body_or_original_lease(client, corruption) -> None:
+    project_id = _create_project(client, title=f"claim-corrupt-{corruption}")
+    claim = _claim(client, project_id, "claim-corrupt")
+    with db.get_conn() as conn:
+        receipt = conn.execute(
+            "SELECT response_body_json, response_meta_json FROM receipts "
+            "WHERE project_id = ? AND submission_key = 'claim-corrupt'",
+            (project_id,),
+        ).fetchone()
+        body = json.loads(receipt["response_body_json"])
+        metadata = json.loads(receipt["response_meta_json"])
+        if corruption == "id":
+            body["id"] = "proj_other"
+        elif corruption == "epoch":
+            body["project_epoch"] = 99
+        elif corruption == "display":
+            body["decide"]["worker"] = "other"
+        else:
+            metadata["lease_expires_at"] = "not-a-timestamp"
+        conn.execute(
+            "UPDATE receipts SET response_body_json = ?, response_meta_json = ? "
+            "WHERE project_id = ? AND submission_key = 'claim-corrupt'",
+            (json.dumps(body), json.dumps(metadata), project_id),
+        )
+    assert _claim(client, project_id, "claim-corrupt").status_code == 409
+
+
+def test_claim_replay_rejects_receipt_rebinding_to_successor_execution(client) -> None:
+    project_id = _create_project(client, title="claim-rebinding")
+    first = _claim(client, project_id, "first-claim")
+    first_execution = first.headers["X-Rabbit-Execution-Id"]
+    assert client.post(
+        f"/projects/{project_id}/decisions/{first_execution}/release",
+        headers=_identity_headers(first, key="first-release"),
+        json={"worker": "planner"},
+    ).status_code == 200
+    second = _claim(client, project_id, "second-claim")
+    second_execution = second.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        second_receipt = conn.execute(
+            "SELECT response_body_json, response_meta_json FROM receipts "
+            "WHERE project_id = ? AND submission_key = 'second-claim'",
+            (project_id,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE receipts SET execution_id = ?, response_body_json = ?, response_meta_json = ? "
+            "WHERE project_id = ? AND submission_key = 'first-claim'",
+            (
+                second_execution,
+                second_receipt["response_body_json"],
+                second_receipt["response_meta_json"],
+                project_id,
+            ),
+        )
+    assert _claim(client, project_id, "first-claim").status_code == 409
+
+
+def test_release_replay_rejects_different_cancel_reason(client) -> None:
+    project_id = _create_project(client, title="release-corrupt-reason")
+    claim = _claim(client, project_id)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    path = f"/projects/{project_id}/decisions/{execution_id}/release"
+    headers = _identity_headers(claim, key="release-reason")
+    assert client.post(path, headers=headers, json={"worker": "planner"}).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET reason = 'project_stopped' WHERE execution_id = ?",
+            (execution_id,),
+        )
+    assert client.post(path, headers=headers, json={"worker": "planner"}).status_code == 409
+
+
+@pytest.mark.parametrize("completion_route", ["goal", "compatibility"])
+def test_completion_terminalizes_decision_and_allows_immediate_reclaim_after_reopen(
+    client, completion_route
+) -> None:
+    project_id = _create_project(client, title=f"complete-{completion_route}")
+    old_claim = _claim(client, project_id, "old-claim")
+    old_execution = old_claim.headers["X-Rabbit-Execution-Id"]
+    old_snapshot = _snapshot(client, project_id, old_claim).content
+    if completion_route == "goal":
+        goal_id = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+        completed = client.post(
+            f"/projects/{project_id}/goals/{goal_id}/complete",
+            json={"from": ["origin"], "description": "done", "worker": "planner"},
+        )
+    else:
+        completed = client.post(
+            f"/projects/{project_id}/complete",
+            json={"from": ["origin"], "description": "done", "worker": "planner"},
+        )
+    assert completed.status_code == 200, completed.text
+    reopened = client.post(
+        f"/projects/{project_id}/reopen",
+        json={"description": "more", "creator": "operator"},
+    )
+    assert reopened.status_code == 200, reopened.text
+    successor = _claim(client, project_id, "successor-claim")
+    assert successor.status_code == 200, successor.text
+    assert successor.headers["X-Rabbit-Execution-Id"] != old_execution
+
+    old_heartbeat = client.post(
+        f"/projects/{project_id}/decisions/{old_execution}/heartbeat",
+        headers=_identity_headers(old_claim, key="old-heartbeat"),
+        json={"worker": "planner"},
+    )
+    old_release = client.post(
+        f"/projects/{project_id}/decisions/{old_execution}/release",
+        headers=_identity_headers(old_claim, key="old-release"),
+        json={"worker": "planner"},
+    )
+    assert old_heartbeat.status_code == old_release.status_code == 409
+    assert _claim(client, project_id, "old-claim").status_code == 200
+    assert _snapshot(client, project_id, old_claim).content == old_snapshot
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status, reason FROM executions WHERE execution_id = ?", (old_execution,)
+        ).fetchone()
+        events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE execution_id = ? AND type = 'decision.cancelled' "
+            "AND payload_json = ?",
+            (old_execution, '{"reason":"project_completed"}'),
+        ).fetchone()[0]
+    assert tuple(execution) == ("cancelled", "project_completed")
+    assert events == 1
+
+
+def test_real_stop_stale_release_and_successor_claim_preserve_successor(client) -> None:
+    project_id = _create_project(client, title="stop-successor")
+    old_claim = _claim(client, project_id, "stop-old")
+    old_execution = old_claim.headers["X-Rabbit-Execution-Id"]
+    stopped = client.put(
+        f"/projects/{project_id}/status",
+        headers={"Idempotency-Key": "actual-stop", "X-Rabbit-Expected-Project-Epoch": "0"},
+        json={"status": "stopped"},
+    )
+    assert stopped.status_code == 200
+    cleanup = client.post(
+        f"/projects/{project_id}/executions/{old_execution}/events",
+        headers=_identity_headers(old_claim, key="observed-cleanup"),
+        json={
+            "runtime_seq": 1,
+            "type": "cleanup_confirmed",
+            "payload": {
+                "supervisor_id": "host-supervisor",
+                "processes_remaining": 0,
+                "reaped": True,
+                "pipes_drained": True,
+                "note": "observed stopped",
+            },
+        },
+    )
+    assert cleanup.status_code == 200, cleanup.text
+    resumed = client.put(
+        f"/projects/{project_id}/status",
+        headers={"Idempotency-Key": "actual-resume", "X-Rabbit-Expected-Project-Epoch": "1"},
+        json={"status": "active"},
+    )
+    assert resumed.status_code == 200, resumed.text
+    successor = _claim(client, project_id, "stop-successor")
+    assert successor.status_code == 200, successor.text
+    stale_release = client.post(
+        f"/projects/{project_id}/decisions/{old_execution}/release",
+        headers=_identity_headers(old_claim, key="stale-old-release"),
+        json={"worker": "planner"},
+    )
+    assert stale_release.status_code == 409
+    current = client.get(f"/projects/{project_id}").json()["project"]["decide"]
+    assert current["worker"] == "planner"
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?",
+            (successor.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()[0] == "claimed"

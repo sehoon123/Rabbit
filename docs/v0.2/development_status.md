@@ -8,7 +8,7 @@ R0 branch: `dot/r0-v02` at `3a8cd27`
 
 Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
 
-Current automation priority: independently review S1/PR-03 Unit A immutable Decision claim/snapshot/heartbeat/release. Unit A is implemented without schema or Dispatcher changes. Unit B/C are blocked on retained planning-writer P/E revision and approved relevant-event eligibility. S0 remains WIP and does not establish a performance gain.
+Current automation priority: re-review S1/PR-03 Unit A after fixing the GPT-6.2 findings. Unit A is implemented without schema or Dispatcher changes; deterministic projection, receipt/event replay validation, completion revocation, bounded identity headers, and successor fencing are covered. Unit B/C are blocked on retained planning-writer P/E revision and approved relevant-event eligibility. S0 remains WIP and does not establish a performance gain.
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -29,7 +29,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | Automation / S0 | `implemented; WIP; review_findings_fixed` | caller-first architecture와 test-only offline scripted accepted/rejected oracle sample | final review pending; performance gain을 주장하지 않음 |
 | R0 / PR-01 | `complete` | source pin, 환경·lock hash, B0/B1/B2 baseline, frontend build, synthetic Finding projection fixture | Windows와 live gate는 R2/R3/R5에서 수행 |
 | R1 / PR-02 | `in_progress` | versioned additive migration, schema checksum, explicit migration, legacy 격리, receipts/events/artifacts storage, RFC 8785 hash, Project 생성 receipt, Hint K/event/receipt, bounded Project status receipt/CAS | 나머지 operator mutation receipt/revision, Artifact API |
-| R1 / PR-03 | `in_progress; Unit A implemented; review_pending` | internal-host Decision claim/snapshot/heartbeat/release, immutable RFC 8785 ProjectDetail bytes/hash, receipt replay, execution identity fence, compatibility overlap 차단 | Unit B planning-writer P/E + relevant-event policy, atomic PlanDelta/consumed-K; Unit C Dispatcher 전환 |
+| R1 / PR-03 | `in_progress; Unit A review_findings_fixed; re-review_pending` | internal-host Decision claim/snapshot/heartbeat/release, deterministic immutable RFC 8785 ProjectDetail bytes/hash, receipt/event replay validation, completion revocation, execution identity fence, compatibility overlap 차단 | Unit A independent re-review; Unit B planning-writer P/E + relevant-event policy, atomic PlanDelta/consumed-K; Unit C Dispatcher 전환 |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
 | R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; receipt-backed stop/resume project-epoch CAS; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 worker-independent event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
 | R2 / PR-06 | `in_progress` | POSIX LocalProcess의 communicate 단일 signalling/reap owner, 비동기 cancel/kill request, clean EOF 관측, bounded TERM→KILL, container exec/stream 보수적 관측; Execute control outcome의 `runtime_terminal` 제출 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, `cleanup_confirmed` producer |
@@ -39,9 +39,10 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 
 - 구현: 새 `/decisions/claim`, execution snapshot GET, heartbeat와 release를 internal host 전용으로 등록했다. Claim은 한 `BEGIN IMMEDIATE`에서 receipt-first replay, elapsed automated Decision expiry, strict/active 및 overlap 검사, shared `build_project_detail`의 단일 projection, bounded RFC 8785 bytes/hash, Decide execution/generation/lease/display, `decision.claimed` event와 receipt를 commit한다.
 - revision ordering: snapshot graph는 display lease와 own event 이전에 만들어진다. Stored input K/P는 그 graph revision이고 input E는 atomically recorded `decision.claimed` event sequence다. Own event와 lease는 persisted bytes를 변경하지 않는다.
-- recovery/fence: claim replay는 terminal/current graph/status 변화 뒤에도 original body/metadata/identity를 반환한다. Snapshot은 owner/project/kind/epoch/generation을 검사하고 stored UTF-8 bytes만 반환한다. Heartbeat replay는 lease를 두 번 연장하지 않고 release/expiry는 exact generation display만 지운다.
+- recovery/fence: one replay validator가 receipt scope/project/actor/method/path/status/execution, ProjectMeta identity/display, immutable execution metadata와 historical lease syntax를 검사한다. Claim event는 request hash, submission-key SHA-256, original lease와 input K/P/E/snapshot을 commit하며 replay가 이를 검증한다. Heartbeat replay는 lease를 두 번 연장하지 않고 release replay는 exact release reason/event를 요구한다.
+- deterministic/completion: shared projection은 Facts를 origin-first/id 순서로, Goals/Steps/Findings/Hints를 기존 primary sort 뒤 unique ID로 정렬하고 source ordering을 SQL로 고정한다. Final Goal과 compatibility completion은 같은 transaction에서 active automated Decision을 `project_completed`로 terminalize하고 exact display generation/worker만 지운다. Snapshot/heartbeat/release identity header는 signed SQLite 범위로 제한한다.
 - compatibility/storage: `/decide/*`와 `/reason/*`는 유지하되 automated active Decision과 overlap하지 않는다. Existing execution/event/receipt schema와 partial index를 재사용하고 migration checksum은 변경하지 않았다. Export/YAML, PlanDelta, Dispatcher, live Fact, SDK, target, cleanup은 변경하지 않았다.
-- 검증: fake/in-process focused decision/server/migration/mock `78 passed`; execution/status compatibility `43 passed`; network-denied full `539 passed`와 보존된 parser/oracle known failure `1 failed`; changed Python compile과 `git diff --check` pass. Review는 `pending`이다.
+- 검증: Unit A decision regression `28 passed`; decision/server/goals/status/migration/mock focused `109 passed`; execution/status compatibility focused `70 passed`; network-denied full `554 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile과 `git diff --check` pass. GPT-6.2 findings는 수정했고 independent re-review는 `pending`이다.
 - blocker: Unit B 전에 retained planning writer의 P/E revision과 Decision lifecycle own-event를 제외하는 relevant-event eligibility를 승인해야 한다. Raw E inequality는 input-only E acknowledgement와 함께 self-trigger loop를 만든다.
 
 ## 완료된 개발 단위
@@ -107,7 +108,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 다음 작업 순서
 
-1. S1/PR-03 Unit A를 독립 리뷰한다. S0는 WIP false-solve/controller-timing regression일 뿐 CTF solve-rate/production latency baseline이나 accepted release가 아니다.
+1. GPT-6.2 finding을 수정한 S1/PR-03 Unit A를 독립 재리뷰한다. S0는 WIP false-solve/controller-timing regression일 뿐 CTF solve-rate/production latency baseline이나 accepted release가 아니다.
 2. Unit B 전에 retained planning writer의 P/E revision과 Decision 자체 lifecycle event를 제외하는 relevant-event eligibility를 승인한다. 그 전에는 Unit B/C를 시작하지 않는다.
 3. 승인 뒤 atomic `PlanDelta`, consumed-K와 lost-notification recovery를 구현한다. 현재 CLI/full graph를 유지한다.
 4. S2에서 SDK보다 먼저 controlled managed-CLI live Fact와 terminal Fact reference-or-create invariant를 구현한다. 이후 resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
@@ -115,9 +116,10 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
-- S1/PR-03 Unit A decision/server/migration/mock focused: `78 passed`, `0 failed`, `0 skipped`
-- S1/PR-03 Unit A execution/status compatibility focused: `43 passed`, `0 failed`, `0 skipped`
-- S1/PR-03 Unit A network-denied full: `539 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
+- S1/PR-03 Unit A decision regression: `28 passed`, `0 failed`, `0 skipped`
+- S1/PR-03 Unit A decision/server/goals/status/migration/mock focused: `109 passed`, `0 failed`, `0 skipped`
+- S1/PR-03 Unit A execution/status compatibility focused: `70 passed`, `0 failed`, `0 skipped`
+- S1/PR-03 Unit A network-denied full: `554 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
 - S1/PR-03 Unit A changed Python `py_compile`과 `git diff --check`: pass
 - S0 focused mock end-to-end including cutoff race, digest, isolation and both offline oracle cases: `22 passed`, `0 failed`, `0 skipped`
 - S0 compile/docs/diff checks: test module `py_compile` and `git diff --check` pass
@@ -138,7 +140,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 실행하지 않은 검증
 
-- `not_run`: S1/PR-03 Unit A independent acceptance review; 구현 상태는 review acceptance가 아님
+- `not_run`: GPT-6.2 finding 수정 후 S1/PR-03 Unit A independent re-review; findings fixed 상태는 review acceptance가 아님
 - `not_run`: Unit B/C atomic PlanDelta, consumed-K, retained planning-writer P/E, relevant-event eligibility와 Dispatcher 전환
 - `not_run`: Unit A actual provider/network/target, live Fact, SDK, cleanup/migration 변경과 performance comparison; 성능 향상을 주장하지 않음
 - `not_run`: automation architecture/S0 final acceptance review; findings는 수정·로컬 검증했지만 accepted release를 주장하지 않음

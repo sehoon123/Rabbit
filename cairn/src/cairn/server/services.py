@@ -156,7 +156,8 @@ def get_goal_or_404(
 
 def goal_to_model(conn: sqlite3.Connection, row: sqlite3.Row, project_id: str) -> Goal:
     sources = conn.execute(
-        "SELECT fact_id FROM goal_sources WHERE goal_id = ? AND project_id = ? ORDER BY rowid",
+        "SELECT fact_id FROM goal_sources WHERE goal_id = ? AND project_id = ? "
+        "ORDER BY rowid, fact_id",
         (row["id"], project_id),
     ).fetchall()
     return Goal(
@@ -175,7 +176,7 @@ def goal_to_model(conn: sqlite3.Connection, row: sqlite3.Row, project_id: str) -
 
 def build_goals(conn: sqlite3.Connection, project_id: str) -> list[Goal]:
     rows = conn.execute(
-        "SELECT * FROM goals WHERE project_id = ? ORDER BY priority, created_at",
+        "SELECT * FROM goals WHERE project_id = ? ORDER BY priority, created_at, id",
         (project_id,),
     ).fetchall()
     return [goal_to_model(conn, r, project_id) for r in rows]
@@ -197,7 +198,8 @@ check_all_top_goals_completed = check_all_goals_completed
 
 def step_to_model(conn: sqlite3.Connection, row: sqlite3.Row, project_id: str) -> Step:
     sources = conn.execute(
-        "SELECT fact_id FROM step_sources WHERE step_id = ? AND project_id = ? ORDER BY rowid",
+        "SELECT fact_id FROM step_sources WHERE step_id = ? AND project_id = ? "
+        "ORDER BY rowid, fact_id",
         (row["id"], project_id),
     ).fetchall()
     return Step(
@@ -218,7 +220,7 @@ def step_to_model(conn: sqlite3.Connection, row: sqlite3.Row, project_id: str) -
 
 def build_steps(conn: sqlite3.Connection, project_id: str) -> list[Step]:
     rows = conn.execute(
-        "SELECT * FROM steps WHERE project_id = ? ORDER BY priority DESC, created_at",
+        "SELECT * FROM steps WHERE project_id = ? ORDER BY priority DESC, created_at, id",
         (project_id,),
     ).fetchall()
     return [step_to_model(conn, r, project_id) for r in rows]
@@ -320,7 +322,7 @@ def parse_json_object(value: str | None) -> dict:
 
 def build_findings(conn: sqlite3.Connection, project_id: str) -> list[Finding]:
     rows = conn.execute(
-        "SELECT * FROM findings WHERE project_id = ? ORDER BY created_at",
+        "SELECT * FROM findings WHERE project_id = ? ORDER BY created_at, id",
         (project_id,),
     ).fetchall()
     return [finding_to_model(r) for r in rows]
@@ -383,10 +385,12 @@ def build_project_detail(
     """Build the canonical live graph projection without mutating lease state."""
     row = project_row if project_row is not None else get_project_or_404(conn, project_id)
     facts = conn.execute(
-        "SELECT * FROM facts WHERE project_id = ?", (project_id,)
+        "SELECT * FROM facts WHERE project_id = ? "
+        "ORDER BY CASE WHEN id = 'origin' THEN 0 ELSE 1 END, id",
+        (project_id,),
     ).fetchall()
     hints = conn.execute(
-        "SELECT * FROM hints WHERE project_id = ? ORDER BY created_at", (project_id,)
+        "SELECT * FROM hints WHERE project_id = ? ORDER BY created_at, id", (project_id,)
     ).fetchall()
     return ProjectDetail(
         project=project_meta_from_row(row),

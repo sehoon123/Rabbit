@@ -69,8 +69,8 @@ def snapshot(
     execution_id: UUID,
     request: Request,
     header_execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
-    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0)],
-    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1)],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**63 - 1)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**63 - 1)],
 ):
     stored = get_decision_snapshot(
         project_id=project_id,
@@ -110,8 +110,8 @@ def heartbeat(
         str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
     ],
     header_execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
-    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0)],
-    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1)],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**63 - 1)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**63 - 1)],
 ):
     execution = _require_matching_execution(execution_id, header_execution_id)
     result = heartbeat_decision(
@@ -141,8 +141,8 @@ def release(
         str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
     ],
     header_execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
-    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0)],
-    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1)],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**63 - 1)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**63 - 1)],
 ):
     execution = _require_matching_execution(execution_id, header_execution_id)
     result = release_decision(
