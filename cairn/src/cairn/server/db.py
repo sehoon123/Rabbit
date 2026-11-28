@@ -313,7 +313,8 @@ V3_MIGRATION_STATEMENTS = (
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE
             CHECK(typeof(project_id) = 'text' AND length(CAST(project_id AS BLOB)) BETWEEN 1 AND 256),
         scope_id TEXT NOT NULL
-            CHECK(typeof(scope_id) = 'text' AND length(CAST(scope_id AS BLOB)) = 36
+            CHECK(typeof(scope_id) = 'text' AND length(scope_id) = 36
+                  AND length(CAST(scope_id AS BLOB)) = 36
                   AND substr(scope_id, 1, 4) = 'ecs_'
                   AND substr(scope_id, 5) NOT GLOB '*[^0-9a-f]*'),
         generation INTEGER NOT NULL
@@ -343,7 +344,8 @@ V3_MIGRATION_STATEMENTS = (
         FOREIGN KEY(project_id, scope_id, generation)
             REFERENCES evidence_condition_versions(project_id, scope_id, generation),
         CHECK((scope_id IS NULL AND generation IS NULL) OR
-              (typeof(scope_id) = 'text' AND length(CAST(scope_id AS BLOB)) = 36
+              (typeof(scope_id) = 'text' AND length(scope_id) = 36
+               AND length(CAST(scope_id AS BLOB)) = 36
                AND substr(scope_id, 1, 4) = 'ecs_'
                AND substr(scope_id, 5) NOT GLOB '*[^0-9a-f]*'
                AND typeof(generation) = 'integer'
@@ -377,6 +379,7 @@ V3_MIGRATION_STATEMENTS = (
                       AND scope_id = NEW.scope_id
                       AND generation = NEW.generation - 1
                       AND scope_label = NEW.scope_label
+                      AND event_seq < NEW.event_seq
                 )
             ) THEN RAISE(ABORT, 'invalid evidence condition predecessor') END;
         END""",
@@ -393,7 +396,14 @@ V3_MIGRATION_STATEMENTS = (
                 (COALESCE((SELECT type FROM events
                            WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq), '')
                     = 'evidence.condition.bound'
-                 AND (NEW.scope_id IS NULL OR NEW.generation IS NULL))
+                 AND ((NEW.scope_id IS NULL OR NEW.generation IS NULL)
+                      OR NOT EXISTS (
+                          SELECT 1 FROM evidence_condition_versions
+                          WHERE project_id = NEW.project_id
+                            AND scope_id = NEW.scope_id
+                            AND generation = NEW.generation
+                            AND event_seq <= NEW.event_seq
+                      )))
                 OR
                 (COALESCE((SELECT type FROM events
                            WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq), '')
@@ -419,6 +429,32 @@ V3_MIGRATION_STATEMENTS = (
         BEFORE DELETE ON fact_condition_assertions
         WHEN EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
         BEGIN SELECT RAISE(ABORT, 'fact condition assertions are append-only'); END""",
+    """CREATE TRIGGER evidence_events_insert_guard
+        BEFORE INSERT ON events
+        WHEN EXISTS (
+            SELECT 1 FROM events
+            WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq
+              AND (type IN ('evidence.condition.bound',
+                            'evidence.condition.advanced',
+                            'evidence.condition.retracted')
+                   OR NEW.type IN ('evidence.condition.bound',
+                                   'evidence.condition.advanced',
+                                   'evidence.condition.retracted'))
+        )
+        BEGIN SELECT RAISE(ABORT, 'evidence events are immutable'); END""",
+    """CREATE TRIGGER evidence_events_update_guard
+        BEFORE UPDATE ON events
+        WHEN OLD.type IN ('evidence.condition.bound',
+                          'evidence.condition.advanced',
+                          'evidence.condition.retracted')
+        BEGIN SELECT RAISE(ABORT, 'evidence events are immutable'); END""",
+    """CREATE TRIGGER evidence_events_delete_guard
+        BEFORE DELETE ON events
+        WHEN OLD.type IN ('evidence.condition.bound',
+                          'evidence.condition.advanced',
+                          'evidence.condition.retracted')
+             AND EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+        BEGIN SELECT RAISE(ABORT, 'evidence events are append-only'); END""",
 )
 V3_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V3_MIGRATION_STATEMENTS).encode("utf-8")

@@ -58,22 +58,31 @@ def _conflict(code: str, message: str) -> HTTPException:
     return HTTPException(409, {"code": code, "message": message})
 
 
-def _load_event(conn: sqlite3.Connection, project_id: str, event_seq: int) -> tuple[sqlite3.Row, Any]:
-    row = conn.execute(
-        "SELECT project_id, event_seq, type, execution_id, actor_id, created_at, "
-        "typeof(payload_json) AS payload_type, CAST(payload_json AS BLOB) AS payload_bytes "
-        "FROM events WHERE project_id = ? AND event_seq = ?",
-        (project_id, event_seq),
-    ).fetchone()
-    if row is None:
-        raise HTTPException(404, "Evidence event not found")
-    if row["type"] not in _EVENT_TYPES.values():
-        raise HTTPException(404, "Evidence event not found")
+def _load_event(
+    conn: sqlite3.Connection,
+    project_id: str,
+    event_seq: int,
+    *,
+    replay: bool = False,
+) -> tuple[sqlite3.Row, Any]:
     try:
+        row = conn.execute(
+            "SELECT project_id, event_seq, type, execution_id, actor_id, created_at, "
+            "typeof(payload_json) AS payload_type, CAST(payload_json AS BLOB) AS payload_bytes "
+            "FROM events WHERE project_id = ? AND event_seq = ?",
+            (project_id, event_seq),
+        ).fetchone()
+        if row is None:
+            if replay:
+                raise _invalid_receipt()
+            raise HTTPException(404, "Evidence event not found")
+        if type(row["type"]) is not str or row["type"] not in _EVENT_TYPES.values():
+            if replay:
+                raise _invalid_receipt()
+            raise HTTPException(404, "Evidence event not found")
         if (
             type(row["project_id"]) is not str
             or type(row["event_seq"]) is not int
-            or type(row["type"]) is not str
             or row["execution_id"] is not None
             or type(row["actor_id"]) is not str
             or not row["actor_id"].startswith("user:")
@@ -91,7 +100,17 @@ def _load_event(conn: sqlite3.Connection, project_id: str, event_seq: int) -> tu
             or payload.event_seq != row["event_seq"]
         ):
             raise ValueError("evidence event type or sequence does not match its payload")
-    except (KeyError, TypeError, UnicodeError, ValueError, ValidationError) as exc:
+    except HTTPException:
+        raise
+    except (
+        KeyError,
+        RecursionError,
+        sqlite3.Error,
+        TypeError,
+        UnicodeError,
+        ValueError,
+        ValidationError,
+    ) as exc:
         raise _invalid_receipt() from exc
     return row, payload
 
@@ -129,7 +148,7 @@ def _version_row(
     *,
     project_id: str,
     condition_ref: ConditionRef,
-    before_event_seq: int,
+    maximum_event_seq: int,
 ) -> sqlite3.Row:
     row = conn.execute(
         "SELECT project_id, scope_id, generation, scope_label, event_seq "
@@ -137,9 +156,9 @@ def _version_row(
         "WHERE project_id = ? AND scope_id = ? AND generation = ?",
         (project_id, condition_ref.scope_id, condition_ref.generation),
     ).fetchone()
-    if row is None or row["event_seq"] >= before_event_seq:
+    if row is None or row["event_seq"] > maximum_event_seq:
         raise _invalid_receipt()
-    _, origin = _load_event(conn, project_id, row["event_seq"])
+    _, origin = _load_event(conn, project_id, row["event_seq"], replay=True)
     if condition_ref.generation == 1:
         if (
             not isinstance(origin, BindConditionEventPayload)
@@ -177,7 +196,7 @@ def _prior_assertion(
         return None, None
     if latest is None or latest["event_seq"] != expected_event_seq:
         raise _invalid_receipt()
-    _, origin = _load_event(conn, project_id, expected_event_seq)
+    _, origin = _load_event(conn, project_id, expected_event_seq, replay=True)
     if latest["scope_id"] is None and latest["generation"] is None:
         if not isinstance(origin, RetractConditionEventPayload) or origin.fact_id != fact_id:
             raise _invalid_receipt()
@@ -196,7 +215,7 @@ def _prior_assertion(
         conn,
         project_id=project_id,
         condition_ref=ref,
-        before_event_seq=before_event_seq,
+        maximum_event_seq=expected_event_seq,
     )
     return latest, ref
 
@@ -266,7 +285,7 @@ def _assert_replay_rows(
                 conn,
                 project_id=project_id,
                 condition_ref=result.condition_ref,
-                before_event_seq=result.event_seq,
+                maximum_event_seq=result.event_seq - 1,
             )
     elif isinstance(result, AdvanceConditionResult):
         expected_version = (
@@ -287,7 +306,7 @@ def _assert_replay_rows(
             conn,
             project_id=project_id,
             condition_ref=result.previous_ref,
-            before_event_seq=result.event_seq,
+            maximum_event_seq=result.event_seq - 1,
         )
         if predecessor["scope_label"] != payload.scope_label:
             raise _invalid_receipt()
@@ -342,7 +361,7 @@ def _validate_replay(
         metadata = _metadata(receipt.response_meta)
         if result.project_id != project_id or result.event_seq != metadata["event_seq"]:
             raise _invalid_receipt()
-        event, payload = _load_event(conn, project_id, result.event_seq)
+        event, payload = _load_event(conn, project_id, result.event_seq, replay=True)
         if (
             metadata
             != {
@@ -409,7 +428,7 @@ def _validate_replay(
         return result, metadata
     except HTTPException:
         raise
-    except (TypeError, ValueError, ValidationError) as exc:
+    except (RecursionError, TypeError, ValueError, ValidationError) as exc:
         raise _invalid_receipt() from exc
 
 
@@ -454,7 +473,13 @@ def command_evidence(
             )
         except IdempotencyConflict as exc:
             raise _conflict("IDEMPOTENCY_CONFLICT", str(exc)) from exc
-        except (TypeError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+        except (
+            RecursionError,
+            TypeError,
+            UnicodeError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as exc:
             raise _invalid_receipt() from exc
 
         if receipt is not None:

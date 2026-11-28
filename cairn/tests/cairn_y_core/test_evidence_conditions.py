@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import inspect
 import json
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI
@@ -176,13 +178,38 @@ def _counts_and_revisions(project="p1"):
     return revisions, counts
 
 
+def _resolve_openapi_ref(document: dict, reference: str) -> dict:
+    assert reference.startswith("#/")
+    value = document
+    for member in reference[2:].split("/"):
+        value = value[member]
+    return value
+
+
 def test_session_operator_only_and_no_body_actor_authority(evidence_api) -> None:
     operator, internal, anonymous = evidence_api
-    request_schema = operator.app.openapi()["paths"][
+    document = production_app.openapi()
+    request_schema = document["paths"][
         "/projects/{project_id}/evidence/commands"
     ]["post"]["requestBody"]["content"]["application/json"]["schema"]
     assert request_schema["discriminator"]["propertyName"] == "command"
     assert len(request_schema["oneOf"]) == 3
+    pending = [request_schema]
+    resolved: set[str] = set()
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            reference = value.get("$ref")
+            if reference is not None and reference not in resolved:
+                resolved.add(reference)
+                pending.append(_resolve_openapi_ref(document, reference))
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    for reference in request_schema["discriminator"]["mapping"].values():
+        assert _resolve_openapi_ref(document, reference)
+    assert any(reference.endswith("/ConditionRef") for reference in resolved)
+    assert not inspect.iscoroutinefunction(evidence_router.submit_evidence_command)
     assert _bind(anonymous).status_code == 401
     assert _bind(internal).status_code == 403
     forged = _bind(operator, key="forged")
@@ -351,20 +378,64 @@ def test_strict_types_bounds_ijson_and_one_of_rejected(evidence_api, body) -> No
     assert _counts_and_revisions() == ((0, 0, 0), (0, 0, 0, 0))
 
 
+_VALID_RAW_BIND = {
+    "command": "bind",
+    "expected_project_epoch": 0,
+    "reason": "operator recorded the observation condition",
+    "fact_id": "f1",
+    "expected_assertion_event_seq": None,
+    "new_scope_label": "configuration one",
+}
+_VALID_RAW_BIND_BYTES = json.dumps(_VALID_RAW_BIND, separators=(",", ":")).encode("utf-8")
+
+
 @pytest.mark.parametrize(
-    "raw_body",
+    ("case", "raw_body", "content_type"),
     [
-        b'{"command":"bind","expected_project_epoch":NaN,"reason":"x",'
-        b'"fact_id":"f1","expected_assertion_event_seq":null,"new_scope_label":"x"}',
-        b'{"command":"bind","expected_project_epoch":0,"reason":"\\ud800",'
-        b'"fact_id":"f1","expected_assertion_event_seq":null,"new_scope_label":"x"}',
-        b'{"command":"advance","expected_project_epoch":0,"reason":"x",'
-        b'"scope_id":"ecs_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
-        b'"expected_generation":Infinity}',
+        (
+            "duplicate",
+            b'{"command":"bind","command":"bind","expected_project_epoch":0,'
+            b'"reason":"x","fact_id":"f1","expected_assertion_event_seq":null,'
+            b'"new_scope_label":"x"}',
+            "application/json",
+        ),
+        ("malformed", b'{"command":"bind"', "application/json"),
+        ("invalid-utf8", b'{"command":"\xff"}', "application/json"),
+        (
+            "utf16-bom",
+            json.dumps(_VALID_RAW_BIND).encode("utf-16"),
+            "application/json",
+        ),
+        (
+            "utf32-bom",
+            json.dumps(_VALID_RAW_BIND).encode("utf-32"),
+            "application/json",
+        ),
+        ("deep", ("[" * 2000 + "0" + "]" * 2000).encode(), "application/json"),
+        (
+            "nan",
+            b'{"command":"bind","expected_project_epoch":NaN,"reason":"x",'
+            b'"fact_id":"f1","expected_assertion_event_seq":null,"new_scope_label":"x"}',
+            "application/json",
+        ),
+        (
+            "infinity",
+            b'{"command":"advance","expected_project_epoch":0,"reason":"x",'
+            b'"scope_id":"ecs_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
+            b'"expected_generation":Infinity}',
+            "application/json",
+        ),
+        (
+            "surrogate",
+            b'{"command":"bind","expected_project_epoch":0,"reason":"\\ud800",'
+            b'"fact_id":"f1","expected_assertion_event_seq":null,"new_scope_label":"x"}',
+            "application/json",
+        ),
+        ("wrong-media-type", _VALID_RAW_BIND_BYTES, "text/plain"),
     ],
 )
-def test_raw_nonfinite_and_surrogate_validation_is_generic_4xx_without_write(
-    evidence_api, raw_body
+def test_invalid_raw_bodies_are_generic_4xx_without_write(
+    evidence_api, case, raw_body, content_type
 ) -> None:
     operator, _, _ = evidence_api
     client = TestClient(
@@ -376,15 +447,62 @@ def test_raw_nonfinite_and_surrogate_validation_is_generic_4xx_without_write(
     try:
         response = client.post(
             "/projects/p1/evidence/commands",
-            headers={"Idempotency-Key": "invalid-raw", "Content-Type": "application/json"},
+            headers={
+                "Idempotency-Key": f"invalid-raw-{case}",
+                "Content-Type": content_type,
+            },
             content=raw_body,
         )
     finally:
         client.close()
     assert response.status_code == 422
     assert response.json() == {"detail": "Invalid evidence command"}
-    assert b"NaN" not in response.content and b"Infinity" not in response.content
+    assert response.content == b'{"detail":"Invalid evidence command"}'
     assert _counts_and_revisions() == ((0, 0, 0), (0, 0, 0, 0))
+
+
+def test_json_media_types_and_missing_content_type_match_typed_fastapi_semantics(
+    evidence_api,
+) -> None:
+    operator, _, _ = evidence_api
+    missing_type = operator.post(
+        "/projects/p1/evidence/commands",
+        headers={"Idempotency-Key": "missing-content-type"},
+        content=_VALID_RAW_BIND_BYTES,
+    )
+    assert missing_type.status_code == 422
+    assert missing_type.json() == {"detail": "Invalid evidence command"}
+    assert _counts_and_revisions() == ((0, 0, 0), (0, 0, 0, 0))
+
+    vendor_json = operator.post(
+        "/projects/p1/evidence/commands",
+        headers={
+            "Idempotency-Key": "vendor-json",
+            "Content-Type": "application/vnd.rabbit+json; charset=utf-8",
+        },
+        content=_VALID_RAW_BIND_BYTES,
+    )
+    assert vendor_json.status_code == 200, vendor_json.text
+    replay = _bind(operator, key="vendor-json")
+    assert replay.status_code == 200
+    assert replay.json() == vendor_json.json()
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+
+def test_evidence_transaction_runs_in_sync_endpoint_threadpool(
+    evidence_api, monkeypatch
+) -> None:
+    operator, _, _ = evidence_api
+    original = evidence_router.command_evidence
+    command_threads: list[str] = []
+
+    def recording_command(**kwargs):
+        command_threads.append(threading.current_thread().name)
+        return original(**kwargs)
+
+    monkeypatch.setattr(evidence_router, "command_evidence", recording_command)
+    assert _bind(operator, key="threadpool").status_code == 200
+    assert command_threads == ["AnyIO worker thread"]
 
 
 def test_project_revision_bound_rejects_before_any_evidence_write(evidence_api) -> None:
@@ -527,6 +645,33 @@ def test_advance_replay_rejects_corrupt_historical_predecessor(evidence_api) -> 
     assert replay.json()["detail"]["code"] == "INVALID_RECEIPT"
 
 
+def test_retract_replay_rejects_prior_bind_with_forward_version_reference(evidence_api) -> None:
+    operator, _, _ = evidence_api
+    first = _bind(operator, key="forward-replay-first")
+    ref = first.json()["condition_ref"]
+    retracted = _retract(operator, first.json()["event_seq"], key="forward-replay-retract")
+    assert retracted.status_code == 200
+    assert _bind(
+        operator,
+        fact="f2",
+        key="forward-replay-later",
+        label=None,
+        ref=ref,
+    ).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER evidence_condition_versions_immutable")
+        conn.execute(
+            "UPDATE evidence_condition_versions SET event_seq = 3 "
+            "WHERE project_id = 'p1' AND scope_id = ? AND generation = 1",
+            (ref["scope_id"],),
+        )
+    replay = _retract(
+        operator, first.json()["event_seq"], key="forward-replay-retract"
+    )
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_RECEIPT"
+
+
 def test_existing_bind_replay_rejects_missing_referenced_version(evidence_api) -> None:
     operator, _, _ = evidence_api
     first = _bind(operator, key="missing-version-first")
@@ -570,6 +715,7 @@ def test_corrupt_replay_fails_closed(evidence_api, corruption) -> None:
                 "WHERE submission_key = 'corrupt'"
             )
         elif corruption == "event":
+            conn.execute("DROP TRIGGER evidence_events_update_guard")
             conn.execute(
                 "UPDATE events SET payload_json = '{\"command\":\"bind\"}' "
                 "WHERE project_id = 'p1' AND event_seq = 1"
@@ -582,6 +728,71 @@ def test_corrupt_replay_fails_closed(evidence_api, corruption) -> None:
     response = _bind(operator, key="corrupt")
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "INVALID_RECEIPT"
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    ["missing", "unrelated", "wrong-kind", "native-actor", "native-payload", "deep-payload"],
+)
+def test_corrupt_stored_event_is_controlled_on_replay(evidence_api, corruption) -> None:
+    operator, _, _ = evidence_api
+    assert _bind(operator, key=f"stored-event-{corruption}").status_code == 200
+    if corruption == "missing":
+        assert db._db_path is not None
+        with sqlite3.connect(db._db_path) as conn:
+            conn.execute("DROP TRIGGER evidence_events_delete_guard")
+            conn.execute("DELETE FROM events WHERE project_id = 'p1' AND event_seq = 1")
+    else:
+        with db.get_conn() as conn:
+            conn.execute("DROP TRIGGER evidence_events_update_guard")
+            if corruption == "unrelated":
+                conn.execute(
+                    "UPDATE events SET type = 'fact.published' "
+                    "WHERE project_id = 'p1' AND event_seq = 1"
+                )
+            elif corruption == "wrong-kind":
+                conn.execute(
+                    "UPDATE events SET type = 'evidence.condition.advanced' "
+                    "WHERE project_id = 'p1' AND event_seq = 1"
+                )
+            elif corruption == "native-actor":
+                conn.execute(
+                    "UPDATE events SET actor_id = CAST(X'80' AS TEXT) "
+                    "WHERE project_id = 'p1' AND event_seq = 1"
+                )
+            elif corruption == "native-payload":
+                conn.execute(
+                    "UPDATE events SET payload_json = CAST(X'80' AS TEXT) "
+                    "WHERE project_id = 'p1' AND event_seq = 1"
+                )
+            else:
+                conn.execute(
+                    "UPDATE events SET payload_json = ? "
+                    "WHERE project_id = 'p1' AND event_seq = 1",
+                    ("[" * 2000 + "0" + "]" * 2000,),
+                )
+    corrupted_state = _counts_and_revisions()
+    replay = _bind(operator, key=f"stored-event-{corruption}")
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_RECEIPT"
+    assert _counts_and_revisions() == corrupted_state
+    if corruption in {"missing", "unrelated"}:
+        assert operator.get("/projects/p1/evidence/events/1").status_code == 404
+
+
+def test_deep_stored_receipt_is_controlled_on_replay(evidence_api) -> None:
+    operator, _, _ = evidence_api
+    assert _bind(operator, key="deep-receipt").status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE receipts SET response_body_json = ? WHERE submission_key = 'deep-receipt'",
+            ("[" * 2000 + "0" + "]" * 2000,),
+        )
+    corrupted_state = _counts_and_revisions()
+    replay = _bind(operator, key="deep-receipt")
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_RECEIPT"
+    assert _counts_and_revisions() == corrupted_state
 
 
 def test_event_row_and_receipt_failures_roll_back_everything(evidence_api, monkeypatch) -> None:

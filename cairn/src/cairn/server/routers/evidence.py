@@ -2,6 +2,9 @@ import json
 from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Path, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
 
 from cairn.server.commands import strict_json_loads
@@ -10,9 +13,52 @@ from cairn.server.evidence import command_evidence, read_evidence_event
 from cairn.server.models import EvidenceCommand, EvidenceCommandResult, EvidenceEvent
 from cairn.server.services import require_authenticated_actor
 
-router = APIRouter(tags=["evidence"])
 _COMMAND_ADAPTER = TypeAdapter(EvidenceCommand)
-_COMMAND_SCHEMA = _COMMAND_ADAPTER.json_schema()
+_INVALID_COMMAND = {"detail": "Invalid evidence command"}
+
+
+def _uses_json_body(request: Request) -> bool:
+    content_type = request.headers.get("content-type")
+    if content_type is None:
+        return True
+    media_type = content_type.partition(";")[0].strip().lower()
+    return media_type == "application/json" or (
+        media_type.startswith("application/") and media_type.endswith("+json")
+    )
+
+
+class _EvidenceValidationRoute(APIRoute):
+    """Validate raw JSON safely, then retain FastAPI's typed body/OpenAPI path."""
+
+    def get_route_handler(self):
+        route_handler = super().get_route_handler()
+
+        async def validated_route_handler(request: Request):
+            if request.method != "POST":
+                return await route_handler(request)
+            if _uses_json_body(request):
+                try:
+                    raw_text = (await request.body()).decode("utf-8")
+                    value = strict_json_loads(raw_text)
+                    _COMMAND_ADAPTER.validate_python(value, strict=True)
+                except (
+                    json.JSONDecodeError,
+                    RecursionError,
+                    TypeError,
+                    UnicodeError,
+                    ValueError,
+                    ValidationError,
+                ):
+                    return JSONResponse(status_code=422, content=_INVALID_COMMAND)
+            try:
+                return await route_handler(request)
+            except RequestValidationError:
+                return JSONResponse(status_code=422, content=_INVALID_COMMAND)
+
+        return validated_route_handler
+
+
+router = APIRouter(tags=["evidence"], route_class=_EvidenceValidationRoute)
 
 
 def _require_session_operator(request: Request) -> str:
@@ -29,15 +75,10 @@ def _require_session_operator(request: Request) -> str:
 @router.post(
     "/projects/{project_id}/evidence/commands",
     response_model=EvidenceCommandResult,
-    openapi_extra={
-        "requestBody": {
-            "required": True,
-            "content": {"application/json": {"schema": _COMMAND_SCHEMA}},
-        }
-    },
 )
-async def submit_evidence_command(
+def submit_evidence_command(
     project_id: str,
+    body: EvidenceCommand,
     request: Request,
     response: Response,
     submission_key: Annotated[
@@ -45,12 +86,6 @@ async def submit_evidence_command(
     ],
 ):
     actor_id = _require_session_operator(request)
-    try:
-        body = _COMMAND_ADAPTER.validate_python(
-            strict_json_loads(await request.body()), strict=True
-        )
-    except (json.JSONDecodeError, TypeError, UnicodeError, ValueError, ValidationError) as exc:
-        raise HTTPException(422, "Invalid evidence command") from exc
     result, metadata, replayed = command_evidence(
         project_id=project_id,
         command=body,

@@ -237,7 +237,7 @@ def test_fresh_migration_records_ordered_v1_v2_v3_and_reapply_is_noop(tmp_path, 
     )
     assert db.V3_SOURCE_ID == "rabbit:evidence-conditions:v3"
     assert db.V3_MIGRATION_CHECKSUM == (
-        "57334e45a926c169f0cbd5570c632cf5e648c3e0a9509119b69bf00b872c57af"
+        "4ff0a095f4d12367abc88e0b1886015147cc6a8442a42f932c44c5c7f6f716e6"
     )
     path = tmp_path / "v3.db"
     monkeypatch.setattr(db, "_db_path", None)
@@ -498,6 +498,8 @@ def test_v3_append_only_generation_event_guards_and_project_cascade(tmp_path, mo
     db.migrate(path)
     scope = "ecs_" + "a" * 32
     other_scope = "ecs_" + "b" * 32
+    forward_generation_scope = "ecs_" + "c" * 32
+    forward_assertion_scope = "ecs_" + "d" * 32
     with db.get_conn() as conn:
         conn.executemany(
             "INSERT INTO projects (id, title, created_at) VALUES (?, ?, '2026-01-01T00:00:00Z')",
@@ -518,12 +520,20 @@ def test_v3_append_only_generation_event_guards_and_project_cascade(tmp_path, mo
                 (5, "evidence.condition.bound"),
                 (6, "evidence.condition.retracted"),
                 (7, "evidence.condition.advanced"),
+                (8, "evidence.condition.advanced"),
+                (9, "test"),
+                (10, "evidence.condition.advanced"),
+                (11, "evidence.condition.bound"),
+                (12, "evidence.condition.bound"),
+                (13, "evidence.condition.bound"),
+                (14, "evidence.condition.bound"),
             ],
         )
-        conn.execute(
+        conn.executemany(
             "INSERT INTO events (project_id, event_seq, type, actor_id, created_at, payload_json) "
-            "VALUES ('p2', 1, 'evidence.condition.bound', 'user:test', "
-            "'2026-01-01T00:00:00Z', '{}')"
+            "VALUES ('p2', ?, 'evidence.condition.bound', 'user:test', "
+            "'2026-01-01T00:00:00Z', '{}')",
+            [(1,), (2,)],
         )
         conn.execute(
             "INSERT INTO evidence_condition_versions VALUES ('p1', ?, 1, 'label', 1)",
@@ -542,8 +552,8 @@ def test_v3_append_only_generation_event_guards_and_project_cascade(tmp_path, mo
         )
 
         invalid_version_rows = [
-            (other_scope, 2, "label", 2),  # generation 2 cannot be first
-            (other_scope, 1, "label", 2),  # generation 1 requires a bind event
+            (other_scope, 2, "label", 8),  # generation 2 cannot be first
+            (other_scope, 1, "label", 9),  # generation 1 requires a bound event
             (scope, 3, "changed", 7),  # exact predecessor label is required
         ]
         for candidate in invalid_version_rows:
@@ -564,6 +574,29 @@ def test_v3_append_only_generation_event_guards_and_project_cascade(tmp_path, mo
                     candidate,
                 )
 
+        conn.execute(
+            "INSERT INTO evidence_condition_versions VALUES ('p1', ?, 1, 'forward', 11)",
+            (forward_generation_scope,),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="predecessor"):
+            conn.execute(
+                "INSERT INTO evidence_condition_versions VALUES ('p1', ?, 2, 'forward', 10)",
+                (forward_generation_scope,),
+            )
+        conn.execute(
+            "INSERT INTO evidence_condition_versions VALUES ('p1', ?, 1, 'forward ref', 13)",
+            (forward_assertion_scope,),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="assertion event"):
+            conn.execute(
+                "INSERT INTO fact_condition_assertions VALUES ('p1', 'f1', 12, ?, 1)",
+                (forward_assertion_scope,),
+            )
+        conn.execute(
+            "INSERT INTO fact_condition_assertions VALUES ('p1', 'f1', 14, ?, 1)",
+            (scope,),
+        )
+
         for statement in (
             "UPDATE evidence_condition_versions SET scope_label = 'changed' WHERE project_id = 'p1'",
             "UPDATE fact_condition_assertions SET generation = NULL WHERE project_id = 'p1'",
@@ -575,20 +608,49 @@ def test_v3_append_only_generation_event_guards_and_project_cascade(tmp_path, mo
             with pytest.raises(sqlite3.IntegrityError):
                 conn.execute(statement)
 
-        embedded_nul = scope + "\x00x"
+        for statement in (
+            "UPDATE events SET payload_json = '{\"knowledge_revision\":2}' WHERE project_id = 'p1' AND event_seq = 1",
+            "UPDATE events SET payload_json = '{\"planning_revision\":2}' WHERE project_id = 'p1' AND event_seq = 1",
+            "UPDATE events SET payload_json = '{}' WHERE project_id = 'p1' AND event_seq = 1",
+            "UPDATE events SET type = 'test' WHERE project_id = 'p1' AND event_seq = 1",
+            "UPDATE events SET actor_id = 'user:other' WHERE project_id = 'p1' AND event_seq = 1",
+            "DELETE FROM events WHERE project_id = 'p1' AND event_seq = 1",
+            "REPLACE INTO events VALUES ('p1', 1, 'test', NULL, 'user:test', '2026-01-01T00:00:00Z', '{}')",
+            "REPLACE INTO events VALUES ('p1', 4, 'evidence.condition.bound', NULL, 'user:test', '2026-01-01T00:00:00Z', '{}')",
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="evidence event"):
+                conn.execute(statement)
+        conn.execute(
+            "UPDATE events SET actor_id = 'user:changed', payload_json = '{\"ok\":true}' "
+            "WHERE project_id = 'p1' AND event_seq = 4"
+        )
+        conn.execute(
+            "REPLACE INTO events VALUES ('p1', 4, 'test.replaced', NULL, 'user:changed', "
+            "'2026-01-01T00:00:00Z', '{\"ok\":true}')"
+        )
+
+        same_byte_nul = "ecs_" + "e" * 31 + "\x00"
+        assert len(same_byte_nul.encode("utf-8")) == 36
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO evidence_condition_versions VALUES ('p2', ?, 1, 'label', 1)",
-                (embedded_nul,),
+                (same_byte_nul,),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO fact_condition_assertions VALUES ('p2', 'f1', 2, ?, 1)",
+                (same_byte_nul,),
             )
 
         conn.execute("DELETE FROM projects WHERE id = 'p1'")
-        assert conn.execute(
-            "SELECT COUNT(*) FROM evidence_condition_versions WHERE project_id = 'p1'"
-        ).fetchone()[0] == 0
-        assert conn.execute(
-            "SELECT COUNT(*) FROM fact_condition_assertions WHERE project_id = 'p1'"
-        ).fetchone()[0] == 0
+        for table in (
+            "events",
+            "evidence_condition_versions",
+            "fact_condition_assertions",
+        ):
+            assert conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE project_id = 'p1'"
+            ).fetchone()[0] == 0
 
 
 def test_v3_text_storage_bounds_do_not_claim_native_utf8_validation(tmp_path, monkeypatch) -> None:
