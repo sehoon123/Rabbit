@@ -94,7 +94,9 @@ def _protocol(
 
     class Session(requests.Session):
         def send(self, request, **_kwargs):
-            response = server.get(request.url.removeprefix("http://in-process"))
+            response = server.get(
+                request.url.removeprefix("http://in-process"), headers=dict(request.headers),
+            )
             response.iter_content = lambda chunk_size: (
                 response.content[index:index + chunk_size]
                 for index in range(0, len(response.content), chunk_size)
