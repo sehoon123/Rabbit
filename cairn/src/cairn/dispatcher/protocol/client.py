@@ -291,7 +291,7 @@ class ExecuteIdentity:
 
 def validate_execute_command_headers(
     headers: Mapping[str, str], identity: ExecuteIdentity
-) -> tuple[int, int, int]:
+) -> tuple[tuple[int, int, int], ExecuteIdentity]:
     values = CaseInsensitiveDict(headers)
     returned = ExecuteIdentity.from_headers(values)
     try:
@@ -312,7 +312,7 @@ def validate_execute_command_headers(
         or replayed not in {"true", "false"}
     ):
         raise ValueError("response has malformed Execute command headers")
-    return revisions
+    return revisions, returned
 
 
 def validate_publish_fact_response(
@@ -331,10 +331,8 @@ def validate_publish_fact_response(
         or fact.producer_execution_id != identity.execution_id
         or fact.description != draft.description
         or fact.kind != draft.kind
-        or len(fact.source_fact_ids) != len(set(fact.source_fact_ids))
-        or set(fact.source_fact_ids) != set(draft.source_fact_ids)
-        or len(fact.artifact_ids) != len(set(fact.artifact_ids))
-        or set(fact.artifact_ids) != set(draft.artifact_ids)
+        or fact.source_fact_ids != sorted(draft.source_fact_ids)
+        or fact.artifact_ids != sorted(draft.artifact_ids)
         or fact.created_at is None
     ):
         raise ValueError("Fact response does not match publish request")
@@ -782,7 +780,11 @@ class CairnClient:
                     result.data = validate_publish_fact_response(
                         result.data, step_id=step_id, identity=identity, draft=draft,
                     )
-                    validate_execute_command_headers(result.headers, identity)
+                    _revisions, returned = validate_execute_command_headers(
+                        result.headers, identity,
+                    )
+                    if returned.lease_expires_at <= result.data.created_at:
+                        raise ValueError("publish lease does not extend past command time")
                 except ValueError:
                     result.uncertain = True
             return result
@@ -814,7 +816,11 @@ class CairnClient:
                     result.data = validate_finish_step_response(
                         result.data, step_id=step_id, finish=finish,
                     )
-                    validate_execute_command_headers(result.headers, identity)
+                    _revisions, returned = validate_execute_command_headers(
+                        result.headers, identity,
+                    )
+                    if returned.lease_expires_at <= result.data.concluded_at:
+                        raise ValueError("finish lease does not extend past command time")
                 except ValueError:
                     result.uncertain = True
             return result

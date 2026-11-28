@@ -350,7 +350,7 @@ def test_publish_transaction_rollback_and_corrupt_receipt_fail_closed(
     assert accepted.status_code == 200
     with db.get_conn() as conn:
         conn.execute(
-            "UPDATE receipts SET response_meta_json = json_set(response_meta_json, '$.event_seq', 999) "
+            "UPDATE receipts SET response_meta_json = json_set(response_meta_json, '$.event_seq', 9223372036854775808) "
             "WHERE project_id = ? AND submission_key = 'corrupt-publish'",
             (project_id,),
         )
@@ -873,6 +873,87 @@ def test_client_publish_retries_5xx_but_not_definitive_4xx(
         project_id, step_id, "rejected", "inference", ["origin"], [], identity, "4xx-key",
     )
     assert rejected.status_code == 409 and calls == 1
+
+
+def test_finish_replay_rejects_out_of_range_event_sequence(client: TestClient) -> None:
+    project_id = _project(client, "finish-event-overflow")
+    step_id, claim = _claim(client, project_id, "finish-event-overflow")
+    published = _publish(
+        client, project_id, step_id, claim, "overflow-publish", kind="inference", sources=["origin"],
+    )
+    assert published.status_code == 200
+    finish = client.post(
+        f"/projects/{project_id}/steps/{step_id}/finish",
+        headers=_headers(claim, "overflow-finish"),
+        json={"outcome_fact_id": published.json()["id"]},
+    )
+    assert finish.status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE receipts SET response_meta_json = json_set(response_meta_json, "
+            "'$.event_seq', 9223372036854775808) WHERE execution_id = ? "
+            "AND submission_key = 'overflow-finish'",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        )
+    replay = client.post(
+        f"/projects/{project_id}/steps/{step_id}/finish",
+        headers=_headers(claim, "overflow-finish"),
+        json={"outcome_fact_id": published.json()["id"]},
+    )
+    assert replay.status_code == 409
+
+
+def test_client_retries_noncanonical_relations_and_impossible_lease(
+    client: TestClient, monkeypatch,
+) -> None:
+    project_id = _project(client, "protocol-semantic")
+    step_id, claim = _claim(client, project_id, "protocol-semantic")
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES ('fseed', ?, 'seed', 'observation', ?)",
+            (project_id, utcnow()),
+        )
+    protocol = CairnClient("http://unused", internal_token="unused")
+    calls: list[str] = []
+
+    def request(_method, path, *, json, headers):
+        response = client.post(path, headers=headers, json=json)
+        calls.append(path)
+        data = response.json()
+        response_headers = dict(response.headers)
+        if path.endswith("/facts") and len(calls) == 1:
+            data["source_fact_ids"] = list(reversed(data["source_fact_ids"]))
+        elif path.endswith("/facts") and len(calls) == 3:
+            response_headers["X-Rabbit-Lease-Expires-At"] = data["created_at"]
+        elif path.endswith("/finish") and len(calls) == 5:
+            response_headers["X-Rabbit-Lease-Expires-At"] = data["concluded_at"]
+        return ApiResult(response.status_code, data, response.text, response_headers)
+
+    monkeypatch.setattr(protocol, "_request_json", request)
+    ordered = protocol.publish_fact(
+        project_id, step_id, "ordered", "inference", ["origin", "fseed"], [],
+        identity, "ordered-key",
+    )
+    assert ordered.ok and ordered.data.source_fact_ids == ["fseed", "origin"]
+    leased = protocol.publish_fact(
+        project_id, step_id, "leased", "inference", ["origin"], [],
+        identity, "leased-key",
+    )
+    assert leased.ok
+    finished = protocol.finish_step(
+        project_id, step_id, leased.data.id, identity, "lease-finish-key",
+    )
+    assert finished.ok
+    assert calls == [
+        f"/projects/{project_id}/steps/{step_id}/facts",
+        f"/projects/{project_id}/steps/{step_id}/facts",
+        f"/projects/{project_id}/steps/{step_id}/facts",
+        f"/projects/{project_id}/steps/{step_id}/facts",
+        f"/projects/{project_id}/steps/{step_id}/finish",
+        f"/projects/{project_id}/steps/{step_id}/finish",
+    ]
 
 
 def test_client_publish_and_finish_retry_same_key_and_validate(client: TestClient, monkeypatch) -> None:

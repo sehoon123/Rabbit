@@ -708,6 +708,7 @@ def _validate_publish_replay(
         or any(type(metadata.get(key)) is not int for key in (
             "project_epoch", "generation", "knowledge_revision", "planning_revision", "event_seq",
         ))
+        or not 1 <= metadata["event_seq"] <= 2**63 - 1
     ):
         raise invalid
     event = conn.execute(
@@ -977,6 +978,7 @@ def _validate_finish_replay(
         or any(type(metadata.get(key)) is not int for key in (
             "project_epoch", "generation", "knowledge_revision", "planning_revision", "event_seq",
         ))
+        or not 1 <= metadata["event_seq"] <= 2**63 - 1
     ):
         raise invalid
     event = conn.execute(
