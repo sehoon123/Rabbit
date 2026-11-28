@@ -32,6 +32,8 @@ from cairn.server.models import (
     ProjectSummary,
     PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
     PublishFactRequest,
+    ReconcileStepRequest,
+    ReconcileStepResponse,
     RegisterArtifactRequest,
     RuntimeLifecycleEventRequest,
     RuntimeLifecycleEventResponse,
@@ -342,6 +344,57 @@ def validate_execute_command_headers(
     return revisions, returned
 
 
+def validate_reconcile_step_response(
+    data: Any,
+    headers: Mapping[str, str],
+    *,
+    project_id: str,
+    step_id: str,
+    identity: ExecuteIdentity,
+    expected_project_epoch: int,
+) -> ReconcileStepResponse:
+    if not isinstance(data, dict) or set(data) != set(ReconcileStepResponse.model_fields):
+        raise ValueError("Reconciliation response fields are malformed")
+    result = ReconcileStepResponse.model_validate(data, strict=True)
+    values = CaseInsensitiveDict(headers)
+    try:
+        execution_id = values["X-Rabbit-Execution-Id"]
+        project_epoch = _parse_canonical_integer(values["X-Rabbit-Project-Epoch"])
+        generation = _parse_canonical_integer(values["X-Rabbit-Generation"])
+        knowledge_revision = _parse_canonical_integer(
+            values["X-Rabbit-Knowledge-Revision"]
+        )
+        planning_revision = _parse_canonical_integer(
+            values["X-Rabbit-Planning-Revision"]
+        )
+        event_seq = _parse_canonical_integer(values["X-Rabbit-Event-Seq"])
+        replayed = values["X-Rabbit-Receipt-Replayed"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Reconciliation response headers are malformed") from exc
+    integers = (
+        project_epoch,
+        generation,
+        knowledge_revision,
+        planning_revision,
+        event_seq,
+    )
+    if (
+        execution_id != identity.execution_id
+        or project_epoch != expected_project_epoch
+        or generation != identity.generation + 2
+        or any(value < 0 or value > _IJSON_MAX_INTEGER for value in integers)
+        or replayed not in {"true", "false"}
+        or result.project_id != project_id
+        or result.step_id != step_id
+        or result.execution_id != identity.execution_id
+        or result.disposition != "retry_safe"
+        or result.generation != generation
+        or result.event_seq != event_seq
+    ):
+        raise ValueError("Reconciliation response does not match request")
+    return result
+
+
 def validate_artifact_metadata_response(
     data: Any,
     *,
@@ -597,6 +650,7 @@ class CairnClient:
         self._artifact_adapter = TypeAdapter(RegisterArtifactRequest)
         self._publish_fact_adapter = TypeAdapter(PublishFactRequest)
         self._finish_step_adapter = TypeAdapter(FinishStepRequest)
+        self._reconcile_step_adapter = TypeAdapter(ReconcileStepRequest)
         self._local = threading.local()
         self._sessions: dict[int, requests.Session] = {}
         self._sessions_lock = threading.Lock()
@@ -1240,6 +1294,50 @@ class CairnClient:
             json={"worker": worker},
             headers=headers,
         )
+
+    def reconcile_step_retry_safe(
+        self,
+        project_id: str,
+        step_id: str,
+        identity: ExecuteIdentity,
+        *,
+        expected_project_epoch: int,
+        note: str,
+        idempotency_key: str,
+    ) -> ApiResult:
+        """Submit an explicit trusted retry-safe decision; schedulers never call this."""
+        if (
+            type(expected_project_epoch) is not int
+            or not 0 <= expected_project_epoch <= _IJSON_MAX_INTEGER
+        ):
+            raise ValueError("expected_project_epoch must be an I-JSON-safe integer")
+        request = self._reconcile_step_adapter.validate_python(
+            {"disposition": "retry_safe", "note": note}, strict=True
+        )
+        path = f"/projects/{project_id}/steps/{step_id}/reconcile"
+        headers = identity.request_headers() | {
+            "Idempotency-Key": idempotency_key,
+            "X-Rabbit-Expected-Project-Epoch": str(expected_project_epoch),
+        }
+        body = request.model_dump(mode="json")
+
+        def send() -> ApiResult:
+            result = self._request_json("POST", path, json=body, headers=headers)
+            if result.ok:
+                try:
+                    result.data = validate_reconcile_step_response(
+                        result.data,
+                        result.headers,
+                        project_id=project_id,
+                        step_id=step_id,
+                        identity=identity,
+                        expected_project_epoch=expected_project_epoch,
+                    )
+                except ValueError:
+                    result.uncertain = True
+            return result
+
+        return _retry_command(send(), send, 2)
 
     def publish_fact(
         self,

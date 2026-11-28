@@ -18,6 +18,7 @@ from cairn.server.executions import (
     finish_step_command,
     heartbeat_execute,
     publish_fact_command,
+    reconcile_step_retry_safe_command,
     release_execute,
     require_active_execute,
     require_current_claim_receipt,
@@ -31,6 +32,8 @@ from cairn.server.models import (
     FinishStepRequest,
     HeartbeatRequest,
     PublishFactRequest,
+    ReconcileStepRequest,
+    ReconcileStepResponse,
     Step,
     UpdateStepRequest,
 )
@@ -712,6 +715,66 @@ def _set_execute_command_headers(
     ):
         response.headers[header] = str(metadata[key])
     response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
+
+
+def _set_reconciliation_headers(
+    response: Response, metadata: dict[str, int | str], replayed: bool
+) -> None:
+    for header, key in (
+        ("X-Rabbit-Execution-Id", "execution_id"),
+        ("X-Rabbit-Project-Epoch", "project_epoch"),
+        ("X-Rabbit-Generation", "generation"),
+        ("X-Rabbit-Knowledge-Revision", "knowledge_revision"),
+        ("X-Rabbit-Planning-Revision", "planning_revision"),
+        ("X-Rabbit-Event-Seq", "event_seq"),
+    ):
+        response.headers[header] = str(metadata[key])
+    response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
+
+
+@router.post(
+    "/projects/{project_id}/steps/{step_id}/reconcile",
+    response_model=ReconcileStepResponse,
+)
+def reconcile_step_retry_safe(
+    project_id: str,
+    step_id: str,
+    body: ReconcileStepRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
+    project_epoch: Annotated[
+        int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**53 - 1)
+    ],
+    generation: Annotated[
+        int, Header(alias="X-Rabbit-Generation", ge=1, le=2**53 - 1)
+    ],
+    expected_project_epoch: Annotated[
+        int, Header(alias="X-Rabbit-Expected-Project-Epoch", ge=0, le=2**53 - 1)
+    ],
+):
+    actor_id = getattr(request.state, "actor_id", None)
+    if (
+        getattr(request.state, "auth_kind", None) != "internal"
+        or actor_id != "service:dispatcher"
+    ):
+        raise HTTPException(403, "Step reconciliation requires dispatcher host authority")
+    result = reconcile_step_retry_safe_command(
+        project_id=project_id,
+        step_id=step_id,
+        body=body,
+        actor_id=actor_id,
+        submission_key=submission_key,
+        execution_id=str(execution_id),
+        historical_project_epoch=project_epoch,
+        historical_generation=generation,
+        expected_project_epoch=expected_project_epoch,
+    )
+    _set_reconciliation_headers(response, result.metadata, result.replayed)
+    return result.value
 
 
 @router.post(

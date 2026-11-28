@@ -1,0 +1,566 @@
+from __future__ import annotations
+
+import hashlib
+import json
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.testclient import TestClient
+import pytest
+from pydantic import ValidationError
+
+from cairn.server import db
+from cairn.server.app import app
+from cairn.server.models import ReconcileStepRequest, ReconcileStepResponse
+from cairn.server.routers import steps
+from cairn.server.services import next_step_id, utcnow
+from conftest import configure_authenticated_test_client
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch) -> TestClient:
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(tmp_path / "cairn.db")
+    context_root = tmp_path / "context"
+    context_root.mkdir()
+    monkeypatch.setenv("CAIRN_PROJECT_CONTEXT_ROOT", str(context_root))
+    headers = configure_authenticated_test_client(monkeypatch)
+    with TestClient(app, headers=headers) as test_client:
+        yield test_client
+
+
+def _project(client: TestClient, key: str = "reconcile-project") -> str:
+    response = client.post(
+        "/projects",
+        headers={"Idempotency-Key": key},
+        json={"title": "reconciliation", "origin": "start", "goal": "finish"},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["project"]["id"]
+
+
+def _step(project_id: str) -> str:
+    with db.get_conn() as conn:
+        step_id = next_step_id(conn, project_id)
+        conn.execute(
+            "INSERT INTO steps (id, project_id, description, creator, created_at) "
+            "VALUES (?, ?, 'inspect', 'decider', ?)",
+            (step_id, project_id, utcnow()),
+        )
+        conn.execute(
+            "INSERT INTO step_sources (step_id, project_id, fact_id) "
+            "VALUES (?, ?, 'origin')",
+            (step_id, project_id),
+        )
+    return step_id
+
+
+def _claim(client: TestClient, project_id: str, step_id: str, key: str = "claim"):
+    response = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": key},
+        json={"worker": "executor"},
+    )
+    assert response.status_code == 200, response.text
+    return response
+
+
+def _status(client: TestClient, project_id: str, status: str, key: str, epoch: int):
+    return client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": key,
+            "X-Rabbit-Expected-Project-Epoch": str(epoch),
+        },
+        json={"status": status},
+    )
+
+
+def _identity(claim, key: str) -> dict[str, str]:
+    return {
+        "Idempotency-Key": key,
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Project-Epoch": claim.headers["X-Rabbit-Project-Epoch"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+
+
+def _cleanup(client: TestClient, project_id: str, claim, key: str = "cleanup"):
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    return client.post(
+        f"/projects/{project_id}/executions/{execution_id}/events",
+        headers=_identity(claim, key),
+        json={
+            "runtime_seq": 1,
+            "type": "cleanup_confirmed",
+            "payload": {
+                "supervisor_id": "trusted-supervisor",
+                "processes_remaining": 0,
+                "reaped": True,
+                "pipes_drained": True,
+                "note": "authoritative test evidence",
+            },
+        },
+    )
+
+
+def _reconcile_headers(claim, key: str, expected_epoch: int = 1) -> dict[str, str]:
+    return _identity(claim, key) | {
+        "X-Rabbit-Expected-Project-Epoch": str(expected_epoch),
+    }
+
+
+def _reconcile(
+    client: TestClient,
+    project_id: str,
+    step_id: str,
+    claim,
+    key: str = "reconcile",
+    *,
+    expected_epoch: int = 1,
+    note: str = "operator verified retry safety",
+):
+    return client.post(
+        f"/projects/{project_id}/steps/{step_id}/reconcile",
+        headers=_reconcile_headers(claim, key, expected_epoch),
+        json={"disposition": "retry_safe", "note": note},
+    )
+
+
+def _stopped_cancelled(client: TestClient, project_id: str, step_id: str):
+    claim = _claim(client, project_id, step_id)
+    stopped = _status(client, project_id, "stopped", "stop", 0)
+    assert stopped.status_code == 200, stopped.text
+    return claim
+
+
+def test_reconciliation_models_are_strict_exact_and_bounded() -> None:
+    request = ReconcileStepRequest.model_validate(
+        {"disposition": "retry_safe", "note": "verified"}, strict=True
+    )
+    assert request.note == "verified"
+    ReconcileStepResponse.model_validate(
+        {
+            "project_id": "proj_001",
+            "step_id": "s001",
+            "execution_id": "00000000-0000-4000-8000-000000000001",
+            "disposition": "retry_safe",
+            "generation": 3,
+            "event_seq": 4,
+        },
+        strict=True,
+    )
+    invalid = [
+        {"disposition": "retry_safe", "note": ""},
+        {"disposition": "retry_safe", "note": "x" * 4097},
+        {"disposition": "retry_safe", "note": 1},
+        {"disposition": True, "note": "verified"},
+        {"disposition": "retry_safe", "note": "verified", "extra": False},
+    ]
+    for body in invalid:
+        with pytest.raises(ValidationError):
+            ReconcileStepRequest.model_validate(body, strict=True)
+
+
+def test_retry_safe_reconciliation_is_e_only_and_replays_after_resume_and_claim(
+    client: TestClient,
+) -> None:
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    cleanup = _cleanup(client, project_id, claim)
+    assert cleanup.status_code == 200, cleanup.text
+
+    resume_key = "resume-after-reconcile"
+    assert _status(client, project_id, "active", resume_key, 1).status_code == 409
+    with db.get_conn() as conn:
+        before_project = tuple(
+            conn.execute(
+                "SELECT knowledge_revision, planning_revision, event_seq, project_epoch "
+                "FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+        )
+        before_execution = tuple(
+            conn.execute(
+                "SELECT status, cleanup_confirmed, finished_at, reason FROM executions "
+                "WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+        )
+        before_fact_count = conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+
+    note = "operator verified retry safety"
+    first = _reconcile(client, project_id, step_id, claim, note=note)
+    assert first.status_code == 200, first.text
+    assert first.json() == {
+        "project_id": project_id,
+        "step_id": step_id,
+        "execution_id": execution_id,
+        "disposition": "retry_safe",
+        "generation": 3,
+        "event_seq": before_project[2] + 1,
+    }
+    assert first.headers["X-Rabbit-Execution-Id"] == execution_id
+    assert first.headers["X-Rabbit-Project-Epoch"] == "1"
+    assert first.headers["X-Rabbit-Generation"] == "3"
+    assert first.headers["X-Rabbit-Receipt-Replayed"] == "false"
+
+    with db.get_conn() as conn:
+        after_project = tuple(
+            conn.execute(
+                "SELECT knowledge_revision, planning_revision, event_seq, project_epoch "
+                "FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+        )
+        step = tuple(
+            conn.execute(
+                "SELECT generation, reconciliation_required, to_fact_id, concluded_at, "
+                "worker, active_execution_id FROM steps WHERE project_id = ? AND id = ?",
+                (project_id, step_id),
+            ).fetchone()
+        )
+        execution = tuple(
+            conn.execute(
+                "SELECT status, cleanup_confirmed, finished_at, reason FROM executions "
+                "WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+        )
+        event = conn.execute(
+            "SELECT type, execution_id, actor_id, payload_json FROM events "
+            "WHERE project_id = ? AND event_seq = ?",
+            (project_id, first.json()["event_seq"]),
+        ).fetchone()
+        fact_count = conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+    assert after_project == (
+        before_project[0],
+        before_project[1],
+        before_project[2] + 1,
+        before_project[3],
+    )
+    assert step == (3, 0, None, None, None, None)
+    assert execution == before_execution
+    assert fact_count == before_fact_count
+    assert (event["type"], event["execution_id"], event["actor_id"]) == (
+        "step.reconciled",
+        execution_id,
+        "service:dispatcher",
+    )
+    payload = json.loads(event["payload_json"])
+    assert payload["disposition"] == "retry_safe"
+    assert payload["generation"] == 3
+    assert payload["note_sha256"] == hashlib.sha256(note.encode()).hexdigest()
+    assert note not in event["payload_json"]
+
+    new_key = _reconcile(client, project_id, step_id, claim, key="new-key")
+    assert new_key.status_code == 409
+    assert new_key.json()["detail"] == "Step reconciliation conflict"
+
+    resumed = _status(client, project_id, "active", resume_key, 1)
+    assert resumed.status_code == 200, resumed.text
+    successor = _claim(client, project_id, step_id, "successor-claim")
+    assert successor.headers["X-Rabbit-Generation"] == "4"
+
+    replay = _reconcile(client, project_id, step_id, claim)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == first.json()
+    assert replay.headers["X-Rabbit-Project-Epoch"] == "1"
+    assert replay.headers["X-Rabbit-Generation"] == "3"
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+    stale_writes = [
+        client.post(
+            f"/projects/{project_id}/steps/{step_id}/heartbeat",
+            headers=_identity(claim, "old-heartbeat"),
+            json={"worker": "executor"},
+        ),
+        client.post(
+            f"/projects/{project_id}/steps/{step_id}/conclude",
+            headers=_identity(claim, "old-conclude"),
+            json={"worker": "executor", "description": "late"},
+        ),
+        client.post(
+            f"/projects/{project_id}/steps/{step_id}/release",
+            headers=_identity(claim, "old-release"),
+            json={"worker": "executor"},
+        ),
+    ]
+    assert [response.status_code for response in stale_writes] == [409, 409, 409]
+
+
+def test_reconcile_requires_cleanup_and_cleanup_alone_cannot_resume(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "cleanup-separation")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+
+    missing = _reconcile(client, project_id, step_id, claim, key="missing-cleanup")
+    assert missing.status_code == 409
+    assert _status(client, project_id, "active", "resume-before-cleanup", 1).status_code == 409
+
+    cleanup = _cleanup(client, project_id, claim)
+    assert cleanup.status_code == 200, cleanup.text
+    assert _status(client, project_id, "active", "resume-after-cleanup", 1).status_code == 409
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT cleanup_confirmed, reconciliation_required FROM executions e "
+            "JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
+            "WHERE e.execution_id = ?",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()
+    assert tuple(row) == (1, 1)
+
+
+def test_expired_execution_can_be_reconciled_only_after_cleanup(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "expired-reconciliation")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "expired-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+            "WHERE execution_id = ?",
+            (execution_id,),
+        )
+    assert client.get(f"/projects/{project_id}").status_code == 200
+    assert _cleanup(client, project_id, claim, "expired-cleanup").status_code == 200
+    assert _status(client, project_id, "stopped", "expired-stop", 0).status_code == 200
+    response = _reconcile(client, project_id, step_id, claim, key="expired-reconcile")
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    ("mutation", "parameters"),
+    [
+        ("UPDATE executions SET status = ? WHERE execution_id = ?", ("uncertain",)),
+        ("UPDATE executions SET status = ? WHERE execution_id = ?", ("succeeded",)),
+        ("UPDATE executions SET cleanup_confirmed = 0 WHERE execution_id = ?", ()),
+        ("UPDATE steps SET abandoned = 1 WHERE project_id = ? AND id = ?", ()),
+        ("UPDATE steps SET worker = 'other' WHERE project_id = ? AND id = ?", ()),
+        ("UPDATE steps SET active_execution_id = (SELECT execution_id FROM executions WHERE project_id = steps.project_id AND step_id = steps.id LIMIT 1) WHERE project_id = ? AND id = ?", ()),
+        ("UPDATE steps SET concluded_at = ? WHERE project_id = ? AND id = ?", ("2026-01-01T00:00:00Z",)),
+        ("UPDATE steps SET to_fact_id = 'origin' WHERE project_id = ? AND id = ?", ()),
+        ("UPDATE steps SET generation = generation + 1 WHERE project_id = ? AND id = ?", ()),
+    ],
+)
+def test_reconciliation_fails_closed_for_ineligible_mutable_state(
+    client: TestClient, mutation: str, parameters: tuple[str, ...]
+) -> None:
+    project_id = _project(client, f"ineligible-{len(parameters)}-{hash(mutation)}")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    assert _cleanup(client, project_id, claim).status_code == 200
+    with db.get_conn() as conn:
+        if mutation.startswith("UPDATE executions"):
+            conn.execute(mutation, (*parameters, claim.headers["X-Rabbit-Execution-Id"]))
+        else:
+            conn.execute(mutation, (*parameters, project_id, step_id))
+    response = _reconcile(client, project_id, step_id, claim)
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Step reconciliation conflict"
+
+
+def test_receipt_failure_rolls_back_reconciliation_generation_event_and_flag(
+    client: TestClient, monkeypatch
+) -> None:
+    from cairn.server import executions
+
+    project_id = _project(client, "reconcile-rollback")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    assert _cleanup(client, project_id, claim).status_code == 200
+    with db.get_conn() as conn:
+        before = (
+            tuple(
+                conn.execute(
+                    "SELECT knowledge_revision, planning_revision, event_seq FROM projects "
+                    "WHERE id = ?",
+                    (project_id,),
+                ).fetchone()
+            ),
+            tuple(
+                conn.execute(
+                    "SELECT generation, reconciliation_required FROM steps "
+                    "WHERE project_id = ? AND id = ?",
+                    (project_id, step_id),
+                ).fetchone()
+            ),
+        )
+
+    original = executions.record_receipt
+
+    def fail_after_insert(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("injected reconciliation receipt failure")
+
+    monkeypatch.setattr(executions, "record_receipt", fail_after_insert)
+    with pytest.raises(RuntimeError, match="injected reconciliation receipt failure"):
+        _reconcile(client, project_id, step_id, claim, key="rollback-reconcile")
+
+    with db.get_conn() as conn:
+        after = (
+            tuple(
+                conn.execute(
+                    "SELECT knowledge_revision, planning_revision, event_seq FROM projects "
+                    "WHERE id = ?",
+                    (project_id,),
+                ).fetchone()
+            ),
+            tuple(
+                conn.execute(
+                    "SELECT generation, reconciliation_required FROM steps "
+                    "WHERE project_id = ? AND id = ?",
+                    (project_id, step_id),
+                ).fetchone()
+            ),
+        )
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'step.reconciled'",
+            (project_id,),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM receipts WHERE submission_key = 'rollback-reconcile'"
+        ).fetchone()[0] == 0
+    assert after == before
+
+
+def test_historical_fact_is_untouched_and_makes_cancelled_execution_ineligible(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "fact-ineligible")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    assert _cleanup(client, project_id, claim).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, producer_step_id, "
+            "producer_execution_id, kind, created_at) VALUES "
+            "('f999', ?, 'already produced', ?, ?, 'observation', ?)",
+            (project_id, step_id, execution_id, utcnow()),
+        )
+        before = tuple(
+            conn.execute(
+                "SELECT * FROM facts WHERE project_id = ? AND id = 'f999'", (project_id,)
+            ).fetchone()
+        )
+    response = _reconcile(client, project_id, step_id, claim)
+    assert response.status_code == 409
+    with db.get_conn() as conn:
+        after = tuple(
+            conn.execute(
+                "SELECT * FROM facts WHERE project_id = ? AND id = 'f999'", (project_id,)
+            ).fetchone()
+        )
+    assert after == before
+
+
+def test_successful_fact_and_finding_remain_untouched_and_cannot_be_reconciled(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "successful-ineligible")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "successful-claim")
+    conclusion = client.post(
+        f"/projects/{project_id}/steps/{step_id}/conclude",
+        headers=_identity(claim, "successful-conclude"),
+        json={
+            "worker": "executor",
+            "description": "durable result",
+            "finding": {
+                "title": "durable finding",
+                "description": "evidence",
+                "severity": "high",
+            },
+        },
+    )
+    assert conclusion.status_code == 200, conclusion.text
+    assert _cleanup(client, project_id, claim).status_code == 200
+    assert _status(client, project_id, "stopped", "successful-stop", 0).status_code == 200
+    with db.get_conn() as conn:
+        before = (
+            [tuple(row) for row in conn.execute("SELECT * FROM facts ORDER BY id")],
+            [tuple(row) for row in conn.execute("SELECT * FROM findings ORDER BY id")],
+        )
+    response = _reconcile(client, project_id, step_id, claim)
+    assert response.status_code == 409
+    with db.get_conn() as conn:
+        after = (
+            [tuple(row) for row in conn.execute("SELECT * FROM facts ORDER BY id")],
+            [tuple(row) for row in conn.execute("SELECT * FROM findings ORDER BY id")],
+        )
+    assert after == before
+
+
+def test_stale_or_mismatched_authority_rejects_without_successor_disclosure(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "authority-mismatch")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    assert _cleanup(client, project_id, claim).status_code == 200
+    wrong_id = "00000000-0000-4000-8000-000000000099"
+    cases = [
+        _reconcile_headers(claim, "wrong-id") | {"X-Rabbit-Execution-Id": wrong_id},
+        _reconcile_headers(claim, "wrong-epoch") | {"X-Rabbit-Project-Epoch": "99"},
+        _reconcile_headers(claim, "wrong-generation") | {"X-Rabbit-Generation": "99"},
+        _reconcile_headers(claim, "stale-current", 0),
+    ]
+    for headers in cases:
+        response = client.post(
+            f"/projects/{project_id}/steps/{step_id}/reconcile",
+            headers=headers,
+            json={"disposition": "retry_safe", "note": "verified"},
+        )
+        assert response.status_code == 409
+        assert response.json() == {"detail": "Step reconciliation conflict"}
+
+
+def test_endpoint_rejects_coercion_extra_fields_and_non_dispatcher_actors(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "strict-and-actor")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    headers = _reconcile_headers(claim, "strict-body")
+    invalid = [
+        {"disposition": "retry_safe", "note": 1},
+        {"disposition": True, "note": "verified"},
+        {"disposition": "other", "note": "verified"},
+        {"disposition": "retry_safe", "note": "verified", "extra": 1},
+    ]
+    for index, body in enumerate(invalid):
+        response = client.post(
+            f"/projects/{project_id}/steps/{step_id}/reconcile",
+            headers=headers | {"Idempotency-Key": f"strict-{index}"},
+            json=body,
+        )
+        assert response.status_code == 422
+
+    def session_actor(request: Request) -> None:
+        request.state.auth_kind = "session"
+        request.state.actor_id = "user:test"
+
+    def other_host(request: Request) -> None:
+        request.state.auth_kind = "internal"
+        request.state.actor_id = "service:other-host"
+
+    for dependency in (session_actor, other_host):
+        isolated = FastAPI()
+        isolated.include_router(steps.router, dependencies=[Depends(dependency)])
+        with TestClient(isolated) as actor_client:
+            response = actor_client.post(
+                f"/projects/{project_id}/steps/{step_id}/reconcile",
+                headers=_reconcile_headers(claim, "wrong-actor"),
+                json={"disposition": "retry_safe", "note": "verified"},
+            )
+        assert response.status_code == 403

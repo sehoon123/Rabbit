@@ -26,6 +26,8 @@ from cairn.server.models import (
     Fact,
     FinishStepRequest,
     PublishFactRequest,
+    ReconcileStepRequest,
+    ReconcileStepResponse,
     Step,
 )
 from cairn.server.services import (
@@ -55,6 +57,13 @@ _ResultModel = TypeVar("_ResultModel", Fact, Step)
 @dataclass(frozen=True, slots=True)
 class ExecuteCommandResult(Generic[_ResultModel]):
     value: _ResultModel
+    metadata: dict[str, int | str]
+    replayed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReconcileCommandResult:
+    value: ReconcileStepResponse
     metadata: dict[str, int | str]
     replayed: bool
 
@@ -1170,6 +1179,331 @@ def finish_step_command(
             created_at=now,
         )
         return ExecuteCommandResult(result, metadata, False)
+
+
+_RECONCILIATION_CONFLICT = "Step reconciliation conflict"
+_IJSON_MAX_INTEGER = 2**53 - 1
+
+
+def _reconciliation_binding(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+    actor_id: str,
+) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM executions WHERE execution_id = ? AND project_id = ? "
+        "AND step_id = ? AND kind = 'execute' AND owner_actor = ? "
+        "AND project_epoch = ? AND generation = ?",
+        (execution_id, project_id, step_id, actor_id, project_epoch, generation),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(409, _RECONCILIATION_CONFLICT)
+    return row
+
+
+def _validate_reconciliation_replay(
+    conn: sqlite3.Connection,
+    *,
+    receipt: StoredReceipt,
+    project_id: str,
+    step_id: str,
+    execution_id: str,
+    historical_project_epoch: int,
+    historical_generation: int,
+    expected_project_epoch: int,
+    actor_id: str,
+    submission_key: str,
+    request_hash: str,
+    path: str,
+    body: ReconcileStepRequest,
+) -> ReconcileCommandResult:
+    invalid = HTTPException(409, _RECONCILIATION_CONFLICT)
+    if (
+        receipt.scope_key != f"project:{project_id}"
+        or receipt.project_id != project_id
+        or receipt.actor_id != actor_id
+        or receipt.submission_key != submission_key
+        or receipt.request_hash != request_hash
+        or receipt.method != "POST"
+        or receipt.path != path
+        or receipt.execution_id != execution_id
+        or type(receipt.status_code) is not int
+        or receipt.status_code != 200
+        or type(receipt.response_body) is not dict
+        or type(receipt.response_meta) is not dict
+    ):
+        raise invalid
+    try:
+        result = ReconcileStepResponse.model_validate(receipt.response_body, strict=True)
+        created_at = _parse_canonical_timestamp(receipt.created_at)
+    except (ValidationError, ValueError) as exc:
+        raise invalid from exc
+    response_body = result.model_dump(mode="json")
+    metadata = receipt.response_meta
+    integer_keys = (
+        "historical_project_epoch",
+        "historical_generation",
+        "project_epoch",
+        "generation",
+        "knowledge_revision",
+        "planning_revision",
+        "event_seq",
+    )
+    if (
+        not _strict_equal(receipt.response_body, response_body)
+        or set(metadata)
+        != {
+            "execution_id",
+            "historical_project_epoch",
+            "historical_generation",
+            "project_epoch",
+            "generation",
+            "knowledge_revision",
+            "planning_revision",
+            "event_seq",
+        }
+        or any(type(metadata.get(key)) is not int for key in integer_keys)
+        or any(not 0 <= metadata[key] <= _IJSON_MAX_INTEGER for key in integer_keys)
+        or metadata.get("execution_id") != execution_id
+        or metadata["historical_project_epoch"] != historical_project_epoch
+        or metadata["historical_generation"] != historical_generation
+        or metadata["project_epoch"] != expected_project_epoch
+        or metadata["generation"] != result.generation
+        or metadata["event_seq"] != result.event_seq
+        or result.project_id != project_id
+        or result.step_id != step_id
+        or result.execution_id != execution_id
+        or result.disposition != body.disposition
+        or result.generation != historical_generation + 2
+    ):
+        raise invalid
+    event = conn.execute(
+        "SELECT * FROM events WHERE project_id = ? AND event_seq = ?",
+        (project_id, result.event_seq),
+    ).fetchone()
+    if event is None:
+        raise invalid
+    try:
+        payload = json.loads(event["payload_json"])
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise invalid from exc
+    expected_payload = {
+        "disposition": "retry_safe",
+        "event_seq": result.event_seq,
+        "execution_id": execution_id,
+        "generation": result.generation,
+        "knowledge_revision": metadata["knowledge_revision"],
+        "note_sha256": hashlib.sha256(body.note.encode("utf-8")).hexdigest(),
+        "planning_revision": metadata["planning_revision"],
+        "project_epoch": metadata["project_epoch"],
+        "request_hash": request_hash,
+        "step_id": step_id,
+        "submission_key_sha256": hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+    }
+    if (
+        event["type"] != "step.reconciled"
+        or event["execution_id"] != execution_id
+        or event["actor_id"] != actor_id
+        or event["created_at"] != receipt.created_at
+        or created_at.strftime(_TIMESTAMP_FORMAT) != receipt.created_at
+        or not _strict_equal(payload, expected_payload)
+    ):
+        raise invalid
+    return ReconcileCommandResult(result, metadata, True)
+
+
+def reconcile_step_retry_safe_command(
+    *,
+    project_id: str,
+    step_id: str,
+    body: ReconcileStepRequest,
+    actor_id: str,
+    submission_key: str,
+    execution_id: str,
+    historical_project_epoch: int,
+    historical_generation: int,
+    expected_project_epoch: int,
+) -> ReconcileCommandResult:
+    path = f"/projects/{project_id}/steps/{step_id}/reconcile"
+    identity = {
+        "execution_id": execution_id,
+        "project_epoch": historical_project_epoch,
+        "generation": historical_generation,
+    }
+    try:
+        request_hash = canonical_request_hash(
+            method="POST",
+            path=path,
+            body=body.model_dump(mode="json"),
+            identity=identity,
+            expected_planning_revision=None,
+            expected_project_epoch=expected_project_epoch,
+        )
+    except rfc8785.CanonicalizationError as exc:
+        raise HTTPException(422, "Request cannot be canonicalized") from exc
+
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        execution = _reconciliation_binding(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            execution_id=execution_id,
+            project_epoch=historical_project_epoch,
+            generation=historical_generation,
+            actor_id=actor_id,
+        )
+        try:
+            receipt = load_receipt(
+                conn,
+                scope_key=f"project:{project_id}",
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+            )
+        except (IdempotencyConflict, json.JSONDecodeError, TypeError) as exc:
+            raise HTTPException(409, _RECONCILIATION_CONFLICT) from exc
+        if receipt is not None:
+            return _validate_reconciliation_replay(
+                conn,
+                receipt=receipt,
+                project_id=project_id,
+                step_id=step_id,
+                execution_id=execution_id,
+                historical_project_epoch=historical_project_epoch,
+                historical_generation=historical_generation,
+                expected_project_epoch=expected_project_epoch,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                path=path,
+                body=body,
+            )
+
+        project = conn.execute(
+            "SELECT * FROM projects WHERE id = ? AND protocol_mode = 'strict_v1' "
+            "AND status = 'stopped' AND project_epoch = ? "
+            "AND knowledge_revision BETWEEN 0 AND ? "
+            "AND planning_revision BETWEEN 0 AND ? AND event_seq BETWEEN 0 AND ?",
+            (
+                project_id,
+                expected_project_epoch,
+                _IJSON_MAX_INTEGER,
+                _IJSON_MAX_INTEGER,
+                _IJSON_MAX_INTEGER - 1,
+            ),
+        ).fetchone()
+        step = conn.execute(
+            "SELECT * FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+        produced_fact = conn.execute(
+            "SELECT 1 FROM facts WHERE project_id = ? AND producer_execution_id = ? LIMIT 1",
+            (project_id, execution_id),
+        ).fetchone()
+        if (
+            project is None
+            or execution["status"] not in {"cancelled", "expired"}
+            or type(execution["cleanup_confirmed"]) is not int
+            or execution["cleanup_confirmed"] != 1
+            or step is None
+            or step["to_fact_id"] is not None
+            or step["concluded_at"] is not None
+            or step["worker"] is not None
+            or step["active_execution_id"] is not None
+            or step["abandoned"] != 0
+            or step["reconciliation_required"] != 1
+            or step["generation"] != historical_generation + 1
+            or step["generation"] >= _IJSON_MAX_INTEGER
+            or produced_fact is not None
+        ):
+            raise HTTPException(409, _RECONCILIATION_CONFLICT)
+
+        new_generation = int(step["generation"]) + 1
+        step_update = conn.execute(
+            "UPDATE steps SET reconciliation_required = 0, generation = generation + 1 "
+            "WHERE project_id = ? AND id = ? AND generation = ? "
+            "AND reconciliation_required = 1 AND to_fact_id IS NULL "
+            "AND concluded_at IS NULL AND worker IS NULL AND active_execution_id IS NULL "
+            "AND abandoned = 0",
+            (project_id, step_id, step["generation"]),
+        )
+        project_update = conn.execute(
+            "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ? "
+            "AND protocol_mode = 'strict_v1' AND status = 'stopped' AND project_epoch = ?",
+            (project_id, expected_project_epoch),
+        )
+        if step_update.rowcount != 1 or project_update.rowcount != 1:
+            raise HTTPException(409, _RECONCILIATION_CONFLICT)
+        revisions = conn.execute(
+            "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        now = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
+        event_seq = int(revisions["event_seq"])
+        payload = {
+            "disposition": "retry_safe",
+            "event_seq": event_seq,
+            "execution_id": execution_id,
+            "generation": new_generation,
+            "knowledge_revision": int(revisions["knowledge_revision"]),
+            "note_sha256": hashlib.sha256(body.note.encode("utf-8")).hexdigest(),
+            "planning_revision": int(revisions["planning_revision"]),
+            "project_epoch": expected_project_epoch,
+            "request_hash": request_hash,
+            "step_id": step_id,
+            "submission_key_sha256": hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+        }
+        payload_json = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        )
+        if len(payload_json.encode("utf-8")) > 16 * 1024:
+            raise HTTPException(413, "Reconciliation event payload exceeds 16 KiB")
+        conn.execute(
+            "INSERT INTO events "
+            "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+            "VALUES (?, ?, 'step.reconciled', ?, ?, ?, ?)",
+            (project_id, event_seq, execution_id, actor_id, now, payload_json),
+        )
+        result = ReconcileStepResponse(
+            project_id=project_id,
+            step_id=step_id,
+            execution_id=execution_id,
+            disposition="retry_safe",
+            generation=new_generation,
+            event_seq=event_seq,
+        )
+        metadata: dict[str, int | str] = {
+            "execution_id": execution_id,
+            "historical_project_epoch": historical_project_epoch,
+            "historical_generation": historical_generation,
+            "project_epoch": expected_project_epoch,
+            "generation": new_generation,
+            "knowledge_revision": int(revisions["knowledge_revision"]),
+            "planning_revision": int(revisions["planning_revision"]),
+            "event_seq": event_seq,
+        }
+        record_receipt(
+            conn,
+            scope_key=f"project:{project_id}",
+            project_id=project_id,
+            actor_id=actor_id,
+            submission_key=submission_key,
+            request_hash=request_hash,
+            method="POST",
+            path=path,
+            execution_id=execution_id,
+            status_code=200,
+            response_body=result.model_dump(mode="json"),
+            response_meta=metadata,
+            created_at=now,
+        )
+        return ReconcileCommandResult(result, metadata, False)
 
 
 def require_current_claim_receipt(

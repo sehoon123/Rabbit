@@ -72,6 +72,8 @@ Server 保存持久化业务状态；Dispatcher 的 Future、检查点、Worker 
 
 Host lifecycle API `POST /projects/{project_id}/executions/{execution_id}/events` 只接受 internal host 提交的 `runtime_terminal` 与 `cleanup_confirmed` typed event。它用 stored owner/epoch/generation、RFC 8785 receipt 和 execution 级单调 `runtime_seq`保护历史事件；写入只递增 Project event sequence。Terminal 事件仅记录观测，cleanup 只能 false→true，且不会清除 Step reconciliation quarantine。Confirmed SDK finish 后若进程在 runtime-event journal 前中断，Dispatcher 会严格验证 marker phase、current Step.to、Fact producer 与 instance，并由 active/stopped/completed Project 的 worker-independent event-only prepass 记录 stable-key `lost` terminal；historical worker fields 只作为 journal evidence，current worker/model/provider/backend 变化不会阻止恢复，任何 marked phase 都不会进入 Execute，且该路径不重跑 SDK/model/tool/conclude/release/claim。当前尚未接入真实 process supervisor cleanup producer，也没有自动 reclaim。
 
+`POST /projects/{project_id}/steps/{step_id}/reconcile` 是独立的 host-only `retry_safe` authority，不是 cleanup event 的副作用。它只在 stopped Project 中接受 exact cancelled/expired historical Execute、已确认 cleanup、仍 open 且无 historical producer Fact 的 quarantined Step；成功只清 quarantine、递增 Step generation 与 E，并保存 bounded event/receipt。Strict client 只供显式 trusted orchestration，normal scheduler/cleanup 不调用；late success、automatic resume/reclaim、Windows cleanup 均未增加。当前证据只覆盖 macOS Server contract，Windows native 与 cleanup producer 仍为 `not_run`。
+
 新 strict conclude Fact 包含明确的 kind、创建时间和 producer provenance；迁移前的 Fact 这些字段可为空。Goal 已从旧版特殊 Fact 中分离出来。
 
 `Intent = Step`、旧 reason 接口以及旧配置名称仍有兼容层。数据库初始化包含旧 Intent 到 Step、旧 Goal Fact 到 Goal 的迁移，旧任务名称在配置加载时转换为 decide/execute。

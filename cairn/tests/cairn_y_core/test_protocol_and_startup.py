@@ -402,6 +402,102 @@ def test_conclude_step_retries_5xx_once_with_same_key() -> None:
     ]
 
 
+def test_retry_safe_reconciliation_client_replays_response_loss_with_exact_command() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=2,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    payload = {
+        "project_id": "proj_001",
+        "step_id": "s001",
+        "execution_id": identity.execution_id,
+        "disposition": "retry_safe",
+        "generation": 3,
+        "event_seq": 9,
+    }
+    response_headers = {
+        "Content-Type": "application/json",
+        "X-Rabbit-Execution-Id": identity.execution_id,
+        "X-Rabbit-Project-Epoch": "3",
+        "X-Rabbit-Generation": "3",
+        "X-Rabbit-Knowledge-Revision": "4",
+        "X-Rabbit-Planning-Revision": "5",
+        "X-Rabbit-Event-Seq": "9",
+        "X-Rabbit-Receipt-Replayed": "true",
+    }
+
+    class Response:
+        status_code = 200
+        headers = response_headers
+        text = ""
+
+        @staticmethod
+        def json():
+            return payload
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            if len(self.calls) == 1:
+                raise requests.ConnectionError("response lost")
+            return Response()
+
+    client = CairnClient("http://server/")
+    session = Session()
+    client._local.session = session
+    result = client.reconcile_step_retry_safe(
+        "proj_001",
+        "s001",
+        identity,
+        expected_project_epoch=3,
+        note="operator verified retry safety",
+        idempotency_key="stable-reconcile-key",
+    )
+
+    assert result.ok
+    assert result.data.model_dump(mode="json") == payload
+    assert len(session.calls) == 2
+    assert session.calls[0] == session.calls[1]
+    method, url, call = session.calls[0]
+    assert method == "POST"
+    assert url == "http://server/projects/proj_001/steps/s001/reconcile"
+    assert call["json"] == {
+        "disposition": "retry_safe",
+        "note": "operator verified retry safety",
+    }
+    assert call["headers"] == identity.request_headers() | {
+        "Idempotency-Key": "stable-reconcile-key",
+        "X-Rabbit-Expected-Project-Epoch": "3",
+    }
+
+
+@pytest.mark.parametrize("expected_epoch", [True, -1, 2**53])
+def test_retry_safe_reconciliation_client_rejects_invalid_expected_epoch(
+    expected_epoch,
+) -> None:
+    client = CairnClient("http://server/")
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=0,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    with pytest.raises(ValueError, match="I-JSON-safe"):
+        client.reconcile_step_retry_safe(
+            "proj_001",
+            "s001",
+            identity,
+            expected_project_epoch=expected_epoch,
+            note="verified",
+            idempotency_key="key",
+        )
+
+
 def test_runtime_event_retries_5xx_once_with_same_key_path_headers_and_body() -> None:
     identity = ExecuteIdentity(
         execution_id="00000000-0000-4000-8000-000000000001",

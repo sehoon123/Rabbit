@@ -948,6 +948,20 @@ class RuntimeLifecycleEventResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ReconcileStepRequest(_StrictPlanModel):
+    disposition: Literal["retry_safe"]
+    note: str = Field(min_length=1, max_length=4096)
+
+
+class ReconcileStepResponse(_StrictPlanModel):
+    project_id: str
+    step_id: str
+    execution_id: str
+    disposition: Literal["retry_safe"]
+    generation: int = Field(ge=1)
+    event_seq: int = Field(ge=1)
+
+
 class UpdateProjectStatusRequest(BaseModel):
     status: Literal["active", "stopped"]
 
