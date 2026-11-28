@@ -1,17 +1,28 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
+from requests.structures import CaseInsensitiveDict
+from starlette.requests import Request
 
-from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
+from cairn.dispatcher.protocol.client import (
+    ApiResult,
+    CairnClient,
+    ExecuteIdentity,
+    ProtocolError,
+)
 from cairn.server import artifacts as artifact_service
 from cairn.server import db
 from cairn.server.app import app
+from cairn.server.models import ArtifactMetadata
+from cairn.server.routers import artifacts as artifact_router
 from conftest import configure_authenticated_test_client
 
 
@@ -67,13 +78,7 @@ def _body(content: bytes = b"evidence", **overrides):
         "media_type": "text/plain",
         "content_base64": base64.b64encode(content).decode("ascii"),
         "redaction": "none",
-        "provenance": {
-            "source_type": "tool",
-            "source_id": "local-tool",
-            "tool_invocation_id": "invocation-1",
-            "captured_at": "2026-01-01T00:00:00Z",
-            "redaction_policy_version": "v1",
-        },
+        "provenance": None,
     }
     body.update(overrides)
     return body
@@ -131,7 +136,7 @@ def test_register_exact_binary_metadata_event_and_read_headers(client: TestClien
     assert payload["artifact_id"] == artifact["artifact_id"]
     assert payload["sha256"] == artifact["sha256"]
     assert payload["byte_length"] == len(content)
-    assert not any(value in event["payload_json"] for value in ("content_base64", "local-tool", "invocation-1"))
+    assert "content_base64" not in event["payload_json"]
 
 
 @pytest.mark.parametrize("content", [b"", "snowman ☃".encode(), bytes(range(256))])
@@ -157,15 +162,19 @@ def test_base64_size_media_and_extra_validation(client: TestClient) -> None:
     assert _register(client, project_id, claim, "extra", unexpected=True).status_code == 422
 
 
-def test_provenance_types_timestamp_bounds_and_extra(client: TestClient) -> None:
+def test_provenance_shape_is_retained_but_registration_has_no_authority(
+    client: TestClient,
+) -> None:
     project_id = _project(client, "provenance")
     _step_id, claim = _claim(client, project_id, "provenance")
+    assert _register(client, project_id, claim, "none", provenance=None).status_code == 201
     for index, source_type in enumerate(("tool", "burp", "manual", "legacy_screenshot")):
         response = _register(
             client, project_id, claim, f"source-{index}",
             provenance={"source_type": source_type},
         )
-        assert response.status_code == 201, response.text
+        assert response.status_code == 422
+        assert len(response.text) < 256
     invalid = (
         {"source_type": "unknown"},
         {"source_type": "tool", "captured_at": "2026-01-01T00:00:00+00:00"},
@@ -366,7 +375,7 @@ def test_client_register_retry_validation_and_content_read(client: TestClient, m
     monkeypatch.setattr(protocol, "_request_json", request)
     result = protocol.register_artifact(
         project_id, "tool_output", "text/plain", b"client bytes", "none",
-        {"source_type": "tool", "tool_invocation_id": "client-call"}, identity, "client-key",
+        None, identity, "client-key",
     )
     assert result.ok and calls == 2
     assert result.data.sha256 == hashlib.sha256(b"client bytes").hexdigest()
@@ -374,7 +383,14 @@ def test_client_register_retry_validation_and_content_read(client: TestClient, m
     class Session:
         def get(self, url, **_kwargs):
             path = url.removeprefix("http://test")
-            return client.get(path)
+            response = client.get(path)
+            if path.endswith("/content"):
+                response.iter_content = lambda chunk_size: (
+                    response.content[index:index + chunk_size]
+                    for index in range(0, len(response.content), chunk_size)
+                )
+                response.close = lambda: None
+            return response
 
     monkeypatch.setattr(protocol, "_session", lambda: Session())
     assert protocol.get_artifact_metadata(project_id, result.data.artifact_id) == result.data
@@ -423,3 +439,393 @@ def test_client_does_not_retry_definitive_4xx(client: TestClient, monkeypatch) -
         ExecuteIdentity.from_headers(claim.headers), "rejected",
     )
     assert result.status_code == 409 and calls == 1
+
+
+def _stop(client: TestClient, project_id: str, key: str = "artifact-stop"):
+    return client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": key,
+            "X-Rabbit-Expected-Project-Epoch": "0",
+        },
+        json={"status": "stopped"},
+    )
+
+
+def test_replay_rejects_release_elapsed_expiry_and_project_stop(client: TestClient) -> None:
+    for suffix, revoke in (
+        ("release", "release"),
+        ("elapsed", "elapsed"),
+        ("stop", "stop"),
+    ):
+        project_id = _project(client, f"replay-{suffix}")
+        step_id, claim = _claim(client, project_id, f"replay-{suffix}")
+        first = _register(client, project_id, claim, "registered")
+        assert first.status_code == 201, first.text
+        if revoke == "release":
+            released = client.post(
+                f"/projects/{project_id}/steps/{step_id}/release",
+                headers=_headers(claim, "release"),
+                json={"worker": "executor"},
+            )
+            assert released.status_code == 200, released.text
+        elif revoke == "elapsed":
+            with db.get_conn() as conn:
+                conn.execute(
+                    "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+                    "WHERE execution_id = ?",
+                    (claim.headers["X-Rabbit-Execution-Id"],),
+                )
+        else:
+            stopped = _stop(client, project_id, f"stop-{suffix}")
+            assert stopped.status_code == 200, stopped.text
+        assert _register(client, project_id, claim, "registered").status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("status", "revoked_at"),
+    [
+        ("cancelled", None),
+        ("expired", None),
+        ("rejected", None),
+        ("failed", None),
+        ("uncertain", None),
+        ("succeeded", "2026-01-01T00:00:00Z"),
+    ],
+)
+def test_replay_rejects_non_success_terminal_and_any_revocation(
+    client: TestClient, status: str, revoked_at: str | None,
+) -> None:
+    suffix = f"terminal-{status}-{bool(revoked_at)}"
+    project_id = _project(client, suffix)
+    _step_id, claim = _claim(client, project_id, suffix)
+    assert _register(client, project_id, claim, "registered").status_code == 201
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET status = ?, revoked_at = ? WHERE execution_id = ?",
+            (status, revoked_at, claim.headers["X-Rabbit-Execution-Id"]),
+        )
+    assert _register(client, project_id, claim, "registered").status_code == 409
+
+
+def test_media_type_quoted_semicolon_escape_and_malformed_values(client: TestClient) -> None:
+    project_id = _project(client, "media-parser")
+    _step_id, claim = _claim(client, project_id, "media-parser")
+    media_type = 'Text/Plain; Label="a;b"; Escaped="a\\\"b\\\\c"'
+    accepted = _register(client, project_id, claim, "quoted", media_type=media_type)
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json()["media_type"] == 'text/plain;label="a;b";escaped="a\\\"b\\\\c"'
+
+    malformed = (
+        'text/plain;label="a"b"',
+        'text/plain;label="abc\\',
+        "text/plain;label=a\tb",
+        "text/plain;label=a\x7fb",
+        "text/plain;label=café",
+        "text/plain;label",
+        'text/plain;label="a"b',
+    )
+    for index, value in enumerate(malformed):
+        assert _register(
+            client, project_id, claim, f"bad-media-{index}", media_type=value,
+        ).status_code == 422
+
+
+def test_raw_body_limit_openapi_and_chunked_without_content_length(client: TestClient) -> None:
+    operation = app.openapi()["paths"]["/projects/{project_id}/artifacts"]["post"]
+    assert operation["requestBody"]["required"] is True
+    assert "application/json" in operation["requestBody"]["content"]
+
+    project_id = _project(client, "raw-body")
+    _step_id, claim = _claim(client, project_id, "raw-body")
+    compact = json.dumps(_body(), separators=(",", ":")).encode()
+
+    def chunks():
+        yield compact
+        yield b" " * artifact_router._MAX_ARTIFACT_REQUEST_BYTES
+
+    response = client.post(
+        f"/projects/{project_id}/artifacts",
+        headers=_headers(claim, "chunked") | {"Content-Type": "application/json"},
+        content=chunks(),
+    )
+    assert response.status_code == 413
+
+
+def test_raw_body_reader_stops_after_first_over_limit_chunk() -> None:
+    chunks = [
+        b" " * artifact_router._MAX_ARTIFACT_REQUEST_BYTES,
+        b"x",
+        b"must-not-be-read",
+    ]
+    calls = 0
+
+    async def receive():
+        nonlocal calls
+        chunk = chunks[calls]
+        calls += 1
+        return {"type": "http.request", "body": chunk, "more_body": calls < len(chunks)}
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "headers": [(b"content-length", b"1")],
+        },
+        receive,
+    )
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(artifact_router._read_register_artifact_request(request))
+    assert raised.value.status_code == 413
+    assert calls == 2
+
+
+def test_artifact_content_storage_class_corruption_fails_all_reads_and_replay(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "storage-class")
+    _step_id, claim = _claim(client, project_id, "storage-class")
+    first = _register(client, project_id, claim, "storage-class", b"\x00")
+    assert first.status_code == 201, first.text
+    artifact_id = first.json()["artifact_id"]
+    with db.get_conn() as conn:
+        conn.execute("UPDATE artifacts SET content = 1 WHERE artifact_id = ?", (artifact_id,))
+    assert client.get(f"/projects/{project_id}/artifacts/{artifact_id}").status_code == 409
+    assert client.get(f"/projects/{project_id}/artifacts/{artifact_id}/content").status_code == 409
+    assert _register(client, project_id, claim, "storage-class", b"\x00").status_code == 409
+
+    with db.get_conn() as conn:
+        row = dict(conn.execute(
+            "SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,),
+        ).fetchone())
+    for invalid_content in ("1", memoryview(b"\x00")):
+        row["content"] = invalid_content
+        with pytest.raises(HTTPException) as storage_error:
+            artifact_service._artifact_from_row(row)
+        assert storage_error.value.status_code == 409
+
+
+def test_artifact_revision_maximum_increment_and_first_rejection_are_atomic(
+    client: TestClient,
+) -> None:
+    maximum = 2**53 - 1
+    project_id = _project(client, "revision-bound")
+    _step_id, claim = _claim(client, project_id, "revision-bound")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET knowledge_revision = ?, planning_revision = ?, event_seq = ? "
+            "WHERE id = ?",
+            (maximum, maximum, maximum - 1, project_id),
+        )
+    allowed = _register(client, project_id, claim, "maximum")
+    assert allowed.status_code == 201, allowed.text
+    assert allowed.headers["X-Rabbit-Event-Seq"] == str(maximum)
+    with db.get_conn() as conn:
+        before = tuple(conn.execute(
+            "SELECT "
+            "(SELECT COUNT(*) FROM artifacts WHERE project_id = ?), "
+            "(SELECT COUNT(*) FROM events WHERE project_id = ?), "
+            "(SELECT COUNT(*) FROM receipts WHERE project_id = ?)",
+            (project_id, project_id, project_id),
+        ).fetchone())
+    rejected = _register(client, project_id, claim, "past-maximum", b"second")
+    assert rejected.status_code == 409
+    with db.get_conn() as conn:
+        after = tuple(conn.execute(
+            "SELECT "
+            "(SELECT COUNT(*) FROM artifacts WHERE project_id = ?), "
+            "(SELECT COUNT(*) FROM events WHERE project_id = ?), "
+            "(SELECT COUNT(*) FROM receipts WHERE project_id = ?)",
+            (project_id, project_id, project_id),
+        ).fetchone())
+        revisions = tuple(conn.execute(
+            "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone())
+    assert after == before
+    assert revisions == (maximum, maximum, maximum)
+
+
+class _StreamingResponse:
+    def __init__(self, status_code: int, headers: dict[str, str], chunks: list[bytes]):
+        self.status_code = status_code
+        self.headers = CaseInsensitiveDict(headers)
+        self._chunks = chunks
+        self.iterated = False
+        self.closed = False
+
+    def iter_content(self, chunk_size: int):
+        assert chunk_size > 0
+        self.iterated = True
+        yield from self._chunks
+
+    def close(self):
+        self.closed = True
+
+
+class _StreamingSession:
+    def __init__(self, response: _StreamingResponse):
+        self.response = response
+        self.kwargs = None
+
+    def get(self, _url: str, **kwargs):
+        self.kwargs = kwargs
+        return self.response
+
+
+def _artifact_metadata(content: bytes = b"abc") -> ArtifactMetadata:
+    return ArtifactMetadata.model_validate(
+        {
+            "artifact_id": "art_" + "1" * 32,
+            "project_id": "proj_stream",
+            "execution_id": None,
+            "kind": "tool_output",
+            "media_type": "application/octet-stream",
+            "byte_length": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "redaction": "none",
+            "provenance": None,
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        strict=True,
+    )
+
+
+def _content_headers(metadata: ArtifactMetadata, **overrides: str) -> dict[str, str]:
+    headers = {
+        "Content-Type": metadata.media_type,
+        "Content-Length": str(metadata.byte_length),
+        "X-Content-SHA256": metadata.sha256,
+        "ETag": f'"{metadata.sha256}"',
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'attachment; filename="{metadata.artifact_id}"',
+    }
+    headers.update(overrides)
+    return headers
+
+
+def test_client_streams_only_after_exact_content_headers(monkeypatch) -> None:
+    metadata = _artifact_metadata()
+    protocol = CairnClient("http://test")
+    monkeypatch.setattr(protocol, "get_artifact_metadata", lambda *_args: metadata)
+    response = _StreamingResponse(200, _content_headers(metadata), [b"a", b"bc"])
+    session = _StreamingSession(response)
+    monkeypatch.setattr(protocol, "_session", lambda: session)
+    assert protocol.get_artifact_content(metadata.project_id, metadata.artifact_id) == b"abc"
+    assert session.kwargs["stream"] is True
+    assert response.iterated and response.closed
+
+
+@pytest.mark.parametrize(
+    ("status", "header_overrides"),
+    [
+        (206, {}),
+        (200, {"Content-Disposition": "attachment;"}),
+        (200, {"Content-Length": "2"}),
+        (200, {"Content-Type": "text/plain"}),
+    ],
+)
+def test_client_rejects_status_and_headers_before_streaming(
+    monkeypatch, status: int, header_overrides: dict[str, str],
+) -> None:
+    metadata = _artifact_metadata()
+    protocol = CairnClient("http://test")
+    monkeypatch.setattr(protocol, "get_artifact_metadata", lambda *_args: metadata)
+    response = _StreamingResponse(
+        status, _content_headers(metadata, **header_overrides), [b"abc"],
+    )
+    monkeypatch.setattr(protocol, "_session", lambda: _StreamingSession(response))
+    with pytest.raises(ProtocolError):
+        protocol.get_artifact_content(metadata.project_id, metadata.artifact_id)
+    assert not response.iterated
+    assert response.closed
+
+
+def test_client_aborts_stream_over_declared_length(monkeypatch) -> None:
+    metadata = _artifact_metadata()
+    protocol = CairnClient("http://test")
+    monkeypatch.setattr(protocol, "get_artifact_metadata", lambda *_args: metadata)
+    response = _StreamingResponse(200, _content_headers(metadata), [b"abc", b"x"])
+    monkeypatch.setattr(protocol, "_session", lambda: _StreamingSession(response))
+    with pytest.raises(ProtocolError):
+        protocol.get_artifact_content(metadata.project_id, metadata.artifact_id)
+    assert response.iterated and response.closed
+
+
+def test_client_artifact_exact_status_event_sequence_and_local_size_bound(
+    client: TestClient, monkeypatch,
+) -> None:
+    project_id = _project(client, "client-framing")
+    _step_id, claim = _claim(client, project_id, "client-framing")
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    protocol = CairnClient("http://test")
+    calls = 0
+
+    def wrong_status(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return ApiResult(200, {})
+
+    monkeypatch.setattr(protocol, "_request_json", wrong_status)
+    result = protocol.register_artifact(
+        project_id, "tool_output", "text/plain", b"x", "none", None,
+        identity, "wrong-status",
+    )
+    assert result.uncertain and calls == 2
+
+    calls = 0
+    response_body = {
+        "artifact_id": "art_" + "2" * 32,
+        "project_id": project_id,
+        "execution_id": identity.execution_id,
+        "kind": "tool_output",
+        "media_type": "text/plain",
+        "byte_length": 1,
+        "sha256": hashlib.sha256(b"x").hexdigest(),
+        "redaction": "none",
+        "provenance": None,
+        "created_at": "2000-01-01T00:00:00Z",
+    }
+    response_headers = identity.request_headers() | {
+        "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,
+        "X-Rabbit-Knowledge-Revision": "0",
+        "X-Rabbit-Planning-Revision": "0",
+        "X-Rabbit-Event-Seq": "0",
+        "X-Rabbit-Receipt-Replayed": "false",
+    }
+
+    def zero_event(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return ApiResult(201, response_body, headers=CaseInsensitiveDict(response_headers))
+
+    monkeypatch.setattr(protocol, "_request_json", zero_event)
+    zero_event_result = protocol.register_artifact(
+        project_id, "tool_output", "text/plain", b"x", "none", None,
+        identity, "zero-event",
+    )
+    assert zero_event_result.uncertain and calls == 2
+
+    calls = 0
+    with pytest.raises(ValueError, match="8 MiB"):
+        protocol.register_artifact(
+            project_id, "tool_output", "text/plain", b"x" * (8 * 1024 * 1024 + 1),
+            "none", None, identity, "too-large",
+        )
+    assert calls == 0
+
+
+def test_client_metadata_rejects_partial_status(monkeypatch) -> None:
+    class Response:
+        status_code = 206
+        text = "partial"
+
+    class Session:
+        def get(self, *_args, **_kwargs):
+            return Response()
+
+    protocol = CairnClient("http://test")
+    monkeypatch.setattr(protocol, "_session", lambda: Session())
+    with pytest.raises(ProtocolError):
+        protocol.get_artifact_metadata("proj_stream", "art_" + "1" * 32)

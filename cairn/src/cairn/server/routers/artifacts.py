@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import Annotated
+import json
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
+from pydantic import ValidationError
 
 from cairn.server.artifacts import (
     ArtifactCommandResult,
@@ -14,6 +16,37 @@ from cairn.server.artifacts import (
 from cairn.server.models import ArtifactMetadata, RegisterArtifactRequest
 
 router = APIRouter(tags=["artifacts"])
+
+# 11,184,812 base64 characters plus 16,384 bytes of JSON overhead.
+_MAX_ARTIFACT_REQUEST_BYTES = 11_201_196
+_REGISTER_ARTIFACT_REQUEST_SCHEMA = RegisterArtifactRequest.model_json_schema()
+
+
+async def _read_register_artifact_request(request: Request) -> RegisterArtifactRequest:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > _MAX_ARTIFACT_REQUEST_BYTES:
+                raise HTTPException(413, "Artifact request body exceeds the byte limit")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > _MAX_ARTIFACT_REQUEST_BYTES:
+            raise HTTPException(413, "Artifact request body exceeds the byte limit")
+        chunks.append(chunk)
+    try:
+        value: Any = json.loads(b"".join(chunks))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(422, "Artifact request body must be valid JSON") from exc
+    if type(value) is not dict:
+        raise HTTPException(422, "Artifact request body must be a JSON object")
+    try:
+        return RegisterArtifactRequest.model_validate(value, strict=True)
+    except ValidationError as exc:
+        raise HTTPException(422, "Artifact request body is invalid") from exc
 
 
 def _require_internal_actor(request: Request) -> str:
@@ -41,10 +74,15 @@ def _set_command_headers(response: Response, result: ArtifactCommandResult) -> N
     "/projects/{project_id}/artifacts",
     response_model=ArtifactMetadata,
     status_code=201,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": _REGISTER_ARTIFACT_REQUEST_SCHEMA}},
+        }
+    },
 )
-def create_artifact(
+async def create_artifact(
     project_id: str,
-    body: RegisterArtifactRequest,
     request: Request,
     response: Response,
     submission_key: Annotated[
@@ -54,10 +92,12 @@ def create_artifact(
     project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**53 - 1)],
     generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**53 - 1)],
 ):
+    actor_id = _require_internal_actor(request)
+    body = await _read_register_artifact_request(request)
     result = register_artifact(
         project_id=project_id,
         body=body,
-        actor_id=_require_internal_actor(request),
+        actor_id=actor_id,
         submission_key=submission_key,
         execution_id=str(execution_id),
         project_epoch=project_epoch,

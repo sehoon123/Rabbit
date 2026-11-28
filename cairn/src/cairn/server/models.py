@@ -648,9 +648,24 @@ class RegisterArtifactRequest(_StrictPlanModel):
     @field_validator("media_type")
     @classmethod
     def normalize_media_type(cls, value: str) -> str:
-        if any(character in value for character in "\r\n") or not value.isascii():
+        if not value.isascii() or any(ord(character) < 32 or ord(character) == 127 for character in value):
             raise ValueError("must be a valid ASCII media type")
-        parts = [part.strip() for part in value.split(";")]
+        parts: list[str] = []
+        start = 0
+        quoted = escaped = False
+        for index, character in enumerate(value):
+            if quoted and escaped:
+                escaped = False
+            elif quoted and character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = not quoted
+            elif character == ";" and not quoted:
+                parts.append(value[start:index].strip())
+                start = index + 1
+        if quoted or escaped:
+            raise ValueError("must have valid media type parameters")
+        parts.append(value[start:].strip())
         if not parts or "/" not in parts[0]:
             raise ValueError("must be a valid media type")
         media_parts = parts[0].split("/")
@@ -663,10 +678,20 @@ class RegisterArtifactRequest(_StrictPlanModel):
             name, parameter_value = (part.strip() for part in parameter.split("=", 1))
             if _MEDIA_TYPE_TOKEN.fullmatch(name) is None or not parameter_value:
                 raise ValueError("must have valid media type parameters")
-            if not (
-                _MEDIA_TYPE_TOKEN.fullmatch(parameter_value) is not None
-                or (len(parameter_value) >= 2 and parameter_value[0] == parameter_value[-1] == '"')
-            ):
+            if parameter_value.startswith('"'):
+                if not parameter_value.endswith('"') or len(parameter_value) < 2:
+                    raise ValueError("must have valid media type parameters")
+                escaped = False
+                for character in parameter_value[1:-1]:
+                    if escaped:
+                        escaped = False
+                    elif character == "\\":
+                        escaped = True
+                    elif character == '"':
+                        raise ValueError("must have valid media type parameters")
+                if escaped:
+                    raise ValueError("must have valid media type parameters")
+            elif _MEDIA_TYPE_TOKEN.fullmatch(parameter_value) is None:
                 raise ValueError("must have valid media type parameters")
             normalized += f";{name.lower()}={parameter_value}"
         if len(normalized) > 255:

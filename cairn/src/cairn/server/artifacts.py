@@ -91,11 +91,8 @@ def _artifact_from_row(row: sqlite3.Row) -> ArtifactMetadata:
     except (json.JSONDecodeError, TypeError, ValueError, ValidationError) as exc:
         raise HTTPException(409, "Artifact row is invalid") from exc
     content = row["content"]
-    if not isinstance(content, bytes):
-        try:
-            content = bytes(content)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(409, "Artifact row is invalid") from exc
+    if type(content) is not bytes:
+        raise HTTPException(409, "Artifact row is invalid")
     if len(content) != artifact.byte_length or hashlib.sha256(content).hexdigest() != artifact.sha256:
         raise HTTPException(409, "Artifact row is invalid")
     return artifact
@@ -146,6 +143,38 @@ def _request_hash(
 
 def _scope(execution_id: str) -> str:
     return f"execution:{execution_id}"
+
+
+def _require_replay_authority(execution: sqlite3.Row) -> None:
+    if execution["revoked_at"] is not None:
+        raise HTTPException(409, "Execute identity is not current")
+    if execution["status"] == "succeeded":
+        try:
+            _canonical_timestamp(execution["finished_at"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(409, "Execute identity is not current") from exc
+        return
+    if execution["status"] not in {"claimed", "running"}:
+        raise HTTPException(409, "Execute identity is not current")
+    try:
+        lease_expires_at = _canonical_timestamp(execution["lease_expires_at"])
+        now = _canonical_timestamp(utcnow())
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(409, "Execute identity is not current") from exc
+    if lease_expires_at <= now:
+        raise HTTPException(409, "Execute identity is not current")
+
+
+def _require_safe_artifact_revisions(execution: sqlite3.Row) -> None:
+    maximum = 2**53 - 1
+    values = tuple(execution[name] for name in (
+        "knowledge_revision", "planning_revision", "event_seq",
+    ))
+    if (
+        any(type(value) is not int or not 0 <= value <= maximum for value in values)
+        or execution["event_seq"] >= maximum
+    ):
+        raise HTTPException(409, "Project revisions cannot advance safely")
 
 
 def _invalid_receipt() -> HTTPException:
@@ -208,6 +237,7 @@ def _validate_replay(
     receipt: StoredReceipt,
     execution: sqlite3.Row,
     submitted: RegisterArtifactRequest,
+    submitted_content: bytes,
     project_id: str,
     actor_id: str,
     submission_key: str,
@@ -251,7 +281,6 @@ def _validate_replay(
     submitted_provenance = (
         submitted.provenance.model_dump(mode="json") if submitted.provenance is not None else None
     )
-    submitted_content = submitted.decoded_content()
     if (
         not _strict_equal(response_body, persisted.model_dump(mode="json"))
         or persisted.execution_id != execution_id
@@ -349,6 +378,8 @@ def register_artifact(
     generation: int,
 ) -> ArtifactCommandResult:
     path = f"/projects/{project_id}/artifacts"
+    if body.provenance is not None:
+        raise HTTPException(422, "Artifact provenance authority is not available")
     request_hash = _request_hash(
         path=path,
         body=body,
@@ -375,11 +406,13 @@ def register_artifact(
             request_hash=request_hash,
         )
         if receipt is not None:
+            _require_replay_authority(execution)
             return _validate_replay(
                 conn,
                 receipt=receipt,
                 execution=execution,
                 submitted=body,
+                submitted_content=content,
                 project_id=project_id,
                 actor_id=actor_id,
                 submission_key=submission_key,
@@ -398,20 +431,16 @@ def register_artifact(
             owner_actor=actor_id,
             now=now,
         )
+        _require_safe_artifact_revisions(current)
         artifact_id = _new_artifact_id(conn)
         digest = hashlib.sha256(content).hexdigest()
-        provenance_json = (
-            json.dumps(body.provenance.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":"))
-            if body.provenance is not None
-            else None
-        )
         conn.execute(
             "INSERT INTO artifacts "
             "(artifact_id, project_id, execution_id, kind, media_type, byte_length, sha256, "
             "content, redaction, provenance_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 artifact_id, project_id, execution_id, body.kind, body.media_type,
-                len(content), digest, content, body.redaction, provenance_json, now,
+                len(content), digest, content, body.redaction, None, now,
             ),
         )
         updated = conn.execute(
@@ -495,4 +524,4 @@ def get_artifact_content(project_id: str, artifact_id: str) -> ArtifactContent:
         if row is None:
             raise HTTPException(404, "Artifact not found")
         metadata = _artifact_from_row(row)
-        return ArtifactContent(metadata=metadata, content=bytes(row["content"]))
+        return ArtifactContent(metadata=metadata, content=row["content"])

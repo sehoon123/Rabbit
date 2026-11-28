@@ -48,6 +48,8 @@ class ProtocolError(RuntimeError):
 
 
 _IJSON_MAX_INTEGER = 2**53 - 1
+_MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+_ARTIFACT_STREAM_CHUNK_BYTES = 64 * 1024
 _CANONICAL_INTEGER = re.compile(r"0|[1-9][0-9]*")
 
 
@@ -729,6 +731,8 @@ class CairnClient:
     ) -> ApiResult:
         if type(content) is not bytes:
             raise ValueError("Artifact content must be bytes")
+        if len(content) > _MAX_ARTIFACT_BYTES:
+            raise ValueError("Artifact content exceeds 8 MiB")
         request = self._artifact_adapter.validate_python(
             {
                 "kind": kind,
@@ -749,7 +753,7 @@ class CairnClient:
 
         def send() -> ApiResult:
             result = self._request_json("POST", path, json=body, headers=headers)
-            if result.ok:
+            if result.status_code == 201 and not result.uncertain:
                 try:
                     artifact = validate_artifact_metadata_response(
                         result.data,
@@ -757,14 +761,18 @@ class CairnClient:
                         identity=identity,
                         submitted=request,
                     )
-                    _revisions, returned = validate_execute_command_headers(
+                    revisions, returned = validate_execute_command_headers(
                         result.headers, identity,
                     )
+                    if revisions[2] < 1:
+                        raise ValueError("Artifact registration event sequence is invalid")
                     if returned.lease_expires_at <= artifact.created_at:
                         raise ValueError("Artifact registration lease does not extend past command time")
                     result.data = artifact
                 except ValueError:
                     result.uncertain = True
+            elif result.ok:
+                result.uncertain = True
             return result
 
         result = send()
@@ -778,7 +786,7 @@ class CairnClient:
             response = self._session().get(self._url(path), timeout=self._timeout)
         except requests.RequestException as exc:
             raise ProtocolError("Artifact metadata transport failed", 0, str(exc)) from exc
-        if not 200 <= response.status_code < 300:
+        if response.status_code != 200:
             raise ProtocolError(
                 "Artifact metadata request rejected", response.status_code, response.text,
             )
@@ -798,31 +806,50 @@ class CairnClient:
         metadata = self.get_artifact_metadata(project_id, artifact_id)
         path = f"/projects/{project_id}/artifacts/{artifact_id}/content"
         try:
-            response = self._session().get(self._url(path), timeout=self._timeout)
+            response = self._session().get(
+                self._url(path), timeout=self._timeout, stream=True,
+            )
         except requests.RequestException as exc:
             raise ProtocolError("Artifact content transport failed", 0, str(exc)) from exc
-        if not 200 <= response.status_code < 300:
-            raise ProtocolError(
-                "Artifact content request rejected", response.status_code, response.text,
-            )
-        content = bytes(response.content)
+        if response.status_code != 200:
+            response.close()
+            raise ProtocolError("Artifact content request rejected", response.status_code)
         headers = CaseInsensitiveDict(response.headers)
         try:
             length = _parse_canonical_integer(headers["Content-Length"])
         except (KeyError, TypeError, ValueError) as exc:
+            response.close()
             raise ProtocolError("Artifact content headers are malformed", response.status_code) from exc
         if (
-            headers.get("Content-Type") != metadata.media_type
+            not 0 <= length <= _MAX_ARTIFACT_BYTES
             or length != metadata.byte_length
-            or len(content) != metadata.byte_length
-            or hashlib.sha256(content).hexdigest() != metadata.sha256
+            or headers.get("Content-Type") != metadata.media_type
             or headers.get("X-Content-SHA256") != metadata.sha256
             or headers.get("ETag") != f'"{metadata.sha256}"'
             or headers.get("X-Content-Type-Options") != "nosniff"
-            or not headers.get("Content-Disposition", "").lower().startswith("attachment;")
+            or headers.get("Content-Disposition")
+            != f'attachment; filename="{metadata.artifact_id}"'
         ):
+            response.close()
             raise ProtocolError("Artifact content response is malformed", response.status_code)
-        return content
+        content = bytearray()
+        digest = hashlib.sha256()
+        try:
+            for chunk in response.iter_content(chunk_size=_ARTIFACT_STREAM_CHUNK_BYTES):
+                if not chunk:
+                    continue
+                if len(content) + len(chunk) > length or len(content) + len(chunk) > _MAX_ARTIFACT_BYTES:
+                    raise ValueError("Artifact content exceeds declared bounds")
+                content.extend(chunk)
+                digest.update(chunk)
+        except (requests.RequestException, TypeError, ValueError) as exc:
+            response.close()
+            raise ProtocolError("Artifact content response is malformed", response.status_code) from exc
+        finally:
+            response.close()
+        if len(content) != length or digest.hexdigest() != metadata.sha256:
+            raise ProtocolError("Artifact content response is malformed", response.status_code)
+        return bytes(content)
 
     # ── Steps ──────────────────────────────────────────────────────────
 
