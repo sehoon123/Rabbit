@@ -61,7 +61,7 @@ import {
   X,
 } from "lucide-react";
 import { apiRequest, downloadFromApi } from "./api";
-import { getBrowserStorage } from "./i18n/core.js";
+import { errorMessageDescriptor, getBrowserStorage, resolveLocalizedMessage } from "./i18n/core.js";
 import { SUPPORTED_LOCALES, useI18n } from "./i18n/index.jsx";
 import {
   createAuthGenerationController,
@@ -69,12 +69,15 @@ import {
   executeAuthFencedDelete,
 } from "./authGeneration";
 import {
+  PROJECT_STATUS_SESSION_EXPIRED_TOAST,
+  PROJECT_STATUS_UPDATED_TOAST,
   createProjectStatusController,
   createProjectStatusRefreshRegistry,
   isDefinitiveProjectStatusError,
   prepareProjectSubmission,
   prepareSubmission,
   projectIdFromCreation,
+  projectStatusErrorToast,
 } from "./projectSubmission";
 import { buildFactGraph, fitFactGraph } from "./graphModel";
 import NotificationBell from "./components/notifications/NotificationBell";
@@ -97,7 +100,7 @@ import {
   cn,
   confidenceLabel,
   go,
-  goalStatusLabel,
+  goalStatusMeta,
   healthLabel as localizedHealthLabel,
   offsetDateKey,
   outcomeLabel,
@@ -168,11 +171,7 @@ function useRoute() {
   return route;
 }
 
-function toastMessage(error, fallbackMessage = "") {
-  return error?.messageKey
-    ? { messageKey: error.messageKey, messageParams: error.messageParams, message: error.message }
-    : { message: error?.message || fallbackMessage };
-}
+const toastMessage = errorMessageDescriptor;
 
 function useAsyncAction(setToast, authController) {
   return useCallback(
@@ -330,7 +329,11 @@ export default function App() {
         return true;
       } catch (error) {
         authController.completeLogout(ticket, false);
-        setToast({ type: "danger", ...toastMessage(error, t("shell.logoutFailed")) });
+        setToast({
+          type: "danger",
+          ...toastMessage(error),
+          ...(!error?.messageKey && !error?.message ? { messageKey: "shell.logoutFailed" } : {}),
+        });
         return false;
       } finally {
         logoutPromiseRef.current = null;
@@ -339,7 +342,7 @@ export default function App() {
     })();
     logoutPromiseRef.current = request;
     return request;
-  }, [authController, t]);
+  }, [authController]);
 
   const publishStatusRefresh = useCallback((snapshot, projectId) => {
     if (!authController.isCurrent(snapshot)) return;
@@ -362,7 +365,7 @@ export default function App() {
         apiRequest(request.path, request.options)
       );
       if (outcome.started && authController.isCurrent(snapshot)) {
-        setToast({ type: "success", message: t("shell.projectStatusUpdated") });
+        setToast(PROJECT_STATUS_UPDATED_TOAST);
         publishStatusRefresh(snapshot, command.projectId);
       }
       return outcome.started;
@@ -372,17 +375,17 @@ export default function App() {
         if (authController.expire(snapshot)) {
           setToast(null);
           setUser(null);
-          setToast({ type: "danger", message: t("shell.sessionExpired") });
+          setToast(PROJECT_STATUS_SESSION_EXPIRED_TOAST);
         }
         return false;
       }
-      setToast({ type: "danger", ...toastMessage(error, t("common.operationFailed")) });
+      setToast(projectStatusErrorToast(error));
       if (isDefinitiveProjectStatusError(error)) {
         publishStatusRefresh(snapshot, command.projectId);
       }
       return false;
     }
-  }, [authController, publishStatusRefresh, statusController, t]);
+  }, [authController, publishStatusRefresh, statusController]);
 
   if (!authChecked || authTransitioning) {
     return (
@@ -686,7 +689,13 @@ function GlobalSearch({ setToast, placeholder, shortcutLabel = "" }) {
         setData({ vulnerabilities, projects });
         setOpen(true);
       } catch (error) {
-        if (!cancelled && setToast) setToast({ type: "danger", ...toastMessage(error, t("search.failed")) });
+        if (!cancelled && setToast) {
+          setToast({
+            type: "danger",
+            ...toastMessage(error),
+            ...(!error?.messageKey && !error?.message ? { messageKey: "search.failed" } : {}),
+          });
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -695,7 +704,7 @@ function GlobalSearch({ setToast, placeholder, shortcutLabel = "" }) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [term, ensureData, setToast, t]);
+  }, [term, ensureData, setToast]);
 
   useEffect(() => {
     const onClick = (event) => {
@@ -2116,7 +2125,7 @@ function ProjectCampaignPreview({ campaign, loading }) {
     );
   }
 
-  const goalMeta = campaignGoalMeta(t, campaign.goal_status);
+  const goalMeta = goalStatusMeta(t, campaign.goal_status);
 
   return (
     <section className="project-briefing">
@@ -3500,7 +3509,7 @@ function ProjectCampaignPanel({ campaign }) {
     );
   }
 
-  const goalMeta = campaignGoalMeta(t, campaign.goal_status);
+  const goalMeta = goalStatusMeta(t, campaign.goal_status);
   const projectMeta = projectStatusBadgeMeta(t, campaign.project_status);
 
   return (
@@ -3582,11 +3591,6 @@ function CampaignListBlock({ title, children }) {
       <div className="project-campaign-list">{children}</div>
     </section>
   );
-}
-
-function campaignGoalMeta(t, status) {
-  const tones = { achieved: "success", in_progress: "warning", blocked: "danger" };
-  return { label: goalStatusLabel(t, status), tone: tones[status] || "muted" };
 }
 
 function projectStatusBadgeMeta(t, status) {
@@ -3752,7 +3756,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
     const fallback = { severity: "", project_id: "", status: "", search: route?.search || "", date_from: "", date_to: "" };
     if (typeof window === "undefined") return fallback;
     try {
-      const raw = window.localStorage.getItem(VULN_FILTERS_STORAGE_KEY);
+      const raw = getBrowserStorage(window)?.getItem(VULN_FILTERS_STORAGE_KEY);
       const saved = raw ? JSON.parse(raw) : {};
       return { ...fallback, ...saved, search: route?.search || saved?.search || "" };
     } catch {
@@ -3968,7 +3972,11 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    window.localStorage.setItem(VULN_FILTERS_STORAGE_KEY, JSON.stringify(filters));
+    try {
+      getBrowserStorage(window)?.setItem(VULN_FILTERS_STORAGE_KEY, JSON.stringify(filters));
+    } catch {
+      // Filter persistence is optional in storage-restricted browsers.
+    }
   }, [filters]);
 
   useEffect(() => {
@@ -4822,7 +4830,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
       setReportHint("证明截图已保存，生成客户报告时会自动插入。");
       await loadScreenshotEvidence();
     } catch (error) {
-      setReportHint(error.message || "证明截图上传失败");
+      setReportHint(toastMessage(error, "证明截图上传失败"));
     } finally {
       setScreenshotUploading(false);
     }
@@ -4856,9 +4864,9 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
       }
     } catch (error) {
       if (!reportDraft) {
-        setReportError(error.message || "报告草稿生成失败");
+        setReportError(toastMessage(error, "报告草稿生成失败"));
       }
-      setReportHint("模型暂时不可用，当前保留模板版草稿。");
+      setReportHint(toastMessage(error, "模型暂时不可用，当前保留模板版草稿。"));
     } finally {
       setReportRefreshing(false);
     }
@@ -4892,7 +4900,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
       } catch (error) {
         if (cancelled) return;
         setReportDraft(null);
-        setReportError(error.message || "报告草稿生成失败");
+        setReportError(toastMessage(error, "报告草稿生成失败"));
       } finally {
         if (!cancelled) {
           setReportLoading(false);
@@ -5145,6 +5153,9 @@ function ProofPacket({ packet, index }) {
 }
 
 function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, onRefresh }) {
+  const { t } = useI18n();
+  const errorMessage = typeof error === "string" ? error : resolveLocalizedMessage(error, t);
+  const hintMessage = typeof hint === "string" ? hint : resolveLocalizedMessage(hint, t);
   const statusChip = loading
     ? "loading"
     : error
@@ -5181,7 +5192,7 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
           模型重生成
         </button>
       </div>
-      {!!hint && hint !== statusLabel && <small className="report-draft-hint">{hint}</small>}
+      {!!hintMessage && hintMessage !== statusLabel && <small className="report-draft-hint">{hintMessage}</small>}
       {loading ? (
         <div className="report-draft-card report-draft-loading">
           <Loader2 className="spin" size={16} />
@@ -5190,7 +5201,7 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
       ) : error ? (
         <div className="report-draft-card report-draft-error">
           <strong>报告草稿暂不可用</strong>
-          <p>{error}</p>
+          <p>{errorMessage}</p>
         </div>
       ) : !report ? (
         <div className="report-draft-card report-draft-error">

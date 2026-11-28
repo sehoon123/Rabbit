@@ -6,6 +6,7 @@ import {
   TASK_TYPES,
   commonAriaLabels,
   confidenceLabel,
+  goalStatusMeta,
   groupNotificationsByDate,
   healthLabel,
   projectStatusLabel,
@@ -52,6 +53,7 @@ test("enum and metadata lookup reject inherited property names", () => {
   const t = createTranslator("en");
   for (const value of ["constructor", "toString", "__proto__"]) {
     assert.equal(severityLabel(t, value, { development: false }), value);
+    assert.deepEqual(goalStatusMeta(t, value), { label: value, tone: "muted" });
   }
 });
 

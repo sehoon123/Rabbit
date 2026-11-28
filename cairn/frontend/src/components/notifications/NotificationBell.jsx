@@ -13,6 +13,7 @@ export default function NotificationBell({ setToast }) {
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState("all");
   const wrapRef = useRef(null);
+  const panelId = "notification-panel";
 
   const loadCount = useCallback(async () => {
     try {
@@ -128,14 +129,14 @@ export default function NotificationBell({ setToast }) {
         onClick={togglePanel}
         aria-label={t("notification.bellLabel", { count })}
         aria-expanded={open}
-        aria-haspopup="dialog"
+        aria-controls={panelId}
         title={t("notification.title")}
       >
         <Bell size={16} />
         {count > 0 && <span className="notification-dot">{count > 99 ? "99+" : count}</span>}
       </button>
       {open && (
-        <div className="notification-panel">
+        <div className="notification-panel" id={panelId}>
           <header className="notification-panel-head">
             <div className="notification-panel-title">
               <strong>{t("notification.title")}</strong>

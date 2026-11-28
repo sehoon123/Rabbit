@@ -1,3 +1,23 @@
+import { errorMessageDescriptor } from "./i18n/core.js";
+
+export const PROJECT_STATUS_UPDATED_TOAST = Object.freeze({
+  type: "success",
+  messageKey: "shell.projectStatusUpdated",
+});
+
+export const PROJECT_STATUS_SESSION_EXPIRED_TOAST = Object.freeze({
+  type: "danger",
+  messageKey: "shell.sessionExpired",
+});
+
+export function projectStatusErrorToast(error) {
+  return {
+    type: "danger",
+    ...errorMessageDescriptor(error),
+    ...(!error?.messageKey && !error?.message ? { messageKey: "common.operationFailed" } : {}),
+  };
+}
+
 export function prepareSubmission(previous, body, makeKey = () => crypto.randomUUID()) {
   const signature = JSON.stringify(body);
   if (previous?.signature === signature) return previous;

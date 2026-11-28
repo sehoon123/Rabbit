@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { apiRequest } from "../src/api.js";
-import { createTranslator, resolveLocalizedMessage } from "../src/i18n/core.js";
+import { createTranslator, errorMessageDescriptor, resolveLocalizedMessage } from "../src/i18n/core.js";
 
 function malformedSuccess() {
   return new Response("{", {
@@ -33,20 +33,22 @@ test("a malformed success from a non-receipted writer keeps uncertainty and a st
   );
 });
 
-test("a delayed API fallback resolves with the locale current after the response", async (context) => {
+test("the screenshot consumer keeps malformed-success uncertainty and refresh-before-retry guidance", async (context) => {
   let release;
   useFetch(context, () => new Promise((resolve) => { release = resolve; }));
-  const request = apiRequest("/api/templates", { method: "POST", body: { title: "Template" } });
+  const request = apiRequest("/api/vulnerabilities/vuln-1/evidence/screenshot", {
+    method: "POST",
+    body: { filename: "proof.png", content_base64: "cHJvb2Y=" },
+  });
 
   release(malformedSuccess());
   const error = await request.catch((caught) => caught);
-  const toast = {
-    message: error.message,
-    messageKey: error.messageKey,
-    messageParams: error.messageParams,
-  };
-  assert.match(resolveLocalizedMessage(toast, createTranslator("en")), /operation may have succeeded/);
-  assert.match(resolveLocalizedMessage(toast, createTranslator("ko-KR")), /작업이 반영되었을 수 있으므로/);
+  const inlineMessage = errorMessageDescriptor(error, "证明截图上传失败");
+  assert.equal(inlineMessage.messageKey, "api.incompleteUncertain");
+  assert.equal(inlineMessage.uncertain, true);
+  assert.match(resolveLocalizedMessage(inlineMessage, createTranslator("en")), /may have succeeded; refresh the status before retrying/);
+  assert.match(resolveLocalizedMessage(inlineMessage, createTranslator("ko-KR")), /작업이 반영되었을 수 있으므로/);
+  assert.notEqual(resolveLocalizedMessage(inlineMessage, createTranslator("ko-KR")), "证明截图上传失败");
 });
 
 test("a malformed success from a receipt-backed writer requests same-key retry", async (context) => {

@@ -100,3 +100,28 @@ New/updated tests cover delayed API completion followed by locale-dependent rend
 - Native Korean IME behavior was not exercised; only the existing composition-event unit coverage remains.
 - The existing Vite chunk-size warning remains and was not expanded into performance work.
 - The product-screen and server/report/document-generation inventory above remains deliberately deferred. No server/PDF/DOCX code, generated static snapshot, dependency, benchmark, provider call, or wire/storage/schema value changed.
+
+## Second rereview remediation follow-up
+
+Candidate rereviewed: `d3123053eb4c84bd5708ada9ebaba615c39c08df`.
+
+All six remaining bounded findings were remediated:
+
+- Screenshot upload and report draft/regenerate inline errors now retain message keys, named parameters, raw messages, and uncertainty, then resolve keyed text with the provider current at render. The screenshot malformed-success regression verifies refresh-before-retry guidance instead of the generic upload fallback.
+- Project-status completion, session expiry, and empty-detail fallback use stable keyed toast descriptors. Raw server detail remains raw. The same stale-translation pattern was removed from connected async logout and global-search fallback toasts.
+- `I18nProvider` now has explicit `ownsLocaleSideEffects` ownership. Only the production and standalone preview entries opt in to saved-preference reads/writes and `document.lang`; non-owning providers default to `ko-KR` and have no shared side effects.
+- Vulnerability filter initialization and persistence use guarded storage access, and persistence catches denied `setItem` calls.
+- The notification bell is a disclosure with `aria-expanded` and `aria-controls` linked to a stable panel ID, without a false dialog popup claim.
+- Campaign goal tone metadata requires an own property; prototype-key tests cover `constructor`, `toString`, and `__proto__` label and tone fallback.
+
+### Second follow-up validation
+
+Run from `cairn/frontend` unless stated otherwise:
+
+- `npm test` — passed; 50/50 Node tests.
+- `VITE_OUT_DIR=/tmp/rabbit-ko-production-build npm run build` — passed; Vite transformed 1,899 modules.
+- `npm run build:graph-preview` — passed; Vite transformed 1,899 modules into `/tmp/rabbit-graph-preview`.
+- `git diff --check` — passed.
+- Both builds retained the pre-existing large-chunk warning and used temporary outputs; tracked generated static remained unchanged.
+
+No browser, native Korean IME, or screen-reader run was performed in this follow-up. No dependency, server/report/document, generated static, wire/UTC/evidence, provider/model, benchmark, or push work was added.

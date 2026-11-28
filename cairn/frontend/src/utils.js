@@ -21,6 +21,12 @@ export const STATUS_META = Object.freeze({
   disabled: { tone: "muted" },
 });
 
+const GOAL_STATUS_TONES = Object.freeze({
+  achieved: "success",
+  in_progress: "warning",
+  blocked: "danger",
+});
+
 export const TASK_TYPES = Object.freeze(["decide", "execute"]);
 
 const LABEL_KEYS = Object.freeze({
@@ -70,6 +76,13 @@ export function severityMeta(t, value) {
 
 export function projectStatusMeta(t, value) {
   return { ...(hasOwn(STATUS_META, value) ? STATUS_META[value] : { tone: "muted" }), label: projectStatusLabel(t, value) };
+}
+
+export function goalStatusMeta(t, value) {
+  return {
+    label: goalStatusLabel(t, value),
+    tone: hasOwn(GOAL_STATUS_TONES, value) ? GOAL_STATUS_TONES[value] : "muted",
+  };
 }
 
 export function workerStatusMeta(t, value) {

@@ -8,6 +8,7 @@ import {
   KOREAN_FALLBACK_ALLOWLIST,
   LOCALE_STORAGE_KEY,
   applyLocale,
+  createLocaleSideEffectController,
   createTranslator,
   dictionaryParity,
   formatDateKey,
@@ -89,6 +90,44 @@ test("locale persistence and document lang application tolerate denied storage",
   assert.equal(readStoredLocale({ getItem: () => { throw new Error("blocked"); } }), "ko-KR");
 });
 
+test("only the explicit document entry owner reads and writes locale side effects", () => {
+  const values = new Map([[LOCALE_STORAGE_KEY, "en"]]);
+  let storageReads = 0;
+  let storageWrites = 0;
+  const storage = {
+    getItem: (key) => {
+      storageReads += 1;
+      return values.get(key) ?? null;
+    },
+    setItem: (key, value) => {
+      storageWrites += 1;
+      values.set(key, value);
+    },
+  };
+  const attributes = new Map();
+  const documentElement = { setAttribute: (key, value) => attributes.set(key, value) };
+  const browser = { localStorage: storage };
+  const owner = createLocaleSideEffectController({ ownsLocaleSideEffects: true, browser, documentElement });
+  const nonOwner = createLocaleSideEffectController({ browser, documentElement });
+
+  assert.equal(owner.readInitialLocale(), "en");
+  assert.equal(nonOwner.readInitialLocale(), "ko-KR");
+  assert.equal(storageReads, 1);
+
+  nonOwner.apply("en");
+  assert.equal(storageWrites, 0);
+  assert.equal(attributes.has("lang"), false);
+
+  owner.apply("ko-KR");
+  assert.equal(storageWrites, 1);
+  assert.equal(values.get(LOCALE_STORAGE_KEY), "ko-KR");
+  assert.equal(attributes.get("lang"), "ko-KR");
+
+  nonOwner.apply("en");
+  assert.equal(storageWrites, 1);
+  assert.equal(attributes.get("lang"), "ko-KR");
+});
+
 test("independent consumers retain their own translators and explicit format locales", () => {
   const ko = createTranslator("ko-KR");
   const en = createTranslator("en");
@@ -135,15 +174,14 @@ test("relative presentation covers seconds, minutes, hours, and days in both loc
   }
 });
 
-test("delayed message descriptors resolve with the translator current at render", () => {
-  const delayedMessage = { messageKey: "worker.batchSdkPassed", messageParams: { count: 1 } };
-  assert.equal(
-    resolveLocalizedMessage(delayedMessage, createTranslator("ko-KR")),
-    "일괄 테스트 완료: Worker 1개 로컬 SDK 사전 점검 통과",
-  );
-  assert.equal(
-    resolveLocalizedMessage(delayedMessage, createTranslator("en")),
-    "Batch Worker local SDK preflight checks passed: 1",
-  );
+test("delayed project status descriptors resolve with the translator current at render", () => {
+  const success = { messageKey: "shell.projectStatusUpdated" };
+  const expired = { messageKey: "shell.sessionExpired" };
+  const fallback = { messageKey: "common.operationFailed" };
+
+  assert.equal(resolveLocalizedMessage(success, createTranslator("ko-KR")), "프로젝트 상태를 업데이트했습니다");
+  assert.equal(resolveLocalizedMessage(success, createTranslator("en")), "Project status updated");
+  assert.equal(resolveLocalizedMessage(expired, createTranslator("en")), "Your session has expired. Sign in again.");
+  assert.equal(resolveLocalizedMessage(fallback, createTranslator("en")), "Operation failed");
   assert.equal(resolveLocalizedMessage({ message: "raw server detail" }, createTranslator("ko-KR")), "raw server detail");
 });

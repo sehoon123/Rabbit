@@ -51,4 +51,4 @@ function Preview() {
   </main>;
 }
 
-createRoot(document.getElementById("root")).render(<I18nProvider><Preview /></I18nProvider>);
+createRoot(document.getElementById("root")).render(<I18nProvider ownsLocaleSideEffects><Preview /></I18nProvider>);

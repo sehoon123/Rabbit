@@ -42,6 +42,21 @@ export function applyLocale(locale, { storage, documentElement } = {}) {
   return next;
 }
 
+export function createLocaleSideEffectController({
+  ownsLocaleSideEffects = false,
+  browser = null,
+  documentElement = null,
+} = {}) {
+  return Object.freeze({
+    readInitialLocale: () => ownsLocaleSideEffects
+      ? readStoredLocale(getBrowserStorage(browser))
+      : DEFAULT_LOCALE,
+    apply: (locale) => ownsLocaleSideEffects
+      ? applyLocale(locale, { storage: getBrowserStorage(browser), documentElement })
+      : validateLocale(locale),
+  });
+}
+
 export function createTranslator(locale, {
   dictionaries = DICTIONARIES,
   development = false,
@@ -70,6 +85,17 @@ export function createTranslator(locale, {
   };
   Object.defineProperty(translate, "warningHistory", { value: warningHistory });
   return translate;
+}
+
+export function errorMessageDescriptor(error, fallbackMessage = "") {
+  return error?.messageKey
+    ? {
+        messageKey: error.messageKey,
+        messageParams: error.messageParams,
+        message: error.message,
+        uncertain: error.uncertain,
+      }
+    : { message: error?.message || fallbackMessage, uncertain: error?.uncertain };
 }
 
 export function resolveLocalizedMessage(message, t) {

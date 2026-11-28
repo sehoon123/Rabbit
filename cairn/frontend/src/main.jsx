@@ -6,7 +6,7 @@ import "./styles.css";
 
 createRoot(document.getElementById("root")).render(
   <React.StrictMode>
-    <I18nProvider>
+    <I18nProvider ownsLocaleSideEffects>
       <App />
     </I18nProvider>
   </React.StrictMode>,

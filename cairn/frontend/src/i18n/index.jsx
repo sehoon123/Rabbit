@@ -4,15 +4,13 @@ import {
   DEFAULT_LOCALE,
   DISPLAY_TIME_ZONE,
   SUPPORTED_LOCALES,
-  applyLocale,
+  createLocaleSideEffectController,
   createTranslator,
   formatDate,
   formatDateKey,
   formatDateTime,
   formatRelative,
   formatTimeOfDay,
-  getBrowserStorage,
-  readStoredLocale,
   validateLocale,
 } from "./core.js";
 
@@ -20,11 +18,14 @@ const I18nContext = createContext(null);
 
 export { DEFAULT_LOCALE, DISPLAY_TIME_ZONE, SUPPORTED_LOCALES };
 
-export function I18nProvider({ children }) {
+export function I18nProvider({ children, ownsLocaleSideEffects = false }) {
   const warningHistory = useRef(new Set());
-  const [locale, setLocaleState] = useState(() =>
-    readStoredLocale(getBrowserStorage(typeof window === "undefined" ? null : window))
-  );
+  const sideEffects = useMemo(() => createLocaleSideEffectController({
+    ownsLocaleSideEffects,
+    browser: typeof window === "undefined" ? null : window,
+    documentElement: typeof document === "undefined" ? null : document.documentElement,
+  }), [ownsLocaleSideEffects]);
+  const [locale, setLocaleState] = useState(() => sideEffects.readInitialLocale());
   const t = useMemo(
     () => createTranslator(locale, {
       development: import.meta.env.DEV,
@@ -35,11 +36,8 @@ export function I18nProvider({ children }) {
   const setLocale = useCallback((nextLocale) => setLocaleState(validateLocale(nextLocale)), []);
 
   useEffect(() => {
-    applyLocale(locale, {
-      storage: getBrowserStorage(typeof window === "undefined" ? null : window),
-      documentElement: typeof document === "undefined" ? null : document.documentElement,
-    });
-  }, [locale]);
+    sideEffects.apply(locale);
+  }, [locale, sideEffects]);
 
   const value = useMemo(() => ({
     locale,

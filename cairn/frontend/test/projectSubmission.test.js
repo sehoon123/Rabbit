@@ -1,15 +1,31 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createTranslator, resolveLocalizedMessage } from "../src/i18n/core.js";
 import {
+  PROJECT_STATUS_SESSION_EXPIRED_TOAST,
+  PROJECT_STATUS_UPDATED_TOAST,
   createProjectStatusController,
   createProjectStatusRefreshRegistry,
   prepareProjectStatusSubmission,
   prepareProjectSubmission,
   prepareSubmission,
   projectIdFromCreation,
+  projectStatusErrorToast,
   validateProjectStatusResponse,
 } from "../src/projectSubmission.js";
+
+
+test("project status toasts resolve after a delayed locale switch", () => {
+  const rawErrorToast = projectStatusErrorToast(new Error("raw server detail"));
+  const fallbackToast = projectStatusErrorToast(new Error());
+
+  assert.equal(resolveLocalizedMessage(PROJECT_STATUS_UPDATED_TOAST, createTranslator("en")), "Project status updated");
+  assert.equal(resolveLocalizedMessage(PROJECT_STATUS_SESSION_EXPIRED_TOAST, createTranslator("en")), "Your session has expired. Sign in again.");
+  assert.equal(resolveLocalizedMessage(fallbackToast, createTranslator("en")), "Operation failed");
+  assert.equal(resolveLocalizedMessage(PROJECT_STATUS_UPDATED_TOAST, createTranslator("ko-KR")), "프로젝트 상태를 업데이트했습니다");
+  assert.equal(resolveLocalizedMessage(rawErrorToast, createTranslator("ko-KR")), "raw server detail");
+});
 
 
 test("an unreadable committed response keeps the key for an unchanged retry", () => {
