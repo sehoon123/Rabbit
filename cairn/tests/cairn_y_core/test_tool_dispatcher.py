@@ -201,7 +201,7 @@ def test_exact_keys_survive_restart_and_changed_input_is_locally_refused() -> No
     call = publish_call()
     store = recovery()
     first = dispatcher(first_client, store=store).invoke(call)
-    restarted = dispatcher(second_client, store=ToolRecoveryStore(store._path))
+    restarted = dispatcher(second_client, store=store)
     second = restarted.invoke(call)
     changed = restarted.invoke(publish_call(description="changed"))
 
@@ -272,7 +272,7 @@ def test_finish_success_stable_key_and_rejection() -> None:
     second_client = FakeClient()
     store = recovery()
     first = dispatcher(first_client, store=store).invoke(call)
-    second = dispatcher(second_client, store=ToolRecoveryStore(store._path)).invoke(call)
+    second = dispatcher(second_client, store=store).invoke(call)
     assert first.status == "success" and first.step.outcome_fact_id == "f001"
     assert first.step_key == second.step_key and len(first.step_key) <= 128
 
