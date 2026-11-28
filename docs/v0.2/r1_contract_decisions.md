@@ -2,12 +2,22 @@
 
 이 문서는 PR-02의 첫 구현 단위에서 확정한 범위와 아직 확정하지 않은 계약을 기록한다. 이 단위는 versioned additive migration과 저장 기반만 제공하며 PR-02 전체 완료를 뜻하지 않는다.
 
+## A1 근거 조건 authority (migration v3)
+
+Migration v3(`rabbit:evidence-conditions:v3`)는 Rabbit이 독자적으로 제안한 근거 적용 조건 authority다. 공개 Cairn/Cairn_Y의 외부 상태·명시적 관계 원칙을 따르지만 CyberRadix/Cairn v2 내부 구현을 복제했다는 뜻이 아니다. v1/v2 SQL, source ID와 checksum은 그대로 보존하고 v3 checksum만 ordered registry 뒤에 추가한다. Upgrade는 기존과 같이 별도 `cairn migrate`에서 migration별 `BEGIN IMMEDIATE`로 수행하며 backfill, migration event, revision 변경은 없다.
+
+`evidence_condition_versions`와 `fact_condition_assertions`는 project-scoped event-linked append-only 기록이다. Server가 `ecs_` + 32 lowercase hex scope ID를 만들고 generation 1부터 시작한다. Advance는 label을 그대로 복사하고 generation만 올린다. Bind/advance/retract는 session-authenticated operator만 제출할 수 있고 body의 actor/creator/worker는 권한이 아니다. Fact, Artifact, source, Goal, Step, execution과 기존 receipt는 수정하지 않는다.
+
+각 command는 project-scoped receipt를 mutable 검사보다 먼저 조회한다. Fresh write는 strict project/epoch와 assertion 또는 generation CAS 및 no-op/cross-project 검사를 통과한 뒤 한 transaction에서 evidence event, typed row, K/P/E 각각 +1과 receipt를 commit한다. Exact replay는 저장 receipt/event/typed row/request hash/key digest를 검증하고 이후 변경과 관계없이 원 응답과 revision header를 반환한다. Active/stopped/completed Project 모두 operator correction을 허용하지만 status/epoch를 바꾸거나 resume/reopen하지 않는다.
+
+A1 authority는 현재 조건을 기록할 뿐 Fact를 참/거짓으로 판정하지 않는다. Projection, Decision context/prompt, browser UI, A2 relation과 managed task-input(C)은 후속 단위이며 v3 API/ProjectDetail/snapshot에는 추가 projection field가 없다. 따라서 기존 ProjectDetail canonical bytes와 create receipt wire shape는 유지된다.
+
 ## 명시적 migration과 startup
 
 - `cairn migrate --db-path <path>`가 legacy bootstrap/conversion, 기존 auth/product schema 준비와 ordered additive migration을 실행하는 명시적 entry point다. Legacy/bootstrap 경로는 v1이 없을 때만 실행한다.
-- `schema_migrations`는 version마다 immutable row 하나를 저장한다. Startup은 ordered registry의 모든 version/source/checksum을 읽어 검증할 뿐 schema를 변경하지 않는다. Exact v1은 `cairn migrate`의 valid prefix지만 startup에서는 v2 pending으로 fail closed 한다. Gap, unknown/duplicate version, source/checksum mismatch도 fail closed 한다.
+- `schema_migrations`는 version마다 immutable row 하나를 저장한다. Startup은 ordered registry의 모든 version/source/checksum을 읽어 검증할 뿐 schema를 변경하지 않는다. Exact v1/v2는 `cairn migrate`의 valid prefix지만 startup에서는 다음 ordered migration pending으로 fail closed 한다. Gap, unknown/duplicate version, source/checksum mismatch도 fail closed 한다.
 - `cairn serve --migrate`는 backup과 copy 검증을 끝낸 운영자가 명시적으로 선택하는 로컬 호환 경로다. Docker Compose의 기본 server command는 migration을 실행하지 않는다. 새 설치와 upgrade 모두 별도 `cairn migrate` 단계가 필요하다.
-- 각 missing migration은 row insert와 함께 독립 `BEGIN IMMEDIATE` transaction에서 적용된다. Fresh DB는 v1, v2 순서로 적용되고 재실행은 no-op이다. v2 실패는 committed v1을 보존하면서 v2 DDL/row만 rollback한다.
+- 각 missing migration은 row insert와 함께 독립 `BEGIN IMMEDIATE` transaction에서 적용된다. Fresh DB는 v1, v2, v3 순서로 적용되고 재실행은 no-op이다. 각 migration 실패는 이전 committed prefix를 보존하면서 해당 DDL/row만 rollback한다.
 
 ## baseline `source_commit`의 의미
 

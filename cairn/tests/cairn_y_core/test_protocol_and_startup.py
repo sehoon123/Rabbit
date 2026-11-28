@@ -30,7 +30,7 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
     second = runner.invoke(main, ["migrate", "--db-path", str(path)])
 
     assert first.exit_code == 0, first.output
-    assert "migration 2 applied" in first.output
+    assert "migration 3 applied" in first.output
     assert second.exit_code == 0, second.output
     assert "already current" in second.output
     with db.get_conn() as conn:
@@ -39,7 +39,8 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
         ).fetchall()
     assert [tuple(row) for row in rows] == [
         (db.R1_SCHEMA_VERSION, db.R1_SOURCE_COMMIT, db.R1_MIGRATION_CHECKSUM),
-        (db.LATEST_SCHEMA_VERSION, db.V2_SOURCE_ID, db.V2_MIGRATION_CHECKSUM),
+        (db.V2_SCHEMA_VERSION, db.V2_SOURCE_ID, db.V2_MIGRATION_CHECKSUM),
+        (db.V3_SCHEMA_VERSION, db.V3_SOURCE_ID, db.V3_MIGRATION_CHECKSUM),
     ]
 
 

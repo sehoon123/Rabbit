@@ -223,6 +223,193 @@ class _StrictPlanModel(BaseModel):
 
 _IJSON_MAX_INTEGER = 2**53 - 1
 _MAX_PLAN_DESCRIPTION_BYTES = 16 * 1024
+_MAX_EVIDENCE_SCOPE_LABEL_BYTES = 256
+_MAX_EVIDENCE_REASON_BYTES = 512
+
+
+def _validate_bounded_utf8(value: str, *, maximum: int, name: str) -> str:
+    if not value.strip():
+        raise ValueError(f"{name} must not be blank")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{name} must be valid UTF-8") from exc
+    if len(encoded) > maximum:
+        raise ValueError(f"{name} exceeds {maximum} UTF-8 bytes")
+    return value
+
+
+class ConditionRef(_StrictPlanModel):
+    scope_id: str = Field(pattern=r"^ecs_[0-9a-f]{32}$")
+    generation: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
+
+
+class _EvidenceCommandBase(_StrictPlanModel):
+    expected_project_epoch: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    reason: str = Field(min_length=1, max_length=_MAX_EVIDENCE_REASON_BYTES)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        return _validate_bounded_utf8(
+            value, maximum=_MAX_EVIDENCE_REASON_BYTES, name="reason"
+        )
+
+
+class BindConditionCommand(_EvidenceCommandBase):
+    command: Literal["bind"]
+    fact_id: str = Field(min_length=1, max_length=256)
+    expected_assertion_event_seq: int | None = Field(
+        ge=1, le=_IJSON_MAX_INTEGER
+    )
+    new_scope_label: str | None = Field(default=None, min_length=1, max_length=256)
+    condition_ref: ConditionRef | None = None
+
+    @field_validator("fact_id")
+    @classmethod
+    def validate_fact_id(cls, value: str) -> str:
+        return _validate_bounded_utf8(value, maximum=256, name="fact_id")
+
+    @field_validator("new_scope_label")
+    @classmethod
+    def validate_scope_label(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_bounded_utf8(
+            value, maximum=_MAX_EVIDENCE_SCOPE_LABEL_BYTES, name="scope label"
+        )
+
+    @model_validator(mode="after")
+    def validate_scope_choice(self) -> "BindConditionCommand":
+        if (self.new_scope_label is None) == (self.condition_ref is None):
+            raise ValueError("exactly one of new_scope_label or condition_ref is required")
+        return self
+
+
+class AdvanceConditionCommand(_EvidenceCommandBase):
+    command: Literal["advance"]
+    scope_id: str = Field(pattern=r"^ecs_[0-9a-f]{32}$")
+    expected_generation: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
+
+
+class RetractConditionCommand(_EvidenceCommandBase):
+    command: Literal["retract"]
+    fact_id: str = Field(min_length=1, max_length=256)
+    expected_assertion_event_seq: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
+
+    @field_validator("fact_id")
+    @classmethod
+    def validate_fact_id(cls, value: str) -> str:
+        return _validate_bounded_utf8(value, maximum=256, name="fact_id")
+
+
+EvidenceCommand = Annotated[
+    BindConditionCommand | AdvanceConditionCommand | RetractConditionCommand,
+    Field(discriminator="command"),
+]
+
+
+class _EvidenceResultBase(_StrictPlanModel):
+    project_id: str = Field(min_length=1, max_length=256)
+    event_seq: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
+
+
+class BindConditionResult(_EvidenceResultBase):
+    command: Literal["bind"]
+    fact_id: str = Field(min_length=1, max_length=256)
+    condition_ref: ConditionRef
+    scope_created: bool
+    assertion_event_seq: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
+
+
+class AdvanceConditionResult(_EvidenceResultBase):
+    command: Literal["advance"]
+    previous_ref: ConditionRef
+    condition_ref: ConditionRef
+
+
+class RetractConditionResult(_EvidenceResultBase):
+    command: Literal["retract"]
+    fact_id: str = Field(min_length=1, max_length=256)
+    previous_ref: ConditionRef
+    assertion_event_seq: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
+
+
+EvidenceCommandResult = Annotated[
+    BindConditionResult | AdvanceConditionResult | RetractConditionResult,
+    Field(discriminator="command"),
+]
+
+
+class _EvidenceEventPayloadBase(_StrictPlanModel):
+    reason: str = Field(min_length=1, max_length=_MAX_EVIDENCE_REASON_BYTES)
+    request_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    submission_key_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        return _validate_bounded_utf8(
+            value, maximum=_MAX_EVIDENCE_REASON_BYTES, name="reason"
+        )
+
+
+class BindConditionEventPayload(_EvidenceEventPayloadBase):
+    command: Literal["bind"]
+    fact_id: str = Field(min_length=1, max_length=256)
+    condition_ref: ConditionRef
+    new_scope_label: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @field_validator("new_scope_label")
+    @classmethod
+    def validate_scope_label(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_bounded_utf8(
+            value, maximum=_MAX_EVIDENCE_SCOPE_LABEL_BYTES, name="scope label"
+        )
+
+
+class AdvanceConditionEventPayload(_EvidenceEventPayloadBase):
+    command: Literal["advance"]
+    previous_ref: ConditionRef
+    condition_ref: ConditionRef
+    scope_label: str = Field(min_length=1, max_length=256)
+
+    @field_validator("scope_label")
+    @classmethod
+    def validate_scope_label(cls, value: str) -> str:
+        return _validate_bounded_utf8(
+            value, maximum=_MAX_EVIDENCE_SCOPE_LABEL_BYTES, name="scope label"
+        )
+
+
+class RetractConditionEventPayload(_EvidenceEventPayloadBase):
+    command: Literal["retract"]
+    fact_id: str = Field(min_length=1, max_length=256)
+    previous_ref: ConditionRef
+
+
+EvidenceEventPayload = Annotated[
+    BindConditionEventPayload
+    | AdvanceConditionEventPayload
+    | RetractConditionEventPayload,
+    Field(discriminator="command"),
+]
+
+
+class EvidenceEvent(_StrictPlanModel):
+    project_id: str = Field(min_length=1, max_length=256)
+    event_seq: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
+    type: Literal[
+        "evidence.condition.bound",
+        "evidence.condition.advanced",
+        "evidence.condition.retracted",
+    ]
+    actor_id: str = Field(min_length=1, max_length=256)
+    actor_kind: Literal["operator"]
+    created_at: str = Field(min_length=20, max_length=20)
+    payload: EvidenceEventPayload
 
 
 def _validate_plan_description(value: str) -> str:

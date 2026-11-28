@@ -188,7 +188,13 @@ class AutomationState(Protocol):
 
 Each call owns one complete domain transaction. Routers adapt authentication/serialization only; callers never assemble revision headers or sequence CRUD operations.
 
-### Snapshot and revision invariants
+### A1 evidence-condition authority boundary
+
+Rabbit records operator-declared applicability conditions separately from immutable Facts. A session operator can bind a Fact to a Server-minted project scope generation, advance the scope generation, or append an explicit retraction. Each accepted command is receipt-backed, advances K/P/E once, and fences a Decision that still uses the old planning revision. It does not change Fact prose/provenance, Step/Goal/execution state, Project status, Execute authority, or target access.
+
+This authority is a Rabbit-original design proposal, not a claim about private Cairn/CyberRadix implementation or performance. The A1 authority unit intentionally does not project current applicability into ProjectDetail or Decision input yet; old and new snapshots remain the existing canonical ProjectDetail shape. Applicability projection, context selection, UI, A2 relations and managed resources are separate follow-up units.
+
+## Snapshot and revision invariants
 
 - One logical Decide identity exists for `(project, epoch, input K, input P, snapshot digest)`, and at most one Decide is active for a Project.
 - Recovery reuses that identity and stored bytes. Only one accepted plan receipt exists.

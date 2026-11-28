@@ -287,7 +287,6 @@ R1_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 V2_SCHEMA_VERSION = 2
-LATEST_SCHEMA_VERSION = V2_SCHEMA_VERSION
 # source_commit is the historical column name; v2 stores this deterministic migration source ID.
 V2_SOURCE_ID = "rabbit:s2:fact-sources:v2"
 V2_MIGRATION_STATEMENTS = (
@@ -306,6 +305,63 @@ V2_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V2_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
+V3_SCHEMA_VERSION = 3
+LATEST_SCHEMA_VERSION = V3_SCHEMA_VERSION
+V3_SOURCE_ID = "rabbit:evidence-conditions:v3"
+V3_MIGRATION_STATEMENTS = (
+    """CREATE TABLE evidence_condition_versions (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE
+            CHECK(typeof(project_id) = 'text' AND length(CAST(project_id AS BLOB)) BETWEEN 1 AND 256),
+        scope_id TEXT NOT NULL
+            CHECK(typeof(scope_id) = 'text' AND length(scope_id) = 36
+                  AND substr(scope_id, 1, 4) = 'ecs_'
+                  AND substr(scope_id, 5) NOT GLOB '*[^0-9a-f]*'),
+        generation INTEGER NOT NULL
+            CHECK(typeof(generation) = 'integer' AND generation BETWEEN 1 AND 9007199254740991),
+        scope_label TEXT NOT NULL
+            CHECK(typeof(scope_label) = 'text'
+                  AND length(CAST(scope_label AS BLOB)) BETWEEN 1 AND 256),
+        event_seq INTEGER NOT NULL
+            CHECK(typeof(event_seq) = 'integer' AND event_seq BETWEEN 1 AND 9007199254740991),
+        PRIMARY KEY(project_id, scope_id, generation),
+        UNIQUE(project_id, event_seq),
+        FOREIGN KEY(project_id, event_seq) REFERENCES events(project_id, event_seq)
+    )""",
+    """CREATE TABLE fact_condition_assertions (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE
+            CHECK(typeof(project_id) = 'text' AND length(CAST(project_id AS BLOB)) BETWEEN 1 AND 256),
+        fact_id TEXT NOT NULL
+            CHECK(typeof(fact_id) = 'text' AND length(CAST(fact_id AS BLOB)) BETWEEN 1 AND 256),
+        event_seq INTEGER NOT NULL
+            CHECK(typeof(event_seq) = 'integer' AND event_seq BETWEEN 1 AND 9007199254740991),
+        scope_id TEXT,
+        generation INTEGER,
+        PRIMARY KEY(project_id, fact_id, event_seq),
+        UNIQUE(project_id, event_seq),
+        FOREIGN KEY(fact_id, project_id) REFERENCES facts(id, project_id) ON DELETE CASCADE,
+        FOREIGN KEY(project_id, event_seq) REFERENCES events(project_id, event_seq),
+        FOREIGN KEY(project_id, scope_id, generation)
+            REFERENCES evidence_condition_versions(project_id, scope_id, generation),
+        CHECK((scope_id IS NULL AND generation IS NULL) OR
+              (typeof(scope_id) = 'text' AND length(scope_id) = 36
+               AND substr(scope_id, 1, 4) = 'ecs_'
+               AND substr(scope_id, 5) NOT GLOB '*[^0-9a-f]*'
+               AND typeof(generation) = 'integer'
+               AND generation BETWEEN 1 AND 9007199254740991))
+    )""",
+    "CREATE INDEX fact_condition_assertions_latest ON fact_condition_assertions(project_id, fact_id, event_seq DESC)",
+    "CREATE INDEX evidence_condition_versions_head ON evidence_condition_versions(project_id, scope_id, generation DESC)",
+    """CREATE TRIGGER evidence_condition_versions_immutable
+        BEFORE UPDATE ON evidence_condition_versions
+        BEGIN SELECT RAISE(ABORT, 'evidence condition versions are immutable'); END""",
+    """CREATE TRIGGER fact_condition_assertions_immutable
+        BEFORE UPDATE ON fact_condition_assertions
+        BEGIN SELECT RAISE(ABORT, 'fact condition assertions are immutable'); END""",
+)
+V3_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V3_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
 
 @dataclass(frozen=True)
 class Migration:
@@ -318,6 +374,7 @@ class Migration:
 MIGRATIONS = (
     Migration(R1_SCHEMA_VERSION, R1_SOURCE_COMMIT, R1_MIGRATION_CHECKSUM, "_execute_r1_migration"),
     Migration(V2_SCHEMA_VERSION, V2_SOURCE_ID, V2_MIGRATION_CHECKSUM, "_execute_v2_migration"),
+    Migration(V3_SCHEMA_VERSION, V3_SOURCE_ID, V3_MIGRATION_CHECKSUM, "_execute_v3_migration"),
 )
 
 
@@ -418,6 +475,11 @@ def _execute_r1_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v2_migration(conn: sqlite3.Connection) -> None:
     for statement in V2_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v3_migration(conn: sqlite3.Connection) -> None:
+    for statement in V3_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 

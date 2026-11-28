@@ -41,7 +41,7 @@ docker compose up -d
 docker compose ps
 ```
 
-独立的 `cairn migrate` 命令初始化空数据库。普通 Server 启动只校验 migration version 和 checksum，不会修改 schema。
+独立的 `cairn migrate` 命令初始化空数据库。普通 Server 启动只校验 migration version 和 checksum，不会修改 schema。当前 ordered schema 包含 additive v3 `rabbit:evidence-conditions:v3`；它不回填 Fact，也不在 migration 时写 event 或 revision。旧 Server 无法打开已迁移到 v3 的数据库，回滚必须恢复迁移前验证过的数据库、artifact 和 runtime journal 整体备份，不能原地删除表或版本行。
 
 浏览器打开 `http://127.0.0.1:8000/`，注册第一个账号。启动日志可用 `docker compose logs -f pentest-server pentest-dispatcher` 查看。首次构建会下载 Node、Python 依赖和 Worker 镜像，时间取决于网络。
 
@@ -64,7 +64,7 @@ docker compose ps
    docker compose run --rm pentest-server uv run cairn migrate --db-path /root/.local/share/cairn/cairn-migration-check.db
    ```
 
-5. 在验证副本上检查 schema version/checksum、ID 和引用、Finding projection、截图 bytes/hash。确认旧 binary、数据库、artifact 和 checkpoint 的匹配备份能够恢复后，才能迁移 live 数据库。
+5. 在验证副本上检查 schema version/checksum、ID 和引用、Finding projection、截图 bytes/hash。升级到 v3 时还要运行 `PRAGMA foreign_key_check`，确认 `evidence_condition_versions` / `fact_condition_assertions` 为空（无 backfill）或只包含升级后明确提交的数据，并核对 v1/v2 migration row 的 source/checksum 未改变。确认旧 binary、数据库、artifact 和 checkpoint 的匹配备份能够恢复后，才能迁移 live 数据库。
 
    ```bash
    docker compose run --rm pentest-server uv run cairn migrate

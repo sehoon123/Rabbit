@@ -1,0 +1,535 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from cairn.server import db
+from cairn.server import evidence as evidence_service
+from cairn.server.app import app as production_app
+from cairn.server.middleware.auth import require_auth
+from cairn.server.routers import evidence as evidence_router
+from cairn.server.routers.auth import SESSION_COOKIE_NAME
+
+
+@pytest.fixture
+def evidence_api(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(tmp_path / "evidence.db")
+    monkeypatch.setenv("CAIRN_INTERNAL_TOKEN", "test-internal")
+    now = "2026-01-01T00:00:00Z"
+    expires = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO users (id, username, username_lower, password_hash, created_at) "
+            "VALUES ('u1', 'operator', 'operator', 'unused', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, created_at, expires_at) "
+            "VALUES ('operator-session', 'u1', ?, ?)",
+            (now, expires),
+        )
+        conn.executemany(
+            "INSERT INTO projects (id, title, status, bootstrap_enabled, created_at, protocol_mode, "
+            "project_epoch, decide_generation, knowledge_revision, planning_revision, "
+            "acknowledged_knowledge_revision, event_seq, acknowledged_decision_event_seq) "
+            "VALUES (?, ?, 'active', 1, ?, 'strict_v1', 0, 0, 0, 0, 0, 0, 0)",
+            [("p1", "one", now), ("p2", "two", now)],
+        )
+        conn.executemany(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) VALUES (?, ?, ?, 'observation', ?)",
+            [
+                ("f1", "p1", "first", now),
+                ("f2", "p1", "second", now),
+                ("f1", "p2", "other project", now),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO goals (id, project_id, description, status, priority, created_at) "
+            "VALUES ('g1', 'p1', 'goal', 'active', 0, ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO steps (id, project_id, description, goal_id, creator, created_at) "
+            "VALUES ('s1', 'p1', 'step', 'g1', 'model', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO step_sources (step_id, project_id, fact_id) VALUES ('s1', 'p1', 'f1')"
+        )
+        conn.execute(
+            "INSERT INTO executions (execution_id, project_id, kind, step_id, worker, owner_actor, "
+            "project_epoch, generation, status, cleanup_confirmed) "
+            "VALUES ('exec-history', 'p1', 'execute', 's1', 'worker', 'service:dispatcher', "
+            "0, 0, 'succeeded', 0)"
+        )
+        conn.execute(
+            "INSERT INTO artifacts (artifact_id, project_id, kind, media_type, byte_length, sha256, "
+            "content, redaction, created_at) VALUES ('a1', 'p1', 'diagnostic', 'text/plain', 4, "
+            "'9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a', X'01020304', "
+            "'none', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO fact_artifacts (project_id, fact_id, artifact_id) VALUES ('p1', 'f1', 'a1')"
+        )
+        conn.execute(
+            "INSERT INTO fact_sources (project_id, fact_id, source_fact_id) VALUES ('p1', 'f2', 'f1')"
+        )
+
+    test_app = FastAPI()
+    test_app.include_router(evidence_router.router, dependencies=[Depends(require_auth)])
+    operator = TestClient(test_app, base_url="https://testserver")
+    operator.cookies.set(SESSION_COOKIE_NAME, "operator-session")
+    internal = TestClient(
+        test_app,
+        base_url="https://testserver",
+        headers={"X-Cairn-Internal-Token": "test-internal"},
+    )
+    anonymous = TestClient(test_app, base_url="https://testserver")
+    try:
+        yield operator, internal, anonymous
+    finally:
+        operator.close()
+        internal.close()
+        anonymous.close()
+
+
+def _bind(
+    client: TestClient,
+    *,
+    project: str = "p1",
+    fact: str = "f1",
+    key: str = "bind",
+    expected_assertion_event_seq=None,
+    label: str | None = "configuration one",
+    ref: dict | None = None,
+    epoch: int = 0,
+    reason: str = "operator recorded the observation condition",
+):
+    body = {
+        "command": "bind",
+        "expected_project_epoch": epoch,
+        "reason": reason,
+        "fact_id": fact,
+        "expected_assertion_event_seq": expected_assertion_event_seq,
+        "new_scope_label": label,
+        "condition_ref": ref,
+    }
+    return client.post(
+        f"/projects/{project}/evidence/commands",
+        headers={"Idempotency-Key": key},
+        json=body,
+    )
+
+
+def _advance(client: TestClient, scope_id: str, generation: int, *, key="advance", project="p1"):
+    return client.post(
+        f"/projects/{project}/evidence/commands",
+        headers={"Idempotency-Key": key},
+        json={
+            "command": "advance",
+            "expected_project_epoch": 0,
+            "reason": "the configuration changed",
+            "scope_id": scope_id,
+            "expected_generation": generation,
+        },
+    )
+
+
+def _retract(client: TestClient, event_seq: int, *, key="retract"):
+    return client.post(
+        "/projects/p1/evidence/commands",
+        headers={"Idempotency-Key": key},
+        json={
+            "command": "retract",
+            "expected_project_epoch": 0,
+            "reason": "the prior association was incorrect",
+            "fact_id": "f1",
+            "expected_assertion_event_seq": event_seq,
+        },
+    )
+
+
+def _counts_and_revisions(project="p1"):
+    with db.get_conn() as conn:
+        revisions = tuple(
+            conn.execute(
+                "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+                (project,),
+            ).fetchone()
+        )
+        counts = tuple(
+            conn.execute(f"SELECT COUNT(*) FROM {table} WHERE project_id = ?", (project,)).fetchone()[0]
+            for table in (
+                "events",
+                "receipts",
+                "evidence_condition_versions",
+                "fact_condition_assertions",
+            )
+        )
+    return revisions, counts
+
+
+def test_session_operator_only_and_no_body_actor_authority(evidence_api) -> None:
+    operator, internal, anonymous = evidence_api
+    assert _bind(anonymous).status_code == 401
+    assert _bind(internal).status_code == 403
+    forged = _bind(operator, key="forged")
+    assert forged.status_code == 200
+    body = {
+        "command": "advance",
+        "expected_project_epoch": 0,
+        "reason": "changed",
+        "scope_id": forged.json()["condition_ref"]["scope_id"],
+        "expected_generation": 1,
+        "actor_id": "service:dispatcher",
+    }
+    assert operator.post(
+        "/projects/p1/evidence/commands",
+        headers={"Idempotency-Key": "body-actor"},
+        json=body,
+    ).status_code == 422
+    with db.get_conn() as conn:
+        actor = conn.execute(
+            "SELECT actor_id FROM events WHERE project_id = 'p1' AND event_seq = 1"
+        ).fetchone()[0]
+    assert actor == "user:u1"
+
+
+def test_bind_advance_bind_older_and_retract_append_only_with_kpe_once(evidence_api) -> None:
+    operator, _, _ = evidence_api
+    bound = _bind(operator)
+    assert bound.status_code == 200, bound.text
+    ref1 = bound.json()["condition_ref"]
+    assert ref1["scope_id"].startswith("ecs_") and len(ref1["scope_id"]) == 36
+    assert ref1["generation"] == 1
+    assert _counts_and_revisions() == ((1, 1, 1), (1, 1, 1, 1))
+
+    advanced = _advance(operator, ref1["scope_id"], 1)
+    assert advanced.status_code == 200, advanced.text
+    assert advanced.json()["condition_ref"] == {
+        "scope_id": ref1["scope_id"],
+        "generation": 2,
+    }
+    assert _counts_and_revisions() == ((2, 2, 2), (2, 2, 2, 1))
+
+    older = _bind(
+        operator,
+        fact="f2",
+        key="older",
+        label=None,
+        ref=ref1,
+    )
+    assert older.status_code == 200, older.text
+    assert older.json()["condition_ref"] == ref1
+    assert older.json()["scope_created"] is False
+
+    retracted = _retract(operator, bound.json()["assertion_event_seq"])
+    assert retracted.status_code == 200, retracted.text
+    assert retracted.json()["previous_ref"] == ref1
+    assert _counts_and_revisions() == ((4, 4, 4), (4, 4, 2, 3))
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT event_seq, scope_id, generation FROM fact_condition_assertions "
+            "WHERE project_id = 'p1' AND fact_id = 'f1' ORDER BY event_seq"
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [(1, ref1["scope_id"], 1), (4, None, None)]
+
+
+def test_identical_labels_mint_distinct_scopes_instead_of_reviving_one(evidence_api) -> None:
+    operator, _, _ = evidence_api
+    first = _bind(operator, fact="f1", key="same-label-one")
+    second = _bind(operator, fact="f2", key="same-label-two")
+    assert first.status_code == second.status_code == 200
+    assert first.json()["condition_ref"]["generation"] == 1
+    assert second.json()["condition_ref"]["generation"] == 1
+    assert first.json()["condition_ref"]["scope_id"] != second.json()["condition_ref"]["scope_id"]
+
+
+def test_typed_event_read_is_narrow_and_project_scoped(evidence_api) -> None:
+    operator, internal, _ = evidence_api
+    bound = _bind(operator)
+    event = operator.get("/projects/p1/evidence/events/1")
+    assert event.status_code == 200
+    assert event.json()["actor_kind"] == "operator"
+    assert event.json()["actor_id"] == "user:u1"
+    assert event.json()["payload"]["reason"] == "operator recorded the observation condition"
+    assert '"submission_key":' not in event.text
+    assert "bind" not in event.json()["payload"]["submission_key_sha256"]
+    assert internal.get("/projects/p1/evidence/events/1").status_code == 200
+    assert operator.get("/projects/p2/evidence/events/1").status_code == 404
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = 2 WHERE id = 'p1'"
+        )
+        conn.execute(
+            "INSERT INTO events VALUES ('p1', 2, 'fact.published', NULL, 'user:u1', "
+            "'2026-01-01T00:00:00Z', '{}')"
+        )
+    assert operator.get("/projects/p1/evidence/events/2").status_code == 404
+    assert bound.json()["event_seq"] == 1
+
+
+@pytest.mark.parametrize("status", ["active", "stopped", "completed"])
+def test_operator_correction_allowed_without_status_or_epoch_transition(evidence_api, status) -> None:
+    operator, _, _ = evidence_api
+    with db.get_conn() as conn:
+        conn.execute("UPDATE projects SET status = ? WHERE id = 'p1'", (status,))
+    response = _bind(operator, key=f"status-{status}")
+    assert response.status_code == 200, response.text
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT status, project_epoch FROM projects WHERE id = 'p1'"
+        ).fetchone()
+    assert tuple(row) == (status, 0)
+
+
+def test_stale_cross_project_and_noop_commands_do_not_write(evidence_api) -> None:
+    operator, _, _ = evidence_api
+    bound = _bind(operator)
+    ref = bound.json()["condition_ref"]
+    before = _counts_and_revisions()
+
+    assert _bind(
+        operator,
+        key="noop",
+        expected_assertion_event_seq=1,
+        label=None,
+        ref=ref,
+    ).status_code == 409
+    assert _advance(operator, ref["scope_id"], 2, key="stale-generation").status_code == 409
+    assert _retract(operator, 999, key="stale-assertion").status_code == 409
+    assert _bind(operator, key="stale-epoch", epoch=1).status_code == 409
+    assert _bind(
+        operator,
+        project="p2",
+        key="cross-project",
+        label=None,
+        ref=ref,
+    ).status_code == 404
+    assert _counts_and_revisions() == before
+    assert _counts_and_revisions("p2") == ((0, 0, 0), (0, 0, 0, 0))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"command": "bind", "expected_project_epoch": True, "reason": "x", "fact_id": "f1", "expected_assertion_event_seq": None, "new_scope_label": "x"},
+        {"command": "bind", "expected_project_epoch": 2**53, "reason": "x", "fact_id": "f1", "expected_assertion_event_seq": None, "new_scope_label": "x"},
+        {"command": "bind", "expected_project_epoch": 0, "reason": " ", "fact_id": "f1", "expected_assertion_event_seq": None, "new_scope_label": "x"},
+        {"command": "bind", "expected_project_epoch": 0, "reason": "x", "fact_id": "f1", "expected_assertion_event_seq": None, "new_scope_label": "  "},
+        {"command": "bind", "expected_project_epoch": 0, "reason": "한" * 171, "fact_id": "f1", "expected_assertion_event_seq": None, "new_scope_label": "x"},
+        {"command": "bind", "expected_project_epoch": 0, "reason": "x", "fact_id": "f1", "expected_assertion_event_seq": None, "new_scope_label": "한" * 86},
+        {"command": "bind", "expected_project_epoch": 0, "reason": "x", "fact_id": "f1", "expected_assertion_event_seq": None, "new_scope_label": "x", "condition_ref": {"scope_id": "ecs_" + "a" * 32, "generation": 1}},
+        {"command": "advance", "expected_project_epoch": 0, "reason": "x", "scope_id": "not-a-scope", "expected_generation": 1},
+        {"command": "retract", "expected_project_epoch": 0, "reason": "x", "fact_id": "f1", "expected_assertion_event_seq": False},
+    ],
+)
+def test_strict_types_bounds_ijson_and_one_of_rejected(evidence_api, body) -> None:
+    operator, _, _ = evidence_api
+    response = operator.post(
+        "/projects/p1/evidence/commands",
+        headers={"Idempotency-Key": "invalid"},
+        json=body,
+    )
+    assert response.status_code == 422
+    assert _counts_and_revisions() == ((0, 0, 0), (0, 0, 0, 0))
+
+
+def test_project_revision_bound_rejects_before_any_evidence_write(evidence_api) -> None:
+    operator, _, _ = evidence_api
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET knowledge_revision = ? WHERE id = 'p1'",
+            (2**53 - 1,),
+        )
+    response = _bind(operator, key="revision-bound")
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "REVISION_LIMIT"
+    assert _counts_and_revisions() == ((2**53 - 1, 0, 0), (0, 0, 0, 0))
+
+
+def test_exact_replay_after_later_change_and_changed_key_body_conflict(evidence_api) -> None:
+    operator, _, _ = evidence_api
+    first = _bind(operator, key="stable")
+    ref = first.json()["condition_ref"]
+    assert _advance(operator, ref["scope_id"], 1, key="later").status_code == 200
+    before = _counts_and_revisions()
+
+    replay = _bind(operator, key="stable")
+    assert replay.status_code == 200
+    assert replay.json() == first.json()
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.headers["X-Rabbit-Knowledge-Revision"] == "1"
+    assert replay.headers["X-Rabbit-Planning-Revision"] == "1"
+    assert replay.headers["X-Rabbit-Event-Seq"] == "1"
+    assert _counts_and_revisions() == before
+
+    changed = _bind(operator, key="stable", reason="changed body")
+    assert changed.status_code == 409
+    assert changed.json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
+    assert _counts_and_revisions() == before
+
+
+@pytest.mark.parametrize("corruption", ["receipt", "event", "row"])
+def test_corrupt_replay_fails_closed(evidence_api, corruption) -> None:
+    operator, _, _ = evidence_api
+    assert _bind(operator, key="corrupt").status_code == 200
+    with db.get_conn() as conn:
+        if corruption == "receipt":
+            conn.execute(
+                "UPDATE receipts SET response_meta_json = '{\"event_seq\":1,\"event_seq\":1}' "
+                "WHERE submission_key = 'corrupt'"
+            )
+        elif corruption == "event":
+            conn.execute(
+                "UPDATE events SET payload_json = '{\"command\":\"bind\"}' "
+                "WHERE project_id = 'p1' AND event_seq = 1"
+            )
+        else:
+            conn.execute(
+                "DELETE FROM fact_condition_assertions WHERE project_id = 'p1' AND event_seq = 1"
+            )
+    response = _bind(operator, key="corrupt")
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "INVALID_RECEIPT"
+
+
+def test_event_row_and_receipt_failures_roll_back_everything(evidence_api, monkeypatch) -> None:
+    operator, _, _ = evidence_api
+    original_event = evidence_service.record_planning_change
+
+    def fail_after_event(*args, **kwargs):
+        original_event(*args, **kwargs)
+        raise RuntimeError("injected event failure")
+
+    monkeypatch.setattr(evidence_service, "record_planning_change", fail_after_event)
+    with pytest.raises(RuntimeError, match="event failure"):
+        _bind(operator, key="event-failure")
+    assert _counts_and_revisions() == ((0, 0, 0), (0, 0, 0, 0))
+    monkeypatch.setattr(evidence_service, "record_planning_change", original_event)
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER reject_assertion BEFORE INSERT ON fact_condition_assertions "
+            "BEGIN SELECT RAISE(ABORT, 'injected row failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="row failure"):
+        _bind(operator, key="row-failure")
+    assert _counts_and_revisions() == ((0, 0, 0), (0, 0, 0, 0))
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER reject_assertion")
+
+    original_receipt = evidence_service.record_receipt
+
+    def fail_after_receipt(*args, **kwargs):
+        original_receipt(*args, **kwargs)
+        raise RuntimeError("injected receipt failure")
+
+    monkeypatch.setattr(evidence_service, "record_receipt", fail_after_receipt)
+    with pytest.raises(RuntimeError, match="receipt failure"):
+        _bind(operator, key="receipt-failure")
+    assert _counts_and_revisions() == ((0, 0, 0), (0, 0, 0, 0))
+
+
+def test_fact_artifact_sources_goal_step_and_execution_state_are_untouched(evidence_api) -> None:
+    operator, _, _ = evidence_api
+    with db.get_conn() as conn:
+        tables = (
+            "facts", "artifacts", "fact_artifacts", "fact_sources", "goals", "steps",
+            "step_sources", "executions",
+        )
+        before = {
+            table: [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2")]
+            for table in tables
+        }
+    assert _bind(operator).status_code == 200
+    with db.get_conn() as conn:
+        after = {
+            table: [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2")]
+            for table in tables
+        }
+    assert after == before
+
+
+def test_production_app_snapshot_and_create_receipt_wire_remain_compatible(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(tmp_path / "snapshot.db")
+    monkeypatch.setenv("CAIRN_INTERNAL_TOKEN", "snapshot-internal")
+    monkeypatch.setenv("CAIRN_PROJECT_CONTEXT_ROOT", str(tmp_path / "contexts"))
+    now = "2026-01-01T00:00:00Z"
+    expires = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO users VALUES ('u1', 'operator', 'operator', 'unused', ?, 0)", (now,)
+        )
+        conn.execute(
+            "INSERT INTO sessions VALUES ('operator-session', 'u1', ?, ?)", (now, expires)
+        )
+    internal = TestClient(
+        production_app,
+        base_url="https://testserver",
+        headers={"X-Cairn-Internal-Token": "snapshot-internal"},
+    )
+    operator = TestClient(production_app, base_url="https://testserver")
+    operator.cookies.set(SESSION_COOKIE_NAME, "operator-session")
+    try:
+        create_body = {"title": "snapshot", "origin": "start", "goal": "finish"}
+        created = internal.post(
+            "/projects", headers={"Idempotency-Key": "create-stable"}, json=create_body
+        )
+        assert created.status_code == 201, created.text
+        project_id = created.json()["project"]["id"]
+        assert "evidence" not in created.json()
+        claim = internal.post(
+            f"/projects/{project_id}/decisions/claim",
+            headers={"Idempotency-Key": "snapshot-claim"},
+            json={"worker": "planner", "trigger": "initial"},
+        )
+        assert claim.status_code == 200, claim.text
+        identity_headers = {
+            name: claim.headers[name]
+            for name in (
+                "X-Rabbit-Execution-Id",
+                "X-Rabbit-Project-Epoch",
+                "X-Rabbit-Generation",
+            )
+        }
+        snapshot_before = internal.get(
+            f"/projects/{project_id}/decisions/{identity_headers['X-Rabbit-Execution-Id']}/snapshot",
+            headers=identity_headers,
+        )
+        assert snapshot_before.status_code == 200
+
+        changed = _bind(
+            operator,
+            project=project_id,
+            fact="origin",
+            key="snapshot-evidence",
+        )
+        assert changed.status_code == 200, changed.text
+        snapshot_after = internal.get(
+            f"/projects/{project_id}/decisions/{identity_headers['X-Rabbit-Execution-Id']}/snapshot",
+            headers=identity_headers,
+        )
+        assert snapshot_after.content == snapshot_before.content
+        assert "evidence" not in internal.get(f"/projects/{project_id}").json()
+        summary = next(item for item in internal.get("/projects").json() if item["id"] == project_id)
+        assert summary["knowledge_revision"] == 1
+        assert summary["decision_event_pending"] is True
+
+        create_replay = internal.post(
+            "/projects", headers={"Idempotency-Key": "create-stable"}, json=create_body
+        )
+        assert create_replay.status_code == 201
+        assert create_replay.json() == created.json()
+        assert create_replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    finally:
+        internal.close()
+        operator.close()
