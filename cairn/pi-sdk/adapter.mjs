@@ -422,12 +422,12 @@ export class ToolBroker {
       listeners.push([signal, listener]);
     }
     this.pending.set(requestId, { name, argumentsValue: retainedArguments, ...settle, cleanup });
-    const sendPromise = Promise.resolve(this.send({
-      v: PROTOCOL_VERSION, type: "tool_call", request_id: requestId,
-      pi_tool_call_id: externalId, name, arguments: retainedArguments,
-    }, { signals }));
-    void sendPromise.catch(() => {});
     try {
+      const sendPromise = Promise.resolve(this.send({
+        v: PROTOCOL_VERSION, type: "tool_call", request_id: requestId,
+        pi_tool_call_id: externalId, name, arguments: retainedArguments,
+      }, { signals }));
+      void sendPromise.catch(() => {});
       const first = await Promise.race([
         sendPromise.then(() => ({ sent: true })),
         result.then((value) => ({ value })),
@@ -738,10 +738,31 @@ export class ProtocolWriter {
     if (this.failure) throw this.failure;
   }
 
-  destroy(error = new ProtocolError("output_drain_timeout")) {
+  async destroy(error = new ProtocolError("output_drain_timeout"), graceMs = DEFAULT_DRAIN_GRACE_MS) {
     this.fail(error);
-    if (typeof this.output.destroy === "function") this.output.destroy();
-    else this.output.end?.();
+    const canObserveClose = typeof this.output.once === "function";
+    let timer;
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.output.off?.("close", finish);
+        resolve();
+      };
+      if (canObserveClose) this.output.once("close", finish);
+      try {
+        if (typeof this.output.destroy === "function") this.output.destroy();
+        else this.output.end?.();
+      } catch {
+        this.fail(new ProtocolError("output_error"));
+        finish();
+        return;
+      }
+      if (!canObserveClose || this.output.closed) finish();
+      else timer = setTimeout(finish, graceMs);
+    });
   }
 
   dispose() {
@@ -768,6 +789,7 @@ export function runAdapter({
   let activeSession;
   let abortPromise = Promise.resolve();
   let deadlineTimer;
+  let acceptingWrites = true;
   let settled = false;
   let resolveCompletion;
   let rejectCompletion;
@@ -781,14 +803,14 @@ export function runAdapter({
     input.off("error", onInputError);
     input.pause?.();
   };
-  const beforeDrainDeadline = async (promise, deadline) => {
+  const beforeDrainDeadline = async (promise, deadline, timeoutCode) => {
     const remaining = Math.max(0, deadline - Date.now());
     let timer;
     try {
       return await Promise.race([
         promise,
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new ProtocolError("output_drain_timeout")), remaining);
+          timer = setTimeout(() => reject(new ProtocolError(timeoutCode)), remaining);
         }),
       ]);
     } finally {
@@ -796,24 +818,38 @@ export function runAdapter({
     }
   };
   const settle = async () => {
-    const drainDeadline = Date.now() + drainGraceMs;
     let terminalDelivered = false;
     let settlementError;
     try {
-      await beforeDrainDeadline(Promise.allSettled([sessionPromise, abortPromise].filter(Boolean)), drainDeadline);
+      const teardownDeadline = Date.now() + drainGraceMs;
+      try {
+        await beforeDrainDeadline(Promise.all([
+          Promise.allSettled([sessionPromise, abortPromise].filter(Boolean)),
+          writer.flush(),
+        ]), teardownDeadline, "teardown_timeout");
+      } catch (error) {
+        if (writer.failure) throw writer.failure;
+        if (!(error instanceof ProtocolError) || error.code !== "teardown_timeout") throw error;
+      }
       if (writer.failure) throw writer.failure;
+
+      const terminalDeadline = Date.now() + drainGraceMs;
       if (stopError instanceof ProtocolError && stopOutcome === "protocol_error") {
-        await beforeDrainDeadline(writer.send({ v: PROTOCOL_VERSION, type: "error", code: stopError.code }), drainDeadline);
+        await beforeDrainDeadline(
+          writer.send({ v: PROTOCOL_VERSION, type: "error", code: stopError.code }),
+          terminalDeadline,
+          "output_drain_timeout",
+        );
       }
       await beforeDrainDeadline(writer.send({
         v: PROTOCOL_VERSION, type: "terminal", outcome: stopOutcome,
         exit_code: SUCCESS_OUTCOMES.has(stopOutcome) ? 0 : 1,
-      }), drainDeadline);
-      await beforeDrainDeadline(writer.flush(), drainDeadline);
+      }), terminalDeadline, "output_drain_timeout");
+      await beforeDrainDeadline(writer.flush(), terminalDeadline, "output_drain_timeout");
       terminalDelivered = true;
     } catch (error) {
       settlementError = error instanceof ProtocolError ? error : new ProtocolError("output_error");
-      writer.destroy(settlementError);
+      await writer.destroy(settlementError, drainGraceMs);
     } finally {
       clearTimeout(deadlineTimer);
       writer.dispose();
@@ -826,13 +862,15 @@ export function runAdapter({
   const stop = (outcome, error = new ProtocolError(outcome)) => {
     if (stopped) return false;
     stopped = true;
+    acceptingWrites = false;
     stopOutcome = outcome;
     stopError = error;
     cleanupInput();
     clearTimeout(deadlineTimer);
-    if (!sessionAbortController.signal.aborted) sessionAbortController.abort(error);
+    const graceful = SUCCESS_OUTCOMES.has(outcome);
+    if (!graceful && !sessionAbortController.signal.aborted) sessionAbortController.abort(error);
     broker?.rejectAll(outcome);
-    if (activeSession && typeof activeSession.abort === "function") {
+    if (!graceful && activeSession && typeof activeSession.abort === "function") {
       abortPromise = Promise.resolve().then(() => activeSession.abort()).catch(() => {});
     }
     void settle();
@@ -840,6 +878,7 @@ export function runAdapter({
   };
   writer = new ProtocolWriter(output, { ...writerOptions, onFailure: (error) => stop("output_error", error) });
   const send = (value, { signals = [] } = {}) => {
+    if (!acceptingWrites) return Promise.reject(new ProtocolError("output_write_aborted"));
     const activeSignals = [sessionAbortController.signal, ...signals].filter(Boolean);
     const signal = activeSignals.length === 1 ? activeSignals[0] : AbortSignal.any(activeSignals);
     return writer.send(value, { signal });

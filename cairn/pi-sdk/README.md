@@ -12,7 +12,7 @@ npm test
 rm -rf node_modules
 ```
 
-The suite currently contains 25 Node tests, including production subprocess and real Pi-loop scripted-provider coverage. `adapter.mjs` accepts no argv values. It reads bounded UTF-8 JSONL on stdin and writes protocol JSONL only on stdout.
+The suite currently contains 30 Node tests, including production subprocess and real Pi-loop scripted-provider coverage. `adapter.mjs` accepts no argv values. It reads bounded UTF-8 JSONL on stdin and writes protocol JSONL only on stdout.
 
 A future Python launcher must construct the allowlisted child environment before spawning Node; in-process scrubbing is defense in depth and cannot undo bootstrap behavior such as `NODE_OPTIONS`. Before sending `start`, the launcher must verify the exact `hello` protocol version, Pi package/version, and registry digest expected by its own build. It must reject any mismatch rather than negotiate or continue.
 
@@ -46,7 +46,7 @@ The adapter emits exactly one terminal record with an allowlisted outcome and `e
 
 Protocol stdout is sensitive: `tool_call.arguments` contains raw model-provided data and may contain evidence or secrets. Launchers must not log, mirror, or attach it to ordinary diagnostics without an explicit redaction boundary.
 
-Output is bounded per frame, globally, and while queued. Writes honor backpressure, queued ordinary frames are canceled on stop, and final drain has a finite configurable grace period. Oversize output, a closed/broken pipe, or drain timeout terminates the adapter rather than becoming a model-visible retry. Finalization pauses stdin, removes listeners, bounds session teardown, and flushes protocol output before executable exit, including when the parent keeps stdin open.
+Output is bounded per frame, globally, and while queued. Writes honor backpressure. Forced cancellation, deadline, protocol, provider, and output failures abort queued ordinary frames; ordinary session completion instead closes new admission and drains every accepted event in order before its terminal. Teardown/event drain and terminal delivery each receive a separate finite grace period, so hung teardown does not consume the opportunity to report the original outcome. Oversize output, a closed/broken pipe, or terminal drain timeout terminates the adapter rather than becoming a model-visible retry. Finalization pauses stdin, removes listeners, bounds session teardown and writer destruction, and flushes protocol output before executable exit, including when the parent keeps stdin open.
 
 Protocol v1 is an exact wire contract. Any incompatible change to framing, fields, validation, ordering, or terminal semantics requires a protocol version bump and corresponding launcher handshake update.
 

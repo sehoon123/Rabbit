@@ -240,6 +240,13 @@ test("broker hashes IDs, fences durable finish, discards known late cancellation
   errorCode(() => cancelled.accept(baseResult(999)), "unknown_request_id");
 });
 
+test("synchronous broker send failure clears pending state and rejects later results", async () => {
+  const broker = new ToolBroker(() => { throw new Error("send failed"); });
+  await assert.rejects(broker.call("sync-send-failure", "read_artifact", { artifact_id: ARTIFACT_ID }), /send failed/);
+  assert.equal(broker.pending.size, 0);
+  errorCode(() => broker.accept(baseResult(1)), "unknown_request_id");
+});
+
 test("domain finish hook chains Pi's prior hook and overrides its decision after durable finish", async () => {
   let previousCalls = 0;
   const previous = async () => { previousCalls += 1; return { action: "continue" }; };
@@ -449,6 +456,20 @@ test("deadline is armed before delayed SDK setup", async () => {
   assert.equal(records.at(-1).outcome, "deadline_exceeded");
 });
 
+test("hung teardown keeps a separate grace to deliver the original failed terminal", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const records = collectJsonl(output);
+  const completion = runAdapter({
+    input, output, env: { PI_API_KEY: "secret" }, sdkLoader: () => new Promise(() => {}), drainGraceMs: 30,
+  });
+  input.write(`${JSON.stringify({ ...fixture, budget_ms: 10 })}\n`);
+  await assert.rejects(completion, (error) => error.code === "deadline_exceeded");
+  assert.deepEqual(records.filter((record) => record.type === "terminal"), [{
+    v: 1, type: "terminal", outcome: "deadline_exceeded", exit_code: 1,
+  }]);
+});
+
 test("coalesced repeated cancel and late known result are harmless; unsolicited result fails", async () => {
   const input = new PassThrough();
   const output = new PassThrough();
@@ -514,6 +535,44 @@ test("clean and partial EOF use the terminal controller", async () => {
     await assert.rejects(completion, (error) => error.code === (partial ? "partial_frame_at_eof" : "unexpected_eof"));
     assert.equal(records.at(-1).outcome, partial ? "protocol_error" : "unexpected_eof");
   }
+});
+
+test("graceful completion drains accepted usage and lifecycle events before success terminal", async () => {
+  const input = new PassThrough();
+  const records = [];
+  const output = new Writable({
+    highWaterMark: 1,
+    write(chunk, _encoding, callback) {
+      const record = JSON.parse(chunk.toString("utf8"));
+      records.push(record);
+      if (record.type === "event" && record.event === "provider_turn") setTimeout(callback, 30);
+      else callback();
+    },
+  });
+  let subscriber;
+  const sdk = fakeSdk(() => ({
+    subscribe(callback) { subscriber = callback; return () => {}; },
+    async prompt() {
+      subscriber({ type: "message_end", message: {
+        role: "assistant", stopReason: "stop", usage: { input: 4, output: 2, totalTokens: 6 },
+      } });
+      subscriber({ type: "agent_end", willRetry: false });
+      subscriber({ type: "agent_settled", aborted: false });
+    },
+    async abort() { throw new Error("graceful completion must not abort"); },
+    dispose() {},
+  }));
+  const completion = runAdapter({
+    input, output, env: { PI_API_KEY: "secret" }, sdkLoader: async () => sdk, drainGraceMs: 100,
+  });
+  input.write(`${JSON.stringify(fixture)}\n`);
+  await completion;
+  assert.deepEqual(records.filter((record) => record.type === "event" && [
+    "provider_turn", "agent_end", "agent_settled",
+  ].includes(record.event)).map((record) => record.event), ["provider_turn", "agent_end", "agent_settled"]);
+  const usage = records.find((record) => record.event === "provider_turn").usage;
+  assert.deepEqual(usage, { input: 4, output: 2, totalTokens: 6 });
+  assert.deepEqual(records.at(-1), { v: 1, type: "terminal", outcome: "session_ended", exit_code: 0 });
 });
 
 test("provider stopReason error that does not throw produces one failed terminal outcome", async () => {
@@ -611,6 +670,28 @@ test("cancel interrupts a blocked legal tool send, bounds drain, and starts no p
       assert.deepEqual(startedRecords.filter((record) => record.type === "event" && record.event === "agent_settled"), []);
     }
   }
+});
+
+test("asynchronous destroy errors stay handled until output close", async () => {
+  const input = new PassThrough();
+  const output = new Writable({
+    write(chunk, _encoding, callback) {
+      const record = JSON.parse(chunk.toString("utf8"));
+      if (record.type !== "terminal") callback();
+    },
+    destroy(_error, callback) { setImmediate(() => callback(new Error("async destroy failed"))); },
+  });
+  const sdk = fakeSdk(() => ({
+    subscribe() { return () => {}; }, async prompt() {}, async abort() {}, dispose() {},
+  }));
+  const completion = runAdapter({
+    input, output, env: { PI_API_KEY: "secret" }, sdkLoader: async () => sdk, drainGraceMs: 20,
+  });
+  input.write(`${JSON.stringify(fixture)}\n`);
+  await assert.rejects(completion, (error) => error.code === "output_drain_timeout");
+  assert.equal(output.destroyed, true);
+  assert.equal(output.listenerCount("error"), 0);
+  assert.equal(output.listenerCount("close"), 0);
 });
 
 test("terminal write failure rejects an otherwise successful adapter completion", async () => {
@@ -721,8 +802,41 @@ test("successful subprocess exits with parent stdin open after flushing terminal
   const exited = await waitForExit(child);
   assert.equal(exited.code, 0);
   const records = Buffer.concat(stdout).toString().trim().split("\n").map(JSON.parse);
-  assert.equal(records.at(-1).outcome, "session_ended");
-  assert.equal(records.at(-1).exit_code, 0);
+  assert.deepEqual(records.filter((record) => record.type === "event" && [
+    "provider_turn", "agent_end", "agent_settled",
+  ].includes(record.event)).map((record) => record.event), ["provider_turn", "agent_end", "agent_settled"]);
+  assert.deepEqual(records.find((record) => record.event === "provider_turn").usage,
+    { input: 4, output: 2, totalTokens: 6 });
+  assert.deepEqual(records.at(-1), { v: 1, type: "terminal", outcome: "session_ended", exit_code: 0 });
+  assert.equal(Buffer.concat(stderr).length, 0);
+});
+
+test("executable exits nonzero when its terminal write fails", async () => {
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../test-support/success-child.mjs", import.meta.url))], {
+    cwd: new URL("..", import.meta.url), stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PI_API_KEY: "secret" },
+  });
+  const stderr = [];
+  let buffer = Buffer.alloc(0);
+  let outputClosed = false;
+  child.stderr.on("data", (chunk) => stderr.push(chunk));
+  child.stdout.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    for (;;) {
+      const lf = buffer.indexOf(0x0a);
+      if (lf < 0) break;
+      const record = JSON.parse(buffer.subarray(0, lf).toString("utf8"));
+      buffer = buffer.subarray(lf + 1);
+      if (!outputClosed && record.type === "event" && record.event === "agent_settled") {
+        outputClosed = true;
+        child.stdout.destroy();
+      }
+    }
+  });
+  child.stdin.write(`${JSON.stringify(fixture)}\n`);
+  const exited = await waitForExit(child);
+  assert.equal(outputClosed, true);
+  assert.equal(exited.code, 1);
+  assert.equal(exited.signal, null);
   assert.equal(Buffer.concat(stderr).length, 0);
 });
 
