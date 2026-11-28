@@ -5018,14 +5018,20 @@ strong {
 }
 
 .project-dashboard-page .project-title-row strong {
+  min-width: 0;
   font-size: var(--fs-lg);
   font-weight: 700;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .project-dashboard-page .project-sub {
+  min-width: 0;
   margin-top: 0;
   color: #64748b;
   font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .project-dashboard-page .badge.info {
@@ -5206,15 +5212,13 @@ strong {
 }
 
 .project-briefing-lead {
+  min-width: 0;
   margin: 0;
   color: #0f172a;
   font-size: var(--fs-base);
   line-height: 1.55;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
-  word-break: break-word;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .project-briefing-meta {
@@ -5259,6 +5263,20 @@ strong {
 .project-briefing.loading .project-briefing-lead,
 .project-briefing.empty .project-briefing-lead {
   color: #64748b;
+}
+
+.project-decide-strip {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.project-decide-strip span {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .project-reason-strip {

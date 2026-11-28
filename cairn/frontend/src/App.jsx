@@ -109,6 +109,8 @@ import {
   parseHash,
   parseHintLines,
   pageLoadErrorDescriptor,
+  projectCampaignEvidenceModel,
+  projectCardEvidenceModel,
   projectStatusMeta,
   severityLabel as localizedSeverityLabel,
   severityMeta,
@@ -183,7 +185,10 @@ function useAsyncAction(setToast, authController) {
       try {
         const result = await action();
         if (label && authController.isCurrent(snapshot)) {
-          setToast({ type: "success", message: label });
+          setToast({
+            type: "success",
+            ...(typeof label === "string" ? { message: label } : label),
+          });
         }
         return result;
       } catch (error) {
@@ -462,6 +467,10 @@ export default function App() {
       {confirmState && (
         <ConfirmModal
           {...confirmState.options}
+          title={resolveLocalizedMessage(confirmState.options.title, t)}
+          message={resolveLocalizedMessage(confirmState.options.message, t)}
+          confirmLabel={resolveLocalizedMessage(confirmState.options.confirmLabel, t)}
+          cancelLabel={resolveLocalizedMessage(confirmState.options.cancelLabel, t)}
           onConfirm={() => resolveConfirm(true)}
           onCancel={() => resolveConfirm(false)}
         />
@@ -1536,6 +1545,7 @@ function ProjectsPage({
   setToast,
   confirmAction,
 }) {
+  const { t } = useI18n();
   const [projects, setProjects] = useState([]);
   const [campaignByProjectId, setCampaignByProjectId] = useState({});
   const [campaignLoadingByProjectId, setCampaignLoadingByProjectId] = useState({});
@@ -1564,7 +1574,7 @@ function ProjectsPage({
       if (isCurrentRequest()) setProjects(nextProjects);
     } catch (error) {
       if (isCurrentRequest()) {
-        setToast({ type: "danger", ...toastMessage(error, "项目加载失败") });
+        setToast(pageLoadErrorDescriptor(error, "projects.loadFailed"));
       }
     } finally {
       if (isCurrentRequest()) setLoading(false);
@@ -1616,11 +1626,8 @@ function ProjectsPage({
     return filteredProjects.slice(start, start + pageSize);
   }, [filteredProjects, page, pageSize]);
 
-  // Campaign prefetch. Depends only on the stable id+status string of the
-  // visible projects — NOT on the campaign state maps. This prevents the
-  // effect from re-running when it itself mutates campaignByProjectId /
-  // campaignLoadingByProjectId (which previously caused a cancel/reload race
-  // that could strand a card in the "正在汇总" loading state).
+  // Campaign prefetch depends only on the stable visible project identity,
+  // not the state maps it updates, so its own updates cannot restart the load.
   const visibleProjectKey = visibleProjects.map((p) => `${p.id}:${p.status}`).join(",");
   useEffect(() => {
     if (!visibleProjectKey) return undefined;
@@ -1678,18 +1685,18 @@ function ProjectsPage({
   }, [pageSize, searchTerm, statusFilter]);
 
   const projectTabs = [
-    { key: "all", label: "全部", count: counts.total, tone: "info" },
-    { key: "active", label: "运行中", count: counts.active, tone: "success" },
-    { key: "completed", label: "已完成", count: counts.completed, tone: "info" },
-    { key: "stopped", label: "已停止", count: counts.stopped, tone: "warning" },
+    { key: "all", label: t("projects.all"), count: counts.total, tone: "info" },
+    { key: "active", label: t("projects.active"), count: counts.active, tone: "success" },
+    { key: "completed", label: t("projects.completed"), count: counts.completed, tone: "info" },
+    { key: "stopped", label: t("projects.stopped"), count: counts.stopped, tone: "warning" },
   ];
 
   const deleteProject = async (project) => {
     const ok = await confirmAction({
-      title: "删除项目",
-      message: `确认删除项目「${project.title}」？此操作不可恢复。`,
+      title: { messageKey: "projects.deleteTitle" },
+      message: { messageKey: "projects.deleteMessage", messageParams: { title: project.title } },
       tone: "danger",
-      confirmLabel: "删除",
+      confirmLabel: { messageKey: "projects.deleteConfirm" },
     });
     if (!ok) return;
     const snapshot = authController.capture();
@@ -1700,11 +1707,14 @@ function ProjectsPage({
       discard: (originActorId, originProjectId) =>
         statusController.discard(originActorId, originProjectId),
       onCurrentSuccess: async () => {
-        setToast({ type: "success", message: "项目已删除" });
+        setToast({ type: "success", messageKey: "projects.deleted" });
         await load();
       },
       onCurrentError: (error) => {
-        setToast({ type: "danger", ...toastMessage(error, "操作失败") });
+        setToast({
+          type: "danger",
+          ...toastMessage(error, { messageKey: "common.operationFailed" }),
+        });
       },
     });
   };
@@ -1727,7 +1737,7 @@ function ProjectsPage({
   const submitReopen = async (description) => {
     const project = reopenTarget;
     if (!project) return;
-    await runAction("项目已重新打开", () =>
+    await runAction({ messageKey: "projects.reopened" }, () =>
       apiRequest(`/projects/${project.id}/reopen`, {
         method: "POST",
         body: { description, creator: HUMAN_WORKER },
@@ -1741,21 +1751,21 @@ function ProjectsPage({
     <>
       <PageHeader
         icon={Folder}
-        title="项目"
-        subtitle="面向目标的事实图探索工作区"
+        title={t("projects.title")}
+        subtitle={t("projects.subtitle")}
         actions={
           <>
             <div className="status-pill project-running-pill">
               <span className="dot success" />
-              <span>{counts.active} 个运行中</span>
+              <span>{t("projects.activeCount", { count: counts.active })}</span>
             </div>
             <button className="primary-button compact" type="button" onClick={() => setNewOpen(true)}>
               <Plus size={18} />
-              新建项目
+              {t("projects.new")}
             </button>
             <button className="primary-outline compact" type="button" onClick={load}>
               <RefreshCw size={18} />
-              刷新
+              {t("common.refresh")}
             </button>
           </>
         }
@@ -1763,36 +1773,36 @@ function ProjectsPage({
       <section className="content-wrap project-dashboard-page">
         <div className="project-summary-grid">
           <ProjectSummaryCard
-            label="全部项目"
+            label={t("projects.allSummary")}
             value={counts.total}
-            description="所有项目总数"
+            description={t("projects.allSummaryHelp")}
             tone="blue"
             icon={Folder}
           />
           <ProjectSummaryCard
-            label="运行中"
+            label={t("projects.active")}
             value={counts.active}
-            description="正在运行的项目"
+            description={t("projects.activeSummaryHelp")}
             tone="green"
             icon={Play}
           />
           <ProjectSummaryCard
-            label="已完成"
+            label={t("projects.completed")}
             value={counts.completed}
-            description="已完成的项目"
+            description={t("projects.completedSummaryHelp")}
             tone="slate"
             icon={CheckCircle2}
           />
           <ProjectSummaryCard
-            label="已停止"
+            label={t("projects.stopped")}
             value={counts.stopped}
-            description="已停止的项目"
+            description={t("projects.stoppedSummaryHelp")}
             tone="violet"
             icon={Pause}
           />
         </div>
         <div className="project-toolbar">
-          <div className="project-filter-tabs" role="tablist" aria-label="项目状态筛选">
+          <div className="project-filter-tabs" role="tablist" aria-label={t("projects.statusFilter")}>
             {projectTabs.map((tab) => (
               <button
                 key={tab.key}
@@ -1812,21 +1822,21 @@ function ProjectsPage({
             <input
               value={searchTerm}
               onChange={(event) => setSearchTerm(event.target.value)}
-              placeholder="搜索项目名称、编号、负责人、标签..."
+              placeholder={t("projects.searchPlaceholder")}
             />
           </label>
         </div>
         {loading ? (
-          <EmptyState icon={Loader2} title="正在加载项目" />
+          <EmptyState icon={Loader2} title={t("projects.loading")} />
         ) : filteredProjects.length === 0 ? (
           <EmptyState
             icon={Folder}
-            title={projects.length === 0 ? "还没有项目" : "当前筛选下没有项目"}
-            subtitle={projects.length === 0 ? "创建一个项目后，Rabbit 会围绕起点、目标和提示生成事实图。" : "调整筛选条件后再试。"}
+            title={projects.length === 0 ? t("projects.empty") : t("projects.noMatches")}
+            subtitle={projects.length === 0 ? t("projects.emptyHelp") : t("projects.noMatchesHelp")}
             action={
               <button className="primary-button compact" type="button" onClick={() => setNewOpen(true)}>
                 <Plus size={18} />
-                新建项目
+                {t("projects.new")}
               </button>
             }
           />
@@ -1855,7 +1865,14 @@ function ProjectsPage({
             })}
             </div>
             <div className="project-list-footer">
-              <span>共 {filteredProjects.length} 个项目{filteredProjects.length !== projects.length ? ` / 全部 ${projects.length} 个` : ""}</span>
+              <span>
+                {filteredProjects.length !== projects.length
+                  ? t("projects.filteredListCount", {
+                    count: filteredProjects.length,
+                    total: projects.length,
+                  })
+                  : t("projects.listCount", { count: filteredProjects.length })}
+              </span>
               <div className="project-list-footer-controls">
                 <label className="pagination-size">
                   <select
@@ -1865,9 +1882,9 @@ function ProjectsPage({
                       setPage(1);
                     }}
                   >
-                    <option value="10">10 条/页</option>
-                    <option value="20">20 条/页</option>
-                    <option value="50">50 条/页</option>
+                    <option value="10">{t("projects.itemsPerPage", { count: 10 })}</option>
+                    <option value="20">{t("projects.itemsPerPage", { count: 20 })}</option>
+                    <option value="50">{t("projects.itemsPerPage", { count: 50 })}</option>
                   </select>
                 </label>
                 <div className="pagination project-pagination">
@@ -1878,7 +1895,7 @@ function ProjectsPage({
                     onClick={() => setPage((current) => Math.max(1, current - 1))}
                   >
                     <ChevronLeft size={16} />
-                    上一页
+                    {t("projects.previousPage")}
                   </button>
                   <button type="button" className="active">
                     {page} / {totalPages}
@@ -1889,7 +1906,7 @@ function ProjectsPage({
                     disabled={page >= totalPages}
                     onClick={() => setPage((current) => Math.min(totalPages, current + 1))}
                   >
-                    下一页
+                    {t("projects.nextPage")}
                     <ChevronRight size={16} />
                   </button>
                 </div>
@@ -1910,11 +1927,11 @@ function ProjectsPage({
       )}
       {reopenTarget && (
         <TextActionModal
-          title={`重新打开「${reopenTarget.title}」`}
-          label="重新打开原因"
-          placeholder="补充验证或重新探索"
-          defaultValue="补充验证或重新探索"
-          submitLabel="重新打开"
+          title={t("projects.reopenTitle", { title: reopenTarget.title })}
+          label={t("projects.reopenReason")}
+          placeholder={t("projects.reopenPlaceholder")}
+          defaultValue={t("projects.reopenPlaceholder")}
+          submitLabel={t("projects.reopenSubmit")}
           onClose={() => setReopenTarget(null)}
           onSubmit={submitReopen}
         />
@@ -1936,8 +1953,14 @@ function ProjectCard({
   onReopen,
 }) {
   const { t, formatDateTime } = useI18n();
+  const evidence = projectCardEvidenceModel(project);
   const statusMeta = projectStatusMeta(t, project.status);
   const updatedAt = formatDateTime(project.updated_at || project.created_at);
+  const pendingActionLabel = pendingStatus?.targetStatus === "stopped"
+    ? t("projects.stopAction")
+    : pendingStatus?.targetStatus === "active"
+      ? t("projects.resumeAction")
+      : pendingStatus?.targetStatus;
   return (
     <article className="project-card">
       <div className="project-card-head">
@@ -1947,99 +1970,102 @@ function ProjectCard({
           </span>
           <span className="project-main">
             <span className="project-title-row">
-              <strong>{project.title}</strong>
+              <strong>{evidence.title}</strong>
               <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
             </span>
             <span className="project-sub">
-              {project.id} · 创建于 {formatDateTime(project.created_at)}
+              {t("projects.createdAt", {
+                id: evidence.id,
+                time: formatDateTime(project.created_at),
+              })}
             </span>
           </span>
         </button>
         <details className="project-more-menu">
-          <summary aria-label="更多操作">
+          <summary aria-label={t("projects.moreActions")}>
             <MoreVertical size={18} />
           </summary>
           <div className="project-more-panel">
             <button type="button" onClick={() => go(`#/projects/${project.id}`)}>
               <Eye size={15} />
-              打开项目
+              {t("projects.openProject")}
             </button>
             {pendingStatus ? (
               <button type="button" disabled={statusInFlight} onClick={onRetryStatus}>
                 {statusInFlight ? <Loader2 className="spin" size={15} /> : <RefreshCw size={15} />}
                 {statusInFlight
-                  ? "正在重试原状态命令"
-                  : `重试${pendingStatus.targetStatus === "stopped" ? "停止" : "继续"}命令`}
+                  ? t("projects.retryingOriginalStatusCommand")
+                  : t("projects.retryStatusCommand", { action: pendingActionLabel })}
               </button>
             ) : (
               <>
                 {project.status === "active" && (
                   <button type="button" onClick={onStop}>
                     <Square size={15} />
-                    停止项目
+                    {t("projects.stopProject")}
                   </button>
                 )}
                 {project.status === "stopped" && (
                   <button type="button" onClick={onStart}>
                     <Play size={15} />
-                    继续运行
+                    {t("projects.resumeProject")}
                   </button>
                 )}
                 {project.status === "completed" && (
                   <button type="button" onClick={onReopen}>
                     <RefreshCw size={15} />
-                    重新打开
+                    {t("projects.reopenProject")}
                   </button>
                 )}
               </>
             )}
             <button type="button" className="danger" onClick={onDelete}>
               <Trash2 size={15} />
-              删除项目
+              {t("projects.deleteProject")}
             </button>
           </div>
         </details>
       </div>
       <div className="project-stats">
-        <MiniStat label="事实" value={project.fact_count} />
-        <MiniStat label="步骤" value={project.step_count ?? project.intent_count} />
-        <MiniStat label="工作中" value={project.working_step_count ?? project.working_intent_count} />
+        <MiniStat label={t("projects.facts")} value={project.fact_count} />
+        <MiniStat label={t("projects.steps")} value={project.step_count ?? project.intent_count} />
+        <MiniStat label={t("projects.working")} value={project.working_step_count ?? project.working_intent_count} />
       </div>
       <div className="project-meta-row">
         <div>
           <span>
             <User size={14} />
-            负责人
+            {t("projects.owner")}
           </span>
-          <strong>未设置</strong>
+          <strong>{t("common.notSet")}</strong>
         </div>
         <div>
           <span>
             <CalendarDays size={14} />
-            更新时间
+            {t("projects.updatedAt")}
           </span>
           <strong>{updatedAt}</strong>
         </div>
         <div>
           <span>
             <Tag size={14} />
-            标签
+            {t("projects.tags")}
           </span>
-          <strong>未设置</strong>
+          <strong>{t("common.notSet")}</strong>
         </div>
       </div>
       <ProjectCampaignPreview campaign={campaign} loading={campaignLoading} />
       {project.decide && (
         <div className="decide-strip project-decide-strip">
           <Activity size={16} />
-          <span>{project.decide.worker}</span>
-          <span>{project.decide.trigger}</span>
+          <span>{evidence.worker}</span>
+          <span>{evidence.trigger}</span>
         </div>
       )}
       <div className="card-actions project-action-row">
         <button className="ghost-button compact project-action-button" type="button" onClick={() => go(`#/projects/${project.id}`)}>
           <Eye size={16} />
-          打开
+          {t("projects.open")}
         </button>
         {pendingStatus ? (
           <button
@@ -2050,34 +2076,34 @@ function ProjectCard({
           >
             {statusInFlight ? <Loader2 className="spin" size={16} /> : <RefreshCw size={16} />}
             {statusInFlight
-              ? "正在重试"
-              : `重试${pendingStatus.targetStatus === "stopped" ? "停止" : "继续"}`}
+              ? t("projects.retrying")
+              : t("projects.retryStatus", { action: pendingActionLabel })}
           </button>
         ) : (
           <>
             {project.status === "active" && (
               <button className="ghost-button compact warning project-action-button" type="button" onClick={onStop}>
                 <Square size={16} />
-                停止
+                {t("projects.stop")}
               </button>
             )}
             {project.status === "stopped" && (
               <button className="ghost-button compact project-action-button" type="button" onClick={onStart}>
                 <Play size={16} />
-                继续
+                {t("projects.resume")}
               </button>
             )}
             {project.status === "completed" && (
               <button className="ghost-button compact project-action-button" type="button" onClick={onReopen}>
                 <RefreshCw size={16} />
-                重新打开
+                {t("projects.reopen")}
               </button>
             )}
           </>
         )}
         <button className="ghost-button compact danger project-action-button" type="button" onClick={onDelete}>
           <Trash2 size={16} />
-          删除
+          {t("projects.delete")}
         </button>
       </div>
     </article>
@@ -2090,13 +2116,13 @@ function ProjectCampaignPreview({ campaign, loading }) {
     return (
       <section className="project-briefing loading" aria-live="polite">
         <div className="project-briefing-head">
-          <span className="project-briefing-kicker">主线态势</span>
+          <span className="project-briefing-kicker">{t("projects.campaignHeading")}</span>
           <span className="project-briefing-loading">
             <Loader2 size={13} className="spin" />
-            正在汇总
+            {t("projects.campaignSummarizing")}
           </span>
         </div>
-        <p className="project-briefing-lead">正在生成当前项目的主线摘要。</p>
+        <p className="project-briefing-lead">{t("projects.campaignLoadingHelp")}</p>
       </section>
     );
   }
@@ -2105,34 +2131,37 @@ function ProjectCampaignPreview({ campaign, loading }) {
     return (
       <section className="project-briefing empty">
         <div className="project-briefing-head">
-          <span className="project-briefing-kicker">主线态势</span>
-          <Badge tone="muted">暂不可用</Badge>
+          <span className="project-briefing-kicker">{t("projects.campaignHeading")}</span>
+          <Badge tone="muted">{t("projects.campaignUnavailable")}</Badge>
         </div>
-        <p className="project-briefing-lead">当前项目还没有形成稳定的项目级主线摘要。</p>
+        <p className="project-briefing-lead">{t("projects.campaignUnavailableHelp")}</p>
       </section>
     );
   }
 
+  const evidence = projectCampaignEvidenceModel(campaign);
   const goalMeta = goalStatusMeta(t, campaign.goal_status);
 
   return (
     <section className="project-briefing">
       <div className="project-briefing-head">
-        <span className="project-briefing-kicker">主线态势</span>
+        <span className="project-briefing-kicker">{t("projects.campaignHeading")}</span>
         <div className="project-briefing-badges">
           <Badge tone={goalMeta.tone}>{goalMeta.label}</Badge>
           {campaign.counts.high_value_vulnerabilities > 0 && (
-            <span className="project-briefing-chip">{campaign.counts.high_value_vulnerabilities} 个高价值</span>
+            <span className="project-briefing-chip">
+              {t("projects.highValueCount", { count: campaign.counts.high_value_vulnerabilities })}
+            </span>
           )}
         </div>
       </div>
-      <p className="project-briefing-lead" title={campaign.lead}>
-        {campaign.lead}
+      <p className="project-briefing-lead" title={evidence.lead}>
+        {evidence.lead}
       </p>
       <div className="project-briefing-meta">
-        <span>开放步骤 {campaign.counts.open_steps}</span>
-        <span>阻塞 {campaign.blockers.length}</span>
-        <span>下一步 {campaign.next_steps.length}</span>
+        <span>{t("projects.openStepCount", { count: campaign.counts.open_steps })}</span>
+        <span>{t("projects.blockerCount", { count: campaign.blockers.length })}</span>
+        <span>{t("projects.nextStepCount", { count: campaign.next_steps.length })}</span>
       </div>
     </section>
   );

@@ -5,7 +5,10 @@ import test from "node:test";
 import { createTranslator, DICTIONARIES, resolveLocalizedMessage } from "./core.js";
 import {
   auditRowModel,
+  goalStatusLabel,
   pageLoadErrorDescriptor,
+  projectCampaignEvidenceModel,
+  projectCardEvidenceModel,
   projectStatusLabel,
   severityLabel,
   workerStatusLabel,
@@ -24,6 +27,7 @@ function sourceRange(start, end) {
 
 const auditSource = sourceRange("function AuditPage(", "function AuthPage(");
 const dashboardSource = sourceRange("function DashboardPage(", "function ProjectsPage(");
+const projectsSource = sourceRange("function ProjectsPage(", "function NewProjectModal(");
 const localizedRanges = [
   auditSource,
   dashboardSource,
@@ -142,4 +146,147 @@ test("Audit and Dashboard source ranges have complete literal keys and no Han UI
     assert.ok(Object.hasOwn(DICTIONARIES["ko-KR"], key), `missing Korean key: ${key}`);
   }
   assert.doesNotMatch(source, /\p{Script=Han}/u);
+});
+
+test("Projects dictionaries switch at runtime with named, count-neutral interpolation", () => {
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  const rawTitle = "원문 프로젝트 https://example.test/a/b?x=1";
+
+  assert.equal(ko("projects.title"), "프로젝트");
+  assert.equal(en("projects.title"), "Projects");
+  assert.equal(ko("projects.activeCount", { count: 3 }), "진행 중 3개");
+  assert.equal(en("projects.activeCount", { count: 1 }), "Active: 1");
+  assert.equal(en("projects.activeCount", { count: 9 }), "Active: 9");
+  assert.equal(
+    en("projects.deleteMessage", { title: rawTitle }),
+    `Delete project “${rawTitle}”? This action cannot be undone.`,
+  );
+});
+
+test("project list runtime statuses localize while unknown wire values remain raw", () => {
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+
+  assert.equal(projectStatusLabel(ko, "active"), "진행 중");
+  assert.equal(goalStatusLabel(en, "blocked"), "Blocked");
+  assert.equal(projectStatusLabel(ko, "future_project_state", { development: false }), "future_project_state");
+  assert.equal(goalStatusLabel(en, "future_goal_state", { development: false }), "future_goal_state");
+});
+
+test("project and campaign evidence models preserve raw identity without pretranslation or clamping", () => {
+  const longToken = `https://example.test/${"경로".repeat(100)}?evidence=${"x".repeat(240)}`;
+  const project = {
+    id: `project-id\n${longToken}`,
+    title: `원문 제목\n${longToken}`,
+    origin: "원문 시작점",
+    goal: "원문 목표",
+    decide: { worker: `provider/모델/${longToken}`, trigger: "원문 트리거\n두 번째 줄" },
+  };
+  const campaign = { lead: `원문 캠페인 서사\n${longToken}`, evidence: "원문 증거" };
+
+  const projectBefore = structuredClone(project);
+  const campaignBefore = structuredClone(campaign);
+  const projectModel = projectCardEvidenceModel(project);
+  const campaignModel = projectCampaignEvidenceModel(campaign);
+  assert.strictEqual(projectModel.title, project.title);
+  assert.strictEqual(projectModel.id, project.id);
+  assert.strictEqual(projectModel.worker, project.decide.worker);
+  assert.strictEqual(projectModel.trigger, project.decide.trigger);
+  assert.strictEqual(campaignModel.lead, campaign.lead);
+  assert.deepEqual(project, projectBefore);
+  assert.deepEqual(campaign, campaignBefore);
+  assert.match(projectsSource, /if \(isCurrentRequest\(\)\) setProjects\(nextProjects\);/);
+  assert.match(projectsSource, /const evidence = projectCardEvidenceModel\(project\);/);
+  assert.match(projectsSource, /const evidence = projectCampaignEvidenceModel\(campaign\);/);
+  assert.doesNotMatch(projectsSource, /\bclampText\s*\(/);
+});
+
+test("project async and confirmation descriptors resolve with the current locale", () => {
+  assert.match(
+    projectsSource,
+    /setToast\(pageLoadErrorDescriptor\(error, "projects\.loadFailed"\)\)/,
+  );
+  assert.match(projectsSource, /title: \{ messageKey: "projects\.deleteTitle" \}/);
+  assert.match(projectsSource, /messageKey: "projects\.deleteMessage", messageParams: \{ title: project\.title \}/);
+  assert.match(projectsSource, /runAction\(\{ messageKey: "projects\.reopened" \},/);
+  assert.doesNotMatch(projectsSource, /pageLoadErrorDescriptor\(\s*error,\s*t\(/);
+  for (const field of ["title", "message", "confirmLabel"]) {
+    assert.match(
+      appSource,
+      new RegExp(`${field}=\\{resolveLocalizedMessage\\(confirmState\\.options\\.${field}, t\\)\\}`),
+    );
+  }
+  assert.match(appSource, /typeof label === "string" \? \{ message: label \} : label/);
+
+  const loadFailure = pageLoadErrorDescriptor({}, "projects.loadFailed");
+  const deleteConfirmation = {
+    messageKey: "projects.deleteMessage",
+    messageParams: { title: "원문 제목" },
+  };
+  const reopenSuccess = { messageKey: "projects.reopened" };
+  let currentTranslator = createTranslator("ko-KR");
+  assert.equal(resolveLocalizedMessage(loadFailure, currentTranslator), "프로젝트를 불러오지 못했습니다");
+  assert.match(resolveLocalizedMessage(deleteConfirmation, currentTranslator), /원문 제목/);
+  assert.equal(resolveLocalizedMessage(reopenSuccess, currentTranslator), "프로젝트를 다시 열었습니다");
+  currentTranslator = createTranslator("en");
+  assert.equal(resolveLocalizedMessage(loadFailure, currentTranslator), "Failed to load projects");
+  assert.equal(resolveLocalizedMessage(reopenSuccess, currentTranslator), "Project reopened");
+  assert.equal(
+    resolveLocalizedMessage(deleteConfirmation, currentTranslator),
+    "Delete project “원문 제목”? This action cannot be undone.",
+  );
+
+  const rawFailure = pageLoadErrorDescriptor(
+    { message: "서버 원문 메시지", uncertain: true },
+    "projects.loadFailed",
+  );
+  assert.equal(resolveLocalizedMessage(rawFailure, currentTranslator), "서버 원문 메시지");
+  assert.equal(rawFailure.uncertain, true);
+});
+
+test("ProjectsPage, ProjectCard, and ProjectCampaignPreview use literal dictionary keys and no Han UI literals", () => {
+  const keys = [...projectsSource.matchAll(
+    /["']((?:projects|common|projectStatus|goalStatus)\.[A-Za-z0-9_.]+)["']/g,
+  )].map((match) => match[1]);
+  const descriptorKeys = [
+    "projects.loadFailed",
+    "projects.deleteTitle",
+    "projects.deleteMessage",
+    "projects.deleteConfirm",
+    "projects.deleted",
+    "projects.reopened",
+  ];
+
+  assert.ok(keys.length > 0);
+  assert.doesNotMatch(projectsSource, /\bt\(\s*[A-Za-z_$]/);
+  for (const key of descriptorKeys) {
+    assert.ok(keys.includes(key), `missing project descriptor key: ${key}`);
+  }
+  for (const key of keys) {
+    assert.ok(Object.hasOwn(DICTIONARIES.en, key), `missing English key: ${key}`);
+    assert.ok(Object.hasOwn(DICTIONARIES["ko-KR"], key), `missing Korean key: ${key}`);
+  }
+  assert.doesNotMatch(projectsSource, /\p{Script=Han}/u);
+});
+
+test("project list raw evidence wraps without a visual clamp at narrow widths", () => {
+  for (const selector of [
+    ".project-dashboard-page .project-title-row strong",
+    ".project-dashboard-page .project-sub",
+    ".project-briefing-lead",
+    ".project-decide-strip span",
+  ]) {
+    const start = styleSource.indexOf(`${selector} {`);
+    assert.notEqual(start, -1, `missing project evidence selector: ${selector}`);
+    const block = styleSource.slice(start, styleSource.indexOf("}", start));
+    assert.match(block, /white-space:\s*pre-wrap;/);
+    assert.match(block, /overflow-wrap:\s*anywhere;/);
+    assert.doesNotMatch(block, /overflow:\s*hidden|text-overflow:\s*ellipsis|-webkit-line-clamp/);
+  }
+  assert.doesNotMatch(styleSource, /\.project-briefing-lead\s*\{[^}]*-webkit-line-clamp/s);
+  assert.match(
+    styleSource,
+    /@media \(max-width: 760px\) \{\s*\.project-summary-grid,\s*\.project-grid \{\s*grid-template-columns: 1fr;/,
+  );
 });

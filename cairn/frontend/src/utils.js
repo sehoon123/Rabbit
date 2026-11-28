@@ -143,6 +143,19 @@ export function auditRowModel(entry, notAvailable = "-") {
   };
 }
 
+export function projectCardEvidenceModel(project) {
+  return {
+    title: project?.title,
+    id: project?.id,
+    worker: project?.decide?.worker,
+    trigger: project?.decide?.trigger,
+  };
+}
+
+export function projectCampaignEvidenceModel(campaign) {
+  return { lead: campaign?.lead };
+}
+
 export function pageLoadErrorDescriptor(error, fallbackKey) {
   return { type: "danger", ...errorMessageDescriptor(error, { messageKey: fallbackKey }) };
 }
