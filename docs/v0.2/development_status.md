@@ -225,7 +225,6 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 - `not_run`: ToolDispatcher whole-invocation file lock의 Windows native 동작; POSIX `flock` 결과를 Windows 통과로 간주하지 않음
 - `not_run`: Windows Job/native process tree cleanup; POSIX 결과를 Windows 통과로 간주하지 않음
 - `not_run`: Docker exec child/sibling cleanup certainty와 Docker daemon 기반 검증; ManagedProcess의 `processes_remaining`은 `None`
-- `not_run`: 실제 Pi/Daybreak 또는 다른 provider
 - `not_run`: 실제 TSecBench 평가
 - `not_run`: 실제 target login/session
 - `not_run`: Burp MCP
