@@ -129,24 +129,21 @@ class ToolDispatcher:
             raise ValueError("Execution tool context is invalid")
 
     def invoke(self, call: ToolCall) -> ToolResult:
-        if not self._acquire_thread_lock():
+        try:
+            acquired = self._acquire_thread_lock()
+        except Exception:
+            keys = self._keys(call) if type(call) is ToolCall else {}
             return self._result(
-                call,
-                "uncertain",
-                "execution stopped before the durable outcome could be checked",
-                **self._keys(call),
+                call, "uncertain", "execution lock outcome could not be checked", **keys,
             )
+        if not acquired:
+            return self._lock_stopped_result(call)
         lock_fd: int | None = None
         try:
             try:
                 lock_fd = self._acquire_execution_lock()
                 if lock_fd is None:
-                    return self._result(
-                        call,
-                        "uncertain",
-                        "execution stopped before the durable outcome could be checked",
-                        **self._keys(call),
-                    )
+                    return self._lock_stopped_result(call)
                 result = self._invoke(call)
             except Exception:
                 # Client/content/credential exception text is deliberately not surfaced.
@@ -836,6 +833,31 @@ class ToolDispatcher:
         if call.name == "finish_step":
             return {"step_key": self._key(call.call_id, "finish")}
         return {}
+
+    def _lock_stopped_result(self, call: object) -> ToolResult:
+        if (
+            type(call) is ToolCall
+            and type(call.call_id) is str
+            and _CALL_ID.fullmatch(call.call_id) is not None
+            and type(call.name) is str
+            and call.name in {"publish_observation", "finish_step"}
+        ):
+            spec = DEFAULT_TOOL_REGISTRY.get(call.name)
+            try:
+                assert spec is not None
+                spec.validate(call.arguments)
+            except (AssertionError, TypeError, ValueError):
+                pass
+            else:
+                return self._result(
+                    call,
+                    "uncertain",
+                    "execution stopped before the durable outcome could be checked",
+                    **self._keys(call),
+                )
+        return self._result(
+            call, "refusal", "execution tool context is no longer active",
+        )
 
     def _stopped_replay(self, call: ToolCall, fingerprint: str) -> ToolResult:
         stages = self._recovery.recover_call(

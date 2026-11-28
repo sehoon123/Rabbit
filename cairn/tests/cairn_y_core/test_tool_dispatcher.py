@@ -690,6 +690,14 @@ def test_process_lock_wait_stops_without_client_call(stop_kind: str) -> None:
     waiter_thread.join(1)
     assert not waiter_thread.is_alive()
     assert result[0].status == "uncertain" and waiting_client.calls == []
+    read_client = FakeClient()
+    read_waiter = dispatcher(
+        read_client, ctx, ToolRecoveryStore(path), monotonic=monotonic,
+    )
+    read_result = read_waiter.invoke(
+        ToolCall("read-waiter", "read_artifact", ReadArtifactDraft("art_" + "1" * 32))
+    )
+    assert read_result.status == "refusal" and read_client.calls == []
     release.set()
     holder_thread.join(2)
 
