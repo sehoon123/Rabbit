@@ -141,9 +141,11 @@ class ToolDispatcher:
             # Client/content/credential exception text is deliberately not surfaced.
             return self._result(call, "uncertain", "unexpected managed tool failure")
         finally:
-            if lock_fd is not None:
-                self._release_execution_lock(lock_fd)
-            self._lock.release()
+            try:
+                if lock_fd is not None:
+                    self._release_execution_lock(lock_fd)
+            finally:
+                self._lock.release()
 
     def _acquire_thread_lock(self) -> bool:
         while not self._lock.acquire(blocking=False):

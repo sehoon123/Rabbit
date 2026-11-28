@@ -12,7 +12,6 @@ import pytest
 import requests
 from requests.adapters import HTTPAdapter
 
-from cairn.dispatcher.protocol import client as protocol_client
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity, ProtocolError
 from cairn.dispatcher.tools import (
     ArtifactDraft,
@@ -702,9 +701,10 @@ def test_malformed_large_fact_id_is_uncertain_and_not_returned() -> None:
     assert result.fact is None
 
 
-def test_cancellation_during_client_preparation_prevents_first_post(monkeypatch) -> None:
+def test_cancellation_after_request_preparation_prevents_first_post(monkeypatch) -> None:
     cancelled = threading.Event()
     sends = []
+    prepared = []
 
     class NoSend(HTTPAdapter):
         def send(self, request, **kwargs):
@@ -713,23 +713,20 @@ def test_cancellation_during_client_preparation_prevents_first_post(monkeypatch)
 
     session = requests.Session()
     session.mount("https://", NoSend())
+    prepare_request = session.prepare_request
+
+    def cancel_after_prepare(request):
+        result = prepare_request(request)
+        prepared.append(result)
+        cancelled.set()
+        return result
+
+    monkeypatch.setattr(session, "prepare_request", cancel_after_prepare)
     client = CairnClient("https://managed.invalid", internal_token="secret")
     monkeypatch.setattr(client, "_session", lambda: session)
-    original = protocol_client.base64.b64encode
-    encodes = 0
-
-    def cancel_on_client_encode(content):
-        nonlocal encodes
-        encodes += 1
-        encoded = original(content)
-        if encodes == 2:
-            cancelled.set()
-        return encoded
-
-    monkeypatch.setattr(protocol_client.base64, "b64encode", cancel_on_client_encode)
     result = dispatcher(client, context(cancellation=cancelled)).invoke(publish_call())
     assert result.status == "refusal"
-    assert encodes == 2 and sends == []
+    assert len(prepared) == 1 and sends == []
 
 
 def test_managed_redirect_never_posts_or_forwards_to_redirect_target(monkeypatch) -> None:

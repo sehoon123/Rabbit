@@ -39,7 +39,7 @@ class ToolRecoveryStore:
     _STAGES = frozenset({"artifact", "fact", "finish"})
 
     def __init__(self, path: str | Path) -> None:
-        self._path = str(Path(path))
+        self._path = str(Path(path).expanduser().resolve())
         if not self._path or self._path == ":memory:":
             raise ValueError("Tool recovery requires a durable filesystem path")
         try:

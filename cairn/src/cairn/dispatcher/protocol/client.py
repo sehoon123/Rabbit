@@ -794,10 +794,11 @@ class CairnClient:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def send() -> ApiResult:
-            guarded_timeout = send_guard() if send_guard is not None else timeout
             kwargs: dict[str, Any] = {}
-            if guarded_timeout is not None:
-                kwargs["timeout"] = guarded_timeout
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            if send_guard is not None:
+                kwargs["send_guard"] = send_guard
             if not allow_redirects:
                 kwargs["allow_redirects"] = False
             result = self._request_json("POST", path, json=body, headers=headers, **kwargs)
@@ -839,6 +840,11 @@ class CairnClient:
                 self._url(path),
                 timeout=self._timeout if timeout is None else timeout,
                 allow_redirects=allow_redirects,
+                hooks=(
+                    None
+                    if allow_redirects
+                    else {"response": _reject_artifact_content_redirect}
+                ),
             )
         except requests.RequestException as exc:
             raise ProtocolError("Artifact metadata transport failed", 0, str(exc)) from exc
@@ -934,8 +940,10 @@ class CairnClient:
             except (requests.RequestException, TypeError, ValueError) as exc:
                 failure.append(exc)
             finally:
-                response.close()
-                finished.set()
+                try:
+                    response.close()
+                finally:
+                    finished.set()
 
         reader = threading.Thread(target=read_stream, daemon=True)
         reader.start()
@@ -1066,10 +1074,11 @@ class CairnClient:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def request() -> ApiResult:
-            guarded_timeout = send_guard() if send_guard is not None else timeout
             kwargs: dict[str, Any] = {}
-            if guarded_timeout is not None:
-                kwargs["timeout"] = guarded_timeout
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            if send_guard is not None:
+                kwargs["send_guard"] = send_guard
             if not allow_redirects:
                 kwargs["allow_redirects"] = False
             result = self._request_json("POST", path, json=body, headers=headers, **kwargs)
@@ -1112,10 +1121,11 @@ class CairnClient:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def request() -> ApiResult:
-            guarded_timeout = send_guard() if send_guard is not None else timeout
             kwargs: dict[str, Any] = {}
-            if guarded_timeout is not None:
-                kwargs["timeout"] = guarded_timeout
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            if send_guard is not None:
+                kwargs["send_guard"] = send_guard
             if not allow_redirects:
                 kwargs["allow_redirects"] = False
             result = self._request_json("POST", path, json=body, headers=headers, **kwargs)
@@ -1255,16 +1265,41 @@ class CairnClient:
         *,
         timeout: float | None = None,
         allow_redirects: bool = True,
+        send_guard: Callable[[], float] | None = None,
     ) -> ApiResult:
+        request_headers = dict(headers) if headers is not None else None
+        hooks = None if allow_redirects else {"response": _reject_artifact_content_redirect}
         try:
-            response = self._session().request(
-                method,
-                self._url(path),
-                json=json,
-                headers=dict(headers) if headers is not None else None,
-                timeout=self._timeout if timeout is None else timeout,
-                allow_redirects=allow_redirects,
-            )
+            session = self._session()
+            if send_guard is None:
+                response = session.request(
+                    method,
+                    self._url(path),
+                    json=json,
+                    headers=request_headers,
+                    timeout=self._timeout if timeout is None else timeout,
+                    allow_redirects=allow_redirects,
+                    hooks=hooks,
+                )
+            else:
+                request = requests.Request(
+                    method,
+                    self._url(path),
+                    json=json,
+                    headers=request_headers,
+                    hooks=hooks,
+                )
+                prepared = session.prepare_request(request)
+                guarded_timeout = send_guard()
+                settings = session.merge_environment_settings(
+                    prepared.url, {}, None, None, None,
+                )
+                response = session.send(
+                    prepared,
+                    timeout=guarded_timeout,
+                    allow_redirects=allow_redirects,
+                    **settings,
+                )
         except requests.RequestException as exc:
             LOG.warning("请求失败 method=%s path=%s 错误=%s", method, path, exc)
             return ApiResult(status_code=0, text=str(exc))

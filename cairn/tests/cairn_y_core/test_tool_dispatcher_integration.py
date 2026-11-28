@@ -36,7 +36,10 @@ def server(tmp_path, monkeypatch) -> TestClient:
 def _protocol(server: TestClient, monkeypatch) -> CairnClient:
     protocol = CairnClient("http://in-process")
 
-    def request(method, path, json, headers, **_kwargs):
+    def request(method, path, json, headers, **kwargs):
+        send_guard = kwargs.get("send_guard")
+        if send_guard is not None:
+            send_guard()
         response = server.request(method, path, json=json, headers=headers)
         data = response.json() if response.headers.get("content-type", "").startswith("application/json") else None
         return ApiResult(response.status_code, data, response.text, response.headers)
