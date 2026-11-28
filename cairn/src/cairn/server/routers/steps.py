@@ -786,12 +786,12 @@ def _reconciliation_header(request: Request, name: str) -> str:
 
 def _require_reconciliation_content_type(request: Request) -> None:
     parts = _reconciliation_header(request, "Content-Type").split(";")
-    if parts[0].strip().lower() != "application/json" or len(parts) > 2:
+    if parts[0].strip(" \t").lower() != "application/json" or len(parts) > 2:
         raise HTTPException(422, _RECONCILIATION_INVALID)
     if len(parts) == 2:
         if "=" not in parts[1]:
             raise HTTPException(422, _RECONCILIATION_INVALID)
-        name, value = (part.strip() for part in parts[1].split("=", 1))
+        name, value = (part.strip(" \t") for part in parts[1].split("=", 1))
         if name.lower() != "charset" or value.lower() != "utf-8":
             raise HTTPException(422, _RECONCILIATION_INVALID)
 

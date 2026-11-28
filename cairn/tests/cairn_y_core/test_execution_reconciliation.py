@@ -225,6 +225,20 @@ def test_reconciliation_requires_json_content_type_and_utf8_wire_encoding(
         "detail": "Step reconciliation request is invalid"
     }
 
+    non_ows_content_type = client.post(
+        path,
+        headers=[
+            (key.encode("ascii"), value.encode("ascii"))
+            for key, value in headers.items()
+            if key.lower() != "content-type"
+        ] + [(b"content-type", b"application/json; charset=\xa0utf-8")],
+        content=body,
+    )
+    assert non_ows_content_type.status_code == 422
+    assert non_ows_content_type.json() == {
+        "detail": "Step reconciliation request is invalid"
+    }
+
     accepted = client.post(
         path,
         headers=headers | {"Content-Type": "Application/JSON ;\tCharset = UTF-8"},
