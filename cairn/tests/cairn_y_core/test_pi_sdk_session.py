@@ -338,7 +338,7 @@ def test_fake_sidecar_commits_one_fact_finishes_and_next_decision_sees_provenanc
     assert result.agent_end_count == 1 and result.retry_count == 0
     assert (result.tool_call_count, result.tool_start_count, result.tool_end_count) == (2, 2, 2)
     assert result.emitted_usage_complete and not result.usage_all_attempts_observed
-    assert result.process.processes_remaining is None
+    assert result.process.processes_remaining == 0
     assert "sdk-secret-value" not in result.process.stderr
     assert result.process.stderr.startswith("sidecar_stderr_suppressed")
 

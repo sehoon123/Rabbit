@@ -501,6 +501,7 @@ class InteractiveJsonlProcess:
         self.env = dict(env)
         self._process: subprocess.Popen[bytes] | None = None
         self._process_group: int | None = None
+        self._processes_remaining: int | None = None
         self._root_ownership = "owned"
         self._waitid_state = "unknown"
         self._frames: queue.Queue[object] = queue.Queue(maxsize=_QUEUE_SIZE)
@@ -650,7 +651,7 @@ class InteractiveJsonlProcess:
             cancel_reason=self.cancel_reason,
             reaped=process.returncode is not None,
             pipes_drained=pipes_drained,
-            processes_remaining=None,
+            processes_remaining=self._processes_remaining,
         )
 
     def _wait_root(self, timeout: float) -> bool:
@@ -709,7 +710,8 @@ class InteractiveJsonlProcess:
         process = self._process
         assert process is not None
         # WNOWAIT retains the root PID as the ownership anchor through this final probe.
-        self._group_exists()
+        if self._group_exists() is False:
+            self._processes_remaining = 0
         try:
             process.wait(timeout=0)
         except (subprocess.TimeoutExpired, ChildProcessError, OSError):
