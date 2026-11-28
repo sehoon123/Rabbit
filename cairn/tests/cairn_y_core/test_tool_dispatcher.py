@@ -950,6 +950,48 @@ def test_content_stop_latch_prevents_send_after_cancellation_is_cleared(
     assert not any(url.endswith("/content") for url in seen)
 
 
+def test_content_stop_latch_is_rechecked_after_delegated_guard(monkeypatch) -> None:
+    cancelled = threading.Event()
+    guard_entered = threading.Event()
+    resume_guard = threading.Event()
+    sends = []
+    metadata = artifact()
+
+    class NoSend(HTTPAdapter):
+        def send(self, request, **kwargs):
+            sends.append(request.url)
+            raise AssertionError("latched content request must not start")
+
+    session = requests.Session()
+    session.mount("https://", NoSend())
+    client = CairnClient("https://managed.invalid", internal_token="secret")
+    monkeypatch.setattr(client, "_session", lambda: session)
+
+    def paused_guard() -> float:
+        guard_entered.set()
+        assert resume_guard.wait(2)
+        return 1.0
+
+    canceller = threading.Thread(
+        target=lambda: (guard_entered.wait(1), cancelled.set()), daemon=True,
+    )
+    canceller.start()
+    with pytest.raises(ProtocolError, match="stopped"):
+        client.get_artifact_content(
+            metadata.project_id,
+            metadata.artifact_id,
+            expected_metadata=metadata,
+            active=lambda: not cancelled.is_set(),
+            send_guard=paused_guard,
+        )
+    assert guard_entered.is_set()
+    cancelled.clear()
+    resume_guard.set()
+    canceller.join(1)
+    time.sleep(0.05)
+    assert sends == []
+
+
 @pytest.mark.parametrize("stop_kind", ["cancellation", "deadline"])
 def test_content_header_wait_stops_promptly_without_holding_invocation_lock(
     stop_kind: str, monkeypatch,

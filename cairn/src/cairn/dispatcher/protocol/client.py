@@ -908,9 +908,14 @@ class CairnClient:
         def latched_send_guard() -> float:
             if not operation_active():
                 raise ProtocolError("Artifact content read stopped", 0)
-            if send_guard is not None:
-                return send_guard()
-            return self._timeout if timeout is None else timeout
+            guarded_timeout = (
+                send_guard()
+                if send_guard is not None
+                else self._timeout if timeout is None else timeout
+            )
+            if not operation_active():
+                raise ProtocolError("Artifact content read stopped", 0)
+            return guarded_timeout
 
         def operation() -> bytes:
             path = f"/projects/{project_id}/artifacts/{artifact_id}/content"
