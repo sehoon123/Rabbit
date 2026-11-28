@@ -336,6 +336,8 @@ def test_real_fastapi_exact_evidence_accepted_and_descriptor_subprocess_is_deter
     assert (tmp_path / "result-a" / "result.json").read_bytes() == (
         tmp_path / "result-b" / "result.json"
     ).read_bytes()
+    assert stat.S_IMODE((tmp_path / "result-a").stat().st_mode) == 0o700
+    assert stat.S_IMODE((tmp_path / "result-a" / "result.json").stat().st_mode) == 0o600
     public = b"".join((run_dir / name).read_bytes() for name in ("manifest.json", "trace.json"))
     public += (tmp_path / "result-a" / "result.json").read_bytes()
     assert expected not in public and b"SUPERSECRET-CANARY" not in public
@@ -405,6 +407,22 @@ def test_strict_models_reject_bool_as_int_and_public_extra_fields() -> None:
     manifest["expected_sha256"] = _digest(b"oracle")
     with pytest.raises(ValueError):
         ObjectiveRunManifest.model_validate(manifest)
+
+
+def test_manifest_writer_verifies_candidate_head_and_session_bundle(tmp_path: Path) -> None:
+    manifest = _manifest()
+    revision, clean = derive_source_state(SOURCE_ROOT)
+    assert clean and manifest.source_revision == revision
+    wrong_revision = manifest.model_copy(update={"source_revision": "0" * 40})
+    with pytest.raises(ValueError, match="source state"):
+        write_manifest(
+            (tmp_path / "wrong").resolve(), wrong_revision,
+            source_root=SOURCE_ROOT, forbidden_literals=(),
+        )
+    wrong_session = manifest.model_dump(mode="json")
+    wrong_session["session_bundle_sha256"] = "sha256:" + "0" * 64
+    with pytest.raises(ValueError, match="session bundle"):
+        ObjectiveRunManifest.model_validate(wrong_session, strict=True)
 
 
 def _clone_run(source: Path, destination: Path) -> Path:
