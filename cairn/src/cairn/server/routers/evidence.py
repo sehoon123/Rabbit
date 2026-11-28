@@ -6,6 +6,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
+from starlette.requests import ClientDisconnect
 
 from cairn.server.commands import strict_json_loads
 from cairn.server.db import get_conn
@@ -38,7 +39,14 @@ class _EvidenceValidationRoute(APIRoute):
                 return await route_handler(request)
             if _uses_json_body(request):
                 try:
-                    raw_text = (await request.body()).decode("utf-8")
+                    body_bytes = await request.body()
+                except ClientDisconnect:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"detail": "There was an error parsing the body"},
+                    )
+                try:
+                    raw_text = body_bytes.decode("utf-8")
                     value = strict_json_loads(raw_text)
                     _COMMAND_ADAPTER.validate_python(value, strict=True)
                 except (

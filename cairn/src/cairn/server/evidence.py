@@ -69,7 +69,9 @@ def _load_event(
         row = conn.execute(
             "SELECT project_id, event_seq, type, execution_id, actor_id, created_at, "
             "typeof(payload_json) AS payload_type, CAST(payload_json AS BLOB) AS payload_bytes "
-            "FROM events WHERE project_id = ? AND event_seq = ?",
+            "FROM events WHERE project_id = ? AND event_seq = ? "
+            "AND type IN ('evidence.condition.bound', "
+            "'evidence.condition.advanced', 'evidence.condition.retracted')",
             (project_id, event_seq),
         ).fetchone()
         if row is None:
@@ -143,20 +145,116 @@ def _metadata(value: Any) -> dict[str, int]:
     return value
 
 
+def _stored_text(
+    row: sqlite3.Row,
+    name: str,
+    *,
+    nullable: bool = False,
+) -> str | None:
+    storage_type = row[f"{name}_type"]
+    if nullable and storage_type == "null":
+        return None
+    value = row[f"{name}_bytes"]
+    if storage_type != "text" or type(value) is not bytes:
+        raise _invalid_receipt()
+    try:
+        return value.decode("utf-8")
+    except UnicodeError as exc:
+        raise _invalid_receipt() from exc
+
+
+def _decode_version_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "project_id": _stored_text(row, "project_id"),
+        "scope_id": _stored_text(row, "scope_id"),
+        "generation": row["generation"],
+        "scope_label": _stored_text(row, "scope_label"),
+        "event_seq": row["event_seq"],
+    }
+
+
+def _decode_assertion_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "project_id": _stored_text(row, "project_id"),
+        "fact_id": _stored_text(row, "fact_id"),
+        "event_seq": row["event_seq"],
+        "scope_id": _stored_text(row, "scope_id", nullable=True),
+        "generation": row["generation"],
+    }
+
+
+def _prevalidate_evidence_receipt_storage(
+    conn: sqlite3.Connection,
+    *,
+    scope_key: str,
+    actor_id: str,
+    submission_key: str,
+) -> None:
+    row = conn.execute(
+        "SELECT "
+        "typeof(scope_key) AS scope_key_type, CAST(scope_key AS BLOB) AS scope_key_bytes, "
+        "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
+        "typeof(actor_id) AS actor_id_type, CAST(actor_id AS BLOB) AS actor_id_bytes, "
+        "typeof(submission_key) AS submission_key_type, "
+        "CAST(submission_key AS BLOB) AS submission_key_bytes, "
+        "typeof(request_hash) AS request_hash_type, CAST(request_hash AS BLOB) AS request_hash_bytes, "
+        "typeof(method) AS method_type, CAST(method AS BLOB) AS method_bytes, "
+        "typeof(path) AS path_type, CAST(path AS BLOB) AS path_bytes, "
+        "typeof(execution_id) AS execution_id_type, CAST(execution_id AS BLOB) AS execution_id_bytes, "
+        "typeof(response_body_json) AS response_body_json_type, "
+        "CAST(response_body_json AS BLOB) AS response_body_json_bytes, "
+        "typeof(response_meta_json) AS response_meta_json_type, "
+        "CAST(response_meta_json AS BLOB) AS response_meta_json_bytes, "
+        "typeof(created_at) AS created_at_type, CAST(created_at AS BLOB) AS created_at_bytes "
+        "FROM receipts WHERE scope_key = ? AND actor_id = ? AND submission_key = ?",
+        (scope_key, actor_id, submission_key),
+    ).fetchone()
+    if row is None:
+        return
+    for name in (
+        "scope_key",
+        "actor_id",
+        "submission_key",
+        "request_hash",
+        "method",
+        "path",
+        "response_body_json",
+        "response_meta_json",
+        "created_at",
+    ):
+        _stored_text(row, name)
+    _stored_text(row, "project_id", nullable=True)
+    _stored_text(row, "execution_id", nullable=True)
+
+
 def _version_row(
     conn: sqlite3.Connection,
     *,
     project_id: str,
     condition_ref: ConditionRef,
     maximum_event_seq: int,
-) -> sqlite3.Row:
-    row = conn.execute(
-        "SELECT project_id, scope_id, generation, scope_label, event_seq "
+) -> dict[str, Any]:
+    stored = conn.execute(
+        "SELECT "
+        "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
+        "typeof(scope_id) AS scope_id_type, CAST(scope_id AS BLOB) AS scope_id_bytes, "
+        "generation, typeof(scope_label) AS scope_label_type, "
+        "CAST(scope_label AS BLOB) AS scope_label_bytes, event_seq "
         "FROM evidence_condition_versions "
         "WHERE project_id = ? AND scope_id = ? AND generation = ?",
         (project_id, condition_ref.scope_id, condition_ref.generation),
     ).fetchone()
-    if row is None or row["event_seq"] > maximum_event_seq:
+    if stored is None:
+        raise _invalid_receipt()
+    row = _decode_version_row(stored)
+    if (
+        row["project_id"] != project_id
+        or row["scope_id"] != condition_ref.scope_id
+        or type(row["generation"]) is not int
+        or row["generation"] != condition_ref.generation
+        or type(row["event_seq"]) is not int
+        or row["event_seq"] > maximum_event_seq
+    ):
         raise _invalid_receipt()
     _, origin = _load_event(conn, project_id, row["event_seq"], replay=True)
     if condition_ref.generation == 1:
@@ -182,19 +280,30 @@ def _prior_assertion(
     fact_id: str,
     expected_event_seq: int | None,
     before_event_seq: int,
-) -> tuple[sqlite3.Row | None, ConditionRef | None]:
-    latest = conn.execute(
-        "SELECT project_id, fact_id, event_seq, scope_id, generation "
-        "FROM fact_condition_assertions "
+) -> tuple[dict[str, Any] | None, ConditionRef | None]:
+    stored = conn.execute(
+        "SELECT "
+        "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
+        "typeof(fact_id) AS fact_id_type, CAST(fact_id AS BLOB) AS fact_id_bytes, "
+        "event_seq, typeof(scope_id) AS scope_id_type, CAST(scope_id AS BLOB) AS scope_id_bytes, "
+        "generation FROM fact_condition_assertions "
         "WHERE project_id = ? AND fact_id = ? AND event_seq < ? "
         "ORDER BY event_seq DESC LIMIT 1",
         (project_id, fact_id, before_event_seq),
     ).fetchone()
     if expected_event_seq is None:
-        if latest is not None:
+        if stored is not None:
             raise _invalid_receipt()
         return None, None
-    if latest is None or latest["event_seq"] != expected_event_seq:
+    if stored is None:
+        raise _invalid_receipt()
+    latest = _decode_assertion_row(stored)
+    if (
+        latest["project_id"] != project_id
+        or latest["fact_id"] != fact_id
+        or type(latest["event_seq"]) is not int
+        or latest["event_seq"] != expected_event_seq
+    ):
         raise _invalid_receipt()
     _, origin = _load_event(conn, project_id, expected_event_seq, replay=True)
     if latest["scope_id"] is None and latest["generation"] is None:
@@ -228,16 +337,27 @@ def _assert_replay_rows(
     result: Any,
     payload: Any,
 ) -> None:
-    assertion = conn.execute(
-        "SELECT project_id, fact_id, event_seq, scope_id, generation "
-        "FROM fact_condition_assertions WHERE project_id = ? AND event_seq = ?",
+    stored_assertion = conn.execute(
+        "SELECT "
+        "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
+        "typeof(fact_id) AS fact_id_type, CAST(fact_id AS BLOB) AS fact_id_bytes, "
+        "event_seq, typeof(scope_id) AS scope_id_type, CAST(scope_id AS BLOB) AS scope_id_bytes, "
+        "generation FROM fact_condition_assertions WHERE project_id = ? AND event_seq = ?",
         (project_id, result.event_seq),
     ).fetchone()
-    version = conn.execute(
-        "SELECT project_id, scope_id, generation, scope_label, event_seq "
+    assertion = (
+        None if stored_assertion is None else _decode_assertion_row(stored_assertion)
+    )
+    stored_version = conn.execute(
+        "SELECT "
+        "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
+        "typeof(scope_id) AS scope_id_type, CAST(scope_id AS BLOB) AS scope_id_bytes, "
+        "generation, typeof(scope_label) AS scope_label_type, "
+        "CAST(scope_label AS BLOB) AS scope_label_bytes, event_seq "
         "FROM evidence_condition_versions WHERE project_id = ? AND event_seq = ?",
         (project_id, result.event_seq),
     ).fetchone()
+    version = None if stored_version is None else _decode_version_row(stored_version)
 
     if isinstance(result, BindConditionResult):
         expected_assertion = (
@@ -247,7 +367,7 @@ def _assert_replay_rows(
             result.condition_ref.scope_id,
             result.condition_ref.generation,
         )
-        if assertion is None or tuple(assertion) != expected_assertion:
+        if assertion is None or tuple(assertion.values()) != expected_assertion:
             raise _invalid_receipt()
         if result.assertion_event_seq != result.event_seq:
             raise _invalid_receipt()
@@ -275,7 +395,7 @@ def _assert_replay_rows(
                 result.condition_ref.generation != 1
                 or payload.new_scope_label is None
                 or version is None
-                or tuple(version) != expected_version
+                or tuple(version.values()) != expected_version
             ):
                 raise _invalid_receipt()
         else:
@@ -295,7 +415,11 @@ def _assert_replay_rows(
             payload.scope_label,
             result.event_seq,
         )
-        if assertion is not None or version is None or tuple(version) != expected_version:
+        if (
+            assertion is not None
+            or version is None
+            or tuple(version.values()) != expected_version
+        ):
             raise _invalid_receipt()
         if (
             result.previous_ref.scope_id != result.condition_ref.scope_id
@@ -312,7 +436,11 @@ def _assert_replay_rows(
             raise _invalid_receipt()
     elif isinstance(result, RetractConditionResult):
         expected_assertion = (project_id, result.fact_id, result.event_seq, None, None)
-        if version is not None or assertion is None or tuple(assertion) != expected_assertion:
+        if (
+            version is not None
+            or assertion is None
+            or tuple(assertion.values()) != expected_assertion
+        ):
             raise _invalid_receipt()
         if result.assertion_event_seq != result.event_seq:
             raise _invalid_receipt()
@@ -463,6 +591,12 @@ def command_evidence(
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            _prevalidate_evidence_receipt_storage(
+                conn,
+                scope_key=f"project:{project_id}",
+                actor_id=actor_id,
+                submission_key=submission_key,
+            )
             receipt = load_receipt(
                 conn,
                 scope_key=f"project:{project_id}",

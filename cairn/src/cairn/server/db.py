@@ -327,7 +327,7 @@ V3_MIGRATION_STATEMENTS = (
         PRIMARY KEY(project_id, scope_id, generation),
         UNIQUE(project_id, event_seq),
         FOREIGN KEY(project_id, event_seq) REFERENCES events(project_id, event_seq)
-    )""",
+    ) WITHOUT ROWID""",
     """CREATE TABLE fact_condition_assertions (
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE
             CHECK(typeof(project_id) = 'text' AND length(CAST(project_id AS BLOB)) BETWEEN 1 AND 256),
@@ -350,7 +350,7 @@ V3_MIGRATION_STATEMENTS = (
                AND substr(scope_id, 5) NOT GLOB '*[^0-9a-f]*'
                AND typeof(generation) = 'integer'
                AND generation BETWEEN 1 AND 9007199254740991))
-    )""",
+    ) WITHOUT ROWID""",
     "CREATE INDEX fact_condition_assertions_latest ON fact_condition_assertions(project_id, fact_id, event_seq DESC)",
     "CREATE INDEX evidence_condition_versions_head ON evidence_condition_versions(project_id, scope_id, generation DESC)",
     """CREATE TRIGGER evidence_condition_versions_insert_guard
@@ -432,21 +432,43 @@ V3_MIGRATION_STATEMENTS = (
     """CREATE TRIGGER evidence_events_insert_guard
         BEFORE INSERT ON events
         WHEN EXISTS (
-            SELECT 1 FROM events
-            WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq
-              AND (type IN ('evidence.condition.bound',
-                            'evidence.condition.advanced',
-                            'evidence.condition.retracted')
-                   OR NEW.type IN ('evidence.condition.bound',
-                                   'evidence.condition.advanced',
-                                   'evidence.condition.retracted'))
-        )
+                 SELECT 1 FROM events
+                 WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq
+                   AND (type IN ('evidence.condition.bound',
+                                 'evidence.condition.advanced',
+                                 'evidence.condition.retracted')
+                        OR NEW.type IN ('evidence.condition.bound',
+                                        'evidence.condition.advanced',
+                                        'evidence.condition.retracted'))
+             )
+             OR (NEW.rowid != -1 AND EXISTS (
+                 SELECT 1 FROM events
+                 WHERE rowid = NEW.rowid
+                   AND (type IN ('evidence.condition.bound',
+                                 'evidence.condition.advanced',
+                                 'evidence.condition.retracted')
+                        OR NEW.type IN ('evidence.condition.bound',
+                                        'evidence.condition.advanced',
+                                        'evidence.condition.retracted'))
+             ))
         BEGIN SELECT RAISE(ABORT, 'evidence events are immutable'); END""",
     """CREATE TRIGGER evidence_events_update_guard
         BEFORE UPDATE ON events
         WHEN OLD.type IN ('evidence.condition.bound',
                           'evidence.condition.advanced',
                           'evidence.condition.retracted')
+             OR NEW.type IN ('evidence.condition.bound',
+                             'evidence.condition.advanced',
+                             'evidence.condition.retracted')
+             OR EXISTS (
+                 SELECT 1 FROM events
+                 WHERE rowid != OLD.rowid
+                   AND type IN ('evidence.condition.bound',
+                                'evidence.condition.advanced',
+                                'evidence.condition.retracted')
+                   AND ((project_id = NEW.project_id AND event_seq = NEW.event_seq)
+                        OR rowid = NEW.rowid)
+             )
         BEGIN SELECT RAISE(ABORT, 'evidence events are immutable'); END""",
     """CREATE TRIGGER evidence_events_delete_guard
         BEFORE DELETE ON events

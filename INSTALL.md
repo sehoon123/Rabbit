@@ -41,7 +41,7 @@ docker compose up -d
 docker compose ps
 ```
 
-独立的 `cairn migrate` 命令初始化空数据库。普通 Server 启动只校验 migration version 和 checksum，不会修改 schema。当前 ordered schema 包含 additive v3 `rabbit:evidence-conditions:v3`，checksum 为 `4ff0a095f4d12367abc88e0b1886015147cc6a8442a42f932c44c5c7f6f716e6`；它不回填 Fact，也不在 migration 时写 event 或 revision。v3 的 SQL 保证 evidence TEXT storage class/character+byte bounds、36-character/36-byte scope ID、event-time-ordered append-only origin/generation/assertion history 和 Project 删除 cascade，同时不改变 unrelated event 的既有 mutation 行为。SQLite 对人为构造的 malformed native TEXT 不作为 UTF-8 validator，UTF-8 严格校验由 typed HTTP/application boundary 负责。旧 Server 无法打开已迁移到 v3 的数据库，回滚必须恢复迁移前验证过的数据库、artifact 和 runtime journal 整体备份，不能原地删除表或版本行。
+独立的 `cairn migrate` 命令初始化空数据库。普通 Server 启动只校验 migration version 和 checksum，不会修改 schema。当前 ordered schema 包含 additive v3 `rabbit:evidence-conditions:v3`，checksum 为 `e4e92470ec2635dadf1c854927e79454aab65a69caa3ec5670b925e176b014e9`；它不回填 Fact，也不在 migration 时写 event 或 revision。v3 的 SQL 使用 `WITHOUT ROWID` evidence child history 和 declared-key/explicit-rowid event guards，在 recursive triggers off 时仍保证 evidence TEXT storage class/character+byte bounds、36-character/36-byte scope ID、event-time-ordered append-only origin/generation/assertion history 和 Project 删除 cascade，同时不改变 unrelated event 的既有 mutation 行为。SQLite 对人为构造的 malformed native TEXT 不作为 UTF-8 validator；matched evidence receipt/history 会先按 BLOB 读取并 strict decode，普通 UTF-8 严格校验由 typed HTTP/application boundary 负责。旧 Server 无法打开已迁移到 v3 的数据库，回滚必须恢复迁移前验证过的数据库、artifact 和 runtime journal 整体备份，不能原地删除表或版本行。
 
 浏览器打开 `http://127.0.0.1:8000/`，注册第一个账号。启动日志可用 `docker compose logs -f pentest-server pentest-dispatcher` 查看。首次构建会下载 Node、Python 依赖和 Worker 镜像，时间取决于网络。
 
