@@ -8,9 +8,11 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 import pytest
 
+from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.server import automation, db
 from cairn.server.app import app
 from cairn.server.automation import expire_decision_executions
+from cairn.server.models import ProjectSummary
 from cairn.server.routers import automation as automation_router
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
@@ -950,6 +952,11 @@ def test_apply_mixed_delta_is_one_atomic_planning_commit_and_exact_replay(client
         f"/projects/{project_id}/goals",
         json={"description": "disposable", "parent_goal_id": root_goal, "priority": 0, "creator": "operator"},
     ).json()
+    with db.get_conn() as conn:
+        goal_event_count_before_apply = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type IN ('goal.created', 'goal.updated')",
+            (project_id,),
+        ).fetchone()[0]
     claim = _claim(client, project_id, "mixed-claim")
     input_p = int(claim.headers["X-Rabbit-Planning-Revision"])
     response = _apply(
@@ -1007,6 +1014,10 @@ def test_apply_mixed_delta_is_one_atomic_planning_commit_and_exact_replay(client
         second_row = conn.execute("SELECT abandoned FROM steps WHERE id = ? AND project_id = ?", (second["id"], project_id)).fetchone()
         execution = conn.execute("SELECT status, outcome, reason FROM executions WHERE execution_id = ?", (body["execution_id"],)).fetchone()
         applied = conn.execute("SELECT COUNT(*) FROM events WHERE execution_id = ? AND type = 'decision.applied'", (body["execution_id"],)).fetchone()[0]
+        goal_event_count_after_apply = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type IN ('goal.created', 'goal.updated')",
+            (project_id,),
+        ).fetchone()[0]
         receipts = conn.execute("SELECT COUNT(*) FROM receipts WHERE execution_id = ? AND path LIKE '%/apply'", (body["execution_id"],)).fetchone()[0]
         counters = dict(conn.execute("SELECT kind, value FROM scoped_counters WHERE project_id = ?", (project_id,)).fetchall())
         assert conn.execute("SELECT 1 FROM goals WHERE id = ? AND project_id = ?", (disposable["id"], project_id)).fetchone() is None
@@ -1014,6 +1025,7 @@ def test_apply_mixed_delta_is_one_atomic_planning_commit_and_exact_replay(client
     assert second_row["abandoned"] == 1
     assert tuple(execution) == ("succeeded", "planned", "decision.applied")
     assert applied == receipts == 1
+    assert goal_event_count_after_apply == goal_event_count_before_apply
     assert counters["step"] == 3 and counters["goal"] == 3
     summary = next(item for item in client.get("/projects").json() if item["id"] == project_id)
     assert summary["decision_event_pending"] is False
@@ -1189,6 +1201,141 @@ def test_apply_rejects_duplicate_oversize_and_mixed_shapes(client, body) -> None
     claim = _claim(client, project_id)
     response = _apply(client, project_id, claim, body)
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("mutation", "body"),
+    [
+        ("create", {"description": "operator follow-up", "creator": "operator"}),
+        ("update", {"description": "operator-revised completion", "priority": 7}),
+    ],
+)
+def test_goal_create_or_meaningful_update_after_terminal_limitation_wakes_decision(
+    client: TestClient, mutation: str, body: dict,
+) -> None:
+    project_id = _create_project(client, title=f"goal-wakeup-{mutation}")
+    goal_id = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    claim = _claim(client, project_id, f"goal-wakeup-{mutation}-claim")
+    limited = _apply(client, project_id, claim, {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "operator_input_required",
+            "description": "waiting for an operator Goal change",
+        }
+    }, f"goal-wakeup-{mutation}-limitation")
+    assert limited.status_code == 200, limited.text
+    before = next(item for item in client.get("/projects").json() if item["id"] == project_id)
+    assert before["decision_event_pending"] is False
+    assert DispatcherLoop._decision_trigger(ProjectSummary.model_validate(before)) is None
+
+    if mutation == "create":
+        changed = client.post(f"/projects/{project_id}/goals", json=body)
+        expected_event = "goal.created"
+    else:
+        changed = client.patch(f"/projects/{project_id}/goals/{goal_id}", json=body)
+        expected_event = "goal.updated"
+    assert changed.status_code in {200, 201}, changed.text
+
+    summary = next(item for item in client.get("/projects").json() if item["id"] == project_id)
+    assert summary["decision_event_pending"] is True
+    assert DispatcherLoop._decision_trigger(ProjectSummary.model_validate(summary)) == "event"
+    with db.get_conn() as conn:
+        event_types = [row[0] for row in conn.execute(
+            "SELECT type FROM events WHERE project_id = ? ORDER BY event_seq", (project_id,)
+        ).fetchall()]
+    assert event_types[-1] == expected_event
+
+
+def test_goal_noop_after_terminal_limitation_emits_nothing_and_does_not_wake_decision(
+    client: TestClient,
+) -> None:
+    project_id = _create_project(client, title="goal-noop-no-wakeup")
+    goal = client.get(f"/projects/{project_id}").json()["goals"][0]
+    claim = _claim(client, project_id, "goal-noop-claim")
+    limited = _apply(client, project_id, claim, {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "operator_input_required",
+            "description": "waiting for a meaningful Goal change",
+        }
+    }, "goal-noop-limitation")
+    assert limited.status_code == 200, limited.text
+    with db.get_conn() as conn:
+        before_events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+
+    unchanged = client.patch(
+        f"/projects/{project_id}/goals/{goal['id']}",
+        json={"description": goal["description"], "priority": goal["priority"]},
+    )
+    assert unchanged.status_code == 200, unchanged.text
+    summary = next(item for item in client.get("/projects").json() if item["id"] == project_id)
+    assert summary["decision_event_pending"] is False
+    assert DispatcherLoop._decision_trigger(ProjectSummary.model_validate(summary)) is None
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,)
+        ).fetchone()[0] == before_events
+
+
+@pytest.mark.parametrize("terminal", ["release", "expiry"])
+def test_execute_release_or_expiry_exposes_reconciliation_without_new_decision_trigger(
+    client: TestClient, terminal: str,
+) -> None:
+    project_id = _create_project(client, title=f"execute-{terminal}-reconciliation")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "uncertain effect", "creator": "operator"},
+    ).json()
+    decision = _claim(client, project_id, f"execute-{terminal}-decision")
+    limited = _apply(client, project_id, decision, {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "execute_required",
+            "description": "the existing Step must execute",
+        }
+    }, f"execute-{terminal}-limitation")
+    assert limited.status_code == 200, limited.text
+    execute = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim",
+        headers={"Idempotency-Key": f"execute-{terminal}-claim"},
+        json={"worker": "executor"},
+    )
+    assert execute.status_code == 200, execute.text
+
+    if terminal == "release":
+        response = client.post(
+            f"/projects/{project_id}/steps/{step['id']}/release",
+            headers={
+                "Idempotency-Key": "execute-release-terminal",
+                "X-Rabbit-Execution-Id": execute.headers["X-Rabbit-Execution-Id"],
+                "X-Rabbit-Project-Epoch": execute.headers["X-Rabbit-Project-Epoch"],
+                "X-Rabbit-Generation": execute.headers["X-Rabbit-Generation"],
+            },
+            json={"worker": "executor"},
+        )
+        assert response.status_code == 200, response.text
+    else:
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+                "WHERE execution_id = ?",
+                (execute.headers["X-Rabbit-Execution-Id"],),
+            )
+
+    summary_data = next(
+        item for item in client.get("/projects").json() if item["id"] == project_id
+    )
+    summary = ProjectSummary.model_validate(summary_data)
+    assert summary.reconciliation_required_count == 1
+    assert summary.decision_event_pending is False
+    assert DispatcherLoop._decision_trigger(summary) is None
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id = ? AND kind = 'decide'",
+            (project_id,),
+        ).fetchone()[0] == 1
 
 
 def test_noop_frontier_rules_and_terminal_limitation_consumption(client) -> None:

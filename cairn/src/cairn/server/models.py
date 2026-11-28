@@ -165,6 +165,7 @@ class ProjectSummary(ProjectMeta):
     acknowledged_decision_event_seq: int = Field(default=0, ge=0)
     decide_generation: int = Field(default=0, ge=0)
     decision_event_pending: bool = False
+    reconciliation_required_count: int = Field(default=0, ge=0)
 
 
 class ProjectDetail(BaseModel):

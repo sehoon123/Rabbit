@@ -501,6 +501,14 @@ class DispatcherLoop:
             export_yaml = self.client.export_project(summary.id)
             return self._dispatch_execute(project, export_yaml, unclaimed_steps[0])
 
+        if summary.reconciliation_required_count:
+            self._log_changed(
+                f"project:{summary.id}:needs_reconciliation",
+                logging.WARNING,
+                "needs_reconciliation 项目=%s count=%s",
+                summary.id,
+                summary.reconciliation_required_count,
+            )
         return False
 
     # ── Decide dispatch ────────────────────────────────────────────────

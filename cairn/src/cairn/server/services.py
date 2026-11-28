@@ -22,6 +22,8 @@ from cairn.server.models import (
 
 
 RELEVANT_DECISION_EVENT_TYPES = (
+    "goal.created",
+    "goal.updated",
     "step.finished",
     "decision.released",
     "decision.expired",

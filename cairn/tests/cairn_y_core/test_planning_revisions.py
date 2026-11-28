@@ -12,7 +12,7 @@ from cairn.server import db
 from cairn.server.app import app
 from cairn.server.models import ProjectSummary
 from cairn.server.routers import steps as steps_router
-from cairn.server.services import decision_event_pending
+from cairn.server.services import RELEVANT_DECISION_EVENT_TYPES, decision_event_pending
 from conftest import TEST_INTERNAL_TOKEN, configure_authenticated_test_client
 
 
@@ -550,6 +550,17 @@ def test_completion_terminalizes_decision_with_distinct_event_but_one_planning_i
     assert {event["actor_id"] for event in _events(project_id)[1:]} == {"service:dispatcher"}
 
 
+def test_relevant_decision_event_policy_is_exact() -> None:
+    assert RELEVANT_DECISION_EVENT_TYPES == (
+        "goal.created",
+        "goal.updated",
+        "step.finished",
+        "decision.released",
+        "decision.expired",
+        "decision.continue_required",
+    )
+
+
 @pytest.mark.parametrize(
     ("event_type", "expected"),
     [
@@ -558,9 +569,14 @@ def test_completion_terminalizes_decision_with_distinct_event_but_one_planning_i
         ("decision.incomplete", False),
         ("decision.cancelled", False),
         ("step.created", False),
-        ("goal.updated", False),
+        ("goal.created", True),
+        ("goal.updated", True),
+        ("goal.deleted", False),
+        ("goal.completed", False),
         ("heartbeat", False),
         ("runtime_terminal", False),
+        ("artifact.registered", False),
+        ("fact.published", False),
         ("receipt.replayed", False),
         ("step.finished", True),
         ("decision.released", True),
@@ -623,6 +639,7 @@ def test_project_summary_exposes_exact_revision_values_and_defaults_remain_compa
             "acknowledged_decision_event_seq",
             "decide_generation",
             "decision_event_pending",
+            "reconciliation_required_count",
         )
     } == {
         "knowledge_revision": 7,
@@ -632,6 +649,7 @@ def test_project_summary_exposes_exact_revision_values_and_defaults_remain_compa
         "acknowledged_decision_event_seq": 8,
         "decide_generation": 3,
         "decision_event_pending": True,
+        "reconciliation_required_count": 0,
     }
 
     fixture = ProjectSummary(
@@ -654,7 +672,8 @@ def test_project_summary_exposes_exact_revision_values_and_defaults_remain_compa
         fixture.acknowledged_decision_event_seq,
         fixture.decide_generation,
         fixture.decision_event_pending,
-    ) == (0, 0, 0, 0, 0, 0, False)
+        fixture.reconciliation_required_count,
+    ) == (0, 0, 0, 0, 0, 0, False, 0)
 
 
 def test_operator_mutation_after_decision_snapshot_changes_current_p_not_stored_input(

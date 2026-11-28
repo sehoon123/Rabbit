@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 import hashlib
+import logging
 from concurrent.futures import Future
 from unittest.mock import patch
 
@@ -48,6 +49,67 @@ def test_decision_trigger_uses_durable_initial_knowledge_and_relevant_event_stat
     assert DispatcherLoop._decision_trigger(
         _summary(event_seq=3, acknowledged_decision_event_seq=2, decision_event_pending=False)
     ) is None
+
+
+def test_reconciliation_only_emits_one_stable_attention_diagnostic(caplog) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.decision_recovery = None
+    loop.step_recovery = None
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    loop.client = type(
+        "Client", (), {"get_project": lambda _self, _id: make_project()},
+    )()
+    summary = _summary(reconciliation_required_count=1)
+
+    with caplog.at_level(logging.WARNING):
+        assert loop._try_dispatch_project(summary) is False
+        assert loop._try_dispatch_project(summary) is False
+
+    records = [record for record in caplog.records if "needs_reconciliation" in record.message]
+    assert len(records) == 1
+    assert "count=1" in records[0].message
+    assert len(loop._log_state) == 1
+
+
+@pytest.mark.parametrize("legitimate_work", ["decision", "execute"])
+def test_reconciliation_attention_waits_behind_legitimate_work(legitimate_work: str) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.decision_recovery = None
+    loop.step_recovery = None
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step] if legitimate_work == "execute" else [])
+    loop.client = type(
+        "Client", (), {
+            "get_project": lambda _self, _id: project,
+            "export_project": lambda _self, _id: "graph",
+        },
+    )()
+    loop._dispatch_decision = lambda *_args: False
+    loop._dispatch_execute = lambda *_args: False
+    summary = _summary(
+        reconciliation_required_count=1,
+        event_seq=2 if legitimate_work == "decision" else 0,
+        acknowledged_decision_event_seq=1 if legitimate_work == "decision" else 0,
+        decision_event_pending=legitimate_work == "decision",
+        step_count=1 if legitimate_work == "execute" else 0,
+        unclaimed_step_count=1 if legitimate_work == "execute" else 0,
+    )
+
+    assert loop._try_dispatch_project(summary) is False
+    assert loop._log_state == {}
 
 
 def test_refresh_runtime_projects_discards_active_and_changed_cleanup_markers() -> None:

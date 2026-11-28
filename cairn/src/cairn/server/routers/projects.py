@@ -79,6 +79,7 @@ def list_projects():
                 (SELECT COUNT(*) FROM goals WHERE project_id = p.id) AS goal_count,
                 (SELECT COUNT(*) FROM findings WHERE project_id = p.id) AS finding_count,
                 (SELECT COUNT(*) FROM hints WHERE project_id = p.id) AS hint_count,
+                (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND reconciliation_required = 1) AS reconciliation_required_count,
                 (p.knowledge_revision > p.acknowledged_knowledge_revision OR EXISTS(
                     SELECT 1 FROM events e
                     WHERE e.project_id = p.id
@@ -114,6 +115,7 @@ def list_projects():
                 acknowledged_decision_event_seq=row["acknowledged_decision_event_seq"],
                 decide_generation=row["decide_generation"],
                 decision_event_pending=bool(row["decision_event_pending"]),
+                reconciliation_required_count=row["reconciliation_required_count"],
             )
             for row in rows
         ]
