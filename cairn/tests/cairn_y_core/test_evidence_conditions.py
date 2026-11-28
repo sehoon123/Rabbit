@@ -313,6 +313,14 @@ def test_typed_event_read_is_narrow_and_project_scoped(evidence_api) -> None:
     assert bound.json()["event_seq"] == 1
 
 
+@pytest.mark.parametrize("replay", [False, True])
+def test_event_query_failures_are_not_relabelled_as_receipt_corruption(replay) -> None:
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        with pytest.raises(sqlite3.OperationalError, match="no such table: events"):
+            evidence_service._load_event(conn, "p1", 1, replay=replay)
+
+
 @pytest.mark.parametrize("status", ["active", "stopped", "completed"])
 def test_operator_correction_allowed_without_status_or_epoch_transition(evidence_api, status) -> None:
     operator, _, _ = evidence_api
@@ -713,8 +721,10 @@ def test_retract_replay_rejects_prior_bind_with_forward_version_reference(eviden
     assert replay.json()["detail"]["code"] == "INVALID_RECEIPT"
 
 
-@pytest.mark.parametrize("corruption", ["version-label", "assertion-scope"])
-def test_historical_native_text_corruption_is_controlled(
+@pytest.mark.parametrize(
+    "corruption", ["version-label", "assertion-scope", "assertion-generation"]
+)
+def test_historical_native_storage_corruption_is_controlled(
     evidence_api, corruption
 ) -> None:
     operator, _, _ = evidence_api
@@ -746,10 +756,16 @@ def test_historical_native_text_corruption_is_controlled(
         with sqlite3.connect(db._db_path) as conn:
             conn.execute("PRAGMA ignore_check_constraints=ON")
             conn.execute("DROP TRIGGER fact_condition_assertions_immutable")
-            conn.execute(
-                "UPDATE fact_condition_assertions SET scope_id = CAST(X'80' AS TEXT) "
-                "WHERE project_id = 'p1' AND fact_id = 'f1' AND event_seq = 1"
-            )
+            if corruption == "assertion-scope":
+                conn.execute(
+                    "UPDATE fact_condition_assertions SET scope_id = CAST(X'80' AS TEXT) "
+                    "WHERE project_id = 'p1' AND fact_id = 'f1' AND event_seq = 1"
+                )
+            else:
+                conn.execute(
+                    "UPDATE fact_condition_assertions SET generation = CAST(X'80' AS TEXT) "
+                    "WHERE project_id = 'p1' AND fact_id = 'f1' AND event_seq = 1"
+                )
         replay = _retract(
             operator,
             first.json()["event_seq"],
@@ -867,7 +883,9 @@ def test_corrupt_stored_event_is_controlled_on_replay(evidence_api, corruption) 
         assert operator.get("/projects/p1/evidence/events/1").status_code == 404
 
 
-@pytest.mark.parametrize("corruption", ["deep-json", "native-method"])
+@pytest.mark.parametrize(
+    "corruption", ["deep-json", "native-method", "native-status-code"]
+)
 def test_corrupt_stored_receipt_is_controlled_on_replay(
     evidence_api, corruption
 ) -> None:
@@ -880,9 +898,16 @@ def test_corrupt_stored_receipt_is_controlled_on_replay(
                 "UPDATE receipts SET response_body_json = ? WHERE submission_key = ?",
                 ("[" * 2000 + "0" + "]" * 2000, key),
             )
-        else:
+        elif corruption == "native-method":
             conn.execute(
                 "UPDATE receipts SET method = CAST(X'80' AS TEXT) WHERE submission_key = ?",
+                (key,),
+            )
+        else:
+            conn.execute("PRAGMA ignore_check_constraints=ON")
+            conn.execute(
+                "UPDATE receipts SET status_code = CAST(X'80' AS TEXT) "
+                "WHERE submission_key = ?",
                 (key,),
             )
     corrupted_state = _counts_and_revisions()

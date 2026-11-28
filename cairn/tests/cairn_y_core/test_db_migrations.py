@@ -237,7 +237,7 @@ def test_fresh_migration_records_ordered_v1_v2_v3_and_reapply_is_noop(tmp_path, 
     )
     assert db.V3_SOURCE_ID == "rabbit:evidence-conditions:v3"
     assert db.V3_MIGRATION_CHECKSUM == (
-        "e4e92470ec2635dadf1c854927e79454aab65a69caa3ec5670b925e176b014e9"
+        "44174f187cb122016ca4c7859ab02c69ec8deee844e4fe36f1392454594cc599"
     )
     path = tmp_path / "v3.db"
     monkeypatch.setattr(db, "_db_path", None)
@@ -637,10 +637,61 @@ def test_v3_append_only_generation_event_guards_and_project_cascade(tmp_path, mo
             (unrelated_rowid,),
         )
         conn.execute(
+            "INSERT INTO events(rowid, project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES (-1, 'p1', 20, 'test.negative-one', NULL, "
+            "'user:test', '2026-01-01T00:00:00Z', '{}')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO events(rowid, project_id, event_seq, type, execution_id, "
+            "actor_id, created_at, payload_json) VALUES (-1, 'p1', 21, "
+            "'test.negative-one-replaced', NULL, 'user:test', "
+            "'2026-01-01T00:00:00Z', '{}')"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="rowid -1"):
+            conn.execute(
+                "INSERT OR REPLACE INTO events(rowid, project_id, event_seq, type, execution_id, "
+                "actor_id, created_at, payload_json) VALUES (-1, 'p1', 22, "
+                "'evidence.condition.bound', NULL, 'user:test', "
+                "'2026-01-01T00:00:00Z', '{}')"
+            )
+        assert tuple(conn.execute(
+            "SELECT event_seq, type FROM events WHERE rowid = -1"
+        ).fetchone()) == (21, "test.negative-one-replaced")
+
+        conn.execute(
             "INSERT INTO events(project_id, event_seq, type, execution_id, actor_id, created_at, "
             "payload_json) VALUES ('p1', 15, 'evidence.condition.bound', NULL, 'user:test', "
             "'2026-01-01T00:00:00Z', '{}')"
         )
+        auto_evidence_rowid = conn.execute(
+            "SELECT rowid FROM events WHERE project_id = 'p1' AND event_seq = 15"
+        ).fetchone()[0]
+        assert auto_evidence_rowid != -1
+        with pytest.raises(sqlite3.IntegrityError, match="evidence event"):
+            conn.execute(
+                "INSERT OR REPLACE INTO events(rowid, project_id, event_seq, type, execution_id, "
+                "actor_id, created_at, payload_json) VALUES (?, 'p1', 23, 'test', NULL, "
+                "'user:test', '2026-01-01T00:00:00Z', '{}')",
+                (auto_evidence_rowid,),
+            )
+
+        conn.execute(
+            "UPDATE OR REPLACE events SET rowid = -1, event_seq = 24 "
+            "WHERE project_id = 'p1' AND event_seq = 4"
+        )
+        conn.execute(
+            "UPDATE events SET rowid = ?, event_seq = 4 "
+            "WHERE project_id = 'p1' AND event_seq = 24",
+            (unrelated_rowid,),
+        )
+        for statement in (
+            "UPDATE OR REPLACE events SET rowid = -1, event_seq = 25, "
+            "type = 'evidence.condition.bound' WHERE project_id = 'p1' AND event_seq = 4",
+            "UPDATE OR REPLACE events SET rowid = -1, event_seq = 25 "
+            "WHERE project_id = 'p1' AND event_seq = 15",
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="evidence event"):
+                conn.execute(statement)
 
         for statement in (
             "UPDATE evidence_condition_versions SET scope_label = 'changed' WHERE project_id = 'p1'",

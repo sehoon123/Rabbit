@@ -64,38 +64,48 @@ def _load_event(
     event_seq: int,
     *,
     replay: bool = False,
-) -> tuple[sqlite3.Row, Any]:
+) -> tuple[dict[str, Any], Any]:
+    stored = conn.execute(
+        "SELECT "
+        "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
+        "typeof(event_seq) AS event_seq_type, CAST(event_seq AS BLOB) AS event_seq_bytes, "
+        "typeof(type) AS type_type, CAST(type AS BLOB) AS type_bytes, "
+        "typeof(execution_id) AS execution_id_type, CAST(execution_id AS BLOB) AS execution_id_bytes, "
+        "typeof(actor_id) AS actor_id_type, CAST(actor_id AS BLOB) AS actor_id_bytes, "
+        "typeof(created_at) AS created_at_type, CAST(created_at AS BLOB) AS created_at_bytes, "
+        "typeof(payload_json) AS payload_json_type, "
+        "CAST(payload_json AS BLOB) AS payload_json_bytes "
+        "FROM events WHERE project_id = ? AND event_seq = ? "
+        "AND type IN ('evidence.condition.bound', "
+        "'evidence.condition.advanced', 'evidence.condition.retracted')",
+        (project_id, event_seq),
+    ).fetchone()
+    if stored is None:
+        if replay:
+            raise _invalid_receipt()
+        raise HTTPException(404, "Evidence event not found")
     try:
-        row = conn.execute(
-            "SELECT project_id, event_seq, type, execution_id, actor_id, created_at, "
-            "typeof(payload_json) AS payload_type, CAST(payload_json AS BLOB) AS payload_bytes "
-            "FROM events WHERE project_id = ? AND event_seq = ? "
-            "AND type IN ('evidence.condition.bound', "
-            "'evidence.condition.advanced', 'evidence.condition.retracted')",
-            (project_id, event_seq),
-        ).fetchone()
-        if row is None:
-            if replay:
-                raise _invalid_receipt()
-            raise HTTPException(404, "Evidence event not found")
-        if type(row["type"]) is not str or row["type"] not in _EVENT_TYPES.values():
-            if replay:
-                raise _invalid_receipt()
-            raise HTTPException(404, "Evidence event not found")
+        row = {
+            "project_id": _stored_text(stored, "project_id"),
+            "event_seq": _stored_integer(stored, "event_seq"),
+            "type": _stored_text(stored, "type"),
+            "execution_id": _stored_text(stored, "execution_id", nullable=True),
+            "actor_id": _stored_text(stored, "actor_id"),
+            "created_at": _stored_text(stored, "created_at"),
+        }
+        payload_json = _stored_text(stored, "payload_json")
         if (
-            type(row["project_id"]) is not str
-            or type(row["event_seq"]) is not int
+            row["project_id"] != project_id
+            or row["event_seq"] != event_seq
+            or row["type"] not in _EVENT_TYPES.values()
             or row["execution_id"] is not None
-            or type(row["actor_id"]) is not str
             or not row["actor_id"].startswith("user:")
-            or type(row["created_at"]) is not str
-            or row["payload_type"] != "text"
         ):
             raise ValueError("invalid evidence event storage")
         created_at = datetime.strptime(row["created_at"], "%Y-%m-%dT%H:%M:%SZ")
         if created_at.strftime("%Y-%m-%dT%H:%M:%SZ") != row["created_at"]:
             raise ValueError("invalid evidence event timestamp")
-        payload_value = strict_json_loads(bytes(row["payload_bytes"]).decode("utf-8"))
+        payload_value = strict_json_loads(payload_json)
         payload = _PAYLOAD_ADAPTER.validate_python(payload_value, strict=True)
         if (
             _EVENT_TYPES[payload.command] != row["type"]
@@ -107,7 +117,6 @@ def _load_event(
     except (
         KeyError,
         RecursionError,
-        sqlite3.Error,
         TypeError,
         UnicodeError,
         ValueError,
@@ -163,13 +172,35 @@ def _stored_text(
         raise _invalid_receipt() from exc
 
 
+def _stored_integer(
+    row: sqlite3.Row,
+    name: str,
+    *,
+    nullable: bool = False,
+) -> int | None:
+    storage_type = row[f"{name}_type"]
+    if nullable and storage_type == "null":
+        return None
+    value = row[f"{name}_bytes"]
+    if storage_type != "integer" or type(value) is not bytes:
+        raise _invalid_receipt()
+    try:
+        decoded = value.decode("ascii")
+        parsed = int(decoded)
+    except (UnicodeError, ValueError) as exc:
+        raise _invalid_receipt() from exc
+    if str(parsed) != decoded:
+        raise _invalid_receipt()
+    return parsed
+
+
 def _decode_version_row(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "project_id": _stored_text(row, "project_id"),
         "scope_id": _stored_text(row, "scope_id"),
-        "generation": row["generation"],
+        "generation": _stored_integer(row, "generation"),
         "scope_label": _stored_text(row, "scope_label"),
-        "event_seq": row["event_seq"],
+        "event_seq": _stored_integer(row, "event_seq"),
     }
 
 
@@ -177,9 +208,9 @@ def _decode_assertion_row(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "project_id": _stored_text(row, "project_id"),
         "fact_id": _stored_text(row, "fact_id"),
-        "event_seq": row["event_seq"],
+        "event_seq": _stored_integer(row, "event_seq"),
         "scope_id": _stored_text(row, "scope_id", nullable=True),
-        "generation": row["generation"],
+        "generation": _stored_integer(row, "generation", nullable=True),
     }
 
 
@@ -205,6 +236,7 @@ def _prevalidate_evidence_receipt_storage(
         "CAST(response_body_json AS BLOB) AS response_body_json_bytes, "
         "typeof(response_meta_json) AS response_meta_json_type, "
         "CAST(response_meta_json AS BLOB) AS response_meta_json_bytes, "
+        "typeof(status_code) AS status_code_type, CAST(status_code AS BLOB) AS status_code_bytes, "
         "typeof(created_at) AS created_at_type, CAST(created_at AS BLOB) AS created_at_bytes "
         "FROM receipts WHERE scope_key = ? AND actor_id = ? AND submission_key = ?",
         (scope_key, actor_id, submission_key),
@@ -225,6 +257,7 @@ def _prevalidate_evidence_receipt_storage(
         _stored_text(row, name)
     _stored_text(row, "project_id", nullable=True)
     _stored_text(row, "execution_id", nullable=True)
+    _stored_integer(row, "status_code")
 
 
 def _version_row(
@@ -238,8 +271,9 @@ def _version_row(
         "SELECT "
         "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
         "typeof(scope_id) AS scope_id_type, CAST(scope_id AS BLOB) AS scope_id_bytes, "
-        "generation, typeof(scope_label) AS scope_label_type, "
-        "CAST(scope_label AS BLOB) AS scope_label_bytes, event_seq "
+        "typeof(generation) AS generation_type, CAST(generation AS BLOB) AS generation_bytes, "
+        "typeof(scope_label) AS scope_label_type, CAST(scope_label AS BLOB) AS scope_label_bytes, "
+        "typeof(event_seq) AS event_seq_type, CAST(event_seq AS BLOB) AS event_seq_bytes "
         "FROM evidence_condition_versions "
         "WHERE project_id = ? AND scope_id = ? AND generation = ?",
         (project_id, condition_ref.scope_id, condition_ref.generation),
@@ -285,8 +319,10 @@ def _prior_assertion(
         "SELECT "
         "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
         "typeof(fact_id) AS fact_id_type, CAST(fact_id AS BLOB) AS fact_id_bytes, "
-        "event_seq, typeof(scope_id) AS scope_id_type, CAST(scope_id AS BLOB) AS scope_id_bytes, "
-        "generation FROM fact_condition_assertions "
+        "typeof(event_seq) AS event_seq_type, CAST(event_seq AS BLOB) AS event_seq_bytes, "
+        "typeof(scope_id) AS scope_id_type, CAST(scope_id AS BLOB) AS scope_id_bytes, "
+        "typeof(generation) AS generation_type, CAST(generation AS BLOB) AS generation_bytes "
+        "FROM fact_condition_assertions "
         "WHERE project_id = ? AND fact_id = ? AND event_seq < ? "
         "ORDER BY event_seq DESC LIMIT 1",
         (project_id, fact_id, before_event_seq),
@@ -341,8 +377,10 @@ def _assert_replay_rows(
         "SELECT "
         "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
         "typeof(fact_id) AS fact_id_type, CAST(fact_id AS BLOB) AS fact_id_bytes, "
-        "event_seq, typeof(scope_id) AS scope_id_type, CAST(scope_id AS BLOB) AS scope_id_bytes, "
-        "generation FROM fact_condition_assertions WHERE project_id = ? AND event_seq = ?",
+        "typeof(event_seq) AS event_seq_type, CAST(event_seq AS BLOB) AS event_seq_bytes, "
+        "typeof(scope_id) AS scope_id_type, CAST(scope_id AS BLOB) AS scope_id_bytes, "
+        "typeof(generation) AS generation_type, CAST(generation AS BLOB) AS generation_bytes "
+        "FROM fact_condition_assertions WHERE project_id = ? AND event_seq = ?",
         (project_id, result.event_seq),
     ).fetchone()
     assertion = (
@@ -352,8 +390,9 @@ def _assert_replay_rows(
         "SELECT "
         "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
         "typeof(scope_id) AS scope_id_type, CAST(scope_id AS BLOB) AS scope_id_bytes, "
-        "generation, typeof(scope_label) AS scope_label_type, "
-        "CAST(scope_label AS BLOB) AS scope_label_bytes, event_seq "
+        "typeof(generation) AS generation_type, CAST(generation AS BLOB) AS generation_bytes, "
+        "typeof(scope_label) AS scope_label_type, CAST(scope_label AS BLOB) AS scope_label_bytes, "
+        "typeof(event_seq) AS event_seq_type, CAST(event_seq AS BLOB) AS event_seq_bytes "
         "FROM evidence_condition_versions WHERE project_id = ? AND event_seq = ?",
         (project_id, result.event_seq),
     ).fetchone()

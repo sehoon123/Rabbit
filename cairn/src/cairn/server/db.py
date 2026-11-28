@@ -452,6 +452,13 @@ V3_MIGRATION_STATEMENTS = (
                                         'evidence.condition.retracted'))
              ))
         BEGIN SELECT RAISE(ABORT, 'evidence events are immutable'); END""",
+    """CREATE TRIGGER evidence_events_negative_one_guard
+        AFTER INSERT ON events
+        WHEN NEW.rowid = -1
+             AND NEW.type IN ('evidence.condition.bound',
+                              'evidence.condition.advanced',
+                              'evidence.condition.retracted')
+        BEGIN SELECT RAISE(ABORT, 'evidence events cannot use rowid -1'); END""",
     """CREATE TRIGGER evidence_events_update_guard
         BEFORE UPDATE ON events
         WHEN OLD.type IN ('evidence.condition.bound',
