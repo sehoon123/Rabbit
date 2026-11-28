@@ -532,6 +532,93 @@ def test_retry_safe_reconciliation_client_keeps_non_200_success_uncertain_and_re
     assert session.calls[0][2]["allow_redirects"] is False
 
 
+def test_retry_safe_reconciliation_client_preserves_uncertainty_on_retry_redirect() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=2,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    destination = "http://localhost:9/must-not-receive-command"
+    payload = {
+        "project_id": "proj_001",
+        "step_id": "s001",
+        "execution_id": identity.execution_id,
+        "disposition": "retry_safe",
+        "generation": 3,
+        "event_seq": 9,
+    }
+
+    class RecordingAdapter(requests.adapters.HTTPAdapter):
+        def __init__(self):
+            super().__init__()
+            self.requests: list[requests.PreparedRequest] = []
+
+        def send(self, request, **_kwargs):
+            self.requests.append(request)
+            response = requests.Response()
+            response.request = request
+            response.url = request.url
+            if len(self.requests) == 1:
+                response.status_code = 202
+                response.headers = requests.structures.CaseInsensitiveDict(
+                    {"Content-Type": "application/json", "Location": destination}
+                )
+                response._content = json.dumps(payload).encode()
+            else:
+                response.status_code = 307
+                response.headers["Location"] = destination
+                response._content = b""
+            response._content_consumed = True
+            return response
+
+    client = CairnClient(
+        "http://localhost:8", internal_token="distinctive-dispatcher-token"
+    )
+    session = client._session()
+    adapter = RecordingAdapter()
+    session.mount("http://", adapter)
+    allow_redirects = []
+    session_send = session.send
+
+    def recording_send(request, **kwargs):
+        allow_redirects.append(kwargs["allow_redirects"])
+        return session_send(request, **kwargs)
+
+    session.send = recording_send
+    result = client.reconcile_step_retry_safe(
+        "proj_001",
+        "s001",
+        identity,
+        expected_project_epoch=3,
+        note="distinctive-private-note",
+        idempotency_key="stable-reconcile-key",
+    )
+
+    assert result.status_code == 202
+    assert result.uncertain
+    assert allow_redirects == [False, False]
+    assert len(adapter.requests) == 2
+    prepared = [
+        (request.method, request.url, dict(request.headers), request.body)
+        for request in adapter.requests
+    ]
+    assert prepared[0] == prepared[1]
+    assert [request.url for request in adapter.requests] == [
+        "http://localhost:8/projects/proj_001/steps/s001/reconcile",
+        "http://localhost:8/projects/proj_001/steps/s001/reconcile",
+    ]
+    assert adapter.requests[0].headers["X-Cairn-Internal-Token"] == (
+        "distinctive-dispatcher-token"
+    )
+    assert json.loads(adapter.requests[0].body) == {
+        "disposition": "retry_safe",
+        "note": "distinctive-private-note",
+    }
+    assert destination not in [request.url for request in adapter.requests]
+    client.close()
+
+
 def test_retry_safe_reconciliation_client_retries_recursive_json_response() -> None:
     identity = ExecuteIdentity(
         execution_id="00000000-0000-4000-8000-000000000001",

@@ -785,24 +785,15 @@ def _reconciliation_header(request: Request, name: str) -> str:
 
 
 def _require_reconciliation_content_type(request: Request) -> None:
-    media_type, *parameters = _reconciliation_header(request, "Content-Type").split(";")
-    if media_type.strip().lower() != "application/json":
+    parts = _reconciliation_header(request, "Content-Type").split(";")
+    if parts[0].strip().lower() != "application/json" or len(parts) > 2:
         raise HTTPException(422, _RECONCILIATION_INVALID)
-    charsets: list[str] = []
-    for parameter in parameters:
-        if "=" not in parameter:
+    if len(parts) == 2:
+        if "=" not in parts[1]:
             raise HTTPException(422, _RECONCILIATION_INVALID)
-        name, value = (part.strip() for part in parameter.split("=", 1))
-        if not name or not value:
+        name, value = (part.strip() for part in parts[1].split("=", 1))
+        if name.lower() != "charset" or value.lower() != "utf-8":
             raise HTTPException(422, _RECONCILIATION_INVALID)
-        if value.startswith('"') or value.endswith('"'):
-            if len(value) < 2 or not (value.startswith('"') and value.endswith('"')):
-                raise HTTPException(422, _RECONCILIATION_INVALID)
-            value = value[1:-1]
-        if name.lower() == "charset":
-            charsets.append(value.lower())
-    if len(charsets) > 1 or (charsets and charsets[0] != "utf-8"):
-        raise HTTPException(422, _RECONCILIATION_INVALID)
 
 
 def _canonical_reconciliation_integer(value: str, *, minimum: int) -> int:

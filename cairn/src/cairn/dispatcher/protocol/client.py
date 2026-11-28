@@ -1355,7 +1355,14 @@ class CairnClient:
                     result.uncertain = True
             return result
 
-        return _retry_command(send(), send, 2)
+        first = send()
+        try:
+            return _retry_command(first, send, 2)
+        except ProtocolError:
+            if not (first.uncertain or first.status_code == 0):
+                raise
+            first.uncertain = True
+            return first
 
     def publish_fact(
         self,

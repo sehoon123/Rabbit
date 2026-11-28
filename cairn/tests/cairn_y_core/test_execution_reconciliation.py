@@ -198,6 +198,10 @@ def test_reconciliation_requires_json_content_type_and_utf8_wire_encoding(
         ({key: value for key, value in headers.items() if key != "Content-Type"}, body),
         (headers | {"Content-Type": "text/json"}, body),
         (headers | {"Content-Type": "application/json; charset=iso-8859-1"}, body),
+        (headers | {"Content-Type": 'application/json; charset="utf-8"'}, body),
+        (headers | {"Content-Type": "application/json; v=1"}, body),
+        (headers | {"Content-Type": "application/json; charset=utf-8; charset=utf-8"}, body),
+        (headers | {"Content-Type": "application/json; v=1, text/plain"}, body),
         (headers, body.decode("utf-8").encode("utf-16")),
         (headers, body.decode("utf-8").encode("utf-32")),
         (headers, b"\xef\xbb\xbf" + body),
@@ -223,7 +227,7 @@ def test_reconciliation_requires_json_content_type_and_utf8_wire_encoding(
 
     accepted = client.post(
         path,
-        headers=headers | {"Content-Type": "application/json; charset=UTF-8"},
+        headers=headers | {"Content-Type": "Application/JSON ;\tCharset = UTF-8"},
         content=body,
     )
     assert accepted.status_code == 200, accepted.text
