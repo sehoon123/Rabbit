@@ -460,7 +460,7 @@ class DispatcherLoop:
                 self._clear_log_state(f"project:{summary.id}:scheduling_metadata_invalid")
                 self._update_project_reconciliation_attention(summary, scheduling)
                 view = (scheduling.project, scheduling, True)
-        if views is not None:
+        if views is not None and (view is None or not view[2]):
             views[summary.id] = view
         return view
 

@@ -1540,6 +1540,97 @@ def test_decision_expiry_between_list_and_detail_uses_current_event_trigger(
     assert f"project:{project_id}:needs_reconciliation" not in loop._log_state
 
 
+def test_runtime_prepass_success_is_reread_after_goal_update_before_fresh_admission(
+    client: TestClient,
+) -> None:
+    project_a = _create_project(client, title="goal-update-between-dispatch-passes-a")
+    goal_a = client.get(f"/projects/{project_a}").json()["goals"][0]
+    step_a = client.post(
+        f"/projects/{project_a}/steps",
+        json={"from": ["origin"], "description": "legitimate work", "creator": "operator"},
+    )
+    assert step_a.status_code == 201, step_a.text
+    decision_a = _claim(client, project_a, "between-passes-a-claim")
+    acknowledged_a = _apply(client, project_a, decision_a, {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "execute_required",
+            "description": "the existing Step must execute",
+        }
+    }, "between-passes-a-acknowledge")
+    assert acknowledged_a.status_code == 200, acknowledged_a.text
+
+    project_b = _create_project(client, title="goal-update-between-dispatch-passes-b")
+    decision_b = _claim(client, project_b, "between-passes-b-claim")
+    acknowledged_b = _apply(client, project_b, decision_b, {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "operator_input_required",
+            "description": "wait",
+        }
+    }, "between-passes-b-acknowledge")
+    assert acknowledged_b.status_code == 200, acknowledged_b.text
+
+    scheduler_client = _SchedulerHttpClient(client)
+    summaries = scheduler_client.list_projects()
+    summary_a = next(summary for summary in summaries if summary.id == project_a)
+    assert DispatcherLoop._decision_trigger(summary_a) is None
+    assert summary_a.unclaimed_step_count == 1
+
+    scheduling_reads: list[str] = []
+    original_read = scheduler_client.get_project_for_scheduling
+    goal_updated = False
+
+    def read_with_goal_update(project_id: str) -> SchedulingProjectDetail:
+        nonlocal goal_updated
+        scheduling_reads.append(project_id)
+        if project_id == project_b and not goal_updated:
+            goal_updated = True
+            changed = client.patch(
+                f"/projects/{project_a}/goals/{goal_a['id']}",
+                json={"description": "meaningfully updated between dispatch passes"},
+            )
+            assert changed.status_code == 200, changed.text
+        return original_read(project_id)
+
+    scheduler_client.get_project_for_scheduling = read_with_goal_update  # type: ignore[method-assign]
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.client = scheduler_client
+    loop.executor = _CaptureExecutor()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    loop.futures = {}
+    loop.runtime_project_ids = set()
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
+    loop.worker_failure_counts = {}
+    loop.decision_recovery = None
+    loop.step_recovery = type(
+        "Store", (), {
+            "for_step": lambda *_args: None,
+            "eligible": staticmethod(lambda _record: True),
+            "save": lambda *_args: None,
+        },
+    )()
+    loop._log_state = {}
+    loop._cleanup_pending = set()
+    loop.project_cursor = 0
+    decision_triggers: list[str] = []
+    loop._dispatch_decision = (
+        lambda _project, _summary, trigger, **_kwargs:
+        decision_triggers.append(trigger) or False
+    )
+
+    loop._dispatch_available(summaries)
+
+    assert scheduling_reads == [project_a, project_b, project_b, project_a]
+    assert decision_triggers == ["event"]
+    assert scheduler_client.claimed_step_ids == []
+
+
 def test_truncated_quarantine_sample_blocks_legitimate_step_and_warns(
     client: TestClient, caplog,
 ) -> None:

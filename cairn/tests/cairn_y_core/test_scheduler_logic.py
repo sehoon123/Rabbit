@@ -242,7 +242,7 @@ def test_headerless_scheduling_detail_blocks_only_affected_project_and_warns_onc
     ]) == 1
 
 
-def test_partial_scheduling_metadata_skips_one_project_without_second_read(
+def test_partial_scheduling_metadata_caches_rejection_but_rereads_success(
     caplog,
 ) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
@@ -314,7 +314,7 @@ def test_partial_scheduling_metadata_skips_one_project_without_second_read(
         ])
 
     assert calls.count("proj_001") == 1
-    assert calls.count("proj_002") == 1
+    assert calls.count("proj_002") > 1
     assert dispatched == ["proj_002"]
     assert len([r for r in caplog.records if "scheduling_metadata_invalid" in r.message]) == 1
 
