@@ -28,6 +28,7 @@ function sourceRange(start, end) {
 const auditSource = sourceRange("function AuditPage(", "function AuthPage(");
 const dashboardSource = sourceRange("function DashboardPage(", "function ProjectsPage(");
 const projectsSource = sourceRange("function ProjectsPage(", "function NewProjectModal(");
+const textActionModalSource = sourceRange("function TextActionModal(", "function VulnerabilitiesPage(");
 const localizedRanges = [
   auditSource,
   dashboardSource,
@@ -198,7 +199,12 @@ test("project and campaign evidence models preserve raw identity without pretran
   assert.deepEqual(campaign, campaignBefore);
   assert.match(projectsSource, /if \(isCurrentRequest\(\)\) setProjects\(nextProjects\);/);
   assert.match(projectsSource, /const evidence = projectCardEvidenceModel\(project\);/);
+  assert.match(projectsSource, /<strong>\{evidence\.title\}<\/strong>/);
+  assert.match(projectsSource, /id: evidence\.id,/);
+  assert.match(projectsSource, /<span>\{evidence\.worker\}<\/span>/);
+  assert.match(projectsSource, /<span>\{evidence\.trigger\}<\/span>/);
   assert.match(projectsSource, /const evidence = projectCampaignEvidenceModel\(campaign\);/);
+  assert.match(projectsSource, /title=\{evidence\.lead\}>\s*\{evidence\.lead\}/);
   assert.doesNotMatch(projectsSource, /\bclampText\s*\(/);
 });
 
@@ -210,6 +216,15 @@ test("project async and confirmation descriptors resolve with the current locale
   assert.match(projectsSource, /title: \{ messageKey: "projects\.deleteTitle" \}/);
   assert.match(projectsSource, /messageKey: "projects\.deleteMessage", messageParams: \{ title: project\.title \}/);
   assert.match(projectsSource, /runAction\(\{ messageKey: "projects\.reopened" \},/);
+  assert.match(projectsSource, /defaultValue=\{PROJECT_REOPEN_DESCRIPTION_SEED\}/);
+  assert.match(projectsSource, /cancelLabel=\{t\("common\.cancel"\)\}/);
+  assert.match(projectsSource, /buildProjectReopenRequest\(project\.id, description\)/);
+  assert.equal(appSource.match(/cancelLabel=\{t\("common\.cancel"\)\}/g)?.length, 1);
+  assert.match(textActionModalSource, /cancelLabel = "取消"/);
+  assert.match(textActionModalSource, /\{cancelLabel\}/);
+  assert.match(textActionModalSource, /createTextActionDraftController\(defaultValue\)/);
+  assert.match(textActionModalSource, /onSubmit\(prepared\.text, prepared\.submission\.key\)/);
+  assert.doesNotMatch(projectsSource, /defaultValue=\{t\(/);
   assert.doesNotMatch(projectsSource, /pageLoadErrorDescriptor\(\s*error,\s*t\(/);
   for (const field of ["title", "message", "confirmLabel"]) {
     assert.match(
@@ -246,10 +261,15 @@ test("project async and confirmation descriptors resolve with the current locale
 });
 
 test("ProjectsPage, ProjectCard, and ProjectCampaignPreview use literal dictionary keys and no Han UI literals", () => {
-  const keys = [...projectsSource.matchAll(
-    /["']((?:projects|common|projectStatus|goalStatus)\.[A-Za-z0-9_.]+)["']/g,
-  )].map((match) => match[1]);
-  const descriptorKeys = [
+  const literalCallKeys = [...projectsSource.matchAll(/\bt\(\s*["']([^"']+)["']/g)]
+    .map((match) => match[1]);
+  const descriptorKeys = [...projectsSource.matchAll(/messageKey:\s*["']([^"']+)["']/g)]
+    .map((match) => match[1]);
+  const literalReferencedKeys = [...projectsSource.matchAll(/["']([A-Za-z][A-Za-z0-9_.]*\.[A-Za-z0-9_.]+)["']/g)]
+    .map((match) => match[1])
+    .filter((key) => Object.hasOwn(DICTIONARIES.en, key) || Object.hasOwn(DICTIONARIES["ko-KR"], key));
+  const keys = [...new Set([...literalCallKeys, ...descriptorKeys, ...literalReferencedKeys])];
+  const requiredDescriptorKeys = [
     "projects.loadFailed",
     "projects.deleteTitle",
     "projects.deleteMessage",
@@ -259,8 +279,8 @@ test("ProjectsPage, ProjectCard, and ProjectCampaignPreview use literal dictiona
   ];
 
   assert.ok(keys.length > 0);
-  assert.doesNotMatch(projectsSource, /\bt\(\s*[A-Za-z_$]/);
-  for (const key of descriptorKeys) {
+  assert.equal(literalCallKeys.length, projectsSource.match(/\bt\(/g)?.length, "every t() key must be a literal");
+  for (const key of requiredDescriptorKeys) {
     assert.ok(keys.includes(key), `missing project descriptor key: ${key}`);
   }
   for (const key of keys) {

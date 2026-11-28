@@ -3,8 +3,11 @@ import test from "node:test";
 
 import { createTranslator, resolveLocalizedMessage } from "../src/i18n/core.js";
 import {
+  PROJECT_REOPEN_DESCRIPTION_SEED,
+  buildProjectReopenRequest,
   createProjectStatusController,
   createProjectStatusRefreshRegistry,
+  createTextActionDraftController,
   projectStatusSessionExpiredToast,
   projectStatusUpdatedToast,
   prepareProjectStatusSubmission,
@@ -14,6 +17,56 @@ import {
   projectStatusErrorToast,
   validateProjectStatusResponse,
 } from "../src/projectSubmission.js";
+
+
+test("the actual reopen draft controller keeps persisted evidence locale-independent", () => {
+  const expectedBody = {
+    description: "补充验证或重新探索",
+    creator: "Human",
+  };
+  const untouchedByLocale = {};
+
+  for (const locale of ["ko-KR", "en"]) {
+    const t = createTranslator(locale);
+    const draft = createTextActionDraftController(
+      PROJECT_REOPEN_DESCRIPTION_SEED,
+      () => "reopen-key",
+    );
+    const prepared = draft.prepare();
+    const request = buildProjectReopenRequest("project-a", prepared.text);
+    untouchedByLocale[locale] = { prepared, request };
+
+    assert.equal(prepared.text, PROJECT_REOPEN_DESCRIPTION_SEED);
+    assert.equal(prepared.submission.signature, JSON.stringify({ text: PROJECT_REOPEN_DESCRIPTION_SEED }));
+    assert.equal(prepared.submission.key, "reopen-key");
+    assert.deepEqual(request, {
+      path: "/projects/project-a/reopen",
+      options: { method: "POST", body: expectedBody },
+    });
+    assert.equal(t("common.cancel"), locale === "ko-KR" ? "취소" : "Cancel");
+  }
+
+  assert.deepEqual(untouchedByLocale["ko-KR"], untouchedByLocale.en);
+
+  const openDraft = createTextActionDraftController(PROJECT_REOPEN_DESCRIPTION_SEED, () => "edited-key");
+  openDraft.setText("사용자가 편집한 raw draft");
+  const koreanChrome = {
+    label: createTranslator("ko-KR")("projects.reopenReason"),
+    cancel: createTranslator("ko-KR")("common.cancel"),
+  };
+  const englishChrome = {
+    label: createTranslator("en")("projects.reopenReason"),
+    cancel: createTranslator("en")("common.cancel"),
+  };
+
+  assert.notDeepEqual(koreanChrome, englishChrome);
+  assert.equal(openDraft.getText(), "사용자가 편집한 raw draft");
+  const firstSubmit = openDraft.prepare();
+  const afterLocaleRerender = openDraft.prepare();
+  assert.strictEqual(afterLocaleRerender.submission, firstSubmit.submission);
+  assert.equal(afterLocaleRerender.text, "사용자가 편집한 raw draft");
+  assert.equal(afterLocaleRerender.submission.key, "edited-key");
+});
 
 
 test("project status toasts resolve after a delayed locale switch and have fresh identity", () => {

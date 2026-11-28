@@ -24,6 +24,34 @@ export function prepareSubmission(previous, body, makeKey = () => crypto.randomU
 
 export const prepareProjectSubmission = prepareSubmission;
 
+// Persisted evidence seed from the original workflow; presentation locale must not change it.
+export const PROJECT_REOPEN_DESCRIPTION_SEED = "补充验证或重新探索";
+
+export function createTextActionDraftController(defaultValue = "", makeKey) {
+  let text = defaultValue;
+  let pendingSubmission = null;
+  return {
+    getText: () => text,
+    setText: (nextText) => {
+      text = nextText;
+    },
+    prepare: () => {
+      pendingSubmission = prepareSubmission(pendingSubmission, { text }, makeKey);
+      return { text, submission: pendingSubmission };
+    },
+  };
+}
+
+export function buildProjectReopenRequest(projectId, description) {
+  return {
+    path: `/projects/${projectId}/reopen`,
+    options: {
+      method: "POST",
+      body: { description, creator: "Human" },
+    },
+  };
+}
+
 export function prepareProjectStatusSubmission(
   previous,
   actorId,

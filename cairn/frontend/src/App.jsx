@@ -69,13 +69,15 @@ import {
   executeAuthFencedDelete,
 } from "./authGeneration";
 import {
+  PROJECT_REOPEN_DESCRIPTION_SEED,
+  buildProjectReopenRequest,
   createProjectStatusController,
+  createTextActionDraftController,
   projectStatusSessionExpiredToast,
   projectStatusUpdatedToast,
   createProjectStatusRefreshRegistry,
   isDefinitiveProjectStatusError,
   prepareProjectSubmission,
-  prepareSubmission,
   projectIdFromCreation,
   projectStatusErrorToast,
 } from "./projectSubmission";
@@ -1737,12 +1739,10 @@ function ProjectsPage({
   const submitReopen = async (description) => {
     const project = reopenTarget;
     if (!project) return;
-    await runAction({ messageKey: "projects.reopened" }, () =>
-      apiRequest(`/projects/${project.id}/reopen`, {
-        method: "POST",
-        body: { description, creator: HUMAN_WORKER },
-      }),
-    );
+    await runAction({ messageKey: "projects.reopened" }, () => {
+      const request = buildProjectReopenRequest(project.id, description);
+      return apiRequest(request.path, request.options);
+    });
     setReopenTarget(null);
     await load();
   };
@@ -1930,8 +1930,9 @@ function ProjectsPage({
           title={t("projects.reopenTitle", { title: reopenTarget.title })}
           label={t("projects.reopenReason")}
           placeholder={t("projects.reopenPlaceholder")}
-          defaultValue={t("projects.reopenPlaceholder")}
+          defaultValue={PROJECT_REOPEN_DESCRIPTION_SEED}
           submitLabel={t("projects.reopenSubmit")}
+          cancelLabel={t("common.cancel")}
           onClose={() => setReopenTarget(null)}
           onSubmit={submitReopen}
         />
@@ -3702,16 +3703,24 @@ function TextActionModal({
   multiline = true,
   placeholder,
   submitLabel = "保存",
+  cancelLabel = "取消",
 }) {
-  const [text, setText] = useState(defaultValue);
+  const draftController = useRef(null);
+  if (!draftController.current) {
+    draftController.current = createTextActionDraftController(defaultValue);
+  }
+  const [text, setText] = useState(() => draftController.current.getText());
   const [saving, setSaving] = useState(false);
-  const pendingSubmission = useRef(null);
+  const updateText = (nextText) => {
+    draftController.current.setText(nextText);
+    setText(nextText);
+  };
   const submit = async (event) => {
     event.preventDefault();
-    pendingSubmission.current = prepareSubmission(pendingSubmission.current, { text });
+    const prepared = draftController.current.prepare();
     setSaving(true);
     try {
-      await onSubmit(text, pendingSubmission.current.key);
+      await onSubmit(prepared.text, prepared.submission.key);
     } finally {
       setSaving(false);
     }
@@ -3726,7 +3735,7 @@ function TextActionModal({
               rows={6}
               value={text}
               placeholder={placeholder}
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => updateText(event.target.value)}
               autoFocus
               required
             />
@@ -3734,7 +3743,7 @@ function TextActionModal({
             <input
               value={text}
               placeholder={placeholder}
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => updateText(event.target.value)}
               autoFocus
               required
             />
@@ -3742,7 +3751,7 @@ function TextActionModal({
         </label>
         <div className="modal-footer">
           <button className="ghost-button" type="button" onClick={onClose}>
-            取消
+            {cancelLabel}
           </button>
           <button className="primary-button compact" type="submit" disabled={saving}>
             {saving ? <Loader2 className="spin" size={18} /> : <Save size={18} />}

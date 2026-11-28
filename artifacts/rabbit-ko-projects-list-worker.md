@@ -35,3 +35,14 @@ The exact remaining frontend screen inventory is: the new-project creation modal
 Known accepted P2 deferred with the vulnerability report screen: one report-draft failure can be presented twice through both `reportError` and `reportHint`. This unit does not change that report UI or behavior.
 
 Native IME composition and screen-reader interaction were not run. No generated server static files, dependency/lock files, Python/server/schema/provider/model/benchmark paths, user database, report/export code, DOCX, or PDF files are part of this unit.
+
+## Exact-review closure
+
+The blocking findings on candidate `3415c98478557a818a497550d08ab60968049f31` are closed in the follow-up commit:
+
+- Restored the exact locale-independent persisted reopen seed `补充验证或重新探索`. The localized placeholder is now presentation-only. The actual `TextActionModal` draft controller initializes once, so a locale rerender changes chrome without resetting edited text or changing the stable `prepareSubmission` signature/key.
+- Added optional `cancelLabel` support to `TextActionModal`. Only the Projects-list Reopen consumer passes `t("common.cancel")`; every other caller retains the prior `取消` default.
+- Connected Reopen to a tested request builder preserving `/projects/{id}/reopen`, `POST`, `body.description`, and `creator: "Human"`. A controller/request regression opens equivalent Korean and English drafts, proves untouched bodies/signatures/keys equal the base, switches presentation locale around an edited draft, and verifies Korean/English Cancel labels.
+- Strengthened source coverage to require the raw evidence model values in the rendered JSX, every `t()` key to be literal, all referenced keys to exist in both dictionaries, the stable seed at the Reopen call, and the single localized Cancel override.
+
+Follow-up validation passes 64/64 frontend tests. Native IME and screen-reader interaction remain not run.
