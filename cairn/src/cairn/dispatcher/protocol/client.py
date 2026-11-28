@@ -436,6 +436,22 @@ class ApiResult:
         return 200 <= self.status_code < 300 and not self.uncertain
 
 
+def _retry_command(
+    first: ApiResult,
+    send: Callable[[], ApiResult],
+    transport_attempts: int,
+) -> ApiResult:
+    if transport_attempts == 1 or not (
+        first.status_code == 0 or first.uncertain or first.status_code >= 500
+    ):
+        return first
+    retried = send()
+    if not retried.ok:
+        # A later rejection cannot prove that the uncertain first write did not commit.
+        retried.uncertain = True
+    return retried
+
+
 class CairnClient:
     def __init__(
         self,
@@ -790,13 +806,7 @@ class CairnClient:
                 result.uncertain = True
             return result
 
-        result = send()
-        if (
-            transport_attempts == 2
-            and (result.status_code == 0 or result.uncertain or result.status_code >= 500)
-        ):
-            result = send()
-        return result
+        return _retry_command(send(), send, transport_attempts)
 
     def get_artifact_metadata(
         self, project_id: str, artifact_id: str, *, timeout: float | None = None,
@@ -1028,13 +1038,7 @@ class CairnClient:
                     result.uncertain = True
             return result
 
-        result = request()
-        if (
-            transport_attempts == 2
-            and (result.status_code == 0 or result.uncertain or result.status_code >= 500)
-        ):
-            result = request()
-        return result
+        return _retry_command(request(), request, transport_attempts)
 
     def finish_step(
         self,
@@ -1073,13 +1077,7 @@ class CairnClient:
                     result.uncertain = True
             return result
 
-        result = request()
-        if (
-            transport_attempts == 2
-            and (result.status_code == 0 or result.uncertain or result.status_code >= 500)
-        ):
-            result = request()
-        return result
+        return _retry_command(request(), request, transport_attempts)
 
     def conclude_step(
         self,

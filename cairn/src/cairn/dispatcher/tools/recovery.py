@@ -93,6 +93,7 @@ class ToolRecoveryStore:
                 "execution_id": context.identity.execution_id,
                 "project_epoch": context.identity.project_epoch,
                 "generation": context.identity.generation,
+                "deadline_monotonic": float(context.deadline_monotonic),
             },
             ensure_ascii=False,
             separators=(",", ":"),

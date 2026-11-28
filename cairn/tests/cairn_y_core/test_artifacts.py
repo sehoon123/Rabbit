@@ -444,6 +444,29 @@ def test_client_does_not_retry_definitive_4xx(client: TestClient, monkeypatch) -
     assert result.status_code == 409 and calls == 1
 
 
+def test_client_retry_rejection_preserves_uncertain_first_write(
+    client: TestClient, monkeypatch,
+) -> None:
+    project_id = _project(client, "client-uncertain-then-rejected")
+    _step_id, claim = _claim(client, project_id, "client-uncertain-then-rejected")
+    protocol = CairnClient("http://test")
+    responses = iter((ApiResult(503), ApiResult(409, {"detail": "lease expired"})))
+    calls = 0
+
+    def uncertain_then_rejected(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return next(responses)
+
+    monkeypatch.setattr(protocol, "_request_json", uncertain_then_rejected)
+    result = protocol.register_artifact(
+        project_id, "tool_output", "text/plain", b"possibly committed", "none", None,
+        ExecuteIdentity.from_headers(claim.headers), "uncertain-then-rejected",
+    )
+    assert result.status_code == 409 and result.uncertain and not result.ok
+    assert calls == 2
+
+
 def _stop(client: TestClient, project_id: str, key: str = "artifact-stop"):
     return client.put(
         f"/projects/{project_id}/status",

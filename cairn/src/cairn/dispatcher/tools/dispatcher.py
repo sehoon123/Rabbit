@@ -575,8 +575,8 @@ class ToolDispatcher:
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
     def _key(self, call_id: str, stage: str) -> str:
-        execution = hashlib.sha256(self.context.identity.execution_id.encode("ascii")).hexdigest()[:16]
-        call = ToolRecoveryStore.call_hash(call_id)[:16]
+        execution = hashlib.sha256(self.context.identity.execution_id.encode("ascii")).hexdigest()[:32]
+        call = ToolRecoveryStore.call_hash(call_id)
         # Input changes keep the same execution/call/stage key so Server hashes also reject them.
         return f"td1-{execution}-{call}-{stage}"
 

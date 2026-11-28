@@ -504,6 +504,12 @@ def test_context_registry_recovery_scope_and_result_envelope_are_closed(tmp_path
         tool.registry = ToolRegistry(DEFAULT_TOOL_REGISTRY.specs)
     with pytest.raises(ToolRecoveryConflict):
         dispatcher(FakeClient(), context(max_calls=9), ToolRecoveryStore(tmp_path / "recovery.db"))
+    with pytest.raises(ToolRecoveryConflict):
+        dispatcher(
+            FakeClient(),
+            context(deadline_monotonic=101.0),
+            ToolRecoveryStore(tmp_path / "recovery.db"),
+        )
 
     huge = tool.invoke(ToolCall("x" * 1024 * 1024, "read_artifact", ReadArtifactDraft("bad")))
     assert huge == type(huge)("invalid", "read_artifact", "refusal", "call_id is invalid")
