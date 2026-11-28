@@ -86,8 +86,11 @@ def _load_event(conn: sqlite3.Connection, project_id: str, event_seq: int) -> tu
             raise ValueError("invalid evidence event timestamp")
         payload_value = strict_json_loads(bytes(row["payload_bytes"]).decode("utf-8"))
         payload = _PAYLOAD_ADAPTER.validate_python(payload_value, strict=True)
-        if _EVENT_TYPES[payload.command] != row["type"]:
-            raise ValueError("evidence event type does not match its payload")
+        if (
+            _EVENT_TYPES[payload.command] != row["type"]
+            or payload.event_seq != row["event_seq"]
+        ):
+            raise ValueError("evidence event type or sequence does not match its payload")
     except (KeyError, TypeError, UnicodeError, ValueError, ValidationError) as exc:
         raise _invalid_receipt() from exc
     return row, payload
@@ -121,10 +124,88 @@ def _metadata(value: Any) -> dict[str, int]:
     return value
 
 
+def _version_row(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    condition_ref: ConditionRef,
+    before_event_seq: int,
+) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT project_id, scope_id, generation, scope_label, event_seq "
+        "FROM evidence_condition_versions "
+        "WHERE project_id = ? AND scope_id = ? AND generation = ?",
+        (project_id, condition_ref.scope_id, condition_ref.generation),
+    ).fetchone()
+    if row is None or row["event_seq"] >= before_event_seq:
+        raise _invalid_receipt()
+    _, origin = _load_event(conn, project_id, row["event_seq"])
+    if condition_ref.generation == 1:
+        if (
+            not isinstance(origin, BindConditionEventPayload)
+            or origin.condition_ref != condition_ref
+            or origin.new_scope_label != row["scope_label"]
+        ):
+            raise _invalid_receipt()
+    elif (
+        not isinstance(origin, AdvanceConditionEventPayload)
+        or origin.condition_ref != condition_ref
+        or origin.scope_label != row["scope_label"]
+    ):
+        raise _invalid_receipt()
+    return row
+
+
+def _prior_assertion(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    fact_id: str,
+    expected_event_seq: int | None,
+    before_event_seq: int,
+) -> tuple[sqlite3.Row | None, ConditionRef | None]:
+    latest = conn.execute(
+        "SELECT project_id, fact_id, event_seq, scope_id, generation "
+        "FROM fact_condition_assertions "
+        "WHERE project_id = ? AND fact_id = ? AND event_seq < ? "
+        "ORDER BY event_seq DESC LIMIT 1",
+        (project_id, fact_id, before_event_seq),
+    ).fetchone()
+    if expected_event_seq is None:
+        if latest is not None:
+            raise _invalid_receipt()
+        return None, None
+    if latest is None or latest["event_seq"] != expected_event_seq:
+        raise _invalid_receipt()
+    _, origin = _load_event(conn, project_id, expected_event_seq)
+    if latest["scope_id"] is None and latest["generation"] is None:
+        if not isinstance(origin, RetractConditionEventPayload) or origin.fact_id != fact_id:
+            raise _invalid_receipt()
+        return latest, None
+    try:
+        ref = ConditionRef(scope_id=latest["scope_id"], generation=latest["generation"])
+    except ValidationError as exc:
+        raise _invalid_receipt() from exc
+    if (
+        not isinstance(origin, BindConditionEventPayload)
+        or origin.fact_id != fact_id
+        or origin.condition_ref != ref
+    ):
+        raise _invalid_receipt()
+    _version_row(
+        conn,
+        project_id=project_id,
+        condition_ref=ref,
+        before_event_seq=before_event_seq,
+    )
+    return latest, ref
+
+
 def _assert_replay_rows(
     conn: sqlite3.Connection,
     *,
     project_id: str,
+    command: Any,
     result: Any,
     payload: Any,
 ) -> None:
@@ -151,18 +232,42 @@ def _assert_replay_rows(
             raise _invalid_receipt()
         if result.assertion_event_seq != result.event_seq:
             raise _invalid_receipt()
+        _, previous_ref = _prior_assertion(
+            conn,
+            project_id=project_id,
+            fact_id=result.fact_id,
+            expected_event_seq=command.expected_assertion_event_seq,
+            before_event_seq=result.event_seq,
+        )
+        if (
+            payload.expected_assertion_event_seq != command.expected_assertion_event_seq
+            or payload.previous_ref != previous_ref
+        ):
+            raise _invalid_receipt()
         if result.scope_created:
             expected_version = (
                 project_id,
                 result.condition_ref.scope_id,
-                result.condition_ref.generation,
+                1,
                 payload.new_scope_label,
                 result.event_seq,
             )
-            if payload.new_scope_label is None or version is None or tuple(version) != expected_version:
+            if (
+                result.condition_ref.generation != 1
+                or payload.new_scope_label is None
+                or version is None
+                or tuple(version) != expected_version
+            ):
                 raise _invalid_receipt()
-        elif version is not None or payload.new_scope_label is not None:
-            raise _invalid_receipt()
+        else:
+            if version is not None or payload.new_scope_label is not None:
+                raise _invalid_receipt()
+            _version_row(
+                conn,
+                project_id=project_id,
+                condition_ref=result.condition_ref,
+                before_event_seq=result.event_seq,
+            )
     elif isinstance(result, AdvanceConditionResult):
         expected_version = (
             project_id,
@@ -178,11 +283,32 @@ def _assert_replay_rows(
             or result.condition_ref.generation != result.previous_ref.generation + 1
         ):
             raise _invalid_receipt()
+        predecessor = _version_row(
+            conn,
+            project_id=project_id,
+            condition_ref=result.previous_ref,
+            before_event_seq=result.event_seq,
+        )
+        if predecessor["scope_label"] != payload.scope_label:
+            raise _invalid_receipt()
     elif isinstance(result, RetractConditionResult):
         expected_assertion = (project_id, result.fact_id, result.event_seq, None, None)
         if version is not None or assertion is None or tuple(assertion) != expected_assertion:
             raise _invalid_receipt()
         if result.assertion_event_seq != result.event_seq:
+            raise _invalid_receipt()
+        _, previous_ref = _prior_assertion(
+            conn,
+            project_id=project_id,
+            fact_id=result.fact_id,
+            expected_event_seq=command.expected_assertion_event_seq,
+            before_event_seq=result.event_seq,
+        )
+        if (
+            previous_ref is None
+            or payload.expected_assertion_event_seq != command.expected_assertion_event_seq
+            or payload.previous_ref != previous_ref
+        ):
             raise _invalid_receipt()
     else:  # pragma: no cover - discriminated adapter closes this branch
         raise _invalid_receipt()
@@ -218,7 +344,13 @@ def _validate_replay(
             raise _invalid_receipt()
         event, payload = _load_event(conn, project_id, result.event_seq)
         if (
-            event["actor_id"] != actor_id
+            metadata
+            != {
+                "knowledge_revision": payload.knowledge_revision,
+                "planning_revision": payload.planning_revision,
+                "event_seq": payload.event_seq,
+            }
+            or event["actor_id"] != actor_id
             or event["created_at"] != receipt.created_at
             or payload.command != command.command
             or payload.reason != command.reason
@@ -234,6 +366,8 @@ def _validate_replay(
                 or not isinstance(payload, BindConditionEventPayload)
                 or result.fact_id != command.fact_id
                 or payload.fact_id != command.fact_id
+                or payload.expected_assertion_event_seq
+                != command.expected_assertion_event_seq
                 or payload.condition_ref != result.condition_ref
                 or payload.new_scope_label != command.new_scope_label
             ):
@@ -258,13 +392,19 @@ def _validate_replay(
                 or not isinstance(payload, RetractConditionEventPayload)
                 or result.fact_id != command.fact_id
                 or payload.fact_id != command.fact_id
+                or payload.expected_assertion_event_seq
+                != command.expected_assertion_event_seq
                 or payload.previous_ref != result.previous_ref
             ):
                 raise _invalid_receipt()
         else:  # pragma: no cover - request discriminator closes this branch
             raise _invalid_receipt()
         _assert_replay_rows(
-            conn, project_id=project_id, result=result, payload=payload
+            conn,
+            project_id=project_id,
+            command=command,
+            result=result,
+            payload=payload,
         )
         return result, metadata
     except HTTPException:
@@ -348,6 +488,11 @@ def command_evidence(
             for name in ("knowledge_revision", "planning_revision", "event_seq")
         ):
             raise _conflict("REVISION_LIMIT", "Project revision cannot be advanced")
+        committed_metadata = {
+            "knowledge_revision": project["knowledge_revision"] + 1,
+            "planning_revision": project["planning_revision"] + 1,
+            "event_seq": project["event_seq"] + 1,
+        }
 
         scope_created = False
         label: str | None = None
@@ -366,6 +511,10 @@ def command_evidence(
             latest_seq = None if latest is None else latest["event_seq"]
             if latest_seq != command.expected_assertion_event_seq:
                 raise _conflict("ASSERTION_CONFLICT", "Fact condition assertion is stale")
+            if latest is not None and latest["scope_id"] is not None:
+                previous_ref = ConditionRef(
+                    scope_id=latest["scope_id"], generation=latest["generation"]
+                )
             if command.new_scope_label is not None:
                 condition_ref = ConditionRef(scope_id=f"ecs_{uuid.uuid4().hex}", generation=1)
                 label = command.new_scope_label
@@ -389,11 +538,14 @@ def command_evidence(
             payload = BindConditionEventPayload(
                 command="bind",
                 fact_id=fact_id,
+                expected_assertion_event_seq=command.expected_assertion_event_seq,
+                previous_ref=previous_ref,
                 condition_ref=condition_ref,
                 new_scope_label=label,
                 reason=command.reason,
                 request_hash=request_hash,
                 submission_key_sha256=hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+                **committed_metadata,
             )
             event_type = _EVENT_TYPES["bind"]
         elif isinstance(command, AdvanceConditionCommand):
@@ -423,6 +575,7 @@ def command_evidence(
                 reason=command.reason,
                 request_hash=request_hash,
                 submission_key_sha256=hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+                **committed_metadata,
             )
             event_type = _EVENT_TYPES["advance"]
         elif isinstance(command, RetractConditionCommand):
@@ -443,10 +596,12 @@ def command_evidence(
             payload = RetractConditionEventPayload(
                 command="retract",
                 fact_id=fact_id,
+                expected_assertion_event_seq=command.expected_assertion_event_seq,
                 previous_ref=previous_ref,
                 reason=command.reason,
                 request_hash=request_hash,
                 submission_key_sha256=hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+                **committed_metadata,
             )
             event_type = _EVENT_TYPES["retract"]
         else:  # pragma: no cover - request discriminator closes this branch
@@ -461,6 +616,8 @@ def command_evidence(
             increment_knowledge=True,
         )
         event_seq = revisions["event_seq"]
+        if revisions != committed_metadata:
+            raise RuntimeError("evidence event revisions do not match the committed payload")
 
         if isinstance(command, BindConditionCommand):
             assert condition_ref is not None and fact_id is not None

@@ -1,13 +1,18 @@
+import json
 from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Path, Request, Response
+from pydantic import TypeAdapter, ValidationError
 
+from cairn.server.commands import strict_json_loads
 from cairn.server.db import get_conn
 from cairn.server.evidence import command_evidence, read_evidence_event
 from cairn.server.models import EvidenceCommand, EvidenceCommandResult, EvidenceEvent
 from cairn.server.services import require_authenticated_actor
 
 router = APIRouter(tags=["evidence"])
+_COMMAND_ADAPTER = TypeAdapter(EvidenceCommand)
+_COMMAND_SCHEMA = _COMMAND_ADAPTER.json_schema()
 
 
 def _require_session_operator(request: Request) -> str:
@@ -24,10 +29,15 @@ def _require_session_operator(request: Request) -> str:
 @router.post(
     "/projects/{project_id}/evidence/commands",
     response_model=EvidenceCommandResult,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": _COMMAND_SCHEMA}},
+        }
+    },
 )
-def submit_evidence_command(
+async def submit_evidence_command(
     project_id: str,
-    body: EvidenceCommand,
     request: Request,
     response: Response,
     submission_key: Annotated[
@@ -35,6 +45,12 @@ def submit_evidence_command(
     ],
 ):
     actor_id = _require_session_operator(request)
+    try:
+        body = _COMMAND_ADAPTER.validate_python(
+            strict_json_loads(await request.body()), strict=True
+        )
+    except (json.JSONDecodeError, TypeError, UnicodeError, ValueError, ValidationError) as exc:
+        raise HTTPException(422, "Invalid evidence command") from exc
     result, metadata, replayed = command_evidence(
         project_id=project_id,
         command=body,

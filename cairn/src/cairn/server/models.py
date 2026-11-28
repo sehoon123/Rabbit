@@ -345,6 +345,9 @@ class _EvidenceEventPayloadBase(_StrictPlanModel):
     reason: str = Field(min_length=1, max_length=_MAX_EVIDENCE_REASON_BYTES)
     request_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     submission_key_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    knowledge_revision: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
+    planning_revision: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
+    event_seq: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
 
     @field_validator("reason")
     @classmethod
@@ -357,6 +360,10 @@ class _EvidenceEventPayloadBase(_StrictPlanModel):
 class BindConditionEventPayload(_EvidenceEventPayloadBase):
     command: Literal["bind"]
     fact_id: str = Field(min_length=1, max_length=256)
+    expected_assertion_event_seq: int | None = Field(
+        ge=1, le=_IJSON_MAX_INTEGER
+    )
+    previous_ref: ConditionRef | None
     condition_ref: ConditionRef
     new_scope_label: str | None = Field(default=None, min_length=1, max_length=256)
 
@@ -387,6 +394,7 @@ class AdvanceConditionEventPayload(_EvidenceEventPayloadBase):
 class RetractConditionEventPayload(_EvidenceEventPayloadBase):
     command: Literal["retract"]
     fact_id: str = Field(min_length=1, max_length=256)
+    expected_assertion_event_seq: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
     previous_ref: ConditionRef
 
 

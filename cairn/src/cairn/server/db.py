@@ -313,7 +313,7 @@ V3_MIGRATION_STATEMENTS = (
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE
             CHECK(typeof(project_id) = 'text' AND length(CAST(project_id AS BLOB)) BETWEEN 1 AND 256),
         scope_id TEXT NOT NULL
-            CHECK(typeof(scope_id) = 'text' AND length(scope_id) = 36
+            CHECK(typeof(scope_id) = 'text' AND length(CAST(scope_id AS BLOB)) = 36
                   AND substr(scope_id, 1, 4) = 'ecs_'
                   AND substr(scope_id, 5) NOT GLOB '*[^0-9a-f]*'),
         generation INTEGER NOT NULL
@@ -343,7 +343,7 @@ V3_MIGRATION_STATEMENTS = (
         FOREIGN KEY(project_id, scope_id, generation)
             REFERENCES evidence_condition_versions(project_id, scope_id, generation),
         CHECK((scope_id IS NULL AND generation IS NULL) OR
-              (typeof(scope_id) = 'text' AND length(scope_id) = 36
+              (typeof(scope_id) = 'text' AND length(CAST(scope_id AS BLOB)) = 36
                AND substr(scope_id, 1, 4) = 'ecs_'
                AND substr(scope_id, 5) NOT GLOB '*[^0-9a-f]*'
                AND typeof(generation) = 'integer'
@@ -351,12 +351,74 @@ V3_MIGRATION_STATEMENTS = (
     )""",
     "CREATE INDEX fact_condition_assertions_latest ON fact_condition_assertions(project_id, fact_id, event_seq DESC)",
     "CREATE INDEX evidence_condition_versions_head ON evidence_condition_versions(project_id, scope_id, generation DESC)",
+    """CREATE TRIGGER evidence_condition_versions_insert_guard
+        BEFORE INSERT ON evidence_condition_versions
+        BEGIN
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM evidence_condition_versions
+                WHERE project_id = NEW.project_id
+                  AND ((scope_id = NEW.scope_id AND generation = NEW.generation)
+                       OR event_seq = NEW.event_seq)
+            ) THEN RAISE(ABORT, 'evidence condition versions are immutable') END;
+            SELECT CASE WHEN NEW.generation = 1 AND (
+                COALESCE((SELECT type FROM events
+                          WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq), '')
+                    <> 'evidence.condition.bound'
+                OR EXISTS (SELECT 1 FROM evidence_condition_versions
+                           WHERE project_id = NEW.project_id AND scope_id = NEW.scope_id)
+            ) THEN RAISE(ABORT, 'invalid first evidence condition version') END;
+            SELECT CASE WHEN NEW.generation > 1 AND (
+                COALESCE((SELECT type FROM events
+                          WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq), '')
+                    <> 'evidence.condition.advanced'
+                OR NOT EXISTS (
+                    SELECT 1 FROM evidence_condition_versions
+                    WHERE project_id = NEW.project_id
+                      AND scope_id = NEW.scope_id
+                      AND generation = NEW.generation - 1
+                      AND scope_label = NEW.scope_label
+                )
+            ) THEN RAISE(ABORT, 'invalid evidence condition predecessor') END;
+        END""",
+    """CREATE TRIGGER fact_condition_assertions_insert_guard
+        BEFORE INSERT ON fact_condition_assertions
+        BEGIN
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM fact_condition_assertions
+                WHERE project_id = NEW.project_id
+                  AND ((fact_id = NEW.fact_id AND event_seq = NEW.event_seq)
+                       OR event_seq = NEW.event_seq)
+            ) THEN RAISE(ABORT, 'fact condition assertions are immutable') END;
+            SELECT CASE WHEN
+                (COALESCE((SELECT type FROM events
+                           WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq), '')
+                    = 'evidence.condition.bound'
+                 AND (NEW.scope_id IS NULL OR NEW.generation IS NULL))
+                OR
+                (COALESCE((SELECT type FROM events
+                           WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq), '')
+                    = 'evidence.condition.retracted'
+                 AND (NEW.scope_id IS NOT NULL OR NEW.generation IS NOT NULL))
+                OR
+                COALESCE((SELECT type FROM events
+                          WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq), '')
+                    NOT IN ('evidence.condition.bound', 'evidence.condition.retracted')
+            THEN RAISE(ABORT, 'invalid fact condition assertion event') END;
+        END""",
     """CREATE TRIGGER evidence_condition_versions_immutable
         BEFORE UPDATE ON evidence_condition_versions
         BEGIN SELECT RAISE(ABORT, 'evidence condition versions are immutable'); END""",
     """CREATE TRIGGER fact_condition_assertions_immutable
         BEFORE UPDATE ON fact_condition_assertions
         BEGIN SELECT RAISE(ABORT, 'fact condition assertions are immutable'); END""",
+    """CREATE TRIGGER evidence_condition_versions_delete_guard
+        BEFORE DELETE ON evidence_condition_versions
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+        BEGIN SELECT RAISE(ABORT, 'evidence condition versions are append-only'); END""",
+    """CREATE TRIGGER fact_condition_assertions_delete_guard
+        BEFORE DELETE ON fact_condition_assertions
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+        BEGIN SELECT RAISE(ABORT, 'fact condition assertions are append-only'); END""",
 )
 V3_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V3_MIGRATION_STATEMENTS).encode("utf-8")
