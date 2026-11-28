@@ -16,7 +16,7 @@ import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from typing import Callable, Sequence
 
 from cairn.dispatcher.config import WorkerConfig
@@ -126,6 +126,8 @@ class PiSdkRunResult:
     provider_turn_count: int = 0
     usage_bearing_turn_count: int = 0
     usage_field_counts: tuple[tuple[str, int], ...] = ()
+    usage_integral_fields: tuple[str, ...] = ()
+    cost_microusd_lower_bound: int | None = None
     agent_end_count: int = 0
     retry_count: int = 0
     tool_call_count: int = 0
@@ -994,13 +996,14 @@ def _accumulate_usage(
     integral: dict[str, bool],
     counts: dict[str, int],
     usage: dict[str, object],
-) -> None:
+) -> int:
     flattened = {
         key: value for key, value in usage.items() if key != "cost"
     }
     cost = usage.get("cost")
     if type(cost) is dict:
         flattened.update({f"cost.{key}": value for key, value in cost.items()})
+    cost_microusd = 0
     for key, value in flattened.items():
         try:
             number = Decimal(str(value))
@@ -1012,6 +1015,11 @@ def _accumulate_usage(
         totals[key] = total
         integral[key] = integral.get(key, True) and type(value) is int
         counts[key] = counts.get(key, 0) + 1
+        if key == "cost.total":
+            cost_microusd = int(
+                (number * 1_000_000).to_integral_value(rounding=ROUND_CEILING)
+            )
+    return cost_microusd
 
 
 def _materialize_usage(
@@ -1108,6 +1116,7 @@ def run_pi_sdk_execute(
     usage_totals: dict[str, Decimal] = {}
     usage_integral: dict[str, bool] = {}
     usage_field_counts: dict[str, int] = {}
+    cost_microusd_lower_bound: int | None = None
     provider_turn_count = 0
     usage_bearing_turn_count = 0
     agent_end_count = 0
@@ -1292,9 +1301,16 @@ def run_pi_sdk_execute(
                     provider_turn_count += 1
                     if event_usage is not None:
                         usage_bearing_turn_count += 1
-                        _accumulate_usage(
+                        turn_cost = _accumulate_usage(
                             usage_totals, usage_integral, usage_field_counts, event_usage,
                         )
+                        if (
+                            type(event_usage.get("cost")) is dict
+                            and "total" in event_usage["cost"]
+                        ):
+                            cost_microusd_lower_bound = (
+                                (cost_microusd_lower_bound or 0) + turn_cost
+                            )
             elif frame_type == "error":
                 error = _exact(frame, {"v", "type", "code"}, "invalid_error")
                 if (
@@ -1351,15 +1367,6 @@ def run_pi_sdk_execute(
         if lease is not None:
             lease.attach_process(None)
         result = process.finish(timed_out=timed_out)
-    if (
-        protocol_error is None
-        and terminal_outcome == "domain_finished"
-        and protocol_eof_clean
-        and result.returncode == 0
-        and result.reaped
-        and result.pipes_drained
-    ):
-        result.processes_remaining = 0
     usage = _materialize_usage(usage_totals, usage_integral)
     run_result = PiSdkRunResult(
         agent_settled=agent_settled,
@@ -1376,6 +1383,10 @@ def run_pi_sdk_execute(
         provider_turn_count=provider_turn_count,
         usage_bearing_turn_count=usage_bearing_turn_count,
         usage_field_counts=tuple(sorted(usage_field_counts.items())),
+        usage_integral_fields=tuple(
+            sorted(field for field, is_integral in usage_integral.items() if is_integral)
+        ),
+        cost_microusd_lower_bound=cost_microusd_lower_bound,
         agent_end_count=agent_end_count,
         retry_count=retry_count,
         tool_call_count=tool_call_count,
@@ -1383,8 +1394,16 @@ def run_pi_sdk_execute(
         tool_end_count=tool_end_count,
         emitted_usage_complete=(
             provider_turn_count > 0
-            and all(usage_field_counts.get(field, 0) == provider_turn_count
-                    for field in _REQUIRED_USAGE_FIELDS)
+            and all(
+                usage_field_counts.get(field, 0) == provider_turn_count
+                for field in _REQUIRED_USAGE_FIELDS
+            )
+            and all(
+                usage_integral.get(field, False)
+                for field in ("input", "output", "cacheRead", "cacheWrite")
+            )
+            and cost_microusd_lower_bound is not None
+            and cost_microusd_lower_bound <= _IJSON_MAX
         ),
         usage_all_attempts_observed=False,
     )
