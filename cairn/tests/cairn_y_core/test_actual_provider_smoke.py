@@ -196,6 +196,73 @@ def test_bearer_command_exact_argv_and_rejects_leaky_output(
         )
 
 
+def test_late_credential_eof_and_exit_do_not_create_capsule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    _clean_source(monkeypatch)
+    options = _options(tmp_path)
+    credential = _credential(
+        tmp_path / "pi", tmp_path / "unused-credential.json", "late-token",
+    )
+    reads = iter((b"late-token\n", b""))
+    observations = {"eof": False, "polls": 0, "waited": False}
+
+    class Stdout:
+        def fileno(self) -> int:
+            return 123
+
+        def close(self) -> None:
+            pass
+
+    class Process:
+        stdout = Stdout()
+
+        def poll(self) -> int:
+            observations["polls"] += 1
+            return 0
+
+        def wait(self, timeout: float) -> int:
+            assert timeout == 0.5
+            observations["waited"] = True
+            return 0
+
+    class Selector:
+        def register(self, fileobj, events) -> None:
+            assert fileobj is Process.stdout and events == smoke.selectors.EVENT_READ
+
+        def select(self, timeout: float):
+            assert timeout == 0.1
+            return ((type("Key", (), {"fd": 123})(), smoke.selectors.EVENT_READ),)
+
+        def unregister(self, fileobj) -> None:
+            assert fileobj is Process.stdout
+            observations["eof"] = True
+
+        def close(self) -> None:
+            pass
+
+    clock = iter((0.0, 0.0, 20.0))
+    monkeypatch.setattr(smoke.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(smoke.subprocess, "Popen", lambda *_a, **_k: Process())
+    monkeypatch.setattr(smoke.selectors, "DefaultSelector", Selector)
+    monkeypatch.setattr(smoke.os, "set_blocking", lambda *_a: None)
+    monkeypatch.setattr(smoke.os, "read", lambda *_a: next(reads))
+
+    outcome = smoke.run_actual_provider_smoke(
+        options, credential_executable=str(credential), adapter_argv=(sys.executable, __file__),
+    )
+
+    assert (outcome.status, outcome.exit_code) == ("credential_failed", 65)
+    assert outcome.run_id is not None
+    assert observations == {"eof": True, "polls": 2, "waited": True}
+    assert set(path.name for path in (options.run_root / outcome.run_id).iterdir()) == {
+        "manifest.json",
+    }
+    assert not (options.scratch_root / outcome.run_id).exists()
+    assert not (options.result_root / outcome.run_id).exists()
+
+
 def test_bearer_nonzero_oversize_timeout_and_retained_writer_are_bounded(
     tmp_path: Path,
 ) -> None:
@@ -456,22 +523,32 @@ def test_smoke_recovers_one_lost_publish_and_finish_response_without_rerun(
     )
     real_protocol = smoke._protocol
     sends = {"facts": 0, "finish": 0}
+    keys: dict[str, list[str]] = {"facts": [], "finish": []}
+    replay_markers: dict[str, list[str]] = {"facts": [], "finish": []}
+    captured_finish_headers: list[dict[str, str]] = []
+    finish_capture_before_replay: list[dict[str, str]] = []
 
     def response_loss_protocol(server, finish_headers):
-        protocol = real_protocol(server, finish_headers)
-        request = protocol._request_json
+        captured_finish_headers.append(finish_headers)
+        request = server.request
 
-        def commit_then_drop(method, path, json, headers, **kwargs):
-            result = request(method, path, json, headers, **kwargs)
+        def commit_then_drop(method, path, **kwargs):
             target = "finish" if path.endswith("/finish") else "facts" if path.endswith("/facts") else None
+            if target == "finish" and sends[target] == 1:
+                finish_capture_before_replay.append(dict(finish_headers))
+            response = request(method, path, **kwargs)
             if target is not None:
                 sends[target] += 1
+                keys[target].append(kwargs["headers"]["Idempotency-Key"])
+                replay_markers[target].append(
+                    response.headers["X-Rabbit-Receipt-Replayed"]
+                )
                 if sends[target] == 1:
-                    return smoke.ApiResult(0, text="response lost", uncertain=True)
-            return result
+                    response.status_code = 599
+            return response
 
-        protocol._request_json = commit_then_drop  # type: ignore[method-assign]
-        return protocol
+        server.request = commit_then_drop
+        return real_protocol(server, finish_headers)
 
     monkeypatch.setattr(smoke, "_protocol", response_loss_protocol)
     outcome = smoke.run_actual_provider_smoke(
@@ -480,17 +557,32 @@ def test_smoke_recovers_one_lost_publish_and_finish_response_without_rerun(
 
     assert (outcome.status, outcome.exit_code, outcome.verdict) == ("accepted", 0, "accepted")
     assert launch_log.read_text() == "1" and sends == {"facts": 2, "finish": 2}
+    assert keys["facts"][0] == keys["facts"][1]
+    assert keys["finish"][0] == keys["finish"][1]
+    assert replay_markers == {"facts": ["false", "true"], "finish": ["false", "true"]}
+    assert finish_capture_before_replay == [{}]
+    assert len(captured_finish_headers) == 1
+    assert captured_finish_headers[0]["x-rabbit-receipt-replayed"] == "true"
     recovery = options.scratch_root / outcome.run_id / "db" / "tool-recovery.sqlite"
+    database = options.scratch_root / outcome.run_id / "db" / "rabbit.sqlite"
     import sqlite3
     with sqlite3.connect(recovery) as connection:
         counters = connection.execute(
             "SELECT charged_calls, charged_artifact_bytes, charged_result_bytes "
             "FROM tool_executions"
         ).fetchone()
+        logical_calls = connection.execute("SELECT COUNT(*) FROM tool_calls").fetchone()[0]
         stages = connection.execute(
             "SELECT stage, state FROM tool_stages ORDER BY stage"
         ).fetchall()
-    assert tuple(counters) == (2, 1, 0)
+    with sqlite3.connect(database) as connection:
+        effects = connection.execute(
+            "SELECT (SELECT COUNT(*) FROM artifacts), "
+            "(SELECT COUNT(*) FROM facts WHERE producer_execution_id IS NOT NULL), "
+            "(SELECT COUNT(*) FROM steps WHERE to_fact_id IS NOT NULL)"
+        ).fetchone()
+    assert logical_calls == 2 and tuple(counters) == (2, 1, 0)
+    assert tuple(effects) == (1, 1, 1)
     assert stages == [("artifact", "confirmed"), ("fact", "confirmed"), ("finish", "confirmed")]
 
 
@@ -548,7 +640,9 @@ send({"v":1,"type":"terminal","outcome":"session_ended","exit_code":0})
     assert (artifacts, facts, finished) == ((1, 1, 0) if bad_call == "finish" else (0, 0, 0))
 
 
-@pytest.mark.parametrize("usage_case", ["missing_overage", "fractional", "cache_overflow"])
+@pytest.mark.parametrize(
+    "usage_case", ["missing_overage", "fractional", "cache_overflow", "cost_overflow"],
+)
 def test_smoke_rejects_known_usage_overage_invalidity_and_overflow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, usage_case: str,
 ) -> None:
@@ -566,9 +660,11 @@ def test_smoke_rejects_known_usage_overage_invalidity_and_overflow(
         program = program.replace('"output":17,', '', 1)
     elif usage_case == "fractional":
         program = program.replace('"input":3', '"input":3.5', 1)
-    else:
+    elif usage_case == "cache_overflow":
         program = program.replace('"cacheRead":7', f'"cacheRead":{2**53 - 1}', 1)
         program = program.replace('"cacheRead":19', '"cacheRead":1', 1)
+    else:
+        program = program.replace('"total":0.0000011', '"total":9007199254.740992', 1)
     sidecar.write_text(program, encoding="utf-8")
 
     outcome = smoke.run_actual_provider_smoke(

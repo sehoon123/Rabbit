@@ -366,6 +366,8 @@ def acquire_oauth_bearer(
                     if len(output) > max_stdout_bytes:
                         raise SmokeCredentialError("credential_oversize")
             returncode = process.poll()
+        if time.monotonic() >= deadline_monotonic:
+            raise SmokeCredentialError("credential_timeout")
         if len(output) > max_stdout_bytes:
             raise SmokeCredentialError("credential_oversize")
     except OSError as exc:

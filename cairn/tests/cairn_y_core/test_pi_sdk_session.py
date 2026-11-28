@@ -702,33 +702,66 @@ def _no_tool_dispatcher():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX detached process cleanup")
-def test_clean_root_with_detached_no_pipe_descendant_keeps_cleanup_unknown(tmp_path) -> None:
-    descendant_pid = tmp_path / "clean-descendant.pid"
-    body = (
-        'send({"v":1,"type":"event","event":"session_started"})\n'
-        'import subprocess\n'
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
-        'stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, '
-        'start_new_session=True)\n'
-        f'open({str(descendant_pid)!r}, "w").write(str(child.pid))\n'
-        'send({"v":1,"type":"event","event":"agent_settled","aborted":False})\n'
-        'send({"v":1,"type":"terminal","outcome":"session_ended","exit_code":0})'
+def test_successful_finish_with_live_detached_no_pipe_descendant_keeps_cleanup_unknown(
+    server: TestClient, monkeypatch, tmp_path,
+) -> None:
+    created = server.post(
+        "/projects", headers={"Idempotency-Key": "detached-project"},
+        json={"title": "sdk", "origin": "origin", "goal": "finish"},
     )
+    project_id = created.json()["project"]["id"]
+    made_step = server.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "inspect", "creator": "decider"},
+    )
+    step_id = made_step.json()["id"]
+    claimed = server.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "detached-claim"}, json={"worker": "pi-sdk"},
+    )
+    identity = ExecuteIdentity.from_headers(claimed.headers)
+    protocol = _protocol(server, monkeypatch)
+    context = ExecutionToolContext(
+        project_id=project_id, step_id=step_id, identity=identity,
+        deadline_monotonic=time.monotonic() + 20, max_calls=2,
+        max_artifact_bytes=1024 * 1024, max_result_bytes=0,
+        cancellation=TaskCancellation(),
+    )
+    dispatcher = ToolDispatcher(
+        protocol, context, ToolRecoveryStore(tmp_path / "detached-recovery.sqlite"),
+    )
+    descendant_pid = tmp_path / "clean-descendant.pid"
+    adapter = _fake_sidecar(tmp_path / "clean-detached.py")
+    sidecar = Path(adapter[1])
+    sidecar.write_text(
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "start_new_session=True)\n"
+        f"open({str(descendant_pid)!r}, 'w', encoding='utf-8').write(str(child.pid))\n"
+        + sidecar.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    finished: list[str] = []
     try:
         result = run_pi_sdk_execute(
             worker=_worker(), prompt="prompt", cwd=tmp_path,
-            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
-            deadline_monotonic=time.monotonic() + 5,
-            on_domain_finish=lambda _fact: None,
-            adapter_argv=_protocol_only_sidecar(tmp_path / "clean-detached.py", body),
+            dispatcher=dispatcher, cancellation=context.cancellation,
+            deadline_monotonic=context.deadline_monotonic,
+            on_domain_finish=finished.append,
+            adapter_argv=adapter,
         )
-        assert result.agent_settled and result.protocol_eof_clean
+        pid = int(descendant_pid.read_text(encoding="utf-8"))
+        os.kill(pid, 0)
+        assert result.domain_finished and finished == [result.outcome_fact_id]
+        assert result.terminal_outcome == "domain_finished" and result.protocol_eof_clean
+        assert result.process.returncode == 0
         assert result.process.reaped and result.process.pipes_drained
         assert result.process.processes_remaining is None
     finally:
         if descendant_pid.exists():
             with suppress(ProcessLookupError):
-                os.kill(int(descendant_pid.read_text()), signal.SIGKILL)
+                os.kill(int(descendant_pid.read_text(encoding="utf-8")), signal.SIGKILL)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX detached process cleanup")
