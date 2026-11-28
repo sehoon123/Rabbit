@@ -408,7 +408,7 @@ def default_adapter_argv() -> tuple[str, ...]:
         raise PiSdkBridgeError("node_version_unsupported")
     try:
         adapter_path = (_adapter_root() / "adapter.mjs").resolve(strict=True)
-    except OSError:
+    except (OSError, RuntimeError):
         raise PiSdkBridgeError("pi_package_unavailable") from None
     if not adapter_path.is_file():
         raise PiSdkBridgeError("pi_package_unavailable")
@@ -446,12 +446,16 @@ def _read_metadata_json(path: Path, code: str) -> object:
             value[key] = item
         return value
 
+    def reject_constant(_value: str) -> object:
+        raise ValueError
+
     try:
         return json.loads(
             path.read_bytes().decode("utf-8", errors="strict"),
             object_pairs_hook=pairs,
+            parse_constant=reject_constant,
         )
-    except (OSError, UnicodeError, json.JSONDecodeError, DuplicateMember, RecursionError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         raise PiSdkBridgeError(code) from None
 
 

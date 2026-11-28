@@ -19,6 +19,7 @@ import requests
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
+from cairn.dispatcher.runtime import startup_healthcheck
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.process import ProcessResult
@@ -1223,7 +1224,7 @@ def test_default_node_argv_resolves_relative_path_before_workspace_launch(
         ),
     ],
 )
-def test_default_node_argv_maps_invalid_utf8_and_duplicate_metadata_to_fixed_codes(
+def test_default_node_argv_maps_invalid_metadata_to_fixed_codes(
     tmp_path, monkeypatch, relative_path: str, content: bytes, code: str,
 ) -> None:
     node = tmp_path / "node"
@@ -1238,6 +1239,51 @@ def test_default_node_argv_maps_invalid_utf8_and_duplicate_metadata_to_fixed_cod
 
     assert error.value.code == code
     assert "secret" not in str(error.value)
+    assert str(root) not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "code"),
+    [
+        ("package_nan", "pi_package_unavailable"),
+        ("registry_oversized_integer", "registry_digest_mismatch"),
+    ],
+)
+def test_malformed_installed_metadata_is_health_and_execute_safe(
+    tmp_path, monkeypatch, mutation: str, code: str,
+) -> None:
+    node = tmp_path / "node"
+    node.write_text("", encoding="utf-8")
+    root = tmp_path / "pi-sdk"
+    _write_valid_adapter_metadata(root)
+    if mutation == "package_nan":
+        package = root / "node_modules" / pi_sdk.PI_PACKAGE / "package.json"
+        package.write_text('{"version":"1.6.0","unused":NaN}', encoding="utf-8")
+    else:
+        registry_path = root / "registry.json"
+        registry = registry_path.read_text(encoding="utf-8")
+        registry_path.write_text(
+            registry[:-1] + ', "unused":' + ("9" * 5000) + "}", encoding="utf-8",
+        )
+    _patch_default_adapter_runtime(monkeypatch, node, root)
+
+    health = startup_healthcheck.run_single_startup_healthcheck(
+        make_config(), object(), _worker(),
+    )
+    assert health.ok is False
+    assert health.detail == f"Pi SDK preflight failed: {code}"
+    assert str(root) not in health.detail
+
+    with pytest.raises(PiSdkBridgeError) as error:
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact_id: None,
+        )
+    assert error.value.code == code
+    assert "999999" not in str(error.value)
+    assert str(root) not in str(error.value)
 
 
 @pytest.mark.parametrize(
@@ -1271,6 +1317,23 @@ def test_default_node_argv_checks_metadata_beside_resolved_symlink_target(
         pi_sdk.default_adapter_argv()
 
     assert error.value.code == code
+
+
+def test_default_node_argv_maps_cyclic_adapter_link_to_fixed_code(
+    tmp_path, monkeypatch,
+) -> None:
+    node = tmp_path / "node"
+    node.write_text("", encoding="utf-8")
+    root = tmp_path / "pi-sdk"
+    root.mkdir()
+    (root / "adapter.mjs").symlink_to("adapter.mjs")
+    _patch_default_adapter_runtime(monkeypatch, node, root)
+
+    with pytest.raises(PiSdkBridgeError) as error:
+        pi_sdk.default_adapter_argv()
+
+    assert error.value.code == "pi_package_unavailable"
+    assert str(root) not in str(error.value)
 
 
 def test_default_node_argv_rejects_stale_registry(tmp_path, monkeypatch) -> None:

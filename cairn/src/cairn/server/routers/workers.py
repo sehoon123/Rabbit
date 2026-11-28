@@ -69,14 +69,16 @@ class _SanitizedValidationRoute(APIRoute):
             try:
                 return await route_handler(request)
             except RequestValidationError as exc:
-                detail = [
-                    {
-                        key: error[key]
+                detail = []
+                for error in exc.errors():
+                    loc = list(error.get("loc", ()))
+                    if "env" in loc and loc.index("env") + 1 < len(loc):
+                        loc[loc.index("env") + 1] = "<environment-key>"
+                    detail.append({
+                        key: loc if key == "loc" else error[key]
                         for key in ("loc", "type", "msg")
                         if key in error
-                    }
-                    for error in exc.errors()
-                ]
+                    })
                 return JSONResponse(status_code=422, content={"detail": detail})
 
         return sanitized_route_handler

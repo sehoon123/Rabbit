@@ -382,7 +382,10 @@ def test_public_worker_config_rejects_mixed_sdk_tasks_without_echoing_secret(
     ("field", "malformed"),
     [
         ("task_types", ["execute", "DISTINCTIVE-MALFORMED-TASK-SENTINEL"]),
-        ("env", {"PI_API_KEY": {"nested": "DISTINCTIVE-MALFORMED-ENV-SENTINEL"}}),
+        (
+            "env",
+            {"DISTINCTIVE-MALFORMED-ENV-KEY-SENTINEL": {"nested": "secret-value"}},
+        ),
     ],
 )
 def test_public_worker_validation_never_reflects_malformed_input(
@@ -410,8 +413,15 @@ def test_public_worker_validation_never_reflects_malformed_input(
     assert response.status_code == 422
     body = response.json()
     assert not _contains_key(body, "input")
+    assert not _contains_key(body, "ctx")
     assert "DISTINCTIVE-MALFORMED" not in response.text
     assert all({"loc", "type", "msg"} <= set(error) for error in body["detail"])
+    if field == "env":
+        expected_loc = ["body", wrapper]
+        if wrapper == "workers":
+            expected_loc.append(0)
+        expected_loc.extend(["env", "<environment-key>"])
+        assert any(error["loc"] == expected_loc for error in body["detail"])
 
 
 def test_worker_config_update_proxies_payload(client, monkeypatch):

@@ -11,6 +11,7 @@ import yaml
 from cairn.dispatcher.config import DispatchConfig
 from cairn.dispatcher.internal_api import SECRET_MASK, _write_dispatch_config, create_internal_app
 from cairn.dispatcher.runtime.startup_healthcheck import StartupHealthcheckResult
+from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError
 
 
@@ -62,10 +63,16 @@ class _Loop:
                     self.worker_rejected_until.pop(key, None)
 
 
-def _client(tmp_path, config: DispatchConfig) -> tuple[TestClient, _Loop]:
+class _ProductionApplyLoop(_Loop):
+    apply_config = DispatcherLoop.apply_config
+
+
+def _client(
+    tmp_path, config: DispatchConfig, *, loop_class: type[_Loop] = _Loop,
+) -> tuple[TestClient, _Loop]:
     path = tmp_path / "dispatch.yaml"
     path.write_text("workers: []\n", encoding="utf-8")
-    loop = _Loop(path, config)
+    loop = loop_class(path, config)
     return TestClient(create_internal_app(loop)), loop
 
 
@@ -522,7 +529,9 @@ def test_unsaved_same_name_draft_does_not_change_live_unhealthy_hold(tmp_path, m
 def test_replaced_same_name_worker_is_not_changed_by_inflight_probe(
     tmp_path, monkeypatch, probe_ok,
 ):
-    client, loop = _client(tmp_path, _sdk_config(tmp_path))
+    client, loop = _client(
+        tmp_path, _sdk_config(tmp_path), loop_class=_ProductionApplyLoop,
+    )
     if probe_ok:
         loop.worker_unhealthy_until["pi-sdk"] = 123.0
     started = threading.Event()
@@ -545,9 +554,11 @@ def test_replaced_same_name_worker_is_not_changed_by_inflight_probe(
     thread = threading.Thread(target=request_probe)
     thread.start()
     assert started.wait(5)
-    replacement = loop.config.model_dump(mode="json")
+    replacement = client.get("/internal/workers/config").json()
     replacement["workers"][1]["env"]["PI_MODEL"] = "replacement-model"
-    loop.apply_config(DispatchConfig.model_validate(replacement))
+    update = client.put("/internal/workers/config", json=replacement)
+    assert update.status_code == 200, update.text
+    assert loop.config.workers[1].env["PI_MODEL"] == "replacement-model"
     release.set()
     thread.join(5)
 
