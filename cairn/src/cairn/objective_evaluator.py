@@ -900,6 +900,12 @@ def run_evaluator_subprocess(
     _require_canonical_absolute(result_path, must_exist=False)
     if result_path.name != "result.json":
         raise ValueError("result path must use the fixed filename")
+    if (
+        run_dir == result_path.parent
+        or run_dir in result_path.parent.parents
+        or result_path.parent in run_dir.parents
+    ):
+        raise ValueError("run and result roots must be disjoint")
     result_fd = _open_result_directory(result_path.parent)
     staging_name = f".result.{secrets.token_hex(16)}.stage"
     stage_fd = -1
