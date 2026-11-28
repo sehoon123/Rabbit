@@ -27,6 +27,21 @@ def _worker(provider_api: str = "openai-completions") -> WorkerConfig:
     )
 
 
+def _sdk_worker() -> WorkerConfig:
+    return WorkerConfig.model_validate(
+        {
+            "name": "pi-sdk",
+            "type": "pi",
+            "enabled": True,
+            "pi_execute_backend": "sdk",
+            "task_types": ["execute"],
+            "max_running": 1,
+            "priority": 0,
+            "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret"},
+        }
+    )
+
+
 def _jsonl(*events: dict) -> str:
     return "\n".join(json.dumps(event) for event in events)
 
@@ -117,3 +132,18 @@ def test_pi_in_process_healthcheck_accepts_success(monkeypatch):
     result = PiDriver().check_health(_worker(), timeout=10)
     assert result.ok is True
     assert result.status == 200
+
+
+def test_pi_sdk_direct_health_refuses_network_without_key_error(monkeypatch):
+    monkeypatch.setattr(
+        "cairn.dispatcher.workers.health.requests.post",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("no provider request")),
+    )
+    driver = PiDriver()
+
+    result = driver.check_health(_sdk_worker(), timeout=10)
+
+    assert result.ok is False
+    assert result.status is None
+    assert "local startup preflight" in result.detail
+    assert driver.describe_health(_sdk_worker()) == "local Pi SDK preflight (no provider request)"

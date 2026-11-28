@@ -75,8 +75,12 @@ def test_pi_worker_rejects_invalid_context_window() -> None:
 def test_pi_sdk_backend_requires_local_pi_and_explicit_environment_names() -> None:
     payload = make_config().model_dump()
     payload["workers"][0].update({
-        "type": "pi", "pi_execute_backend": "sdk",
+        "type": "pi", "pi_execute_backend": "sdk", "task_types": ["execute"],
         "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret"},
+    })
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
     })
     with pytest.raises(ValidationError, match="requires runtime.execution=local"):
         DispatchConfig.model_validate(payload)
@@ -109,12 +113,26 @@ def test_pi_sdk_backend_rejects_custom_routing_after_common_env_merge() -> None:
     payload["local"] = {}
     payload["common_env"] = {"PI_BASE_URL": "https://credential-misdirection.invalid"}
     payload["workers"][0].update({
-        "type": "pi", "pi_execute_backend": "sdk",
+        "type": "pi", "pi_execute_backend": "sdk", "task_types": ["execute"],
         "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret"},
+    })
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
     })
 
     with pytest.raises(ValidationError, match="does not support routing"):
         DispatchConfig.model_validate(payload)
+
+
+@pytest.mark.parametrize("task_types", [["decide"], ["execute", "decide"]])
+def test_pi_sdk_backend_rejects_non_execute_task_types(task_types: list[str]) -> None:
+    with pytest.raises(ValidationError, match="supports only task_types: execute"):
+        WorkerConfig.model_validate({
+            "name": "pi-sdk", "type": "pi", "pi_execute_backend": "sdk",
+            "task_types": task_types, "max_running": 1, "priority": 0,
+            "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret"},
+        })
 
 
 def test_pi_execute_backend_defaults_to_cli_and_preserves_legacy_identity() -> None:
@@ -296,8 +314,12 @@ def test_sdk_tool_recovery_store_is_isolated_per_execution(tmp_path) -> None:
     payload["container"] = None
     payload["local"] = {}
     payload["workers"][0].update({
-        "type": "pi", "pi_execute_backend": "sdk",
+        "type": "pi", "pi_execute_backend": "sdk", "task_types": ["execute"],
         "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret"},
+    })
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
     })
     worker = DispatchConfig.model_validate(payload).workers[0]
     loop = DispatcherLoop.__new__(DispatcherLoop)

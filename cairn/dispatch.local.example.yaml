@@ -69,7 +69,7 @@ workers:
 
   # Execute-only Pi SDK adapter. It requires `npm ci --ignore-scripts --no-audit
   # --no-fund` in cairn/pi-sdk and an exact built-in Pi 1.6.0 provider/model.
-  # Decide remains on the CLI when included in task_types.
+  # Decide requires a separate Pi CLI worker/profile, such as local-pi above.
   # - name: "local-pi-sdk"
   #   type: "pi"
   #   pi_execute_backend: sdk

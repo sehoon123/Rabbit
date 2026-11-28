@@ -214,6 +214,10 @@ class WorkerConfig(BaseModel):
             raise ValueError("pi_execute_backend is supported only for Pi workers")
         if self.type == "pi":
             if self.pi_execute_backend == "sdk":
+                if self.task_types != ["execute"]:
+                    raise ValueError(
+                        f"worker {self.name} Pi SDK supports only task_types: execute"
+                    )
                 missing = [
                     key for key in ("PI_PROVIDER", "PI_MODEL", "PI_API_KEY")
                     if not self.env.get(key, "").strip()

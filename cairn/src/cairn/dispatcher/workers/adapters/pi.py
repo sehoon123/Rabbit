@@ -24,6 +24,12 @@ class PiDriver(WorkerDriver):
         return "pi"
 
     def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
+        if worker.pi_execute_backend == "sdk":
+            return HealthResult(
+                ok=False,
+                status=None,
+                detail="Pi SDK health uses the local startup preflight",
+            )
         env = worker.env
         base = env["PI_BASE_URL"].rstrip("/")
         model = env["PI_MODEL"]
@@ -55,6 +61,8 @@ class PiDriver(WorkerDriver):
         )
 
     def describe_health(self, worker: WorkerConfig) -> str:
+        if worker.pi_execute_backend == "sdk":
+            return "local Pi SDK preflight (no provider request)"
         env = worker.env
         return f"POST {env['PI_BASE_URL']} (api={env['PI_PROVIDER_API']}, model={env['PI_MODEL']})"
 

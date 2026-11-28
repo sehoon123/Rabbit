@@ -1938,7 +1938,7 @@ def test_scheduler_sdk_finish_marker_recovery_is_worker_independent(
             "name": "pi-original",
             "type": "pi",
             "enabled": True,
-            "task_types": ["decide", "execute"],
+            "task_types": ["execute"],
             "max_running": 1,
             "priority": 0,
             "pi_execute_backend": "sdk",
@@ -1959,7 +1959,11 @@ def test_scheduler_sdk_finish_marker_recovery_is_worker_independent(
     ).ok
     loop = _prepare_execute_loop(client, tmp_path / "recovery")
     loop.config.runtime.execution = "local"
-    loop.config.workers = [original_worker]
+    decide_worker = WorkerConfig.model_validate({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0,
+    })
+    loop.config.workers = [original_worker, decide_worker]
     project = client.get_project(project_id)
     step = next(item for item in project.steps if item.id == step_id)
     assert step.to is not None
@@ -2006,7 +2010,7 @@ def test_scheduler_sdk_finish_marker_recovery_is_worker_independent(
             worker_payload["env"]["PI_PROVIDER"] = "anthropic"
         else:
             worker_payload["pi_execute_backend"] = "cli"
-        loop.config.workers = [WorkerConfig.model_validate(worker_payload)]
+        loop.config.workers = [WorkerConfig.model_validate(worker_payload), decide_worker]
     DispatchConfig.model_validate(loop.config.model_dump())
     summary = next(item for item in client.list_projects() if item.id == project_id)
     with db.get_conn() as conn:

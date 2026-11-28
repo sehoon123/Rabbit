@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
+from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError, default_adapter_argv
 from cairn.dispatcher.workers.registry import get_driver
 
 LOG = logging.getLogger("runtime.startup")
@@ -66,6 +67,8 @@ def format_failure_summary(results: list[StartupHealthcheckResult]) -> str:
 
 
 def _check_worker(config: DispatchConfig, worker: WorkerConfig) -> StartupHealthcheckResult:
+    if worker.type == "pi" and worker.pi_execute_backend == "sdk":
+        return _check_pi_sdk_worker(worker)
     driver = get_driver(worker.type, config.runtime.execution)
     started = time.perf_counter()
     result = driver.check_health(worker, timeout=config.runtime.healthcheck_timeout)
@@ -77,6 +80,30 @@ def _check_worker(config: DispatchConfig, worker: WorkerConfig) -> StartupHealth
         duration_ms=duration_ms,
         detail=_preview(result.detail),
         endpoint=driver.describe_health(worker),
+    )
+
+
+def _check_pi_sdk_worker(worker: WorkerConfig) -> StartupHealthcheckResult:
+    started = time.perf_counter()
+    try:
+        default_adapter_argv()
+    except PiSdkBridgeError as exc:
+        ok = False
+        detail = f"Pi SDK preflight failed: {exc.code}"
+    except Exception:
+        LOG.exception("Pi SDK preflight crashed worker=%s", worker.name)
+        ok = False
+        detail = "Pi SDK preflight failed"
+    else:
+        ok = True
+        detail = "Pi SDK local preflight passed"
+    return StartupHealthcheckResult(
+        worker_name=worker.name,
+        ok=ok,
+        status=None,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        detail=detail,
+        endpoint="local Pi SDK Node/package/registry preflight (no provider request)",
     )
 
 

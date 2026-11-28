@@ -9,6 +9,7 @@ import yaml
 
 from cairn.dispatcher.config import DispatchConfig
 from cairn.dispatcher.internal_api import SECRET_MASK, _write_dispatch_config, create_internal_app
+from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError
 
 
 def _config(workers: list[dict]) -> DispatchConfig:
@@ -64,6 +65,29 @@ def _client(tmp_path, config: DispatchConfig) -> tuple[TestClient, _Loop]:
     path.write_text("workers: []\n", encoding="utf-8")
     loop = _Loop(path, config)
     return TestClient(create_internal_app(loop)), loop
+
+
+def _sdk_config(tmp_path) -> DispatchConfig:
+    payload = _config([
+        {
+            "name": "mock-decide", "type": "mock", "enabled": True,
+            "task_types": ["decide"], "max_running": 1, "priority": 0, "env": {},
+        },
+        {
+            "name": "mock-execute", "type": "mock", "enabled": True,
+            "task_types": ["execute"], "max_running": 1, "priority": 0, "env": {},
+        },
+    ]).model_dump(mode="json")
+    payload["runtime"]["execution"] = "local"
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path)}
+    payload["workers"][1] = {
+        "name": "pi-sdk", "type": "pi", "enabled": True,
+        "pi_execute_backend": "sdk", "task_types": ["execute"],
+        "max_running": 1, "priority": 0,
+        "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret-token"},
+    }
+    return DispatchConfig.model_validate(payload)
 
 
 def test_internal_worker_config_masks_secret_env_values(tmp_path):
@@ -316,6 +340,63 @@ def test_internal_worker_config_rejects_all_disabled_workers(tmp_path):
 
     assert response.status_code == 422
     assert loop.config.workers[0].enabled is True
+
+
+def test_sdk_worker_connectivity_uses_bounded_local_preflight_and_masked_secret(
+    tmp_path, monkeypatch,
+):
+    client, _loop = _client(tmp_path, _sdk_config(tmp_path))
+    worker = client.get("/internal/workers/config").json()["workers"][1]
+    assert worker["env"]["PI_API_KEY"] == SECRET_MASK
+    monkeypatch.setattr(
+        "cairn.dispatcher.runtime.startup_healthcheck.default_adapter_argv",
+        lambda: ("/usr/bin/node", "/app/adapter.mjs"),
+    )
+    monkeypatch.setattr(
+        "cairn.dispatcher.workers.health.requests.post",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("no provider request")),
+    )
+
+    response = client.post("/internal/workers/test", json={"worker": worker})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["http_status"] is None
+    assert body["response_preview"] == "Pi SDK local preflight passed"
+    assert "no provider request" in body["command"]
+    assert "secret-token" not in response.text
+
+
+def test_sdk_worker_connectivity_reports_coded_node_preflight_failure(
+    tmp_path, monkeypatch,
+):
+    client, _loop = _client(tmp_path, _sdk_config(tmp_path))
+    worker = client.get("/internal/workers/config").json()["workers"][1]
+
+    def unavailable():
+        raise PiSdkBridgeError("node_unavailable")
+
+    monkeypatch.setattr(
+        "cairn.dispatcher.runtime.startup_healthcheck.default_adapter_argv", unavailable,
+    )
+    response = client.post("/internal/workers/test", json={"worker": worker})
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+    assert response.json()["response_preview"] == "Pi SDK preflight failed: node_unavailable"
+    assert "secret-token" not in response.text
+
+
+def test_internal_worker_test_rejects_mixed_sdk_tasks(tmp_path):
+    client, _loop = _client(tmp_path, _sdk_config(tmp_path))
+    worker = client.get("/internal/workers/config").json()["workers"][1]
+    worker["task_types"] = ["execute", "decide"]
+
+    response = client.post("/internal/workers/test", json={"worker": worker})
+
+    assert response.status_code == 422
+    assert "supports only task_types: execute" in response.text
 
 
 def test_write_dispatch_config_falls_back_when_bind_mount_replace_is_busy(

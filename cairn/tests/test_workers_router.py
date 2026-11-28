@@ -331,6 +331,26 @@ def test_worker_config_proxy_round_trips_pi_execute_backend(client, monkeypatch)
     assert response.json()["workers"][0]["pi_execute_backend"] == "sdk"
 
 
+def test_public_worker_config_rejects_mixed_sdk_tasks(client, monkeypatch):
+    def must_not_proxy(*_args, **_kwargs):
+        raise AssertionError("invalid public payload must not reach dispatcher")
+
+    monkeypatch.setattr(workers.requests, "request", must_not_proxy)
+    response = client.post(
+        "/api/workers/config/test",
+        json={"worker": {
+            "name": "pi-sdk", "type": "pi", "enabled": True,
+            "pi_execute_backend": "sdk", "task_types": ["execute", "decide"],
+            "max_running": 1, "priority": 0,
+            "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "masked"},
+            "secret_env_keys": ["PI_API_KEY"],
+        }},
+    )
+
+    assert response.status_code == 422
+    assert "supports only task_types: execute" in response.text
+
+
 def test_worker_config_update_proxies_payload(client, monkeypatch):
     seen = {}
 

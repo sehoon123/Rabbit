@@ -224,6 +224,16 @@ def _config_with_workers(loop: "DispatcherLoop", workers: list[WorkerConfig]) ->
     return DispatchConfig.model_validate(data)
 
 
+def _config_for_worker_test(loop: "DispatcherLoop", worker: WorkerConfig) -> DispatchConfig:
+    lock = getattr(loop, "_config_lock", None)
+    if lock is None:
+        current = loop.config
+    else:
+        with lock:
+            current = loop.config
+    return current.model_copy(update={"workers": [worker]})
+
+
 def _remask_secrets(obj: Any) -> None:
     """Replace real secret values with ${VAR} placeholders before writing YAML.
 
@@ -569,7 +579,7 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
         try:
             worker_data = _preserve_masked_secrets([worker_payload], _existing_workers_by_name(loop))[0]
             worker = WorkerConfig.model_validate(worker_data)
-            config = _config_with_workers(loop, [worker])
+            config = _config_for_worker_test(loop, worker)
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
 

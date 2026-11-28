@@ -160,7 +160,10 @@ def test_execute_sdk_branch_preserves_finish_and_null_unknown_exit(
     payload["container"] = None
     payload["local"] = {"workspace_root": str(tmp_path)}
     payload["workers"][0] = _worker().model_dump()
-    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
     config = DispatchConfig.model_validate(payload)
     project = make_project(steps=[make_step()])
     client = FakeClient(project)
@@ -225,7 +228,10 @@ def test_execute_sdk_wrapper_preserves_finish_with_forced_terminal_evidence(
     payload["container"] = None
     payload["local"] = {"workspace_root": str(tmp_path)}
     payload["workers"][0] = _worker().model_dump()
-    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
     config = DispatchConfig.model_validate(payload)
     project = make_project(steps=[make_step()])
     client = FakeClient(project)
@@ -1151,6 +1157,13 @@ def test_default_node_argv_resolves_relative_path_before_workspace_launch(
         '{"packages":{"node_modules/@earendil-works/pi-coding-agent":{"version":"1.6.0"}}}',
         encoding="utf-8",
     )
+    (root / "registry.json").write_text(
+        json.dumps({
+            "sha256": DEFAULT_TOOL_REGISTRY.sha256,
+            "tools": list(DEFAULT_TOOL_REGISTRY.schemas()),
+        }),
+        encoding="utf-8",
+    )
     (root / "adapter.mjs").write_text("", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pi_sdk.shutil, "which", lambda _name: "relative-bin/node")
@@ -1166,6 +1179,59 @@ def test_default_node_argv_resolves_relative_path_before_workspace_launch(
     assert Path(argv[1]).is_absolute()
 
 
+def test_default_node_argv_rejects_stale_registry(tmp_path, monkeypatch) -> None:
+    node = tmp_path / "node"
+    node.write_text("", encoding="utf-8")
+    root = tmp_path / "pi-sdk"
+    package = root / "node_modules" / pi_sdk.PI_PACKAGE
+    package.mkdir(parents=True)
+    (package / "package.json").write_text('{"version":"1.6.0"}', encoding="utf-8")
+    (root / "package-lock.json").write_text(
+        '{"packages":{"node_modules/@earendil-works/pi-coding-agent":{"version":"1.6.0"}}}',
+        encoding="utf-8",
+    )
+    (root / "registry.json").write_text('{"sha256":"stale"}', encoding="utf-8")
+    (root / "adapter.mjs").write_text("", encoding="utf-8")
+    monkeypatch.setattr(pi_sdk.shutil, "which", lambda _name: str(node))
+    monkeypatch.setattr(pi_sdk, "_adapter_root", lambda: root)
+    monkeypatch.setattr(
+        pi_sdk.subprocess, "run",
+        lambda *_args, **_kwargs: type("Result", (), {"stdout": "v22.19.0\n"})(),
+    )
+
+    with pytest.raises(PiSdkBridgeError, match="registry_digest_mismatch"):
+        pi_sdk.default_adapter_argv()
+
+
+def test_default_node_argv_rejects_tampered_registry_tools_with_valid_digest(
+    tmp_path, monkeypatch,
+) -> None:
+    node = tmp_path / "node"
+    node.write_text("", encoding="utf-8")
+    root = tmp_path / "pi-sdk"
+    package = root / "node_modules" / pi_sdk.PI_PACKAGE
+    package.mkdir(parents=True)
+    (package / "package.json").write_text('{"version":"1.6.0"}', encoding="utf-8")
+    (root / "package-lock.json").write_text(
+        '{"packages":{"node_modules/@earendil-works/pi-coding-agent":{"version":"1.6.0"}}}',
+        encoding="utf-8",
+    )
+    (root / "registry.json").write_text(
+        json.dumps({"sha256": DEFAULT_TOOL_REGISTRY.sha256, "tools": []}),
+        encoding="utf-8",
+    )
+    (root / "adapter.mjs").write_text("", encoding="utf-8")
+    monkeypatch.setattr(pi_sdk.shutil, "which", lambda _name: str(node))
+    monkeypatch.setattr(pi_sdk, "_adapter_root", lambda: root)
+    monkeypatch.setattr(
+        pi_sdk.subprocess, "run",
+        lambda *_args, **_kwargs: type("Result", (), {"stdout": "v22.19.0\n"})(),
+    )
+
+    with pytest.raises(PiSdkBridgeError, match="registry_digest_mismatch"):
+        pi_sdk.default_adapter_argv()
+
+
 def test_confirmed_finish_survives_inflight_heartbeat_409_and_bridge_failure(
     monkeypatch, tmp_path,
 ) -> None:
@@ -1174,7 +1240,10 @@ def test_confirmed_finish_survives_inflight_heartbeat_409_and_bridge_failure(
     payload["container"] = None
     payload["local"] = {"workspace_root": str(tmp_path)}
     payload["workers"][0] = _worker().model_dump()
-    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
     config = DispatchConfig.model_validate(payload)
     project = make_project(steps=[make_step()])
     client = FakeClient(project)
@@ -1237,7 +1306,10 @@ def test_real_execute_wrapper_checkpoints_finish_and_runtime_event(
     payload["container"] = None
     payload["local"] = {"workspace_root": str(tmp_path / "workspaces")}
     payload["workers"][0] = _worker().model_dump()
-    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
     config = DispatchConfig.model_validate(payload)
     adapter_path = tmp_path / "wrapper_sidecar.py"
     adapter = _fake_sidecar(adapter_path)
@@ -1318,7 +1390,10 @@ def test_finish_marker_cut_recovers_only_one_lost_runtime_event(
     payload["container"] = None
     payload["local"] = {"workspace_root": str(tmp_path / "workspaces")}
     payload["workers"][0] = _worker().model_dump()
-    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
     config = DispatchConfig.model_validate(payload)
     recovery = StepRecoveryStore(tmp_path / "marker-recovery")
     real_run = execute.run_pi_sdk_execute
@@ -1497,7 +1572,10 @@ def test_finish_commit_with_both_responses_lost_preserves_domain_authority(
     payload["container"] = None
     payload["local"] = {"workspace_root": str(tmp_path / "workspaces")}
     payload["workers"][0] = _worker().model_dump()
-    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
     config = DispatchConfig.model_validate(payload)
     adapter = _fake_sidecar(tmp_path / "finish_drop_sidecar.py")
     real_run = execute.run_pi_sdk_execute

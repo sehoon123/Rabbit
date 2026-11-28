@@ -1,6 +1,6 @@
 # Rabbit Pi SDK adapter boundary
 
-This private Node package is the offline-tested Pi 1.6.0 sidecar boundary. Rabbit's local Python Execute path can launch it when a Pi worker explicitly selects `pi_execute_backend: sdk`; the existing Pi CLI path remains the default and Decide always remains on that CLI path. Only a successful Python `finish_step` result defines domain success.
+This private Node package is the offline-tested Pi 1.6.0 sidecar boundary. Rabbit's local Python Execute path can launch it when an Execute-only Pi worker explicitly selects `pi_execute_backend: sdk`; the existing Pi CLI path remains the default, and Decide requires a separate Pi CLI worker/profile. Only a successful Python `finish_step` result defines domain success.
 
 ## Install and test
 
@@ -65,7 +65,9 @@ The adapter compares every received tool schema and the registry digest with tha
 
 ## Provider/model boundary
 
-Protocol v1 accepts only an exact provider/model pair present in Pi 1.6.0's built-in offline catalog. It does not accept a base URL, provider API override, models file, extension provider, or silent fallback/substitution. This intentionally does not claim parity with the current CLI's custom `PI_BASE_URL`/`PI_PROVIDER_API` path.
+Protocol v1 accepts only an exact provider/model pair present in Pi 1.6.0's built-in offline catalog. It does not accept a base URL, provider API override, models file, extension provider, or silent fallback/substitution. This intentionally does not claim parity with the current CLI's custom `PI_BASE_URL`/`PI_PROVIDER_API` path; custom SDK endpoint/profile support is deferred.
+
+Worker connectivity and local startup checks reuse the SDK launcher's bounded Node, pinned Pi package/version, and generated registry preflight. They make no provider request and do not claim provider/model compatibility beyond that local readiness check.
 
 ## Current Python boundary and deliberate limits
 

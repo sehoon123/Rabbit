@@ -417,7 +417,21 @@ def default_adapter_argv() -> tuple[str, ...]:
     lock_version = lock.get("packages", {}).get("node_modules/" + PI_PACKAGE, {}).get("version")
     if package.get("version") != PI_VERSION or lock_version != PI_VERSION:
         raise PiSdkBridgeError("pi_version_mismatch")
-    return (node, str((root / "adapter.mjs").resolve(strict=True)))
+    try:
+        registry = json.loads((root / "registry.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        raise PiSdkBridgeError("registry_digest_mismatch") from None
+    if (
+        type(registry) is not dict
+        or registry.get("sha256") != DEFAULT_TOOL_REGISTRY.sha256
+        or registry.get("tools") != list(DEFAULT_TOOL_REGISTRY.schemas())
+    ):
+        raise PiSdkBridgeError("registry_digest_mismatch")
+    try:
+        adapter = str((root / "adapter.mjs").resolve(strict=True))
+    except OSError:
+        raise PiSdkBridgeError("pi_package_unavailable") from None
+    return (node, adapter)
 
 
 def _json_loads_strict(raw: bytes) -> dict[str, object]:

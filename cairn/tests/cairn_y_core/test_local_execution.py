@@ -11,7 +11,9 @@ from pydantic import ValidationError
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.local_process import LocalProcess
+from cairn.dispatcher.runtime import startup_healthcheck
 from cairn.dispatcher.scheduler import loop as loop_module
+from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError
 from cairn.dispatcher.tasks import common, execute
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.workers.adapters.codex import CodexDriver
@@ -314,6 +316,46 @@ def test_local_cli_check_exits_when_no_cli_installed(monkeypatch) -> None:
 
     with pytest.raises(RuntimeError, match="none of the configured worker CLIs"):
         _bare_loop(config)._run_local_binary_check()
+
+
+def _local_sdk_config() -> DispatchConfig:
+    payload = _local_payload()
+    payload["workers"] = [
+        {
+            "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+            "max_running": 1, "priority": 0,
+        },
+        {
+            "name": "pi-sdk", "type": "pi", "pi_execute_backend": "sdk",
+            "task_types": ["execute"], "max_running": 1, "priority": 0,
+            "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret"},
+        },
+    ]
+    return DispatchConfig.model_validate(payload)
+
+
+def test_local_sdk_startup_uses_shared_adapter_preflight(monkeypatch) -> None:
+    monkeypatch.setattr(
+        startup_healthcheck, "default_adapter_argv",
+        lambda: ("/usr/bin/node", "/app/adapter.mjs"),
+    )
+    monkeypatch.setattr(
+        loop_module.DispatcherLoop, "_probe_local_cli",
+        staticmethod(lambda _binary: ("/usr/bin/python3", True)),
+    )
+
+    _bare_loop(_local_sdk_config())._run_local_binary_check()
+
+
+def test_local_sdk_startup_fails_when_adapter_preflight_is_unavailable(monkeypatch) -> None:
+    def unavailable():
+        raise PiSdkBridgeError("node_unavailable")
+
+    monkeypatch.setattr(startup_healthcheck, "default_adapter_argv", unavailable)
+    monkeypatch.setattr(loop_module.shutil, "which", lambda _binary: None)
+
+    with pytest.raises(RuntimeError, match="none of the configured worker CLIs"):
+        _bare_loop(_local_sdk_config())._run_local_binary_check()
 
 
 # --------------------------------------------------------------------------- drivers

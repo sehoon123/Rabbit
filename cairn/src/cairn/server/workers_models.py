@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # The current-task description shown for a busy worker is truncated to this many
 # characters so the dashboard card stays compact (requirement 10, design.md).
@@ -175,6 +175,12 @@ class WorkerConfigItem(BaseModel):
         if len(set(value)) != len(value):
             raise ValueError("task_types must be unique")
         return value
+
+    @model_validator(mode="after")
+    def validate_pi_sdk_tasks(self) -> "WorkerConfigItem":
+        if self.type == "pi" and self.pi_execute_backend == "sdk" and self.task_types != ["execute"]:
+            raise ValueError("Pi SDK supports only task_types: execute")
+        return self
 
 
 class WorkerConfigResponse(BaseModel):

@@ -30,7 +30,11 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.local_backend import LocalBackend
-from cairn.dispatcher.runtime.startup_healthcheck import format_failure_summary, run_startup_healthchecks
+from cairn.dispatcher.runtime.startup_healthcheck import (
+    format_failure_summary,
+    run_single_startup_healthcheck,
+    run_startup_healthchecks,
+)
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.workers.registry import get_driver
@@ -213,21 +217,25 @@ class DispatcherLoop:
 
     def _run_local_binary_check(self) -> None:
         binaries: dict[str, list[str]] = {}
+        available: list[str] = []
+        missing: list[str] = []
         for worker in self.config.workers:
             if worker.type == "pi" and worker.pi_execute_backend == "sdk":
-                if "execute" in worker.task_types:
-                    binaries.setdefault("node", []).append(worker.name)
-                if "decide" not in worker.task_types:
-                    continue
+                result = run_single_startup_healthcheck(self.config, None, worker)
+                if result.ok:
+                    available.append("pi-sdk")
+                    LOG.info("[+] %-8s %s (worker: %s)", "pi-sdk", result.detail, worker.name)
+                else:
+                    missing.append(f"pi-sdk:{worker.name}")
+                    LOG.error("[-] %-8s %s (worker: %s)", "pi-sdk", result.detail, worker.name)
+                continue
             binary = get_driver(worker.type, "local").local_binary(worker)
             if binary is None:
                 continue
             binaries.setdefault(binary, []).append(worker.name)
-        if not binaries:
+        if not binaries and not available and not missing:
             return
-        LOG.info("[*] 本地执行: 检查 %d 个工人 CLI", len(binaries))
-        available: list[str] = []
-        missing: list[str] = []
+        LOG.info("[*] 本地执行: 检查 %d 个工人 CLI/SDK", len(binaries) + len(available) + len(missing))
         for binary in sorted(binaries):
             workers = ", ".join(sorted(binaries[binary]))
             path, runnable = self._probe_local_cli(binary)

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { availableWorkerPresets } from "./workerPresets.js";
+import { availableWorkerPresets, workerDraftForPiBackend } from "./workerPresets.js";
 import cytoscape from "cytoscape";
 import dagre from "cytoscape-dagre";
 import elk from "cytoscape-elk";
@@ -5996,6 +5996,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
     () => workerEnvKeys(draft.type, draft.pi_execute_backend),
     [draft.type, draft.pi_execute_backend],
   );
+  const piSdk = draft.type === "pi" && draft.pi_execute_backend === "sdk";
 
   const applyPreset = (presetId) => {
     const preset = WORKER_PRESETS.find((item) => item.id === presetId);
@@ -6074,14 +6075,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
             <select
               value={draft.pi_execute_backend || "cli"}
               onChange={(event) => {
-                const backend = event.target.value;
-                setDraft({
-                  ...draft,
-                  pi_execute_backend: backend,
-                  env: backend === "sdk"
-                    ? { ...(draft.env || {}), PI_BASE_URL: "", PI_PROVIDER_API: "", PI_PROVIDER: draft.env?.PI_PROVIDER || "" }
-                    : { ...(draft.env || {}) },
-                });
+                setDraft(workerDraftForPiBackend(draft, event.target.value));
               }}
             >
               <option value="cli">CLI</option>
@@ -6111,11 +6105,12 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
           <label>
             <span>任务类型</span>
             <div className="checkbox-row">
-              {TASK_TYPES.map((type) => (
+              {TASK_TYPES.filter((type) => !piSdk || type === "execute").map((type) => (
                 <label key={type}>
                   <input
                     type="checkbox"
                     checked={draft.task_types?.includes(type)}
+                    disabled={piSdk}
                     onChange={(event) => {
                       const next = event.target.checked
                         ? [...(draft.task_types || []), type]
@@ -6127,6 +6122,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
                 </label>
               ))}
             </div>
+            {piSdk && <small className="field-hint">Pi SDK 仅支持 Execute；Decide 需要单独的 Pi CLI Worker/Profile。</small>}
           </label>
         </div>
         <div className="env-grid">
