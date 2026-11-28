@@ -543,6 +543,7 @@ def test_unsafe_private_file_boundary_fails_without_reading_special_file(
     os.chmod(evidence, 0o500)
     with pytest.raises((OSError, ValueError)):
         evaluate_run(run_dir)
+    os.chmod(evidence, 0o700)
 
 
 def test_run_path_spoof_is_ignored_and_existing_output_is_fatal(
