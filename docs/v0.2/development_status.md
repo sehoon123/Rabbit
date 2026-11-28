@@ -8,7 +8,7 @@ R0 branch: `dot/r0-v02` at `3a8cd27`
 
 Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
 
-Current automation status: S1/PR-03 Unit C remains WIP; final convergence findings are fixed and locally verified, with no additional review or acceptance loop claimed. The S2 additive migration v2 foundation is GPT-6.2 accepted with notes. The S2a live Fact plus existing-Fact finish Server/client foundation has two GPT-6.2 wire/replay review rounds fixed and locally verified; final acceptance remains pending. The final S2b managed Artifact HTTP boundary findings are fixed and locally verified; no further review or acceptance loop is claimed. The first controlled Python ToolDispatcher core is implemented with review pending. CLI bridge, SDK, context/resource/security/target work, and migration v3 remain absent. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
+Current automation status: S1/PR-03 Unit C remains WIP; final convergence findings are fixed and locally verified, with no additional review or acceptance loop claimed. The S2 additive migration v2 foundation is GPT-6.2 accepted with notes. The S2a live Fact plus existing-Fact finish Server/client foundation has two GPT-6.2 wire/replay review rounds fixed and locally verified; final acceptance remains pending. The final S2b managed Artifact HTTP boundary findings are fixed and locally verified; no further review or acceptance loop is claimed. The controlled Python ToolDispatcher core review findings are fixed and locally verified; rereview and acceptance remain pending. CLI bridge, SDK, context/resource/security/target work, and migration v3 remain absent. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -144,7 +144,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 ## 다음 작업 순서
 
 1. Unit A final acceptance는 별도 pending으로 유지한다; Unit C에는 추가 review/acceptance loop를 기록하지 않는다.
-2. S2a의 wire/replay findings는 보정했지만 final acceptance는 pending이다. Final S2b managed Artifact HTTP boundary findings는 보정하고 로컬 검증했으며 추가 review/acceptance loop를 주장하지 않는다. Controlled Python ToolDispatcher core는 구현됐지만 review pending이다. 이후 별도 승인된 CLI bridge, resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
+2. S2a의 wire/replay findings는 보정했지만 final acceptance는 pending이다. Final S2b managed Artifact HTTP boundary findings는 보정하고 로컬 검증했으며 추가 review/acceptance loop를 주장하지 않는다. Controlled Python ToolDispatcher core review findings는 fixed/local verified이며 rereview와 acceptance는 pending이다. 이후 별도 승인된 CLI bridge, resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
 3. bounded Project status receipt/CAS review, trusted reconciliation, reuse-safe supervisor와 automatic reclaim은 WIP/blocker 상태를 유지한다. Cleanup만으로 `reconciliation_required`를 지우거나 `cleanup_confirmed` producer를 추가하지 않는다.
 
 ## 최근 검증
