@@ -83,7 +83,10 @@ def get_decision_state(
     """Return exact stored authority state after materializing elapsed expiry."""
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        expire_decision_executions(conn, project_id, execution_id=execution_id)
+        now = utcnow()
+        expire_decision_executions(
+            conn, project_id, execution_id=execution_id, now=now,
+        )
         row = conn.execute(
             "SELECT e.*, p.status AS project_status, p.project_epoch AS current_project_epoch, "
             "p.decide_generation, p.decide_worker FROM executions e "
@@ -97,7 +100,6 @@ def get_decision_state(
                 409,
                 {"code": "UNRESOLVED_DECISION_AUTHORITY", "message": "Decision identity is not owned by this host"},
             )
-        now = utcnow()
         current = bool(
             row["project_status"] == "active"
             and row["current_project_epoch"] == project_epoch

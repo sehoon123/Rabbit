@@ -22,11 +22,18 @@ _STATUSES = {
     "running",
     "commit_pending",
     "release_pending",
+    "authority_pending",
     "needs_attention",
     "done",
 }
 _KEYS = ("claim_key", "commit_key", "release_key")
 _ATTEMPTS = ("claim_attempts", "commit_attempts", "release_attempts")
+_RELEASE_OUTCOMES = {
+    "stale_plan", "invalid_plan", "cancelled", "unhealthy", "rejected",
+    "heartbeat_failed", "provider_failed", "parse_failed", "runtime_exception",
+    "snapshot_rejected", "executor_submit_failed",
+}
+_AUTHORITY_CONTEXTS = {"snapshot_pending", "running", "release_pending"}
 _MAX_REASON = 512
 _ALLOWED_FIELDS = {
     "version", "project_id", "project_instance", "status", "worker",
@@ -35,7 +42,8 @@ _ALLOWED_FIELDS = {
     "created_at", "reason", "execution_id", "project_epoch", "generation",
     "lease_expires_at", "knowledge_revision", "planning_revision", "event_seq",
     "snapshot_sha256", "snapshot_json", "plan_delta", "model_duration_ms",
-    "authority_attempts",
+    "authority_attempts", "authority_mode", "authority_context",
+    "release_outcome", "failure_accounted",
 }
 
 
@@ -118,6 +126,7 @@ class DecisionRecoveryStore:
             "claim_attempts": 0,
             "commit_attempts": 0,
             "release_attempts": 0,
+            "failure_accounted": False,
             "retry_after": 0,
             "created_at": time.time(),
             "reason": "",
@@ -129,7 +138,7 @@ class DecisionRecoveryStore:
             record is None
             or record.get("status") in {
                 "claim_pending", "snapshot_pending", "running",
-                "commit_pending", "release_pending",
+                "commit_pending", "release_pending", "authority_pending",
             }
             and record.get("retry_after", 0) <= time.time()
         )
@@ -173,6 +182,25 @@ class DecisionRecoveryStore:
                 raise ValueError(f"invalid {field}")
         if type(value.get("authority_attempts", 0)) is not int or value.get("authority_attempts", 0) < 0:
             raise ValueError("invalid authority_attempts")
+        if type(value.get("failure_accounted")) is not bool:
+            raise ValueError("invalid failure_accounted")
+        release_outcome = value.get("release_outcome")
+        if release_outcome is not None and release_outcome not in _RELEASE_OUTCOMES:
+            raise ValueError("invalid release_outcome")
+        authority_context = value.get("authority_context")
+        if status == "authority_pending":
+            if (
+                value.get("authority_mode") != "state_recheck"
+                or authority_context not in _AUTHORITY_CONTEXTS
+            ):
+                raise ValueError("invalid authority quarantine")
+        elif "authority_mode" in value or authority_context is not None:
+            raise ValueError("authority quarantine fields require authority_pending")
+        if (
+            status == "release_pending"
+            or status == "authority_pending" and authority_context == "release_pending"
+        ) and release_outcome is None:
+            raise ValueError("missing release_outcome")
         for field in ("retry_after", "created_at"):
             if not isinstance(value.get(field), (int, float)) or not math.isfinite(value[field]):
                 raise ValueError(f"invalid {field}")
@@ -209,6 +237,8 @@ class DecisionRecoveryStore:
                 "X-Rabbit-Snapshot-SHA256": identity.snapshot_sha256,
             })
         if status in {"running", "commit_pending"} or (
+            status == "authority_pending" and authority_context == "running"
+        ) or (
             status == "needs_attention" and "plan_delta" in value
         ):
             snapshot_json = value.get("snapshot_json")

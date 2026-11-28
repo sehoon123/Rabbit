@@ -76,6 +76,72 @@ def _error_code(response) -> str | None:
     return detail.get("code") if isinstance(detail, dict) and isinstance(detail.get("code"), str) else None
 
 
+_TERMINAL_DECISION_STATES = {
+    "succeeded", "failed", "rejected", "cancelled", "expired", "uncertain",
+}
+_FAILURE_RELEASE_OUTCOMES = {
+    "invalid_plan", "heartbeat_failed", "provider_failed", "parse_failed",
+    "runtime_exception", "snapshot_rejected", "executor_submit_failed",
+}
+
+
+def _release_result(record: dict, *, terminal: bool, account_failure: bool = False) -> str:
+    outcome = record["release_outcome"]
+    if account_failure:
+        return "failed"
+    if outcome == "stale_plan":
+        return "continue" if terminal else "release_pending"
+    if outcome == "cancelled":
+        return "cancelled"
+    if outcome == "unhealthy":
+        return "unhealthy"
+    if outcome == "rejected":
+        return "rejected"
+    return "continue" if terminal else "release_pending"
+
+
+def _authority_pending(
+    client: CairnClient,
+    store: DecisionRecoveryStore,
+    record: dict,
+    identity: DecisionIdentity,
+) -> str:
+    """Recheck exact state only; never replay a command or worker process."""
+    state_result = client.get_decision_state(record["project_id"], identity)
+    attempts = record.get("authority_attempts", 0) + 1
+    state = state_result.data if state_result.ok else None
+    terminal = bool(
+        state is not None
+        and state.status in _TERMINAL_DECISION_STATES
+        and not state.current
+    )
+    if terminal:
+        record.update(
+            status="done",
+            authority_attempts=attempts,
+            reason=f"authority_terminal:{state.status}",
+            retry_after=0,
+        )
+        record.pop("authority_mode", None)
+        record.pop("authority_context", None)
+    else:
+        record.update(
+            status="authority_pending",
+            authority_mode="state_recheck",
+            authority_attempts=attempts,
+            reason=(
+                f"authority_nonterminal:{state.status}:{str(state.current).lower()}"
+                if state is not None
+                else f"authority_state_unresolved:{state_result.status_code}"
+            ),
+            retry_after=time.time() + min(60, 2 ** min(attempts, 6)),
+        )
+    store.save(record)
+    return _release_result(record, terminal=True) if terminal and record.get("release_outcome") else (
+        "continue" if terminal else "authority_pending"
+    )
+
+
 def _release_pending(
     client: CairnClient,
     store: DecisionRecoveryStore,
@@ -85,10 +151,20 @@ def _release_pending(
 ) -> str:
     # A definitive apply conflict will never replay its body; release recovery
     # retains only the exact Decision identity and stable release key.
+    existing_outcome = record.get("release_outcome")
+    if existing_outcome is not None and existing_outcome != outcome:
+        record.update(status="needs_attention", reason="release_outcome_changed", retry_after=0)
+        store.save(record)
+        return "needs_attention"
+    account_failure = outcome in _FAILURE_RELEASE_OUTCOMES and not record.get(
+        "failure_accounted", False,
+    )
     record.pop("plan_delta", None)
     record.update(
         status="release_pending",
-        reason=outcome,
+        release_outcome=outcome,
+        failure_accounted=record.get("failure_accounted", False) or account_failure,
+        reason="release_requested",
         release_attempts=record.get("release_attempts", 0) + 1,
         retry_after=0,
     )
@@ -97,49 +173,54 @@ def _release_pending(
         record["project_id"], record["worker"], identity, record["release_key"],
     )
     if response.ok:
-        record.update(status="done", reason=f"released:{outcome}", retry_after=0)
+        record.update(status="done", reason="release_confirmed", retry_after=0)
     elif response.status_code == 409 and not response.uncertain:
         state_result = client.get_decision_state(record["project_id"], identity)
         state = state_result.data if state_result.ok else None
-        if state is not None and state.status not in {"claimed", "running"}:
+        if (
+            state is not None
+            and state.status in _TERMINAL_DECISION_STATES
+            and not state.current
+        ):
             record.update(
                 status="done",
-                reason=f"authority_terminal:{state.status}:{outcome}",
+                reason=f"authority_terminal:{state.status}",
                 retry_after=0,
             )
         else:
-            attempts = record["release_attempts"]
+            attempts = record.get("authority_attempts", 0) + 1
+            quarantine = attempts >= 3
             record.update(
-                status="release_pending" if attempts < 3 else "needs_attention",
+                status="authority_pending" if quarantine else "release_pending",
+                authority_attempts=attempts,
                 reason=(
-                    f"release_conflict_nonterminal:{state.status}:{outcome}"
+                    f"authority_nonterminal:{state.status}:{str(state.current).lower()}"
                     if state is not None
-                    else f"release_conflict_state_unresolved:{state_result.status_code}:{outcome}"
+                    else f"authority_state_unresolved:{state_result.status_code}"
                 ),
-                retry_after=time.time() + min(60, 2 ** min(attempts, 5)) if attempts < 3 else 0,
+                retry_after=time.time() + min(60, 2 ** min(attempts, 6)),
             )
+            if quarantine:
+                record.update(
+                    authority_mode="state_recheck",
+                    authority_context="release_pending",
+                )
     elif response.status_code == 0 or response.uncertain or response.status_code >= 500:
         record.update(
             status="release_pending",
-            reason=f"release_uncertain:{outcome}",
+            reason=f"release_uncertain:{response.status_code}",
             retry_after=time.time() + min(60, 2 ** min(record["release_attempts"], 5)),
         )
     else:
         record.update(
             status="needs_attention",
-            reason=f"release_rejected:{response.status_code}:{outcome}",
+            reason=f"release_rejected:{response.status_code}",
             retry_after=0,
         )
     store.save(record)
-    if "cancelled" in outcome:
-        return "cancelled"
-    if "unhealthy" in outcome:
-        return "unhealthy"
-    if "rejected" in outcome:
-        return "rejected"
-    if "stale_plan" in outcome:
-        return "continue"
-    return "failed"
+    return _release_result(
+        record, terminal=record["status"] == "done", account_failure=account_failure,
+    )
 
 
 def _apply_pending(
@@ -207,8 +288,10 @@ def run_decision_receipt_recovery(
         return _apply_pending(client, store, record, identity)
     if record["status"] == "release_pending":
         return _release_pending(
-            client, store, record, identity, record.get("reason", "recovery"),
+            client, store, record, identity, record["release_outcome"],
         )
+    if record["status"] == "authority_pending":
+        return _authority_pending(client, store, record, identity)
     return "needs_attention"
 
 
@@ -235,7 +318,7 @@ def run_decide_task(
         return "needs_attention"
     if record["status"] == "release_pending":
         return _release_pending(
-            client, recovery_store, record, identity, record.get("reason", "recovery"),
+            client, recovery_store, record, identity, record["release_outcome"],
         )
 
     lease = HeartbeatLease.for_decision(
@@ -348,12 +431,12 @@ def run_decide_task(
             recovery_store.save(record)
             return "needs_attention"
         if record.get("status") == "release_pending":
-            record.update(reason="release_exception", retry_after=time.time() + 2)
+            record.update(reason=f"release_exception:{type(exc).__name__}", retry_after=time.time() + 2)
             recovery_store.save(record)
             return "release_pending"
+        record["reason"] = f"runtime_exception:{type(exc).__name__}"
         return _release_pending(
-            client, recovery_store, record, identity,
-            f"runtime_exception:{type(exc).__name__}",
+            client, recovery_store, record, identity, "runtime_exception",
         )
     finally:
         if lease_started:

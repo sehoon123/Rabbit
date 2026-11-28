@@ -200,7 +200,17 @@ def test_unreaped_local_decide_future_blocks_new_execute() -> None:
     assert loop._try_dispatch_project(_summary(step_count=1, unclaimed_step_count=1)) is False
 
 
-def test_inactive_project_decision_receipt_recovery_is_admitted_without_worker() -> None:
+@pytest.mark.parametrize(
+    ("recovery_status", "project_status"),
+    [
+        ("commit_pending", "completed"),
+        ("authority_pending", "active"),
+        ("authority_pending", "completed"),
+    ],
+)
+def test_project_decision_receipt_or_authority_recovery_is_admitted_without_worker(
+    recovery_status, project_status,
+) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
     loop.futures = {}
@@ -208,8 +218,12 @@ def test_inactive_project_decision_receipt_recovery_is_admitted_without_worker()
     identity = make_decision_identity()
     worker = loop.config.workers[0]
     record = {
-        "status": "commit_pending", "release_key": "release-key",
-        "worker": worker.name, "worker_identity": worker_identity(worker),
+        "status": recovery_status, "release_key": "release-key",
+        "worker": worker.name,
+        "worker_identity": (
+            "removed-worker" if recovery_status == "authority_pending"
+            else worker_identity(worker)
+        ),
     }
     loop.decision_recovery = type(
         "Store", (), {
@@ -226,7 +240,7 @@ def test_inactive_project_decision_receipt_recovery_is_admitted_without_worker()
     )()
     loop.client = object()
 
-    assert loop._try_dispatch_decision_receipt(_summary(status="completed")) is True
+    assert loop._try_dispatch_decision_receipt(_summary(status=project_status)) is True
     assert submitted[0][0].__name__ == "run_decision_receipt_recovery"
     assert next(iter(loop.futures.values())).worker_name == worker.name
 

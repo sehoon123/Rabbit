@@ -177,6 +177,34 @@ def validate_decision_project_response(
     return project, identity
 
 
+def validate_decision_state_response(
+    data: Any,
+    *,
+    project_id: str,
+    identity: DecisionIdentity,
+    owner_actor: str = "service:dispatcher",
+) -> DecisionState:
+    fields = {
+        "project_id", "execution_id", "owner_actor", "project_epoch", "generation",
+        "status", "reason", "lease_expires_at", "current", "project_status",
+    }
+    if not isinstance(data, dict) or set(data) != fields:
+        raise ValueError("Decision state has malformed fields")
+    state = DecisionState.model_validate(data, strict=True)
+    if (
+        state.project_id != project_id
+        or state.execution_id != identity.execution_id
+        or state.owner_actor != owner_actor
+        or state.project_epoch != identity.project_epoch
+        or state.generation != identity.generation
+        or (state.status not in {"claimed", "running"} and state.current)
+    ):
+        raise ValueError("Decision state does not match request")
+    if state.lease_expires_at is not None:
+        _parse_canonical_timestamp(state.lease_expires_at)
+    return state
+
+
 def validate_plan_commit_response(
     data: Any,
     headers: Mapping[str, str],
@@ -421,17 +449,9 @@ class CairnClient:
         result = self._response_json(response)
         if result.ok:
             try:
-                state = DecisionState.model_validate(result.data, strict=True)
-                if (
-                    state.project_id != project_id
-                    or state.execution_id != identity.execution_id
-                    or state.project_epoch != identity.project_epoch
-                    or state.generation != identity.generation
-                ):
-                    raise ValueError("Decision state does not match request")
-                if state.lease_expires_at is not None:
-                    _parse_canonical_timestamp(state.lease_expires_at)
-                result.data = state
+                result.data = validate_decision_state_response(
+                    result.data, project_id=project_id, identity=identity,
+                )
             except ValueError:
                 result.uncertain = True
         return result

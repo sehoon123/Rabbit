@@ -20,7 +20,8 @@ from cairn.dispatcher.config import DispatchConfig
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
     ApiResult, DecisionClaim, DecisionIdentity, ExecuteIdentity,
-    validate_decision_project_response, validate_plan_commit_response,
+    validate_decision_project_response, validate_decision_state_response,
+    validate_plan_commit_response,
 )
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
@@ -196,7 +197,12 @@ class InProcessClient:
         data = response.json() if response.headers.get("content-type", "").startswith("application/json") else None
         result = ApiResult(response.status_code, data, response.text, response.headers.copy())
         if result.ok:
-            result.data = DecisionState.model_validate(result.data, strict=True)
+            try:
+                result.data = validate_decision_state_response(
+                    result.data, project_id=project_id, identity=identity,
+                )
+            except ValueError:
+                result.uncertain = True
         return result
 
     def heartbeat_decision(
@@ -1499,6 +1505,7 @@ def test_release_pending_crash_listing_expiry_recovery_allows_new_decision(
     record = store.new_record(project.project, worker, "initial", worker_identity(worker))
     record.update(
         status="release_pending",
+        release_outcome="runtime_exception",
         reason="crash_before_release",
         execution_id=identity.execution_id,
         project_epoch=identity.project_epoch,

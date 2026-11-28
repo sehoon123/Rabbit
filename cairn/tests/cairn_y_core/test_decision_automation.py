@@ -157,6 +157,47 @@ def test_exact_decision_state_atomically_materializes_elapsed_lease(client) -> N
     assert events == 1
 
 
+def test_exact_decision_state_uses_one_clock_sample_at_lease_boundary(
+    client, monkeypatch,
+) -> None:
+    project_id = _create_project(client, title="state one clock")
+    claim = _claim(client, project_id, key="state-one-clock-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    lease = "2030-01-01T00:00:01Z"
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = ? WHERE execution_id = ?",
+            (lease, execution_id),
+        )
+
+    clock_values = iter(["2030-01-01T00:00:00Z", "2030-01-01T00:00:02Z"])
+    clock_calls = 0
+    expiry_samples = []
+
+    def clock():
+        nonlocal clock_calls
+        clock_calls += 1
+        return next(clock_values)
+
+    def observe_expiry(conn, project_id=None, *, execution_id=None, now=None):
+        expiry_samples.append(now)
+        return 0
+
+    monkeypatch.setattr(automation, "utcnow", clock)
+    monkeypatch.setattr(automation, "expire_decision_executions", observe_expiry)
+
+    state = client.get(
+        f"/projects/{project_id}/decisions/{execution_id}/state",
+        headers=_identity_headers(claim),
+    )
+
+    assert state.status_code == 200, state.text
+    assert state.json()["status"] == "claimed"
+    assert state.json()["current"] is True
+    assert clock_calls == 1
+    assert expiry_samples == ["2030-01-01T00:00:00Z"]
+
+
 def test_claim_persists_exact_non_ascii_snapshot_hash_identity_and_claim_event(client) -> None:
     project_id = _create_project(client)
     claim = _claim(client, project_id)

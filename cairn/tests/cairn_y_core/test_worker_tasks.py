@@ -436,7 +436,9 @@ def test_release_conflict_retires_only_matching_terminal_authority(tmp_path) -> 
     project = make_project()
     client = FakeClient(project)
     _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
-    record.update(status="release_pending", reason="parse_failed")
+    record.update(
+        status="release_pending", release_outcome="parse_failed", reason="parse_failed",
+    )
     store.save(record)
     client.release_decision = lambda *_args, **_kwargs: ApiResult(409, text="stale")  # type: ignore[method-assign]
     client.get_decision_state = lambda *_args, **_kwargs: ApiResult(  # type: ignore[attr-defined]
@@ -462,18 +464,23 @@ def test_release_conflict_retires_only_matching_terminal_authority(tmp_path) -> 
     assert outcome == "failed"
     saved = store.load(project.project.id)
     assert saved["status"] == "done"
-    assert saved["reason"] == "authority_terminal:expired:parse_failed"
+    assert saved["reason"] == "authority_terminal:expired"
 
 
-@pytest.mark.parametrize("state_status", ["running", None])
+@pytest.mark.parametrize(
+    ("state_status", "state_current"),
+    [("running", False), ("expired", True), (None, False)],
+)
 def test_release_conflict_preserves_unresolved_or_nonterminal_evidence(
-    tmp_path, state_status,
+    tmp_path, state_status, state_current,
 ) -> None:
     config = make_config()
     project = make_project()
     client = FakeClient(project)
     _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
-    record.update(status="release_pending", reason="parse_failed")
+    record.update(
+        status="release_pending", release_outcome="parse_failed", reason="parse_failed",
+    )
     store.save(record)
     client.release_decision = lambda *_args, **_kwargs: ApiResult(409, text="conflict")  # type: ignore[method-assign]
     state = None if state_status is None else DecisionState(
@@ -485,7 +492,7 @@ def test_release_conflict_preserves_unresolved_or_nonterminal_evidence(
         status=state_status,
         reason=None,
         lease_expires_at=identity.lease_expires_at,
-        current=False,
+        current=state_current,
         project_status="active",
     )
     client.get_decision_state = lambda *_args, **_kwargs: (  # type: ignore[attr-defined]
@@ -497,7 +504,7 @@ def test_release_conflict_preserves_unresolved_or_nonterminal_evidence(
     saved = store.load(project.project.id)
     assert saved["status"] == "release_pending"
     assert saved["retry_after"] > 0
-    assert saved["reason"].startswith("release_conflict_")
+    assert saved["reason"].startswith("authority_")
 
 
 @pytest.mark.parametrize(
@@ -555,6 +562,150 @@ def test_receipt_replay_release_outcome_controls_decide_backoff(
     assert len(client.released_decisions) == 1
     assert (key in loop.worker_failed_until) is backs_off
     assert [item["outcome"] for item in loop.task_history] == (["failed"] if backs_off else [])
+
+
+def test_invalid_plan_release_retries_account_failure_once(tmp_path) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    delta = decide.normalize_plan_delta("noop", None, identity)
+    record.update(
+        status="commit_pending",
+        plan_delta=delta.model_dump(mode="json", by_alias=True),
+    )
+    store.save(record)
+    client.apply_plan = lambda *_args, **_kwargs: ApiResult(  # type: ignore[method-assign]
+        409, {"detail": {"code": "INVALID_PLAN_DELTA"}},
+    )
+    releases = iter([
+        ApiResult(503, text="unavailable"),
+        ApiResult(0, text="response lost"),
+        ApiResult(200, {}),
+    ])
+    client.release_decision = lambda *_args, **_kwargs: next(releases)  # type: ignore[method-assign]
+
+    outcomes = []
+    for _ in range(3):
+        saved = store.load(project.project.id)
+        saved["retry_after"] = 0
+        store.save(saved)
+        outcomes.append(decide.run_decision_receipt_recovery(client, store, saved))
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
+    loop.worker_failure_counts = {}
+    loop.task_history = deque(maxlen=10)
+    loop._log_state = {}
+    for outcome in outcomes:
+        future: Future[str] = Future()
+        future.set_result(outcome)
+        loop.futures = {future: RunningTask(
+            project.project.id, "decision_receipt", config.workers[0].name, None,
+            execution_identity=identity, release_key=record["release_key"],
+        )}
+        loop._reap_futures()
+
+    assert outcomes == ["failed", "release_pending", "continue"]
+    key = (project.project.id, "decide", config.workers[0].name)
+    assert loop.worker_failure_counts[key] == 1
+    assert [item["outcome"] for item in loop.task_history] == ["failed"]
+    saved = store.load(project.project.id)
+    assert saved["status"] == "done"
+    assert saved["release_outcome"] == "invalid_plan"
+    assert saved["failure_accounted"] is True
+    assert saved["reason"] == "release_confirmed"
+
+
+def test_stale_plan_continues_only_after_release_confirmation(tmp_path) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    delta = decide.normalize_plan_delta("noop", None, identity)
+    record.update(
+        status="commit_pending",
+        plan_delta=delta.model_dump(mode="json", by_alias=True),
+    )
+    store.save(record)
+    client.apply_plan = lambda *_args, **_kwargs: ApiResult(  # type: ignore[method-assign]
+        409, {"detail": {"code": "STALE_DECISION_FENCE"}},
+    )
+    releases = iter([ApiResult(503), ApiResult(200, {})])
+    client.release_decision = lambda *_args, **_kwargs: next(releases)  # type: ignore[method-assign]
+
+    first = decide.run_decision_receipt_recovery(client, store, store.load(project.project.id))
+    saved = store.load(project.project.id)
+    saved["retry_after"] = 0
+    store.save(saved)
+    second = decide.run_decision_receipt_recovery(client, store, saved)
+
+    assert [first, second] == ["release_pending", "continue"]
+    assert store.load(project.project.id)["failure_accounted"] is False
+
+
+def test_release_conflict_enters_authority_only_rechecks_until_terminal(tmp_path) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    record.update(
+        status="release_pending", release_outcome="parse_failed", reason="parse_failed",
+    )
+    store.save(record)
+    release_calls = 0
+
+    def conflict(*_args, **_kwargs):
+        nonlocal release_calls
+        release_calls += 1
+        return ApiResult(409, text="conflict")
+
+    states = iter([
+        ApiResult(503),
+        ApiResult(200, DecisionState(
+            project_id=project.project.id, execution_id=identity.execution_id,
+            owner_actor="service:dispatcher", project_epoch=identity.project_epoch,
+            generation=identity.generation, status="running", reason=None,
+            lease_expires_at=identity.lease_expires_at, current=True, project_status="active",
+        )),
+        ApiResult(503),
+        ApiResult(503),
+        ApiResult(200, DecisionState(
+            project_id=project.project.id, execution_id=identity.execution_id,
+            owner_actor="service:dispatcher", project_epoch=identity.project_epoch,
+            generation=identity.generation, status="expired", reason="lease_expired",
+            lease_expires_at=identity.lease_expires_at, current=False, project_status="active",
+        )),
+    ])
+    client.release_decision = conflict  # type: ignore[method-assign]
+    client.get_decision_state = lambda *_args, **_kwargs: next(states)  # type: ignore[method-assign]
+
+    for _ in range(3):
+        saved = store.load(project.project.id)
+        saved["retry_after"] = 0
+        store.save(saved)
+        decide.run_decision_receipt_recovery(client, store, saved)
+    quarantined = store.load(project.project.id)
+    assert quarantined["status"] == "authority_pending"
+    assert quarantined["authority_mode"] == "state_recheck"
+    assert quarantined["authority_context"] == "release_pending"
+    assert release_calls == 3
+
+    quarantined["retry_after"] = 0
+    store.save(quarantined)
+    assert decide.run_decision_receipt_recovery(client, store, quarantined) == "authority_pending"
+    still_quarantined = store.load(project.project.id)
+    assert still_quarantined["status"] == "authority_pending"
+    assert still_quarantined["retry_after"] > 0
+    assert release_calls == 3
+
+    still_quarantined["retry_after"] = 0
+    store.save(still_quarantined)
+    assert decide.run_decision_receipt_recovery(client, store, still_quarantined) == "continue"
+    assert store.load(project.project.id)["status"] == "done"
+    assert release_calls == 3
 
 
 def test_decide_success_checkpoint_ambiguity_preserves_plan_and_never_releases(

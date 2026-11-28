@@ -8,7 +8,7 @@ R0 branch: `dot/r0-v02` at `3a8cd27`
 
 Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
 
-Current automation priority: re-review S1/PR-03 Unit C after its second GPT-6.2 findings were fixed. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
+Current automation status: S1/PR-03 Unit C final convergence findings are fixed and locally verified; no additional review or acceptance loop is claimed. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -29,7 +29,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | Automation / S0 | `implemented; WIP; review_findings_fixed` | caller-first architecture와 test-only offline scripted accepted/rejected oracle sample | final review pending; performance gain을 주장하지 않음 |
 | R0 / PR-01 | `complete` | source pin, 환경·lock hash, B0/B1/B2 baseline, frontend build, synthetic Finding projection fixture | Windows와 live gate는 R2/R3/R5에서 수행 |
 | R1 / PR-02 | `in_progress` | versioned additive migration, schema checksum, explicit migration, legacy 격리, receipts/events/artifacts storage, RFC 8785 hash, Project 생성 receipt, Hint K/event/receipt, bounded Project status receipt/CAS | 나머지 operator mutation receipt/revision, Artifact API |
-| R1 / PR-03 | `in_progress; Unit A review_findings_fixed; prerequisite_accepted; Unit B accepted_with_notes; Unit C review_findings_fixed` | internal-host Decision claim/snapshot/state/heartbeat/release/apply, deterministic immutable RFC 8785 ProjectDetail bytes/hash, receipt/event replay validation, completion revocation, execution identity fence, retained planning-writer P/E와 accepted relevant-event summary policy, atomic bounded PlanDelta, strict Dispatcher response validation과 receipt-first recovery | Unit A final acceptance; Unit C exact-model re-review; trusted Decision cleanup supervision |
+| R1 / PR-03 | `in_progress; Unit A review_findings_fixed; prerequisite_accepted; Unit B accepted_with_notes; Unit C review_findings_fixed_local_verified` | internal-host Decision claim/snapshot/state/heartbeat/release/apply, deterministic immutable RFC 8785 ProjectDetail bytes/hash, receipt/event replay validation, completion revocation, execution identity fence, retained planning-writer P/E와 accepted relevant-event summary policy, atomic bounded PlanDelta, strict Dispatcher response validation과 receipt-first/authority-only recovery | Unit A final acceptance; trusted Decision cleanup supervision |
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
 | R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; receipt-backed stop/resume project-epoch CAS; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 worker-independent event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
 | R2 / PR-06 | `in_progress` | POSIX LocalProcess의 communicate 단일 signalling/reap owner, 비동기 cancel/kill request, clean EOF 관측, bounded TERM→KILL, container exec/stream 보수적 관측; Execute control outcome의 `runtime_terminal` 제출 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, `cleanup_confirmed` producer |
@@ -56,11 +56,11 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 
 ### S1/PR-03 Unit C Dispatcher recovery
 
-- response/authority: immutable execution/epoch/generation/input K/P/E/snapshot fence validation is separate from the mutable lease. Claim, snapshot, heartbeat/release and PlanCommit responses are strictly bound to their request, canonical integers/timestamps, expected display and exact created client-key maps. Heartbeat requires the requested active worker display; release requires an active Project with no Decision display. Exact Decision state atomically materializes elapsed expiry before reporting terminal/current authority; restart recovery immediately extends still-current authority and bounds noncurrent/state-failure retries before preserving evidence in quarantine.
-- recovery/order: journaled apply/release receipt recovery runs first and can run for inactive/completed/stopped Projects without a model, container or worker process. A release 409 retires the exact journal only when exact state proves its matching execution terminal; current/nonterminal or failed state reads retain pending/attention evidence. Existing Execute continuation with accepted identity precedes fresh Decision. Unproven `claim_pending` replay and new unclaimed Execute both wait behind Server display and unreaped local Decide barriers; unexpected identity-bearing `claim_pending` is quarantined.
-- failure safety: bounded apply codes distinguish stale fence, invalid PlanDelta, idempotency conflict, invalid receipt and unresolved authority. Unresolved/malformed outcomes preserve exact PlanDelta/key in `needs_attention`; load also requires PlanDelta basis to equal the stored K/P/E/snapshot and preserves mismatched source bytes untouched. Stale or proven-invalid plans take exact release. Receipt-discovered invalid plans use the journal worker's ordinary Decide failure history/cooldown, while stale plans continue without backoff or a second model-success metric. Pre-commit runtime/submit exceptions durably enter exact release recovery, while post-commit ambiguity never releases.
+- response/authority: immutable execution/epoch/generation/input K/P/E/snapshot fence validation is separate from the mutable lease. Claim, snapshot, heartbeat/release, exact state and PlanCommit responses are strictly bound to their request with canonical types, owner identity, expected display and exact created client-key maps. Terminal state is retirement proof only with `current=false`. Exact Decision state samples one transaction clock value for both elapsed-expiry materialization and current comparison.
+- recovery/order: journaled apply/release receipt recovery and authority-only rechecks run first for active/inactive/completed/stopped Projects without a model or container process. After bounded nonterminal/noncurrent or failed exact-state reads, `authority_pending` prohibits claim/apply/release replay and worker execution but rechecks exact state indefinitely at a capped interval; matching terminal/noncurrent proof retires it. Generic corrupt/worker-drift `needs_attention` remains non-rechecked. Existing Execute continuation with accepted identity precedes fresh Decision, while unproven claims wait behind both Decision barriers.
+- failure safety: bounded apply codes distinguish stale fence, invalid PlanDelta, idempotency conflict, invalid receipt and unresolved authority. Unresolved/malformed outcomes preserve exact PlanDelta/key. Strict `release_outcome` is separate from bounded diagnostic `reason`; `failure_accounted` makes one invalid plan enter ordinary Decide backoff exactly once across uncertain release retries, while stale plans return `continue` only after terminal release confirmation and never enter failure backoff. Pre-commit runtime/submit exceptions durably enter exact release recovery, while post-commit ambiguity never releases.
 - lifecycle gate: Decision success, release and expiry still do not set `cleanup_confirmed`. Stop/resume with a terminal Decision remains blocked until a trusted supervisor/operator can prove cleanup; this unit adds no workaround, cleanup producer, DDL, checksum, migration, live Fact, SDK, context/resource or security change.
-- verification: network-denied focused protocol/recovery/task/scheduler/mock/automation/planning `190 passed`, `0 failed`, `0 skipped`; network-denied full `654 passed` plus the preserved parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile and `git diff --check` pass. The second GPT-6.2 findings are fixed and exact-model re-review is `pending`.
+- verification: final-convergence network-denied focused protocol/recovery/task/scheduler/mock/automation/planning `202 passed`, `0 failed`, `0 skipped`; network-denied full `666 passed` plus the preserved parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile and `git diff --check` pass. Final review findings are fixed and locally verified; no further review or acceptance claim is made.
 
 ### S1/PR-03 planning revision / relevant-event prerequisite
 
@@ -133,16 +133,14 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 다음 작업 순서
 
-1. Unit C에서 Dispatcher를 automated Decision claim, stored snapshot, one atomic PlanDelta apply와 durable same-key recovery로 전환한다. `decision_event_pending`을 사용하고 terminal limitation은 backoff한다. Unit A final accepted release는 별도 pending이다.
-2. Review acceptance 뒤 Unit C에서만 Dispatcher를 stored snapshot/atomic apply path로 전환한다. 현재 CLI/full graph를 유지하고 raw E inequality를 eligibility로 사용하지 않으며 terminal limitation은 backoff한다.
-3. Unit C 전환 전에는 기존 Dispatcher를 변경하지 않는다.
-4. S2에서 SDK보다 먼저 controlled managed-CLI live Fact와 terminal Fact reference-or-create invariant를 구현한다. 이후 resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
-5. bounded Project status receipt/CAS review, trusted reconciliation, reuse-safe supervisor와 automatic reclaim은 WIP/blocker 상태를 유지한다. Cleanup만으로 `reconciliation_required`를 지우거나 `cleanup_confirmed` producer를 추가하지 않는다.
+1. Unit A final acceptance는 별도 pending으로 유지한다; Unit C에는 추가 review/acceptance loop를 기록하지 않는다.
+2. S2에서 SDK보다 먼저 controlled managed-CLI live Fact와 terminal Fact reference-or-create invariant를 구현한다. 이후 resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
+3. bounded Project status receipt/CAS review, trusted reconciliation, reuse-safe supervisor와 automatic reclaim은 WIP/blocker 상태를 유지한다. Cleanup만으로 `reconciliation_required`를 지우거나 `cleanup_confirmed` producer를 추가하지 않는다.
 
 ## 최근 검증
 
-- S1/PR-03 Unit C second finding-fix focused protocol/recovery/task/scheduler/mock/automation/planning, network denied: `190 passed`, `0 failed`, `0 skipped`
-- S1/PR-03 Unit C second finding-fix network-denied full: `654 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
+- S1/PR-03 Unit C final-convergence focused protocol/recovery/task/scheduler/mock/automation/planning, network denied: `202 passed`, `0 failed`, `0 skipped`
+- S1/PR-03 Unit C final-convergence network-denied full: `666 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
 - S1/PR-03 Unit C changed Python compile과 `git diff --check`: pass
 - S1/PR-03 Unit B post-fix decision automation: `64 passed`, `0 failed`, `0 skipped`
 - S1/PR-03 Unit B post-fix decision/planning/server/status/mock/migration focused, network denied: `172 passed`, `0 failed`, `0 skipped`
@@ -178,7 +176,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 ## 실행하지 않은 검증
 
 - `not_run`: S1/PR-03 Unit A 마지막 historical status/release-lease binding 보정 뒤 final acceptance review; findings fixed 상태는 accepted release가 아님
-- `not_run`: Unit C GPT-6.2 finding fixes 뒤 exact-model re-review; 구현과 로컬 검증은 완료됐지만 accepted release를 주장하지 않음
+- `not_run`: Unit C의 별도 live/provider/target acceptance; final convergence findings는 로컬 검증했지만 accepted release나 추가 review loop를 주장하지 않음
 - `not_run`: Unit A actual provider/network/target, live Fact, SDK, cleanup/migration 변경과 performance comparison; 성능 향상을 주장하지 않음
 - `not_run`: automation architecture/S0 final acceptance review; findings는 수정·로컬 검증했지만 accepted release를 주장하지 않음
 - `not_run`: S0의 실제 model/provider/network/target 실행, CTF solve-rate, 반복 분포, production latency/performance 비교; mock 두 sample로 성능 향상을 주장하지 않음

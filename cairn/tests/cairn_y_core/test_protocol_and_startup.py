@@ -9,6 +9,7 @@ import pytest
 from cairn.cli import main
 from cairn.dispatcher.protocol.client import (
     CairnClient, DecisionClaim, DecisionIdentity, ExecuteIdentity,
+    validate_decision_state_response,
 )
 from cairn.dispatcher.scheduler.loop import resolve_runtime_root
 from cairn.dispatcher.runtime.startup_healthcheck import (    StartupHealthcheckResult,
@@ -425,6 +426,37 @@ def test_decision_identity_is_strict_and_claim_retries_same_key() -> None:
     assert len(session.calls) == 2
     assert all(call[2]["headers"]["Idempotency-Key"] == "stable-claim" for call in session.calls)
     assert all(call[2]["json"] == {"worker": "planner", "trigger": "initial"} for call in session.calls)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"execution_id": "00000000-0000-4000-8000-000000000099"},
+        {"owner_actor": "service:other"},
+        {"status": "expired", "current": True},
+        {"generation": True},
+        {"extra": "not canonical"},
+    ],
+)
+def test_decision_state_validator_binds_identity_and_terminal_current(change) -> None:
+    identity = DecisionIdentity.from_headers(_decision_headers())
+    state = {
+        "project_id": "proj_001",
+        "execution_id": identity.execution_id,
+        "owner_actor": "service:dispatcher",
+        "project_epoch": identity.project_epoch,
+        "generation": identity.generation,
+        "status": "running",
+        "reason": None,
+        "lease_expires_at": identity.lease_expires_at,
+        "current": True,
+        "project_status": "active",
+    } | change
+
+    with pytest.raises(ValueError):
+        validate_decision_state_response(
+            state, project_id="proj_001", identity=identity,
+        )
 
 
 def test_decision_snapshot_returns_only_exact_validated_bytes() -> None:

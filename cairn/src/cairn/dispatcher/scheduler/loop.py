@@ -309,7 +309,9 @@ class DispatcherLoop:
         record = store.for_project(summary)
         if (
             record is None
-            or record.get("status") not in {"commit_pending", "release_pending"}
+            or record.get("status") not in {
+                "commit_pending", "release_pending", "authority_pending",
+            }
             or not store.eligible(record)
             or self._project_has_running_decide(summary.id)
         ):
@@ -318,7 +320,7 @@ class DispatcherLoop:
             (worker for worker in self.config.workers if worker.name == record.get("worker")),
             None,
         )
-        if (
+        if record["status"] != "authority_pending" and (
             configured_worker is None
             or worker_identity(configured_worker) != record.get("worker_identity")
         ):
@@ -418,12 +420,14 @@ class DispatcherLoop:
 
         pending_decision = decision_record and decision_record.get("status") in {
             "claim_pending", "snapshot_pending", "running",
-            "commit_pending", "release_pending",
+            "commit_pending", "release_pending", "authority_pending",
         }
         if pending_decision:
             if self._project_has_running_decide(project.project.id):
                 return False
-            if decision_record.get("status") in {"commit_pending", "release_pending"}:
+            if decision_record.get("status") in {
+                "commit_pending", "release_pending", "authority_pending",
+            }:
                 return False  # The scheduler-wide receipt pass owns these states.
             if decision_store.eligible(decision_record):
                 return self._dispatch_decision(
@@ -595,16 +599,22 @@ class DispatcherLoop:
             state_result = self.client.get_decision_state(project.project.id, identity)
             if not state_result.ok:
                 attempts = record.get("authority_attempts", 0) + 1
+                quarantine = attempts >= 3
+                context = record["status"]
                 record.update(
-                    status=record["status"] if attempts < 3 else "needs_attention",
+                    status="authority_pending" if quarantine else context,
                     authority_attempts=attempts,
                     reason=f"authority_state_unresolved:{state_result.status_code}",
-                    retry_after=time.time() + 2 if attempts < 3 else 0,
+                    retry_after=time.time() + min(60, 2 ** min(attempts, 6)),
                 )
+                if quarantine:
+                    record.update(
+                        authority_mode="state_recheck", authority_context=context,
+                    )
                 store.save(record)
                 return False
             state = state_result.data
-            if state.status not in {"claimed", "running"}:
+            if state.status not in {"claimed", "running"} and not state.current:
                 record.update(
                     status="done",
                     reason=f"authority_terminal:{state.status}",
@@ -612,14 +622,20 @@ class DispatcherLoop:
                 )
                 store.save(record)
                 return False
-            if not state.current:
+            if not state.current or state.status not in {"claimed", "running"}:
                 attempts = record.get("authority_attempts", 0) + 1
+                quarantine = attempts >= 3
+                context = record["status"]
                 record.update(
-                    status=record["status"] if attempts < 3 else "needs_attention",
+                    status="authority_pending" if quarantine else context,
                     authority_attempts=attempts,
-                    reason="authority_not_current",
-                    retry_after=time.time() + 2 if attempts < 3 else 0,
+                    reason=f"authority_nonterminal:{state.status}:{str(state.current).lower()}",
+                    retry_after=time.time() + min(60, 2 ** min(attempts, 6)),
                 )
+                if quarantine:
+                    record.update(
+                        authority_mode="state_recheck", authority_context=context,
+                    )
                 store.save(record)
                 return False
             record.pop("authority_attempts", None)
@@ -663,6 +679,7 @@ class DispatcherLoop:
                 else:
                     record.update(
                         status="release_pending",
+                        release_outcome="snapshot_rejected",
                         reason=f"snapshot_rejected:{exc.status_code}",
                         retry_after=0,
                     )
@@ -715,6 +732,7 @@ class DispatcherLoop:
             else:
                 record.update(
                     status="release_pending",
+                    release_outcome="executor_submit_failed",
                     reason="executor_submit_failed",
                     retry_after=0,
                 )
