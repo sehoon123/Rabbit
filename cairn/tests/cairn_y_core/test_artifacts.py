@@ -926,6 +926,42 @@ def test_client_artifact_exact_status_event_sequence_and_local_size_bound(
     assert calls == 0
 
 
+def test_client_one_attempt_timeout_and_verified_metadata_content_read(monkeypatch) -> None:
+    metadata = _artifact_metadata()
+    protocol = CairnClient("http://test")
+    requests_seen: list[float] = []
+
+    def unavailable(_method, _path, *, json, headers, timeout):
+        requests_seen.append(timeout)
+        return ApiResult(503)
+
+    monkeypatch.setattr(protocol, "_request_json", unavailable)
+    identity = ExecuteIdentity(
+        "00000000-0000-4000-8000-000000000001", 0, 1, "2099-01-01T00:00:00Z",
+    )
+    result = protocol.register_artifact(
+        "proj_stream", "tool_output", "application/octet-stream", b"abc", "none", None,
+        identity, "one-attempt", transport_attempts=1, timeout=0.25,
+    )
+    assert result.status_code == 503 and requests_seen == [0.25]
+
+    monkeypatch.setattr(
+        protocol, "get_artifact_metadata",
+        lambda *_args, **_kwargs: pytest.fail("verified metadata must avoid a second fetch"),
+    )
+    response = _StreamingResponse(200, _content_headers(metadata), [b"abc"])
+    session = _StreamingSession(response)
+    monkeypatch.setattr(protocol, "_session", lambda: session)
+    assert protocol.get_artifact_content(
+        metadata.project_id,
+        metadata.artifact_id,
+        expected_metadata=metadata,
+        timeout=0.5,
+        active=lambda: True,
+    ) == b"abc"
+    assert session.kwargs["timeout"] == 0.5
+
+
 def test_client_metadata_rejects_partial_status(monkeypatch) -> None:
     class Response:
         status_code = 206

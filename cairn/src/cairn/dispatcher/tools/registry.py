@@ -69,6 +69,7 @@ class ToolSpec:
             "timeout_seconds": self.timeout_seconds,
             "max_output_bytes": self.max_output_bytes,
             "input_schema": _plain(self.input_schema),
+            "argument_type": f"{self.argument_type.__module__}.{self.argument_type.__qualname__}",
         }
 
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import base64
 import hashlib
 import json
@@ -23,7 +22,14 @@ from cairn.dispatcher.tools.domain import (
     ToolCall,
     ToolResult,
 )
-from cairn.dispatcher.tools.registry import DEFAULT_TOOL_REGISTRY, ToolRegistry
+from cairn.dispatcher.tools.recovery import (
+    CallReservation,
+    ToolRecoveryConflict,
+    ToolRecoveryLimitExceeded,
+    ToolRecoveryStore,
+    ToolRecoveryUnavailable,
+)
+from cairn.dispatcher.tools.registry import DEFAULT_TOOL_REGISTRY
 from cairn.server.models import (
     ArtifactMetadata,
     Fact,
@@ -35,16 +41,9 @@ from cairn.server.models import (
 
 _CALL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _ARTIFACT_ID = re.compile(r"^art_[0-9a-f]{32}$")
+_MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
 _MAX_DIAGNOSTIC_BYTES = 512
-
-
-@dataclass(slots=True)
-class _CallState:
-    fingerprint: str
-    artifact_bytes: int = 0
-    artifact_reserved: bool = False
-    result_bytes: int = 0
-    result_reserved: bool = False
+_SUPPORTED_NAMES = frozenset({"publish_observation", "finish_step", "read_artifact"})
 
 
 def _diagnostic(value: str) -> str:
@@ -61,19 +60,27 @@ class ToolDispatcher:
         self,
         client: CairnClient,
         context: ExecutionToolContext,
+        recovery: ToolRecoveryStore,
         *,
-        registry: ToolRegistry = DEFAULT_TOOL_REGISTRY,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._validate_context(context)
+        if type(recovery) is not ToolRecoveryStore:
+            raise TypeError("ToolDispatcher requires a ToolRecoveryStore")
+        recovery.open_execution(context)
         self._client = client
-        self.context = context
-        self.registry = registry
+        self._context = context
+        self._recovery = recovery
         self._monotonic = monotonic
         self._lock = threading.Lock()
-        self._calls: dict[str, _CallState] = {}
-        self._artifact_bytes = 0
-        self._result_bytes = 0
+
+    @property
+    def context(self) -> ExecutionToolContext:
+        return self._context
+
+    @property
+    def registry(self):
+        return DEFAULT_TOOL_REGISTRY
 
     @staticmethod
     def _validate_context(context: ExecutionToolContext) -> None:
@@ -121,52 +128,59 @@ class ToolDispatcher:
             return self._result(call, "refusal", "execution tool context is no longer active")
         if type(call.call_id) is not str or _CALL_ID.fullmatch(call.call_id) is None:
             return self._result(call, "refusal", "call_id is invalid")
-        if type(call.name) is not str:
-            return self._result(call, "refusal", "tool name is invalid")
-        spec = self.registry.get(call.name)
+        if type(call.name) is not str or call.name not in _SUPPORTED_NAMES:
+            return self._result(call, "refusal", "tool is not registered")
+        spec = DEFAULT_TOOL_REGISTRY.get(call.name)
         if spec is None:
             return self._result(call, "refusal", "tool is not registered")
         try:
             arguments = spec.validate(call.arguments)
+            artifact_bytes = self._cheap_artifact_length(arguments)
+            if self.context.max_calls == 0:
+                return self._result(call, "refusal", "execution tool call budget is exhausted")
             canonical = self._canonical_input(call.name, arguments)
             fingerprint = hashlib.sha256(canonical).hexdigest()
+            reservation = self._recovery.admit_call(
+                self.context, call.call_id, call.name, fingerprint, artifact_bytes,
+            )
+        except ToolRecoveryConflict:
+            return self._bound_conflict(call)
+        except ToolRecoveryLimitExceeded as exc:
+            return self._result(call, "refusal", str(exc), **self._keys(call))
+        except ToolRecoveryUnavailable:
+            return self._result(call, "uncertain", "durable tool recovery is unavailable")
         except (TypeError, ValueError, UnicodeError):
             return self._result(call, "refusal", "tool input is invalid")
 
-        state = self._calls.get(call.call_id)
-        if state is not None and state.fingerprint != fingerprint:
-            keys: dict[str, str] = {}
-            if call.name == "publish_observation":
-                keys = {
-                    "artifact_key": self._key(call.call_id, "artifact"),
-                    "fact_key": self._key(call.call_id, "fact"),
-                }
-            elif call.name == "finish_step":
-                keys = {"step_key": self._key(call.call_id, "finish")}
-            return self._result(
-                call, "refusal", "call_id was already bound to different input", **keys,
-            )
-        if state is None:
-            if len(self._calls) >= self.context.max_calls:
-                return self._result(call, "refusal", "execution tool call budget is exhausted")
-            state = _CallState(fingerprint=fingerprint)
-            self._calls[call.call_id] = state
-
         if call.name == "publish_observation":
             assert isinstance(arguments, ObservationDraft)
-            return self._publish(call, arguments, state)
+            return self._publish(call, arguments)
         if call.name == "finish_step":
             assert isinstance(arguments, FinishStepDraft)
             return self._finish(call, arguments)
-        assert isinstance(arguments, ReadArtifactDraft)
-        return self._read(call, arguments, state)
+        if call.name == "read_artifact":
+            assert isinstance(arguments, ReadArtifactDraft)
+            return self._read(call, arguments, reservation)
+        return self._result(call, "refusal", "tool is not registered")
 
-    def _publish(
-        self,
-        call: ToolCall,
-        draft: ObservationDraft,
-        state: _CallState,
-    ) -> ToolResult:
+    def _cheap_artifact_length(self, arguments: object) -> int | None:
+        if type(arguments) is not ObservationDraft:
+            return None
+        artifact = arguments.artifact
+        if (
+            type(artifact) is not ArtifactDraft
+            or type(artifact.content) is not bytes
+            or artifact.provenance is not None
+        ):
+            raise ValueError("invalid Artifact draft")
+        byte_length = len(artifact.content)
+        if byte_length > _MAX_ARTIFACT_BYTES:
+            raise ValueError("Artifact exceeds 8 MiB")
+        if byte_length > self.context.max_artifact_bytes:
+            raise ToolRecoveryLimitExceeded("execution Artifact byte budget would be exceeded")
+        return byte_length
+
+    def _publish(self, call: ToolCall, draft: ObservationDraft) -> ToolResult:
         artifact_key = self._key(call.call_id, "artifact")
         fact_key = self._key(call.call_id, "fact")
         try:
@@ -177,104 +191,108 @@ class ToolDispatcher:
                 artifact_key=artifact_key, fact_key=fact_key,
             )
         content = draft.artifact.content
-        if not state.artifact_reserved:
-            if self._artifact_bytes + len(content) > self.context.max_artifact_bytes:
+
+        artifact: ArtifactMetadata | None = None
+        prior_uncertain = False
+        for attempt in range(2):
+            timeout = self._next_timeout("publish_observation")
+            if timeout is None:
                 return self._result(
-                    call, "refusal", "execution Artifact byte budget would be exceeded",
+                    call,
+                    "uncertain" if prior_uncertain else "refusal",
+                    "Artifact registration outcome is uncertain" if prior_uncertain
+                    else "execution tool context is no longer active",
+                    artifact_key=artifact_key,
+                    fact_key=fact_key,
+                )
+            try:
+                response = self._client.register_artifact(
+                    self.context.project_id,
+                    artifact_request.kind,
+                    artifact_request.media_type,
+                    content,
+                    artifact_request.redaction,
+                    None,
+                    self.context.identity,
+                    artifact_key,
+                    transport_attempts=1,
+                    timeout=timeout,
+                )
+            except Exception:
+                response = None
+            accepted = self._accepted(response, ArtifactMetadata)
+            if accepted is not None and self._artifact_matches_registration(
+                accepted, artifact_request, content,
+            ):
+                artifact = accepted
+                break
+            if self._definitive_rejection(response) and not prior_uncertain:
+                return self._result(
+                    call, "refusal", f"Artifact registration was definitively rejected ({response.status_code})",
                     artifact_key=artifact_key, fact_key=fact_key,
                 )
-            self._artifact_bytes += len(content)
-            state.artifact_bytes = len(content)
-            state.artifact_reserved = True
-        if self._stopped():
-            return self._result(
-                call, "refusal", "execution tool context is no longer active",
-                artifact_key=artifact_key, fact_key=fact_key,
-            )
-
-        try:
-            artifact_result = self._client.register_artifact(
-                self.context.project_id,
-                artifact_request.kind,
-                artifact_request.media_type,
-                content,
-                artifact_request.redaction,
-                None,
-                self.context.identity,
-                artifact_key,
-            )
-        except Exception:
-            return self._result(
-                call, "uncertain", "Artifact registration raised an unexpected client failure",
-                artifact_key=artifact_key, fact_key=fact_key,
-            )
-        artifact = self._accepted(artifact_result, ArtifactMetadata)
-        if artifact is None:
-            status, diagnostic = self._command_failure(artifact_result, "Artifact registration")
-            return self._result(
-                call, status, diagnostic, artifact_key=artifact_key, fact_key=fact_key,
-            )
-        if not self._artifact_matches_registration(artifact, artifact_request, content):
-            return self._result(
-                call, "uncertain", "Artifact registration response is unreadable",
-                artifact_key=artifact_key, fact_key=fact_key,
-            )
+            prior_uncertain = True
+            if attempt == 1:
+                return self._result(
+                    call, "uncertain", "Artifact registration outcome is uncertain",
+                    artifact_key=artifact_key, fact_key=fact_key,
+                )
+        assert artifact is not None
         artifact_ref = self._artifact_ref(artifact, artifact_key)
 
-        if self._stopped():
-            return self._result(
-                call, "refusal", "Fact publication was not started because the context stopped",
-                artifact=artifact_ref, artifact_key=artifact_key, fact_key=fact_key,
-            )
-        try:
-            fact_result = self._client.publish_fact(
-                self.context.project_id,
-                self.context.step_id,
-                fact_request.description,
-                fact_request.kind,
-                list(fact_request.source_fact_ids),
-                [artifact.artifact_id],
-                self.context.identity,
-                fact_key,
-            )
-        except Exception:
-            return self._result(
-                call,
-                "uncertain",
-                "Fact publication raised an unexpected client failure",
-                artifact=artifact_ref,
-                artifact_key=artifact_key,
-                fact_key=fact_key,
-            )
-        fact = self._accepted(fact_result, Fact)
-        if fact is None:
-            status, diagnostic = self._command_failure(fact_result, "Fact publication")
-            return self._result(
-                call,
-                status,
-                diagnostic,
-                artifact=artifact_ref,
-                artifact_key=artifact_key,
-                fact_key=fact_key,
-            )
-        if not self._fact_matches_publication(fact, fact_request, artifact.artifact_id):
-            return self._result(
-                call,
-                "uncertain",
-                "Fact publication response is unreadable",
-                artifact=artifact_ref,
-                artifact_key=artifact_key,
-                fact_key=fact_key,
-            )
-        return self._result(
-            call,
-            "success",
-            "observation published",
-            artifact=artifact_ref,
-            fact=FactRef(fact.id, fact_key),
-            artifact_key=artifact_key,
-            fact_key=fact_key,
-        )
+        prior_uncertain = False
+        for attempt in range(2):
+            timeout = self._next_timeout("publish_observation")
+            if timeout is None:
+                return self._result(
+                    call,
+                    "uncertain" if prior_uncertain else "refusal",
+                    "Fact publication outcome is uncertain" if prior_uncertain
+                    else "Fact publication was not started because the context stopped",
+                    artifact=artifact_ref,
+                    artifact_key=artifact_key,
+                    fact_key=fact_key,
+                )
+            try:
+                response = self._client.publish_fact(
+                    self.context.project_id,
+                    self.context.step_id,
+                    fact_request.description,
+                    fact_request.kind,
+                    list(fact_request.source_fact_ids),
+                    [artifact.artifact_id],
+                    self.context.identity,
+                    fact_key,
+                    transport_attempts=1,
+                    timeout=timeout,
+                )
+            except Exception:
+                response = None
+            accepted = self._accepted(response, Fact)
+            if accepted is not None and self._fact_matches_publication(
+                accepted, fact_request, artifact.artifact_id,
+            ):
+                return self._result(
+                    call,
+                    "success",
+                    "observation published",
+                    artifact=artifact_ref,
+                    fact=FactRef(accepted.id, fact_key),
+                    artifact_key=artifact_key,
+                    fact_key=fact_key,
+                )
+            if self._definitive_rejection(response) and not prior_uncertain:
+                return self._result(
+                    call, "refusal", f"Fact publication was definitively rejected ({response.status_code})",
+                    artifact=artifact_ref, artifact_key=artifact_key, fact_key=fact_key,
+                )
+            prior_uncertain = True
+            if attempt == 1:
+                return self._result(
+                    call, "uncertain", "Fact publication outcome is uncertain",
+                    artifact=artifact_ref, artifact_key=artifact_key, fact_key=fact_key,
+                )
+        raise AssertionError("unreachable")
 
     def _finish(self, call: ToolCall, draft: FinishStepDraft) -> ToolResult:
         step_key = self._key(call.call_id, "finish")
@@ -284,55 +302,61 @@ class ToolDispatcher:
             )
         except (TypeError, ValueError, UnicodeError):
             return self._result(call, "refusal", "finish input is invalid", step_key=step_key)
-        if self._stopped():
-            return self._result(
-                call, "refusal", "execution tool context is no longer active", step_key=step_key,
-            )
-        try:
-            response = self._client.finish_step(
-                self.context.project_id,
-                self.context.step_id,
-                finish.outcome_fact_id,
-                self.context.identity,
-                step_key,
-            )
-        except Exception:
-            return self._result(
-                call, "uncertain", "Step finish raised an unexpected client failure",
-                step_key=step_key,
-            )
-        step = self._accepted(response, Step)
-        if step is None:
-            status, diagnostic = self._command_failure(response, "Step finish")
-            return self._result(call, status, diagnostic, step_key=step_key)
-        if (
-            step.id != self.context.step_id
-            or step.to != finish.outcome_fact_id
-            or step.concluded_at is None
-            or step.last_heartbeat_at != step.concluded_at
-            or step.abandoned is not False
-            or step.worker is None
-            or not step.worker.strip()
-        ):
-            return self._result(
-                call, "uncertain", "Step finish response is unreadable", step_key=step_key,
-            )
-        return self._result(
-            call,
-            "success",
-            "step finished",
-            step=StepRef(step.id, finish.outcome_fact_id, step_key),
-            step_key=step_key,
-        )
+        prior_uncertain = False
+        for attempt in range(2):
+            timeout = self._next_timeout("finish_step")
+            if timeout is None:
+                return self._result(
+                    call,
+                    "uncertain" if prior_uncertain else "refusal",
+                    "Step finish outcome is uncertain" if prior_uncertain
+                    else "execution tool context is no longer active",
+                    step_key=step_key,
+                )
+            try:
+                response = self._client.finish_step(
+                    self.context.project_id,
+                    self.context.step_id,
+                    finish.outcome_fact_id,
+                    self.context.identity,
+                    step_key,
+                    transport_attempts=1,
+                    timeout=timeout,
+                )
+            except Exception:
+                response = None
+            accepted = self._accepted(response, Step)
+            if accepted is not None and self._step_matches_finish(accepted, finish):
+                return self._result(
+                    call,
+                    "success",
+                    "step finished",
+                    step=StepRef(accepted.id, finish.outcome_fact_id, step_key),
+                    step_key=step_key,
+                )
+            if self._definitive_rejection(response) and not prior_uncertain:
+                return self._result(
+                    call, "refusal", f"Step finish was definitively rejected ({response.status_code})",
+                    step_key=step_key,
+                )
+            prior_uncertain = True
+            if attempt == 1:
+                return self._result(
+                    call, "uncertain", "Step finish outcome is uncertain", step_key=step_key,
+                )
+        raise AssertionError("unreachable")
 
     def _read(
-        self, call: ToolCall, draft: ReadArtifactDraft, state: _CallState,
+        self, call: ToolCall, draft: ReadArtifactDraft, reservation: CallReservation,
     ) -> ToolResult:
         if type(draft.artifact_id) is not str or _ARTIFACT_ID.fullmatch(draft.artifact_id) is None:
             return self._result(call, "refusal", "Artifact ID is invalid")
+        timeout = self._next_timeout("read_artifact")
+        if timeout is None:
+            return self._result(call, "refusal", "execution tool context is no longer active")
         try:
             metadata = self._client.get_artifact_metadata(
-                self.context.project_id, draft.artifact_id,
+                self.context.project_id, draft.artifact_id, timeout=timeout,
             )
         except ProtocolError as exc:
             return self._read_failure(call, exc, "Artifact metadata read")
@@ -347,30 +371,41 @@ class ToolDispatcher:
         ):
             return self._result(call, "uncertain", "Artifact metadata response is unreadable")
         artifact_ref = self._artifact_ref(metadata, None)
-        if not state.result_reserved:
-            if self._result_bytes + metadata.byte_length > self.context.max_result_bytes:
-                return self._result(
-                    call,
-                    "refusal",
-                    "complete Artifact exceeds the remaining result byte budget",
-                    artifact=artifact_ref,
-                )
-            self._result_bytes += metadata.byte_length
-            state.result_bytes = metadata.byte_length
-            state.result_reserved = True
-        if self._stopped():
+        try:
+            self._recovery.reserve_result(self.context, reservation.call_hash, metadata.byte_length)
+        except ToolRecoveryLimitExceeded as exc:
+            return self._result(call, "refusal", str(exc), artifact=artifact_ref)
+        except ToolRecoveryConflict:
+            return self._result(
+                call, "refusal", "call replay result metadata changed", artifact=artifact_ref,
+            )
+        except ToolRecoveryUnavailable:
+            return self._result(
+                call, "uncertain", "durable tool recovery is unavailable", artifact=artifact_ref,
+            )
+        timeout = self._next_timeout("read_artifact")
+        if timeout is None:
             return self._result(
                 call, "refusal", "execution tool context is no longer active", artifact=artifact_ref,
             )
         try:
             content = self._client.get_artifact_content(
-                self.context.project_id, draft.artifact_id,
+                self.context.project_id,
+                draft.artifact_id,
+                expected_metadata=metadata,
+                timeout=timeout,
+                active=lambda: not self._stopped(),
             )
         except ProtocolError as exc:
             return self._read_failure(call, exc, "Artifact content read", artifact_ref)
         except Exception:
             return self._result(
                 call, "uncertain", "Artifact content read raised an unexpected client failure",
+                artifact=artifact_ref,
+            )
+        if self._stopped():
+            return self._result(
+                call, "refusal", "Artifact content was withheld because the context stopped",
                 artifact=artifact_ref,
             )
         if type(content) is not bytes:
@@ -452,17 +487,30 @@ class ToolDispatcher:
             and fact.created_at is not None
         )
 
+    def _step_matches_finish(self, step: Step, finish: FinishStepRequest) -> bool:
+        return (
+            step.id == self.context.step_id
+            and step.to == finish.outcome_fact_id
+            and step.concluded_at is not None
+            and step.last_heartbeat_at == step.concluded_at
+            and step.abandoned is False
+            and step.worker is not None
+            and bool(step.worker.strip())
+        )
+
     @staticmethod
-    def _accepted(result: object, expected: type[object]) -> object | None:
+    def _accepted(result: object, expected: type[object]):
         if type(result) is not ApiResult or not result.ok or type(result.data) is not expected:
             return None
         return result.data
 
     @staticmethod
-    def _command_failure(result: object, operation: str) -> tuple[str, str]:
-        if type(result) is ApiResult and 400 <= result.status_code < 500 and not result.uncertain:
-            return "refusal", f"{operation} was definitively rejected ({result.status_code})"
-        return "uncertain", f"{operation} outcome is uncertain"
+    def _definitive_rejection(result: object) -> bool:
+        return (
+            type(result) is ApiResult
+            and 400 <= result.status_code < 500
+            and not result.uncertain
+        )
 
     def _read_failure(
         self,
@@ -477,6 +525,16 @@ class ToolDispatcher:
                 artifact=artifact,
             )
         return self._result(call, "uncertain", f"{operation} outcome is uncertain", artifact=artifact)
+
+    def _next_timeout(self, name: str) -> float | None:
+        if self._stopped():
+            return None
+        spec = DEFAULT_TOOL_REGISTRY.get(name)
+        assert spec is not None
+        remaining = self.context.deadline_monotonic - self._monotonic()
+        if remaining <= 0:
+            return None
+        return min(float(spec.timeout_seconds), remaining)
 
     def _stopped(self) -> bool:
         if self._monotonic() >= self.context.deadline_monotonic:
@@ -518,13 +576,26 @@ class ToolDispatcher:
 
     def _key(self, call_id: str, stage: str) -> str:
         execution = hashlib.sha256(self.context.identity.execution_id.encode("ascii")).hexdigest()[:16]
-        call = hashlib.sha256(call_id.encode("ascii")).hexdigest()[:16]
-        # call_id is the logical command identity. Input changes keep the same
-        # receipt key so the Server request hash rejects them after restart.
-        key = f"td1-{execution}-{call}-{stage}"
-        if len(key) > 128:
-            raise ValueError("generated key exceeds protocol limit")
-        return key
+        call = ToolRecoveryStore.call_hash(call_id)[:16]
+        # Input changes keep the same execution/call/stage key so Server hashes also reject them.
+        return f"td1-{execution}-{call}-{stage}"
+
+    def _keys(self, call: ToolCall) -> dict[str, str]:
+        if type(call.call_id) is not str or _CALL_ID.fullmatch(call.call_id) is None:
+            return {}
+        if call.name == "publish_observation":
+            return {
+                "artifact_key": self._key(call.call_id, "artifact"),
+                "fact_key": self._key(call.call_id, "fact"),
+            }
+        if call.name == "finish_step":
+            return {"step_key": self._key(call.call_id, "finish")}
+        return {}
+
+    def _bound_conflict(self, call: ToolCall) -> ToolResult:
+        return self._result(
+            call, "refusal", "call_id was already bound to different tool input", **self._keys(call),
+        )
 
     @staticmethod
     def _artifact_ref(metadata: ArtifactMetadata, key: str | None) -> ArtifactRef:
@@ -539,7 +610,7 @@ class ToolDispatcher:
 
     @staticmethod
     def _result(
-        call: ToolCall,
+        call: object,
         status: str,
         diagnostic: str,
         *,
@@ -551,9 +622,17 @@ class ToolDispatcher:
         fact_key: str | None = None,
         step_key: str | None = None,
     ) -> ToolResult:
+        raw_call_id = getattr(call, "call_id", None)
+        raw_name = getattr(call, "name", None)
+        call_id = (
+            raw_call_id
+            if type(raw_call_id) is str and _CALL_ID.fullmatch(raw_call_id) is not None
+            else "invalid"
+        )
+        name = raw_name if type(raw_name) is str and raw_name in _SUPPORTED_NAMES else "invalid"
         return ToolResult(
-            call_id=getattr(call, "call_id", "invalid"),
-            name=getattr(call, "name", "invalid"),
+            call_id=call_id,
+            name=name,
             status=status,  # type: ignore[arg-type]
             diagnostic=_diagnostic(diagnostic),
             artifact=artifact,

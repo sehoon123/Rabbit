@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 import hashlib
+from pathlib import Path
+import tempfile
 import threading
 
 import pytest
@@ -16,6 +18,8 @@ from cairn.dispatcher.tools import (
     ReadArtifactDraft,
     ToolCall,
     ToolDispatcher,
+    ToolRecoveryConflict,
+    ToolRecoveryStore,
     ToolRegistry,
     render_tool_prompt_summary,
     render_tool_schemas,
@@ -102,6 +106,7 @@ def publish_call(call_id: str = "call-1", content: bytes = b"evidence", descript
 class FakeClient:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
+        self.kwargs: list[dict] = []
         self.artifact_results: list[object] = [ApiResult(201, artifact())]
         self.fact_results: list[object] = [ApiResult(200, fact())]
         self.finish_results: list[object] = [ApiResult(200, step())]
@@ -115,33 +120,49 @@ class FakeClient:
             raise value
         return value
 
-    def register_artifact(self, *args):
+    def register_artifact(self, *args, **kwargs):
         self.calls.append(("artifact",) + args)
+        self.kwargs.append(kwargs)
         return self._next(self.artifact_results)
 
-    def publish_fact(self, *args):
+    def publish_fact(self, *args, **kwargs):
         self.calls.append(("fact",) + args)
+        self.kwargs.append(kwargs)
         return self._next(self.fact_results)
 
-    def finish_step(self, *args):
+    def finish_step(self, *args, **kwargs):
         self.calls.append(("finish",) + args)
+        self.kwargs.append(kwargs)
         return self._next(self.finish_results)
 
-    def get_artifact_metadata(self, *args):
+    def get_artifact_metadata(self, *args, **kwargs):
         self.calls.append(("metadata",) + args)
+        self.kwargs.append(kwargs)
         if isinstance(self.metadata, BaseException):
             raise self.metadata
         return self.metadata
 
-    def get_artifact_content(self, *args):
+    def get_artifact_content(self, *args, **kwargs):
         self.calls.append(("content",) + args)
+        self.kwargs.append(kwargs)
         if isinstance(self.content, BaseException):
             raise self.content
         return self.content
 
 
-def dispatcher(client: FakeClient, ctx: ExecutionToolContext | None = None) -> ToolDispatcher:
-    return ToolDispatcher(client, ctx or context(), monotonic=lambda: 1.0)  # type: ignore[arg-type]
+def recovery() -> ToolRecoveryStore:
+    return ToolRecoveryStore(Path(tempfile.mkdtemp()) / "tool-recovery.db")
+
+
+def dispatcher(
+    client: FakeClient,
+    ctx: ExecutionToolContext | None = None,
+    store: ToolRecoveryStore | None = None,
+    monotonic=lambda: 1.0,
+) -> ToolDispatcher:
+    return ToolDispatcher(  # type: ignore[arg-type]
+        client, ctx or context(), store or recovery(), monotonic=monotonic,
+    )
 
 
 def test_registry_is_deterministic_transport_neutral_and_changes_with_spec() -> None:
@@ -178,8 +199,9 @@ def test_exact_keys_survive_restart_and_changed_input_is_locally_refused() -> No
     first_client = FakeClient()
     second_client = FakeClient()
     call = publish_call()
-    first = dispatcher(first_client).invoke(call)
-    restarted = dispatcher(second_client)
+    store = recovery()
+    first = dispatcher(first_client, store=store).invoke(call)
+    restarted = dispatcher(second_client, store=ToolRecoveryStore(store._path))
     second = restarted.invoke(call)
     changed = restarted.invoke(publish_call(description="changed"))
 
@@ -195,15 +217,11 @@ def test_artifact_success_fact_uncertain_retry_recovers_same_keys() -> None:
     tool = dispatcher(client)
     call = publish_call()
 
-    uncertain = tool.invoke(call)
     recovered = tool.invoke(call)
 
-    assert uncertain.status == "uncertain" and uncertain.artifact is not None
-    assert uncertain.fact_key == recovered.fact_key
     assert recovered.status == "success"
-    assert [item[0] for item in client.calls] == ["artifact", "fact", "artifact", "fact"]
-    assert client.calls[0][-1] == client.calls[2][-1]
-    assert client.calls[1][-1] == client.calls[3][-1]
+    assert [item[0] for item in client.calls] == ["artifact", "fact", "fact"]
+    assert client.calls[1][-1] == client.calls[2][-1]
 
 
 def test_artifact_uncertain_stops_fact_and_definitive_rejection_refuses() -> None:
@@ -211,7 +229,7 @@ def test_artifact_uncertain_stops_fact_and_definitive_rejection_refuses() -> Non
     uncertain_client.artifact_results = [ApiResult(503)]
     uncertain = dispatcher(uncertain_client).invoke(publish_call())
     assert uncertain.status == "uncertain"
-    assert [item[0] for item in uncertain_client.calls] == ["artifact"]
+    assert [item[0] for item in uncertain_client.calls] == ["artifact", "artifact"]
 
     rejected_client = FakeClient()
     rejected_client.artifact_results = [ApiResult(409)]
@@ -223,10 +241,12 @@ def test_call_budget_artifact_budget_deadline_and_cancel() -> None:
     client = FakeClient()
     tool = dispatcher(client, context(max_calls=1, max_artifact_bytes=7))
     assert tool.invoke(publish_call(content=b"12345678")).status == "refusal"
-    assert tool.invoke(ToolCall("call-2", "read_artifact", ReadArtifactDraft("art_" + "1" * 32))).status == "refusal"
-    assert client.calls == []
+    assert tool.invoke(ToolCall("call-2", "read_artifact", ReadArtifactDraft("art_" + "1" * 32))).status == "success"
+    assert [item[0] for item in client.calls] == ["metadata", "content"]
 
-    expired = ToolDispatcher(client, context(deadline_monotonic=1.0), monotonic=lambda: 1.0)  # type: ignore[arg-type]
+    expired = ToolDispatcher(  # type: ignore[arg-type]
+        client, context(deadline_monotonic=1.0), recovery(), monotonic=lambda: 1.0,
+    )
     assert expired.invoke(publish_call()).status == "refusal"
     cancelled = threading.Event()
     cancelled.set()
@@ -250,8 +270,9 @@ def test_finish_success_stable_key_and_rejection() -> None:
     call = ToolCall("finish-1", "finish_step", FinishStepDraft("f001"))
     first_client = FakeClient()
     second_client = FakeClient()
-    first = dispatcher(first_client).invoke(call)
-    second = dispatcher(second_client).invoke(call)
+    store = recovery()
+    first = dispatcher(first_client, store=store).invoke(call)
+    second = dispatcher(second_client, store=ToolRecoveryStore(store._path)).invoke(call)
     assert first.status == "success" and first.step.outcome_fact_id == "f001"
     assert first.step_key == second.step_key and len(first.step_key) <= 128
 
@@ -300,3 +321,183 @@ def test_unexpected_exceptions_are_bounded_and_redacted() -> None:
     result = dispatcher(client).invoke(publish_call())
     assert result.status == "uncertain"
     assert "SECRET" not in result.diagnostic and len(result.diagnostic.encode()) <= 512
+
+
+def test_restart_refuses_changed_fact_after_artifact_and_cross_tool_reuse() -> None:
+    stopped = threading.Event()
+
+    class StopAfterArtifact(FakeClient):
+        def register_artifact(self, *args, **kwargs):
+            result = super().register_artifact(*args, **kwargs)
+            stopped.set()
+            return result
+
+    path = Path(tempfile.mkdtemp()) / "tool-recovery.db"
+    first = dispatcher(
+        StopAfterArtifact(), context(cancellation=stopped), ToolRecoveryStore(path),
+    ).invoke(publish_call())
+    assert first.status == "refusal" and first.artifact is not None
+
+    changed_client = FakeClient()
+    changed = dispatcher(changed_client, store=ToolRecoveryStore(path)).invoke(
+        publish_call(description="changed after Artifact commit")
+    )
+    assert changed.status == "refusal" and changed_client.calls == []
+    assert changed.artifact_key == first.artifact_key
+    assert changed.fact_key == first.fact_key
+
+    cross_tool = dispatcher(FakeClient(), store=ToolRecoveryStore(path)).invoke(
+        ToolCall("call-1", "finish_step", FinishStepDraft("f001"))
+    )
+    assert cross_tool.status == "refusal"
+
+
+def test_restart_persists_call_artifact_and_result_budgets_without_recharging() -> None:
+    call_path = Path(tempfile.mkdtemp()) / "calls.db"
+    limited = context(max_calls=1)
+    first_client = FakeClient()
+    assert dispatcher(first_client, limited, ToolRecoveryStore(call_path)).invoke(publish_call()).status == "success"
+    replay_client = FakeClient()
+    replayed = dispatcher(replay_client, limited, ToolRecoveryStore(call_path)).invoke(publish_call())
+    assert replayed.status == "success"
+    refused_client = FakeClient()
+    refused = dispatcher(refused_client, limited, ToolRecoveryStore(call_path)).invoke(
+        ToolCall("new-call", "read_artifact", ReadArtifactDraft("art_" + "1" * 32))
+    )
+    assert refused.status == "refusal" and refused_client.calls == []
+
+    artifact_path = Path(tempfile.mkdtemp()) / "artifacts.db"
+    artifact_context = context(max_calls=2, max_artifact_bytes=8)
+    assert dispatcher(
+        FakeClient(), artifact_context, ToolRecoveryStore(artifact_path),
+    ).invoke(publish_call(content=b"12345678")).status == "uncertain"
+    assert dispatcher(
+        FakeClient(), artifact_context, ToolRecoveryStore(artifact_path),
+    ).invoke(publish_call(content=b"12345678")).status == "uncertain"
+    artifact_client = FakeClient()
+    artifact_refused = dispatcher(
+        artifact_client, artifact_context, ToolRecoveryStore(artifact_path),
+    ).invoke(publish_call("call-2", b"x"))
+    assert artifact_refused.status == "refusal" and artifact_client.calls == []
+
+    result_path = Path(tempfile.mkdtemp()) / "results.db"
+    result_context = context(max_calls=2, max_result_bytes=8)
+    read = ToolCall("read-1", "read_artifact", ReadArtifactDraft("art_" + "1" * 32))
+    assert dispatcher(FakeClient(), result_context, ToolRecoveryStore(result_path)).invoke(read).status == "success"
+    assert dispatcher(FakeClient(), result_context, ToolRecoveryStore(result_path)).invoke(read).status == "success"
+    second_read_client = FakeClient()
+    second = dispatcher(
+        second_read_client, result_context, ToolRecoveryStore(result_path),
+    ).invoke(ToolCall("read-2", "read_artifact", ReadArtifactDraft("art_" + "1" * 32)))
+    assert second.status == "refusal"
+    assert [item[0] for item in second_read_client.calls] == ["metadata"]
+
+
+def test_uncertain_reservation_stays_charged_and_later_4xx_does_not_hide_it() -> None:
+    path = Path(tempfile.mkdtemp()) / "tool-recovery.db"
+    ctx = context(max_calls=2, max_artifact_bytes=8)
+    client = FakeClient()
+    client.artifact_results = [ApiResult(503), ApiResult(409)]
+    result = dispatcher(client, ctx, ToolRecoveryStore(path)).invoke(publish_call())
+    assert result.status == "uncertain"
+    assert [item[0] for item in client.calls] == ["artifact", "artifact"]
+
+    other = FakeClient()
+    refused = dispatcher(other, ctx, ToolRecoveryStore(path)).invoke(
+        publish_call("call-2", b"x")
+    )
+    assert refused.status == "refusal" and other.calls == []
+
+
+def test_cancellation_and_deadline_between_attempts_stop_new_write() -> None:
+    cancelled = threading.Event()
+
+    class CancelAfterAttempt(FakeClient):
+        def register_artifact(self, *args, **kwargs):
+            result = super().register_artifact(*args, **kwargs)
+            cancelled.set()
+            return result
+
+    cancel_client = CancelAfterAttempt()
+    cancel_client.artifact_results = [ApiResult(503)]
+    cancelled_result = dispatcher(
+        cancel_client, context(cancellation=cancelled), recovery(),
+    ).invoke(publish_call())
+    assert cancelled_result.status == "uncertain"
+    assert [item[0] for item in cancel_client.calls] == ["artifact"]
+
+    expired = False
+
+    class ExpireAfterAttempt(FakeClient):
+        def register_artifact(self, *args, **kwargs):
+            nonlocal expired
+            result = super().register_artifact(*args, **kwargs)
+            expired = True
+            return result
+
+    deadline_client = ExpireAfterAttempt()
+    deadline_client.artifact_results = [ApiResult(503)]
+    deadline_result = dispatcher(
+        deadline_client,
+        context(deadline_monotonic=10.0),
+        recovery(),
+        monotonic=lambda: 10.0 if expired else 1.0,
+    ).invoke(publish_call())
+    assert deadline_result.status == "uncertain"
+    assert [item[0] for item in deadline_client.calls] == ["artifact"]
+
+
+def test_attempt_timeout_is_capped_and_read_withholds_stopped_content() -> None:
+    client = FakeClient()
+    result = dispatcher(
+        client, context(deadline_monotonic=6.0), recovery(), monotonic=lambda: 1.0,
+    ).invoke(publish_call())
+    assert result.status == "success"
+    assert all(item == {"transport_attempts": 1, "timeout": 5.0} for item in client.kwargs)
+
+    stopped = threading.Event()
+
+    class StopDuringContent(FakeClient):
+        def get_artifact_content(self, *args, **kwargs):
+            self.calls.append(("content",) + args)
+            stopped.set()
+            assert kwargs["active"]() is False
+            return b"evidence"
+
+    read_result = dispatcher(
+        StopDuringContent(), context(cancellation=stopped), recovery(),
+    ).invoke(ToolCall("read-1", "read_artifact", ReadArtifactDraft("art_" + "1" * 32)))
+    assert read_result.status == "refusal" and read_result.content is None
+
+
+def test_context_registry_recovery_scope_and_result_envelope_are_closed(tmp_path) -> None:
+    store = ToolRecoveryStore(tmp_path / "recovery.db")
+    tool = dispatcher(FakeClient(), store=store)
+    with pytest.raises(AttributeError):
+        tool.context = context(project_id="other")
+    with pytest.raises(AttributeError):
+        tool.registry = ToolRegistry(DEFAULT_TOOL_REGISTRY.specs)
+    with pytest.raises(ToolRecoveryConflict):
+        dispatcher(FakeClient(), context(max_calls=9), ToolRecoveryStore(tmp_path / "recovery.db"))
+
+    huge = tool.invoke(ToolCall("x" * 1024 * 1024, "read_artifact", ReadArtifactDraft("bad")))
+    assert huge == type(huge)("invalid", "read_artifact", "refusal", "call_id is invalid")
+    unknown = tool.invoke(ToolCall("valid", "unknown", ReadArtifactDraft("bad")))
+    assert unknown == type(unknown)("valid", "invalid", "refusal", "tool is not registered")
+    malformed = tool.invoke(ToolCall(123, object(), ReadArtifactDraft("bad")))  # type: ignore[arg-type]
+    assert malformed.call_id == malformed.name == "invalid"
+    assert len(malformed.diagnostic.encode()) <= 512
+
+
+def test_corrupt_recovery_fails_closed_without_effect(tmp_path) -> None:
+    path = tmp_path / "recovery.db"
+    store = ToolRecoveryStore(path)
+    client = FakeClient()
+    tool = dispatcher(client, store=store)
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(str(path) + suffix)
+        if candidate.exists():
+            candidate.unlink()
+    path.write_bytes(b"not sqlite")
+    result = tool.invoke(publish_call())
+    assert result.status == "uncertain" and client.calls == []

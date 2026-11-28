@@ -13,6 +13,13 @@ from cairn.dispatcher.tools.domain import (
     ToolCall,
     ToolResult,
 )
+from cairn.dispatcher.tools.recovery import (
+    ToolRecoveryConflict,
+    ToolRecoveryError,
+    ToolRecoveryLimitExceeded,
+    ToolRecoveryStore,
+    ToolRecoveryUnavailable,
+)
 from cairn.dispatcher.tools.registry import (
     DEFAULT_TOOL_REGISTRY,
     ToolRegistry,
@@ -33,6 +40,11 @@ __all__ = [
     "StepRef",
     "ToolCall",
     "ToolDispatcher",
+    "ToolRecoveryConflict",
+    "ToolRecoveryError",
+    "ToolRecoveryLimitExceeded",
+    "ToolRecoveryStore",
+    "ToolRecoveryUnavailable",
     "ToolRegistry",
     "ToolResult",
     "ToolSpec",

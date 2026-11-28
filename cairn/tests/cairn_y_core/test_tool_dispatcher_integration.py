@@ -14,6 +14,7 @@ from cairn.dispatcher.tools import (
     ReadArtifactDraft,
     ToolCall,
     ToolDispatcher,
+    ToolRecoveryStore,
 )
 from cairn.server import db
 from cairn.server.app import app
@@ -35,7 +36,7 @@ def server(tmp_path, monkeypatch) -> TestClient:
 def _protocol(server: TestClient, monkeypatch) -> CairnClient:
     protocol = CairnClient("http://in-process")
 
-    def request(method, path, json, headers):
+    def request(method, path, json, headers, **_kwargs):
         response = server.request(method, path, json=json, headers=headers)
         data = response.json() if response.headers.get("content-type", "").startswith("application/json") else None
         return ApiResult(response.status_code, data, response.text, response.headers)
@@ -55,7 +56,9 @@ def _protocol(server: TestClient, monkeypatch) -> CairnClient:
     return protocol
 
 
-def test_in_process_publish_replay_finish_read_and_decision_due(server: TestClient, monkeypatch) -> None:
+def test_in_process_publish_replay_finish_read_and_decision_due(
+    server: TestClient, monkeypatch, tmp_path,
+) -> None:
     created = server.post(
         "/projects",
         headers={"Idempotency-Key": "tool-dispatcher-project"},
@@ -101,12 +104,13 @@ def test_in_process_publish_replay_finish_read_and_decision_due(server: TestClie
         ),
     )
 
-    first = ToolDispatcher(protocol, context).invoke(call)
+    recovery_path = tmp_path / "tool-recovery.db"
+    first = ToolDispatcher(protocol, context, ToolRecoveryStore(recovery_path)).invoke(call)
     assert first.status == "success"
     summary = next(item for item in server.get("/projects").json() if item["id"] == project_id)
     assert summary["knowledge_revision"] > summary["acknowledged_knowledge_revision"]
 
-    restarted = ToolDispatcher(protocol, context)
+    restarted = ToolDispatcher(protocol, context, ToolRecoveryStore(recovery_path))
     replay = restarted.invoke(call)
     assert replay.status == "success"
     assert replay.artifact == first.artifact and replay.fact == first.fact
@@ -119,7 +123,9 @@ def test_in_process_publish_replay_finish_read_and_decision_due(server: TestClie
         )
     )
     assert changed.status == "refusal"
-    changed_after_restart = ToolDispatcher(protocol, context).invoke(
+    changed_after_restart = ToolDispatcher(
+        protocol, context, ToolRecoveryStore(recovery_path),
+    ).invoke(
         ToolCall(
             "stable-observation",
             "publish_observation",

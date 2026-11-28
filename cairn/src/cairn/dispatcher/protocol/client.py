@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -737,7 +737,12 @@ class CairnClient:
         provenance: ArtifactProvenance | dict[str, Any] | None,
         identity: ExecuteIdentity,
         idempotency_key: str,
+        *,
+        transport_attempts: int = 2,
+        timeout: float | None = None,
     ) -> ApiResult:
+        if transport_attempts not in {1, 2}:
+            raise ValueError("transport_attempts must be 1 or 2")
         if type(content) is not bytes:
             raise ValueError("Artifact content must be bytes")
         if len(content) > _MAX_ARTIFACT_BYTES:
@@ -761,7 +766,8 @@ class CairnClient:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def send() -> ApiResult:
-            result = self._request_json("POST", path, json=body, headers=headers)
+            kwargs = {"timeout": timeout} if timeout is not None else {}
+            result = self._request_json("POST", path, json=body, headers=headers, **kwargs)
             if result.status_code == 201 and not result.uncertain:
                 try:
                     artifact = validate_artifact_metadata_response(
@@ -785,14 +791,21 @@ class CairnClient:
             return result
 
         result = send()
-        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+        if (
+            transport_attempts == 2
+            and (result.status_code == 0 or result.uncertain or result.status_code >= 500)
+        ):
             result = send()
         return result
 
-    def get_artifact_metadata(self, project_id: str, artifact_id: str) -> ArtifactMetadata:
+    def get_artifact_metadata(
+        self, project_id: str, artifact_id: str, *, timeout: float | None = None,
+    ) -> ArtifactMetadata:
         path = f"/projects/{project_id}/artifacts/{artifact_id}"
         try:
-            response = self._session().get(self._url(path), timeout=self._timeout)
+            response = self._session().get(
+                self._url(path), timeout=self._timeout if timeout is None else timeout,
+            )
         except requests.RequestException as exc:
             raise ProtocolError("Artifact metadata transport failed", 0, str(exc)) from exc
         if response.status_code != 200:
@@ -811,13 +824,33 @@ class CairnClient:
             raise ProtocolError("Artifact metadata ID does not match request", response.status_code)
         return artifact
 
-    def get_artifact_content(self, project_id: str, artifact_id: str) -> bytes:
-        metadata = self.get_artifact_metadata(project_id, artifact_id)
+    def get_artifact_content(
+        self,
+        project_id: str,
+        artifact_id: str,
+        *,
+        expected_metadata: ArtifactMetadata | None = None,
+        timeout: float | None = None,
+        active: Callable[[], bool] | None = None,
+    ) -> bytes:
+        if active is not None and not active():
+            raise ProtocolError("Artifact content read stopped", 0)
+        metadata = expected_metadata or (
+            self.get_artifact_metadata(project_id, artifact_id)
+            if timeout is None
+            else self.get_artifact_metadata(project_id, artifact_id, timeout=timeout)
+        )
+        if (
+            type(metadata) is not ArtifactMetadata
+            or metadata.project_id != project_id
+            or metadata.artifact_id != artifact_id
+        ):
+            raise ProtocolError("Expected Artifact metadata does not match request", 0)
         path = f"/projects/{project_id}/artifacts/{artifact_id}/content"
         try:
             response = self._session().get(
                 self._url(path),
-                timeout=self._timeout,
+                timeout=self._timeout if timeout is None else timeout,
                 stream=True,
                 allow_redirects=False,
                 hooks={"response": _reject_artifact_content_redirect},
@@ -849,6 +882,8 @@ class CairnClient:
         digest = hashlib.sha256()
         try:
             for chunk in response.iter_content(chunk_size=_ARTIFACT_STREAM_CHUNK_BYTES):
+                if active is not None and not active():
+                    raise ValueError("Artifact content read stopped")
                 if not chunk:
                     continue
                 if len(content) + len(chunk) > length or len(content) + len(chunk) > _MAX_ARTIFACT_BYTES:
@@ -860,7 +895,11 @@ class CairnClient:
             raise ProtocolError("Artifact content response is malformed", response.status_code) from exc
         finally:
             response.close()
-        if len(content) != length or digest.hexdigest() != metadata.sha256:
+        if (
+            len(content) != length
+            or digest.hexdigest() != metadata.sha256
+            or (active is not None and not active())
+        ):
             raise ProtocolError("Artifact content response is malformed", response.status_code)
         return bytes(content)
 
@@ -953,7 +992,12 @@ class CairnClient:
         artifact_ids: list[str],
         identity: ExecuteIdentity,
         idempotency_key: str,
+        *,
+        transport_attempts: int = 2,
+        timeout: float | None = None,
     ) -> ApiResult:
+        if transport_attempts not in {1, 2}:
+            raise ValueError("transport_attempts must be 1 or 2")
         draft = self._publish_fact_adapter.validate_python(
             {
                 "description": description,
@@ -968,7 +1012,8 @@ class CairnClient:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def request() -> ApiResult:
-            result = self._request_json("POST", path, json=body, headers=headers)
+            kwargs = {"timeout": timeout} if timeout is not None else {}
+            result = self._request_json("POST", path, json=body, headers=headers, **kwargs)
             if result.ok:
                 try:
                     result.data = validate_publish_fact_response(
@@ -984,7 +1029,10 @@ class CairnClient:
             return result
 
         result = request()
-        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+        if (
+            transport_attempts == 2
+            and (result.status_code == 0 or result.uncertain or result.status_code >= 500)
+        ):
             result = request()
         return result
 
@@ -995,7 +1043,12 @@ class CairnClient:
         outcome_fact_id: str,
         identity: ExecuteIdentity,
         idempotency_key: str,
+        *,
+        transport_attempts: int = 2,
+        timeout: float | None = None,
     ) -> ApiResult:
+        if transport_attempts not in {1, 2}:
+            raise ValueError("transport_attempts must be 1 or 2")
         finish = self._finish_step_adapter.validate_python(
             {"outcome_fact_id": outcome_fact_id}, strict=True,
         )
@@ -1004,7 +1057,8 @@ class CairnClient:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def request() -> ApiResult:
-            result = self._request_json("POST", path, json=body, headers=headers)
+            kwargs = {"timeout": timeout} if timeout is not None else {}
+            result = self._request_json("POST", path, json=body, headers=headers, **kwargs)
             if result.ok:
                 try:
                     result.data = validate_finish_step_response(
@@ -1020,7 +1074,10 @@ class CairnClient:
             return result
 
         result = request()
-        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+        if (
+            transport_attempts == 2
+            and (result.status_code == 0 or result.uncertain or result.status_code >= 500)
+        ):
             result = request()
         return result
 
@@ -1141,6 +1198,8 @@ class CairnClient:
         path: str,
         json: dict[str, Any],
         headers: Mapping[str, str] | None = None,
+        *,
+        timeout: float | None = None,
     ) -> ApiResult:
         try:
             response = self._session().request(
@@ -1148,7 +1207,7 @@ class CairnClient:
                 self._url(path),
                 json=json,
                 headers=dict(headers) if headers is not None else None,
-                timeout=self._timeout,
+                timeout=self._timeout if timeout is None else timeout,
             )
         except requests.RequestException as exc:
             LOG.warning("请求失败 method=%s path=%s 错误=%s", method, path, exc)
