@@ -88,14 +88,17 @@ export function createTranslator(locale, {
 }
 
 export function errorMessageDescriptor(error, fallbackMessage = "") {
-  return error?.messageKey
-    ? {
-        messageKey: error.messageKey,
-        messageParams: error.messageParams,
-        message: error.message,
-        uncertain: error.uncertain,
-      }
-    : { message: error?.message || fallbackMessage, uncertain: error?.uncertain };
+  if (error?.messageKey) {
+    return {
+      messageKey: error.messageKey,
+      messageParams: error.messageParams,
+      message: error.message,
+      uncertain: error.uncertain,
+    };
+  }
+  if (error?.message) return { message: error.message, uncertain: error.uncertain };
+  if (typeof fallbackMessage === "string") return { message: fallbackMessage, uncertain: error?.uncertain };
+  return { ...fallbackMessage, uncertain: error?.uncertain };
 }
 
 export function resolveLocalizedMessage(message, t) {

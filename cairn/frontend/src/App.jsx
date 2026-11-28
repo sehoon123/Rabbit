@@ -811,7 +811,7 @@ function GlobalSearch({ setToast, placeholder, shortcutLabel = "" }) {
 }
 
 function AuditPage({ setToast }) {
-  const { formatDateTime } = useI18n();
+  const { t, formatDateTime } = useI18n();
   const [entries, setEntries] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -821,7 +821,7 @@ function AuditPage({ setToast }) {
       const list = await apiRequest("/api/audit?limit=100");
       setEntries(Array.isArray(list) ? list : []);
     } catch (error) {
-      if (!silent) setToast({ type: "danger", ...toastMessage(error, "审计日志加载失败") });
+      if (!silent) setToast({ type: "danger", ...toastMessage(error, { messageKey: "audit.loadFailed" }) });
     } finally {
       if (!silent) setLoading(false);
     }
@@ -848,12 +848,12 @@ function AuditPage({ setToast }) {
     <>
       <PageHeader
         icon={History}
-        title="审计日志"
-        subtitle="记录关键操作的时间、对象与详情"
+        title={t("audit.title")}
+        subtitle={t("audit.subtitle")}
         actions={
           <button className="ghost-button" type="button" onClick={() => load()}>
             <RefreshCw size={18} />
-            刷新
+            {t("common.refresh")}
           </button>
         }
       />
@@ -861,26 +861,26 @@ function AuditPage({ setToast }) {
         <article className="vuln-table-card audit-card">
           <header className="vuln-table-title">
             <div>
-              <h2>操作记录</h2>
-              <p>最近 100 条关键操作，每 10 秒自动刷新</p>
+              <h2>{t("audit.recordsTitle")}</h2>
+              <p>{t("audit.recordsHelp")}</p>
             </div>
             <span className="status-pill">
               <span className="dot success" />
-              <span>{entries.length} 条</span>
+              <span>{t("audit.entryCount", { count: entries.length })}</span>
             </span>
           </header>
           <div className="audit-head">
-            <span>时间</span>
-            <span>操作</span>
-            <span>摘要</span>
-            <span>对象</span>
-            <span>操作者</span>
+            <span>{t("audit.time")}</span>
+            <span>{t("audit.action")}</span>
+            <span>{t("audit.summary")}</span>
+            <span>{t("audit.target")}</span>
+            <span>{t("audit.actor")}</span>
           </div>
           <div className="audit-body">
             {loading ? (
-              <EmptyState icon={Loader2} title="正在加载审计日志" />
+              <EmptyState icon={Loader2} title={t("audit.loading")} />
             ) : entries.length === 0 ? (
-              <EmptyState icon={History} title="暂无审计记录" subtitle="关键操作发生后会在这里留痕。" />
+              <EmptyState icon={History} title={t("audit.emptyTitle")} subtitle={t("audit.emptyBody")} />
             ) : (
               entries.map((entry) => (
                 <div className="audit-row" key={entry.id}>
@@ -890,12 +890,12 @@ function AuditPage({ setToast }) {
                   </span>
                   <div className="audit-summary-cell">
                     <strong title={entry.summary}>{entry.summary}</strong>
-                    {entry.detail && <span title={entry.detail}>{clampText(entry.detail, 80)}</span>}
+                    {entry.detail && <span title={entry.detail}>{entry.detail}</span>}
                   </div>
                   <code title={`${entry.target_type || ""} ${entry.target_id || ""}`.trim()}>
-                    {entry.target_type ? `${entry.target_type}${entry.target_id ? `:${entry.target_id}` : ""}` : "-"}
+                    {entry.target_type ? `${entry.target_type}${entry.target_id ? `:${entry.target_id}` : ""}` : t("audit.notAvailable")}
                   </code>
-                  <span className="audit-actor">{entry.actor || "-"}</span>
+                  <span className="audit-actor">{entry.actor || t("audit.notAvailable")}</span>
                 </div>
               ))
             )}
@@ -1212,7 +1212,7 @@ function DashboardPage({ runAction, setToast }) {
       setWorkerObservability(workerTelemetry);
       setLastUpdated(new Date());
     } catch (error) {
-      if (!silent) setToast({ type: "danger", ...toastMessage(error, "仪表盘数据加载失败") });
+      if (!silent) setToast({ type: "danger", ...toastMessage(error, { messageKey: "dashboard.loadFailed" }) });
     } finally {
       if (!silent) setLoading(false);
     }
@@ -1289,68 +1289,68 @@ function DashboardPage({ runAction, setToast }) {
   }, [workers]);
 
   const quickActions = [
-    { key: "new", label: "新建项目", desc: "定义起点、目标和提示", icon: Plus, onClick: () => setNewOpen(true) },
-    { key: "vulns", label: "漏洞报告", desc: "查看与管理漏洞", icon: AlertTriangle, onClick: () => go("#/vulnerabilities") },
-    { key: "workers", label: "工作节点", desc: "状态与模型配置", icon: Monitor, onClick: () => go("#/workers") },
-    { key: "templates", label: "模板", desc: "复用项目模板", icon: FileText, onClick: () => go("#/templates") },
-    { key: "audit", label: "审计日志", desc: "查看关键操作留痕", icon: History, onClick: () => go("#/audit") },
+    { key: "new", label: t("dashboard.newProject"), desc: t("dashboard.newProjectHelp"), icon: Plus, onClick: () => setNewOpen(true) },
+    { key: "vulns", label: t("dashboard.vulnerabilityReports"), desc: t("dashboard.vulnerabilityReportsHelp"), icon: AlertTriangle, onClick: () => go("#/vulnerabilities") },
+    { key: "workers", label: t("dashboard.workers"), desc: t("dashboard.workersHelp"), icon: Monitor, onClick: () => go("#/workers") },
+    { key: "templates", label: t("dashboard.templates"), desc: t("dashboard.templatesHelp"), icon: FileText, onClick: () => go("#/templates") },
+    { key: "audit", label: t("dashboard.auditLog"), desc: t("dashboard.auditLogHelp"), icon: History, onClick: () => go("#/audit") },
   ];
 
   return (
     <>
       <PageHeader
         icon={Home}
-        title="仪表盘"
-        subtitle="系统全局概览：项目、风险、Worker 与最近活动"
+        title={t("dashboard.title")}
+        subtitle={t("dashboard.subtitle")}
         actions={
           <>
             <div className="status-pill">
               <span className="dot success" />
-              <span>{lastUpdated ? formatTimeOfDay(lastUpdated) : "待更新"}</span>
+              <span>{lastUpdated ? formatTimeOfDay(lastUpdated) : t("dashboard.pendingUpdate")}</span>
             </div>
             <button className="ghost-button" type="button" onClick={() => load()}>
               <RefreshCw size={18} />
-              刷新
+              {t("common.refresh")}
             </button>
           </>
         }
       />
       <section className="content-wrap dashboard-shell">
         {loading ? (
-          <EmptyState icon={Loader2} title="正在加载仪表盘" />
+          <EmptyState icon={Loader2} title={t("dashboard.loading")} />
         ) : (
           <>
             <div className="metric-grid dashboard-metric-grid">
               <MetricCard
-                label="全部项目"
+                label={t("dashboard.allProjects")}
                 value={projectCounts.total}
                 tone="info"
                 icon={Folder}
-                description="所有项目总数"
+                description={t("dashboard.allProjectsHelp")}
                 onClick={() => go("#/projects")}
               />
               <MetricCard
-                label="运行中项目"
+                label={t("dashboard.activeProjects")}
                 value={projectCounts.active}
                 tone="success"
                 icon={Play}
-                description="当前正在执行"
+                description={t("dashboard.activeProjectsHelp")}
                 onClick={() => queueRoutePreset(PROJECT_PRESET_STORAGE_KEY, { status: "active" }, "#/projects")}
               />
               <MetricCard
-                label="漏洞总数"
+                label={t("dashboard.vulnerabilityTotal")}
                 value={statusDistribution.total || 0}
                 tone="high"
                 icon={ShieldAlert}
-                description="当前纳入管理的漏洞"
+                description={t("dashboard.vulnerabilityTotalHelp")}
                 onClick={() => go("#/vulnerabilities")}
               />
               <MetricCard
-                label="在线 Worker"
+                label={t("dashboard.onlineWorkers")}
                 value={workerCounts.online}
                 tone="violet"
                 icon={Monitor}
-                description="当前可接收任务"
+                description={t("dashboard.onlineWorkersHelp")}
                 onClick={() => queueRoutePreset(WORKER_PRESET_STORAGE_KEY, { status: "online" }, "#/workers")}
               />
             </div>
@@ -1364,16 +1364,16 @@ function DashboardPage({ runAction, setToast }) {
             <div className="dashboard-ops-grid">
               <section className="vuln-analysis-card dashboard-entity-card">
                 <header>
-                  <h3>项目概览</h3>
-                  <span>{projectCounts.total} 个项目</span>
+                  <h3>{t("dashboard.projectOverview")}</h3>
+                  <span>{t("dashboard.projectCount", { count: projectCounts.total })}</span>
                 </header>
                 <div className="dashboard-inline-stats">
-                  <MiniStat label="运行中" value={projectCounts.active} />
-                  <MiniStat label="已完成" value={projectCounts.completed} />
-                  <MiniStat label="已停止" value={projectCounts.stopped} />
+                  <MiniStat label={t("projectStatus.active")} value={projectCounts.active} />
+                  <MiniStat label={t("projectStatus.completed")} value={projectCounts.completed} />
+                  <MiniStat label={t("projectStatus.stopped")} value={projectCounts.stopped} />
                 </div>
                 {recentProjects.length === 0 ? (
-                  <p className="analysis-empty">暂无项目数据</p>
+                  <p className="analysis-empty">{t("dashboard.noProjectData")}</p>
                 ) : (
                   <div className="dashboard-entity-list">
                     {recentProjects.map((project) => {
@@ -1388,7 +1388,10 @@ function DashboardPage({ runAction, setToast }) {
                           <div className="dashboard-entity-copy">
                             <strong title={project.title}>{project.title}</strong>
                             <small>
-                              {project.id} · 更新于 {formatDateTime(project.updated_at || project.created_at)}
+                              {t("dashboard.projectUpdatedAt", {
+                                id: project.id,
+                                time: formatDateTime(project.updated_at || project.created_at),
+                              })}
                             </small>
                           </div>
                           <Badge tone={meta.tone}>{meta.label}</Badge>
@@ -1400,17 +1403,17 @@ function DashboardPage({ runAction, setToast }) {
               </section>
               <section className="vuln-analysis-card dashboard-entity-card">
                 <header>
-                  <h3>Worker 状态</h3>
-                  <span>{workerCounts.total} 个节点</span>
+                  <h3>{t("dashboard.workerStatus")}</h3>
+                  <span>{t("dashboard.workerCount", { count: workerCounts.total })}</span>
                 </header>
                 <div className="dashboard-inline-stats">
-                  <MiniStat label="在线" value={workerCounts.online} />
-                  <MiniStat label="运行中" value={workerCounts.running} />
-                  <MiniStat label="空闲" value={workerCounts.idle} />
-                  <MiniStat label="离线" value={workerCounts.offline} />
+                  <MiniStat label={t("dashboard.online")} value={workerCounts.online} />
+                  <MiniStat label={t("workerStatus.busy")} value={workerCounts.running} />
+                  <MiniStat label={t("workerStatus.idle")} value={workerCounts.idle} />
+                  <MiniStat label={t("workerStatus.offline")} value={workerCounts.offline} />
                 </div>
                 {workerHighlights.length === 0 ? (
-                  <p className="analysis-empty">暂无 Worker 数据</p>
+                  <p className="analysis-empty">{t("dashboard.noWorkerData")}</p>
                 ) : (
                   <div className="dashboard-entity-list">
                     {workerHighlights.map((worker) => {
@@ -1427,7 +1430,7 @@ function DashboardPage({ runAction, setToast }) {
                             <small title={worker.current_task || ""}>
                               {worker.current_task
                                 ? clampText(worker.current_task, 56)
-                                : `最近心跳 ${formatRelative(worker.last_heartbeat_seconds_ago)}`}
+                                : t("dashboard.lastHeartbeat", { time: formatRelative(worker.last_heartbeat_seconds_ago) })}
                             </small>
                           </div>
                           <Badge tone={meta.tone}>{meta.label}</Badge>
@@ -1441,11 +1444,11 @@ function DashboardPage({ runAction, setToast }) {
             <div className="dashboard-bottom-grid">
               <section className="vuln-analysis-card dashboard-activity-card">
                 <header>
-                  <h3>最近活动</h3>
-                  <span>最新发现</span>
+                  <h3>{t("dashboard.recentActivity")}</h3>
+                  <span>{t("dashboard.latestDiscoveries")}</span>
                 </header>
                 {recentActivity.length === 0 ? (
-                  <p className="analysis-empty">暂无漏洞活动</p>
+                  <p className="analysis-empty">{t("dashboard.noVulnerabilityActivity")}</p>
                 ) : (
                   <div className="dashboard-activity-list">
                     {recentActivity.map((item) => {
@@ -1463,7 +1466,10 @@ function DashboardPage({ runAction, setToast }) {
                           </div>
                           <strong title={item.title}>{item.title}</strong>
                           <p>
-                            {item.project_name} · {formatDateTime(item.discovered_at)}
+                            {t("dashboard.activityMeta", {
+                              project: item.project_name,
+                              time: formatDateTime(item.discovered_at),
+                            })}
                           </p>
                         </button>
                       );
@@ -1473,8 +1479,8 @@ function DashboardPage({ runAction, setToast }) {
               </section>
               <section className="vuln-analysis-card dashboard-quick-card">
                 <header>
-                  <h3>快捷入口</h3>
-                  <span>常用入口</span>
+                  <h3>{t("dashboard.quickAccess")}</h3>
+                  <span>{t("dashboard.commonDestinations")}</span>
                 </header>
                 <div className="quick-action-grid">
                   {quickActions.map((action) => (
@@ -4524,11 +4530,12 @@ function buildStatusDistribution(items) {
 }
 
 function VulnerabilityTrend({ data }) {
+  const { t } = useI18n();
   const series = [
-    ["critical", "严重", "#ff375f"],
-    ["high", "高危", "#ff7a1a"],
-    ["medium", "中危", "#f5b700"],
-    ["low", "低危", "#0a84ff"],
+    ["critical", localizedSeverityLabel(t, "critical"), "#ff375f"],
+    ["high", localizedSeverityLabel(t, "high"), "#ff7a1a"],
+    ["medium", localizedSeverityLabel(t, "medium"), "#f5b700"],
+    ["low", localizedSeverityLabel(t, "low"), "#0a84ff"],
   ];
   const hasData = data.some((item) => item.total > 0);
   const max = Math.max(1, ...data.flatMap((item) => series.map(([key]) => item[key] || 0)));
@@ -4542,14 +4549,14 @@ function VulnerabilityTrend({ data }) {
   return (
     <section className="vuln-analysis-card">
       <header>
-        <h3>漏洞趋势</h3>
-        <span>近 7 天</span>
+        <h3>{t("dashboard.vulnerabilityTrend")}</h3>
+        <span>{t("dashboard.lastSevenDays")}</span>
       </header>
       {!hasData ? (
-        <p className="analysis-empty">近 7 天暂无新发现</p>
+        <p className="analysis-empty">{t("dashboard.noRecentDiscoveries")}</p>
       ) : (
         <>
-          <svg className="trend-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label="漏洞趋势">
+          <svg className="trend-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={t("dashboard.vulnerabilityTrendChart")}>
             {series.map(([key, label, color]) => (
               <polyline
                 key={key}
@@ -4570,7 +4577,11 @@ function VulnerabilityTrend({ data }) {
                   cy={pointY(item[key])}
                   r="2.8"
                   fill={color}
-                  aria-label={`${item.date} ${label} ${item[key] || 0}`}
+                  aria-label={t("dashboard.trendPoint", {
+                    date: item.date,
+                    severity: label,
+                    count: item[key] || 0,
+                  })}
                 />
               )),
             )}
@@ -4600,12 +4611,12 @@ function SeverityTopList({ items, onSelect }) {
   return (
     <section className="vuln-analysis-card severity-top-card">
       <header>
-        <h3>严重漏洞 TOP 5</h3>
-        <span>{items.length} 条</span>
+        <h3>{t("dashboard.severityTop")}</h3>
+        <span>{t("dashboard.vulnerabilityCount", { count: items.length })}</span>
       </header>
       <div className="severity-top-list">
         {items.length === 0 ? (
-          <p className="analysis-empty">暂无漏洞</p>
+          <p className="analysis-empty">{t("dashboard.noVulnerabilities")}</p>
         ) : (
           items.map((item, index) => {
             const meta = severityMeta(t, item.severity);
@@ -4630,6 +4641,7 @@ function SeverityTopList({ items, onSelect }) {
 }
 
 function VulnerabilityStatusDistribution({ data }) {
+  const { t } = useI18n();
   const total = Math.max(0, data.total || 0);
   const confirmed = data.confirmed || 0;
   const ignored = data.ignored || 0;
@@ -4640,14 +4652,14 @@ function VulnerabilityStatusDistribution({ data }) {
   return (
     <section className="vuln-analysis-card status-distribution-card">
       <header>
-        <h3>状态分布</h3>
-        <span>实时数据</span>
+        <h3>{t("dashboard.statusDistribution")}</h3>
+        <span>{t("dashboard.liveData")}</span>
       </header>
       {total === 0 ? (
-        <p className="analysis-empty">暂无状态数据</p>
+        <p className="analysis-empty">{t("dashboard.noStatusData")}</p>
       ) : (
         <div className="status-distribution">
-          <svg viewBox="0 0 96 96" role="img" aria-label="漏洞状态分布">
+          <svg viewBox="0 0 96 96" role="img" aria-label={t("dashboard.vulnerabilityStatusChart")}>
             <circle className="donut-track" cx="48" cy="48" r={radius} />
             <circle
               className="donut-segment confirmed"
@@ -4668,18 +4680,18 @@ function VulnerabilityStatusDistribution({ data }) {
               {total}
             </text>
             <text x="48" y="59" textAnchor="middle" className="donut-caption">
-              总计
+              {t("dashboard.total")}
             </text>
           </svg>
           <div className="status-distribution-list">
             <span>
               <i className="status-dot confirmed" />
-              已确认
+              {t("review.confirmed")}
               <strong>{confirmed}</strong>
             </span>
             <span>
               <i className="status-dot ignored" />
-              已忽略
+              {t("review.ignored")}
               <strong>{ignored}</strong>
             </span>
           </div>

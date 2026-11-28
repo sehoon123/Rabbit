@@ -11,6 +11,7 @@ import {
   createLocaleSideEffectController,
   createTranslator,
   dictionaryParity,
+  errorMessageDescriptor,
   formatDateKey,
   formatDateTime,
   formatRelative,
@@ -172,6 +173,16 @@ test("relative presentation covers seconds, minutes, hours, and days in both loc
     assert.match(formatRelative(seconds, "ko-KR"), new RegExp(koUnit));
     assert.match(formatRelative(seconds, "en"), new RegExp(enUnit));
   }
+});
+
+test("async fallback descriptors resolve at render while raw server errors stay unchanged", () => {
+  const fallback = errorMessageDescriptor({}, { messageKey: "dashboard.loadFailed" });
+  const raw = errorMessageDescriptor({ message: "raw server detail", uncertain: true }, { messageKey: "dashboard.loadFailed" });
+
+  assert.equal(resolveLocalizedMessage(fallback, createTranslator("ko-KR")), "대시보드 데이터를 불러오지 못했습니다");
+  assert.equal(resolveLocalizedMessage(fallback, createTranslator("en")), "Failed to load dashboard data");
+  assert.deepEqual(raw, { message: "raw server detail", uncertain: true });
+  assert.equal(resolveLocalizedMessage(raw, createTranslator("ko-KR")), "raw server detail");
 });
 
 test("delayed project status descriptors resolve with the translator current at render", () => {
