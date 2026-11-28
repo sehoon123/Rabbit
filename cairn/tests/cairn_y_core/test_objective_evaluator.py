@@ -159,10 +159,10 @@ def _build_real_run(
     root: Path,
     *,
     expected: bytes,
-    elapsed_ms: int = 12,
+    elapsed_ms: int | None = None,
     complete_after_snapshot: bool = False,
     manifest: ObjectiveRunManifest | None = None,
-) -> tuple[Path, RedactedObjectiveTrace, str]:
+) -> tuple[Path, RedactedObjectiveTrace, str, dict[str, str]]:
     root.mkdir(parents=True, exist_ok=True)
     run_dir = root / "run"
     manifest = manifest or _manifest()
@@ -171,6 +171,7 @@ def _build_real_run(
         run_dir, manifest, source_root=SOURCE_ROOT, forbidden_literals=forbidden,
     )
     assert (run_dir / "manifest.json").exists()  # persisted before Project/execution creation
+    run_started = time.monotonic()
 
     created = server.post(
         "/projects",
@@ -199,7 +200,7 @@ def _build_real_run(
         project_id=project_id,
         step_id=step_id,
         identity=identity,
-        deadline_monotonic=time.monotonic() + manifest.budgets.wall_ms / 1000,
+        deadline_monotonic=run_started + manifest.budgets.wall_ms / 1000,
         max_calls=4,
         max_artifact_bytes=4096,
         max_result_bytes=4096,
@@ -242,7 +243,11 @@ def _build_real_run(
         schema_version="rabbit-objective-trace/v1",
         run_id=manifest.run_id,
         manifest_sha256=manifest_digest,
-        elapsed_ms=elapsed_ms,
+        elapsed_ms=(
+            elapsed_ms
+            if elapsed_ms is not None
+            else int((time.monotonic() - run_started) * 1000)
+        ),
         timed_out=False,
         usage=UsageRecord(tool_call_count=2, tool_bytes=len(actual), observed_max_concurrency=1),
         linkage=EvidenceLink(
@@ -288,7 +293,7 @@ def _build_real_run(
         ),
     )
     trace_digest = write_trace(run_dir, trace, forbidden_literals=forbidden)
-    write_private_evidence(
+    bundle_digest = write_private_evidence(
         run_dir,
         actual=actual,
         expected=expected,
@@ -304,16 +309,21 @@ def _build_real_run(
         assert completed.status_code == 200, completed.text
         assert server.get(f"/projects/{project_id}").json()["project"]["status"] == "completed"
     protocol.close()
-    return run_dir, trace, project_id
+    return run_dir, trace, project_id, {
+        "expected_manifest_sha256": manifest_digest,
+        "expected_trace_sha256": trace_digest,
+        "expected_evidence_bundle_sha256": bundle_digest,
+    }
 
 
 def test_real_fastapi_exact_evidence_accepted_and_descriptor_subprocess_is_deterministic(
     server: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     expected = b"objective exact evidence\x00\xff"
-    run_dir, trace, _project_id = _build_real_run(server, monkeypatch, tmp_path, expected=expected)
+    run_dir, trace, _project_id, pins = _build_real_run(
+        server, monkeypatch, tmp_path, expected=expected,
+    )
 
-    pins = _run_pins(run_dir)
     first = run_evaluator_subprocess(
         run_dir.resolve(), (tmp_path / "result-a" / "result.json").resolve(), **pins,
     )
@@ -347,7 +357,7 @@ def test_real_fastapi_exact_evidence_accepted_and_descriptor_subprocess_is_deter
 def test_false_rabbit_completion_cannot_override_rejected_oracle(
     server: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    run_dir, _trace, project_id = _build_real_run(
+    run_dir, _trace, project_id, pins = _build_real_run(
         server,
         monkeypatch,
         tmp_path,
@@ -357,8 +367,7 @@ def test_false_rabbit_completion_cannot_override_rejected_oracle(
     assert server.get(f"/projects/{project_id}").json()["project"]["status"] == "completed"
 
     result = run_evaluator_subprocess(
-        run_dir.resolve(), (tmp_path / "rejected" / "result.json").resolve(),
-        **_run_pins(run_dir),
+        run_dir.resolve(), (tmp_path / "rejected" / "result.json").resolve(), **pins,
     )
     assert result.verdict == "rejected" and not result.solved
     assert result.reason_code == "evidence_mismatch" and result.linkage_verified
@@ -368,7 +377,7 @@ def test_budget_excess_is_censored_with_null_provider_usage(
     server: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     expected = b"objective exact evidence\x00\xff"
-    run_dir, _trace, _project_id = _build_real_run(
+    run_dir, _trace, _project_id, _pins = _build_real_run(
         server, monkeypatch, tmp_path, expected=expected, elapsed_ms=30_000
     )
     result = evaluate_run(run_dir)
@@ -423,6 +432,38 @@ def test_manifest_writer_verifies_candidate_head_and_session_bundle(tmp_path: Pa
     wrong_session["session_bundle_sha256"] = "sha256:" + "0" * 64
     with pytest.raises(ValueError, match="session bundle"):
         ObjectiveRunManifest.model_validate(wrong_session, strict=True)
+
+
+def test_manifest_writer_rejects_nonignored_untracked_worktree_input(tmp_path: Path) -> None:
+    source_root = (tmp_path / "source").resolve()
+    source_root.mkdir()
+    (source_root / ".gitignore").write_text(".venv/\n")
+    (source_root / "tracked.txt").write_text("tracked\n")
+    for command in (
+        ("git", "init", "-q"),
+        ("git", "config", "user.name", "Objective Test"),
+        ("git", "config", "user.email", "objective@example.invalid"),
+        ("git", "add", ".gitignore", "tracked.txt"),
+        ("git", "commit", "-qm", "fixture"),
+    ):
+        subprocess.run(command, cwd=source_root, check=True)
+
+    ignored = source_root / ".venv"
+    ignored.mkdir()
+    (ignored / "cache").write_text("ignored\n")
+    revision, clean = derive_source_state(source_root)
+    assert clean
+
+    prompt = source_root / "untracked-prompt.txt"
+    prompt.write_text("runtime input\n")
+    assert derive_source_state(source_root) == (revision, False)
+    manifest = _manifest().model_copy(update={"source_revision": revision})
+    with pytest.raises(ValueError, match="source state"):
+        write_manifest(
+            (tmp_path / "run").resolve(), manifest,
+            source_root=source_root, forbidden_literals=(),
+        )
+    assert not (tmp_path / "run").exists()
 
 
 def _clone_run(source: Path, destination: Path) -> Path:
@@ -503,7 +544,7 @@ def test_one_byte_tamper_never_accepts(
     tmp_path: Path,
     relative: str,
 ) -> None:
-    source, _trace, _project_id = _build_real_run(
+    source, _trace, _project_id, _pins = _build_real_run(
         server, monkeypatch, tmp_path / "source", expected=b"objective exact evidence\x00\xff"
     )
     run_dir = _clone_run(source, tmp_path / "tampered")
@@ -526,7 +567,7 @@ def test_unsafe_private_file_boundary_fails_without_reading_special_file(
     tmp_path: Path,
     kind: str,
 ) -> None:
-    source, _trace, _project_id = _build_real_run(
+    source, _trace, _project_id, _pins = _build_real_run(
         server, monkeypatch, tmp_path / "source", expected=b"objective exact evidence\x00\xff"
     )
     run_dir = _clone_run(source, tmp_path / kind)
@@ -549,7 +590,7 @@ def test_unsafe_private_file_boundary_fails_without_reading_special_file(
 def test_run_path_spoof_is_ignored_and_existing_output_is_fatal(
     server: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    run_dir, _trace, _project_id = _build_real_run(
+    run_dir, _trace, _project_id, _pins = _build_real_run(
         server, monkeypatch, tmp_path, expected=b"objective exact evidence\x00\xff"
     )
     (run_dir / "result.json").write_bytes(b'{"spoof":true}')
@@ -564,7 +605,7 @@ def test_run_path_spoof_is_ignored_and_existing_output_is_fatal(
 def test_partial_child_output_is_never_promoted(
     server: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    run_dir, _trace, _project_id = _build_real_run(
+    run_dir, _trace, _project_id, _pins = _build_real_run(
         server, monkeypatch, tmp_path, expected=b"objective exact evidence\x00\xff"
     )
 
@@ -582,7 +623,7 @@ def test_partial_child_output_is_never_promoted(
 def test_derived_tool_budgets_censor_with_null_usage(
     server: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    run_dir, _trace, _ = _build_real_run(
+    run_dir, _trace, _, _pins = _build_real_run(
         server,
         monkeypatch,
         tmp_path,
@@ -599,6 +640,39 @@ def test_derived_tool_budgets_censor_with_null_usage(
     assert result.verdict == "censored"
     assert result.reason_code == "tool_byte_budget_exceeded"
     assert not result.budget_observation_complete
+
+
+def test_null_usage_call_count_alone_enforces_tool_call_cap(
+    server: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    run_dir, _trace, _, _pins = _build_real_run(
+        server,
+        monkeypatch,
+        tmp_path,
+        expected=b"objective exact evidence\x00\xff",
+        manifest=_manifest(max_tool_calls=1, max_tool_bytes=4096),
+    )
+    _reseal_run(
+        run_dir,
+        mutate_trace=lambda value: value["usage"].update(
+            {"tool_call_count": None, "tool_bytes": None}
+        ),
+    )
+    result = evaluate_run(run_dir)
+    assert result.verdict == "censored"
+    assert result.reason_code == "tool_call_budget_exceeded"
+    assert not result.budget_observation_complete
+
+
+def test_successful_read_requires_artifact_id() -> None:
+    with pytest.raises(ValueError, match="successful read"):
+        ManagedCallRecord(
+            ordinal=1,
+            call_id="pi1-" + "0" * 64,
+            tool_name="read_artifact",
+            status="success",
+            charged_bytes=0,
+        )
 
 
 def test_trace_rejects_telemetry_that_disagrees_with_derived_charges() -> None:
@@ -646,7 +720,7 @@ def test_snapshot_must_be_exact_project_detail_projection(
     tmp_path: Path,
     mutation: str,
 ) -> None:
-    source, _trace, _ = _build_real_run(
+    source, _trace, _, _pins = _build_real_run(
         server, monkeypatch, tmp_path / "source", expected=b"objective exact evidence\x00\xff"
     )
     run_dir = _clone_run(source, tmp_path / mutation)
@@ -662,14 +736,17 @@ def test_snapshot_must_be_exact_project_detail_projection(
     assert result.verdict == "invalid" and result.reason_code == "structural_linkage_invalid"
 
 
-@pytest.mark.parametrize("mutation", ["horizon", "post_finish", "uncertain", "multi_artifact"])
+@pytest.mark.parametrize(
+    "mutation",
+    ["horizon", "post_finish", "selected_read_zero_charge", "uncertain", "multi_artifact"],
+)
 def test_coherently_rebuilt_false_managed_chain_is_invalid(
     server: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     mutation: str,
 ) -> None:
-    source, _trace, _ = _build_real_run(
+    source, _trace, _, _pins = _build_real_run(
         server, monkeypatch, tmp_path / "source", expected=b"objective exact evidence\x00\xff"
     )
     run_dir = _clone_run(source, tmp_path / mutation)
@@ -681,6 +758,20 @@ def test_coherently_rebuilt_false_managed_chain_is_invalid(
             value["managed_calls"].append({
                 "ordinal": 3,
                 "call_id": "pi1-" + "3" * 64,
+                "tool_name": "read_artifact",
+                "status": "success",
+                "charged_bytes": 0,
+                "artifact_id": value["linkage"]["artifact_id"],
+                "fact_id": None,
+                "step_id": None,
+                "outcome_fact_id": None,
+            })
+            value["usage"]["tool_call_count"] = 3
+        elif mutation == "selected_read_zero_charge":
+            value["managed_calls"][1]["ordinal"] = 3
+            value["managed_calls"].insert(1, {
+                "ordinal": 2,
+                "call_id": "pi1-" + "5" * 64,
                 "tool_name": "read_artifact",
                 "status": "success",
                 "charged_bytes": 0,
@@ -723,7 +814,7 @@ def test_coherently_rebuilt_false_managed_chain_is_invalid(
 def test_wall_cutoff_and_known_cache_input_lower_bound_are_censored(
     server: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    source, _trace, _ = _build_real_run(
+    source, _trace, _, _pins = _build_real_run(
         server, monkeypatch, tmp_path / "source", expected=b"objective exact evidence\x00\xff"
     )
     wall = _clone_run(source, tmp_path / "wall")
@@ -749,10 +840,9 @@ def test_subprocess_rejects_coherent_input_replacement_before_spawn(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    run_dir, _trace, _ = _build_real_run(
+    run_dir, _trace, _, pins = _build_real_run(
         server, monkeypatch, tmp_path, expected=b"objective exact evidence\x00\xff"
     )
-    pins = _run_pins(run_dir)
     _reseal_run(run_dir, mutate_trace=lambda value: value.update({"elapsed_ms": 13}))
     monkeypatch.setattr(
         "cairn.objective_evaluator.subprocess.run",
@@ -769,7 +859,7 @@ def test_filesystem_modes_entries_and_path_aliases_are_rejected(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    source, _trace, _ = _build_real_run(
+    source, _trace, _, _pins = _build_real_run(
         server, monkeypatch, tmp_path / "source", expected=b"objective exact evidence\x00\xff"
     )
     unexpected = _clone_run(source, tmp_path / "unexpected")
@@ -799,15 +889,57 @@ def test_filesystem_modes_entries_and_path_aliases_are_rejected(
         )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor and link boundary")
+def test_staging_path_substitution_never_promotes_replacement(
+    server: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    run_dir, _trace, _, pins = _build_real_run(
+        server, monkeypatch, tmp_path / "fixture", expected=b"objective exact evidence\x00\xff"
+    )
+    output = tmp_path / "substituted-result" / "result.json"
+    held_name = ".held-original-stage"
+    original_link = os.link
+    promotion_attempted = False
+
+    def replace_staging_then_link(source, destination, *args, **kwargs):
+        nonlocal promotion_attempted
+        if (
+            isinstance(source, str)
+            and source.startswith(".result.")
+            and destination == "result.json"
+            and kwargs.get("src_dir_fd") == kwargs.get("dst_dir_fd")
+        ):
+            promotion_attempted = True
+            directory_fd = kwargs["src_dir_fd"]
+            os.rename(source, held_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            replacement_fd = os.open(
+                source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd,
+            )
+            try:
+                os.write(replacement_fd, b'{"hostile":"replacement"}')
+            finally:
+                os.close(replacement_fd)
+        return original_link(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr("cairn.objective_evaluator.os.link", replace_staging_then_link)
+    with pytest.raises(ValueError, match="held staging inode"):
+        run_evaluator_subprocess(run_dir, output, **pins)
+
+    assert promotion_attempted
+    assert (output.parent / held_name).is_file()
+    assert not output.exists()
+
+
 def test_result_directory_replacement_and_post_link_fsync_failure_do_not_publish(
     server: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    run_dir, _trace, _ = _build_real_run(
+    run_dir, _trace, _, pins = _build_real_run(
         server, monkeypatch, tmp_path / "fixture", expected=b"objective exact evidence\x00\xff"
     )
-    pins = _run_pins(run_dir)
     original_run = subprocess.run
     result_dir = tmp_path / "race-result"
 

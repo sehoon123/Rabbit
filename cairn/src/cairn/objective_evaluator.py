@@ -148,6 +148,8 @@ class ManagedCallRecord(_StrictModel):
                 raise ValueError("finish records charge zero bytes")
         elif any(value is not None for value in (self.fact_id, self.step_id, self.outcome_fact_id)):
             raise ValueError("read record contains an unrelated reference")
+        elif self.status == "success" and self.artifact_id is None:
+            raise ValueError("successful read must identify its Artifact")
         return self
 
 
@@ -312,7 +314,7 @@ def derive_source_state(source_root: Path) -> tuple[str, bool]:
             check=True, capture_output=True, text=True,
         ).stdout.strip()
         status = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain=v1", "--untracked-files=no"],
+            ["git", "-C", str(root), "status", "--porcelain=v1", "--untracked-files=all"],
             check=True, capture_output=True, text=True,
         ).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
@@ -444,8 +446,8 @@ def atomic_create_new(
             if count <= 0:
                 raise OSError("short atomic write")
             written += count
-        os.fsync(fd)
         os.fchmod(fd, mode)
+        os.fsync(fd)
         os.link(temporary, path, follow_symlinks=False)
         _fsync_directory(parent)
     finally:
@@ -687,9 +689,14 @@ def _managed_linkage_valid(trace: RedactedObjectiveTrace) -> bool:
         item for item in finishes
         if item.step_id == link.step_id and item.outcome_fact_id == link.outcome_fact_id
     ]
+    selected_reads = [
+        item for item in trace.managed_calls
+        if item.tool_name == "read_artifact" and item.artifact_id == link.artifact_id
+    ]
     return (
         len(publishes) == len(matching_publishes) == 1
         and len(finishes) == len(matching_finishes) == 1
+        and all(item.charged_bytes == link.artifact_byte_length for item in selected_reads)
         and matching_publishes[0].ordinal < matching_finishes[0].ordinal
         and matching_finishes[0] is trace.managed_calls[-1]
         and not any(
@@ -983,20 +990,42 @@ def run_evaluator_subprocess(
         if not _same_inode(os.stat(result_resolved), os.fstat(result_fd)):
             raise ValueError("result directory path changed during evaluation")
         os.fsync(stage_fd)
+        held_stage = os.fstat(stage_fd)
+        named_stage = os.stat(staging_name, dir_fd=result_fd, follow_symlinks=False)
+        if (
+            not _same_inode(initial_stage, held_stage)
+            or not _same_inode(named_stage, held_stage)
+            or held_stage.st_nlink != 1
+        ):
+            raise ValueError("result staging name changed before promotion")
         try:
             os.link(
                 staging_name, result_path.name,
                 src_dir_fd=result_fd, dst_dir_fd=result_fd, follow_symlinks=False,
             )
             promoted = True
+            held_stage = os.fstat(stage_fd)
             linked_stage = os.stat(staging_name, dir_fd=result_fd, follow_symlinks=False)
             linked_final = os.stat(result_path.name, dir_fd=result_fd, follow_symlinks=False)
-            if not _same_inode(linked_stage, linked_final) or linked_final.st_nlink != 2:
-                raise ValueError("result promotion did not preserve the staging inode")
+            if (
+                not _same_inode(initial_stage, held_stage)
+                or not _same_inode(linked_stage, held_stage)
+                or not _same_inode(linked_final, held_stage)
+                or held_stage.st_nlink != 2
+                or linked_stage.st_nlink != 2
+                or linked_final.st_nlink != 2
+            ):
+                raise ValueError("result promotion did not preserve the held staging inode")
             os.fsync(result_fd)
             os.unlink(staging_name, dir_fd=result_fd)
+            held_stage = os.fstat(stage_fd)
             final = os.stat(result_path.name, dir_fd=result_fd, follow_symlinks=False)
-            if not _same_inode(linked_final, final) or final.st_nlink != 1:
+            if (
+                not _same_inode(initial_stage, held_stage)
+                or not _same_inode(final, held_stage)
+                or held_stage.st_nlink != 1
+                or final.st_nlink != 1
+            ):
                 raise ValueError("result final inode changed during promotion")
             os.fsync(result_fd)
         except Exception:
