@@ -205,7 +205,10 @@ def test_execute_sdk_prompt_replaces_workflow_before_untrusted_graph_and_step_te
     payload["container"] = None
     payload["local"] = {"workspace_root": str(tmp_path)}
     payload["workers"][0] = _worker().model_dump()
-    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
     config = DispatchConfig.model_validate(payload)
     step = make_step().model_copy(
         update={"description": "step literal {observation_workflow}"}
@@ -265,7 +268,10 @@ def test_execute_sdk_rejects_symlinked_project_root_before_session(
     payload["container"] = None
     payload["local"] = {"workspace_root": str(tmp_path)}
     payload["workers"][0] = _worker().model_dump()
-    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
     config = DispatchConfig.model_validate(payload)
     project = make_project(steps=[make_step()])
     replacement = tmp_path / "replacement"
