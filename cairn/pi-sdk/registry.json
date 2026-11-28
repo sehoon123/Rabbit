@@ -1,0 +1,114 @@
+{
+  "sha256": "b6d2e6e94dd946c14b5ff1ad64e8f4401374126af9b169e7f87dd5ebca241211",
+  "tools": [
+    {
+      "description": "Finish this execution by referencing one Fact it produced.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "outcome_fact_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome_fact_id"
+        ],
+        "type": "object"
+      },
+      "name": "finish_step"
+    },
+    {
+      "description": "Register host-owned evidence and publish one execution-owned Fact.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "contentEncoding": "base64",
+                "description": "host-owned evidence bytes",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "tool_output",
+                  "http_request",
+                  "http_response",
+                  "screenshot",
+                  "diagnostic"
+                ]
+              },
+              "media_type": {
+                "maxLength": 255,
+                "minLength": 3,
+                "type": "string"
+              },
+              "redaction": {
+                "enum": [
+                  "none",
+                  "credentials_removed"
+                ]
+              }
+            },
+            "required": [
+              "content",
+              "kind",
+              "media_type",
+              "redaction"
+            ],
+            "type": "object"
+          },
+          "description": {
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "observation",
+              "inference",
+              "negative_result",
+              "execution_error"
+            ]
+          },
+          "source_fact_ids": {
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "description",
+          "artifact"
+        ],
+        "type": "object"
+      },
+      "name": "publish_observation"
+    },
+    {
+      "description": "Read one verified Artifact in full when it fits the execution result budget.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_id": {
+            "pattern": "^art_[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifact_id"
+        ],
+        "type": "object"
+      },
+      "name": "read_artifact"
+    }
+  ]
+}

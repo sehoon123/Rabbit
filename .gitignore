@@ -23,6 +23,7 @@ dispatch.yaml.bak
 
 cairn/frontend/node_modules/
 cairn/frontend/dist/
+cairn/pi-sdk/node_modules/
 
 # Built frontend assets — only track index.html, not the hashed bundles.
 cairn/src/cairn/server/static/assets/

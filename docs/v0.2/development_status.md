@@ -2,13 +2,13 @@
 
 마지막 갱신: 2026-11-28T03:52:52Z
 
-기준 원본: `bbb66eb8197fb667089509463a3a523abc9b15aa`
+기준 원본: `41cc569090735b5f19f165e8f49b0db07cf7f547`
 
 R0 branch: `dot/r0-v02` at `3a8cd27`
 
 Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
 
-Current automation status: S1/PR-03 Unit C remains WIP; final convergence findings are fixed and locally verified, with no additional review or acceptance loop claimed. The S2 additive migration v2 foundation is GPT-6.2 accepted with notes. The S2a live Fact plus existing-Fact finish Server/client foundation has two GPT-6.2 wire/replay review rounds fixed and locally verified; final acceptance remains pending. The final S2b managed Artifact HTTP boundary findings are fixed and locally verified; no further review or acceptance loop is claimed. The controlled Python ToolDispatcher core is GPT-6.2 Sol accepted with notes, and the bounded Goal wakeup/reconciliation slice is accepted. The Node Pi SDK adapter, actual-provider trace, evaluator, context/resource/security/target work, and migration v3 remain absent. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
+Current automation status: S1/PR-03 Unit C remains WIP; final convergence findings are fixed and locally verified, with no additional review or acceptance loop claimed. The S2 additive migration v2 foundation is GPT-6.2 accepted with notes. The S2a live Fact plus existing-Fact finish Server/client foundation has two GPT-6.2 wire/replay review rounds fixed and locally verified; final acceptance remains pending. The final S2b managed Artifact HTTP boundary findings are fixed and locally verified; no further review or acceptance loop is claimed. The controlled Python ToolDispatcher core is GPT-6.2 Sol accepted with notes, and the bounded Goal wakeup/reconciliation slice is accepted. A self-contained Node Pi SDK 1.6.0 adapter boundary and offline contract tests are implemented; the Python Execute bridge, actual-provider trace, evaluator, cleanup/Windows, context/resource/security/target work, and migration v3 remain absent or `not_run`. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -36,7 +36,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | S2a live Fact Server/client | `implemented; two_review_rounds_fixed; acceptance_pending` | execution-fenced live Fact publish, same-execution finish, enforced kind provenance, execution-scoped receipts, exact O(1) replay binding, bounded hashed relation audit, renewable-lease-safe strict client validation | final acceptance; CLI bridge, SDK, context/resources/security/target, migration v3 |
 | S2b managed Artifact Server/client | `implemented; http_boundary_findings_fixed_local_verified` | execution-state-authorized replay, bounded raw JSON parsing, threadpool-offloaded registration, 11,201,196-byte pre-parse request ceiling, strict media types, provenance-authority rejection, exact BLOB integrity, redirect-safe bounded streaming client reads, I-JSON-safe E increment, and existing atomic receipt/event behavior | accepted-release claim 없음 |
 | Controlled ToolDispatcher core | `accepted_with_notes` | immutable execution/domain types, exact three-tool registry/hash/schema/summary, scope-validated local SQLite call/budget/stage recovery, process-safe whole-invocation serialization, final-guarded managed transport, stopped exact-write recovery, Artifact→Fact replay controller, exact finish, interruptible verified full read | already-started daemon transport may linger without returning bytes or retaining the invocation lock; Windows native not run; CLI/Pi prompt/SDK/shell/remote HTTP/MCP/context/resource/security/target/Server migration absent; no performance claim |
-| R3 이후 | `not_started` | 기존 Pi CLI baseline 보존; S2 provenance, live Fact, managed Artifact API foundations와 controlled ToolDispatcher core 구현 | local Execute-only Node Pi SDK adapter, actual-provider trace, evaluator, cleanup/Windows, 이후 evidence-driven context/resource work |
+| R3 Node boundary | `implemented; offline_contract_only` | 기존 Pi CLI baseline 보존; private Node package/lock, exact Pi 1.6.0 pin, bounded JSONL framing/protocol, explicit clean injected Pi session configuration, generated Python-registry parity boundary와 offline `node:test` | Python Execute wiring, actual-provider trace/smoke, evaluator, cleanup/Windows, 이후 evidence-driven context/resource work는 `not_run` |
 
 ### S1/PR-03 Unit A immutable Decision claim
 
@@ -135,6 +135,13 @@ ValueError: ambiguous JSON outside response fence
 
 Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
+### Node Pi SDK adapter boundary
+
+- 구현: `cairn/pi-sdk`는 private package, Node `>=22.19.0`, exact `@earendil-works/pi-coding-agent` `1.6.0` pin과 독립 lock을 가진다. Adapter는 byte/LF UTF-8 JSONL framing, CRLF, split UTF-8, frame/aggregate limits, exact key/type/version/start/result correlation, duplicate ID, EOF/error/cancel/deadline 처리를 제공하고 stdout은 protocol-only, bounded diagnostics는 stderr-only다.
+- clean session contract: generated non-secret `registry.json`이 Python `DEFAULT_TOOL_REGISTRY.schemas()`와 digest를 고정하며 start schema/digest mismatch를 session 생성 전에 거부한다. Injected Pi configuration은 network model refresh와 persistent model path를 끄고 in-memory credential/settings/session, empty resources, exact three sequential custom tools, no built-ins를 사용한다. `terminate=true`는 successful Python `finish_step` result에만 허용한다.
+- event/security contract: assistant/provider content를 내보내지 않고 session/tool/agent/usage/error lifecycle만 normalize한다. credential은 `PI_API_KEY`로만 읽으며 argv/start/stdout/log에 포함하지 않는다. `agent_end`, `agent_settled`, Python domain finish, process exit는 서로 다른 상태다.
+- 범위/검증: installed Pi API를 network refresh 없이 구성하는 test와 fake injected session contract를 포함한 Node `15 passed`, Python registry/ToolDispatcher focused `46 passed`, proxy-denied full Python `835 passed`와 보존된 parser/oracle known failure `1 failed`를 확인했다. Python Execute wiring, provider call/smoke, evaluator, cleanup supervision, Windows, Server/domain schema와 performance measurement는 구현하지 않았고 `not_run`이다. CLI baseline은 변경하지 않았다.
+
 ### Controlled Python ToolDispatcher core
 
 - 구현: `cairn.dispatcher.tools`는 execution/Step/identity/deadline/call·byte budget을 묶는 immutable context와 Artifact/Observation/Call/Result domain types를 노출한다. Registry 한 곳이 고정된 초기 세 tool의 spec, transport-neutral schema, short prompt summary와 argument type을 포함한 SHA-256을 만든다. Dispatcher-owned local SQLite recovery authority가 매 transaction에서 immutable execution scope/deadline/limits와 aggregate counters를 검증하고 hashed call ID의 exact tool/input fingerprint, call/Artifact/result reservations와 Artifact/Fact/finish stage state를 process restart 사이에서 보존한다. Fresh over-remaining-budget call은 evidence fingerprint 전에 거부하며 exact replay는 full binding 검증을 계속 수행한다.
@@ -145,11 +152,12 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 ## 다음 작업 순서
 
 1. Unit A final acceptance는 별도 pending으로 유지한다; Unit C에는 추가 review/acceptance loop를 기록하지 않는다.
-2. S2a의 wire/replay findings는 보정했지만 final acceptance는 pending이다. Final S2b managed Artifact HTTP boundary findings는 보정하고 로컬 검증했으며 추가 review/acceptance loop를 주장하지 않는다. Controlled Python ToolDispatcher core와 Goal wakeup/reconciliation slice는 각각 GPT-6.2 Sol `accepted_with_notes`와 `accepted`다. 다음은 기존 CLI를 baseline으로 유지한 local Execute-only Node Pi SDK adapter이며, 이후 실제 trace의 실패 원인에 따라 context/resource/evaluation을 한 축씩 검증한다.
+2. S2a의 wire/replay findings는 보정했지만 final acceptance는 pending이다. Final S2b managed Artifact HTTP boundary findings는 보정하고 로컬 검증했으며 추가 review/acceptance loop를 주장하지 않는다. Controlled Python ToolDispatcher core와 Goal wakeup/reconciliation slice는 각각 GPT-6.2 Sol `accepted_with_notes`와 `accepted`다. Local Execute-only Node Pi SDK adapter boundary는 offline contract 수준으로 구현됐다. 다음 단위는 별도 승인된 Python Execute bridge이며 provider/evaluator/cleanup을 이 경계 단위의 완료로 간주하지 않는다.
 3. bounded Project status receipt/CAS review, trusted reconciliation, reuse-safe supervisor와 automatic reclaim은 WIP/blocker 상태를 유지한다. Cleanup만으로 `reconciliation_required`를 지우거나 `cleanup_confirmed` producer를 추가하지 않는다.
 
 ## 최근 검증
 
+- Node Pi SDK boundary: offline `npm ci --ignore-scripts --no-audit --no-fund --offline`; `npm test` `15 passed`; generated-registry/ToolDispatcher Python focused `46 passed`; proxy-denied full Python `835 passed`와 preserved parser/oracle known failure `1 failed`. Provider/network/model call은 없음.
 - Controlled ToolDispatcher acceptance-fix dedicated ToolDispatcher/Artifact/in-process: `93 passed`, `0 failed`, `0 skipped`
 - Controlled ToolDispatcher core + incremental Fact/Artifact/Execute/Decision focused, network denied: `239 passed`, `0 failed`, `0 skipped`
 - Controlled ToolDispatcher core network-denied full `cairn/tests`: `792 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
@@ -192,6 +200,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 실행하지 않은 검증
 
+- `not_run`: Node boundary의 Python Execute process wiring, 실제 provider/model smoke, evaluator, cleanup supervision, Windows native, CLI/SDK parity 및 performance comparison
 - `not_run`: S1/PR-03 Unit A 마지막 historical status/release-lease binding 보정 뒤 final acceptance review; findings fixed 상태는 accepted release가 아님
 - `not_run`: Unit C의 별도 live/provider/target acceptance; final convergence findings는 로컬 검증했지만 accepted release나 추가 review loop를 주장하지 않음
 - `not_run`: Unit A actual provider/network/target, live Fact, SDK, cleanup/migration 변경과 performance comparison; 성능 향상을 주장하지 않음
