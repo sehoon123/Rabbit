@@ -494,16 +494,19 @@ def validate_scheduling_project_response(
     if reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT:
         counts_match = unclaimed_step_count == len(visible_unclaimed)
     else:
+        cutoff = reconciliation_required_step_ids[-1]
+        eligible_after_cutoff = {step_id for step_id in candidate_ids if step_id > cutoff}
+        abandoned_after_cutoff = {
+            step.id for step in project.steps if step.abandoned and step.id > cutoff
+        }
+        definite_unclaimed = visible_unclaimed - eligible_after_cutoff
         omitted_quarantines = reconciliation_required_count - len(sampled_ids)
-        unsampled_eligible = (
-            candidate_ids
-            | {step.id for step in project.steps if step.abandoned}
-        ) - sampled_ids
+        candidate_quarantines = len(visible_unclaimed) - unclaimed_step_count
+        omitted_abandoned = omitted_quarantines - candidate_quarantines
         counts_match = (
-            omitted_quarantines <= len(unsampled_eligible)
-            and max(0, len(visible_unclaimed) - omitted_quarantines)
-            <= unclaimed_step_count
-            <= len(visible_unclaimed)
+            len(definite_unclaimed) <= unclaimed_step_count
+            and 0 <= candidate_quarantines <= len(eligible_after_cutoff)
+            and 0 <= omitted_abandoned <= len(abandoned_after_cutoff)
         )
     if not counts_match:
         raise ValueError("scheduling metadata does not match ProjectDetail")

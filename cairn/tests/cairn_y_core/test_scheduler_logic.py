@@ -242,6 +242,125 @@ def test_headerless_scheduling_detail_blocks_only_affected_project_and_warns_onc
     ]) == 1
 
 
+def test_partial_scheduling_metadata_skips_one_project_without_second_read(
+    caplog,
+) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.decision_recovery = None
+    loop.runtime_project_ids = set()
+    loop.project_cursor = 0
+    affected = make_project(steps=[make_step()])
+    affected.steps[0].worker = None
+    ordinary = make_project(steps=[make_step()])
+    ordinary.project.id = "proj_002"
+    ordinary.steps[0].worker = None
+    calls: list[str] = []
+
+    class Client:
+        @staticmethod
+        def get_project_for_scheduling(project_id: str) -> SchedulingProjectDetail:
+            calls.append(project_id)
+            project = affected if project_id == "proj_001" else ordinary
+            headers = {
+                "X-Rabbit-Scheduling-Unclaimed-Step-Count": "1",
+                "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+                "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+            }
+            if project_id == "proj_002":
+                headers["X-Rabbit-Scheduling-Decision-Trigger"] = "none"
+            return validate_scheduling_project_response(
+                project.model_dump(mode="json", by_alias=True),
+                headers,
+                project_id=project_id,
+            )
+
+        @staticmethod
+        def export_project(_project_id: str) -> str:
+            return "graph"
+
+    loop.client = Client()
+    loop.step_recovery = type(
+        "Store", (), {
+            "for_step": lambda *_args: None,
+            "eligible": staticmethod(lambda _record: True),
+        },
+    )()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    dispatched: list[str] = []
+
+    def dispatch_once(project, *_args) -> bool:
+        if project.project.id in dispatched:
+            return False
+        dispatched.append(project.project.id)
+        return True
+
+    loop._dispatch_execute = dispatch_once
+
+    with caplog.at_level(logging.WARNING):
+        loop._dispatch_available([
+            _summary(
+                step_count=1, unclaimed_step_count=1, reconciliation_required_count=0,
+            ),
+            _summary(
+                id="proj_002", step_count=1, unclaimed_step_count=1,
+                reconciliation_required_count=0,
+            ),
+        ])
+
+    assert calls.count("proj_001") == 1
+    assert calls.count("proj_002") == 1
+    assert dispatched == ["proj_002"]
+    assert len([r for r in caplog.records if "scheduling_metadata_invalid" in r.message]) == 1
+
+
+def test_scheduling_metadata_unavailable_is_owned_until_valid_read_or_deletion(caplog) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop._log_state = {}
+    project = make_project()
+    valid = False
+
+    class Client:
+        @staticmethod
+        def get_project_for_scheduling(project_id: str) -> SchedulingProjectDetail:
+            return validate_scheduling_project_response(
+                project.model_dump(mode="json", by_alias=True),
+                {
+                    "X-Rabbit-Scheduling-Unclaimed-Step-Count": "0",
+                    "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+                    "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+                    "X-Rabbit-Scheduling-Decision-Trigger": "none",
+                } if valid else {},
+                project_id=project_id,
+            )
+
+    loop.client = Client()
+    summary = _summary(reconciliation_required_count=0)
+    scope = "project:proj_001:scheduling_metadata_unavailable"
+
+    with caplog.at_level(logging.WARNING):
+        assert loop._project_scheduling_view(summary) is not None
+        loop._clear_project_log_state(summary.id)
+        assert scope in loop._log_state
+        valid = True
+        assert loop._project_scheduling_view(summary) is not None
+        assert scope not in loop._log_state
+        valid = False
+        assert loop._project_scheduling_view(summary) is not None
+        loop._update_reconciliation_attention([])
+
+    assert scope not in loop._log_state
+    assert len([
+        record for record in caplog.records
+        if "scheduling metadata unavailable" in record.message
+    ]) == 2
+
+
 def test_runtime_event_same_read_warns_and_retries_with_saturated_admission(caplog) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
@@ -303,7 +422,7 @@ def test_runtime_event_same_read_warns_and_retries_with_saturated_admission(capl
     assert "project:proj_001:needs_reconciliation" in loop._log_state
 
 
-def test_runtime_event_uncertain_retry_preserves_reconciliation_warning_dedup(caplog) -> None:
+def test_runtime_event_uncertain_retry_preserves_owned_warning_dedup(caplog) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
     loop.futures = {}
@@ -316,7 +435,18 @@ def test_runtime_event_uncertain_retry_preserves_reconciliation_warning_dedup(ca
             "eligible": staticmethod(lambda _record: True),
         },
     )()
-    loop.client = type("Client", (), {"get_project": lambda _self, _id: project})()
+    scheduling_reads = 0
+
+    class Client:
+        @staticmethod
+        def get_project_for_scheduling(project_id: str) -> SchedulingProjectDetail:
+            nonlocal scheduling_reads
+            scheduling_reads += 1
+            return validate_scheduling_project_response(
+                project.model_dump(mode="json", by_alias=True), {}, project_id=project_id,
+            )
+
+    loop.client = Client()
     submitted: list[Future[str]] = []
 
     class Executor:
@@ -338,8 +468,13 @@ def test_runtime_event_uncertain_retry_preserves_reconciliation_warning_dedup(ca
         assert loop._try_dispatch_runtime_event(summary) is True
         loop._update_reconciliation_attention([summary])
 
+    assert scheduling_reads == 2
     assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
+    assert len([
+        r for r in caplog.records if "scheduling metadata unavailable" in r.message
+    ]) == 1
     assert "project:proj_001:needs_reconciliation" in loop._log_state
+    assert "project:proj_001:scheduling_metadata_unavailable" in loop._log_state
 
 
 def test_refresh_runtime_projects_discards_active_and_changed_cleanup_markers() -> None:

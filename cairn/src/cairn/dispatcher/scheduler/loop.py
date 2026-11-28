@@ -92,6 +92,9 @@ class DispatcherLoop:
         self.worker_failure_counts: dict[tuple[str, str, str], int] = {}
         self.task_history: deque[dict[str, object]] | None = None
         self._log_state: dict[str, tuple[int, str, tuple[object, ...]]] = {}
+        self._scheduling_views: dict[
+            str, tuple[ProjectDetail, SchedulingProjectDetail | None, bool] | None
+        ] = {}
         self._cleanup_pending: set[str] = set()
         self._inactive_cleanup_done: dict[str, str] = {}
         self.project_cursor = 0
@@ -246,6 +249,7 @@ class DispatcherLoop:
     # ── Dispatch main loop ─────────────────────────────────────────────
 
     def _dispatch_available(self, summaries: list[ProjectSummary]) -> None:
+        self._scheduling_views = {}
         self._update_reconciliation_attention(summaries)
         if len(self.futures) >= self.config.runtime.max_workers:
             self._log_changed("dispatch/global", logging.INFO,
@@ -298,12 +302,21 @@ class DispatcherLoop:
         self, summaries: list[ProjectSummary],
     ) -> None:
         current_scopes = {
-            f"project:{summary.id}:needs_reconciliation" for summary in summaries
+            f"project:{summary.id}:{suffix}"
+            for summary in summaries
+            for suffix in (
+                "needs_reconciliation",
+                "scheduling_metadata_unavailable",
+                "scheduling_metadata_invalid",
+            )
         }
         for scope in list(self._log_state):
-            if scope.startswith("project:") and scope.endswith(":needs_reconciliation"):
-                if scope not in current_scopes:
-                    self._clear_log_state(scope)
+            if scope.startswith("project:") and scope.endswith((
+                ":needs_reconciliation",
+                ":scheduling_metadata_unavailable",
+                ":scheduling_metadata_invalid",
+            )) and scope not in current_scopes:
+                self._clear_log_state(scope)
         for summary in summaries:
             self._update_project_reconciliation_attention(summary)
 
@@ -414,30 +427,50 @@ class DispatcherLoop:
 
     def _project_scheduling_view(
         self, summary: ProjectSummary,
-    ) -> tuple[ProjectDetail, SchedulingProjectDetail | None, bool]:
+    ) -> tuple[ProjectDetail, SchedulingProjectDetail | None, bool] | None:
+        views = getattr(self, "_scheduling_views", None)
+        if views is not None and summary.id in views:
+            return views[summary.id]
         if (
             "reconciliation_required_step_ids" not in summary.model_fields_set
             or not hasattr(self.client, "get_project_for_scheduling")
         ):
-            return self.client.get_project(summary.id), None, True
-        try:
-            scheduling = self.client.get_project_for_scheduling(summary.id)
-        except SchedulingMetadataUnavailable as exc:
-            self._log_changed(
-                f"project:{summary.id}:scheduling_metadata_unavailable",
-                logging.WARNING,
-                "scheduling metadata unavailable; reconciliation/fresh claims disabled 项目=%s",
-                summary.id,
-            )
-            return exc.project, None, False
-        self._clear_log_state(f"project:{summary.id}:scheduling_metadata_unavailable")
-        self._update_project_reconciliation_attention(summary, scheduling)
-        return scheduling.project, scheduling, True
+            view = (self.client.get_project(summary.id), None, True)
+        else:
+            try:
+                scheduling = self.client.get_project_for_scheduling(summary.id)
+            except SchedulingMetadataUnavailable as exc:
+                self._log_changed(
+                    f"project:{summary.id}:scheduling_metadata_unavailable",
+                    logging.WARNING,
+                    "scheduling metadata unavailable; reconciliation/fresh claims disabled 项目=%s",
+                    summary.id,
+                )
+                view = (exc.project, None, False)
+            except ValueError:
+                self._log_changed(
+                    f"project:{summary.id}:scheduling_metadata_invalid",
+                    logging.WARNING,
+                    "scheduling_metadata_invalid 项目=%s",
+                    summary.id,
+                )
+                view = None
+            else:
+                self._clear_log_state(f"project:{summary.id}:scheduling_metadata_unavailable")
+                self._clear_log_state(f"project:{summary.id}:scheduling_metadata_invalid")
+                self._update_project_reconciliation_attention(summary, scheduling)
+                view = (scheduling.project, scheduling, True)
+        if views is not None:
+            views[summary.id] = view
+        return view
 
     def _try_dispatch_runtime_event(self, summary: ProjectSummary) -> bool:
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
             return False
-        project, _scheduling, _metadata_available = self._project_scheduling_view(summary)
+        view = self._project_scheduling_view(summary)
+        if view is None:
+            return False
+        project, _scheduling, _metadata_available = view
         running_step_ids = self._project_running_execute_steps(summary.id)
         store = self.step_recovery
         pending_steps = [
@@ -481,7 +514,10 @@ class DispatcherLoop:
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
             return False
 
-        project, scheduling, metadata_available = self._project_scheduling_view(summary)
+        view = self._project_scheduling_view(summary)
+        if view is None:
+            return False
+        project, scheduling, metadata_available = view
         if project.project.status != "active":
             return False
 
@@ -521,6 +557,8 @@ class DispatcherLoop:
         }
         if pending_decision:
             if self._project_has_running_decide(project.project.id):
+                return False
+            if decision_record.get("status") == "claim_pending" and not metadata_available:
                 return False
             if decision_record.get("status") in {
                 "commit_pending", "release_pending", "authority_pending",
@@ -1383,9 +1421,12 @@ class DispatcherLoop:
 
     def _clear_project_log_state(self, project_id: str) -> None:
         prefix = f"project:{project_id}:"
-        reconciliation_scope = f"{prefix}needs_reconciliation"
+        owned_scopes = {
+            f"{prefix}needs_reconciliation",
+            f"{prefix}scheduling_metadata_unavailable",
+        }
         for scope in list(self._log_state):
-            if scope.startswith(prefix) and scope != reconciliation_scope:
+            if scope.startswith(prefix) and scope not in owned_scopes:
                 self._log_state.pop(scope, None)
 
     def _validate_server_settings(self) -> None:

@@ -1482,6 +1482,20 @@ class CaptureExecutor:
         return Future()
 
 
+class HeaderlessSchedulingClient:
+    def __init__(self, delegate: InProcessClient):
+        self.delegate = delegate
+
+    def __getattr__(self, name):
+        return getattr(self.delegate, name)
+
+    def get_project_for_scheduling(self, project_id: str) -> SchedulingProjectDetail:
+        project = self.delegate.get_project(project_id)
+        return validate_scheduling_project_response(
+            project.model_dump(mode="json", by_alias=True), {}, project_id=project_id,
+        )
+
+
 class UncertainClaimClient:
     def __init__(self, delegate: InProcessClient, mode: str):
         self.delegate = delegate
@@ -1531,6 +1545,69 @@ def _prepare_execute_loop(client, recovery_root) -> DispatcherLoop:
     loop.executor = CaptureExecutor()
     loop.step_recovery = StepRecoveryStore(recovery_root)
     return loop
+
+
+@pytest.mark.parametrize("claim_kind", ["decide", "execute"])
+def test_headerless_restart_does_not_create_lease_from_preclaim_journal(
+    http_client: TestClient, tmp_path, claim_kind: str,
+) -> None:
+    client = InProcessClient(http_client)
+    if claim_kind == "execute":
+        project_id, step_id = _seed_open_execute_step(client, http_client)
+    else:
+        project_id = _create_project(http_client)
+        step_id = None
+    loop = _prepare_execute_loop(client, tmp_path / "recovery")
+    project = client.get_project(project_id)
+    worker = loop.config.workers[0]
+
+    if claim_kind == "decide":
+        record = loop.decision_recovery.new_record(
+            project.project, worker, "initial", worker_identity(worker),
+        )
+        loop.decision_recovery.save(record)
+    else:
+        assert step_id is not None
+        step = next(candidate for candidate in project.steps if candidate.id == step_id)
+        record = {
+            "project_id": project_id,
+            "step_id": step_id,
+            "status": "claim_pending",
+            "instance": [project.project.created_at, step.created_at],
+            "worker": worker.name,
+            "worker_identity": worker_identity(worker),
+            "submission_key": "crash-before-first-claim",
+            "release_key": "crash-before-first-release",
+            "commit_key": "crash-before-first-commit",
+            "runtime_seq": 0,
+            "runtime_terminal_recorded": False,
+            "runtime_terminal_key": "crash-before-first-runtime-event",
+            "claim_attempts": 0,
+            "summary_attempts": 0,
+            "commit_attempts": 0,
+            "created_at": time.time(),
+            "retry_after": 0,
+        }
+        loop.step_recovery.save(record)
+
+    loop.client = HeaderlessSchedulingClient(client)
+    summary = next(item for item in client.list_projects() if item.id == project_id)
+
+    assert loop._try_dispatch_project(summary) is False
+    assert loop.executor.calls == []
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id = ? AND kind = ?",
+            (project_id, claim_kind),
+        ).fetchone()[0] == 0
+    saved = (
+        loop.decision_recovery.load(project_id)
+        if claim_kind == "decide"
+        else loop.step_recovery.load(project_id, step_id)
+    )
+    assert saved is not None
+    assert saved["status"] == "claim_pending"
+    assert saved["claim_attempts"] == 0
 
 
 def test_release_pending_crash_listing_expiry_recovery_allows_new_decision(

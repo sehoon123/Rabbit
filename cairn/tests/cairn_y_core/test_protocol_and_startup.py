@@ -185,9 +185,14 @@ def test_scheduling_project_client_distinguishes_missing_from_partial_headers() 
 
 @pytest.mark.parametrize(
     ("extra_candidate_count", "unclaimed_count", "valid"),
-    [(0, 0, False), (2, 0, False), (2, 1, True)],
+    [
+        (0, 0, False),
+        (1, 1, False),  # The sole post-cutoff Step cannot be both legitimate and quarantined.
+        (2, 0, False),
+        (2, 1, True),  # One post-cutoff quarantine and one legitimate Step fit exactly.
+    ],
 )
-def test_truncated_scheduling_counts_require_explainable_omitted_quarantine(
+def test_truncated_scheduling_counts_require_explainable_ordered_omissions(
     extra_candidate_count: int, unclaimed_count: int, valid: bool,
 ) -> None:
     steps = [make_step(f"s{index:03d}") for index in range(1, 65 + extra_candidate_count)]
@@ -199,6 +204,37 @@ def test_truncated_scheduling_counts_require_explainable_omitted_quarantine(
         "X-Rabbit-Scheduling-Reconciliation-Required-Count": "65",
         "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": json.dumps(
             [f"s{index:03d}" for index in range(1, 65)], separators=(",", ":"),
+        ),
+        "X-Rabbit-Scheduling-Decision-Trigger": "none",
+    }
+
+    if valid:
+        scheduling = validate_scheduling_project_response(
+            detail.model_dump(mode="json", by_alias=True), headers, project_id="proj_001",
+        )
+        assert scheduling.unclaimed_step_count == 1
+    else:
+        with pytest.raises(ValueError, match="does not match"):
+            validate_scheduling_project_response(
+                detail.model_dump(mode="json", by_alias=True), headers, project_id="proj_001",
+            )
+
+
+@pytest.mark.parametrize(("unclaimed_count", "valid"), [(0, False), (1, True)])
+def test_truncated_scheduling_counts_preserve_legitimate_candidates_before_cutoff(
+    unclaimed_count: int, valid: bool,
+) -> None:
+    steps = [make_step(f"s{index:03d}") for index in range(1, 68)]
+    for step in steps:
+        step.worker = None
+    steps[-1].abandoned = True
+    detail = make_project(steps=steps)
+    sampled_ids = [f"s{index:03d}" for index in range(2, 66)]
+    headers = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": str(unclaimed_count),
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "66",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": json.dumps(
+            sampled_ids, separators=(",", ":"),
         ),
         "X-Rabbit-Scheduling-Decision-Trigger": "none",
     }
