@@ -146,6 +146,8 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ### Node Pi SDK adapter and Python Execute bridge
 
+다음 최초 bridge 설명과 검증 수치는 host-resource 두 tool을 추가하기 전 three-tool historical baseline이다. 현재 five-tool host-observation contract와 검증은 아래 `Controlled Python ToolDispatcher core`의 additive 항목에 별도로 기록한다.
+
 - 구현: `cairn/pi-sdk`는 private package, Node `>=22.19.0`, exact `@earendil-works/pi-coding-agent` `1.6.0` pin과 독립 lock을 가진다. Adapter는 byte/LF UTF-8 JSONL framing, CRLF, split UTF-8, frame/aggregate limits, exact key/type/version/start/result correlation, duplicate ID, EOF/error/cancel/deadline 처리를 제공하고 stdout은 protocol-only, bounded diagnostics는 stderr-only다.
 - clean session contract: generated non-secret `registry.json`이 Python `DEFAULT_TOOL_REGISTRY.schemas()`와 digest를 고정하며 start schema/digest mismatch를 session 생성 전에 거부한다. Injected Pi configuration은 network model refresh와 persistent model path를 끄고 in-memory credential/settings/session, empty resources, exact three sequential custom tools, no built-ins를 사용한다. `terminate=true`는 successful Python `finish_step` result에만 허용한다.
 - Python authority contract: 기존 CLI는 default이자 비교 baseline으로 유지되고, local Pi Execute가 명시적으로 `pi_execute_backend: sdk`를 선택한 경우에만 Python bridge가 sidecar를 시작한다. Python은 absolute Node/workspace path, allowlisted child environment, absolute deadline, heartbeat/cancel fence, stable execution/call/stage key와 execution-scoped recovery SQLite를 소유한다. Exact lifecycle start의 Pi ID/tool name과 한 번의 wire request가 일치해야만 세 managed tool 중 하나를 호출한다. Uncertain managed write, confirmed finish 또는 host stop 뒤에는 새 Pi effect authority를 허용하지 않는다.
