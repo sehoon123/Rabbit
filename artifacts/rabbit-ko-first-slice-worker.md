@@ -96,7 +96,7 @@ New/updated tests cover delayed API completion followed by locale-dependent rend
 
 ### Exact remaining limits
 
-- No browser automation harness is present. The graph preview locale selector and entry were compiled, but a mounted browser click-through, graph label repaint observation, notification accessibility-tree inspection, persistence reload, and `document.lang` observation were not run.
+- Parent validation mounted the built standalone preview in installed headless Chrome, observed three canvases, switched `ko-KR` to `en`, reloaded with the persisted `en` preference, and observed matching `document.lang` with no runtime exception. This did not inspect canvas label pixels or the notification accessibility tree.
 - Native Korean IME behavior was not exercised; only the existing composition-event unit coverage remains.
 - The existing Vite chunk-size warning remains and was not expanded into performance work.
 - The product-screen and server/report/document-generation inventory above remains deliberately deferred. No server/PDF/DOCX code, generated static snapshot, dependency, benchmark, provider call, or wire/storage/schema value changed.
@@ -124,4 +124,15 @@ Run from `cairn/frontend` unless stated otherwise:
 - `git diff --check` — passed.
 - Both builds retained the pre-existing large-chunk warning and used temporary outputs; tracked generated static remained unchanged.
 
-No browser, native Korean IME, or screen-reader run was performed in this follow-up. No dependency, server/report/document, generated static, wire/UTC/evidence, provider/model, benchmark, or push work was added.
+Parent subsequently ran the installed headless-Chrome mount/switch/reload check described above. Native Korean IME and screen-reader runs remain not-run. No dependency, server/report/document, generated static, wire/UTC/evidence, provider/model, benchmark, or push work was added.
+
+## Final connected-consumer closure
+
+The final connected scan fixed the remaining auth and project-status consumers:
+
+- Login and registration now retain malformed-success uncertainty descriptors and resolve them with the current locale instead of advising a potentially duplicate retry. Intentional 400/401/409/422/429 summaries remain distinct.
+- Every project-status completion creates a fresh toast descriptor, so consecutive confirmations restart dismissal.
+- Structurally mismatched project-status responses now use `api.incompleteReceipt`, preserve uncertainty, and retain same-submission retry behavior.
+- The notification bell exposes `aria-controls` only while its controlled panel is mounted.
+
+Parent validation after these changes: `npm test` 51/51, production and graph-preview builds 1,899 modules each, and `git diff --check` passed. The Chrome mount/switch/reload result remained as recorded above.

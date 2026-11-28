@@ -1,14 +1,12 @@
 import { errorMessageDescriptor } from "./i18n/core.js";
 
-export const PROJECT_STATUS_UPDATED_TOAST = Object.freeze({
-  type: "success",
-  messageKey: "shell.projectStatusUpdated",
-});
+export function projectStatusUpdatedToast() {
+  return { type: "success", messageKey: "shell.projectStatusUpdated" };
+}
 
-export const PROJECT_STATUS_SESSION_EXPIRED_TOAST = Object.freeze({
-  type: "danger",
-  messageKey: "shell.sessionExpired",
-});
+export function projectStatusSessionExpiredToast() {
+  return { type: "danger", messageKey: "shell.sessionExpired" };
+}
 
 export function projectStatusErrorToast(error) {
   return {
@@ -63,6 +61,8 @@ export function validateProjectStatusResponse(project, command) {
     || epoch !== command.expectedEpoch + 1
   ) {
     const error = new Error("服务器响应不完整，请使用原提交重试");
+    error.messageKey = "api.incompleteReceipt";
+    error.messageParams = {};
     error.uncertain = true;
     throw error;
   }

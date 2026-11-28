@@ -69,9 +69,9 @@ import {
   executeAuthFencedDelete,
 } from "./authGeneration";
 import {
-  PROJECT_STATUS_SESSION_EXPIRED_TOAST,
-  PROJECT_STATUS_UPDATED_TOAST,
   createProjectStatusController,
+  projectStatusSessionExpiredToast,
+  projectStatusUpdatedToast,
   createProjectStatusRefreshRegistry,
   isDefinitiveProjectStatusError,
   prepareProjectSubmission,
@@ -96,6 +96,7 @@ import {
 import {
   SEVERITY_META,
   TASK_TYPES,
+  authErrorDescriptor,
   clampText,
   cn,
   confidenceLabel,
@@ -365,7 +366,7 @@ export default function App() {
         apiRequest(request.path, request.options)
       );
       if (outcome.started && authController.isCurrent(snapshot)) {
-        setToast(PROJECT_STATUS_UPDATED_TOAST);
+        setToast(projectStatusUpdatedToast());
         publishStatusRefresh(snapshot, command.projectId);
       }
       return outcome.started;
@@ -375,7 +376,7 @@ export default function App() {
         if (authController.expire(snapshot)) {
           setToast(null);
           setUser(null);
-          setToast(PROJECT_STATUS_SESSION_EXPIRED_TOAST);
+          setToast(projectStatusSessionExpiredToast());
         }
         return false;
       }
@@ -981,42 +982,18 @@ function AuthPage({ onAuthed, setToast }) {
     loadCaptcha().catch(() => {});
   };
 
-  const describeAuthError = (error) => {
-    // Compatibility recognizer: current server errors can still contain this legacy Chinese token.
-    if (error?.status === 400 && String(error.message || "").includes("验证码")) {
-      return { type: "warning", title: t("auth.captchaInvalid"), body: error.message };
-    }
-    if (error?.status === 401) {
-      return { type: "danger", title: t("auth.credentialsInvalid"), body: t("auth.credentialsInvalidBody") };
-    }
-    if (error?.status === 409 && isRegister) {
-      return { type: "warning", title: t("auth.usernameUnavailable"), body: t("auth.usernameUnavailableBody") };
-    }
-    if (error?.status === 422) {
-      return {
-        type: "warning",
-        title: t("auth.inputInvalid"),
-        body: isRegister ? t("auth.registerRequirements") : t("auth.loginRequirements"),
-      };
-    }
-    if (error?.status === 429) {
-      return { type: "danger", title: t("auth.tooManyAttempts"), body: t("auth.tooManyAttemptsBody") };
-    }
-    return { type: "danger", title: t("auth.requestFailed"), body: t("auth.requestFailedBody") };
-  };
-
   const submit = async (event) => {
     event.preventDefault();
     if (loading) return;
     if (!captcha?.captcha_id) {
-      setAuthMessage({ type: "warning", title: t("auth.captchaNotReady"), body: t("auth.captchaNotReadyBody") });
+      setAuthMessage({ type: "warning", title: { messageKey: "auth.captchaNotReady" }, body: { messageKey: "auth.captchaNotReadyBody" } });
       return;
     }
     if (passwordsMismatch) {
-      setAuthMessage({ type: "warning", title: t("auth.passwordMismatch"), body: t("auth.passwordMismatchBody") });
+      setAuthMessage({ type: "warning", title: { messageKey: "auth.passwordMismatch" }, body: { messageKey: "auth.passwordMismatchBody" } });
       return;
     }
-    setAuthMessage({ type: "info", title: isRegister ? t("auth.creatingAccount") : t("auth.verifying"), body: t("auth.wait") });
+    setAuthMessage({ type: "info", title: { messageKey: isRegister ? "auth.creatingAccount" : "auth.verifying" }, body: { messageKey: "auth.wait" } });
     setLoading(true);
     try {
       await apiRequest(`/api/auth/${isRegister ? "register" : "login"}`, {
@@ -1030,11 +1007,10 @@ function AuthPage({ onAuthed, setToast }) {
       });
       setFailedAttempts(0);
       setCooldownUntil(0);
-      setAuthMessage({ type: "success", title: t("auth.verified"), body: t("auth.enteringWorkspace") });
+      setAuthMessage({ type: "success", title: { messageKey: "auth.verified" }, body: { messageKey: "auth.enteringWorkspace" } });
       await onAuthed();
     } catch (error) {
-      const message = describeAuthError(error);
-      setAuthMessage(message);
+      setAuthMessage(authErrorDescriptor(error, isRegister));
       if (!isRegister && error?.status === 401) {
         setFailedAttempts((current) => {
           const next = current + 1;
@@ -1128,8 +1104,8 @@ function AuthPage({ onAuthed, setToast }) {
             <div className={cn("auth-inline-alert", authMessage.type)} role="alert" aria-live="polite">
               {authMessage.type === "success" ? <CheckCircle2 size={18} /> : <AlertCircle size={18} />}
               <div>
-                <strong>{authMessage.title}</strong>
-                <p>{authMessage.body}</p>
+                <strong>{resolveLocalizedMessage(authMessage.title, t)}</strong>
+                <p>{resolveLocalizedMessage(authMessage.body, t)}</p>
                 {!isRegister && failedAttempts > 0 && authMessage.type === "danger" && (
                   <small>{t("auth.failureCount", { count: failedAttempts })}</small>
                 )}

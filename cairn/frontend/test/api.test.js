@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { apiRequest } from "../src/api.js";
 import { createTranslator, errorMessageDescriptor, resolveLocalizedMessage } from "../src/i18n/core.js";
+import { authErrorDescriptor } from "../src/utils.js";
 
 function malformedSuccess() {
   return new Response("{", {
@@ -49,6 +50,22 @@ test("the screenshot consumer keeps malformed-success uncertainty and refresh-be
   assert.match(resolveLocalizedMessage(inlineMessage, createTranslator("en")), /may have succeeded; refresh the status before retrying/);
   assert.match(resolveLocalizedMessage(inlineMessage, createTranslator("ko-KR")), /작업이 반영되었을 수 있으므로/);
   assert.notEqual(resolveLocalizedMessage(inlineMessage, createTranslator("ko-KR")), "证明截图上传失败");
+});
+
+test("login and registration preserve malformed-success uncertainty", async (context) => {
+  useFetch(context, async () => malformedSuccess());
+
+  for (const mode of ["login", "register"]) {
+    const error = await apiRequest(`/api/auth/${mode}`, {
+      method: "POST",
+      body: { username: "rabbit", password: "secret" },
+    }).catch((caught) => caught);
+    const notice = authErrorDescriptor(error, mode === "register");
+    assert.equal(notice.body.messageKey, "api.incompleteUncertain");
+    assert.equal(notice.body.uncertain, true);
+    assert.match(resolveLocalizedMessage(notice.body, createTranslator("en")), /may have succeeded; refresh the status before retrying/);
+    assert.doesNotMatch(resolveLocalizedMessage(notice.body, createTranslator("en")), /try again/i);
+  }
 });
 
 test("a malformed success from a receipt-backed writer requests same-key retry", async (context) => {

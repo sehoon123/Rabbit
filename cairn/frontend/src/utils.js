@@ -1,4 +1,4 @@
-import { formatDateKey, offsetDateKey } from "./i18n/core.js";
+import { errorMessageDescriptor, formatDateKey, offsetDateKey } from "./i18n/core.js";
 
 export { formatDateKey, offsetDateKey };
 
@@ -83,6 +83,39 @@ export function goalStatusMeta(t, value) {
     label: goalStatusLabel(t, value),
     tone: hasOwn(GOAL_STATUS_TONES, value) ? GOAL_STATUS_TONES[value] : "muted",
   };
+}
+
+const messageKey = (key) => ({ messageKey: key });
+
+export function authErrorDescriptor(error, isRegister) {
+  if (error?.messageKey) {
+    return {
+      type: "danger",
+      title: messageKey("auth.requestFailed"),
+      body: errorMessageDescriptor(error),
+    };
+  }
+  // Compatibility recognizer: current server errors can still contain this legacy Chinese token.
+  if (error?.status === 400 && String(error.message || "").includes("验证码")) {
+    return { type: "warning", title: messageKey("auth.captchaInvalid"), body: error.message };
+  }
+  if (error?.status === 401) {
+    return { type: "danger", title: messageKey("auth.credentialsInvalid"), body: messageKey("auth.credentialsInvalidBody") };
+  }
+  if (error?.status === 409 && isRegister) {
+    return { type: "warning", title: messageKey("auth.usernameUnavailable"), body: messageKey("auth.usernameUnavailableBody") };
+  }
+  if (error?.status === 422) {
+    return {
+      type: "warning",
+      title: messageKey("auth.inputInvalid"),
+      body: messageKey(isRegister ? "auth.registerRequirements" : "auth.loginRequirements"),
+    };
+  }
+  if (error?.status === 429) {
+    return { type: "danger", title: messageKey("auth.tooManyAttempts"), body: messageKey("auth.tooManyAttemptsBody") };
+  }
+  return { type: "danger", title: messageKey("auth.requestFailed"), body: messageKey("auth.requestFailedBody") };
 }
 
 export function workerStatusMeta(t, value) {

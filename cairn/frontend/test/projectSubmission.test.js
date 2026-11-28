@@ -3,10 +3,10 @@ import test from "node:test";
 
 import { createTranslator, resolveLocalizedMessage } from "../src/i18n/core.js";
 import {
-  PROJECT_STATUS_SESSION_EXPIRED_TOAST,
-  PROJECT_STATUS_UPDATED_TOAST,
   createProjectStatusController,
   createProjectStatusRefreshRegistry,
+  projectStatusSessionExpiredToast,
+  projectStatusUpdatedToast,
   prepareProjectStatusSubmission,
   prepareProjectSubmission,
   prepareSubmission,
@@ -16,14 +16,17 @@ import {
 } from "../src/projectSubmission.js";
 
 
-test("project status toasts resolve after a delayed locale switch", () => {
+test("project status toasts resolve after a delayed locale switch and have fresh identity", () => {
   const rawErrorToast = projectStatusErrorToast(new Error("raw server detail"));
   const fallbackToast = projectStatusErrorToast(new Error());
+  const firstSuccess = projectStatusUpdatedToast();
+  const secondSuccess = projectStatusUpdatedToast();
 
-  assert.equal(resolveLocalizedMessage(PROJECT_STATUS_UPDATED_TOAST, createTranslator("en")), "Project status updated");
-  assert.equal(resolveLocalizedMessage(PROJECT_STATUS_SESSION_EXPIRED_TOAST, createTranslator("en")), "Your session has expired. Sign in again.");
+  assert.notStrictEqual(firstSuccess, secondSuccess);
+  assert.equal(resolveLocalizedMessage(firstSuccess, createTranslator("en")), "Project status updated");
+  assert.equal(resolveLocalizedMessage(projectStatusSessionExpiredToast(), createTranslator("en")), "Your session has expired. Sign in again.");
   assert.equal(resolveLocalizedMessage(fallbackToast, createTranslator("en")), "Operation failed");
-  assert.equal(resolveLocalizedMessage(PROJECT_STATUS_UPDATED_TOAST, createTranslator("ko-KR")), "프로젝트 상태를 업데이트했습니다");
+  assert.equal(resolveLocalizedMessage(secondSuccess, createTranslator("ko-KR")), "프로젝트 상태를 업데이트했습니다");
   assert.equal(resolveLocalizedMessage(rawErrorToast, createTranslator("ko-KR")), "raw server detail");
 });
 
@@ -262,7 +265,7 @@ test("project status response validation requires the exact increment and matchi
   ]) {
     assert.throws(
       () => validateProjectStatusResponse(invalid, command),
-      (error) => error.uncertain === true,
+      (error) => error.uncertain === true && error.messageKey === "api.incompleteReceipt",
     );
   }
 });

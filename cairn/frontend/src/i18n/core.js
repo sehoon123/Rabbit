@@ -99,6 +99,7 @@ export function errorMessageDescriptor(error, fallbackMessage = "") {
 }
 
 export function resolveLocalizedMessage(message, t) {
+  if (typeof message === "string") return message;
   return message?.messageKey
     ? t(message.messageKey, message.messageParams)
     : message?.message ?? "";

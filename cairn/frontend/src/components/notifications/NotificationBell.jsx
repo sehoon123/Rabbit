@@ -129,7 +129,7 @@ export default function NotificationBell({ setToast }) {
         onClick={togglePanel}
         aria-label={t("notification.bellLabel", { count })}
         aria-expanded={open}
-        aria-controls={panelId}
+        aria-controls={open ? panelId : undefined}
         title={t("notification.title")}
       >
         <Bell size={16} />
