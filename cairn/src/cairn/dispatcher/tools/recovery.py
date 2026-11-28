@@ -139,16 +139,32 @@ class ToolRecoveryStore:
 
     @staticmethod
     def _scope_hash(context: ExecutionToolContext) -> str:
-        # Lease expiry is renewable and therefore is not immutable execution identity.
+        # Keep the original empty-resource encoding byte-compatible with existing recovery DBs.
+        value: dict[str, object] = {
+            "project_id": context.project_id,
+            "step_id": context.step_id,
+            "execution_id": context.identity.execution_id,
+            "project_epoch": context.identity.project_epoch,
+            "generation": context.identity.generation,
+            "deadline_monotonic": float(context.deadline_monotonic),
+        }
+        if context.observation_resources:
+            value["observation_resources"] = [
+                {
+                    "resource_id": resource.resource_id,
+                    "kind": resource.kind,
+                    "media_type": resource.media_type,
+                    "redaction": resource.redaction,
+                    "max_length": resource.max_length,
+                    "byte_length": len(resource.content),
+                    "sha256": hashlib.sha256(resource.content).hexdigest(),
+                }
+                for resource in sorted(
+                    context.observation_resources, key=lambda item: item.resource_id,
+                )
+            ]
         encoded = json.dumps(
-            {
-                "project_id": context.project_id,
-                "step_id": context.step_id,
-                "execution_id": context.identity.execution_id,
-                "project_epoch": context.identity.project_epoch,
-                "generation": context.identity.generation,
-                "deadline_monotonic": float(context.deadline_monotonic),
-            },
+            value,
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,
@@ -252,7 +268,10 @@ class ToolRecoveryStore:
             if any(value < 0 for value in limits) or any(
                 len(call.call_hash) != 64
                 or any(character not in "0123456789abcdef" for character in call.call_hash)
-                or call.tool_name not in {"publish_observation", "finish_step", "read_artifact"}
+                or call.tool_name not in {
+                    "capture_local_observation", "publish_artifact_observation",
+                    "publish_observation", "finish_step", "read_artifact",
+                }
                 or (call.artifact_bytes is not None and call.artifact_bytes < 0)
                 or (call.result_bytes is not None and call.result_bytes < 0)
                 or any(

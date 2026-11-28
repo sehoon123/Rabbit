@@ -4,10 +4,13 @@ from cairn.dispatcher.tools.dispatcher import ToolDispatcher
 from cairn.dispatcher.tools.domain import (
     ArtifactDraft,
     ArtifactRef,
+    CaptureLocalObservationDraft,
     ExecutionToolContext,
     FactRef,
     FinishStepDraft,
+    HostObservationResource,
     ObservationDraft,
+    PublishArtifactObservationDraft,
     ReadArtifactDraft,
     StepRef,
     ToolCall,
@@ -22,6 +25,10 @@ from cairn.dispatcher.tools.recovery import (
     ToolRecoveryStore,
     ToolRecoveryUnavailable,
 )
+from cairn.dispatcher.tools.resources import (
+    HostObservationLoadError,
+    snapshot_task_input_resource,
+)
 from cairn.dispatcher.tools.registry import (
     DEFAULT_TOOL_REGISTRY,
     ToolRegistry,
@@ -33,11 +40,15 @@ from cairn.dispatcher.tools.registry import (
 __all__ = [
     "ArtifactDraft",
     "ArtifactRef",
+    "CaptureLocalObservationDraft",
     "DEFAULT_TOOL_REGISTRY",
     "ExecutionToolContext",
     "FactRef",
     "FinishStepDraft",
+    "HostObservationLoadError",
+    "HostObservationResource",
     "ObservationDraft",
+    "PublishArtifactObservationDraft",
     "ReadArtifactDraft",
     "StepRef",
     "ToolCall",
@@ -54,4 +65,5 @@ __all__ = [
     "ToolSpec",
     "render_tool_prompt_summary",
     "render_tool_schemas",
+    "snapshot_task_input_resource",
 ]

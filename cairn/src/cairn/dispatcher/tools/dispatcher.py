@@ -14,10 +14,13 @@ from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIden
 from cairn.dispatcher.tools.domain import (
     ArtifactDraft,
     ArtifactRef,
+    CaptureLocalObservationDraft,
     ExecutionToolContext,
     FactRef,
     FinishStepDraft,
+    HostObservationResource,
     ObservationDraft,
+    PublishArtifactObservationDraft,
     ReadArtifactDraft,
     StepRef,
     ToolCall,
@@ -47,7 +50,10 @@ _SQLITE_MAX_INTEGER = 2**63 - 1
 _MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
 _LOCK_POLL_SECONDS = 0.01
 _MAX_DIAGNOSTIC_BYTES = 512
-_SUPPORTED_NAMES = frozenset({"publish_observation", "finish_step", "read_artifact"})
+_SUPPORTED_NAMES = frozenset({
+    "capture_local_observation", "publish_artifact_observation",
+    "publish_observation", "finish_step", "read_artifact",
+})
 
 
 def _valid_server_fact_id(value: str) -> bool:
@@ -65,6 +71,10 @@ def _diagnostic(value: str) -> str:
 
 
 class _SendStopped(Exception):
+    pass
+
+
+class _MissingResource(Exception):
     pass
 
 
@@ -116,8 +126,45 @@ class ToolDispatcher:
             or context.max_calls < 0
             or context.max_artifact_bytes < 0
             or context.max_result_bytes < 0
+            or type(context.observation_resources) is not tuple
         ):
             raise ValueError("Execution tool context is invalid")
+        resource_ids: set[str] = set()
+        for resource in context.observation_resources:
+            if (
+                type(resource) is not HostObservationResource
+                or type(resource.resource_id) is not str
+                or not resource.resource_id.strip()
+                or len(resource.resource_id.encode("utf-8")) > 128
+                or resource.resource_id in resource_ids
+                or type(resource.content) is not bytes
+                or type(resource.kind) is not str
+                or resource.kind not in {
+                    "tool_output", "http_request", "http_response", "screenshot", "diagnostic",
+                }
+                or type(resource.media_type) is not str
+                or type(resource.redaction) is not str
+                or resource.redaction not in {"none", "credentials_removed"}
+                or type(resource.max_length) is not int
+                or not 0 <= resource.max_length <= 64 * 1024
+                or len(resource.content) > resource.max_length
+                or resource.provenance is not None
+            ):
+                raise ValueError("Execution tool context is invalid")
+            try:
+                RegisterArtifactRequest.model_validate(
+                    {
+                        "kind": resource.kind,
+                        "media_type": resource.media_type,
+                        "content_base64": base64.b64encode(resource.content).decode("ascii"),
+                        "redaction": resource.redaction,
+                        "provenance": None,
+                    },
+                    strict=True,
+                )
+            except (TypeError, ValueError, UnicodeError):
+                raise ValueError("Execution tool context is invalid") from None
+            resource_ids.add(resource.resource_id)
         try:
             parsed = ExecuteIdentity.from_headers(
                 context.identity.request_headers()
@@ -254,9 +301,17 @@ class ToolDispatcher:
             return self._result(call, "refusal", str(exc), **self._keys(call))
         except ToolRecoveryUnavailable:
             return self._result(call, "uncertain", "durable tool recovery is unavailable")
+        except _MissingResource:
+            return self._result(call, "refusal", "host observation resource is unavailable")
         except (TypeError, ValueError, UnicodeError):
             return self._result(call, "refusal", "tool input is invalid")
 
+        if call.name == "capture_local_observation":
+            assert isinstance(arguments, CaptureLocalObservationDraft)
+            return self._capture(call, arguments, reservation)
+        if call.name == "publish_artifact_observation":
+            assert isinstance(arguments, PublishArtifactObservationDraft)
+            return self._publish_existing(call, arguments, reservation)
         if call.name == "publish_observation":
             assert isinstance(arguments, ObservationDraft)
             return self._publish(call, arguments, reservation)
@@ -269,6 +324,16 @@ class ToolDispatcher:
         return self._result(call, "refusal", "tool is not registered")
 
     def _cheap_artifact_length(self, arguments: object) -> int | None:
+        if type(arguments) is CaptureLocalObservationDraft:
+            if type(arguments.resource_id) is not str:
+                raise ValueError("invalid resource ID")
+            resource = self._resource(arguments.resource_id)
+            if resource is None:
+                raise _MissingResource
+            byte_length = len(resource.content)
+            if byte_length > self.context.max_artifact_bytes:
+                raise ToolRecoveryLimitExceeded("execution Artifact byte budget would be exceeded")
+            return byte_length
         if type(arguments) is not ObservationDraft:
             return None
         artifact = arguments.artifact
@@ -284,6 +349,234 @@ class ToolDispatcher:
         if byte_length > self.context.max_artifact_bytes:
             raise ToolRecoveryLimitExceeded("execution Artifact byte budget would be exceeded")
         return byte_length
+
+    def _resource(self, resource_id: str) -> HostObservationResource | None:
+        return next(
+            (item for item in self.context.observation_resources if item.resource_id == resource_id),
+            None,
+        )
+
+    def _capture(
+        self, call: ToolCall, draft: CaptureLocalObservationDraft, reservation: CallReservation,
+    ) -> ToolResult:
+        artifact_key = self._key(call.call_id, "artifact")
+        resource = self._resource(draft.resource_id)
+        if resource is None:
+            return self._result(
+                call, "refusal", "host observation resource is unavailable", artifact_key=artifact_key,
+            )
+        content = resource.content
+        try:
+            self._recovery.reserve_result(self.context, reservation.call_hash, len(content))
+        except ToolRecoveryLimitExceeded as exc:
+            return self._result(call, "refusal", str(exc), artifact_key=artifact_key)
+        except ToolRecoveryConflict:
+            return self._result(
+                call, "refusal", "call replay result metadata changed", artifact_key=artifact_key,
+            )
+        except ToolRecoveryUnavailable:
+            return self._result(
+                call, "uncertain", "durable tool recovery is unavailable", artifact_key=artifact_key,
+            )
+        if self._stopped():
+            return self._result(
+                call, "refusal", "execution tool context is no longer active", artifact_key=artifact_key,
+            )
+        request = RegisterArtifactRequest.model_validate(
+            {
+                "kind": resource.kind,
+                "media_type": resource.media_type,
+                "content_base64": base64.b64encode(content).decode("ascii"),
+                "redaction": resource.redaction,
+                "provenance": None,
+            },
+            strict=True,
+        )
+        artifact_state = self._recovery.stage_state(
+            self.context, reservation.call_hash, "artifact",
+        )
+        if artifact_state == "rejected":
+            return self._result(
+                call, "refusal", "Artifact registration was definitively rejected",
+                artifact_key=artifact_key,
+            )
+        prior_uncertain = artifact_state in {"possibly_sent", "confirmed"}
+        for attempt in range(2):
+            timeout = self._next_timeout("capture_local_observation")
+            if timeout is None:
+                return self._result(
+                    call, "uncertain" if prior_uncertain else "refusal",
+                    "Artifact registration outcome is uncertain" if prior_uncertain
+                    else "execution tool context is no longer active",
+                    artifact_key=artifact_key,
+                )
+            try:
+                response = self._client.register_artifact(
+                    self.context.project_id, request.kind, request.media_type, content,
+                    request.redaction, None, self.context.identity, artifact_key,
+                    transport_attempts=1, timeout=timeout,
+                    send_guard=lambda: self._before_send(
+                        "capture_local_observation", reservation.call_hash, "artifact",
+                    ),
+                    allow_redirects=False,
+                )
+            except _SendStopped:
+                state = self._recovery.stage_state(
+                    self.context, reservation.call_hash, "artifact",
+                )
+                return self._result(
+                    call, "uncertain" if prior_uncertain or state is not None else "refusal",
+                    "Artifact registration outcome is uncertain"
+                    if prior_uncertain or state is not None
+                    else "execution tool context is no longer active",
+                    artifact_key=artifact_key,
+                )
+            except Exception:
+                response = None
+            accepted = self._accepted(response, ArtifactMetadata)
+            if accepted is not None and self._artifact_matches_registration(
+                accepted, request, content,
+            ):
+                self._recovery.confirm_stage(
+                    self.context, reservation.call_hash, "artifact",
+                )
+                return self._result(
+                    call, "success", "host observation captured",
+                    artifact=self._artifact_ref(accepted, artifact_key), content=content,
+                    artifact_key=artifact_key,
+                )
+            if self._definitive_rejection(response) and self._recovery.resolve_stage_rejection(
+                self.context, reservation.call_hash, "artifact",
+                had_prior_uncertainty=prior_uncertain,
+            ):
+                return self._result(
+                    call, "refusal",
+                    f"Artifact registration was definitively rejected ({response.status_code})",
+                    artifact_key=artifact_key,
+                )
+            prior_uncertain = True
+            if attempt == 1:
+                return self._result(
+                    call, "uncertain", "Artifact registration outcome is uncertain",
+                    artifact_key=artifact_key,
+                )
+        raise AssertionError("unreachable")
+
+    def _publish_existing(
+        self, call: ToolCall, draft: PublishArtifactObservationDraft,
+        reservation: CallReservation,
+    ) -> ToolResult:
+        fact_key = self._key(call.call_id, "fact")
+        try:
+            request = PublishFactRequest.model_validate(
+                {
+                    "description": draft.description,
+                    "kind": draft.kind,
+                    "source_fact_ids": list(draft.source_fact_ids),
+                    "artifact_ids": [draft.artifact_id],
+                },
+                strict=True,
+            )
+        except (TypeError, ValueError, UnicodeError):
+            return self._result(
+                call, "refusal", "observation is invalid", fact_key=fact_key,
+            )
+        if _ARTIFACT_ID.fullmatch(draft.artifact_id) is None:
+            return self._result(call, "refusal", "Artifact ID is invalid", fact_key=fact_key)
+        timeout = self._next_timeout("publish_artifact_observation")
+        if timeout is None:
+            return self._result(
+                call, "refusal", "execution tool context is no longer active", fact_key=fact_key,
+            )
+        try:
+            metadata = self._client.get_artifact_metadata(
+                self.context.project_id, draft.artifact_id, timeout=timeout,
+                allow_redirects=False,
+                send_guard=lambda: self._before_read("publish_artifact_observation"),
+            )
+        except _SendStopped:
+            return self._result(
+                call, "refusal", "execution tool context is no longer active", fact_key=fact_key,
+            )
+        except ProtocolError as exc:
+            return self._read_failure(call, exc, "Artifact metadata read")
+        except Exception:
+            return self._result(
+                call, "uncertain", "Artifact metadata read raised an unexpected client failure",
+                fact_key=fact_key,
+            )
+        if (
+            type(metadata) is not ArtifactMetadata
+            or metadata.artifact_id != draft.artifact_id
+            or metadata.project_id != self.context.project_id
+        ):
+            return self._result(
+                call, "uncertain", "Artifact metadata response is unreadable", fact_key=fact_key,
+            )
+        if metadata.execution_id != self.context.identity.execution_id:
+            return self._result(
+                call, "refusal", "Artifact is not owned by this execution", fact_key=fact_key,
+            )
+        fact_state = self._recovery.stage_state(self.context, reservation.call_hash, "fact")
+        if fact_state == "rejected":
+            return self._result(
+                call, "refusal", "Fact publication was definitively rejected", fact_key=fact_key,
+            )
+        prior_uncertain = fact_state in {"possibly_sent", "confirmed"}
+        for attempt in range(2):
+            timeout = self._next_timeout("publish_artifact_observation")
+            if timeout is None:
+                return self._result(
+                    call, "uncertain" if prior_uncertain else "refusal",
+                    "Fact publication outcome is uncertain" if prior_uncertain
+                    else "Fact publication was not started because the context stopped",
+                    fact_key=fact_key,
+                )
+            try:
+                response = self._client.publish_fact(
+                    self.context.project_id, self.context.step_id, request.description,
+                    request.kind, list(request.source_fact_ids), [draft.artifact_id],
+                    self.context.identity, fact_key, transport_attempts=1, timeout=timeout,
+                    send_guard=lambda: self._before_send(
+                        "publish_artifact_observation", reservation.call_hash, "fact",
+                    ),
+                    allow_redirects=False,
+                )
+            except _SendStopped:
+                state = self._recovery.stage_state(self.context, reservation.call_hash, "fact")
+                return self._result(
+                    call, "uncertain" if prior_uncertain or state is not None else "refusal",
+                    "Fact publication outcome is uncertain"
+                    if prior_uncertain or state is not None
+                    else "Fact publication was not started because the context stopped",
+                    fact_key=fact_key,
+                )
+            except Exception:
+                response = None
+            accepted = self._accepted(response, Fact)
+            if accepted is not None and self._fact_matches_publication(
+                accepted, request, draft.artifact_id,
+            ):
+                self._recovery.confirm_stage(self.context, reservation.call_hash, "fact")
+                return self._result(
+                    call, "success", "Artifact observation published",
+                    fact=FactRef(accepted.id, fact_key), fact_key=fact_key,
+                )
+            if self._definitive_rejection(response) and self._recovery.resolve_stage_rejection(
+                self.context, reservation.call_hash, "fact",
+                had_prior_uncertainty=prior_uncertain,
+            ):
+                return self._result(
+                    call, "refusal",
+                    f"Fact publication was definitively rejected ({response.status_code})",
+                    fact_key=fact_key,
+                )
+            prior_uncertain = True
+            if attempt == 1:
+                return self._result(
+                    call, "uncertain", "Fact publication outcome is uncertain", fact_key=fact_key,
+                )
+        raise AssertionError("unreachable")
 
     def _publish(
         self, call: ToolCall, draft: ObservationDraft, reservation: CallReservation,
@@ -811,6 +1104,16 @@ class ToolDispatcher:
                     "sha256": hashlib.sha256(artifact.content).hexdigest(),
                 },
             }
+        elif type(arguments) is CaptureLocalObservationDraft:
+            value = {"name": name, "resource_id": arguments.resource_id}
+        elif type(arguments) is PublishArtifactObservationDraft:
+            value = {
+                "name": name,
+                "artifact_id": arguments.artifact_id,
+                "description": arguments.description,
+                "kind": arguments.kind,
+                "source_fact_ids": list(arguments.source_fact_ids),
+            }
         elif type(arguments) is FinishStepDraft:
             value = {"name": name, "outcome_fact_id": arguments.outcome_fact_id}
         elif type(arguments) is ReadArtifactDraft:
@@ -833,6 +1136,10 @@ class ToolDispatcher:
                 "artifact_key": self._key(call.call_id, "artifact"),
                 "fact_key": self._key(call.call_id, "fact"),
             }
+        if call.name == "capture_local_observation":
+            return {"artifact_key": self._key(call.call_id, "artifact")}
+        if call.name == "publish_artifact_observation":
+            return {"fact_key": self._key(call.call_id, "fact")}
         if call.name == "finish_step":
             return {"step_key": self._key(call.call_id, "finish")}
         return {}
@@ -843,7 +1150,10 @@ class ToolDispatcher:
             and type(call.call_id) is str
             and _CALL_ID.fullmatch(call.call_id) is not None
             and type(call.name) is str
-            and call.name in {"publish_observation", "finish_step"}
+            and call.name in {
+                "capture_local_observation", "publish_artifact_observation",
+                "publish_observation", "finish_step",
+            }
         ):
             spec = DEFAULT_TOOL_REGISTRY.get(call.name)
             try:
@@ -852,6 +1162,18 @@ class ToolDispatcher:
                 if type(arguments) is ObservationDraft:
                     self._cheap_artifact_length(arguments)
                     self._validate_observation(arguments)
+                elif type(arguments) is CaptureLocalObservationDraft:
+                    self._cheap_artifact_length(arguments)
+                elif type(arguments) is PublishArtifactObservationDraft:
+                    PublishFactRequest.model_validate(
+                        {
+                            "description": arguments.description,
+                            "kind": arguments.kind,
+                            "source_fact_ids": list(arguments.source_fact_ids),
+                            "artifact_ids": [arguments.artifact_id],
+                        },
+                        strict=True,
+                    )
                 elif type(arguments) is FinishStepDraft:
                     FinishStepRequest.model_validate(
                         {"outcome_fact_id": arguments.outcome_fact_id}, strict=True,

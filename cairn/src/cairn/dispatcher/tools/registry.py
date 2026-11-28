@@ -8,8 +8,10 @@ from types import MappingProxyType
 from typing import Literal
 
 from cairn.dispatcher.tools.domain import (
+    CaptureLocalObservationDraft,
     FinishStepDraft,
     ObservationDraft,
+    PublishArtifactObservationDraft,
     ReadArtifactDraft,
     ToolArguments,
 )
@@ -123,6 +125,25 @@ _ARTIFACT_SCHEMA: dict[str, object] = {
 DEFAULT_TOOL_REGISTRY = ToolRegistry(
     (
         ToolSpec(
+            name="capture_local_observation",
+            version="1",
+            capability="controller_host_observation",
+            description="Capture one preloaded host observation resource by opaque ID.",
+            side_effect="external_idempotent",
+            replay="same_invocation_key",
+            timeout_seconds=30,
+            max_output_bytes=128 * 1024,
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["resource_id"],
+                "properties": {
+                    "resource_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                },
+            },
+            argument_type=CaptureLocalObservationDraft,
+        ),
+        ToolSpec(
             name="publish_observation",
             version="1",
             capability="controller_evidence",
@@ -146,6 +167,31 @@ DEFAULT_TOOL_REGISTRY = ToolRegistry(
                 },
             },
             argument_type=ObservationDraft,
+        ),
+        ToolSpec(
+            name="publish_artifact_observation",
+            version="1",
+            capability="controller_evidence",
+            description="Publish one execution-owned Fact referencing an existing execution-owned Artifact.",
+            side_effect="external_idempotent",
+            replay="same_invocation_key",
+            timeout_seconds=30,
+            max_output_bytes=16 * 1024,
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["artifact_id", "description"],
+                "properties": {
+                    "artifact_id": {"type": "string", "pattern": "^art_[0-9a-f]{32}$"},
+                    "description": {"type": "string", "minLength": 1, "maxLength": 16 * 1024},
+                    "kind": {"enum": ["observation", "inference", "negative_result", "execution_error"]},
+                    "source_fact_ids": {
+                        "type": "array", "maxItems": 64, "uniqueItems": True,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 256},
+                    },
+                },
+            },
+            argument_type=PublishArtifactObservationDraft,
         ),
         ToolSpec(
             name="finish_step",

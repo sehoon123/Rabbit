@@ -9,9 +9,12 @@ import requests
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
 from cairn.dispatcher.tools import (
     ArtifactDraft,
+    CaptureLocalObservationDraft,
     ExecutionToolContext,
     FinishStepDraft,
+    HostObservationResource,
     ObservationDraft,
+    PublishArtifactObservationDraft,
     ReadArtifactDraft,
     ToolCall,
     ToolDispatcher,
@@ -266,3 +269,90 @@ def test_restart_preserves_committed_artifact_uncertainty_after_lease_expiry(
             (project_id, identity.execution_id),
         ).fetchone()[0] == 0
     protocol.close()
+
+
+def test_in_process_capture_publish_existing_finish_and_decision_snapshot(
+    server: TestClient, monkeypatch, tmp_path,
+) -> None:
+    created = server.post(
+        "/projects", headers={"Idempotency-Key": "host-observation-project"},
+        json={"title": "host", "origin": "origin", "goal": "finish"},
+    )
+    project_id = created.json()["project"]["id"]
+    made_step = server.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "inspect", "creator": "decider"},
+    )
+    step_id = made_step.json()["id"]
+    claimed = server.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "host-observation-claim"},
+        json={"worker": "executor"},
+    )
+    identity = ExecuteIdentity.from_headers(claimed.headers)
+    raw = b'{"raw":"host-owned"}'
+    context = ExecutionToolContext(
+        project_id=project_id,
+        step_id=step_id,
+        identity=identity,
+        deadline_monotonic=time.monotonic() + 60,
+        max_calls=3,
+        max_artifact_bytes=len(raw),
+        max_result_bytes=len(raw),
+        observation_resources=(HostObservationResource(
+            "task-input", raw, "tool_output", "application/json", "none", 64 * 1024,
+        ),),
+    )
+    dispatcher = ToolDispatcher(
+        _protocol(server, monkeypatch), context, ToolRecoveryStore(tmp_path / "host-tools.db"),
+    )
+
+    captured = dispatcher.invoke(ToolCall(
+        "capture", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    ))
+    assert captured.status == "success" and captured.content == raw
+    assert captured.artifact is not None and captured.artifact.key is not None
+    description = "The model interpreted the host JSON without replacing its raw bytes."
+    published = dispatcher.invoke(ToolCall(
+        "publish", "publish_artifact_observation",
+        PublishArtifactObservationDraft(captured.artifact.artifact_id, description),
+    ))
+    assert published.status == "success" and published.fact is not None
+    assert published.artifact is None and published.content is None
+    finished = dispatcher.invoke(ToolCall(
+        "finish", "finish_step", FinishStepDraft(published.fact.fact_id),
+    ))
+    assert finished.status == "success"
+
+    with db.get_conn() as conn:
+        stored = conn.execute(
+            "SELECT content FROM artifacts WHERE project_id = ? AND artifact_id = ?",
+            (project_id, captured.artifact.artifact_id),
+        ).fetchone()[0]
+        links = conn.execute(
+            "SELECT artifact_id FROM fact_artifacts WHERE project_id = ? AND fact_id = ?",
+            (project_id, published.fact.fact_id),
+        ).fetchall()
+    assert stored == raw and [tuple(row) for row in links] == [
+        (captured.artifact.artifact_id,),
+    ]
+    assert raw.decode() != description
+
+    decision = server.post(
+        f"/projects/{project_id}/decisions/claim",
+        headers={"Idempotency-Key": "host-next-decision"},
+        json={"worker": "planner", "trigger": "graph_changed"},
+    )
+    assert decision.status_code == 200, decision.text
+    snapshot = server.get(
+        f"/projects/{project_id}/decisions/{decision.headers['X-Rabbit-Execution-Id']}/snapshot",
+        headers={
+            "X-Rabbit-Execution-Id": decision.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Project-Epoch": decision.headers["X-Rabbit-Project-Epoch"],
+            "X-Rabbit-Generation": decision.headers["X-Rabbit-Generation"],
+        },
+    )
+    assert snapshot.status_code == 200
+    fact = next(item for item in snapshot.json()["facts"] if item["id"] == published.fact.fact_id)
+    assert fact["description"] == description
+    assert fact["artifact_ids"] == [captured.artifact.artifact_id]

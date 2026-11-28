@@ -16,10 +16,13 @@ from requests.adapters import HTTPAdapter
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity, ProtocolError
 from cairn.dispatcher.tools import (
     ArtifactDraft,
+    CaptureLocalObservationDraft,
     DEFAULT_TOOL_REGISTRY,
     ExecutionToolContext,
     FinishStepDraft,
+    HostObservationResource,
     ObservationDraft,
+    PublishArtifactObservationDraft,
     ReadArtifactDraft,
     ToolCall,
     ToolDispatcher,
@@ -310,7 +313,8 @@ def test_recovery_audit_rejects_real_call_charges_and_orphan_stage(tmp_path) -> 
 
 def test_registry_is_deterministic_transport_neutral_and_changes_with_spec() -> None:
     assert [spec.name for spec in DEFAULT_TOOL_REGISTRY.specs] == [
-        "finish_step", "publish_observation", "read_artifact",
+        "capture_local_observation", "finish_step", "publish_artifact_observation",
+        "publish_observation", "read_artifact",
     ]
     assert DEFAULT_TOOL_REGISTRY.sha256 == DEFAULT_TOOL_REGISTRY.sha256
     schemas = render_tool_schemas()

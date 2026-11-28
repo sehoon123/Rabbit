@@ -68,6 +68,13 @@ function successFor(record) {
   if (record.name === "publish_observation") return baseResult(record.request_id, {
     status: "success", diagnostic: "published", artifact: artifact(), fact: { fact_id: "fact-1", key: "fact-key" },
   });
+  if (record.name === "capture_local_observation") return baseResult(record.request_id, {
+    status: "success", diagnostic: "captured", artifact: artifact(),
+    content_base64: CONTENT.toString("base64"),
+  });
+  if (record.name === "publish_artifact_observation") return baseResult(record.request_id, {
+    status: "success", diagnostic: "published", fact: { fact_id: "fact-1", key: "fact-key" },
+  });
   return baseResult(record.request_id, {
     status: "success", diagnostic: "read", artifact: artifact({ artifact_id: record.arguments.artifact_id, key: null }),
     content_base64: CONTENT.toString("base64"),
@@ -204,6 +211,28 @@ test("result matrix matches Python normalization, registration keys, partials, a
   errorCode(() => validateToolResult(baseResult(1, { artifact: { ...normalizedArtifact, byte_length: 99 } }), publish), "publish_artifact_mismatch");
   errorCode(() => validateToolResult(baseResult(1, { fact: { fact_id: "f", key: "k" } }), publish), "invalid_publish_result");
 
+  const capture = { name: "capture_local_observation", argumentsValue: { resource_id: "task-input" } };
+  validateToolResult(baseResult(2, {
+    status: "success", artifact: artifact(), content_base64: CONTENT.toString("base64"),
+  }), capture);
+  errorCode(() => validateToolResult(baseResult(2, {
+    status: "success", artifact: artifact({ key: null }), content_base64: CONTENT.toString("base64"),
+  }), capture), "invalid_capture_result");
+  errorCode(() => validateToolResult(baseResult(2, {
+    status: "success", artifact: artifact(), content_base64: "",
+  }), capture), "invalid_capture_result");
+
+  const publishExisting = {
+    name: "publish_artifact_observation",
+    argumentsValue: { artifact_id: ARTIFACT_ID, description: "interpreted" },
+  };
+  validateToolResult(baseResult(3, {
+    status: "success", fact: { fact_id: "fact-1", key: "fact-key" },
+  }), publishExisting);
+  errorCode(() => validateToolResult(baseResult(3, {
+    status: "success", artifact: artifact(), fact: { fact_id: "fact-1", key: "fact-key" },
+  }), publishExisting), "invalid_publish_existing_result");
+
   const finish = { name: "finish_step", argumentsValue: { outcome_fact_id: "fact-1" } };
   validateToolResult(successFor({ request_id: 2, name: finish.name, arguments: finish.argumentsValue }), finish);
   errorCode(() => validateToolResult(baseResult(2, { status: "success", step: {
@@ -305,7 +334,7 @@ test("either AbortSignal cancels and an already-aborted secondary signal cleans 
   ]), (error) => error.code === "tool_call_aborted");
 });
 
-test("exact three tools are sequential and clean session options remain explicit", () => {
+test("exact registry tools are sequential and clean session options remain explicit", () => {
   const sdk = {
     createExtensionRuntime: () => ({ clean: true }),
     SessionManager: { inMemory: (cwd) => ({ kind: "memory", cwd }) },

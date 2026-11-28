@@ -10,7 +10,10 @@ import { pathToFileURL } from "node:url";
 export const PROTOCOL_VERSION = 1;
 export const PI_PACKAGE = "@earendil-works/pi-coding-agent";
 export const PI_VERSION = "1.6.0";
-export const TOOL_NAMES = Object.freeze(["finish_step", "publish_observation", "read_artifact"]);
+export const TOOL_NAMES = Object.freeze([
+  "capture_local_observation", "finish_step", "publish_artifact_observation",
+  "publish_observation", "read_artifact",
+]);
 export const MAX_FRAME_BYTES = 12 * 1024 * 1024;
 export const MAX_TOTAL_INPUT_BYTES = 32 * 1024 * 1024;
 export const MAX_TOTAL_OUTPUT_BYTES = 64 * 1024 * 1024;
@@ -330,6 +333,16 @@ export function validateToolResult(value, pending) {
     if (value.artifact !== null && !artifactMatchesPublish(value.artifact, argumentsValue)) fail("publish_artifact_mismatch");
     if (value.status === "success" && (value.artifact === null || value.fact === null)) fail("invalid_publish_result");
     if (value.status !== "success" && value.fact !== null) fail("invalid_publish_result");
+  } else if (name === "capture_local_observation") {
+    if (value.fact !== null || value.step !== null || value.terminate) fail("invalid_capture_result");
+    if (value.status === "success") {
+      if (value.artifact === null || value.artifact.key === null || content === null) fail("invalid_capture_result");
+      if (content.length !== value.artifact.byte_length
+        || createHash("sha256").update(content).digest("hex") !== value.artifact.sha256) fail("invalid_capture_result");
+    } else if (value.artifact !== null || content !== null) fail("invalid_capture_result");
+  } else if (name === "publish_artifact_observation") {
+    if (value.artifact !== null || value.step !== null || content !== null || value.terminate) fail("invalid_publish_existing_result");
+    if (value.status === "success" ? value.fact === null : value.fact !== null) fail("invalid_publish_existing_result");
   } else if (name === "finish_step") {
     if (value.artifact !== null || value.fact !== null || content !== null) fail("invalid_finish_result");
     if (value.status === "success") {

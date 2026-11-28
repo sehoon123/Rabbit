@@ -13,6 +13,19 @@ ToolStatus = Literal["success", "refusal", "uncertain"]
 
 
 @dataclass(frozen=True, slots=True)
+class HostObservationResource:
+    """Immutable host snapshot exposed by opaque ID, never by path or URL."""
+
+    resource_id: str
+    content: bytes
+    kind: ArtifactKind = "tool_output"
+    media_type: str = "application/octet-stream"
+    redaction: ArtifactRedaction = "none"
+    max_length: int = 64 * 1024
+    provenance: None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ExecutionToolContext:
     project_id: str
     step_id: str
@@ -22,6 +35,7 @@ class ExecutionToolContext:
     max_artifact_bytes: int
     max_result_bytes: int
     cancellation: Callable[[], bool] | object | None = None
+    observation_resources: tuple[HostObservationResource, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +70,26 @@ class ReadArtifactDraft:
     artifact_id: str
 
 
-ToolArguments = ObservationDraft | FinishStepDraft | ReadArtifactDraft
+@dataclass(frozen=True, slots=True)
+class CaptureLocalObservationDraft:
+    resource_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class PublishArtifactObservationDraft:
+    artifact_id: str
+    description: str
+    kind: FactKind = "observation"
+    source_fact_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "source_fact_ids", tuple(self.source_fact_ids))
+
+
+ToolArguments = (
+    ObservationDraft | FinishStepDraft | ReadArtifactDraft
+    | CaptureLocalObservationDraft | PublishArtifactObservationDraft
+)
 
 
 @dataclass(frozen=True, slots=True)

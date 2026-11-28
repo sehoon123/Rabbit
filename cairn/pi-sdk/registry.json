@@ -1,6 +1,24 @@
 {
-  "sha256": "b6d2e6e94dd946c14b5ff1ad64e8f4401374126af9b169e7f87dd5ebca241211",
+  "sha256": "a30d304cef6bbc2c967cf0b4132dc7532c0f50e4decbc07f4fb73527de9a8590",
   "tools": [
+    {
+      "description": "Capture one preloaded host observation resource by opaque ID.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "resource_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource_id"
+        ],
+        "type": "object"
+      },
+      "name": "capture_local_observation"
+    },
     {
       "description": "Finish this execution by referencing one Fact it produced.",
       "input_schema": {
@@ -18,6 +36,47 @@
         "type": "object"
       },
       "name": "finish_step"
+    },
+    {
+      "description": "Publish one execution-owned Fact referencing an existing execution-owned Artifact.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_id": {
+            "pattern": "^art_[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "description": {
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "observation",
+              "inference",
+              "negative_result",
+              "execution_error"
+            ]
+          },
+          "source_fact_ids": {
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "artifact_id",
+          "description"
+        ],
+        "type": "object"
+      },
+      "name": "publish_artifact_observation"
     },
     {
       "description": "Register host-owned evidence and publish one execution-owned Fact.",

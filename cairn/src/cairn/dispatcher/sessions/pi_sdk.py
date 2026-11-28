@@ -26,9 +26,11 @@ from cairn.dispatcher.tools.dispatcher import ToolDispatcher
 from cairn.dispatcher.tools.domain import (
     ArtifactDraft,
     ArtifactRef,
+    CaptureLocalObservationDraft,
     FactRef,
     FinishStepDraft,
     ObservationDraft,
+    PublishArtifactObservationDraft,
     ReadArtifactDraft,
     StepRef,
     ToolCall,
@@ -67,10 +69,10 @@ _ADAPTER_ERROR_CODES = frozenset(
         "argv_not_allowed", "broker_closed", "budget_too_large", "duplicate_json_member",
         "duplicate_pi_tool_call_id", "duplicate_start", "duplicate_tool_result", "empty_frame",
         "expected_start", "frame_not_object", "frame_too_large", "invalid_artifact",
-        "invalid_budget", "invalid_cancel_keys", "invalid_cancel_reason", "invalid_content_base64",
+        "invalid_budget", "invalid_cancel_keys", "invalid_cancel_reason", "invalid_capture_result", "invalid_content_base64",
         "invalid_cwd", "invalid_diagnostic", "invalid_fact", "invalid_finish_result", "invalid_json",
         "invalid_keys", "invalid_message_type", "invalid_model", "invalid_pi_tool_call_id",
-        "invalid_prompt", "invalid_provider", "invalid_publish_result", "invalid_read_result",
+        "invalid_prompt", "invalid_provider", "invalid_publish_existing_result", "invalid_publish_result", "invalid_read_result",
         "invalid_registry_digest", "invalid_request_id", "invalid_run_id", "invalid_start_keys",
         "invalid_step", "invalid_system_prompt", "invalid_terminate", "invalid_tool_arguments",
         "invalid_tool_description", "invalid_tool_keys", "invalid_tool_name", "invalid_tool_result_keys",
@@ -287,6 +289,45 @@ def decode_tool_call(
                 redaction=redaction,
             ),
         )
+    elif name == "capture_local_observation":
+        value = _exact(arguments, {"resource_id"}, "invalid_tool_arguments")
+        draft = CaptureLocalObservationDraft(
+            _bounded_string(value["resource_id"], maximum=128, code="invalid_tool_arguments")
+        )
+    elif name == "publish_artifact_observation":
+        value = _exact(
+            arguments,
+            {"artifact_id", "description"}
+            | ({"kind"} if type(arguments) is dict and "kind" in arguments else set())
+            | ({"source_fact_ids"} if type(arguments) is dict and "source_fact_ids" in arguments else set()),
+            "invalid_tool_arguments",
+        )
+        artifact_id = _bounded_string(
+            value["artifact_id"], maximum=256, code="invalid_tool_arguments"
+        )
+        if _ARTIFACT_ID.fullmatch(artifact_id) is None:
+            raise PiSdkBridgeError("invalid_tool_arguments")
+        kind = value.get("kind", "observation")
+        if type(kind) is not str or kind not in {
+            "observation", "inference", "negative_result", "execution_error"
+        }:
+            raise PiSdkBridgeError("invalid_tool_arguments")
+        sources = value.get("source_fact_ids", [])
+        if type(sources) is not list or len(sources) > 64:
+            raise PiSdkBridgeError("invalid_tool_arguments")
+        source_fact_ids = tuple(
+            _bounded_string(item, maximum=256, code="invalid_tool_arguments") for item in sources
+        )
+        if len(set(source_fact_ids)) != len(source_fact_ids):
+            raise PiSdkBridgeError("invalid_tool_arguments")
+        draft = PublishArtifactObservationDraft(
+            artifact_id=artifact_id,
+            description=_bounded_string(
+                value["description"], maximum=16 * 1024, code="invalid_tool_arguments"
+            ),
+            kind=kind,
+            source_fact_ids=source_fact_ids,
+        )
     elif name == "finish_step":
         value = _exact(arguments, {"outcome_fact_id"}, "invalid_tool_arguments")
         draft = FinishStepDraft(
@@ -343,6 +384,25 @@ def encode_tool_result(result: ToolResult, request_id: int) -> dict[str, object]
         valid = (
             result.step is None and result.content is None
             and ((result.artifact is not None and result.fact is not None) if result.status == "success" else result.fact is None)
+        )
+    elif result.name == "capture_local_observation":
+        valid = (
+            result.fact is None and result.step is None
+            and (
+                result.artifact is not None
+                and result.artifact.key is not None
+                and result.artifact_key == result.artifact.key
+                and result.content is not None
+                and result.artifact.byte_length == len(result.content)
+                and result.artifact.sha256 == hashlib.sha256(result.content).hexdigest()
+                if result.status == "success"
+                else result.artifact is None and result.content is None
+            )
+        )
+    elif result.name == "publish_artifact_observation":
+        valid = (
+            result.artifact is None and result.step is None and result.content is None
+            and ((result.fact is not None) if result.status == "success" else result.fact is None)
         )
     elif result.name == "finish_step":
         valid = (
@@ -1221,8 +1281,18 @@ def run_pi_sdk_execute(
                 "model": model,
                 "system_prompt": (
                     "You are the bounded Rabbit Execute worker. Use only the supplied managed tools. "
-                    "Publish objective evidence, then finish_step with the returned Fact ID. "
-                    "Assistant prose never completes the Step."
+                    + (
+                        "Capture task-input, interpret its returned content, publish an Artifact "
+                        "observation, then finish_step with the returned Fact ID. "
+                        if any(
+                            resource.resource_id == "task-input"
+                            for resource in getattr(
+                                dispatcher.context, "observation_resources", (),
+                            )
+                        )
+                        else "Publish objective evidence, then finish_step with the returned Fact ID. "
+                    )
+                    + "Assistant prose never completes the Step."
                 ),
                 "prompt": prompt,
                 "tools": list(DEFAULT_TOOL_REGISTRY.schemas()),
@@ -1298,6 +1368,7 @@ def run_pi_sdk_execute(
                     raise PiSdkBridgeError("tool_authority_stopped")
                 result = dispatcher.invoke(call)
                 if result.status == "uncertain" and result.name in {
+                    "capture_local_observation", "publish_artifact_observation",
                     "publish_observation", "finish_step",
                 }:
                     admission_closed = True

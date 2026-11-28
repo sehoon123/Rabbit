@@ -17,7 +17,11 @@ from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError, run_pi_sdk_execute
-from cairn.dispatcher.tools import ExecutionToolContext, ToolDispatcher
+from cairn.dispatcher.tools import (
+    ExecutionToolContext,
+    ToolDispatcher,
+    snapshot_task_input_resource,
+)
 from cairn.dispatcher.runtime.runtime_terminal import (
     report_runtime_terminal,
     report_runtime_terminal_best_effort,
@@ -285,12 +289,26 @@ def _run_pi_sdk_task(
                 client, project.project.id, step.id, worker.name, identity, release_key,
             )
             return "cancelled"
+        observation_resources = snapshot_task_input_resource(cwd)
         prompt = operator_context(project) + render_prompt(
             load_prompt(config.runtime.prompt_group, "execute_sdk.md"),
             {
                 "graph_yaml": export_yaml.strip(),
                 "step_id": step.id,
                 "step_description": step.description,
+                "observation_workflow": (
+                    "1. Call `capture_local_observation` with resource ID `task-input`.\n"
+                    "2. Interpret the returned content, then call `publish_artifact_observation` "
+                    "with the returned Artifact ID and your concise description.\n"
+                    "3. Wait for its successful Fact result.\n"
+                    "4. Call `finish_step` with that exact Fact ID."
+                    if observation_resources
+                    else
+                    "1. Call `publish_observation` with concise objective evidence bytes and a "
+                    "description of the incremental result or confirmed blocker.\n"
+                    "2. Wait for its successful Fact result.\n"
+                    "3. Call `finish_step` with that exact Fact ID."
+                ),
             },
         )
         dispatcher = ToolDispatcher(
@@ -306,6 +324,7 @@ def _run_pi_sdk_task(
                 cancellation=lambda: (
                     cancellation.is_cancelled or lease.failure is not None or domain_finished
                 ),
+                observation_resources=observation_resources,
             ),
             tool_recovery_store,
         )
