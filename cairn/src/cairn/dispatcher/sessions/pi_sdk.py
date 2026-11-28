@@ -222,6 +222,15 @@ def _bounded_string(value: object, *, minimum: int = 1, maximum: int, code: str)
     return value
 
 
+def _valid_registration_key(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    try:
+        return 1 <= len(value.encode("utf-8")) <= 256
+    except UnicodeError:
+        return False
+
+
 def _canonical_base64(value: object, *, maximum: int = 8 * 1024 * 1024) -> bytes:
     text = _bounded_string(value, minimum=0, maximum=MAX_FRAME_BYTES, code="invalid_tool_arguments")
     try:
@@ -392,6 +401,7 @@ def encode_tool_result(result: ToolResult, request_id: int) -> dict[str, object]
                 result.artifact is not None
                 and result.artifact.key is not None
                 and result.artifact_key == result.artifact.key
+                and _valid_registration_key(result.artifact.key)
                 and _ARTIFACT_ID.fullmatch(result.artifact.artifact_id) is not None
                 and result.content is not None
                 and len(result.content) <= 64 * 1024

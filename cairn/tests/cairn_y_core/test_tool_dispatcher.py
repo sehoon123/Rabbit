@@ -187,6 +187,74 @@ def test_recovery_adds_output_binding_column_to_old_database(tmp_path) -> None:
     assert result.status == "success"
 
 
+def test_concurrent_old_schema_openers_preserve_charged_rows(tmp_path) -> None:
+    path = tmp_path / "concurrent-old-recovery.db"
+    ctx = context(max_calls=4, max_artifact_bytes=8, max_result_bytes=0)
+    execution_hash = ToolRecoveryStore._execution_hash(ctx)
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(
+            """
+            CREATE TABLE tool_executions (
+                execution_hash TEXT PRIMARY KEY, scope_hash TEXT NOT NULL,
+                max_calls INTEGER NOT NULL, max_artifact_bytes INTEGER NOT NULL,
+                max_result_bytes INTEGER NOT NULL, charged_calls INTEGER NOT NULL DEFAULT 0,
+                charged_artifact_bytes INTEGER NOT NULL DEFAULT 0,
+                charged_result_bytes INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE tool_calls (
+                execution_hash TEXT NOT NULL, call_hash TEXT NOT NULL,
+                tool_name TEXT NOT NULL, input_fingerprint TEXT NOT NULL,
+                artifact_bytes INTEGER, result_bytes INTEGER,
+                PRIMARY KEY (execution_hash, call_hash)
+            );
+            CREATE TABLE tool_stages (
+                execution_hash TEXT NOT NULL, call_hash TEXT NOT NULL,
+                stage TEXT NOT NULL, state TEXT NOT NULL,
+                PRIMARY KEY (execution_hash, call_hash, stage)
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO tool_executions VALUES (?, ?, 4, 8, 0, 1, 1, 0)",
+            (execution_hash, ToolRecoveryStore._scope_hash(ctx)),
+        )
+        call_hash = ToolRecoveryStore.call_hash("charged")
+        conn.execute(
+            "INSERT INTO tool_calls VALUES (?, ?, 'publish_observation', ?, 1, NULL)",
+            (execution_hash, call_hash, "a" * 64),
+        )
+        conn.executemany(
+            "INSERT INTO tool_stages VALUES (?, ?, ?, 'confirmed')",
+            [(execution_hash, call_hash, "artifact"), (execution_hash, call_hash, "fact")],
+        )
+
+    barrier = threading.Barrier(2)
+    stores: list[ToolRecoveryStore] = []
+    errors: list[BaseException] = []
+
+    def open_store() -> None:
+        try:
+            barrier.wait()
+            store = ToolRecoveryStore(path, timeout_seconds=2)
+            store.open_execution(ctx)
+            stores.append(store)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=open_store) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+
+    assert errors == [], [repr(error.__cause__) for error in errors]
+    assert len(stores) == 2
+    audit = stores[0].audit_execution(ctx)
+    assert (audit.charged_calls, audit.charged_artifact_bytes) == (1, 1)
+    assert audit.calls[0].tool_name == "publish_observation"
+
+
 def test_tool_recovery_initialization_is_bounded_by_execution_deadline(tmp_path) -> None:
     path = tmp_path / "deadline-lock.db"
     ToolRecoveryStore(path)

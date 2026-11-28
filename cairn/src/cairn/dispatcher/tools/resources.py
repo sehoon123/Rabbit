@@ -16,39 +16,86 @@ class HostObservationLoadError(RuntimeError):
 
 
 def _supports_posix_snapshot() -> bool:
+    required_flags = ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")
     return (
         os.name == "posix"
         and hasattr(os, "getuid")
+        and all(
+            type(getattr(os, name, None)) is int and getattr(os, name) != 0
+            for name in required_flags
+        )
         and os.open in getattr(os, "supports_dir_fd", ())
         and os.stat in getattr(os, "supports_dir_fd", ())
         and os.stat in getattr(os, "supports_follow_symlinks", ())
     )
 
 
+def _absence_without_snapshot(project_cwd: str | Path) -> tuple[HostObservationResource, ...]:
+    try:
+        root = Path(project_cwd).expanduser().absolute()
+    except OSError as exc:
+        raise HostObservationLoadError(
+            "task input root cannot be established safely on this platform"
+        ) from exc
+    checked: list[tuple[Path, tuple[int, int, int]]] = []
+    components = (root,) + tuple(
+        root.joinpath(*_TASK_INPUT_PARTS[:index])
+        for index in range(1, len(_TASK_INPUT_PARTS) + 1)
+    )
+    for index, component in enumerate(components):
+        try:
+            current = os.lstat(component)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT or index == 0:
+                raise HostObservationLoadError(
+                    "task input absence cannot be established safely on this platform"
+                ) from exc
+            for ancestor, identity in checked:
+                try:
+                    verified = os.lstat(ancestor)
+                except OSError as verify_exc:
+                    raise HostObservationLoadError(
+                        "task input ancestor vanished while establishing absence"
+                    ) from verify_exc
+                if (verified.st_dev, verified.st_ino, verified.st_mode) != identity:
+                    raise HostObservationLoadError(
+                        "task input ancestor changed while establishing absence"
+                    )
+            return ()
+        identity = (current.st_dev, current.st_ino, current.st_mode)
+        if index < len(components) - 1:
+            if not stat.S_ISDIR(current.st_mode):
+                raise HostObservationLoadError("task input path is unsafe")
+            checked.append((component, identity))
+            continue
+        for ancestor, expected in checked:
+            try:
+                verified = os.lstat(ancestor)
+            except OSError as exc:
+                raise HostObservationLoadError(
+                    "task input ancestor vanished while establishing presence"
+                ) from exc
+            if (verified.st_dev, verified.st_ino, verified.st_mode) != expected:
+                raise HostObservationLoadError(
+                    "task input ancestor changed while establishing presence"
+                )
+        raise HostObservationLoadError(
+            "present task input cannot be snapshotted safely on this platform"
+        )
+    raise AssertionError("unreachable")
+
+
 def snapshot_task_input_resource(project_cwd: str | Path) -> tuple[HostObservationResource, ...]:
     """Safely preload the sole SDK host observation; absence is not an error."""
 
     if not _supports_posix_snapshot():
-        candidate = Path(project_cwd).expanduser().absolute().joinpath(*_TASK_INPUT_PARTS)
-        try:
-            os.lstat(candidate)
-        except FileNotFoundError:
-            return ()
-        except OSError as exc:
-            if exc.errno == errno.ENOENT:
-                return ()
-            raise HostObservationLoadError(
-                "task input absence cannot be established safely on this platform"
-            ) from exc
-        raise HostObservationLoadError(
-            "present task input cannot be snapshotted safely on this platform"
-        )
+        return _absence_without_snapshot(project_cwd)
 
     try:
         root = Path(project_cwd).expanduser().resolve(strict=True)
         if not root.is_absolute() or not root.is_dir():
             raise HostObservationLoadError("project cwd is not a directory")
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0)
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_DIRECTORY
         root_fd = os.open(root, flags)
     except HostObservationLoadError:
         raise
@@ -57,7 +104,7 @@ def snapshot_task_input_resource(project_cwd: str | Path) -> tuple[HostObservati
 
     opened = [root_fd]
     try:
-        directory_flags = flags | getattr(os, "O_NOFOLLOW", 0)
+        directory_flags = flags | os.O_NOFOLLOW
         parent_fd = root_fd
         for part in _TASK_INPUT_PARTS[:-1]:
             try:
@@ -97,8 +144,7 @@ def snapshot_task_input_resource(project_cwd: str | Path) -> tuple[HostObservati
         if not stat.S_ISREG(path_stat.st_mode):
             raise HostObservationLoadError("task input file is not regular")
         file_flags = (
-            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW | os.O_NONBLOCK
         )
         try:
             fd = os.open(_TASK_INPUT_PARTS[-1], file_flags, dir_fd=parent_fd)

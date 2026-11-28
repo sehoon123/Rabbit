@@ -296,9 +296,9 @@ def test_in_process_capture_publish_existing_finish_and_decision_snapshot(
         step_id=step_id,
         identity=identity,
         deadline_monotonic=time.monotonic() + 60,
-        max_calls=3,
-        max_artifact_bytes=len(raw),
-        max_result_bytes=len(raw),
+        max_calls=4,
+        max_artifact_bytes=2 * len(raw),
+        max_result_bytes=2 * len(raw),
         observation_resources=(HostObservationResource(
             "task-input", raw, "tool_output", "application/json", "none", 64 * 1024,
         ),),
@@ -312,6 +312,15 @@ def test_in_process_capture_publish_existing_finish_and_decision_snapshot(
     ))
     assert captured.status == "success" and captured.content == raw
     assert captured.artifact is not None and captured.artifact.key is not None
+    duplicate = dispatcher.invoke(ToolCall(
+        "capture-distinct", "capture_local_observation",
+        CaptureLocalObservationDraft("task-input"),
+    ))
+    assert duplicate.status == "refusal"
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE project_id = ?", (project_id,),
+        ).fetchone()[0] == 1
     description = "The model interpreted the host JSON without replacing its raw bytes."
     published = dispatcher.invoke(ToolCall(
         "publish", "publish_artifact_observation",

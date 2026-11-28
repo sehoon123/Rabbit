@@ -381,10 +381,6 @@ class ToolDispatcher:
                 call, "refusal", "host observation resource is unavailable", artifact_key=artifact_key,
             )
         content = resource.content
-        if self._stopped():
-            return self._result(
-                call, "refusal", "execution tool context is no longer active", artifact_key=artifact_key,
-            )
         request = RegisterArtifactRequest.model_validate(
             {
                 "kind": resource.kind,

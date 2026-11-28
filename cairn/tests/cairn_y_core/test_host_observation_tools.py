@@ -27,6 +27,7 @@ from cairn.dispatcher.tools import (
     ToolCall,
     ToolResult,
     ToolDispatcher,
+    ToolRecoveryConflict,
     ToolRecoveryStore,
     ToolRecoveryUnavailable,
     snapshot_task_input_resource,
@@ -273,6 +274,85 @@ def test_new_calls_replay_same_keys_and_stop_before_effect(tmp_path) -> None:
     assert client.calls == ["artifact", "artifact"]
 
 
+def test_distinct_capture_ids_are_fenced_after_send_authority(tmp_path) -> None:
+    context = tool_context(
+        resources=(resource(),), max_artifact_bytes=2 * len(RAW),
+        max_result_bytes=2 * len(RAW),
+    )
+    client = Client(context.identity.execution_id)
+    recovery = ToolRecoveryStore(tmp_path / "capture-fence.sqlite")
+    dispatcher = ToolDispatcher(client, context, recovery)
+
+    first = dispatcher.invoke(ToolCall(
+        "capture-a", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    ))
+    second = dispatcher.invoke(ToolCall(
+        "capture-b", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    ))
+
+    assert first.status == "success" and second.status == "refusal"
+    assert client.calls == ["artifact"]
+    audit = recovery.audit_execution(context)
+    assert audit.charged_calls == 1
+    assert [call.tool_name for call in audit.calls] == ["capture_local_observation"]
+
+
+def test_distinct_capture_id_is_fenced_after_possibly_sent(tmp_path) -> None:
+    context = tool_context(
+        resources=(resource(),), max_artifact_bytes=2 * len(RAW),
+        max_result_bytes=2 * len(RAW),
+    )
+
+    class UncertainCapture(Client):
+        def register_artifact(self, *args, **kwargs):
+            self._guard(kwargs)
+            self.calls.append("artifact")
+            return ApiResult(503)
+
+    client = UncertainCapture(context.identity.execution_id)
+    dispatcher = ToolDispatcher(
+        client, context, ToolRecoveryStore(tmp_path / "capture-possible-fence.sqlite"),
+    )
+    first = dispatcher.invoke(ToolCall(
+        "capture-a", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    ))
+    second = dispatcher.invoke(ToolCall(
+        "capture-b", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    ))
+    assert first.status == "uncertain" and second.status == "refusal"
+    assert client.calls == ["artifact", "artifact"]
+
+
+def test_definitively_rejected_capture_allows_a_new_call_id(tmp_path) -> None:
+    context = tool_context(
+        resources=(resource(),), max_artifact_bytes=2 * len(RAW),
+        max_result_bytes=2 * len(RAW),
+    )
+
+    class RejectOnce(Client):
+        attempts = 0
+
+        def register_artifact(self, *args, **kwargs):
+            self._guard(kwargs)
+            self.calls.append("artifact")
+            self.attempts += 1
+            return ApiResult(409) if self.attempts == 1 else ApiResult(201, self.metadata)
+
+    client = RejectOnce(context.identity.execution_id)
+    dispatcher = ToolDispatcher(
+        client, context, ToolRecoveryStore(tmp_path / "capture-rejected.sqlite"),
+    )
+    rejected = dispatcher.invoke(ToolCall(
+        "capture-a", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    ))
+    captured = dispatcher.invoke(ToolCall(
+        "capture-b", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    ))
+
+    assert rejected.status == "refusal" and captured.status == "success"
+    assert client.calls == ["artifact", "artifact"]
+
+
 def test_capture_and_publish_existing_recover_lost_responses_with_same_keys(tmp_path) -> None:
     context = tool_context(resources=(resource(),))
 
@@ -403,7 +483,10 @@ def test_resource_finish_rejects_unrelated_fact_after_valid_publication(tmp_path
     unrelated = dispatcher.invoke(ToolCall(
         "finish", "finish_step", FinishStepDraft("f002"),
     ))
-    assert unrelated.status == "refusal" and client.calls == []
+    invalid = dispatcher.invoke(ToolCall(
+        "finish-origin", "finish_step", FinishStepDraft("origin"),
+    ))
+    assert unrelated.status == invalid.status == "refusal" and client.calls == []
 
 
 def test_no_resource_finish_keeps_legacy_behavior(tmp_path) -> None:
@@ -533,6 +616,61 @@ def test_schema_valid_wrong_capture_stage_or_output_fails_closed(
         ToolDispatcher(client, context, ToolRecoveryStore(path))
 
 
+def test_deleted_capture_stage_invalidates_publication_and_blocks_fresh_finish(tmp_path) -> None:
+    context = tool_context(resources=(resource(),))
+    path = tmp_path / "deleted-capture-stage.sqlite"
+    client = Client(context.identity.execution_id)
+    dispatcher = ToolDispatcher(client, context, ToolRecoveryStore(path))
+    captured = dispatcher.invoke(ToolCall(
+        "capture", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    ))
+    published = dispatcher.invoke(ToolCall(
+        "publish", "publish_artifact_observation",
+        PublishArtifactObservationDraft(captured.artifact.artifact_id, "interpreted"),
+    ))
+    assert published.status == "success"
+    client.calls.clear()
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "DELETE FROM tool_stages WHERE stage = 'artifact' AND call_hash = ?",
+            (ToolRecoveryStore.call_hash("capture"),),
+        )
+
+    finish = dispatcher.invoke(ToolCall(
+        "fresh-finish", "finish_step", FinishStepDraft(published.fact.fact_id),
+    ))
+    assert finish.status == "uncertain" and client.calls == []
+    with pytest.raises(ToolRecoveryUnavailable):
+        ToolRecoveryStore(path).audit_execution(context)
+
+
+@pytest.mark.parametrize("invalid_fact_id", ["f²²²", "f" + "9" * 5000])
+def test_corrupt_persisted_fact_ids_keep_exact_replay_uncertain(
+    tmp_path, invalid_fact_id: str,
+) -> None:
+    context = tool_context(resources=(resource(),))
+    path = tmp_path / "corrupt-fact-id.sqlite"
+    client = Client(context.identity.execution_id)
+    dispatcher = ToolDispatcher(client, context, ToolRecoveryStore(path))
+    captured = dispatcher.invoke(ToolCall(
+        "capture", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    ))
+    call = ToolCall(
+        "publish", "publish_artifact_observation",
+        PublishArtifactObservationDraft(captured.artifact.artifact_id, "interpreted"),
+    )
+    assert dispatcher.invoke(call).status == "success"
+    client.calls.clear()
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE tool_stages SET output_id = ? WHERE stage = 'fact'",
+            (invalid_fact_id,),
+        )
+
+    replay = dispatcher.invoke(call)
+    assert replay.status == "uncertain" and client.calls == []
+
+
 def test_wrong_confirmed_publication_fact_output_fails_closed(tmp_path) -> None:
     context = tool_context(resources=(resource(),))
     path = tmp_path / "wrong-fact-output.sqlite"
@@ -571,6 +709,160 @@ def test_corrupt_capture_recovery_refuses_effect(tmp_path) -> None:
         conn.execute("UPDATE tool_executions SET charged_result_bytes = charged_result_bytes + 1")
     result = dispatcher.invoke(call)
     assert result.status == "uncertain" and client.calls == []
+
+
+def test_capture_reservation_and_duplicate_outputs_fail_closed(tmp_path) -> None:
+    context = tool_context(resources=(resource(),))
+    path = tmp_path / "capture-integrity.sqlite"
+    client = Client(context.identity.execution_id)
+    recovery = ToolRecoveryStore(path)
+    dispatcher = ToolDispatcher(client, context, recovery)
+    assert dispatcher.invoke(ToolCall(
+        "capture", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    )).status == "success"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE tool_calls SET artifact_bytes = artifact_bytes + 1, "
+            "result_bytes = result_bytes + 1 WHERE tool_name = 'capture_local_observation'"
+        )
+        conn.execute(
+            "UPDATE tool_executions SET charged_artifact_bytes = charged_artifact_bytes + 1, "
+            "charged_result_bytes = charged_result_bytes + 1"
+        )
+    with pytest.raises(ToolRecoveryUnavailable):
+        recovery.audit_execution(context)
+
+    duplicate_path = tmp_path / "duplicate-output.sqlite"
+    duplicate = ToolRecoveryStore(duplicate_path)
+    duplicate_dispatcher = ToolDispatcher(
+        Client(context.identity.execution_id), context, duplicate,
+    )
+    assert duplicate_dispatcher.invoke(ToolCall(
+        "one", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    )).status == "success"
+    with sqlite3.connect(duplicate_path) as conn:
+        execution_hash = duplicate._execution_hash(context)
+        second_hash = duplicate.call_hash("two")
+        conn.execute(
+            "INSERT INTO tool_calls VALUES (?, ?, 'capture_local_observation', ?, ?, ?)",
+            (execution_hash, second_hash, "b" * 64, len(RAW), len(RAW)),
+        )
+        conn.execute(
+            "INSERT INTO tool_stages VALUES (?, ?, 'artifact', 'confirmed', ?)",
+            (execution_hash, second_hash, ARTIFACT_ID),
+        )
+        conn.execute(
+            "UPDATE tool_executions SET charged_calls = charged_calls + 1, "
+            "charged_artifact_bytes = charged_artifact_bytes + ?, "
+            "charged_result_bytes = charged_result_bytes + ?",
+            (len(RAW), len(RAW)),
+        )
+    with pytest.raises(ToolRecoveryUnavailable):
+        duplicate.audit_execution(context)
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "stage", "output_id"),
+    [
+        ("capture_local_observation", "artifact", ARTIFACT_ID),
+        ("publish_artifact_observation", "fact", "f001"),
+    ],
+)
+def test_output_bindings_require_possibly_sent_transition(
+    tmp_path, tool_name: str, stage: str, output_id: str,
+) -> None:
+    context = tool_context(resources=(resource(),))
+    recovery = ToolRecoveryStore(tmp_path / f"{tool_name}.sqlite")
+    recovery.open_execution(context)
+    reservation = recovery.admit_call(
+        context,
+        "call",
+        tool_name,
+        "a" * 64,
+        len(RAW) if tool_name == "capture_local_observation" else None,
+        len(RAW) if tool_name == "capture_local_observation" else None,
+    )
+    with pytest.raises(ToolRecoveryConflict):
+        recovery.confirm_stage(context, reservation.call_hash, stage, output_id)
+    assert recovery.resolve_stage_rejection(
+        context, reservation.call_hash, stage, had_prior_uncertainty=False,
+    )
+    with pytest.raises(ToolRecoveryConflict):
+        recovery.confirm_stage(context, reservation.call_hash, stage, output_id)
+
+
+def test_capture_stop_immediately_after_admission_is_stage_aware(tmp_path, monkeypatch) -> None:
+    cancelled = False
+    base = tool_context(resources=(resource(),))
+    context = ExecutionToolContext(
+        project_id=base.project_id,
+        step_id=base.step_id,
+        identity=base.identity,
+        deadline_monotonic=base.deadline_monotonic,
+        max_calls=base.max_calls,
+        max_artifact_bytes=base.max_artifact_bytes,
+        max_result_bytes=base.max_result_bytes,
+        cancellation=lambda: cancelled,
+        observation_resources=base.observation_resources,
+    )
+    path = tmp_path / "capture-admission-stop.sqlite"
+    client = Client(context.identity.execution_id)
+    recovery = ToolRecoveryStore(path)
+    dispatcher = ToolDispatcher(client, context, recovery)
+    call = ToolCall(
+        "capture", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    )
+    assert dispatcher.invoke(call).status == "success"
+    client.calls.clear()
+    original_admit = recovery.admit_call
+
+    def stop_after_admit(*args, **kwargs):
+        nonlocal cancelled
+        reservation = original_admit(*args, **kwargs)
+        cancelled = True
+        return reservation
+
+    monkeypatch.setattr(recovery, "admit_call", stop_after_admit)
+    replay = dispatcher.invoke(call)
+    assert replay.status == "uncertain" and client.calls == []
+
+
+def test_capture_deadline_immediately_after_admission_is_stage_aware(
+    tmp_path, monkeypatch,
+) -> None:
+    expired = False
+    base = tool_context(resources=(resource(),))
+    context = ExecutionToolContext(
+        project_id=base.project_id,
+        step_id=base.step_id,
+        identity=base.identity,
+        deadline_monotonic=100.0,
+        max_calls=base.max_calls,
+        max_artifact_bytes=base.max_artifact_bytes,
+        max_result_bytes=base.max_result_bytes,
+        observation_resources=base.observation_resources,
+    )
+    client = Client(context.identity.execution_id)
+    recovery = ToolRecoveryStore(tmp_path / "capture-admission-deadline.sqlite")
+    dispatcher = ToolDispatcher(
+        client, context, recovery, monotonic=lambda: 101.0 if expired else 1.0,
+    )
+    call = ToolCall(
+        "capture", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    )
+    assert dispatcher.invoke(call).status == "success"
+    client.calls.clear()
+    original_admit = recovery.admit_call
+
+    def expire_after_admit(*args, **kwargs):
+        nonlocal expired
+        reservation = original_admit(*args, **kwargs)
+        expired = True
+        return reservation
+
+    monkeypatch.setattr(recovery, "admit_call", expire_after_admit)
+    replay = dispatcher.invoke(call)
+    assert replay.status == "uncertain" and client.calls == []
 
 
 def test_pi_bridge_additive_decode_and_strict_result_shapes() -> None:
@@ -627,6 +919,20 @@ def test_pi_bridge_additive_decode_and_strict_result_shapes() -> None:
             ),
             1,
         )
+    for invalid_key in ("", "x" * 257, 123):
+        with pytest.raises(PiSdkBridgeError, match="invalid_tool_result"):
+            encode_tool_result(
+                ToolResult(
+                    "capture", "capture_local_observation", "success", "captured",
+                    artifact=ArtifactRef(
+                        ARTIFACT_ID, "tool_output", "application/json", len(RAW),
+                        hashlib.sha256(RAW).hexdigest(), invalid_key,  # type: ignore[arg-type]
+                    ),
+                    content=RAW,
+                    artifact_key=invalid_key,  # type: ignore[arg-type]
+                ),
+                1,
+            )
     oversized = b"x" * (64 * 1024 + 1)
     with pytest.raises(PiSdkBridgeError, match="invalid_tool_result"):
         encode_tool_result(
@@ -742,6 +1048,31 @@ def test_task_input_intermediate_disappearance_after_stat_fails_closed(
     monkeypatch.setattr(os, "open", disappearing_open)
     with pytest.raises(HostObservationLoadError, match="disappeared"):
         snapshot_task_input_resource(tmp_path)
+
+
+def test_unsupported_loader_rejects_dangling_intermediate_and_vanished_root(
+    tmp_path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(resource_loader, "_supports_posix_snapshot", lambda: False)
+    dangling = tmp_path / "dangling"
+    dangling.mkdir()
+    (dangling / ".rabbit").symlink_to(dangling / "missing", target_is_directory=True)
+    with pytest.raises(HostObservationLoadError, match="unsafe"):
+        snapshot_task_input_resource(dangling)
+
+    vanished = tmp_path / "vanished"
+    with pytest.raises(HostObservationLoadError, match="absence"):
+        snapshot_task_input_resource(vanished)
+
+
+def test_unavailable_safety_flags_select_absence_only_behavior(tmp_path, monkeypatch) -> None:
+    path = _task_input(tmp_path)
+    monkeypatch.setattr(os, "O_NOFOLLOW", 0)
+    assert not resource_loader._supports_posix_snapshot()
+    with pytest.raises(HostObservationLoadError, match="present"):
+        snapshot_task_input_resource(tmp_path)
+    path.unlink()
+    assert snapshot_task_input_resource(tmp_path) == ()
 
 
 def test_unsupported_loader_is_absence_only_without_posix_calls(tmp_path, monkeypatch) -> None:

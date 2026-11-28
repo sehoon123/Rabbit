@@ -81,54 +81,80 @@ class ToolRecoveryStore:
             raise ValueError("Tool recovery requires a durable filesystem path")
         try:
             with self._connect() as conn:
-                conn.executescript(
-                    """
-                    CREATE TABLE IF NOT EXISTS tool_executions (
-                        execution_hash TEXT PRIMARY KEY CHECK(length(execution_hash) = 64),
-                        scope_hash TEXT NOT NULL CHECK(length(scope_hash) = 64),
-                        deadline_monotonic REAL,
-                        max_calls INTEGER NOT NULL CHECK(max_calls >= 0),
-                        max_artifact_bytes INTEGER NOT NULL CHECK(max_artifact_bytes >= 0),
-                        max_result_bytes INTEGER NOT NULL CHECK(max_result_bytes >= 0),
-                        charged_calls INTEGER NOT NULL DEFAULT 0 CHECK(charged_calls >= 0),
-                        charged_artifact_bytes INTEGER NOT NULL DEFAULT 0
-                            CHECK(charged_artifact_bytes >= 0),
-                        charged_result_bytes INTEGER NOT NULL DEFAULT 0
-                            CHECK(charged_result_bytes >= 0)
-                    );
-                    CREATE TABLE IF NOT EXISTS tool_calls (
-                        execution_hash TEXT NOT NULL,
-                        call_hash TEXT NOT NULL CHECK(length(call_hash) = 64),
-                        tool_name TEXT NOT NULL,
-                        input_fingerprint TEXT NOT NULL CHECK(length(input_fingerprint) = 64),
-                        artifact_bytes INTEGER CHECK(artifact_bytes >= 0),
-                        result_bytes INTEGER CHECK(result_bytes >= 0),
-                        PRIMARY KEY (execution_hash, call_hash),
-                        FOREIGN KEY (execution_hash) REFERENCES tool_executions(execution_hash)
-                            ON DELETE CASCADE
-                    );
-                    CREATE TABLE IF NOT EXISTS tool_stages (
-                        execution_hash TEXT NOT NULL,
-                        call_hash TEXT NOT NULL,
-                        stage TEXT NOT NULL CHECK(stage IN ('artifact', 'fact', 'finish')),
-                        state TEXT NOT NULL CHECK(state IN ('possibly_sent', 'confirmed', 'rejected')),
-                        output_id TEXT,
-                        PRIMARY KEY (execution_hash, call_hash, stage),
-                        FOREIGN KEY (execution_hash, call_hash)
-                            REFERENCES tool_calls(execution_hash, call_hash) ON DELETE CASCADE
-                    );
-                    """
-                )
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_schema WHERE type = 'table'"
+                    ).fetchall()
+                }
                 execution_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(tool_executions)").fetchall()
                 }
-                if "deadline_monotonic" not in execution_columns:
-                    conn.execute("ALTER TABLE tool_executions ADD COLUMN deadline_monotonic REAL")
                 stage_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(tool_stages)").fetchall()
                 }
-                if "output_id" not in stage_columns:
-                    conn.execute("ALTER TABLE tool_stages ADD COLUMN output_id TEXT")
+                current = (
+                    {"tool_executions", "tool_calls", "tool_stages"}.issubset(tables)
+                    and "deadline_monotonic" in execution_columns
+                    and "output_id" in stage_columns
+                )
+                if not current:
+                    conn.executescript(
+                        """
+                        BEGIN IMMEDIATE;
+                        CREATE TABLE IF NOT EXISTS tool_executions (
+                            execution_hash TEXT PRIMARY KEY CHECK(length(execution_hash) = 64),
+                            scope_hash TEXT NOT NULL CHECK(length(scope_hash) = 64),
+                            deadline_monotonic REAL,
+                            max_calls INTEGER NOT NULL CHECK(max_calls >= 0),
+                            max_artifact_bytes INTEGER NOT NULL CHECK(max_artifact_bytes >= 0),
+                            max_result_bytes INTEGER NOT NULL CHECK(max_result_bytes >= 0),
+                            charged_calls INTEGER NOT NULL DEFAULT 0 CHECK(charged_calls >= 0),
+                            charged_artifact_bytes INTEGER NOT NULL DEFAULT 0
+                                CHECK(charged_artifact_bytes >= 0),
+                            charged_result_bytes INTEGER NOT NULL DEFAULT 0
+                                CHECK(charged_result_bytes >= 0)
+                        );
+                        CREATE TABLE IF NOT EXISTS tool_calls (
+                            execution_hash TEXT NOT NULL,
+                            call_hash TEXT NOT NULL CHECK(length(call_hash) = 64),
+                            tool_name TEXT NOT NULL,
+                            input_fingerprint TEXT NOT NULL CHECK(length(input_fingerprint) = 64),
+                            artifact_bytes INTEGER CHECK(artifact_bytes >= 0),
+                            result_bytes INTEGER CHECK(result_bytes >= 0),
+                            PRIMARY KEY (execution_hash, call_hash),
+                            FOREIGN KEY (execution_hash) REFERENCES tool_executions(execution_hash)
+                                ON DELETE CASCADE
+                        );
+                        CREATE TABLE IF NOT EXISTS tool_stages (
+                            execution_hash TEXT NOT NULL,
+                            call_hash TEXT NOT NULL,
+                            stage TEXT NOT NULL CHECK(stage IN ('artifact', 'fact', 'finish')),
+                            state TEXT NOT NULL CHECK(
+                                state IN ('possibly_sent', 'confirmed', 'rejected')
+                            ),
+                            output_id TEXT,
+                            PRIMARY KEY (execution_hash, call_hash, stage),
+                            FOREIGN KEY (execution_hash, call_hash)
+                                REFERENCES tool_calls(execution_hash, call_hash) ON DELETE CASCADE
+                        );
+                        """
+                    )
+                    execution_columns = {
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(tool_executions)").fetchall()
+                    }
+                    stage_columns = {
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(tool_stages)").fetchall()
+                    }
+                    if "deadline_monotonic" not in execution_columns:
+                        conn.execute(
+                            "ALTER TABLE tool_executions ADD COLUMN deadline_monotonic REAL"
+                        )
+                    if "output_id" not in stage_columns:
+                        conn.execute("ALTER TABLE tool_stages ADD COLUMN output_id TEXT")
+                    conn.commit()
         except (OSError, sqlite3.Error) as exc:
             raise ToolRecoveryUnavailable("tool recovery store is unavailable") from exc
 
@@ -202,13 +228,19 @@ class ToolRecoveryStore:
 
     @staticmethod
     def _canonical_fact_id(value: object) -> bool:
-        if type(value) is not str or len(value) < 4 or value[0] != "f" or not value[1:].isdigit():
+        if type(value) is not str or not 4 <= len(value) <= 20 or value[0] != "f":
             return False
-        counter = int(value[1:])
+        digits = value[1:]
+        if any(character not in "0123456789" for character in digits):
+            return False
+        counter = int(digits)
         return 1 <= counter <= 2**63 - 1 and value == f"f{counter:03d}"
 
     def _validate_calls_and_stages(
-        self, conn: sqlite3.Connection, execution_hash: str,
+        self,
+        conn: sqlite3.Connection,
+        execution_hash: str,
+        context: ExecutionToolContext,
     ) -> None:
         rows = conn.execute(
             "SELECT call_hash, tool_name, input_fingerprint, artifact_bytes, result_bytes, "
@@ -216,6 +248,17 @@ class ToolRecoveryStore:
             "WHERE execution_hash = ?",
             (execution_hash,),
         ).fetchall()
+        capture_resource_bytes = next(
+            (
+                len(resource.content)
+                for resource in context.observation_resources
+                if resource.resource_id == "task-input"
+            ),
+            None,
+        )
+        confirmed_capture = False
+        dependent_publication = False
+        output_calls: dict[str, str] = {}
         for (
             call_hash, tool_name, fingerprint, artifact_bytes, result_bytes,
             artifact_type, result_type,
@@ -236,7 +279,9 @@ class ToolRecoveryStore:
                 raise ToolRecoveryUnavailable("tool recovery call state is inconsistent")
             if tool_name == "capture_local_observation":
                 reservations_valid = (
-                    artifact_bytes is not None and result_bytes == artifact_bytes
+                    capture_resource_bytes is not None
+                    and artifact_bytes == capture_resource_bytes
+                    and result_bytes == capture_resource_bytes
                 )
             elif tool_name == "publish_observation":
                 reservations_valid = artifact_bytes is not None and result_bytes is None
@@ -268,9 +313,28 @@ class ToolRecoveryStore:
                     output_valid = output_id is None
                 if not output_valid:
                     raise ToolRecoveryUnavailable("tool recovery output binding is inconsistent")
+                if state == "confirmed" and output_id is not None:
+                    prior_call = output_calls.setdefault(output_id, call_hash)
+                    if prior_call != call_hash:
+                        raise ToolRecoveryUnavailable(
+                            "tool recovery output binding is duplicated"
+                        )
+            if tool_name == "capture_local_observation":
+                confirmed_capture = confirmed_capture or (
+                    stages.get("artifact", (None, None))[0] == "confirmed"
+                )
+            elif tool_name == "publish_artifact_observation":
+                dependent_publication = dependent_publication or (
+                    stages.get("fact", (None, None))[0] in {"possibly_sent", "confirmed"}
+                )
             if tool_name == "publish_observation" and "fact" in stages:
                 if stages.get("artifact", (None, None))[0] != "confirmed":
                     raise ToolRecoveryUnavailable("tool recovery stage order is inconsistent")
+
+        if dependent_publication and not confirmed_capture:
+            raise ToolRecoveryUnavailable(
+                "tool recovery publication prerequisite is missing"
+            )
 
         orphan = conn.execute(
             "SELECT 1 FROM tool_stages AS stages "
@@ -315,7 +379,7 @@ class ToolRecoveryStore:
         ).fetchone()
         if computed is None or tuple(row[5:8]) != tuple(computed):
             raise ToolRecoveryUnavailable("tool recovery usage is inconsistent")
-        self._validate_calls_and_stages(conn, execution_hash)
+        self._validate_calls_and_stages(conn, execution_hash, context)
         return tuple(int(value) for value in row[2:8])  # type: ignore[return-value]
 
     def audit_execution(self, context: ExecutionToolContext) -> ToolExecutionAudit:
@@ -513,6 +577,19 @@ class ToolRecoveryStore:
                     max_calls, max_artifact, max_result, charged_calls,
                     charged_artifact, charged_result,
                 ) = limits
+                if tool_name == "capture_local_observation" and conn.execute(
+                    "SELECT 1 FROM tool_stages AS stages JOIN tool_calls AS calls "
+                    "ON calls.execution_hash = stages.execution_hash "
+                    "AND calls.call_hash = stages.call_hash "
+                    "WHERE stages.execution_hash = ? "
+                    "AND calls.tool_name = 'capture_local_observation' "
+                    "AND stages.stage = 'artifact' "
+                    "AND stages.state IN ('possibly_sent', 'confirmed') LIMIT 1",
+                    (execution_hash,),
+                ).fetchone() is not None:
+                    raise ToolRecoveryConflict(
+                        "host observation already has capture authority"
+                    )
                 if charged_calls >= max_calls:
                     raise ToolRecoveryLimitExceeded("execution tool call budget is exhausted")
                 artifact_charge = artifact_bytes or 0
@@ -699,7 +776,7 @@ class ToolRecoveryStore:
             tool_name == "publish_artifact_observation"
             and not self._canonical_fact_id(output_id)
         ):
-            raise ValueError("invalid tool output ID")
+            return False
         execution_hash = self._execution_hash(context)
         try:
             with self._connect() as conn:
@@ -777,11 +854,29 @@ class ToolRecoveryStore:
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 self._validated_execution(conn, context)
+                call = conn.execute(
+                    "SELECT tool_name FROM tool_calls WHERE execution_hash = ? AND call_hash = ?",
+                    (execution_hash, call_hash),
+                ).fetchone()
+                if call is None or stage not in self._TOOL_STAGES.get(call[0], ()):
+                    raise ToolRecoveryUnavailable("call recovery stage is invalid")
                 row = conn.execute(
                     "SELECT state, output_id FROM tool_stages WHERE execution_hash = ? "
                     "AND call_hash = ? AND stage = ?",
                     (execution_hash, call_hash, stage),
                 ).fetchone()
+                output_bearing = (call[0], stage) in {
+                    ("capture_local_observation", "artifact"),
+                    ("publish_artifact_observation", "fact"),
+                }
+                if (
+                    state == "confirmed"
+                    and output_bearing
+                    and (row is None or row[0] not in {"possibly_sent", "confirmed"})
+                ):
+                    raise ToolRecoveryConflict(
+                        "output confirmation requires a possibly-sent stage"
+                    )
                 if row is not None and row[0] == "confirmed" and preserve_terminal:
                     pass
                 elif row is not None and row[0] == "confirmed" and row[1] != output_id:
