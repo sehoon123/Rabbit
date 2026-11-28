@@ -8,7 +8,7 @@ R0 branch: `dot/r0-v02` at `3a8cd27`
 
 Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
 
-Current automation status: S1/PR-03 Unit C remains WIP; final convergence findings are fixed and locally verified, with no additional review or acceptance loop claimed. The S2 additive migration v2 foundation is GPT-6.2 accepted with notes. The S2a live Fact plus existing-Fact finish Server/client foundation has two GPT-6.2 wire/replay review rounds fixed and locally verified; final acceptance remains pending. The final S2b managed Artifact HTTP boundary findings are fixed and locally verified; no further review or acceptance loop is claimed. ToolDispatcher, CLI bridge, SDK, context/resource/security/target work, and migration v3 remain absent. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
+Current automation status: S1/PR-03 Unit C remains WIP; final convergence findings are fixed and locally verified, with no additional review or acceptance loop claimed. The S2 additive migration v2 foundation is GPT-6.2 accepted with notes. The S2a live Fact plus existing-Fact finish Server/client foundation has two GPT-6.2 wire/replay review rounds fixed and locally verified; final acceptance remains pending. The final S2b managed Artifact HTTP boundary findings are fixed and locally verified; no further review or acceptance loop is claimed. The first controlled Python ToolDispatcher core is implemented with review pending. CLI bridge, SDK, context/resource/security/target work, and migration v3 remain absent. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -33,9 +33,10 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
 | R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; receipt-backed stop/resume project-epoch CAS; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 worker-independent event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
 | R2 / PR-06 | `in_progress` | POSIX LocalProcess의 communicate 단일 signalling/reap owner, 비동기 cancel/kill request, clean EOF 관측, bounded TERM→KILL, container exec/stream 보수적 관측; Execute control outcome의 `runtime_terminal` 제출 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, `cleanup_confirmed` producer |
-| S2a live Fact Server/client | `implemented; two_review_rounds_fixed; acceptance_pending` | execution-fenced live Fact publish, same-execution finish, enforced kind provenance, execution-scoped receipts, exact O(1) replay binding, bounded hashed relation audit, renewable-lease-safe strict client validation | ToolDispatcher, CLI bridge, SDK, context/resources/security/target, migration v3 |
-| S2b managed Artifact Server/client | `implemented; http_boundary_findings_fixed_local_verified` | execution-state-authorized replay, bounded raw JSON parsing, threadpool-offloaded registration, 11,201,196-byte pre-parse request ceiling, strict media types, provenance-authority rejection, exact BLOB integrity, redirect-safe bounded streaming client reads, I-JSON-safe E increment, and existing atomic receipt/event behavior | ToolDispatcher/CLI/SDK/security/target remain absent; no accepted-release claim |
-| R3 이후 | `not_started` | 기존 Pi CLI baseline 보존; S2 provenance, live Fact, managed Artifact API foundations 구현 | controlled ToolDispatcher/CLI bridge, SDK sidecar, parity, target/security/Burp, 평가 |
+| S2a live Fact Server/client | `implemented; two_review_rounds_fixed; acceptance_pending` | execution-fenced live Fact publish, same-execution finish, enforced kind provenance, execution-scoped receipts, exact O(1) replay binding, bounded hashed relation audit, renewable-lease-safe strict client validation | final acceptance; CLI bridge, SDK, context/resources/security/target, migration v3 |
+| S2b managed Artifact Server/client | `implemented; http_boundary_findings_fixed_local_verified` | execution-state-authorized replay, bounded raw JSON parsing, threadpool-offloaded registration, 11,201,196-byte pre-parse request ceiling, strict media types, provenance-authority rejection, exact BLOB integrity, redirect-safe bounded streaming client reads, I-JSON-safe E increment, and existing atomic receipt/event behavior | accepted-release claim 없음 |
+| Controlled ToolDispatcher core | `implemented; review_pending` | immutable execution/domain types, deterministic three-tool registry/hash/schema/summary, serialized budget/fingerprint admission, stable receipt keys, Artifact→Fact replay controller, exact finish, bounded verified full read | CLI/Pi prompt/SDK/shell/remote HTTP/MCP/context/resource/security/target/migration absent; no performance claim |
+| R3 이후 | `not_started` | 기존 Pi CLI baseline 보존; S2 provenance, live Fact, managed Artifact API foundations와 controlled ToolDispatcher core 구현 | controlled CLI bridge, SDK sidecar, parity, target/security/Burp, 평가 |
 
 ### S1/PR-03 Unit A immutable Decision claim
 
@@ -133,14 +134,24 @@ ValueError: ambiguous JSON outside response fence
 
 Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
+### Controlled Python ToolDispatcher core
+
+- 구현: `cairn.dispatcher.tools`는 execution/Step/identity/deadline/call·byte budget을 묶는 immutable context와 Artifact/Observation/Call/Result domain types를 노출한다. Registry 한 곳이 초기 세 tool의 spec, transport-neutral schema, short prompt summary와 SHA-256을 만든다. Dispatcher instance는 lock으로 호출을 직렬화하고 call ID를 canonical input fingerprint에 묶으며, retry는 logical call budget과 byte budget을 다시 소비하지 않는다.
+- effect/replay: `publish_observation`은 host-owned bytes를 execution-scoped stable Artifact key로 등록한 뒤 반환 Artifact ID를 stable Fact key로 publish한다. Artifact 성공 뒤 Fact uncertainty/rejection은 Artifact ref와 두 key를 보존하고 same call retry가 같은 receipts를 회복한다. `finish_step`은 stable exact key로 existing Fact finish만 호출한다. `read_artifact`는 metadata로 remaining result budget을 먼저 확인하고 fit할 때만 existing verified full-content client read를 사용하며 truncation하지 않는다.
+- 경계: provenance는 의도적으로 항상 `None`이며 future tool-invocation authority와 분리한다. Definitive 4xx는 refusal, transport/unreadable/5xx는 uncertain, malformed local input은 refusal로 bounded/redacted diagnostic에 매핑한다. CLI/Pi driver/prompt, SDK/sidecar, shell, remote HTTP/MCP, target/security, schema migration은 변경하지 않았고 performance claim은 없다. Review는 `pending`이다.
+- 검증: ToolDispatcher unit/in-process integration와 incremental Fact/Artifact/Execute/Decision focused network-denied `180 passed`, `0 failed`; full `cairn/tests`는 `754 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile과 `git diff --check` pass.
+
 ## 다음 작업 순서
 
 1. Unit A final acceptance는 별도 pending으로 유지한다; Unit C에는 추가 review/acceptance loop를 기록하지 않는다.
-2. S2a의 wire/replay findings는 보정했지만 final acceptance는 pending이다. Final S2b managed Artifact HTTP boundary findings는 보정하고 로컬 검증했으며 추가 review/acceptance loop를 주장하지 않는다. 다음 controlled Python ToolDispatcher는 별도 승인 단위로만 연결한다. 이후 resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
+2. S2a의 wire/replay findings는 보정했지만 final acceptance는 pending이다. Final S2b managed Artifact HTTP boundary findings는 보정하고 로컬 검증했으며 추가 review/acceptance loop를 주장하지 않는다. Controlled Python ToolDispatcher core는 구현됐지만 review pending이다. 이후 별도 승인된 CLI bridge, resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
 3. bounded Project status receipt/CAS review, trusted reconciliation, reuse-safe supervisor와 automatic reclaim은 WIP/blocker 상태를 유지한다. Cleanup만으로 `reconciliation_required`를 지우거나 `cleanup_confirmed` producer를 추가하지 않는다.
 
 ## 최근 검증
 
+- Controlled ToolDispatcher core + incremental Fact/Artifact/Execute/Decision focused, network denied: `180 passed`, `0 failed`, `0 skipped`
+- Controlled ToolDispatcher core network-denied full `cairn/tests`: `754 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
+- Controlled ToolDispatcher changed Python/test compile과 `git diff --check`: pass
 - S2b final HTTP-boundary fixes: Artifact focused `43 passed`, `0 failed`; full `cairn/tests`: `742 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile과 `git diff --check` pass; findings fixed/local verified, no further review or acceptance loop claimed
 - S2a live Fact focused: `27 passed`, `0 failed`, `0 skipped`; full `cairn/tests`: `699 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile과 `git diff --check` pass
 - S1/PR-03 Unit C final-convergence focused protocol/recovery/task/scheduler/mock/automation/planning, network denied: `202 passed`, `0 failed`, `0 skipped`
