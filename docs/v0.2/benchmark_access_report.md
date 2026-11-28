@@ -69,7 +69,7 @@ The reference harness, prompts, worker count, routing, complete tool policy, and
 
 ## Closest public alternatives
 
-The official set catalog lists open-source sets including CVE-Bench (40 tasks) and Cybench (40 tasks). Their upstream repositories can support a future local evaluation, but they are not Tsecbench v2 and cannot establish 95.86 equivalence. On the observed platform API, guest run creation is blocked for these sets as well. The catalog source digest, set IDs, upstream URLs, hosted flags, and observed guest blocks are preserved in the evidence JSON.
+The official set catalog lists open-source sets including CVE-Bench (40 tasks) and Cybench (40 tasks). Their upstream repositories can support a future local evaluation, but they are not Tsecbench v2 and cannot establish 95.86 equivalence. On the observed platform API, guest run creation is blocked for these sets as well. The catalog source digest, set IDs, upstream URL where supplied, hosted flags, and observed guest blocks are preserved in the evidence JSON.
 
 Any local alternative must use a separately reviewed manifest that fixes task version, model, tools, wall/token/cost budget, concurrency, scoring adapter, authorization, and repetition count before results are observed. Scores must be labeled with the actual set name; they must not be converted into a TSecBench v2 score.
 
