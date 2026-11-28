@@ -1143,6 +1143,33 @@ def test_json_limits_return_fixed_host_codes() -> None:
     assert integer.value.code == "invalid_json_number"
 
 
+def _write_valid_adapter_metadata(root: Path) -> None:
+    package = root / "node_modules" / pi_sdk.PI_PACKAGE
+    package.mkdir(parents=True)
+    (package / "package.json").write_text('{"version":"1.6.0"}', encoding="utf-8")
+    (root / "package-lock.json").write_text(
+        '{"packages":{"node_modules/@earendil-works/pi-coding-agent":{"version":"1.6.0"}}}',
+        encoding="utf-8",
+    )
+    (root / "registry.json").write_text(
+        json.dumps({
+            "tools": list(DEFAULT_TOOL_REGISTRY.schemas()),
+            "sha256": DEFAULT_TOOL_REGISTRY.sha256,
+        }),
+        encoding="utf-8",
+    )
+    (root / "adapter.mjs").write_text("", encoding="utf-8")
+
+
+def _patch_default_adapter_runtime(monkeypatch, node: Path, root: Path) -> None:
+    monkeypatch.setattr(pi_sdk.shutil, "which", lambda _name: str(node))
+    monkeypatch.setattr(pi_sdk, "_adapter_root", lambda: root)
+    monkeypatch.setattr(
+        pi_sdk.subprocess, "run",
+        lambda *_args, **_kwargs: type("Result", (), {"stdout": "v22.19.0\n"})(),
+    )
+
+
 def test_default_node_argv_resolves_relative_path_before_workspace_launch(
     tmp_path, monkeypatch,
 ) -> None:
@@ -1177,6 +1204,73 @@ def test_default_node_argv_resolves_relative_path_before_workspace_launch(
 
     assert Path(argv[0]).is_absolute() and argv[0] == str(node.resolve())
     assert Path(argv[1]).is_absolute()
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "content", "code"),
+    [
+        ("node_modules/@earendil-works/pi-coding-agent/package.json", b'\xffsecret', "pi_package_unavailable"),
+        (
+            "node_modules/@earendil-works/pi-coding-agent/package.json",
+            b'{"version":"1.6.0","version":"shadowed-secret"}',
+            "pi_package_unavailable",
+        ),
+        ("registry.json", b'\xffsecret', "registry_digest_mismatch"),
+        (
+            "registry.json",
+            b'{"sha256":"shadowed-secret","sha256":"shadowed-again","tools":[]}',
+            "registry_digest_mismatch",
+        ),
+    ],
+)
+def test_default_node_argv_maps_invalid_utf8_and_duplicate_metadata_to_fixed_codes(
+    tmp_path, monkeypatch, relative_path: str, content: bytes, code: str,
+) -> None:
+    node = tmp_path / "node"
+    node.write_text("", encoding="utf-8")
+    root = tmp_path / "pi-sdk"
+    _write_valid_adapter_metadata(root)
+    (root / relative_path).write_bytes(content)
+    _patch_default_adapter_runtime(monkeypatch, node, root)
+
+    with pytest.raises(PiSdkBridgeError) as error:
+        pi_sdk.default_adapter_argv()
+
+    assert error.value.code == code
+    assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "code"),
+    [
+        ("stale_registry", "registry_digest_mismatch"),
+        ("missing_registry", "registry_digest_mismatch"),
+        ("missing_package", "pi_package_unavailable"),
+    ],
+)
+def test_default_node_argv_checks_metadata_beside_resolved_symlink_target(
+    tmp_path, monkeypatch, mutation: str, code: str,
+) -> None:
+    node = tmp_path / "node"
+    node.write_text("", encoding="utf-8")
+    linked_root = tmp_path / "linked-pi-sdk"
+    actual_root = tmp_path / "actual-pi-sdk"
+    _write_valid_adapter_metadata(linked_root)
+    _write_valid_adapter_metadata(actual_root)
+    (linked_root / "adapter.mjs").unlink()
+    (linked_root / "adapter.mjs").symlink_to(actual_root / "adapter.mjs")
+    if mutation == "stale_registry":
+        (actual_root / "registry.json").write_text('{"sha256":"actual-root-stale"}', encoding="utf-8")
+    elif mutation == "missing_registry":
+        (actual_root / "registry.json").unlink()
+    else:
+        (actual_root / "node_modules" / pi_sdk.PI_PACKAGE / "package.json").unlink()
+    _patch_default_adapter_runtime(monkeypatch, node, linked_root)
+
+    with pytest.raises(PiSdkBridgeError) as error:
+        pi_sdk.default_adapter_argv()
+
+    assert error.value.code == code
 
 
 def test_default_node_argv_rejects_stale_registry(tmp_path, monkeypatch) -> None:

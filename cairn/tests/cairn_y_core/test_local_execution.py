@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import time
@@ -358,29 +359,43 @@ def test_local_sdk_startup_fails_when_adapter_preflight_is_unavailable(monkeypat
         _bare_loop(_local_sdk_config())._run_local_binary_check()
 
 
-def test_local_startup_deduplicates_sdk_preflight_and_skips_disabled(monkeypatch) -> None:
+def test_local_startup_deduplicates_sdk_preflight_and_skips_disabled(
+    monkeypatch, caplog,
+) -> None:
     config = _local_sdk_config()
+    config.workers[0] = WorkerConfig.model_validate({
+        "name": "pi-cli-decide", "type": "pi", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {"PI_CLI": "/opt/pi-cli"},
+    })
     sdk = config.workers[1]
     config.workers.extend([
         sdk.model_copy(update={"name": "pi-sdk-2"}),
         sdk.model_copy(update={"name": "pi-sdk-disabled", "enabled": False}),
     ])
-    calls = {"sdk": 0, "cli": 0}
+    sdk_calls = 0
+    cli_calls = []
 
     def adapter_argv():
-        calls["sdk"] += 1
+        nonlocal sdk_calls
+        sdk_calls += 1
         return "/usr/bin/node", "/app/adapter.mjs"
 
-    def probe(_binary):
-        calls["cli"] += 1
-        return "/usr/bin/python3", True
+    def probe(binary):
+        cli_calls.append(binary)
+        return binary, True
 
     monkeypatch.setattr(startup_healthcheck, "default_adapter_argv", adapter_argv)
     monkeypatch.setattr(loop_module.DispatcherLoop, "_probe_local_cli", staticmethod(probe))
 
-    _bare_loop(config)._run_local_binary_check()
+    with caplog.at_level(logging.INFO):
+        _bare_loop(config)._run_local_binary_check()
 
-    assert calls == {"sdk": 1, "cli": 1}
+    report = "\n".join(record.getMessage() for record in caplog.records)
+    assert sdk_calls == 1
+    assert cli_calls == ["/opt/pi-cli"]
+    assert "pi-sdk" in report and "pi-sdk-2" in report
+    assert "pi-sdk-disabled" not in report
+    assert "/opt/pi-cli" in report
 
 
 # --------------------------------------------------------------------------- drivers

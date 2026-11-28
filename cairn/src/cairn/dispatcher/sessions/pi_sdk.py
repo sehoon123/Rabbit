@@ -406,14 +406,17 @@ def default_adapter_argv() -> tuple[str, ...]:
         raise PiSdkBridgeError("node_version_unavailable") from None
     if parts < (22, 19, 0):
         raise PiSdkBridgeError("node_version_unsupported")
-    root = _adapter_root()
     try:
-        package = json.loads(
-            (root / "node_modules" / PI_PACKAGE / "package.json").read_text(encoding="utf-8")
-        )
-        lock = json.loads((root / "package-lock.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        adapter_path = (_adapter_root() / "adapter.mjs").resolve(strict=True)
+    except OSError:
         raise PiSdkBridgeError("pi_package_unavailable") from None
+    if not adapter_path.is_file():
+        raise PiSdkBridgeError("pi_package_unavailable")
+    root = adapter_path.parent
+    package = _read_metadata_json(
+        root / "node_modules" / PI_PACKAGE / "package.json", "pi_package_unavailable",
+    )
+    lock = _read_metadata_json(root / "package-lock.json", "pi_package_unavailable")
     if type(package) is not dict or type(lock) is not dict or type(lock.get("packages")) is not dict:
         raise PiSdkBridgeError("pi_package_unavailable")
     locked_package = lock["packages"].get("node_modules/" + PI_PACKAGE)
@@ -421,21 +424,35 @@ def default_adapter_argv() -> tuple[str, ...]:
         raise PiSdkBridgeError("pi_package_unavailable")
     if package.get("version") != PI_VERSION or locked_package.get("version") != PI_VERSION:
         raise PiSdkBridgeError("pi_version_mismatch")
-    try:
-        registry = json.loads((root / "registry.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        raise PiSdkBridgeError("registry_digest_mismatch") from None
+    registry = _read_metadata_json(root / "registry.json", "registry_digest_mismatch")
     expected_registry = {
         "sha256": DEFAULT_TOOL_REGISTRY.sha256,
         "tools": list(DEFAULT_TOOL_REGISTRY.schemas()),
     }
     if _canonical_json(registry) != _canonical_json(expected_registry):
         raise PiSdkBridgeError("registry_digest_mismatch")
+    return (node, str(adapter_path))
+
+
+def _read_metadata_json(path: Path, code: str) -> object:
+    class DuplicateMember(ValueError):
+        pass
+
+    def pairs(items: list[tuple[str, object]]) -> dict[str, object]:
+        value: dict[str, object] = {}
+        for key, item in items:
+            if key in value:
+                raise DuplicateMember
+            value[key] = item
+        return value
+
     try:
-        adapter = str((root / "adapter.mjs").resolve(strict=True))
-    except OSError:
-        raise PiSdkBridgeError("pi_package_unavailable") from None
-    return (node, adapter)
+        return json.loads(
+            path.read_bytes().decode("utf-8", errors="strict"),
+            object_pairs_hook=pairs,
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError, DuplicateMember, RecursionError):
+        raise PiSdkBridgeError(code) from None
 
 
 def _canonical_json(value: object) -> str:

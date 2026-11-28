@@ -592,6 +592,19 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
 
+        lock = getattr(loop, "_config_lock", None)
+        if lock is None:
+            current_worker = next(
+                (item for item in loop.config.workers if item.name == worker.name), None,
+            )
+            probed_live_worker = current_worker if current_worker == worker else None
+        else:
+            with lock:
+                current_worker = next(
+                    (item for item in loop.config.workers if item.name == worker.name), None,
+                )
+                probed_live_worker = current_worker if current_worker == worker else None
+
         try:
             result = _run_single_startup_healthcheck_compat(config, loop.container_manager, worker)
         except Exception as exc:
@@ -613,12 +626,26 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
                 "command": "-",
             }
         unhealthy_until = getattr(loop, "worker_unhealthy_until", None)
-        existing_worker = existing_workers.get(worker.name)
-        if isinstance(unhealthy_until, dict) and existing_worker == worker:
-            if result.ok:
-                unhealthy_until.pop(worker.name, None)
-            else:
-                unhealthy_until[worker.name] = time.time() + HEALTHCHECK_FAILURE_HOLD_SECONDS
+
+        def update_live_hold() -> None:
+            current = next(
+                (item for item in loop.config.workers if item.name == worker.name), None,
+            )
+            if (
+                isinstance(unhealthy_until, dict)
+                and probed_live_worker is not None
+                and current is probed_live_worker
+            ):
+                if result.ok:
+                    unhealthy_until.pop(worker.name, None)
+                else:
+                    unhealthy_until[worker.name] = time.time() + HEALTHCHECK_FAILURE_HOLD_SECONDS
+
+        if lock is None:
+            update_live_hold()
+        else:
+            with lock:
+                update_live_hold()
         return _healthcheck_payload(result)
 
     return app

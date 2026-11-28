@@ -35,6 +35,9 @@ from typing import Any
 
 import requests
 from fastapi import APIRouter, HTTPException, Path, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 
 from cairn.server.db import get_conn
 from cairn.server.workers_models import (
@@ -55,7 +58,33 @@ from cairn.server.workers_models import (
 
 LOG = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/workers", tags=["workers"])
+
+class _SanitizedValidationRoute(APIRoute):
+    """Keep public worker validation useful without reflecting request values."""
+
+    def get_route_handler(self):
+        route_handler = super().get_route_handler()
+
+        async def sanitized_route_handler(request: Request):
+            try:
+                return await route_handler(request)
+            except RequestValidationError as exc:
+                detail = [
+                    {
+                        key: error[key]
+                        for key in ("loc", "type", "msg")
+                        if key in error
+                    }
+                    for error in exc.errors()
+                ]
+                return JSONResponse(status_code=422, content={"detail": detail})
+
+        return sanitized_route_handler
+
+
+router = APIRouter(
+    prefix="/api/workers", tags=["workers"], route_class=_SanitizedValidationRoute,
+)
 
 # Configuration for the proxy call to the dispatcher's internal API.
 # The base URL is configurable so the product server and dispatcher can run on

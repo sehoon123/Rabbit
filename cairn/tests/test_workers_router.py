@@ -331,6 +331,14 @@ def test_worker_config_proxy_round_trips_pi_execute_backend(client, monkeypatch)
     assert response.json()["workers"][0]["pi_execute_backend"] == "sdk"
 
 
+def _contains_key(value, key: str) -> bool:
+    if isinstance(value, dict):
+        return key in value or any(_contains_key(item, key) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_key(item, key) for item in value)
+    return False
+
+
 @pytest.mark.parametrize(
     ("method", "path", "wrapper"),
     [
@@ -360,6 +368,50 @@ def test_public_worker_config_rejects_mixed_sdk_tasks_without_echoing_secret(
     assert response.status_code == 422
     assert "supports only task_types: execute" in response.text
     assert secret not in response.text
+    assert not _contains_key(response.json(), "input")
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "wrapper"),
+    [
+        ("post", "/api/workers/config/test", "worker"),
+        ("put", "/api/workers/config", "workers"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("field", "malformed"),
+    [
+        ("task_types", ["execute", "DISTINCTIVE-MALFORMED-TASK-SENTINEL"]),
+        ("env", {"PI_API_KEY": {"nested": "DISTINCTIVE-MALFORMED-ENV-SENTINEL"}}),
+    ],
+)
+def test_public_worker_validation_never_reflects_malformed_input(
+    client, monkeypatch, method, path, wrapper, field, malformed,
+):
+    monkeypatch.setattr(
+        workers.requests,
+        "request",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("invalid public payload must not reach dispatcher")
+        ),
+    )
+    worker = {
+        "name": "pi-sdk", "type": "pi", "enabled": True,
+        "pi_execute_backend": "sdk", "task_types": ["execute"],
+        "max_running": 1, "priority": 0,
+        "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "masked"},
+        "secret_env_keys": ["PI_API_KEY"],
+    }
+    worker[field] = malformed
+    payload = {wrapper: [worker] if wrapper == "workers" else worker}
+
+    response = getattr(client, method)(path, json=payload)
+
+    assert response.status_code == 422
+    body = response.json()
+    assert not _contains_key(body, "input")
+    assert "DISTINCTIVE-MALFORMED" not in response.text
+    assert all({"loc", "type", "msg"} <= set(error) for error in body["detail"])
 
 
 def test_worker_config_update_proxies_payload(client, monkeypatch):

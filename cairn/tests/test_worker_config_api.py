@@ -518,6 +518,48 @@ def test_unsaved_same_name_draft_does_not_change_live_unhealthy_hold(tmp_path, m
     assert loop.worker_unhealthy_until["pi-sdk"] == 123.0
 
 
+@pytest.mark.parametrize("probe_ok", [True, False])
+def test_replaced_same_name_worker_is_not_changed_by_inflight_probe(
+    tmp_path, monkeypatch, probe_ok,
+):
+    client, loop = _client(tmp_path, _sdk_config(tmp_path))
+    if probe_ok:
+        loop.worker_unhealthy_until["pi-sdk"] = 123.0
+    started = threading.Event()
+    release = threading.Event()
+
+    def probe(_config, _manager, worker):
+        started.set()
+        assert release.wait(5)
+        return StartupHealthcheckResult(worker.name, probe_ok, None, 0, "result", "sdk")
+
+    monkeypatch.setattr(
+        "cairn.dispatcher.internal_api._run_single_startup_healthcheck_compat", probe,
+    )
+    worker = client.get("/internal/workers/config").json()["workers"][1]
+    outcome = {}
+
+    def request_probe():
+        outcome["response"] = client.post("/internal/workers/test", json={"worker": worker})
+
+    thread = threading.Thread(target=request_probe)
+    thread.start()
+    assert started.wait(5)
+    replacement = loop.config.model_dump(mode="json")
+    replacement["workers"][1]["env"]["PI_MODEL"] = "replacement-model"
+    loop.apply_config(DispatchConfig.model_validate(replacement))
+    release.set()
+    thread.join(5)
+
+    assert not thread.is_alive()
+    assert outcome["response"].status_code == 200
+    assert outcome["response"].json()["ok"] is probe_ok
+    if probe_ok:
+        assert loop.worker_unhealthy_until["pi-sdk"] == 123.0
+    else:
+        assert "pi-sdk" not in loop.worker_unhealthy_until
+
+
 def test_write_dispatch_config_falls_back_when_bind_mount_replace_is_busy(
     tmp_path, monkeypatch
 ):

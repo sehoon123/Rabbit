@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from collections import deque
@@ -109,6 +110,12 @@ class DispatcherLoop:
         self.project_cursor = 0
         self._settings_checked = False
         self._startup_healthchecks_checked = False
+        self._config_lock = threading.RLock()
+
+    def apply_config(self, config: DispatchConfig) -> None:
+        """Atomically replace the live config for internal API readers."""
+        with self._config_lock:
+            self.config = config
 
     def enable_internal_state_tracking(self, history_size: int = 200) -> None:
         """Enable the optional bounded history consumed by the internal API."""
