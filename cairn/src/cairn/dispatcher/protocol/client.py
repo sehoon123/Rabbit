@@ -277,6 +277,17 @@ class ExecuteIdentity:
             "X-Rabbit-Generation": str(self.generation),
         }
 
+    def same_execution(self, other: "ExecuteIdentity") -> bool:
+        return (
+            self.execution_id,
+            self.project_epoch,
+            self.generation,
+        ) == (
+            other.execution_id,
+            other.project_epoch,
+            other.generation,
+        )
+
 
 def validate_execute_command_headers(
     headers: Mapping[str, str], identity: ExecuteIdentity
@@ -296,12 +307,65 @@ def validate_execute_command_headers(
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("response has malformed Execute command headers") from exc
     if (
-        returned != identity
+        not returned.same_execution(identity)
         or any(value < 0 or value > _IJSON_MAX_INTEGER for value in revisions)
         or replayed not in {"true", "false"}
     ):
         raise ValueError("response has malformed Execute command headers")
     return revisions
+
+
+def validate_publish_fact_response(
+    data: Any,
+    *,
+    step_id: str,
+    identity: ExecuteIdentity,
+    draft: PublishFactRequest,
+) -> Fact:
+    if not isinstance(data, dict) or set(data) != set(Fact.model_fields):
+        raise ValueError("Fact response fields are malformed")
+    fact = Fact.model_validate(data, strict=True)
+    if (
+        not fact.id.strip()
+        or fact.producer_step_id != step_id
+        or fact.producer_execution_id != identity.execution_id
+        or fact.description != draft.description
+        or fact.kind != draft.kind
+        or len(fact.source_fact_ids) != len(set(fact.source_fact_ids))
+        or set(fact.source_fact_ids) != set(draft.source_fact_ids)
+        or len(fact.artifact_ids) != len(set(fact.artifact_ids))
+        or set(fact.artifact_ids) != set(draft.artifact_ids)
+        or fact.created_at is None
+    ):
+        raise ValueError("Fact response does not match publish request")
+    _parse_canonical_timestamp(fact.created_at)
+    return fact
+
+
+def validate_finish_step_response(
+    data: Any,
+    *,
+    step_id: str,
+    finish: FinishStepRequest,
+) -> Step:
+    if not isinstance(data, dict) or set(data) != {
+        "id", "from", "to", "description", "goal_id", "priority", "creator",
+        "worker", "last_heartbeat_at", "created_at", "concluded_at", "abandoned",
+    }:
+        raise ValueError("Step response fields are malformed")
+    step = Step.model_validate(data, strict=True)
+    if (
+        step.id != step_id
+        or step.to != finish.outcome_fact_id
+        or step.concluded_at is None
+        or step.last_heartbeat_at != step.concluded_at
+        or step.abandoned is not False
+        or step.worker is None
+        or not step.worker.strip()
+    ):
+        raise ValueError("Step response does not match finish request")
+    _parse_canonical_timestamp(step.concluded_at)
+    return step
 
 
 @dataclass(slots=True)
@@ -715,21 +779,10 @@ class CairnClient:
             result = self._request_json("POST", path, json=body, headers=headers)
             if result.ok:
                 try:
-                    if not isinstance(result.data, dict) or set(result.data) != set(Fact.model_fields):
-                        raise ValueError("Fact response fields are malformed")
-                    fact = Fact.model_validate(result.data, strict=True)
+                    result.data = validate_publish_fact_response(
+                        result.data, step_id=step_id, identity=identity, draft=draft,
+                    )
                     validate_execute_command_headers(result.headers, identity)
-                    if (
-                        fact.producer_step_id != step_id
-                        or fact.producer_execution_id != identity.execution_id
-                        or fact.description != description
-                        or fact.kind != kind
-                        or fact.source_fact_ids != sorted(source_fact_ids)
-                        or fact.artifact_ids != sorted(artifact_ids)
-                        or fact.created_at is None
-                    ):
-                        raise ValueError("Fact response does not match publish request")
-                    result.data = fact
                 except ValueError:
                     result.uncertain = True
             return result
@@ -758,20 +811,10 @@ class CairnClient:
             result = self._request_json("POST", path, json=body, headers=headers)
             if result.ok:
                 try:
-                    if not isinstance(result.data, dict) or set(result.data) != {
-                        "id", "from", "to", "description", "goal_id", "priority", "creator",
-                        "worker", "last_heartbeat_at", "created_at", "concluded_at", "abandoned",
-                    }:
-                        raise ValueError("Step response fields are malformed")
-                    step = Step.model_validate(result.data, strict=True)
+                    result.data = validate_finish_step_response(
+                        result.data, step_id=step_id, finish=finish,
+                    )
                     validate_execute_command_headers(result.headers, identity)
-                    if (
-                        step.id != step_id
-                        or step.to != outcome_fact_id
-                        or step.concluded_at is None
-                    ):
-                        raise ValueError("Step response does not match finish request")
-                    result.data = step
                 except ValueError:
                     result.uncertain = True
             return result

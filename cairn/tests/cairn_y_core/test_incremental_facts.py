@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 
 from fastapi.testclient import TestClient
@@ -60,6 +61,20 @@ def _headers(claim, key: str) -> dict[str, str]:
     }
 
 
+def _artifact(
+    project_id: str, execution_id: str, artifact_id: str,
+) -> str:
+    now = utcnow()
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO artifacts (artifact_id, project_id, execution_id, kind, media_type, "
+            "byte_length, sha256, content, redaction, created_at) "
+            "VALUES (?, ?, ?, 'tool_output', 'text/plain', 0, ?, X'', 'none', ?)",
+            (artifact_id, project_id, execution_id, "0" * 64, now),
+        )
+    return artifact_id
+
+
 def _publish(
     client: TestClient,
     project_id: str,
@@ -72,6 +87,14 @@ def _publish(
     sources: list[str] | None = None,
     artifacts: list[str] | None = None,
 ):
+    if artifacts is None and kind != "inference":
+        artifacts = [
+            _artifact(
+                project_id,
+                claim.headers["X-Rabbit-Execution-Id"],
+                f"artifact-{claim.headers['X-Rabbit-Execution-Id']}-{key}",
+            )
+        ]
     return client.post(
         f"/projects/{project_id}/steps/{step_id}/facts",
         headers=_headers(claim, key),
@@ -144,20 +167,26 @@ def test_publish_fact_provenance_relations_projection_and_revisions(client: Test
     assert execution["status"] == "claimed"
     payload = json.loads(event["payload_json"])
     assert payload["source_fact_ids"]["total_count"] == 2
-    assert payload["artifact_ids"]["sample"] == ["artifact-a", "artifact-b"]
+    assert payload["artifact_ids"]["sample_sha256"] == [
+        hashlib.sha256(value.encode()).hexdigest()
+        for value in ["artifact-a", "artifact-b"]
+    ]
     assert "content" not in event["payload_json"]
 
 
-def test_publish_empty_relations_replay_concurrency_changed_body_and_finish(client: TestClient) -> None:
+def test_publish_replay_concurrency_changed_body_and_finish(client: TestClient) -> None:
     project_id = _project(client, "replay")
     step_id, claim = _claim(client, project_id, "replay")
     path = f"/projects/{project_id}/steps/{step_id}/facts"
     headers = _headers(claim, "same-publish")
+    artifact_id = _artifact(
+        project_id, claim.headers["X-Rabbit-Execution-Id"], "negative-evidence",
+    )
     body = {
         "description": "one fact",
         "kind": "negative_result",
         "source_fact_ids": [],
-        "artifact_ids": [],
+        "artifact_ids": [artifact_id],
     }
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -200,7 +229,7 @@ def test_publish_empty_relations_replay_concurrency_changed_body_and_finish(clie
         assert conn.execute(
             "SELECT COUNT(*) FROM fact_artifacts WHERE project_id = ? AND fact_id = ?",
             (project_id, fact_id),
-        ).fetchone()[0] == 0
+        ).fetchone()[0] == 1
         execution = conn.execute(
             "SELECT status, cleanup_confirmed FROM executions WHERE execution_id = ?",
             (claim.headers["X-Rabbit-Execution-Id"],),
@@ -329,6 +358,65 @@ def test_publish_transaction_rollback_and_corrupt_receipt_fail_closed(
     assert replay.status_code == 409
 
 
+def test_publish_replay_binds_submitted_fact_and_ignores_unrelated_corrupt_event(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "publish-replay-bindings")
+    step_id, claim = _claim(client, project_id, "publish-replay-bindings")
+    first = _publish(client, project_id, step_id, claim, "healthy-event")
+    second = _publish(client, project_id, step_id, claim, "corrupt-unrelated-event")
+    assert first.status_code == second.status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE facts SET description = 'tampered' WHERE project_id = ? AND id = ?",
+            (project_id, first.json()["id"]),
+        )
+        conn.execute(
+            "UPDATE receipts SET response_body_json = json_set(response_body_json, '$.description', "
+            "'tampered') WHERE project_id = ? AND submission_key = 'healthy-event'",
+            (project_id,),
+        )
+    tampered = _publish(client, project_id, step_id, claim, "healthy-event")
+    assert tampered.status_code == 409
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE facts SET description = 'live observation' WHERE project_id = ? AND id = ?",
+            (project_id, first.json()["id"]),
+        )
+        receipt = conn.execute(
+            "SELECT request_hash, json_extract(response_meta_json, '$.event_seq') AS event_seq "
+            "FROM receipts WHERE project_id = ? AND submission_key = 'healthy-event'",
+            (project_id,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE receipts SET response_body_json = json_set(response_body_json, '$.description', "
+            "'live observation') WHERE project_id = ? AND submission_key = 'healthy-event'",
+            (project_id,),
+        )
+        conn.execute(
+            "UPDATE events SET payload_json = json_set(payload_json, '$.request_hash', 'tampered') "
+            "WHERE project_id = ? AND event_seq = ?",
+            (project_id, receipt["event_seq"]),
+        )
+    corrupt_event = _publish(client, project_id, step_id, claim, "healthy-event")
+    assert corrupt_event.status_code == 409
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET payload_json = json_set(payload_json, '$.request_hash', ?) "
+            "WHERE project_id = ? AND event_seq = ?",
+            (receipt["request_hash"], project_id, receipt["event_seq"]),
+        )
+        conn.execute(
+            "UPDATE events SET payload_json = '{broken' WHERE project_id = ? "
+            "AND type = 'fact.published' AND json_extract(payload_json, '$.fact_id') = ?",
+            (project_id, second.json()["id"]),
+        )
+    replay = _publish(client, project_id, step_id, claim, "healthy-event")
+    assert replay.status_code == 200, replay.text
+
+
 def test_finish_transaction_rollback_and_corrupt_receipt_fail_closed(
     client: TestClient, monkeypatch,
 ) -> None:
@@ -389,6 +477,87 @@ def test_finish_transaction_rollback_and_corrupt_receipt_fail_closed(
     assert replay.status_code == 409
 
 
+def test_finish_replay_rejects_receipt_and_event_lease_changed_together(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "finish-lease-corruption")
+    step_id, claim = _claim(client, project_id, "finish-lease-corruption")
+    published = _publish(client, project_id, step_id, claim, "finish-lease-fact")
+    assert published.status_code == 200
+    finished = client.post(
+        f"/projects/{project_id}/steps/{step_id}/finish",
+        headers=_headers(claim, "finish-lease-key"),
+        json={"outcome_fact_id": published.json()["id"]},
+    )
+    assert finished.status_code == 200
+    with db.get_conn() as conn:
+        event_seq = conn.execute(
+            "SELECT json_extract(response_meta_json, '$.event_seq') FROM receipts "
+            "WHERE project_id = ? AND submission_key = 'finish-lease-key'",
+            (project_id,),
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE receipts SET response_meta_json = json_set(response_meta_json, "
+            "'$.lease_expires_at', '2098-01-01T00:00:00Z') "
+            "WHERE project_id = ? AND submission_key = 'finish-lease-key'",
+            (project_id,),
+        )
+        conn.execute(
+            "UPDATE events SET payload_json = json_set(payload_json, '$.lease_expires_at', "
+            "'2098-01-01T00:00:00Z') WHERE project_id = ? AND event_seq = ?",
+            (project_id, event_seq),
+        )
+    replay = client.post(
+        f"/projects/{project_id}/steps/{step_id}/finish",
+        headers=_headers(claim, "finish-lease-key"),
+        json={"outcome_fact_id": published.json()["id"]},
+    )
+    assert replay.status_code == 409
+
+
+def test_finish_replay_binds_submitted_outcome_after_coordinated_row_corruption(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "finish-outcome-corruption")
+    step_id, claim = _claim(client, project_id, "finish-outcome-corruption")
+    original = _publish(client, project_id, step_id, claim, "finish-original")
+    replacement = _publish(client, project_id, step_id, claim, "finish-replacement")
+    assert original.status_code == replacement.status_code == 200
+    finished = client.post(
+        f"/projects/{project_id}/steps/{step_id}/finish",
+        headers=_headers(claim, "finish-outcome-key"),
+        json={"outcome_fact_id": original.json()["id"]},
+    )
+    assert finished.status_code == 200
+    with db.get_conn() as conn:
+        receipt = conn.execute(
+            "SELECT json_extract(response_meta_json, '$.event_seq') AS event_seq FROM receipts "
+            "WHERE project_id = ? AND submission_key = 'finish-outcome-key'",
+            (project_id,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE steps SET to_fact_id = ? WHERE project_id = ? AND id = ?",
+            (replacement.json()["id"], project_id, step_id),
+        )
+        conn.execute(
+            "UPDATE receipts SET response_body_json = json_set(response_body_json, '$.to', ?), "
+            "response_meta_json = json_set(response_meta_json, '$.outcome_fact_id', ?) "
+            "WHERE project_id = ? AND submission_key = 'finish-outcome-key'",
+            (replacement.json()["id"], replacement.json()["id"], project_id),
+        )
+        conn.execute(
+            "UPDATE events SET payload_json = json_set(payload_json, '$.fact_id', ?) "
+            "WHERE project_id = ? AND event_seq = ?",
+            (replacement.json()["id"], project_id, receipt["event_seq"]),
+        )
+    replay = client.post(
+        f"/projects/{project_id}/steps/{step_id}/finish",
+        headers=_headers(claim, "finish-outcome-key"),
+        json={"outcome_fact_id": original.json()["id"]},
+    )
+    assert replay.status_code == 409
+
+
 def test_publish_request_bounds_and_strict_shape(client: TestClient) -> None:
     project_id = _project(client, "bounds")
     step_id, claim = _claim(client, project_id, "bounds")
@@ -396,8 +565,8 @@ def test_publish_request_bounds_and_strict_shape(client: TestClient) -> None:
     headers = _headers(claim, "bounds-key")
     base = {
         "description": "ok",
-        "kind": "observation",
-        "source_fact_ids": [],
+        "kind": "inference",
+        "source_fact_ids": ["origin"],
         "artifact_ids": [],
     }
     assert client.post(path, headers=headers, json=base | {"extra": True}).status_code == 422
@@ -413,6 +582,133 @@ def test_publish_request_bounds_and_strict_shape(client: TestClient) -> None:
         path, headers=headers | {"Idempotency-Key": "bounds-count"},
         json=base | {"source_fact_ids": [f"f-{index}" for index in range(65)]},
     ).status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("kind", "sources", "artifacts"),
+    [
+        ("inference", [], []),
+        ("observation", ["origin"], []),
+        ("negative_result", [], []),
+        ("execution_error", [], []),
+    ],
+)
+def test_publish_requires_kind_specific_provenance(
+    client: TestClient, kind: str, sources: list[str], artifacts: list[str],
+) -> None:
+    project_id = _project(client, f"provenance-{kind}")
+    step_id, claim = _claim(client, project_id, f"provenance-{kind}")
+    response = client.post(
+        f"/projects/{project_id}/steps/{step_id}/facts",
+        headers=_headers(claim, f"missing-{kind}"),
+        json={
+            "description": "unsupported claim",
+            "kind": kind,
+            "source_fact_ids": sources,
+            "artifact_ids": artifacts,
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_publish_allows_policy_compliant_individually_empty_relation_lists(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "provenance-valid")
+    step_id, claim = _claim(client, project_id, "provenance-valid")
+    inferred = _publish(
+        client, project_id, step_id, claim, "source-only",
+        kind="inference", sources=["origin"], artifacts=[],
+    )
+    observed = _publish(
+        client, project_id, step_id, claim, "artifact-only",
+        kind="observation", sources=[],
+    )
+    assert inferred.status_code == observed.status_code == 200
+    assert inferred.json()["artifact_ids"] == []
+    assert observed.json()["source_fact_ids"] == []
+
+
+def test_publish_relation_audit_is_bounded_for_maximum_control_character_ids(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "bounded-relations")
+    step_id, claim = _claim(client, project_id, "bounded-relations")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    source_ids = ["\x01" * 251 + "s" + f"{index:04x}" for index in range(64)]
+    artifact_ids = ["\x01" * 251 + "a" + f"{index:04x}" for index in range(64)]
+    now = utcnow()
+    with db.get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES (?, ?, 'source', 'observation', ?)",
+            [(identifier, project_id, now) for identifier in source_ids],
+        )
+        conn.executemany(
+            "INSERT INTO artifacts (artifact_id, project_id, execution_id, kind, media_type, "
+            "byte_length, sha256, content, redaction, created_at) "
+            "VALUES (?, ?, ?, 'tool_output', 'text/plain', 0, ?, X'', 'none', ?)",
+            [
+                (identifier, project_id, execution_id, "0" * 64, now)
+                for identifier in artifact_ids
+            ],
+        )
+    response = _publish(
+        client, project_id, step_id, claim, "bounded-relations",
+        kind="inference", sources=source_ids, artifacts=artifact_ids,
+    )
+    assert response.status_code == 200, response.text
+    fact_id = response.json()["id"]
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT payload_json FROM events WHERE project_id = ? AND type = 'fact.published'",
+            (project_id,),
+        ).fetchone()
+        source_count = conn.execute(
+            "SELECT COUNT(*) FROM fact_sources WHERE project_id = ? AND fact_id = ?",
+            (project_id, fact_id),
+        ).fetchone()[0]
+        artifact_count = conn.execute(
+            "SELECT COUNT(*) FROM fact_artifacts WHERE project_id = ? AND fact_id = ?",
+            (project_id, fact_id),
+        ).fetchone()[0]
+    payload = json.loads(event["payload_json"])
+    assert source_count == artifact_count == 64
+    assert len(event["payload_json"].encode()) < 16 * 1024
+    assert len(payload["source_fact_ids"]["sample_sha256"]) == 8
+    assert all(len(value) == 64 for value in payload["artifact_ids"]["sample_sha256"])
+
+
+def test_execution_scoped_publish_keys_do_not_conflict_between_executions(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "execution-scope")
+    first_step, first_claim = _claim(client, project_id, "execution-scope-first")
+    second_step, second_claim = _claim(client, project_id, "execution-scope-second")
+    first = _publish(client, project_id, first_step, first_claim, "shared-key")
+    second = _publish(client, project_id, second_step, second_claim, "shared-key")
+    assert first.status_code == second.status_code == 200
+    first_finish = client.post(
+        f"/projects/{project_id}/steps/{first_step}/finish",
+        headers=_headers(first_claim, "shared-finish-key"),
+        json={"outcome_fact_id": first.json()["id"]},
+    )
+    second_finish = client.post(
+        f"/projects/{project_id}/steps/{second_step}/finish",
+        headers=_headers(second_claim, "shared-finish-key"),
+        json={"outcome_fact_id": second.json()["id"]},
+    )
+    assert first_finish.status_code == second_finish.status_code == 200
+    with db.get_conn() as conn:
+        scopes = conn.execute(
+            "SELECT scope_key FROM receipts WHERE project_id = ? AND submission_key = 'shared-key' "
+            "ORDER BY scope_key",
+            (project_id,),
+        ).fetchall()
+    assert [row["scope_key"] for row in scopes] == sorted([
+        f"execution:{first_claim.headers['X-Rabbit-Execution-Id']}",
+        f"execution:{second_claim.headers['X-Rabbit-Execution-Id']}",
+    ])
 
 
 def test_conclude_compatibility_copies_step_sources_once(client: TestClient) -> None:
@@ -487,6 +783,61 @@ def test_live_fact_during_decision_leaves_knowledge_pending_after_atomic_apply(
     assert summary["decision_event_pending"] is True
 
 
+def test_client_execute_commands_accept_renewed_and_historical_leases(
+    client: TestClient, monkeypatch,
+) -> None:
+    from cairn.server import executions
+
+    project_id = _project(client, "client-lease")
+    step_id, claim = _claim(client, project_id, "client-lease")
+    claimed_identity = ExecuteIdentity.from_headers(claim.headers)
+    protocol = CairnClient("http://unused", internal_token="unused")
+
+    def request(_method, path, *, json, headers):
+        response = client.post(path, headers=headers, json=json)
+        return ApiResult(response.status_code, response.json(), response.text, response.headers)
+
+    monkeypatch.setattr(protocol, "_request_json", request)
+    first = protocol.publish_fact(
+        project_id, step_id, "before heartbeat", "inference", ["origin"], [],
+        claimed_identity, "before-heartbeat",
+    )
+    assert first.ok
+
+    monkeypatch.setattr(
+        executions, "_now_and_expiry", lambda _timeout: (utcnow(), "2099-01-01T00:00:00Z"),
+    )
+    heartbeat = client.post(
+        f"/projects/{project_id}/steps/{step_id}/heartbeat",
+        headers=_headers(claim, "renew-lease"),
+        json={"worker": "executor"},
+    )
+    assert heartbeat.status_code == 200, heartbeat.text
+    renewed_identity = ExecuteIdentity.from_headers(heartbeat.headers)
+    assert renewed_identity.lease_expires_at != claimed_identity.lease_expires_at
+
+    historical = protocol.publish_fact(
+        project_id, step_id, "before heartbeat", "inference", ["origin"], [],
+        renewed_identity, "before-heartbeat",
+    )
+    assert historical.ok and historical.data.id == first.data.id
+    assert historical.headers["X-Rabbit-Lease-Expires-At"] == claimed_identity.lease_expires_at
+
+    fresh = protocol.publish_fact(
+        project_id, step_id, "after heartbeat", "inference", ["origin"], [],
+        claimed_identity, "after-heartbeat",
+    )
+    assert fresh.ok
+    assert fresh.headers["X-Rabbit-Lease-Expires-At"] == renewed_identity.lease_expires_at
+    finished = protocol.finish_step(
+        project_id, step_id, fresh.data.id, claimed_identity, "finish-after-heartbeat",
+    )
+    replayed = protocol.finish_step(
+        project_id, step_id, fresh.data.id, renewed_identity, "finish-after-heartbeat",
+    )
+    assert finished.ok and replayed.ok
+
+
 def test_client_publish_retries_5xx_but_not_definitive_4xx(
     client: TestClient, monkeypatch,
 ) -> None:
@@ -506,7 +857,7 @@ def test_client_publish_retries_5xx_but_not_definitive_4xx(
 
     monkeypatch.setattr(protocol, "_request_json", retry_request)
     result = protocol.publish_fact(
-        project_id, step_id, "after 5xx", "observation", [], [], identity, "5xx-key",
+        project_id, step_id, "after 5xx", "inference", ["origin"], [], identity, "5xx-key",
     )
     assert result.ok and calls == 2
 
@@ -519,7 +870,7 @@ def test_client_publish_retries_5xx_but_not_definitive_4xx(
 
     monkeypatch.setattr(protocol, "_request_json", reject_request)
     rejected = protocol.publish_fact(
-        project_id, step_id, "rejected", "observation", [], [], identity, "4xx-key",
+        project_id, step_id, "rejected", "inference", ["origin"], [], identity, "4xx-key",
     )
     assert rejected.status_code == 409 and calls == 1
 
@@ -534,13 +885,16 @@ def test_client_publish_and_finish_retry_same_key_and_validate(client: TestClien
     def request(_method, path, *, json, headers):
         response = client.post(path, headers=headers, json=json)
         calls.append((path, headers["Idempotency-Key"]))
-        if len(calls) in {1, 3}:
-            return ApiResult(response.status_code, None, "{broken", response.headers, uncertain=True)
-        return ApiResult(response.status_code, response.json(), response.text, response.headers)
+        data = response.json()
+        if len(calls) == 1:
+            data = data | {"id": ""}
+        elif len(calls) == 3:
+            data = data | {"abandoned": True, "worker": None}
+        return ApiResult(response.status_code, data, response.text, response.headers)
 
     monkeypatch.setattr(protocol, "_request_json", request)
     published = protocol.publish_fact(
-        project_id, step_id, "protocol fact", "observation", [], [], identity, "publish-key",
+        project_id, step_id, "protocol fact", "inference", ["origin"], [], identity, "publish-key",
     )
     assert published.ok and published.data.id == "f001"
     finished = protocol.finish_step(project_id, step_id, "f001", identity, "finish-key")

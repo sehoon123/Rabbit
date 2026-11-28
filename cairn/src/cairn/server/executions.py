@@ -523,9 +523,25 @@ def _relation_metadata(ids: list[str]) -> dict[str, int | list[str] | str]:
     ordered = sorted(ids)
     return {
         "total_count": len(ordered),
-        "sample": ordered[:8],
+        "sample_sha256": [
+            hashlib.sha256(identifier.encode("utf-8")).hexdigest()
+            for identifier in ordered[:8]
+        ],
         "sha256": hashlib.sha256(rfc8785.dumps(ordered)).hexdigest(),
     }
+
+
+def _parse_canonical_timestamp(value: Any) -> datetime:
+    if type(value) is not str:
+        raise ValueError("timestamp is not a string")
+    parsed = datetime.strptime(value, _TIMESTAMP_FORMAT)
+    if parsed.strftime(_TIMESTAMP_FORMAT) != value:
+        raise ValueError("timestamp is not canonical")
+    return parsed
+
+
+def _command_scope(execution_id: str) -> str:
+    return f"execution:{execution_id}"
 
 
 def _execute_binding(
@@ -570,6 +586,7 @@ def _load_command_receipt(
     conn: sqlite3.Connection,
     *,
     project_id: str,
+    execution_id: str,
     actor_id: str,
     submission_key: str,
     request_hash: str,
@@ -578,7 +595,7 @@ def _load_command_receipt(
     try:
         return load_receipt(
             conn,
-            scope_key=f"project:{project_id}",
+            scope_key=_command_scope(execution_id),
             actor_id=actor_id,
             submission_key=submission_key,
             request_hash=request_hash,
@@ -617,7 +634,7 @@ def _validate_receipt_envelope(
     command: str,
 ) -> None:
     if (
-        receipt.scope_key != f"project:{project_id}"
+        receipt.scope_key != _command_scope(execution_id)
         or receipt.project_id != project_id
         or receipt.actor_id != actor_id
         or receipt.submission_key != submission_key
@@ -637,6 +654,7 @@ def _validate_publish_replay(
     *,
     receipt: StoredReceipt,
     execution: sqlite3.Row,
+    submitted: PublishFactRequest,
     project_id: str,
     step_id: str,
     actor_id: str,
@@ -657,10 +675,11 @@ def _validate_publish_replay(
     )
     try:
         fact = Fact.model_validate(receipt.response_body, strict=True)
-        body = fact.model_dump(mode="json")
-    except ValidationError as exc:
+        response_body = fact.model_dump(mode="json")
+        created_at = _parse_canonical_timestamp(receipt.created_at)
+    except (ValidationError, ValueError) as exc:
         raise invalid from exc
-    if not _strict_equal(receipt.response_body, body):
+    if not _strict_equal(receipt.response_body, response_body):
         raise invalid
     row = conn.execute(
         "SELECT * FROM facts WHERE project_id = ? AND id = ?",
@@ -669,27 +688,17 @@ def _validate_publish_replay(
     if row is None:
         raise invalid
     persisted = fact_to_model(conn, row)
-    if not _strict_equal(body, persisted.model_dump(mode="json")) or (
-        persisted.producer_step_id != step_id
+    if (
+        not _strict_equal(response_body, persisted.model_dump(mode="json"))
+        or persisted.producer_step_id != step_id
         or persisted.producer_execution_id != execution["execution_id"]
+        or persisted.description != submitted.description
+        or persisted.kind != submitted.kind
+        or persisted.source_fact_ids != sorted(submitted.source_fact_ids)
+        or persisted.artifact_ids != sorted(submitted.artifact_ids)
+        or persisted.created_at != receipt.created_at
     ):
         raise invalid
-    published_events = conn.execute(
-        "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
-        "AND type = 'fact.published' ORDER BY event_seq",
-        (project_id, execution["execution_id"]),
-    ).fetchall()
-    matching_events: list[tuple[sqlite3.Row, Any]] = []
-    for candidate in published_events:
-        try:
-            candidate_payload = json.loads(candidate["payload_json"])
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise invalid from exc
-        if isinstance(candidate_payload, dict) and candidate_payload.get("fact_id") == fact.id:
-            matching_events.append((candidate, candidate_payload))
-    if len(matching_events) != 1:
-        raise invalid
-    event, payload = matching_events[0]
     metadata = receipt.response_meta
     if (
         set(metadata) != {
@@ -701,6 +710,17 @@ def _validate_publish_replay(
         ))
     ):
         raise invalid
+    event = conn.execute(
+        "SELECT * FROM events WHERE project_id = ? AND event_seq = ?",
+        (project_id, metadata["event_seq"]),
+    ).fetchone()
+    if event is None:
+        raise invalid
+    try:
+        lease_expires_at = _parse_canonical_timestamp(metadata.get("lease_expires_at"))
+        payload = json.loads(event["payload_json"])
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise invalid from exc
     expected_metadata = {
         "execution_id": execution["execution_id"],
         "project_epoch": int(execution["project_epoch"]),
@@ -726,12 +746,13 @@ def _validate_publish_replay(
         "submission_key_sha256": hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
     }
     if (
-        type(metadata.get("lease_expires_at")) is not str
+        event["type"] != "fact.published"
+        or event["execution_id"] != execution["execution_id"]
         or event["actor_id"] != actor_id
         or event["created_at"] != receipt.created_at
+        or lease_expires_at <= created_at
         or not _strict_equal(payload, expected_payload)
         or not _strict_equal(metadata, expected_metadata)
-        or metadata["event_seq"] != event["event_seq"]
     ):
         raise invalid
     return ExecuteCommandResult(fact, expected_metadata, True)
@@ -769,6 +790,7 @@ def publish_fact_command(
         receipt = _load_command_receipt(
             conn,
             project_id=project_id,
+            execution_id=execution_id,
             actor_id=actor_id,
             submission_key=submission_key,
             request_hash=request_hash,
@@ -779,6 +801,7 @@ def publish_fact_command(
                 conn,
                 receipt=receipt,
                 execution=execution,
+                submitted=body,
                 project_id=project_id,
                 step_id=step_id,
                 actor_id=actor_id,
@@ -873,7 +896,7 @@ def publish_fact_command(
         metadata = _base_metadata(current, revisions) | {"fact_id": fact_id}
         record_receipt(
             conn,
-            scope_key=f"project:{project_id}",
+            scope_key=_command_scope(execution_id),
             project_id=project_id,
             actor_id=actor_id,
             submission_key=submission_key,
@@ -894,6 +917,7 @@ def _validate_finish_replay(
     *,
     receipt: StoredReceipt,
     execution: sqlite3.Row,
+    submitted: FinishStepRequest,
     project_id: str,
     step_id: str,
     actor_id: str,
@@ -914,7 +938,7 @@ def _validate_finish_replay(
     )
     try:
         step = Step.model_validate(receipt.response_body, strict=True)
-        body = step.model_dump(mode="json", by_alias=True)
+        response_body = step.model_dump(mode="json", by_alias=True)
     except ValidationError as exc:
         raise invalid from exc
     row = conn.execute(
@@ -924,10 +948,14 @@ def _validate_finish_replay(
         raise invalid
     persisted = step_to_model(conn, row, project_id)
     if (
-        not _strict_equal(receipt.response_body, body)
-        or not _strict_equal(body, persisted.model_dump(mode="json", by_alias=True))
+        not _strict_equal(receipt.response_body, response_body)
+        or not _strict_equal(response_body, persisted.model_dump(mode="json", by_alias=True))
         or step.id != step_id
-        or step.to is None
+        or step.to != submitted.outcome_fact_id
+        or step.concluded_at != receipt.created_at
+        or step.last_heartbeat_at != step.concluded_at
+        or step.abandoned
+        or step.worker is None
         or execution["status"] != "succeeded"
         or execution["finished_at"] != receipt.created_at
         or row["active_execution_id"] is not None
@@ -936,20 +964,10 @@ def _validate_finish_replay(
     fact = conn.execute(
         "SELECT producer_step_id, producer_execution_id FROM facts "
         "WHERE project_id = ? AND id = ?",
-        (project_id, step.to),
+        (project_id, submitted.outcome_fact_id),
     ).fetchone()
-    events = conn.execute(
-        "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
-        "AND type = 'step.finished' ORDER BY event_seq",
-        (project_id, execution["execution_id"]),
-    ).fetchall()
-    if fact is None or tuple(fact) != (step_id, execution["execution_id"]) or len(events) != 1:
+    if fact is None or tuple(fact) != (step_id, execution["execution_id"]):
         raise invalid
-    event = events[0]
-    try:
-        payload = json.loads(event["payload_json"])
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise invalid from exc
     metadata = receipt.response_meta
     if (
         set(metadata) != {
@@ -961,32 +979,45 @@ def _validate_finish_replay(
         ))
     ):
         raise invalid
+    event = conn.execute(
+        "SELECT * FROM events WHERE project_id = ? AND event_seq = ?",
+        (project_id, metadata["event_seq"]),
+    ).fetchone()
+    if event is None:
+        raise invalid
+    try:
+        created_at = _parse_canonical_timestamp(receipt.created_at)
+        lease_expires_at = _parse_canonical_timestamp(metadata.get("lease_expires_at"))
+        payload = json.loads(event["payload_json"])
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise invalid from exc
     expected_metadata = {
         "execution_id": execution["execution_id"],
         "project_epoch": int(execution["project_epoch"]),
         "generation": int(execution["generation"]),
-        "lease_expires_at": metadata["lease_expires_at"],
+        "lease_expires_at": execution["lease_expires_at"],
         "knowledge_revision": metadata["knowledge_revision"],
         "planning_revision": metadata["planning_revision"],
         "event_seq": event["event_seq"],
-        "outcome_fact_id": step.to,
+        "outcome_fact_id": submitted.outcome_fact_id,
     }
     expected_payload = {
         "event_seq": event["event_seq"],
-        "fact_id": step.to,
+        "fact_id": submitted.outcome_fact_id,
         "knowledge_revision": metadata["knowledge_revision"],
-        "lease_expires_at": metadata["lease_expires_at"],
+        "lease_expires_at": execution["lease_expires_at"],
         "planning_revision": metadata["planning_revision"],
         "request_hash": request_hash,
         "step_id": step_id,
         "submission_key_sha256": hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
     }
     if (
-        type(metadata.get("lease_expires_at")) is not str
-        or not _strict_equal(payload, expected_payload)
+        event["type"] != "step.finished"
+        or event["execution_id"] != execution["execution_id"]
         or event["actor_id"] != actor_id
         or event["created_at"] != receipt.created_at
-        or metadata["event_seq"] != event["event_seq"]
+        or lease_expires_at <= created_at
+        or not _strict_equal(payload, expected_payload)
         or not _strict_equal(metadata, expected_metadata)
     ):
         raise invalid
@@ -1025,6 +1056,7 @@ def finish_step_command(
         receipt = _load_command_receipt(
             conn,
             project_id=project_id,
+            execution_id=execution_id,
             actor_id=actor_id,
             submission_key=submission_key,
             request_hash=request_hash,
@@ -1035,6 +1067,7 @@ def finish_step_command(
                 conn,
                 receipt=receipt,
                 execution=execution,
+                submitted=body,
                 project_id=project_id,
                 step_id=step_id,
                 actor_id=actor_id,
@@ -1121,7 +1154,7 @@ def finish_step_command(
         metadata = _base_metadata(current, revisions) | {"outcome_fact_id": body.outcome_fact_id}
         record_receipt(
             conn,
-            scope_key=f"project:{project_id}",
+            scope_key=_command_scope(execution_id),
             project_id=project_id,
             actor_id=actor_id,
             submission_key=submission_key,

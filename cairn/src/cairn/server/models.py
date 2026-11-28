@@ -621,6 +621,14 @@ class PublishFactRequest(_StrictPlanModel):
             raise ValueError("ids must not contain duplicates")
         return value
 
+    @model_validator(mode="after")
+    def validate_provenance(self) -> "PublishFactRequest":
+        if self.kind == "inference" and not self.source_fact_ids:
+            raise ValueError("inference Facts require at least one source Fact")
+        if self.kind in {"observation", "negative_result", "execution_error"} and not self.artifact_ids:
+            raise ValueError(f"{self.kind} Facts require at least one Artifact")
+        return self
+
 
 class FinishStepRequest(_StrictPlanModel):
     outcome_fact_id: str = Field(min_length=1, max_length=256)
