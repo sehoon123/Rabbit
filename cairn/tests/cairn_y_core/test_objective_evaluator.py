@@ -446,6 +446,7 @@ def _reseal_run(
     if mutate_trace:
         mutate_trace(trace_value)
     manifest_raw = canonical_bytes(ObjectiveRunManifest.model_validate(manifest_value, strict=True))
+    trace_value["managed_calls"] = tuple(trace_value["managed_calls"])
     trace_raw = canonical_bytes(RedactedObjectiveTrace.model_validate(trace_value, strict=True))
     for path, raw in (
         (run_dir / "manifest.json", manifest_raw),
