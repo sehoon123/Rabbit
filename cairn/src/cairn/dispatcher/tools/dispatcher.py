@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -41,9 +42,19 @@ from cairn.server.models import (
 
 _CALL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _ARTIFACT_ID = re.compile(r"^art_[0-9a-f]{32}$")
+_SERVER_FACT_ID = re.compile(r"^f[0-9]{3,19}$")
+_SQLITE_MAX_INTEGER = 2**63 - 1
 _MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+_LOCK_POLL_SECONDS = 0.01
 _MAX_DIAGNOSTIC_BYTES = 512
 _SUPPORTED_NAMES = frozenset({"publish_observation", "finish_step", "read_artifact"})
+
+
+def _valid_server_fact_id(value: str) -> bool:
+    if _SERVER_FACT_ID.fullmatch(value) is None:
+        return False
+    counter = int(value[1:])
+    return 1 <= counter <= _SQLITE_MAX_INTEGER and value == f"f{counter:03d}"
 
 
 def _diagnostic(value: str) -> str:
@@ -51,6 +62,10 @@ def _diagnostic(value: str) -> str:
     if len(encoded) <= _MAX_DIAGNOSTIC_BYTES:
         return value
     return encoded[:_MAX_DIAGNOSTIC_BYTES].decode("utf-8", errors="ignore")
+
+
+class _SendStopped(Exception):
+    pass
 
 
 class ToolDispatcher:
@@ -114,12 +129,74 @@ class ToolDispatcher:
             raise ValueError("Execution tool context is invalid")
 
     def invoke(self, call: ToolCall) -> ToolResult:
-        with self._lock:
-            try:
-                return self._invoke(call)
-            except Exception:
-                # Client/content/credential exception text is deliberately not surfaced.
-                return self._result(call, "uncertain", "unexpected managed tool failure")
+        if not self._acquire_thread_lock():
+            return self._result(call, "refusal", "execution tool context is no longer active")
+        lock_fd: int | None = None
+        try:
+            lock_fd = self._acquire_execution_lock()
+            if lock_fd is None:
+                return self._result(call, "refusal", "execution tool context is no longer active")
+            return self._invoke(call)
+        except Exception:
+            # Client/content/credential exception text is deliberately not surfaced.
+            return self._result(call, "uncertain", "unexpected managed tool failure")
+        finally:
+            if lock_fd is not None:
+                self._release_execution_lock(lock_fd)
+            self._lock.release()
+
+    def _acquire_thread_lock(self) -> bool:
+        while not self._lock.acquire(blocking=False):
+            if self._stopped():
+                return False
+            time.sleep(_LOCK_POLL_SECONDS)
+        return True
+
+    def _acquire_execution_lock(self) -> int | None:
+        path = self._recovery.lock_path(self.context)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name == "nt":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"0")
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    return fd
+                except OSError:
+                    if self._stopped():
+                        os.close(fd)
+                        return None
+                    time.sleep(_LOCK_POLL_SECONDS)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fd
+                except BlockingIOError:
+                    if self._stopped():
+                        os.close(fd)
+                        return None
+                    time.sleep(_LOCK_POLL_SECONDS)
+
+    @staticmethod
+    def _release_execution_lock(fd: int) -> None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
     def _invoke(self, call: ToolCall) -> ToolResult:
         if type(call) is not ToolCall:
@@ -136,8 +213,7 @@ class ToolDispatcher:
         try:
             arguments = spec.validate(call.arguments)
             artifact_bytes = self._cheap_artifact_length(arguments)
-            if self.context.max_calls == 0:
-                return self._result(call, "refusal", "execution tool call budget is exhausted")
+            self._recovery.preflight_call(self.context, call.call_id, artifact_bytes)
             canonical = self._canonical_input(call.name, arguments)
             fingerprint = hashlib.sha256(canonical).hexdigest()
             reservation = self._recovery.admit_call(
@@ -154,10 +230,10 @@ class ToolDispatcher:
 
         if call.name == "publish_observation":
             assert isinstance(arguments, ObservationDraft)
-            return self._publish(call, arguments)
+            return self._publish(call, arguments, reservation)
         if call.name == "finish_step":
             assert isinstance(arguments, FinishStepDraft)
-            return self._finish(call, arguments)
+            return self._finish(call, arguments, reservation)
         if call.name == "read_artifact":
             assert isinstance(arguments, ReadArtifactDraft)
             return self._read(call, arguments, reservation)
@@ -180,7 +256,9 @@ class ToolDispatcher:
             raise ToolRecoveryLimitExceeded("execution Artifact byte budget would be exceeded")
         return byte_length
 
-    def _publish(self, call: ToolCall, draft: ObservationDraft) -> ToolResult:
+    def _publish(
+        self, call: ToolCall, draft: ObservationDraft, reservation: CallReservation,
+    ) -> ToolResult:
         artifact_key = self._key(call.call_id, "artifact")
         fact_key = self._key(call.call_id, "fact")
         try:
@@ -192,8 +270,16 @@ class ToolDispatcher:
             )
         content = draft.artifact.content
 
+        artifact_state = self._recovery.stage_state(
+            self.context, reservation.call_hash, "artifact",
+        )
+        if artifact_state == "rejected":
+            return self._result(
+                call, "refusal", "Artifact registration was definitively rejected",
+                artifact_key=artifact_key, fact_key=fact_key,
+            )
         artifact: ArtifactMetadata | None = None
-        prior_uncertain = False
+        prior_uncertain = artifact_state in {"possibly_sent", "confirmed"}
         for attempt in range(2):
             timeout = self._next_timeout("publish_observation")
             if timeout is None:
@@ -217,6 +303,23 @@ class ToolDispatcher:
                     artifact_key,
                     transport_attempts=1,
                     timeout=timeout,
+                    send_guard=lambda: self._before_send(
+                        "publish_observation", reservation.call_hash, "artifact",
+                    ),
+                    allow_redirects=False,
+                )
+            except _SendStopped:
+                state = self._recovery.stage_state(
+                    self.context, reservation.call_hash, "artifact",
+                )
+                return self._result(
+                    call,
+                    "uncertain" if prior_uncertain or state is not None else "refusal",
+                    "Artifact registration outcome is uncertain"
+                    if prior_uncertain or state is not None
+                    else "execution tool context is no longer active",
+                    artifact_key=artifact_key,
+                    fact_key=fact_key,
                 )
             except Exception:
                 response = None
@@ -224,13 +327,23 @@ class ToolDispatcher:
             if accepted is not None and self._artifact_matches_registration(
                 accepted, artifact_request, content,
             ):
+                self._recovery.confirm_stage(
+                    self.context, reservation.call_hash, "artifact",
+                )
                 artifact = accepted
                 break
-            if self._definitive_rejection(response) and not prior_uncertain:
-                return self._result(
-                    call, "refusal", f"Artifact registration was definitively rejected ({response.status_code})",
-                    artifact_key=artifact_key, fact_key=fact_key,
-                )
+            if self._definitive_rejection(response):
+                if self._recovery.resolve_stage_rejection(
+                    self.context,
+                    reservation.call_hash,
+                    "artifact",
+                    had_prior_uncertainty=prior_uncertain,
+                ):
+                    return self._result(
+                        call, "refusal",
+                        f"Artifact registration was definitively rejected ({response.status_code})",
+                        artifact_key=artifact_key, fact_key=fact_key,
+                    )
             prior_uncertain = True
             if attempt == 1:
                 return self._result(
@@ -240,7 +353,13 @@ class ToolDispatcher:
         assert artifact is not None
         artifact_ref = self._artifact_ref(artifact, artifact_key)
 
-        prior_uncertain = False
+        fact_state = self._recovery.stage_state(self.context, reservation.call_hash, "fact")
+        if fact_state == "rejected":
+            return self._result(
+                call, "refusal", "Fact publication was definitively rejected",
+                artifact=artifact_ref, artifact_key=artifact_key, fact_key=fact_key,
+            )
+        prior_uncertain = fact_state in {"possibly_sent", "confirmed"}
         for attempt in range(2):
             timeout = self._next_timeout("publish_observation")
             if timeout is None:
@@ -265,6 +384,22 @@ class ToolDispatcher:
                     fact_key,
                     transport_attempts=1,
                     timeout=timeout,
+                    send_guard=lambda: self._before_send(
+                        "publish_observation", reservation.call_hash, "fact",
+                    ),
+                    allow_redirects=False,
+                )
+            except _SendStopped:
+                state = self._recovery.stage_state(self.context, reservation.call_hash, "fact")
+                return self._result(
+                    call,
+                    "uncertain" if prior_uncertain or state is not None else "refusal",
+                    "Fact publication outcome is uncertain"
+                    if prior_uncertain or state is not None
+                    else "Fact publication was not started because the context stopped",
+                    artifact=artifact_ref,
+                    artifact_key=artifact_key,
+                    fact_key=fact_key,
                 )
             except Exception:
                 response = None
@@ -272,6 +407,7 @@ class ToolDispatcher:
             if accepted is not None and self._fact_matches_publication(
                 accepted, fact_request, artifact.artifact_id,
             ):
+                self._recovery.confirm_stage(self.context, reservation.call_hash, "fact")
                 return self._result(
                     call,
                     "success",
@@ -281,11 +417,18 @@ class ToolDispatcher:
                     artifact_key=artifact_key,
                     fact_key=fact_key,
                 )
-            if self._definitive_rejection(response) and not prior_uncertain:
-                return self._result(
-                    call, "refusal", f"Fact publication was definitively rejected ({response.status_code})",
-                    artifact=artifact_ref, artifact_key=artifact_key, fact_key=fact_key,
-                )
+            if self._definitive_rejection(response):
+                if self._recovery.resolve_stage_rejection(
+                    self.context,
+                    reservation.call_hash,
+                    "fact",
+                    had_prior_uncertainty=prior_uncertain,
+                ):
+                    return self._result(
+                        call, "refusal",
+                        f"Fact publication was definitively rejected ({response.status_code})",
+                        artifact=artifact_ref, artifact_key=artifact_key, fact_key=fact_key,
+                    )
             prior_uncertain = True
             if attempt == 1:
                 return self._result(
@@ -294,7 +437,9 @@ class ToolDispatcher:
                 )
         raise AssertionError("unreachable")
 
-    def _finish(self, call: ToolCall, draft: FinishStepDraft) -> ToolResult:
+    def _finish(
+        self, call: ToolCall, draft: FinishStepDraft, reservation: CallReservation,
+    ) -> ToolResult:
         step_key = self._key(call.call_id, "finish")
         try:
             finish = FinishStepRequest.model_validate(
@@ -302,7 +447,14 @@ class ToolDispatcher:
             )
         except (TypeError, ValueError, UnicodeError):
             return self._result(call, "refusal", "finish input is invalid", step_key=step_key)
-        prior_uncertain = False
+        finish_state = self._recovery.stage_state(
+            self.context, reservation.call_hash, "finish",
+        )
+        if finish_state == "rejected":
+            return self._result(
+                call, "refusal", "Step finish was definitively rejected", step_key=step_key,
+            )
+        prior_uncertain = finish_state in {"possibly_sent", "confirmed"}
         for attempt in range(2):
             timeout = self._next_timeout("finish_step")
             if timeout is None:
@@ -322,11 +474,28 @@ class ToolDispatcher:
                     step_key,
                     transport_attempts=1,
                     timeout=timeout,
+                    send_guard=lambda: self._before_send(
+                        "finish_step", reservation.call_hash, "finish",
+                    ),
+                    allow_redirects=False,
+                )
+            except _SendStopped:
+                state = self._recovery.stage_state(
+                    self.context, reservation.call_hash, "finish",
+                )
+                return self._result(
+                    call,
+                    "uncertain" if prior_uncertain or state is not None else "refusal",
+                    "Step finish outcome is uncertain"
+                    if prior_uncertain or state is not None
+                    else "execution tool context is no longer active",
+                    step_key=step_key,
                 )
             except Exception:
                 response = None
             accepted = self._accepted(response, Step)
             if accepted is not None and self._step_matches_finish(accepted, finish):
+                self._recovery.confirm_stage(self.context, reservation.call_hash, "finish")
                 return self._result(
                     call,
                     "success",
@@ -334,11 +503,18 @@ class ToolDispatcher:
                     step=StepRef(accepted.id, finish.outcome_fact_id, step_key),
                     step_key=step_key,
                 )
-            if self._definitive_rejection(response) and not prior_uncertain:
-                return self._result(
-                    call, "refusal", f"Step finish was definitively rejected ({response.status_code})",
-                    step_key=step_key,
-                )
+            if self._definitive_rejection(response):
+                if self._recovery.resolve_stage_rejection(
+                    self.context,
+                    reservation.call_hash,
+                    "finish",
+                    had_prior_uncertainty=prior_uncertain,
+                ):
+                    return self._result(
+                        call, "refusal",
+                        f"Step finish was definitively rejected ({response.status_code})",
+                        step_key=step_key,
+                    )
             prior_uncertain = True
             if attempt == 1:
                 return self._result(
@@ -356,7 +532,10 @@ class ToolDispatcher:
             return self._result(call, "refusal", "execution tool context is no longer active")
         try:
             metadata = self._client.get_artifact_metadata(
-                self.context.project_id, draft.artifact_id, timeout=timeout,
+                self.context.project_id,
+                draft.artifact_id,
+                timeout=timeout,
+                allow_redirects=False,
             )
         except ProtocolError as exc:
             return self._read_failure(call, exc, "Artifact metadata read")
@@ -415,6 +594,11 @@ class ToolDispatcher:
         if len(content) != metadata.byte_length or hashlib.sha256(content).hexdigest() != metadata.sha256:
             return self._result(
                 call, "uncertain", "Artifact content response failed integrity validation",
+                artifact=artifact_ref,
+            )
+        if self._stopped():
+            return self._result(
+                call, "refusal", "Artifact content was withheld because the context stopped",
                 artifact=artifact_ref,
             )
         return self._result(
@@ -477,7 +661,7 @@ class ToolDispatcher:
         artifact_id: str,
     ) -> bool:
         return (
-            bool(fact.id.strip())
+            _valid_server_fact_id(fact.id)
             and fact.producer_step_id == self.context.step_id
             and fact.producer_execution_id == self.context.identity.execution_id
             and fact.description == request.description
@@ -525,6 +709,16 @@ class ToolDispatcher:
                 artifact=artifact,
             )
         return self._result(call, "uncertain", f"{operation} outcome is uncertain", artifact=artifact)
+
+    def _before_send(self, name: str, call_hash: str, stage: str) -> float:
+        timeout = self._next_timeout(name)
+        if timeout is None:
+            raise _SendStopped
+        self._recovery.mark_stage_possible(self.context, call_hash, stage)
+        timeout = self._next_timeout(name)
+        if timeout is None:
+            raise _SendStopped
+        return timeout
 
     def _next_timeout(self, name: str) -> float | None:
         if self._stopped():

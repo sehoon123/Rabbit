@@ -184,3 +184,81 @@ def test_in_process_publish_replay_finish_read_and_decision_due(
     )
     assert read.status == "success" and read.content == b"exact evidence bytes"
     protocol.close()
+
+
+def test_restart_preserves_committed_artifact_uncertainty_after_lease_expiry(
+    server: TestClient, monkeypatch, tmp_path,
+) -> None:
+    created = server.post(
+        "/projects",
+        headers={"Idempotency-Key": "tool-uncertain-project"},
+        json={"title": "uncertain", "origin": "origin", "goal": "finish"},
+    )
+    project_id = created.json()["project"]["id"]
+    made_step = server.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "inspect", "creator": "decider"},
+    )
+    step_id = made_step.json()["id"]
+    claimed = server.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "tool-uncertain-claim"},
+        json={"worker": "executor"},
+    )
+    identity = ExecuteIdentity.from_headers(claimed.headers)
+    protocol = _protocol(server, monkeypatch)
+    context = ExecutionToolContext(
+        project_id=project_id,
+        step_id=step_id,
+        identity=identity,
+        deadline_monotonic=time.monotonic() + 60,
+        max_calls=2,
+        max_artifact_bytes=1024,
+        max_result_bytes=1024,
+    )
+    call = ToolCall(
+        "lost-artifact-response",
+        "publish_observation",
+        ObservationDraft(
+            "durable but response lost",
+            ArtifactDraft(b"committed once", media_type="text/plain"),
+        ),
+    )
+    recovery_path = tmp_path / "uncertain-recovery.db"
+    request = protocol._request_json
+    sends = 0
+
+    def lose_response(*args, **kwargs):
+        nonlocal sends
+        sends += 1
+        committed = request(*args, **kwargs)
+        assert committed.status_code == 201
+        return ApiResult(0)
+
+    monkeypatch.setattr(protocol, "_request_json", lose_response)
+    first = ToolDispatcher(protocol, context, ToolRecoveryStore(recovery_path)).invoke(call)
+    assert first.status == "uncertain" and sends == 2
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE project_id = ?", (project_id,),
+        ).fetchone()[0] == 1
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+            "WHERE execution_id = ?",
+            (identity.execution_id,),
+        )
+
+    monkeypatch.setattr(protocol, "_request_json", request)
+    replay = ToolDispatcher(
+        protocol, context, ToolRecoveryStore(recovery_path),
+    ).invoke(call)
+    assert replay.status == "uncertain" and replay.fact is None
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE project_id = ?", (project_id,),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE project_id = ? AND producer_execution_id = ?",
+            (project_id, identity.execution_id),
+        ).fetchone()[0] == 0
+    protocol.close()

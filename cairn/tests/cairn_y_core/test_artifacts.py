@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import threading
+import time
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -20,11 +21,12 @@ from cairn.dispatcher.protocol.client import (
     CairnClient,
     ExecuteIdentity,
     ProtocolError,
+    validate_publish_fact_response,
 )
 from cairn.server import artifacts as artifact_service
 from cairn.server import db
 from cairn.server.app import app
-from cairn.server.models import ArtifactMetadata
+from cairn.server.models import ArtifactMetadata, PublishFactRequest
 from cairn.server.routers import artifacts as artifact_router
 from conftest import configure_authenticated_test_client
 
@@ -803,6 +805,71 @@ def test_client_streams_only_after_exact_content_headers(monkeypatch) -> None:
     assert session.kwargs["stream"] is True
     assert session.kwargs["allow_redirects"] is False
     assert response.iterated and response.closed
+
+
+def test_client_rejects_unbounded_server_fact_id() -> None:
+    identity = ExecuteIdentity(
+        "00000000-0000-4000-8000-000000000001", 0, 1, "2099-01-01T00:00:00Z",
+    )
+    draft = PublishFactRequest.model_validate(
+        {
+            "description": "observed",
+            "kind": "observation",
+            "source_fact_ids": [],
+            "artifact_ids": ["art_" + "1" * 32],
+        },
+        strict=True,
+    )
+    body = {
+        "id": "f" + "1" * (1024 * 1024),
+        "description": "observed",
+        "producer_step_id": "s001",
+        "producer_execution_id": identity.execution_id,
+        "kind": "observation",
+        "created_at": "2026-01-01T00:00:00Z",
+        "source_fact_ids": [],
+        "artifact_ids": ["art_" + "1" * 32],
+    }
+    with pytest.raises(ValueError, match="does not match"):
+        validate_publish_fact_response(body, step_id="s001", identity=identity, draft=draft)
+
+
+def test_client_blocking_stream_stops_at_cancellation_and_closes(monkeypatch) -> None:
+    metadata = _artifact_metadata()
+    cancelled = threading.Event()
+
+    class BlockingResponse(_StreamingResponse):
+        def __init__(self):
+            super().__init__(200, _content_headers(metadata), [])
+            self.released = threading.Event()
+
+        def iter_content(self, chunk_size: int):
+            self.iterated = True
+            self.released.wait(2)
+            return
+            yield b""  # pragma: no cover
+
+        def close(self):
+            self.closed = True
+            self.released.set()
+
+    response = BlockingResponse()
+    protocol = CairnClient("http://test")
+    monkeypatch.setattr(protocol, "_session", lambda: _StreamingSession(response))
+    timer = threading.Timer(0.03, cancelled.set)
+    timer.start()
+    started = time.monotonic()
+    with pytest.raises(ProtocolError, match="stopped"):
+        protocol.get_artifact_content(
+            metadata.project_id,
+            metadata.artifact_id,
+            expected_metadata=metadata,
+            active=lambda: not cancelled.is_set(),
+        )
+    elapsed = time.monotonic() - started
+    timer.join()
+    assert elapsed < 0.2
+    assert response.iterated and response.closed and response.released.is_set()
 
 
 def test_client_redirect_hook_closes_without_reading_or_following(monkeypatch) -> None:

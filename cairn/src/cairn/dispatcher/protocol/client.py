@@ -50,7 +50,17 @@ class ProtocolError(RuntimeError):
 _IJSON_MAX_INTEGER = 2**53 - 1
 _MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
 _ARTIFACT_STREAM_CHUNK_BYTES = 64 * 1024
+_STREAM_STOP_POLL_SECONDS = 0.01
 _CANONICAL_INTEGER = re.compile(r"0|[1-9][0-9]*")
+_SERVER_FACT_ID = re.compile(r"f[0-9]{3,19}")
+_SQLITE_MAX_INTEGER = 2**63 - 1
+
+
+def _valid_server_fact_id(value: str) -> bool:
+    if _SERVER_FACT_ID.fullmatch(value) is None:
+        return False
+    counter = int(value[1:])
+    return 1 <= counter <= _SQLITE_MAX_INTEGER and value == f"f{counter:03d}"
 
 
 def _parse_canonical_integer(value: str) -> int:
@@ -380,7 +390,7 @@ def validate_publish_fact_response(
         raise ValueError("Fact response fields are malformed")
     fact = Fact.model_validate(data, strict=True)
     if (
-        not fact.id.strip()
+        not _valid_server_fact_id(fact.id)
         or fact.producer_step_id != step_id
         or fact.producer_execution_id != identity.execution_id
         or fact.description != draft.description
@@ -756,6 +766,8 @@ class CairnClient:
         *,
         transport_attempts: int = 2,
         timeout: float | None = None,
+        send_guard: Callable[[], float] | None = None,
+        allow_redirects: bool = True,
     ) -> ApiResult:
         if transport_attempts not in {1, 2}:
             raise ValueError("transport_attempts must be 1 or 2")
@@ -782,7 +794,12 @@ class CairnClient:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def send() -> ApiResult:
-            kwargs = {"timeout": timeout} if timeout is not None else {}
+            guarded_timeout = send_guard() if send_guard is not None else timeout
+            kwargs: dict[str, Any] = {}
+            if guarded_timeout is not None:
+                kwargs["timeout"] = guarded_timeout
+            if not allow_redirects:
+                kwargs["allow_redirects"] = False
             result = self._request_json("POST", path, json=body, headers=headers, **kwargs)
             if result.status_code == 201 and not result.uncertain:
                 try:
@@ -809,12 +826,19 @@ class CairnClient:
         return _retry_command(send(), send, transport_attempts)
 
     def get_artifact_metadata(
-        self, project_id: str, artifact_id: str, *, timeout: float | None = None,
+        self,
+        project_id: str,
+        artifact_id: str,
+        *,
+        timeout: float | None = None,
+        allow_redirects: bool = True,
     ) -> ArtifactMetadata:
         path = f"/projects/{project_id}/artifacts/{artifact_id}"
         try:
             response = self._session().get(
-                self._url(path), timeout=self._timeout if timeout is None else timeout,
+                self._url(path),
+                timeout=self._timeout if timeout is None else timeout,
+                allow_redirects=allow_redirects,
             )
         except requests.RequestException as exc:
             raise ProtocolError("Artifact metadata transport failed", 0, str(exc)) from exc
@@ -890,21 +914,39 @@ class CairnClient:
             raise ProtocolError("Artifact content response is malformed", response.status_code)
         content = bytearray()
         digest = hashlib.sha256()
-        try:
-            for chunk in response.iter_content(chunk_size=_ARTIFACT_STREAM_CHUNK_BYTES):
-                if active is not None and not active():
-                    raise ValueError("Artifact content read stopped")
-                if not chunk:
-                    continue
-                if len(content) + len(chunk) > length or len(content) + len(chunk) > _MAX_ARTIFACT_BYTES:
-                    raise ValueError("Artifact content exceeds declared bounds")
-                content.extend(chunk)
-                digest.update(chunk)
-        except (requests.RequestException, TypeError, ValueError) as exc:
-            response.close()
-            raise ProtocolError("Artifact content response is malformed", response.status_code) from exc
-        finally:
-            response.close()
+        finished = threading.Event()
+        failure: list[BaseException] = []
+
+        def read_stream() -> None:
+            try:
+                for chunk in response.iter_content(chunk_size=_ARTIFACT_STREAM_CHUNK_BYTES):
+                    if active is not None and not active():
+                        raise ValueError("Artifact content read stopped")
+                    if not chunk:
+                        continue
+                    if (
+                        len(content) + len(chunk) > length
+                        or len(content) + len(chunk) > _MAX_ARTIFACT_BYTES
+                    ):
+                        raise ValueError("Artifact content exceeds declared bounds")
+                    content.extend(chunk)
+                    digest.update(chunk)
+            except (requests.RequestException, TypeError, ValueError) as exc:
+                failure.append(exc)
+            finally:
+                response.close()
+                finished.set()
+
+        reader = threading.Thread(target=read_stream, daemon=True)
+        reader.start()
+        while not finished.wait(_STREAM_STOP_POLL_SECONDS):
+            if active is not None and not active():
+                threading.Thread(target=response.close, daemon=True).start()
+                raise ProtocolError("Artifact content read stopped", 0)
+        if failure:
+            raise ProtocolError(
+                "Artifact content response is malformed", response.status_code,
+            ) from failure[0]
         if (
             len(content) != length
             or digest.hexdigest() != metadata.sha256
@@ -1005,6 +1047,8 @@ class CairnClient:
         *,
         transport_attempts: int = 2,
         timeout: float | None = None,
+        send_guard: Callable[[], float] | None = None,
+        allow_redirects: bool = True,
     ) -> ApiResult:
         if transport_attempts not in {1, 2}:
             raise ValueError("transport_attempts must be 1 or 2")
@@ -1022,7 +1066,12 @@ class CairnClient:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def request() -> ApiResult:
-            kwargs = {"timeout": timeout} if timeout is not None else {}
+            guarded_timeout = send_guard() if send_guard is not None else timeout
+            kwargs: dict[str, Any] = {}
+            if guarded_timeout is not None:
+                kwargs["timeout"] = guarded_timeout
+            if not allow_redirects:
+                kwargs["allow_redirects"] = False
             result = self._request_json("POST", path, json=body, headers=headers, **kwargs)
             if result.ok:
                 try:
@@ -1050,6 +1099,8 @@ class CairnClient:
         *,
         transport_attempts: int = 2,
         timeout: float | None = None,
+        send_guard: Callable[[], float] | None = None,
+        allow_redirects: bool = True,
     ) -> ApiResult:
         if transport_attempts not in {1, 2}:
             raise ValueError("transport_attempts must be 1 or 2")
@@ -1061,7 +1112,12 @@ class CairnClient:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def request() -> ApiResult:
-            kwargs = {"timeout": timeout} if timeout is not None else {}
+            guarded_timeout = send_guard() if send_guard is not None else timeout
+            kwargs: dict[str, Any] = {}
+            if guarded_timeout is not None:
+                kwargs["timeout"] = guarded_timeout
+            if not allow_redirects:
+                kwargs["allow_redirects"] = False
             result = self._request_json("POST", path, json=body, headers=headers, **kwargs)
             if result.ok:
                 try:
@@ -1198,6 +1254,7 @@ class CairnClient:
         headers: Mapping[str, str] | None = None,
         *,
         timeout: float | None = None,
+        allow_redirects: bool = True,
     ) -> ApiResult:
         try:
             response = self._session().request(
@@ -1206,6 +1263,7 @@ class CairnClient:
                 json=json,
                 headers=dict(headers) if headers is not None else None,
                 timeout=self._timeout if timeout is None else timeout,
+                allow_redirects=allow_redirects,
             )
         except requests.RequestException as exc:
             LOG.warning("请求失败 method=%s path=%s 错误=%s", method, path, exc)

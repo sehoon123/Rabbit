@@ -3,12 +3,17 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
+import time
 
 import pytest
+import requests
+from requests.adapters import HTTPAdapter
 
-from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity, ProtocolError
+from cairn.dispatcher.protocol import client as protocol_client
+from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity, ProtocolError
 from cairn.dispatcher.tools import (
     ArtifactDraft,
     DEFAULT_TOOL_REGISTRY,
@@ -120,17 +125,26 @@ class FakeClient:
             raise value
         return value
 
+    @staticmethod
+    def _before_send(kwargs):
+        guard = kwargs.get("send_guard")
+        if guard is not None:
+            guard()
+
     def register_artifact(self, *args, **kwargs):
+        self._before_send(kwargs)
         self.calls.append(("artifact",) + args)
         self.kwargs.append(kwargs)
         return self._next(self.artifact_results)
 
     def publish_fact(self, *args, **kwargs):
+        self._before_send(kwargs)
         self.calls.append(("fact",) + args)
         self.kwargs.append(kwargs)
         return self._next(self.fact_results)
 
     def finish_step(self, *args, **kwargs):
+        self._before_send(kwargs)
         self.calls.append(("finish",) + args)
         self.kwargs.append(kwargs)
         return self._next(self.finish_results)
@@ -478,7 +492,13 @@ def test_attempt_timeout_is_capped_and_read_withholds_stopped_content() -> None:
         client, context(deadline_monotonic=6.0), recovery(), monotonic=lambda: 1.0,
     ).invoke(publish_call())
     assert result.status == "success"
-    assert all(item == {"transport_attempts": 1, "timeout": 5.0} for item in client.kwargs)
+    assert all(
+        item["transport_attempts"] == 1
+        and item["timeout"] == 5.0
+        and item["allow_redirects"] is False
+        and callable(item["send_guard"])
+        for item in client.kwargs
+    )
 
     stopped = threading.Event()
 
@@ -532,3 +552,210 @@ def test_corrupt_recovery_fails_closed_without_effect(tmp_path) -> None:
     path.write_bytes(b"not sqlite")
     result = tool.invoke(publish_call())
     assert result.status == "uncertain" and client.calls == []
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("scope_hash", "0" * 64),
+        ("max_calls", 9),
+        ("max_artifact_bytes", 2048),
+        ("max_result_bytes", 2048),
+    ],
+)
+def test_valid_sqlite_scope_and_limit_tampering_fails_closed(
+    tmp_path, column: str, value: object,
+) -> None:
+    path = tmp_path / f"{column}.db"
+    client = FakeClient()
+    tool = dispatcher(client, store=ToolRecoveryStore(path))
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"UPDATE tool_executions SET {column} = ?", (value,))
+    result = tool.invoke(publish_call())
+    assert result.status in {"refusal", "uncertain"}
+    assert client.calls == []
+
+
+def test_remaining_budget_preflight_skips_fresh_hash_but_replay_hashes(monkeypatch) -> None:
+    path = Path(tempfile.mkdtemp()) / "preflight.db"
+    ctx = context(max_calls=2, max_artifact_bytes=8)
+    first_call = publish_call(content=b"1234567")
+    first_client = FakeClient()
+    first_client.artifact_results = [ApiResult(201, artifact(b"1234567"))]
+    assert dispatcher(first_client, ctx, ToolRecoveryStore(path)).invoke(first_call).status == "success"
+
+    original = ToolDispatcher._canonical_input
+    monkeypatch.setattr(
+        ToolDispatcher,
+        "_canonical_input",
+        staticmethod(lambda *_args: pytest.fail("fresh over-budget call was hashed")),
+    )
+    fresh_client = FakeClient()
+    fresh = dispatcher(fresh_client, ctx, ToolRecoveryStore(path)).invoke(
+        publish_call("fresh", b"xx")
+    )
+    assert fresh.status == "refusal" and fresh_client.calls == []
+
+    hashed = 0
+
+    def canonical(name, arguments):
+        nonlocal hashed
+        hashed += 1
+        return original(name, arguments)
+
+    monkeypatch.setattr(ToolDispatcher, "_canonical_input", staticmethod(canonical))
+    replay_client = FakeClient()
+    replay_client.artifact_results = [ApiResult(201, artifact(b"1234567"))]
+    replay = dispatcher(replay_client, ctx, ToolRecoveryStore(path)).invoke(first_call)
+    assert replay.status == "success" and hashed == 1
+
+
+def test_process_lock_serializes_whole_invocation_across_instances() -> None:
+    path = Path(tempfile.mkdtemp()) / "serialized.db"
+    ctx = context(max_calls=2)
+    artifact_committed = threading.Event()
+    release_first = threading.Event()
+
+    class PausedAfterArtifact(FakeClient):
+        def register_artifact(self, *args, **kwargs):
+            result = super().register_artifact(*args, **kwargs)
+            artifact_committed.set()
+            assert release_first.wait(2)
+            return result
+
+    first_client = PausedAfterArtifact()
+    second_client = FakeClient()
+    first = dispatcher(first_client, ctx, ToolRecoveryStore(path))
+    second = dispatcher(second_client, ctx, ToolRecoveryStore(path))
+    results = []
+    thread_a = threading.Thread(target=lambda: results.append(first.invoke(publish_call("a"))))
+    thread_b = threading.Thread(
+        target=lambda: results.append(
+            second.invoke(ToolCall("b", "finish_step", FinishStepDraft("f001")))
+        )
+    )
+    thread_a.start()
+    assert artifact_committed.wait(1)
+    thread_b.start()
+    time.sleep(0.05)
+    assert second_client.calls == []
+    release_first.set()
+    thread_a.join(2)
+    thread_b.join(2)
+
+    assert not thread_a.is_alive() and not thread_b.is_alive()
+    assert [item[0] for item in first_client.calls] == ["artifact", "fact"]
+    assert [item[0] for item in second_client.calls] == ["finish"]
+    assert [result.status for result in results] == ["success", "success"]
+
+
+@pytest.mark.parametrize("stop_kind", ["cancellation", "deadline"])
+def test_process_lock_wait_stops_without_client_call(stop_kind: str) -> None:
+    path = Path(tempfile.mkdtemp()) / f"wait-{stop_kind}.db"
+    entered = threading.Event()
+    release = threading.Event()
+
+    class HoldingClient(FakeClient):
+        def register_artifact(self, *args, **kwargs):
+            result = super().register_artifact(*args, **kwargs)
+            entered.set()
+            assert release.wait(2)
+            return result
+
+    cancelled = threading.Event()
+    expired = threading.Event()
+    monotonic = lambda: 101.0 if expired.is_set() else 1.0
+    ctx = context(
+        max_calls=2,
+        deadline_monotonic=100.0,
+        cancellation=cancelled if stop_kind == "cancellation" else None,
+    )
+    holder = dispatcher(HoldingClient(), ctx, ToolRecoveryStore(path), monotonic=monotonic)
+    waiting_client = FakeClient()
+    waiter = dispatcher(waiting_client, ctx, ToolRecoveryStore(path), monotonic=monotonic)
+    holder_thread = threading.Thread(target=lambda: holder.invoke(publish_call("holder")))
+    result = []
+    waiter_thread = threading.Thread(
+        target=lambda: result.append(
+            waiter.invoke(ToolCall("waiter", "finish_step", FinishStepDraft("f001")))
+        )
+    )
+    holder_thread.start()
+    assert entered.wait(1)
+    waiter_thread.start()
+    time.sleep(0.03)
+    (cancelled if stop_kind == "cancellation" else expired).set()
+    waiter_thread.join(1)
+    assert not waiter_thread.is_alive()
+    assert result[0].status == "refusal" and waiting_client.calls == []
+    release.set()
+    holder_thread.join(2)
+
+
+def test_malformed_large_fact_id_is_uncertain_and_not_returned() -> None:
+    client = FakeClient()
+    client.fact_results = [
+        ApiResult(200, fact().model_copy(update={"id": "f" + "1" * (1024 * 1024)})),
+    ]
+    result = dispatcher(client).invoke(publish_call())
+    assert result.status == "uncertain"
+    assert result.fact is None
+
+
+def test_cancellation_during_client_preparation_prevents_first_post(monkeypatch) -> None:
+    cancelled = threading.Event()
+    sends = []
+
+    class NoSend(HTTPAdapter):
+        def send(self, request, **kwargs):
+            sends.append(request)
+            raise AssertionError("request must not start after cancellation")
+
+    session = requests.Session()
+    session.mount("https://", NoSend())
+    client = CairnClient("https://managed.invalid", internal_token="secret")
+    monkeypatch.setattr(client, "_session", lambda: session)
+    original = protocol_client.base64.b64encode
+    encodes = 0
+
+    def cancel_on_client_encode(content):
+        nonlocal encodes
+        encodes += 1
+        encoded = original(content)
+        if encodes == 2:
+            cancelled.set()
+        return encoded
+
+    monkeypatch.setattr(protocol_client.base64, "b64encode", cancel_on_client_encode)
+    result = dispatcher(client, context(cancellation=cancelled)).invoke(publish_call())
+    assert result.status == "refusal"
+    assert encodes == 2 and sends == []
+
+
+def test_managed_redirect_never_posts_or_forwards_to_redirect_target(monkeypatch) -> None:
+    seen = []
+
+    class RedirectingAdapter(HTTPAdapter):
+        def send(self, request, **kwargs):
+            seen.append(request)
+            response = requests.Response()
+            response.status_code = 307
+            response.headers["Location"] = "https://outside.invalid/steal"
+            response.headers["Content-Type"] = "application/json"
+            response._content = b'{"detail":"redirect"}'
+            response.request = request
+            response.url = request.url
+            return response
+
+    session = requests.Session()
+    session.headers["X-Cairn-Internal-Token"] = "secret-token"
+    session.mount("https://", RedirectingAdapter())
+    client = CairnClient("https://managed.invalid", internal_token="secret-token")
+    monkeypatch.setattr(client, "_session", lambda: session)
+    result = dispatcher(client).invoke(publish_call())
+
+    assert result.status == "uncertain"
+    assert 1 <= len(seen) <= 2
+    assert all(request.url.startswith("https://managed.invalid/") for request in seen)
+    assert all(request.body and request.headers["X-Cairn-Internal-Token"] == "secret-token" for request in seen)
+    assert all("outside.invalid" not in request.url for request in seen)

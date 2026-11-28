@@ -34,7 +34,9 @@ class CallReservation:
 
 
 class ToolRecoveryStore:
-    """SQLite authority for execution-scoped call bindings and charged budgets."""
+    """SQLite authority for execution-scoped call bindings, stages, and budgets."""
+
+    _STAGES = frozenset({"artifact", "fact", "finish"})
 
     def __init__(self, path: str | Path) -> None:
         self._path = str(Path(path))
@@ -47,6 +49,7 @@ class ToolRecoveryStore:
                     CREATE TABLE IF NOT EXISTS tool_executions (
                         execution_hash TEXT PRIMARY KEY CHECK(length(execution_hash) = 64),
                         scope_hash TEXT NOT NULL CHECK(length(scope_hash) = 64),
+                        deadline_monotonic REAL,
                         max_calls INTEGER NOT NULL CHECK(max_calls >= 0),
                         max_artifact_bytes INTEGER NOT NULL CHECK(max_artifact_bytes >= 0),
                         max_result_bytes INTEGER NOT NULL CHECK(max_result_bytes >= 0),
@@ -67,10 +70,28 @@ class ToolRecoveryStore:
                         FOREIGN KEY (execution_hash) REFERENCES tool_executions(execution_hash)
                             ON DELETE CASCADE
                     );
+                    CREATE TABLE IF NOT EXISTS tool_stages (
+                        execution_hash TEXT NOT NULL,
+                        call_hash TEXT NOT NULL,
+                        stage TEXT NOT NULL CHECK(stage IN ('artifact', 'fact', 'finish')),
+                        state TEXT NOT NULL CHECK(state IN ('possibly_sent', 'confirmed', 'rejected')),
+                        PRIMARY KEY (execution_hash, call_hash, stage),
+                        FOREIGN KEY (execution_hash, call_hash)
+                            REFERENCES tool_calls(execution_hash, call_hash) ON DELETE CASCADE
+                    );
                     """
                 )
+                columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(tool_executions)").fetchall()
+                }
+                if "deadline_monotonic" not in columns:
+                    conn.execute("ALTER TABLE tool_executions ADD COLUMN deadline_monotonic REAL")
         except (OSError, sqlite3.Error) as exc:
             raise ToolRecoveryUnavailable("tool recovery store is unavailable") from exc
+
+    @property
+    def path(self) -> str:
+        return self._path
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._path, timeout=30, isolation_level=None)
@@ -105,25 +126,44 @@ class ToolRecoveryStore:
     def call_hash(call_id: str) -> str:
         return hashlib.sha256(call_id.encode("ascii")).hexdigest()
 
-    @staticmethod
-    def _validate_usage(conn: sqlite3.Connection, execution_hash: str) -> None:
-        recorded = conn.execute(
-            "SELECT charged_calls, charged_artifact_bytes, charged_result_bytes "
+    def lock_path(self, context: ExecutionToolContext) -> str:
+        return f"{self._path}.{self._execution_hash(context)}.lock"
+
+    def _validated_execution(
+        self, conn: sqlite3.Connection, context: ExecutionToolContext,
+    ) -> tuple[int, int, int, int, int, int]:
+        execution_hash = self._execution_hash(context)
+        row = conn.execute(
+            "SELECT scope_hash, deadline_monotonic, max_calls, max_artifact_bytes, "
+            "max_result_bytes, charged_calls, charged_artifact_bytes, charged_result_bytes "
             "FROM tool_executions WHERE execution_hash = ?",
             (execution_hash,),
         ).fetchone()
+        expected = (
+            self._scope_hash(context),
+            float(context.deadline_monotonic),
+            context.max_calls,
+            context.max_artifact_bytes,
+            context.max_result_bytes,
+        )
+        if row is None:
+            raise ToolRecoveryUnavailable("execution recovery state is missing")
+        if tuple(row[:5]) != expected:
+            raise ToolRecoveryConflict("execution recovery scope or configured limits do not match")
         computed = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(artifact_bytes), 0), "
             "COALESCE(SUM(result_bytes), 0) FROM tool_calls WHERE execution_hash = ?",
             (execution_hash,),
         ).fetchone()
-        if recorded is None or computed is None or tuple(recorded) != tuple(computed):
+        if computed is None or tuple(row[5:]) != tuple(computed):
             raise ToolRecoveryUnavailable("tool recovery usage is inconsistent")
+        return tuple(int(value) for value in row[2:])  # type: ignore[return-value]
 
     def open_execution(self, context: ExecutionToolContext) -> None:
         execution_hash = self._execution_hash(context)
         expected = (
             self._scope_hash(context),
+            float(context.deadline_monotonic),
             context.max_calls,
             context.max_artifact_bytes,
             context.max_result_bytes,
@@ -132,24 +172,61 @@ class ToolRecoveryStore:
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT scope_hash, max_calls, max_artifact_bytes, max_result_bytes "
-                    "FROM tool_executions WHERE execution_hash = ?",
+                    "SELECT scope_hash, deadline_monotonic, max_calls, max_artifact_bytes, "
+                    "max_result_bytes FROM tool_executions WHERE execution_hash = ?",
                     (execution_hash,),
                 ).fetchone()
                 if row is None:
                     conn.execute(
                         "INSERT INTO tool_executions "
-                        "(execution_hash, scope_hash, max_calls, max_artifact_bytes, max_result_bytes) "
-                        "VALUES (?, ?, ?, ?, ?)",
+                        "(execution_hash, scope_hash, deadline_monotonic, max_calls, "
+                        "max_artifact_bytes, max_result_bytes) VALUES (?, ?, ?, ?, ?, ?)",
                         (execution_hash, *expected),
+                    )
+                elif row[1] is None and (row[0], *row[2:]) == (expected[0], *expected[2:]):
+                    conn.execute(
+                        "UPDATE tool_executions SET deadline_monotonic = ? "
+                        "WHERE execution_hash = ?",
+                        (expected[1], execution_hash),
                     )
                 elif tuple(row) != expected:
                     raise ToolRecoveryConflict(
                         "execution recovery scope or configured limits do not match"
                     )
-                self._validate_usage(conn, execution_hash)
+                self._validated_execution(conn, context)
                 conn.commit()
         except (ToolRecoveryConflict, ToolRecoveryUnavailable):
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise ToolRecoveryUnavailable("tool recovery store is unavailable") from exc
+
+    def preflight_call(
+        self, context: ExecutionToolContext, call_id: str, artifact_bytes: int | None,
+    ) -> bool:
+        """Reject a fresh call that cannot fit before its evidence is fingerprinted."""
+        execution_hash = self._execution_hash(context)
+        call_hash = self.call_hash(call_id)
+        try:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                limits = self._validated_execution(conn, context)
+                exists = conn.execute(
+                    "SELECT 1 FROM tool_calls WHERE execution_hash = ? AND call_hash = ?",
+                    (execution_hash, call_hash),
+                ).fetchone()
+                if exists is not None:
+                    conn.commit()
+                    return True
+                max_calls, max_artifact, _max_result, charged_calls, charged_artifact, _ = limits
+                if charged_calls >= max_calls:
+                    raise ToolRecoveryLimitExceeded("execution tool call budget is exhausted")
+                if (artifact_bytes or 0) > max_artifact - charged_artifact:
+                    raise ToolRecoveryLimitExceeded(
+                        "execution Artifact byte budget would be exceeded"
+                    )
+                conn.commit()
+                return False
+        except (ToolRecoveryConflict, ToolRecoveryLimitExceeded, ToolRecoveryUnavailable):
             raise
         except (OSError, sqlite3.Error) as exc:
             raise ToolRecoveryUnavailable("tool recovery store is unavailable") from exc
@@ -167,14 +244,7 @@ class ToolRecoveryStore:
         try:
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                execution = conn.execute(
-                    "SELECT max_calls, max_artifact_bytes, charged_calls, "
-                    "charged_artifact_bytes FROM tool_executions WHERE execution_hash = ?",
-                    (execution_hash,),
-                ).fetchone()
-                if execution is None:
-                    raise ToolRecoveryUnavailable("execution recovery state is missing")
-                self._validate_usage(conn, execution_hash)
+                limits = self._validated_execution(conn, context)
                 row = conn.execute(
                     "SELECT tool_name, input_fingerprint, artifact_bytes, result_bytes "
                     "FROM tool_calls WHERE execution_hash = ? AND call_hash = ?",
@@ -190,7 +260,7 @@ class ToolRecoveryStore:
                     conn.commit()
                     return CallReservation(call_hash, True, row[2], row[3])
 
-                max_calls, max_artifact, charged_calls, charged_artifact = execution
+                max_calls, max_artifact, _max_result, charged_calls, charged_artifact, _ = limits
                 if charged_calls >= max_calls:
                     raise ToolRecoveryLimitExceeded("execution tool call budget is exhausted")
                 charge = artifact_bytes or 0
@@ -227,6 +297,7 @@ class ToolRecoveryStore:
         try:
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                limits = self._validated_execution(conn, context)
                 row = conn.execute(
                     "SELECT result_bytes FROM tool_calls "
                     "WHERE execution_hash = ? AND call_hash = ?",
@@ -234,20 +305,14 @@ class ToolRecoveryStore:
                 ).fetchone()
                 if row is None:
                     raise ToolRecoveryUnavailable("call recovery state is missing")
-                self._validate_usage(conn, execution_hash)
                 if row[0] is not None:
                     if row[0] != byte_length:
                         raise ToolRecoveryConflict("result reservation does not match replay")
                     conn.commit()
                     return
-                execution = conn.execute(
-                    "SELECT max_result_bytes, charged_result_bytes FROM tool_executions "
-                    "WHERE execution_hash = ?",
-                    (execution_hash,),
-                ).fetchone()
-                if execution is None:
-                    raise ToolRecoveryUnavailable("execution recovery state is missing")
-                if byte_length > execution[0] - execution[1]:
+                max_result = limits[2]
+                charged_result = limits[5]
+                if byte_length > max_result - charged_result:
                     raise ToolRecoveryLimitExceeded(
                         "complete Artifact exceeds the remaining result byte budget"
                     )
@@ -263,6 +328,119 @@ class ToolRecoveryStore:
                 )
                 conn.commit()
         except (ToolRecoveryConflict, ToolRecoveryLimitExceeded, ToolRecoveryUnavailable):
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise ToolRecoveryUnavailable("tool recovery store is unavailable") from exc
+
+    def stage_state(
+        self, context: ExecutionToolContext, call_hash: str, stage: str,
+    ) -> str | None:
+        if stage not in self._STAGES:
+            raise ValueError("invalid tool stage")
+        execution_hash = self._execution_hash(context)
+        try:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._validated_execution(conn, context)
+                call = conn.execute(
+                    "SELECT 1 FROM tool_calls WHERE execution_hash = ? AND call_hash = ?",
+                    (execution_hash, call_hash),
+                ).fetchone()
+                if call is None:
+                    raise ToolRecoveryUnavailable("call recovery state is missing")
+                row = conn.execute(
+                    "SELECT state FROM tool_stages WHERE execution_hash = ? "
+                    "AND call_hash = ? AND stage = ?",
+                    (execution_hash, call_hash, stage),
+                ).fetchone()
+                conn.commit()
+                return None if row is None else str(row[0])
+        except (ToolRecoveryConflict, ToolRecoveryUnavailable):
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise ToolRecoveryUnavailable("tool recovery store is unavailable") from exc
+
+    def mark_stage_possible(
+        self, context: ExecutionToolContext, call_hash: str, stage: str,
+    ) -> None:
+        self._write_stage(context, call_hash, stage, "possibly_sent", preserve_terminal=True)
+
+    def confirm_stage(
+        self, context: ExecutionToolContext, call_hash: str, stage: str,
+    ) -> None:
+        self._write_stage(context, call_hash, stage, "confirmed", preserve_terminal=False)
+
+    def resolve_stage_rejection(
+        self,
+        context: ExecutionToolContext,
+        call_hash: str,
+        stage: str,
+        *,
+        had_prior_uncertainty: bool,
+    ) -> bool:
+        if stage not in self._STAGES:
+            raise ValueError("invalid tool stage")
+        execution_hash = self._execution_hash(context)
+        try:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._validated_execution(conn, context)
+                row = conn.execute(
+                    "SELECT state FROM tool_stages WHERE execution_hash = ? "
+                    "AND call_hash = ? AND stage = ?",
+                    (execution_hash, call_hash, stage),
+                ).fetchone()
+                if had_prior_uncertainty or (row is not None and row[0] == "confirmed"):
+                    conn.commit()
+                    return False
+                conn.execute(
+                    "INSERT INTO tool_stages (execution_hash, call_hash, stage, state) "
+                    "VALUES (?, ?, ?, 'rejected') ON CONFLICT(execution_hash, call_hash, stage) "
+                    "DO UPDATE SET state = 'rejected'",
+                    (execution_hash, call_hash, stage),
+                )
+                conn.commit()
+                return True
+        except (ToolRecoveryConflict, ToolRecoveryUnavailable):
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise ToolRecoveryUnavailable("tool recovery store is unavailable") from exc
+
+    def _write_stage(
+        self,
+        context: ExecutionToolContext,
+        call_hash: str,
+        stage: str,
+        state: str,
+        *,
+        preserve_terminal: bool,
+    ) -> None:
+        if stage not in self._STAGES:
+            raise ValueError("invalid tool stage")
+        execution_hash = self._execution_hash(context)
+        try:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._validated_execution(conn, context)
+                row = conn.execute(
+                    "SELECT state FROM tool_stages WHERE execution_hash = ? "
+                    "AND call_hash = ? AND stage = ?",
+                    (execution_hash, call_hash, stage),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO tool_stages (execution_hash, call_hash, stage, state) "
+                        "VALUES (?, ?, ?, ?)",
+                        (execution_hash, call_hash, stage, state),
+                    )
+                elif not preserve_terminal or row[0] == "possibly_sent":
+                    conn.execute(
+                        "UPDATE tool_stages SET state = ? WHERE execution_hash = ? "
+                        "AND call_hash = ? AND stage = ?",
+                        (state, execution_hash, call_hash, stage),
+                    )
+                conn.commit()
+        except (ToolRecoveryConflict, ToolRecoveryUnavailable):
             raise
         except (OSError, sqlite3.Error) as exc:
             raise ToolRecoveryUnavailable("tool recovery store is unavailable") from exc
