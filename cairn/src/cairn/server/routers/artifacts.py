@@ -6,6 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from cairn.server.artifacts import (
     ArtifactCommandResult,
@@ -39,7 +40,7 @@ async def _read_register_artifact_request(request: Request) -> RegisterArtifactR
         chunks.append(chunk)
     try:
         value: Any = json.loads(b"".join(chunks))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (RecursionError, UnicodeError, ValueError) as exc:
         raise HTTPException(422, "Artifact request body must be valid JSON") from exc
     if type(value) is not dict:
         raise HTTPException(422, "Artifact request body must be a JSON object")
@@ -94,7 +95,8 @@ async def create_artifact(
 ):
     actor_id = _require_internal_actor(request)
     body = await _read_register_artifact_request(request)
-    result = register_artifact(
+    result = await run_in_threadpool(
+        register_artifact,
         project_id=project_id,
         body=body,
         actor_id=actor_id,

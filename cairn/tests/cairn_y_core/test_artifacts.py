@@ -5,10 +5,13 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import threading
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
+import requests
+from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 from starlette.requests import Request
 
@@ -581,6 +584,67 @@ def test_raw_body_reader_stops_after_first_over_limit_chunk() -> None:
     assert calls == 2
 
 
+def test_raw_body_reader_maps_deep_json_recursion_to_bounded_422() -> None:
+    body = b'{"nested":' + b"[" * 10_000 + b"0" + b"]" * 10_000 + b"}"
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request = Request(
+        {"type": "http", "method": "POST", "path": "/", "headers": []}, receive,
+    )
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(artifact_router._read_register_artifact_request(request))
+    assert raised.value.status_code == 422
+    assert raised.value.detail == "Artifact request body must be valid JSON"
+
+
+def test_raw_body_reader_maps_plain_json_value_error_to_bounded_422(monkeypatch) -> None:
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    def fail_loads(_body):
+        raise ValueError("decoder rejected input")
+
+    monkeypatch.setattr(artifact_router.json, "loads", fail_loads)
+    request = Request(
+        {"type": "http", "method": "POST", "path": "/", "headers": []}, receive,
+    )
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(artifact_router._read_register_artifact_request(request))
+    assert raised.value.status_code == 422
+    assert raised.value.detail == "Artifact request body must be valid JSON"
+
+
+def test_artifact_registration_service_runs_off_event_loop_thread(
+    client: TestClient, monkeypatch,
+) -> None:
+    project_id = _project(client, "threadpool")
+    _step_id, claim = _claim(client, project_id, "threadpool")
+    event_loop_thread = None
+    service_thread = None
+    read_request = artifact_router._read_register_artifact_request
+    register = artifact_router.register_artifact
+
+    async def record_event_loop_thread(request):
+        nonlocal event_loop_thread
+        event_loop_thread = threading.get_ident()
+        return await read_request(request)
+
+    def record_service_thread(**kwargs):
+        nonlocal service_thread
+        service_thread = threading.get_ident()
+        return register(**kwargs)
+
+    monkeypatch.setattr(artifact_router, "_read_register_artifact_request", record_event_loop_thread)
+    monkeypatch.setattr(artifact_router, "register_artifact", record_service_thread)
+    response = _register(client, project_id, claim, "threadpool")
+    assert response.status_code == 201, response.text
+    assert event_loop_thread is not None
+    assert service_thread is not None
+    assert service_thread != event_loop_thread
+
+
 def test_artifact_content_storage_class_corruption_fails_all_reads_and_replay(
     client: TestClient,
 ) -> None:
@@ -671,7 +735,7 @@ class _StreamingSession:
 
     def get(self, _url: str, **kwargs):
         self.kwargs = kwargs
-        return self.response
+        return kwargs["hooks"]["response"](self.response)
 
 
 def _artifact_metadata(content: bytes = b"abc") -> ArtifactMetadata:
@@ -714,7 +778,53 @@ def test_client_streams_only_after_exact_content_headers(monkeypatch) -> None:
     monkeypatch.setattr(protocol, "_session", lambda: session)
     assert protocol.get_artifact_content(metadata.project_id, metadata.artifact_id) == b"abc"
     assert session.kwargs["stream"] is True
+    assert session.kwargs["allow_redirects"] is False
     assert response.iterated and response.closed
+
+
+def test_client_redirect_hook_closes_without_reading_or_following(monkeypatch) -> None:
+    class UnreadRedirectBody:
+        def __init__(self):
+            self.closed = False
+            self.read_called = False
+
+        def read(self, *_args, **_kwargs):
+            self.read_called = True
+            raise AssertionError("redirect body must not be read")
+
+        def close(self):
+            self.closed = True
+
+    class RedirectAdapter(HTTPAdapter):
+        def __init__(self, raw):
+            super().__init__()
+            self.raw = raw
+            self.urls: list[str] = []
+
+        def send(self, request, **_kwargs):
+            self.urls.append(request.url)
+            response = requests.Response()
+            response.status_code = 302
+            response.headers["Location"] = "http://test/followed"
+            response.raw = self.raw
+            response.request = request
+            response.url = request.url
+            return response
+
+    metadata = _artifact_metadata()
+    raw = UnreadRedirectBody()
+    adapter = RedirectAdapter(raw)
+    session = requests.Session()
+    session.mount("http://", adapter)
+    protocol = CairnClient("http://test")
+    monkeypatch.setattr(protocol, "get_artifact_metadata", lambda *_args: metadata)
+    monkeypatch.setattr(protocol, "_session", lambda: session)
+
+    with pytest.raises(ProtocolError) as raised:
+        protocol.get_artifact_content(metadata.project_id, metadata.artifact_id)
+    assert raised.value.status_code == 302
+    assert raw.closed and not raw.read_called
+    assert adapter.urls == [f"http://test/projects/{metadata.project_id}/artifacts/{metadata.artifact_id}/content"]
 
 
 @pytest.mark.parametrize(

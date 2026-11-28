@@ -59,6 +59,15 @@ def _parse_canonical_integer(value: str) -> int:
     return int(value)
 
 
+def _reject_artifact_content_redirect(
+    response: requests.Response, **_kwargs: Any,
+) -> requests.Response:
+    if 300 <= response.status_code < 400 or "Location" in response.headers:
+        response.close()
+        raise ProtocolError("Artifact content redirects are forbidden", response.status_code)
+    return response
+
+
 def _parse_canonical_timestamp(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError("noncanonical timestamp")
@@ -807,7 +816,11 @@ class CairnClient:
         path = f"/projects/{project_id}/artifacts/{artifact_id}/content"
         try:
             response = self._session().get(
-                self._url(path), timeout=self._timeout, stream=True,
+                self._url(path),
+                timeout=self._timeout,
+                stream=True,
+                allow_redirects=False,
+                hooks={"response": _reject_artifact_content_redirect},
             )
         except requests.RequestException as exc:
             raise ProtocolError("Artifact content transport failed", 0, str(exc)) from exc
