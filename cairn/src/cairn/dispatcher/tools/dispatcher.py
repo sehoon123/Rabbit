@@ -131,11 +131,20 @@ class ToolDispatcher:
             raise ValueError("Execution tool context is invalid")
         resource_ids: set[str] = set()
         for resource in context.observation_resources:
+            try:
+                resource_id_size = (
+                    len(resource.resource_id.encode("utf-8"))
+                    if type(resource) is HostObservationResource
+                    and type(resource.resource_id) is str
+                    else -1
+                )
+            except UnicodeError:
+                raise ValueError("Execution tool context is invalid") from None
             if (
                 type(resource) is not HostObservationResource
                 or type(resource.resource_id) is not str
                 or not resource.resource_id.strip()
-                or len(resource.resource_id.encode("utf-8")) > 128
+                or resource_id_size > 128
                 or resource.resource_id in resource_ids
                 or type(resource.content) is not bytes
                 or type(resource.kind) is not str

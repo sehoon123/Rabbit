@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import sqlite3
 import time
 
 import pytest
@@ -189,6 +190,72 @@ def test_new_calls_replay_same_keys_and_stop_before_effect(tmp_path) -> None:
     assert replay.status == "success" and replay.artifact == first.artifact
     assert recovery.audit_execution(context).charged_calls == 1
     assert client.calls == ["artifact", "artifact"]
+
+
+def test_capture_and_publish_existing_recover_lost_responses_with_same_keys(tmp_path) -> None:
+    context = tool_context(resources=(resource(),))
+
+    class LostCapture(Client):
+        sends = 0
+
+        def register_artifact(self, *_args, **kwargs):
+            self._guard(kwargs)
+            self.calls.append(_args[-1])
+            self.sends += 1
+            return ApiResult(0) if self.sends == 1 else ApiResult(201, self.metadata)
+
+    capture_client = LostCapture(context.identity.execution_id)
+    capture = ToolDispatcher(
+        capture_client, context, ToolRecoveryStore(tmp_path / "capture-loss.sqlite"),
+    ).invoke(ToolCall(
+        "capture", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    ))
+    assert capture.status == "success"
+    assert len(capture_client.calls) == 2
+    assert capture_client.calls[0] == capture_client.calls[1] == capture.artifact_key
+
+    class LostFact(Client):
+        sends = 0
+
+        def publish_fact(self, project, step, description, kind, sources, artifacts, *args, **kwargs):
+            self._guard(kwargs)
+            self.calls.append(args[-1])
+            self.sends += 1
+            if self.sends == 1:
+                return ApiResult(0)
+            return ApiResult(200, Fact(
+                id="f001", description=description, producer_step_id=step,
+                producer_execution_id=self.execution_id, kind=kind,
+                source_fact_ids=sorted(sources), artifact_ids=artifacts, created_at=NOW,
+            ))
+
+    fact_client = LostFact(context.identity.execution_id)
+    published = ToolDispatcher(
+        fact_client, context, ToolRecoveryStore(tmp_path / "fact-loss.sqlite"),
+    ).invoke(ToolCall(
+        "publish", "publish_artifact_observation",
+        PublishArtifactObservationDraft(ARTIFACT_ID, "interpreted"),
+    ))
+    assert published.status == "success"
+    fact_keys = [item for item in fact_client.calls if item.startswith("td1-")]
+    assert len(fact_keys) == 2 and fact_keys[0] == fact_keys[1] == published.fact_key
+
+
+def test_corrupt_capture_recovery_refuses_effect(tmp_path) -> None:
+    context = tool_context(resources=(resource(),))
+    path = tmp_path / "corrupt.sqlite"
+    client = Client(context.identity.execution_id)
+    recovery = ToolRecoveryStore(path)
+    dispatcher = ToolDispatcher(client, context, recovery)
+    call = ToolCall(
+        "capture", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    )
+    assert dispatcher.invoke(call).status == "success"
+    client.calls.clear()
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE tool_executions SET charged_result_bytes = charged_result_bytes + 1")
+    result = dispatcher.invoke(call)
+    assert result.status == "uncertain" and client.calls == []
 
 
 def test_pi_bridge_additive_decode_and_strict_result_shapes() -> None:
