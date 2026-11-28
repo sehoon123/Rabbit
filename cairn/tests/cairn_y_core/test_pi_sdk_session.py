@@ -338,7 +338,9 @@ def test_fake_sidecar_commits_one_fact_finishes_and_next_decision_sees_provenanc
     assert result.agent_end_count == 1 and result.retry_count == 0
     assert (result.tool_call_count, result.tool_start_count, result.tool_end_count) == (2, 2, 2)
     assert result.emitted_usage_complete and not result.usage_all_attempts_observed
-    assert result.process.processes_remaining == 0
+    assert result.cost_microusd_lower_bound == 5
+    assert set(result.usage_integral_fields) >= {"input", "output", "cacheRead", "cacheWrite"}
+    assert result.process.processes_remaining is None
     assert "sdk-secret-value" not in result.process.stderr
     assert result.process.stderr.startswith("sidecar_stderr_suppressed")
 
@@ -562,6 +564,31 @@ def test_provider_usage_missing_turn_and_retry_remain_incomplete(tmp_path) -> No
     assert not result.emitted_usage_complete and not result.usage_all_attempts_observed
 
 
+def test_fractional_tokens_are_incomplete_but_cost_rounds_each_turn(tmp_path) -> None:
+    body = (
+        'send({"v":1,"type":"event","event":"session_started"})\n'
+        'send({"v":1,"type":"event","event":"provider_turn","stop_category":"tool_use",'
+        '"usage":{"input":1.5,"output":2,"cacheRead":3,"cacheWrite":4,'
+        '"cost":{"total":0.0000011}}})\n'
+        'send({"v":1,"type":"event","event":"provider_turn","stop_category":"stop",'
+        '"usage":{"input":1,"output":2,"cacheRead":3,"cacheWrite":4,'
+        '"cost":{"total":0.0000022}}})\n'
+        'send({"v":1,"type":"event","event":"agent_settled","aborted":False})\n'
+        'send({"v":1,"type":"terminal","outcome":"session_ended","exit_code":0})'
+    )
+    result = run_pi_sdk_execute(
+        worker=_worker(), prompt="prompt", cwd=tmp_path,
+        dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+        deadline_monotonic=time.monotonic() + 5,
+        on_domain_finish=lambda _fact: None,
+        adapter_argv=_protocol_only_sidecar(tmp_path / "fractional.py", body),
+    )
+    assert result.usage is not None and result.usage["input"] == 2.5
+    assert "input" not in result.usage_integral_fields
+    assert result.cost_microusd_lower_bound == 5
+    assert not result.emitted_usage_complete
+
+
 @pytest.mark.parametrize("bad", [-1, 2**53])
 def test_provider_usage_invalid_numbers_are_protocol_failure(tmp_path, bad) -> None:
     identity = ExecuteIdentity(
@@ -672,6 +699,36 @@ def _no_tool_dispatcher():
             raise AssertionError("must not invoke")
 
     return Dispatcher()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX detached process cleanup")
+def test_clean_root_with_detached_no_pipe_descendant_keeps_cleanup_unknown(tmp_path) -> None:
+    descendant_pid = tmp_path / "clean-descendant.pid"
+    body = (
+        'send({"v":1,"type":"event","event":"session_started"})\n'
+        'import subprocess\n'
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+        'stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, '
+        'start_new_session=True)\n'
+        f'open({str(descendant_pid)!r}, "w").write(str(child.pid))\n'
+        'send({"v":1,"type":"event","event":"agent_settled","aborted":False})\n'
+        'send({"v":1,"type":"terminal","outcome":"session_ended","exit_code":0})'
+    )
+    try:
+        result = run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / "clean-detached.py", body),
+        )
+        assert result.agent_settled and result.protocol_eof_clean
+        assert result.process.reaped and result.process.pipes_drained
+        assert result.process.processes_remaining is None
+    finally:
+        if descendant_pid.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(descendant_pid.read_text()), signal.SIGKILL)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX detached process cleanup")

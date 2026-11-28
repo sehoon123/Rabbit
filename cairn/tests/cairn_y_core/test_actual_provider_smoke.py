@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import sys
 import time
@@ -12,7 +14,16 @@ import pytest
 import cairn.actual_provider_smoke as smoke
 from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.sessions.pi_sdk import PiSdkRunResult
-from cairn.dispatcher.tools import ToolExecutionAudit
+from cairn.dispatcher.tools import (
+    ArtifactDraft,
+    FactRef,
+    FinishStepDraft,
+    ObservationDraft,
+    ReadArtifactDraft,
+    ToolCall,
+    ToolExecutionAudit,
+    ToolResult,
+)
 from cairn.objective_evaluator import RunBudgets
 from cairn.server import db
 
@@ -26,7 +37,13 @@ def _private(path: Path) -> Path:
     return path.resolve()
 
 
-def _options(tmp_path: Path, **budget_changes) -> smoke.ActualProviderSmokeOptions:
+def _options(
+    tmp_path: Path,
+    *,
+    provider: str = "openai",
+    model: str = "gpt-daybreak-blue-latest",
+    **budget_changes,
+) -> smoke.ActualProviderSmokeOptions:
     budget = {
         "wall_ms": 20_000,
         "max_input_tokens": 1000,
@@ -38,8 +55,8 @@ def _options(tmp_path: Path, **budget_changes) -> smoke.ActualProviderSmokeOptio
     }
     budget.update(budget_changes)
     return smoke.ActualProviderSmokeOptions(
-        provider="test-provider",
-        model="test/model",
+        provider=provider,
+        model=model,
         budgets=RunBudgets(**budget),
         source_root=SOURCE_ROOT,
         scratch_root=_private(tmp_path / "scratch"),
@@ -60,7 +77,7 @@ def _credential(path: Path, argv_log: Path, token: str) -> Path:
         "#!/usr/bin/env python3\n"
         "import json, pathlib, sys\n"
         f"pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]))\n"
-        f"sys.stdout.write({token!r})\n",
+        f"sys.stdout.write({(token + chr(10))!r})\n",
         encoding="utf-8",
     )
     path.chmod(0o700)
@@ -78,7 +95,7 @@ def send(value):
 assert os.environ["PI_API_KEY"] == TOKEN
 send({"v":1,"type":"hello","pi_package":"@earendil-works/pi-coding-agent","pi_version":"1.6.0","registry_sha256":REGISTRY})
 start = json.loads(sys.stdin.readline())
-assert start["provider"] == "test-provider" and start["model"] == "test/model"
+assert start["provider"] == "openai" and start["model"] == "gpt-daybreak-blue-latest"
 send({"v":1,"type":"event","event":"session_started"})
 publish = "pi_" + "1" * 64
 send({"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":publish,"name":"publish_observation"})
@@ -109,6 +126,26 @@ def test_cli_argument_refusal_is_status_only_and_has_no_effects(capsys) -> None:
     assert captured.out == "preflight_refused\n" and captured.err == ""
 
 
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        ("openai-codex", "gpt-daybreak-blue-latest"),
+        ("anthropic", "gpt-daybreak-blue-latest"),
+        ("openai", "other-model"),
+    ],
+)
+def test_preflight_rejects_unreviewed_provider_model_before_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, model: str,
+) -> None:
+    options = _options(tmp_path, provider=provider, model=model)
+    monkeypatch.setattr(smoke, "_resolve_executable", lambda *_a: pytest.fail("credential"))
+    outcome = smoke.run_actual_provider_smoke(options)
+    assert (outcome.status, outcome.exit_code) == ("preflight_refused", 64)
+    assert all(not any(root.iterdir()) for root in (
+        options.scratch_root, options.run_root, options.result_root,
+    ))
+
+
 def test_preflight_rejects_wrong_exact_caps_before_subprocess_or_creation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -121,7 +158,9 @@ def test_preflight_rejects_wrong_exact_caps_before_subprocess_or_creation(
     assert list(options.result_root.iterdir()) == []
 
 
-def test_bearer_command_exact_argv_and_rejects_leaky_output(tmp_path: Path) -> None:
+def test_bearer_command_exact_argv_and_rejects_leaky_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     log = tmp_path / "argv.json"
     executable = _credential(tmp_path / "pi", log, "unique-bearer-canary")
     token = smoke.acquire_oauth_bearer(
@@ -134,14 +173,82 @@ def test_bearer_command_exact_argv_and_rejects_leaky_output(tmp_path: Path) -> N
         "--min-expiry", "7m",
     ]
     assert "PI_API_KEY" not in os.environ
+    assert capsys.readouterr().out == ""
 
-    for index, invalid in enumerate(("", "two\nlines", "has space", "nul\x00byte")):
+    for index, invalid in enumerate((
+        "", "two\nlines", "has space", " leading", "trailing ", "has\ttab",
+        "has\rcarriage", "nul\x00byte",
+    )):
         bad = _credential(tmp_path / f"pi-{index}", tmp_path / f"argv-{index}", invalid)
         with pytest.raises(smoke.SmokeCredentialError):
             smoke.acquire_oauth_bearer(
                 executable=str(bad), provider="provider", model="model",
                 wall_ms=1000, deadline_monotonic=time.monotonic() + 5,
             )
+
+    no_lf = tmp_path / "pi-no-lf"
+    no_lf.write_text("#!/bin/sh\nprintf token", encoding="utf-8")
+    no_lf.chmod(0o700)
+    with pytest.raises(smoke.SmokeCredentialError, match="credential_invalid"):
+        smoke.acquire_oauth_bearer(
+            executable=str(no_lf), provider="provider", model="model",
+            wall_ms=1000, deadline_monotonic=time.monotonic() + 5,
+        )
+
+
+def test_bearer_nonzero_oversize_timeout_and_retained_writer_are_bounded(
+    tmp_path: Path,
+) -> None:
+    def script(name: str, body: str) -> Path:
+        path = tmp_path / name
+        path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        path.chmod(0o700)
+        return path
+
+    cases = (
+        (script("nonzero", "import sys\nsys.stdout.write('token\\n')\nsys.exit(7)\n"), 4096),
+        (script("oversize", "import sys\nsys.stdout.write('x' * 65 + '\\n')\n"), 64),
+    )
+    for executable, maximum in cases:
+        with pytest.raises(smoke.SmokeCredentialError):
+            smoke.acquire_oauth_bearer(
+                executable=str(executable), provider="provider", model="model",
+                wall_ms=1000, deadline_monotonic=time.monotonic() + 2,
+                max_stdout_bytes=maximum,
+            )
+
+    timeout = script("timeout", "import time\ntime.sleep(30)\n")
+    started = time.monotonic()
+    with pytest.raises(smoke.SmokeCredentialError, match="credential_timeout"):
+        smoke.acquire_oauth_bearer(
+            executable=str(timeout), provider="provider", model="model", wall_ms=1000,
+            deadline_monotonic=time.monotonic() + 0.1,
+        )
+    assert time.monotonic() - started < 1
+
+    descendant_pid = tmp_path / "descendant.pid"
+    retained = script(
+        "retained-writer",
+        "import pathlib, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+        "stdout=sys.stdout, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+        f"pathlib.Path({str(descendant_pid)!r}).write_text(str(child.pid))\n"
+        "sys.stdout.write('token\\n'); sys.stdout.flush()\n",
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(smoke.SmokeCredentialError, match="credential_timeout"):
+            smoke.acquire_oauth_bearer(
+                executable=str(retained), provider="provider", model="model", wall_ms=1000,
+                deadline_monotonic=time.monotonic() + 0.2,
+            )
+        assert time.monotonic() - started < 1
+    finally:
+        if descendant_pid.exists():
+            try:
+                os.kill(int(descendant_pid.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_usage_conversion_is_conservative_and_ceil_microusd() -> None:
@@ -160,13 +267,15 @@ def test_usage_conversion_is_conservative_and_ceil_microusd() -> None:
         provider_turn_count=2,
         usage_bearing_turn_count=2,
         usage_field_counts=(("cacheRead", 2), ("cacheWrite", 2), ("cost.total", 2), ("input", 2), ("output", 2)),
+        usage_integral_fields=("cacheRead", "cacheWrite", "input", "output"),
+        cost_microusd_lower_bound=5,
     )
-    audit = ToolExecutionAudit(2, 1, 1, 2, 1, 0, ())
+    audit = ToolExecutionAudit(2, 1, 0, 2, 1, 0, ())
     usage = smoke._usage_record(bridge, audit)
     assert usage.provider_input_tokens == 16
     assert usage.provider_cache_input_tokens == 60
     assert usage.provider_output_tokens == 22
-    assert usage.provider_cost_microusd == 4
+    assert usage.provider_cost_microusd == 5
     assert usage.tool_call_count == 2 and usage.tool_bytes == 1
     assert usage.observed_max_concurrency is None
 
@@ -183,11 +292,100 @@ def test_usage_conversion_is_conservative_and_ceil_microusd() -> None:
     assert converted.provider_cost_microusd is None
 
 
+def test_smoke_recorder_refuses_off_objective_calls_before_effect_and_closes() -> None:
+    class Inner:
+        context = object()
+
+        def __init__(self) -> None:
+            self.calls: list[ToolCall] = []
+
+        def invoke(self, call: ToolCall) -> ToolResult:
+            self.calls.append(call)
+            return ToolResult(
+                call.call_id, call.name, "success", "ok", fact=FactRef("f001", "fact-key"),
+            )
+
+    exact = ObservationDraft(
+        description=smoke._DESCRIPTION,
+        artifact=ArtifactDraft(
+            content=smoke._EXPECTED, kind="tool_output",
+            media_type="application/octet-stream", redaction="none",
+        ),
+    )
+    for bad in (
+        ToolCall("bad-publish", "publish_observation", ObservationDraft(
+            description="wrong", artifact=exact.artifact,
+        )),
+        ToolCall("bad-read", "read_artifact", ReadArtifactDraft("a001")),
+        ToolCall("bad-finish", "finish_step", FinishStepDraft("f001")),
+    ):
+        inner = Inner()
+        recorder = smoke.RecordingToolDispatcher(inner)  # type: ignore[arg-type]
+        assert recorder.invoke(bad).status == "refusal"
+        assert recorder.invoke(ToolCall("later", "publish_observation", exact)).status == "refusal"
+        assert inner.calls == []
+
+    inner = Inner()
+    recorder = smoke.RecordingToolDispatcher(inner)  # type: ignore[arg-type]
+    assert recorder.invoke(ToolCall("publish", "publish_observation", exact)).status == "success"
+    assert recorder.invoke(
+        ToolCall("wrong-finish", "finish_step", FinishStepDraft("f999"))
+    ).status == "refusal"
+    assert recorder.invoke(
+        ToolCall("later-finish", "finish_step", FinishStepDraft("f001"))
+    ).status == "refusal"
+    assert [call.call_id for call in inner.calls] == ["publish"]
+
+
+def test_known_usage_lower_bounds_fail_caps_without_zero_fill() -> None:
+    budgets = RunBudgets(
+        wall_ms=1000, max_input_tokens=100, max_output_tokens=100,
+        max_tool_calls=2, max_tool_bytes=1, max_cost_microusd=100,
+        max_concurrency=1,
+    )
+    base = dict(
+        agent_settled=True, aborted=False, domain_finished=True, outcome_fact_id="f001",
+        usage_unavailable_reason=None, process=ProcessResult(0, "", ""),
+        terminal_outcome="domain_finished", provider_turn_count=2,
+        usage_bearing_turn_count=1,
+    )
+    overage = PiSdkRunResult(
+        **base, usage={"output": 101}, usage_field_counts=(("output", 1),),
+        usage_integral_fields=("output",),
+    )
+    with pytest.raises(smoke.SmokeRunError, match="budget_exceeded"):
+        smoke._require_known_usage_within_caps(overage, budgets)
+
+    fractional = PiSdkRunResult(
+        **base, usage={"input": 1.5}, usage_field_counts=(("input", 1),),
+    )
+    with pytest.raises(smoke.SmokeRunError, match="provider_usage_invalid"):
+        smoke._require_known_usage_within_caps(fractional, budgets)
+
+    overflow = PiSdkRunResult(
+        **base,
+        usage={"input": 2**53 - 1, "cacheRead": 1},
+        usage_field_counts=(("cacheRead", 1), ("input", 1)),
+        usage_integral_fields=("cacheRead", "input"),
+    )
+    with pytest.raises(smoke.SmokeRunError, match="provider_usage_overflow"):
+        smoke._require_known_usage_within_caps(overflow, budgets)
+
+
 def test_protocol_faithful_offline_runner_is_evaluator_accepted_and_redacted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(db, "_db_path", None)
     _clean_source(monkeypatch)
+    import importlib
+    app_module = importlib.import_module("cairn.server.app")
+    composer = importlib.import_module("cairn.server.report_composer_service")
+    monkeypatch.setattr(
+        app_module, "start_report_agent", lambda: pytest.fail("report agent started"),
+    )
+    monkeypatch.setattr(
+        composer, "_candidate_config_paths", lambda: pytest.fail("report config read"),
+    )
     options = _options(tmp_path)
     token = "offline-bearer-secret-canary"
     credential_log = tmp_path / "credential-argv.json"
@@ -216,7 +414,7 @@ def test_protocol_faithful_offline_runner_is_evaluator_accepted_and_redacted(
     assert trace["usage"] == {
         "observed_max_concurrency": None,
         "provider_cache_input_tokens": 60,
-        "provider_cost_microusd": 4,
+        "provider_cost_microusd": 5,
         "provider_input_tokens": 16,
         "provider_output_tokens": 22,
         "tool_bytes": 1,
@@ -239,6 +437,280 @@ def test_protocol_faithful_offline_runner_is_evaluator_accepted_and_redacted(
     assert json.loads(credential_log.read_text())[0:2] == ["auth", "print-bearer-token"]
     with pytest.raises(FileExistsError):
         smoke.atomic_create_new(result_dir / "pins.json", b"replacement")
+
+
+def test_smoke_recovers_one_lost_publish_and_finish_response_without_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    _clean_source(monkeypatch)
+    options = _options(tmp_path)
+    token = "response-loss-token"
+    credential = _credential(tmp_path / "pi", tmp_path / "credential.json", token)
+    adapter = _sidecar(tmp_path / "sidecar.py", token)
+    launch_log = tmp_path / "launches"
+    sidecar = Path(adapter[1])
+    sidecar.write_text(
+        f"open({str(launch_log)!r}, 'a').write('1')\n" + sidecar.read_text(),
+        encoding="utf-8",
+    )
+    real_protocol = smoke._protocol
+    sends = {"facts": 0, "finish": 0}
+
+    def response_loss_protocol(server, finish_headers):
+        protocol = real_protocol(server, finish_headers)
+        request = protocol._request_json
+
+        def commit_then_drop(method, path, json, headers, **kwargs):
+            result = request(method, path, json, headers, **kwargs)
+            target = "finish" if path.endswith("/finish") else "facts" if path.endswith("/facts") else None
+            if target is not None:
+                sends[target] += 1
+                if sends[target] == 1:
+                    return smoke.ApiResult(0, text="response lost", uncertain=True)
+            return result
+
+        protocol._request_json = commit_then_drop  # type: ignore[method-assign]
+        return protocol
+
+    monkeypatch.setattr(smoke, "_protocol", response_loss_protocol)
+    outcome = smoke.run_actual_provider_smoke(
+        options, credential_executable=str(credential), adapter_argv=adapter,
+    )
+
+    assert (outcome.status, outcome.exit_code, outcome.verdict) == ("accepted", 0, "accepted")
+    assert launch_log.read_text() == "1" and sends == {"facts": 2, "finish": 2}
+    recovery = options.scratch_root / outcome.run_id / "db" / "tool-recovery.sqlite"
+    import sqlite3
+    with sqlite3.connect(recovery) as connection:
+        counters = connection.execute(
+            "SELECT charged_calls, charged_artifact_bytes, charged_result_bytes "
+            "FROM tool_executions"
+        ).fetchone()
+        stages = connection.execute(
+            "SELECT stage, state FROM tool_stages ORDER BY stage"
+        ).fetchall()
+    assert tuple(counters) == (2, 1, 0)
+    assert stages == [("artifact", "confirmed"), ("fact", "confirmed"), ("finish", "confirmed")]
+
+
+@pytest.mark.parametrize("bad_call", ["publish", "read", "finish"])
+def test_off_objective_smoke_has_no_new_effect_or_evaluator_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_call: str,
+) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    _clean_source(monkeypatch)
+    options = _options(tmp_path)
+    token = f"off-objective-{bad_call}-token"
+    credential = _credential(tmp_path / "pi", tmp_path / "credential.json", token)
+    adapter = _sidecar(tmp_path / "sidecar.py", token)
+    sidecar = Path(adapter[1])
+    launch_log = tmp_path / "launches"
+    program = f"open({str(launch_log)!r}, 'a').write('1')\n" + sidecar.read_text()
+    if bad_call == "publish":
+        program = program.replace(
+            '"description":"one-byte structural evidence"', '"description":"wrong"', 1,
+        )
+    elif bad_call == "read":
+        prefix = program.split('publish = "pi_"', 1)[0]
+        program = prefix + '''publish = "pi_" + "1" * 64
+send({"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":publish,"name":"read_artifact"})
+send({"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":publish,"name":"read_artifact","arguments":{"artifact_id":"a001"}})
+assert json.loads(sys.stdin.readline())["status"] == "refusal"
+send({"v":1,"type":"event","event":"tool_execution_end","pi_tool_call_id":publish,"name":"read_artifact","is_error":True})
+send({"v":1,"type":"event","event":"agent_settled","aborted":False})
+send({"v":1,"type":"terminal","outcome":"session_ended","exit_code":0})
+'''
+    else:
+        program = program.replace(
+            '"outcome_fact_id":published["fact"]["fact_id"]',
+            '"outcome_fact_id":"f999"',
+        )
+    sidecar.write_text(program, encoding="utf-8")
+
+    outcome = smoke.run_actual_provider_smoke(
+        options, credential_executable=str(credential), adapter_argv=adapter,
+    )
+
+    assert (outcome.status, outcome.exit_code) == ("run_incomplete", 70)
+    assert launch_log.read_text() == "1" and outcome.run_id is not None
+    assert not (options.result_root / outcome.run_id / "result.json").exists()
+    database = options.scratch_root / outcome.run_id / "db" / "rabbit.sqlite"
+    import sqlite3
+    with sqlite3.connect(database) as connection:
+        artifacts = connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+        facts = connection.execute(
+            "SELECT COUNT(*) FROM facts WHERE producer_execution_id IS NOT NULL"
+        ).fetchone()[0]
+        finished = connection.execute(
+            "SELECT COUNT(*) FROM steps WHERE to_fact_id IS NOT NULL"
+        ).fetchone()[0]
+    assert (artifacts, facts, finished) == ((1, 1, 0) if bad_call == "finish" else (0, 0, 0))
+
+
+@pytest.mark.parametrize("usage_case", ["missing_overage", "fractional", "cache_overflow"])
+def test_smoke_rejects_known_usage_overage_invalidity_and_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, usage_case: str,
+) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    _clean_source(monkeypatch)
+    options = _options(tmp_path)
+    token = f"usage-{usage_case}-token"
+    credential = _credential(tmp_path / "pi", tmp_path / "credential.json", token)
+    adapter = _sidecar(tmp_path / "sidecar.py", token)
+    sidecar = Path(adapter[1])
+    launch_log = tmp_path / "launches"
+    program = f"open({str(launch_log)!r}, 'a').write('1')\n" + sidecar.read_text()
+    if usage_case == "missing_overage":
+        program = program.replace('"output":5', '"output":1001', 1)
+        program = program.replace('"output":17,', '', 1)
+    elif usage_case == "fractional":
+        program = program.replace('"input":3', '"input":3.5', 1)
+    else:
+        program = program.replace('"cacheRead":7', f'"cacheRead":{2**53 - 1}', 1)
+        program = program.replace('"cacheRead":19', '"cacheRead":1', 1)
+    sidecar.write_text(program, encoding="utf-8")
+
+    outcome = smoke.run_actual_provider_smoke(
+        options, credential_executable=str(credential), adapter_argv=adapter,
+    )
+
+    assert (outcome.status, outcome.exit_code) == ("run_incomplete", 70)
+    assert launch_log.read_text() == "1" and outcome.run_id is not None
+    assert not (options.run_root / outcome.run_id / "trace.json").exists()
+    assert not (options.result_root / outcome.run_id / "result.json").exists()
+
+
+@pytest.mark.parametrize("token", ["openai", "evidence_match"])
+def test_secret_collision_is_rejected_before_public_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str,
+) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    _clean_source(monkeypatch)
+    options = _options(tmp_path)
+    credential = _credential(tmp_path / "pi", tmp_path / "credential.json", token)
+    adapter = _sidecar(tmp_path / "sidecar.py", token)
+
+    outcome = smoke.run_actual_provider_smoke(
+        options, credential_executable=str(credential), adapter_argv=adapter,
+    )
+
+    assert (outcome.status, outcome.exit_code) == ("run_incomplete", 70)
+    assert outcome.run_id is not None
+    assert not (options.result_root / outcome.run_id / "result.json").exists()
+    if token == "openai":
+        assert not (options.scratch_root / outcome.run_id).exists()
+
+
+def test_root_literal_scan_and_summary_failure_precede_result_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(smoke.SmokeRunError, match="public_leakage"):
+        smoke._scan_public_bytes(b'{"path":"/private/root"}', (b"/private/root",))
+
+    monkeypatch.setattr(db, "_db_path", None)
+    _clean_source(monkeypatch)
+    options = _options(tmp_path)
+    token = "summary-failure-token"
+    credential = _credential(tmp_path / "pi", tmp_path / "credential.json", token)
+    adapter = _sidecar(tmp_path / "sidecar.py", token)
+    create = smoke.atomic_create_new
+
+    def fail_summary(path, raw, **kwargs):
+        if Path(path).name == "summary.json":
+            raise OSError("injected summary failure")
+        return create(path, raw, **kwargs)
+
+    monkeypatch.setattr(smoke, "atomic_create_new", fail_summary)
+    outcome = smoke.run_actual_provider_smoke(
+        options, credential_executable=str(credential), adapter_argv=adapter,
+    )
+
+    assert (outcome.status, outcome.exit_code) == ("run_incomplete", 70)
+    result_dir = options.result_root / outcome.run_id
+    assert (result_dir / "pins.json").exists()
+    assert not (result_dir / "summary.json").exists()
+    assert not (result_dir / "result.json").exists()
+
+
+@pytest.mark.parametrize("mismatch", ["key", "step_ref", "stage"])
+def test_post_run_key_ref_and_stage_mismatch_never_reaches_evaluator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str,
+) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    _clean_source(monkeypatch)
+    options = _options(tmp_path)
+    token = f"mismatch-{mismatch}-token"
+    credential = _credential(tmp_path / "pi", tmp_path / "credential.json", token)
+    adapter = _sidecar(tmp_path / "sidecar.py", token)
+    launch_log = tmp_path / "launches"
+    sidecar = Path(adapter[1])
+    sidecar.write_text(
+        f"open({str(launch_log)!r}, 'a').write('1')\n" + sidecar.read_text(),
+        encoding="utf-8",
+    )
+    if mismatch in {"key", "step_ref"}:
+        invoke = smoke.ToolDispatcher.invoke
+
+        def mismatched_invoke(self, call):
+            result = invoke(self, call)
+            if mismatch == "key" and result.artifact is not None:
+                return replace(result, artifact=replace(result.artifact, key=""))
+            if mismatch == "step_ref" and result.step is not None:
+                return replace(result, step=replace(result.step, step_id="s999"))
+            return result
+
+        monkeypatch.setattr(smoke.ToolDispatcher, "invoke", mismatched_invoke)
+    else:
+        audit_execution = smoke.ToolRecoveryStore.audit_execution
+
+        def mismatched_audit(self, context):
+            audit = audit_execution(self, context)
+            calls = tuple(
+                replace(call, stages=(("artifact", "possibly_sent"),))
+                if call.tool_name == "publish_observation" else call
+                for call in audit.calls
+            )
+            return replace(audit, calls=calls)
+
+        monkeypatch.setattr(smoke.ToolRecoveryStore, "audit_execution", mismatched_audit)
+
+    outcome = smoke.run_actual_provider_smoke(
+        options, credential_executable=str(credential), adapter_argv=adapter,
+    )
+
+    assert (outcome.status, outcome.exit_code) == ("run_incomplete", 70)
+    assert launch_log.read_text() == "1" and outcome.run_id is not None
+    assert not (options.result_root / outcome.run_id / "result.json").exists()
+
+
+def test_finish_callback_failure_has_no_provider_rerun_or_evaluator_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    _clean_source(monkeypatch)
+    options = _options(tmp_path)
+    token = "callback-failure-token"
+    credential = _credential(tmp_path / "pi", tmp_path / "credential.json", token)
+    adapter = _sidecar(tmp_path / "sidecar.py", token)
+    launch_log = tmp_path / "launches"
+    sidecar = Path(adapter[1])
+    sidecar.write_text(
+        f"open({str(launch_log)!r}, 'a').write('1')\n" + sidecar.read_text(),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        smoke.CairnClient, "claim_decision",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("injected callback failure")),
+    )
+
+    outcome = smoke.run_actual_provider_smoke(
+        options, credential_executable=str(credential), adapter_argv=adapter,
+    )
+
+    assert (outcome.status, outcome.exit_code) == ("run_incomplete", 70)
+    assert launch_log.read_text() == "1" and outcome.run_id is not None
+    assert not (options.result_root / outcome.run_id / "result.json").exists()
 
 
 def test_finish_then_terminal_loss_is_incomplete_without_provider_rerun(

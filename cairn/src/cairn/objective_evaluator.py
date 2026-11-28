@@ -18,7 +18,7 @@ import secrets
 import stat
 import subprocess
 import sys
-from typing import Annotated, Any, Literal, NoReturn, Sequence
+from typing import Annotated, Any, Callable, Literal, NoReturn, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import rfc8785
@@ -904,6 +904,8 @@ def run_evaluator_subprocess(
     expected_trace_sha256: str,
     expected_evidence_bundle_sha256: str,
     timeout_seconds: float = 30.0,
+    forbidden_literals: Sequence[bytes] = (),
+    before_publish: Callable[[ObjectiveEvaluationResult], None] | None = None,
 ) -> ObjectiveEvaluationResult:
     _require_canonical_absolute(run_dir, must_exist=True)
     _require_canonical_absolute(result_path, must_exist=False)
@@ -982,6 +984,8 @@ def run_evaluator_subprocess(
         os.lseek(stage_fd, 0, os.SEEK_SET)
         raw = _read_fd_once(stage_fd, _MAX_PUBLIC_BYTES)
         result = _parse_result(raw)
+        if any(literal and literal in raw for literal in forbidden_literals):
+            raise ValueError("objective evaluator result contains forbidden bytes")
         if (
             result.run_id != manifest.run_id
             or result.manifest_sha256 != manifest_digest
@@ -991,6 +995,10 @@ def run_evaluator_subprocess(
             raise ValueError("objective evaluator result does not bind the expected inputs")
         if not _same_inode(os.stat(result_resolved), os.fstat(result_fd)):
             raise ValueError("result directory path changed during evaluation")
+        if before_publish is not None:
+            before_publish(result)
+        if not _same_inode(os.stat(result_resolved), os.fstat(result_fd)):
+            raise ValueError("result directory path changed before promotion")
         os.fsync(stage_fd)
         held_stage = os.fstat(stage_fd)
         named_stage = os.stat(staging_name, dir_fd=result_fd, follow_symlinks=False)

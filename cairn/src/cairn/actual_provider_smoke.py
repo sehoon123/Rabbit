@@ -8,8 +8,8 @@ all effect authority and raw model traffic remain in a fresh private capsule.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing, suppress
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
 import hashlib
 import math
 import os
@@ -87,8 +87,10 @@ _REDACTION_POLICY = b"actual-provider-public-allowlist-v1"
 _IJSON_MAX = 2**53 - 1
 _FORBIDDEN_FIELDS = (
     b"assistant_prose", b"tool_arguments", b"internal_token", b"db_path",
-    b"expected_bytes", b"X-Rabbit-", b"CAIRN_INTERNAL_TOKEN", b"PI_API_KEY",
+    b"expected_bytes", b"X-Rabbit-", b"X-Cairn-Internal-Token",
+    b"CAIRN_INTERNAL_TOKEN", b"PI_API_KEY",
 )
+_SUPPORTED_PROVIDER_MODEL = ("openai", "gpt-daybreak-blue-latest")
 
 
 class SmokePreflightError(ValueError):
@@ -134,14 +136,45 @@ class RecordingToolDispatcher:
     def __init__(self, inner: ToolDispatcher) -> None:
         self._inner = inner
         self._records: list[RecordedToolInvocation] = []
+        self._authority_closed = False
 
     @property
     def context(self) -> ExecutionToolContext:
         return self._inner.context
 
     def invoke(self, call: ToolCall) -> ToolResult:
-        result = self._inner.invoke(call)
+        expected_publish = (
+            not self._records
+            and call.name == "publish_observation"
+            and isinstance(call.arguments, ObservationDraft)
+            and call.arguments.description == _DESCRIPTION
+            and call.arguments.kind == "observation"
+            and call.arguments.source_fact_ids == ()
+            and call.arguments.artifact.content == _EXPECTED
+            and call.arguments.artifact.kind == "tool_output"
+            and call.arguments.artifact.media_type == "application/octet-stream"
+            and call.arguments.artifact.redaction == "none"
+            and call.arguments.artifact.provenance is None
+        )
+        first = self._records[0] if len(self._records) == 1 else None
+        expected_finish = (
+            first is not None
+            and first.result.status == "success"
+            and first.result.fact is not None
+            and call.name == "finish_step"
+            and isinstance(call.arguments, FinishStepDraft)
+            and call.arguments.outcome_fact_id == first.result.fact.fact_id
+        )
+        if self._authority_closed or not (expected_publish or expected_finish):
+            self._authority_closed = True
+            result = ToolResult(call.call_id, call.name, "refusal", "smoke objective refused")
+        else:
+            result = self._inner.invoke(call)
+            if result.status != "success":
+                self._authority_closed = True
         self._records.append(RecordedToolInvocation(call, result))
+        if len(self._records) >= 2:
+            self._authority_closed = True
         return result
 
     @property
@@ -221,6 +254,8 @@ def _preflight(
         raise SmokePreflightError("database_already_configured")
     if not _identifier(options.provider) or not _identifier(options.model, model=True):
         raise SmokePreflightError("invalid_provider_or_model")
+    if (options.provider, options.model) != _SUPPORTED_PROVIDER_MODEL:
+        raise SmokePreflightError("unsupported_provider_model")
     budget = options.budgets
     if (
         budget.max_tool_calls != 2
@@ -293,6 +328,12 @@ def acquire_oauth_bearer(
         executable, "auth", "print-bearer-token", "--provider", provider,
         "--model", model, "--min-expiry", f"{minutes}m",
     )
+    process: subprocess.Popen[bytes] | None = None
+    selector: selectors.BaseSelector | None = None
+    stdout = None
+    output = bytearray()
+    eof = False
+    returncode: int | None = None
     try:
         process = subprocess.Popen(
             argv,
@@ -302,62 +343,61 @@ def acquire_oauth_bearer(
             shell=False,
             close_fds=True,
         )
-    except OSError as exc:
-        raise SmokeCredentialError("credential_unavailable") from exc
-    assert process.stdout is not None
-    output = bytearray()
-    selector = selectors.DefaultSelector()
-    selector.register(process.stdout, selectors.EVENT_READ)
-    try:
-        while True:
+        stdout = process.stdout
+        assert stdout is not None
+        os.set_blocking(stdout.fileno(), False)
+        selector = selectors.DefaultSelector()
+        selector.register(stdout, selectors.EVENT_READ)
+        while not (eof and returncode is not None):
             remaining = deadline_monotonic - time.monotonic()
             if remaining <= 0:
                 raise SmokeCredentialError("credential_timeout")
-            events = selector.select(min(remaining, 0.1))
-            if not events:
-                if process.poll() is not None:
-                    chunk = os.read(process.stdout.fileno(), max_stdout_bytes + 1 - len(output))
-                    if chunk:
-                        output.extend(chunk)
-                        continue
-                    break
-                continue
-            chunk = os.read(process.stdout.fileno(), max_stdout_bytes + 1 - len(output))
-            if not chunk:
-                break
-            output.extend(chunk)
-            if len(output) > max_stdout_bytes:
-                raise SmokeCredentialError("credential_oversize")
-        remaining = deadline_monotonic - time.monotonic()
-        if remaining <= 0:
-            raise SmokeCredentialError("credential_timeout")
-        try:
-            returncode = process.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            raise SmokeCredentialError("credential_timeout") from None
-    except Exception:
-        process.kill()
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            pass
-        raise
+            for key, _mask in selector.select(min(remaining, 0.1)):
+                while True:
+                    try:
+                        chunk = os.read(key.fd, 4096)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        eof = True
+                        selector.unregister(stdout)
+                        break
+                    output.extend(chunk)
+                    if len(output) > max_stdout_bytes:
+                        raise SmokeCredentialError("credential_oversize")
+            returncode = process.poll()
+        if len(output) > max_stdout_bytes:
+            raise SmokeCredentialError("credential_oversize")
+    except OSError as exc:
+        raise SmokeCredentialError("credential_unavailable") from exc
     finally:
-        selector.close()
-        process.stdout.close()
+        if selector is not None:
+            selector.close()
+        if stdout is not None:
+            stdout.close()
+        if process is not None and process.poll() is None:
+            with suppress(OSError):
+                process.kill()
+        if process is not None:
+            try:
+                process.wait(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     if returncode != 0:
         raise SmokeCredentialError("credential_failed")
-    try:
-        token = bytes(output).decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        raise SmokeCredentialError("credential_invalid") from None
+    if not output.endswith(b"\n"):
+        raise SmokeCredentialError("credential_invalid")
+    raw_token = bytes(output[:-1])
     if (
-        not token
-        or "\x00" in token
-        or any(character in " \t\n\r\v\f" for character in token)
+        not raw_token
+        or b"\x00" in raw_token
+        or any(byte in b" \t\n\r\v\f" for byte in raw_token)
     ):
         raise SmokeCredentialError("credential_invalid")
-    return token
+    try:
+        return raw_token.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise SmokeCredentialError("credential_invalid") from None
 
 
 def _manifest(options: ActualProviderSmokeOptions, run_id: str, revision: str) -> ObjectiveRunManifest:
@@ -461,10 +501,16 @@ def _usage_record(result: PiSdkRunResult, audit: ToolExecutionAudit) -> UsageRec
     counts = dict(result.usage_field_counts)
     turns = result.provider_turn_count
     usage = result.usage or {}
+    integral_fields = set(result.usage_integral_fields)
 
     def integral(name: str) -> int | None:
         value = usage.get(name)
-        if counts.get(name, 0) != turns or turns == 0 or type(value) is not int:
+        if (
+            counts.get(name, 0) != turns
+            or turns == 0
+            or name not in integral_fields
+            or type(value) is not int
+        ):
             return None
         return value if 0 <= value <= _IJSON_MAX else None
 
@@ -475,16 +521,14 @@ def _usage_record(result: PiSdkRunResult, audit: ToolExecutionAudit) -> UsageRec
         cache = cache_read + cache_write
         if cache > _IJSON_MAX:
             cache = None
-    cost_value = None
-    cost = usage.get("cost")
-    if counts.get("cost.total", 0) == turns and turns > 0 and type(cost) is dict:
-        try:
-            total = Decimal(str(cost["total"]))
-            converted = (total * 1_000_000).to_integral_value(rounding=ROUND_CEILING)
-            if total.is_finite() and total >= 0 and converted <= _IJSON_MAX:
-                cost_value = int(converted)
-        except (KeyError, InvalidOperation, TypeError, ValueError):
-            cost_value = None
+    cost_value = result.cost_microusd_lower_bound
+    if (
+        counts.get("cost.total", 0) != turns
+        or turns == 0
+        or cost_value is None
+        or not 0 <= cost_value <= _IJSON_MAX
+    ):
+        cost_value = None
     return UsageRecord(
         provider_input_tokens=integral("input"),
         provider_cache_input_tokens=cache,
@@ -496,6 +540,42 @@ def _usage_record(result: PiSdkRunResult, audit: ToolExecutionAudit) -> UsageRec
         tool_bytes=audit.charged_artifact_bytes + audit.charged_result_bytes,
         observed_max_concurrency=None,
     )
+
+
+def _require_known_usage_within_caps(
+    result: PiSdkRunResult, budgets: RunBudgets,
+) -> None:
+    counts = dict(result.usage_field_counts)
+    usage = result.usage or {}
+    integral_fields = set(result.usage_integral_fields)
+
+    def known(name: str) -> int | None:
+        if counts.get(name, 0) == 0:
+            return None
+        value = usage.get(name)
+        if name not in integral_fields or type(value) is not int or value < 0:
+            raise SmokeRunError("provider_usage_invalid")
+        return value
+
+    input_parts = [
+        value for name in ("input", "cacheRead", "cacheWrite")
+        if (value := known(name)) is not None
+    ]
+    known_input = sum(input_parts)
+    output = known("output")
+    cost = result.cost_microusd_lower_bound
+    if (
+        known_input > _IJSON_MAX
+        or (output is not None and output > _IJSON_MAX)
+        or (cost is not None and cost > _IJSON_MAX)
+    ):
+        raise SmokeRunError("provider_usage_overflow")
+    if (
+        (input_parts and known_input > budgets.max_input_tokens)
+        or (output is not None and output > budgets.max_output_tokens)
+        or (cost is not None and cost > budgets.max_cost_microusd)
+    ):
+        raise SmokeRunError("provider_usage_budget_exceeded")
 
 
 def _require_bridge_success(result: PiSdkRunResult, outcome_fact_id: str) -> None:
@@ -511,7 +591,7 @@ def _require_bridge_success(result: PiSdkRunResult, outcome_fact_id: str) -> Non
         and result.process.returncode == 0
         and result.process.reaped
         and result.process.pipes_drained
-        and result.process.processes_remaining == 0
+        and result.process.processes_remaining is None
         and not result.process.timed_out
         and not result.process.cancelled
         and (result.tool_call_count, result.tool_start_count, result.tool_end_count) == (2, 2, 2)
@@ -548,8 +628,15 @@ def _reconcile(
         or publish.result.artifact is None
         or publish.result.fact is None
         or finish.result.step is None
+        or finish.result.step.step_id != context.step_id
         or finish.call.arguments.outcome_fact_id != publish.result.fact.fact_id
         or finish.result.step.outcome_fact_id != publish.result.fact.fact_id
+        or type(publish.result.artifact.key) is not str
+        or not publish.result.artifact.key
+        or type(publish.result.fact.key) is not str
+        or not publish.result.fact.key
+        or type(finish.result.step.key) is not str
+        or not finish.result.step.key
         or publish.result.artifact.key != publish.result.artifact_key
         or publish.result.fact.key != publish.result.fact_key
         or finish.result.step.key != finish.result.step_key
@@ -673,12 +760,15 @@ def _reconcile(
     return audit, actual, snapshot, linkage, managed
 
 
+def _scan_public_bytes(raw: bytes, forbidden: Sequence[bytes]) -> None:
+    for literal in (*_FORBIDDEN_FIELDS, *forbidden):
+        if literal and literal in raw:
+            raise SmokeRunError("public_leakage_detected")
+
+
 def _public_scan(paths: Sequence[Path], forbidden: Sequence[bytes]) -> None:
     for path in paths:
-        raw = path.read_bytes()
-        for literal in (*_FORBIDDEN_FIELDS, *forbidden):
-            if literal and literal in raw:
-                raise SmokeRunError("public_leakage_detected")
+        _scan_public_bytes(path.read_bytes(), forbidden)
 
 
 def _pins_bytes(run_id: str, manifest: str, trace: str, bundle: str) -> bytes:
@@ -769,6 +859,18 @@ def run_actual_provider_smoke(
         return ActualProviderSmokeOutcome("credential_failed", 65, run_id)
 
     capsule = options.scratch_root / run_id
+    static_forbidden = (
+        bearer.encode(), *_FORBIDDEN_FIELDS, _PROMPT.encode(), _PROMPT_BUNDLE, b"Ug==",
+        _DESCRIPTION.encode(), b"tool_output", b"application/octet-stream",
+        *(str(path).encode() for path in (
+            options.scratch_root, options.run_root, options.result_root, run_dir, capsule,
+        )),
+    )
+    try:
+        _public_scan([run_dir / "manifest.json"], static_forbidden)
+    except Exception:
+        return ActualProviderSmokeOutcome("run_incomplete", 70, run_id)
+
     protocol: CairnClient | None = None
     bridge: PiSdkRunResult | None = None
     original_context_root = os.environ.get("CAIRN_PROJECT_CONTEXT_ROOT")
@@ -786,7 +888,7 @@ def run_actual_provider_smoke(
         db.migrate(db_dir / "rabbit.sqlite")
         headers = {"X-Cairn-Internal-Token": internal_token}
         finish_headers: dict[str, str] = {}
-        with TestClient(app, headers=headers) as server:
+        with closing(TestClient(app, headers=headers)) as server:
             created = server.post(
                 "/projects",
                 headers={"Idempotency-Key": run_id + "-project"},
@@ -821,7 +923,7 @@ def run_actual_provider_smoke(
                 deadline_monotonic=deadline,
                 max_calls=2,
                 max_artifact_bytes=1,
-                max_result_bytes=1,
+                max_result_bytes=0,
                 cancellation=cancellation,
             )
             recovery = ToolRecoveryStore(
@@ -867,6 +969,7 @@ def run_actual_provider_smoke(
                 capture=capture,
                 protocol=protocol,
             )
+            _require_known_usage_within_caps(bridge, options.budgets)
             elapsed_ms = math.ceil((time.monotonic() - run_started) * 1000)
             trace = RedactedObjectiveTrace(
                 schema_version="rabbit-objective-trace/v1",
@@ -879,10 +982,8 @@ def run_actual_provider_smoke(
                 managed_calls=managed,
             )
             forbidden = (
-                bearer.encode(), internal_token.encode(), *_FORBIDDEN_FIELDS,
-                _PROMPT.encode(), _PROMPT_BUNDLE, b"Ug==",
-                str(capsule).encode(), str(db_dir / "rabbit.sqlite").encode(),
-                str(workspace).encode(),
+                *static_forbidden, internal_token.encode(),
+                str(db_dir / "rabbit.sqlite").encode(), str(workspace).encode(),
             )
             trace_digest = write_trace(run_dir, trace, forbidden_literals=forbidden)
             bundle_digest = write_private_evidence(
@@ -908,6 +1009,15 @@ def run_actual_provider_smoke(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SmokeRunError("evaluator_deadline")
+            summary_path = result_dir / "summary.json"
+
+            def write_summary_before_result(evaluation: ObjectiveEvaluationResult) -> None:
+                summary = _summary_bytes(options, run_id, bridge, evaluation)
+                _scan_public_bytes(summary, forbidden)
+                atomic_create_new(
+                    summary_path, summary, mode=0o400, forbidden_literals=forbidden,
+                )
+
             evaluation = run_evaluator_subprocess(
                 run_dir,
                 result_dir / "result.json",
@@ -915,13 +1025,8 @@ def run_actual_provider_smoke(
                 expected_trace_sha256=trace_digest,
                 expected_evidence_bundle_sha256=bundle_digest,
                 timeout_seconds=remaining,
-            )
-            summary_path = result_dir / "summary.json"
-            atomic_create_new(
-                summary_path,
-                _summary_bytes(options, run_id, bridge, evaluation),
-                mode=0o400,
                 forbidden_literals=forbidden,
+                before_publish=write_summary_before_result,
             )
             _public_scan(
                 [
