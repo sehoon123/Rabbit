@@ -139,6 +139,88 @@ def test_reconciliation_attention_state_clears_on_zero_and_project_deletion() ->
         assert loop._log_state == {}
 
 
+def test_count_only_quarantine_blocks_only_affected_project_and_warns(caplog) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.step_recovery = None
+    loop.decision_recovery = None
+    affected = make_project(steps=[make_step()])
+    affected.steps[0].worker = None
+    unaffected = make_project(steps=[make_step()])
+    unaffected.project.id = "proj_002"
+    unaffected.steps[0].worker = None
+    projects = {"proj_001": affected, "proj_002": unaffected}
+    loop.client = type(
+        "Client", (), {
+            "get_project": lambda _self, project_id: projects[project_id],
+            "export_project": lambda _self, _project_id: "graph",
+        },
+    )()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    dispatched: list[str] = []
+    loop._dispatch_execute = lambda project, *_args: dispatched.append(project.project.id) or True
+    payload = _summary(
+        reconciliation_required_count=1,
+        reconciliation_required_step_ids=["s001"],
+    ).model_dump(mode="json")
+    payload.pop("reconciliation_required_step_ids")
+    count_only = ProjectSummary.model_validate(payload)
+    ordinary = _summary(id="proj_002", step_count=1, unclaimed_step_count=1)
+
+    with caplog.at_level(logging.WARNING):
+        loop._update_reconciliation_attention([count_only, ordinary])
+        assert loop._try_dispatch_project(count_only) is False
+        assert loop._try_dispatch_project(ordinary) is True
+
+    assert not count_only.reconciliation_sample_complete
+    assert dispatched == ["proj_002"]
+    assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
+
+
+def test_runtime_event_uncertain_retry_preserves_reconciliation_warning_dedup(caplog) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._log_state = {}
+    project = make_project(steps=[make_step()])
+    record = {"status": "runtime_event_pending"}
+    loop.step_recovery = type(
+        "Store", (), {
+            "for_step": lambda _self, *_args: record,
+            "eligible": staticmethod(lambda _record: True),
+        },
+    )()
+    loop.client = type("Client", (), {"get_project": lambda _self, _id: project})()
+    submitted: list[Future[str]] = []
+
+    class Executor:
+        @staticmethod
+        def submit(*_args):
+            future: Future[str] = Future()
+            submitted.append(future)
+            return future
+
+    loop.executor = Executor()
+    summary = _summary(reconciliation_required_count=1)
+
+    with caplog.at_level(logging.WARNING):
+        loop._update_reconciliation_attention([summary])
+        assert loop._try_dispatch_runtime_event(summary) is True
+        submitted[0].set_result("pending")
+        loop._reap_futures()
+        loop._update_reconciliation_attention([summary])
+        assert loop._try_dispatch_runtime_event(summary) is True
+        loop._update_reconciliation_attention([summary])
+
+    assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
+    assert "project:proj_001:needs_reconciliation" in loop._log_state
+
+
 def test_refresh_runtime_projects_discards_active_and_changed_cleanup_markers() -> None:
     config = make_config()
     loop = DispatcherLoop.__new__(DispatcherLoop)

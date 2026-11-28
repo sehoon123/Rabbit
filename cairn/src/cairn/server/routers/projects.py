@@ -272,12 +272,40 @@ def create_project(
 
 
 @router.get("/projects/{project_id}", response_model=ProjectDetail)
-def get_project(project_id: str):
+def get_project(project_id: str, response: Response):
     with get_conn() as conn:
         expire_workers(conn, project_id)
         expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
-        return build_project_detail(conn, project_id)
+        detail = build_project_detail(conn, project_id)
+        scheduling = conn.execute(f"""
+            SELECT
+                COUNT(*) FILTER (
+                    WHERE concluded_at IS NULL AND worker IS NULL AND abandoned = 0
+                      AND reconciliation_required = 0
+                ) AS unclaimed_step_count,
+                COUNT(*) FILTER (
+                    WHERE reconciliation_required = 1
+                ) AS reconciliation_required_count,
+                (SELECT json_group_array(id) FROM (
+                    SELECT id FROM steps
+                    WHERE project_id = ? AND reconciliation_required = 1
+                    ORDER BY id
+                    LIMIT {PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT}
+                )) AS reconciliation_required_step_ids
+            FROM steps
+            WHERE project_id = ?
+        """, (project_id, project_id)).fetchone()
+        response.headers["X-Rabbit-Scheduling-Unclaimed-Step-Count"] = str(
+            scheduling["unclaimed_step_count"]
+        )
+        response.headers["X-Rabbit-Scheduling-Reconciliation-Required-Count"] = str(
+            scheduling["reconciliation_required_count"]
+        )
+        response.headers["X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids"] = (
+            scheduling["reconciliation_required_step_ids"]
+        )
+        return detail
 
 
 @router.delete("/projects/{project_id}", status_code=204)

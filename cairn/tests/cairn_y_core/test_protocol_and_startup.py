@@ -16,7 +16,8 @@ from cairn.dispatcher.runtime.startup_healthcheck import (    StartupHealthcheck
     format_failure_summary,
 )
 from cairn.server import db
-from cairn.server.models import PlanDeltaRequest, ProjectDetail
+from cairn.server.models import PlanDeltaRequest, ProjectDetail, ProjectSummary
+from conftest import make_project, make_step
 
 
 def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch) -> None:
@@ -64,6 +65,98 @@ def test_client_request_failure_returns_status_zero() -> None:
 
     assert result.status_code == 0
     assert result.text == "offline"
+
+
+def test_count_only_project_summary_is_accepted_as_incomplete_legacy_sample() -> None:
+    payload = {
+        "id": "proj_001", "title": "legacy", "status": "active",
+        "project_epoch": 0, "bootstrap_enabled": True,
+        "created_at": "2026-01-01T00:00:00Z", "decide": None,
+        "fact_count": 1, "intent_count": 1, "working_intent_count": 0,
+        "unclaimed_intent_count": 0, "step_count": 1,
+        "working_step_count": 0, "unclaimed_step_count": 0,
+        "goal_count": 1, "finding_count": 0, "hint_count": 0,
+        "reconciliation_required_count": 1,
+    }
+
+    class Response:
+        @staticmethod
+        def json():
+            return [payload]
+
+        @staticmethod
+        def raise_for_status():
+            return None
+
+    class Session:
+        @staticmethod
+        def get(*_args, **_kwargs):
+            return Response()
+
+    client = CairnClient("http://server")
+    client._local.session = Session()
+    summary = client.list_projects()[0]
+
+    assert summary.reconciliation_required_step_ids == []
+    assert not summary.reconciliation_sample_complete
+    assert "reconciliation_required_step_ids" not in summary.model_fields_set
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [[], ["s002", "s001"], ["s001", "s001"]],
+)
+def test_explicit_invalid_reconciliation_sample_is_rejected(sample: list[str]) -> None:
+    with pytest.raises(ValueError):
+        ProjectSummary.model_validate({
+            "id": "proj_001", "title": "invalid", "status": "active",
+            "project_epoch": 0, "bootstrap_enabled": True,
+            "created_at": "2026-01-01T00:00:00Z", "decide": None,
+            "fact_count": 1, "intent_count": 1, "working_intent_count": 0,
+            "unclaimed_intent_count": 0, "goal_count": 1,
+            "finding_count": 0, "hint_count": 0,
+            "reconciliation_required_count": 2,
+            "reconciliation_required_step_ids": sample,
+        })
+
+
+def test_scheduling_project_client_validates_body_with_same_read_metadata() -> None:
+    step = make_step()
+    step.worker = None
+    detail = make_project(steps=[step])
+    headers = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": "0",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "1",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": '["s001"]',
+    }
+
+    class Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return detail.model_dump(mode="json", by_alias=True)
+
+        @staticmethod
+        def raise_for_status():
+            return None
+
+    class Session:
+        @staticmethod
+        def get(*_args, **_kwargs):
+            response = Response()
+            response.headers = headers
+            return response
+
+    client = CairnClient("http://server")
+    client._local.session = Session()
+    scheduling = client.get_project_for_scheduling("proj_001")
+    assert scheduling.project == detail
+    assert scheduling.reconciliation_required_step_ids == ("s001",)
+
+    headers["X-Rabbit-Scheduling-Unclaimed-Step-Count"] = "1"
+    with pytest.raises(ValueError, match="does not match"):
+        client.get_project_for_scheduling("proj_001")
 
 
 def test_claim_step_retries_transport_once_with_same_key_and_copies_headers() -> None:

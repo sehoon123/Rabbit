@@ -19,9 +19,9 @@ import pytest
 from cairn.dispatcher.config import DispatchConfig
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
-    ApiResult, DecisionClaim, DecisionIdentity, ExecuteIdentity,
+    ApiResult, DecisionClaim, DecisionIdentity, ExecuteIdentity, SchedulingProjectDetail,
     validate_decision_project_response, validate_decision_state_response,
-    validate_plan_commit_response,
+    validate_plan_commit_response, validate_scheduling_project_response,
 )
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
@@ -55,6 +55,13 @@ class InProcessClient:
         response = self.http.get(f"/projects/{project_id}")
         response.raise_for_status()
         return ProjectDetail.model_validate(response.json())
+
+    def get_project_for_scheduling(self, project_id: str) -> SchedulingProjectDetail:
+        response = self.http.get(f"/projects/{project_id}")
+        response.raise_for_status()
+        return validate_scheduling_project_response(
+            response.json(), response.headers, project_id=project_id,
+        )
 
     def get_settings(self) -> Settings:
         response = self.http.get("/settings")

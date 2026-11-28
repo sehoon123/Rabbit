@@ -23,6 +23,7 @@ from cairn.dispatcher.protocol.client import (
     DecisionIdentity,
     ExecuteIdentity,
     ProtocolError,
+    SchedulingProjectDetail,
 )
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
@@ -303,23 +304,51 @@ class DispatcherLoop:
                 if scope not in current_scopes:
                     self._clear_log_state(scope)
         for summary in summaries:
-            scope = f"project:{summary.id}:needs_reconciliation"
-            legitimate_work = summary.status == "active" and (
-                summary.decide is not None
-                or self._decision_trigger(summary) is not None
-                or summary.working_step_count > 0
-                or summary.unclaimed_step_count > 0
+            self._update_project_reconciliation_attention(summary)
+
+    def _update_project_reconciliation_attention(
+        self,
+        summary: ProjectSummary,
+        scheduling: SchedulingProjectDetail | None = None,
+    ) -> None:
+        scope = f"project:{summary.id}:needs_reconciliation"
+        if scheduling is None:
+            status = summary.status
+            decide = summary.decide
+            working_step_count = summary.working_step_count
+            unclaimed_step_count = summary.unclaimed_step_count
+            reconciliation_required_count = summary.reconciliation_required_count
+            sample_complete = summary.reconciliation_sample_complete
+        else:
+            detail = scheduling.project
+            status = detail.project.status
+            decide = detail.project.decide
+            working_step_count = sum(
+                step.to is None
+                and step.concluded_at is None
+                and not step.abandoned
+                and step.worker is not None
+                for step in detail.steps
             )
-            if not summary.reconciliation_required_count or legitimate_work:
-                self._clear_log_state(scope)
-                continue
-            self._log_changed(
-                scope,
-                logging.WARNING,
-                "needs_reconciliation 项目=%s count=%s",
-                summary.id,
-                summary.reconciliation_required_count,
-            )
+            unclaimed_step_count = scheduling.unclaimed_step_count
+            reconciliation_required_count = scheduling.reconciliation_required_count
+            sample_complete = scheduling.reconciliation_sample_complete
+        legitimate_work = status == "active" and (
+            decide is not None
+            or self._decision_trigger(summary) is not None
+            or working_step_count > 0
+            or (sample_complete and unclaimed_step_count > 0)
+        )
+        if not reconciliation_required_count or legitimate_work:
+            self._clear_log_state(scope)
+            return
+        self._log_changed(
+            scope,
+            logging.WARNING,
+            "needs_reconciliation 项目=%s count=%s",
+            summary.id,
+            reconciliation_required_count,
+        )
 
     def _ordered_projects(self, summaries: list[ProjectSummary]) -> list[ProjectSummary]:
         if not summaries:
@@ -424,7 +453,16 @@ class DispatcherLoop:
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
             return False
 
-        project = self.client.get_project(summary.id)
+        scheduling = None
+        if (
+            "reconciliation_required_step_ids" in summary.model_fields_set
+            and hasattr(self.client, "get_project_for_scheduling")
+        ):
+            scheduling = self.client.get_project_for_scheduling(summary.id)
+            project = scheduling.project
+            self._update_project_reconciliation_attention(summary, scheduling)
+        else:
+            project = self.client.get_project(summary.id)
         if project.project.status != "active":
             return False
 
@@ -432,9 +470,15 @@ class DispatcherLoop:
         decision_store = getattr(self, "decision_recovery", None)
         decision_record = decision_store.for_project(project) if decision_store else None
         store = getattr(self, "step_recovery", None)
-        quarantined_step_ids = set(summary.reconciliation_required_step_ids)
+        quarantined_step_ids = set(
+            scheduling.reconciliation_required_step_ids
+            if scheduling is not None
+            else summary.reconciliation_required_step_ids
+        )
         reconciliation_sample_complete = (
-            len(quarantined_step_ids) == summary.reconciliation_required_count
+            scheduling.reconciliation_sample_complete
+            if scheduling is not None
+            else summary.reconciliation_sample_complete
         )
 
         # Existing Execute authority continues before any fresh Decision or
@@ -1313,8 +1357,9 @@ class DispatcherLoop:
 
     def _clear_project_log_state(self, project_id: str) -> None:
         prefix = f"project:{project_id}:"
+        reconciliation_scope = f"{prefix}needs_reconciliation"
         for scope in list(self._log_state):
-            if scope.startswith(prefix):
+            if scope.startswith(prefix) and scope != reconciliation_scope:
                 self._log_state.pop(scope, None)
 
     def _validate_server_settings(self) -> None:

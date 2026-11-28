@@ -184,6 +184,8 @@ class ProjectSummary(ProjectMeta):
 
     @model_validator(mode="after")
     def validate_reconciliation_required_summary(self) -> "ProjectSummary":
+        if "reconciliation_required_step_ids" not in self.model_fields_set:
+            return self
         expected = min(
             self.reconciliation_required_count,
             PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
@@ -191,6 +193,19 @@ class ProjectSummary(ProjectMeta):
         if len(self.reconciliation_required_step_ids) != expected:
             raise ValueError("reconciliation-required Step ID sample must match its count")
         return self
+
+    @property
+    def reconciliation_sample_complete(self) -> bool:
+        return self.reconciliation_required_count == 0 or (
+            "reconciliation_required_step_ids" in self.model_fields_set
+            and len(self.reconciliation_required_step_ids)
+            == min(
+                self.reconciliation_required_count,
+                PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
+            )
+            and self.reconciliation_required_count
+            <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+        )
 
 
 class ProjectDetail(BaseModel):

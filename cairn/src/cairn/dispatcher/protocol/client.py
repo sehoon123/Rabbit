@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
@@ -29,6 +30,7 @@ from cairn.server.models import (
     ProjectDetail,
     ProjectMeta,
     ProjectSummary,
+    PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
     PublishFactRequest,
     RegisterArtifactRequest,
     RuntimeLifecycleEventRequest,
@@ -404,6 +406,91 @@ def validate_publish_fact_response(
     return fact
 
 
+@dataclass(frozen=True, slots=True)
+class SchedulingProjectDetail:
+    project: ProjectDetail
+    unclaimed_step_count: int
+    reconciliation_required_count: int
+    reconciliation_required_step_ids: tuple[str, ...]
+
+    @property
+    def reconciliation_sample_complete(self) -> bool:
+        return self.reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+
+
+def validate_scheduling_project_response(
+    data: Any,
+    headers: Mapping[str, str],
+    *,
+    project_id: str,
+) -> SchedulingProjectDetail:
+    values = CaseInsensitiveDict(headers)
+    try:
+        unclaimed_step_count = _parse_canonical_integer(
+            values["X-Rabbit-Scheduling-Unclaimed-Step-Count"]
+        )
+        reconciliation_required_count = _parse_canonical_integer(
+            values["X-Rabbit-Scheduling-Reconciliation-Required-Count"]
+        )
+        raw_step_ids = values[
+            "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids"
+        ]
+        reconciliation_required_step_ids = json.loads(raw_step_ids)
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("scheduling metadata is malformed") from exc
+    expected_sample_size = min(
+        reconciliation_required_count,
+        PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
+    )
+    if (
+        unclaimed_step_count < 0
+        or reconciliation_required_count < 0
+        or unclaimed_step_count > _IJSON_MAX_INTEGER
+        or reconciliation_required_count > _IJSON_MAX_INTEGER
+        or not isinstance(reconciliation_required_step_ids, list)
+        or any(not isinstance(step_id, str) for step_id in reconciliation_required_step_ids)
+        or len(reconciliation_required_step_ids) != expected_sample_size
+        or reconciliation_required_step_ids != sorted(reconciliation_required_step_ids)
+        or len(reconciliation_required_step_ids) != len(set(reconciliation_required_step_ids))
+        or any(not step_id or len(step_id) > 256 for step_id in reconciliation_required_step_ids)
+        or raw_step_ids != json.dumps(
+            reconciliation_required_step_ids, separators=(",", ":"), ensure_ascii=True,
+        )
+    ):
+        raise ValueError("scheduling metadata is malformed")
+
+    project = ProjectDetail.model_validate(data, strict=True)
+    step_by_id = {step.id: step for step in project.steps}
+    if project.project.id != project_id or any(
+        step_id not in step_by_id for step_id in reconciliation_required_step_ids
+    ):
+        raise ValueError("scheduling metadata does not match ProjectDetail")
+    candidate_ids = {
+        step.id for step in project.steps
+        if step.to is None
+        and step.worker is None
+        and step.concluded_at is None
+        and not step.abandoned
+    }
+    sampled_ids = set(reconciliation_required_step_ids)
+    if not sampled_ids <= candidate_ids | {
+        step.id for step in project.steps if step.abandoned
+    }:
+        raise ValueError("scheduling metadata does not match ProjectDetail")
+    visible_unclaimed = candidate_ids - sampled_ids
+    if (
+        reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+        and unclaimed_step_count != len(visible_unclaimed)
+    ) or unclaimed_step_count > len(visible_unclaimed):
+        raise ValueError("scheduling metadata does not match ProjectDetail")
+    return SchedulingProjectDetail(
+        project=project,
+        unclaimed_step_count=unclaimed_step_count,
+        reconciliation_required_count=reconciliation_required_count,
+        reconciliation_required_step_ids=tuple(reconciliation_required_step_ids),
+    )
+
+
 def validate_finish_step_response(
     data: Any,
     *,
@@ -504,6 +591,13 @@ class CairnClient:
         response = self._session().get(self._url(f"/projects/{project_id}"), timeout=self._timeout)
         response.raise_for_status()
         return ProjectDetail.model_validate(response.json())
+
+    def get_project_for_scheduling(self, project_id: str) -> SchedulingProjectDetail:
+        response = self._session().get(self._url(f"/projects/{project_id}"), timeout=self._timeout)
+        response.raise_for_status()
+        return validate_scheduling_project_response(
+            response.json(), response.headers, project_id=project_id,
+        )
 
     def get_settings(self) -> Settings:
         response = self._session().get(self._url("/settings"), timeout=self._timeout)

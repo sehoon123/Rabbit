@@ -10,7 +10,11 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 import pytest
 
-from cairn.dispatcher.protocol.client import ApiResult
+from cairn.dispatcher.protocol.client import (
+    ApiResult,
+    SchedulingProjectDetail,
+    validate_scheduling_project_response,
+)
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.server import automation, db
 from cairn.server.app import app
@@ -109,6 +113,13 @@ class _SchedulerHttpClient:
         assert response.status_code == 200, response.text
         return ProjectDetail.model_validate(response.json())
 
+    def get_project_for_scheduling(self, project_id: str) -> SchedulingProjectDetail:
+        response = self.http.get(f"/projects/{project_id}")
+        assert response.status_code == 200, response.text
+        return validate_scheduling_project_response(
+            response.json(), response.headers, project_id=project_id,
+        )
+
     def export_project(self, project_id: str) -> str:
         response = self.http.get(f"/projects/{project_id}/export?format=yaml")
         assert response.status_code == 200, response.text
@@ -140,7 +151,10 @@ class _CaptureExecutor:
         return Future()
 
 
-def _scheduler_poll(http: TestClient) -> tuple[DispatcherLoop, _SchedulerHttpClient, _CaptureExecutor]:
+def _scheduler_poll(
+    http: TestClient,
+    summaries: list[ProjectSummary] | None = None,
+) -> tuple[DispatcherLoop, _SchedulerHttpClient, _CaptureExecutor]:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
     scheduler_client = _SchedulerHttpClient(http)
@@ -162,7 +176,7 @@ def _scheduler_poll(http: TestClient) -> tuple[DispatcherLoop, _SchedulerHttpCli
     loop._cleanup_pending = set()
     loop._inactive_cleanup_done = {}
     loop.project_cursor = 0
-    summaries = scheduler_client.list_projects()
+    summaries = summaries if summaries is not None else scheduler_client.list_projects()
     loop._refresh_runtime_projects(summaries)
     loop._dispatch_available(summaries)
     return loop, scheduler_client, executor
@@ -1387,7 +1401,7 @@ def _quarantine_execute_step(
             json={"worker": "executor"},
         )
         assert response.status_code == 200, response.text
-    else:
+    elif terminal == "expiry":
         with db.get_conn() as conn:
             conn.execute(
                 "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
@@ -1444,6 +1458,82 @@ def test_execute_release_or_expiry_scheduler_poll_only_warns_for_reconciliation(
         assert conn.execute(
             "SELECT COUNT(*) FROM facts WHERE project_id = ?", (project_id,),
         ).fetchone()[0] == fact_count
+
+
+def test_detail_materialized_expiry_blocks_claim_and_warns_in_same_poll(
+    client: TestClient, caplog,
+) -> None:
+    project_id, step = _quarantine_execute_step(
+        client, "active", title="detail-expiry-reconciliation",
+    )
+    scheduler_client = _SchedulerHttpClient(client)
+    summaries = scheduler_client.list_projects()
+    listed = next(summary for summary in summaries if summary.id == project_id)
+    assert listed.working_step_count == 1
+    assert listed.reconciliation_required_count == 0
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+            "WHERE project_id = ? AND step_id = ? AND kind = 'execute'",
+            (project_id, step["id"]),
+        )
+
+    with caplog.at_level(logging.WARNING):
+        loop, polled_client, executor = _scheduler_poll(client, summaries)
+
+    assert polled_client.claimed_step_ids == []
+    assert executor.calls == []
+    assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
+    assert f"project:{project_id}:needs_reconciliation" in loop._log_state
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT worker, reconciliation_required FROM steps "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, step["id"]),
+        ).fetchone()
+    assert tuple(row) == (None, 1)
+
+
+def test_truncated_quarantine_sample_blocks_legitimate_step_and_warns(
+    client: TestClient, caplog,
+) -> None:
+    project_id, _first = _quarantine_execute_step(
+        client, "release", title="truncated-reconciliation",
+    )
+    for index in range(64):
+        response = client.post(
+            f"/projects/{project_id}/steps",
+            json={
+                "from": ["origin"],
+                "description": f"quarantined effect {index}",
+                "creator": "operator",
+            },
+        )
+        assert response.status_code == 201, response.text
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET reconciliation_required = 1 WHERE project_id = ?",
+            (project_id,),
+        )
+    legitimate = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "safe work", "creator": "operator"},
+    )
+    assert legitimate.status_code == 201, legitimate.text
+
+    with caplog.at_level(logging.WARNING):
+        loop, scheduler_client, executor = _scheduler_poll(client)
+
+    summary = next(item for item in scheduler_client.list_projects() if item.id == project_id)
+    assert summary.reconciliation_required_count == 65
+    assert summary.reconciliation_required_step_ids == [
+        f"s{index:03d}" for index in range(1, 65)
+    ]
+    assert summary.unclaimed_step_count == 1
+    assert scheduler_client.claimed_step_ids == []
+    assert executor.calls == []
+    assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
+    assert f"project:{project_id}:needs_reconciliation" in loop._log_state
 
 
 def test_scheduler_dispatches_legitimate_step_beside_quarantined_step(client: TestClient) -> None:
