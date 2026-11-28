@@ -16,6 +16,7 @@ import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Callable, Sequence
 
 from cairn.dispatcher.config import WorkerConfig
@@ -49,6 +50,8 @@ _REAP_GRACE_SECONDS = 2.0
 _POST_TERMINAL_DRAIN_SECONDS = 0.5
 _MAX_JSON_DEPTH = 64
 _MAX_JSON_INTEGER_DIGITS = 19
+_IJSON_MAX = 2**53 - 1
+_REQUIRED_USAGE_FIELDS = frozenset({"input", "output", "cacheRead", "cacheWrite", "cost.total"})
 _ENV_ALLOWLIST = frozenset(
     {
         "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TZ",
@@ -120,6 +123,16 @@ class PiSdkRunResult:
     terminal_validated: bool = False
     protocol_eof_clean: bool = False
     host_error_code: str | None = None
+    provider_turn_count: int = 0
+    usage_bearing_turn_count: int = 0
+    usage_field_counts: tuple[tuple[str, int], ...] = ()
+    agent_end_count: int = 0
+    retry_count: int = 0
+    tool_call_count: int = 0
+    tool_start_count: int = 0
+    tool_end_count: int = 0
+    emitted_usage_complete: bool = False
+    usage_all_attempts_observed: bool = False
 
     @property
     def runtime_terminal_payload(self) -> dict[str, object | None]:
@@ -960,15 +973,64 @@ def _validate_usage(value: object) -> None:
         raise PiSdkBridgeError("invalid_usage")
     for key, item in value.items():
         if key == "cost":
-            if type(item) is not dict or not set(item) <= {
+            if type(item) is not dict or not item or not set(item) <= {
                 "input", "output", "cacheRead", "cacheWrite", "total"
             }:
                 raise PiSdkBridgeError("invalid_usage")
             values = item.values()
         else:
             values = (item,)
-        if any(type(number) not in {int, float} or not math.isfinite(number) for number in values):
+        if any(
+            type(number) not in {int, float}
+            or not math.isfinite(number)
+            or number < 0
+            or number > _IJSON_MAX
+            for number in values
+        ):
             raise PiSdkBridgeError("invalid_usage")
+
+
+def _accumulate_usage(
+    totals: dict[str, Decimal],
+    integral: dict[str, bool],
+    counts: dict[str, int],
+    usage: dict[str, object],
+) -> None:
+    flattened = {
+        key: value for key, value in usage.items() if key != "cost"
+    }
+    cost = usage.get("cost")
+    if type(cost) is dict:
+        flattened.update({f"cost.{key}": value for key, value in cost.items()})
+    for key, value in flattened.items():
+        try:
+            number = Decimal(str(value))
+        except (InvalidOperation, ValueError):
+            raise PiSdkBridgeError("invalid_usage") from None
+        total = totals.get(key, Decimal(0)) + number
+        if not total.is_finite() or total < 0 or total > _IJSON_MAX:
+            raise PiSdkBridgeError("invalid_usage")
+        totals[key] = total
+        integral[key] = integral.get(key, True) and type(value) is int
+        counts[key] = counts.get(key, 0) + 1
+
+
+def _materialize_usage(
+    totals: dict[str, Decimal], integral: dict[str, bool],
+) -> dict[str, object] | None:
+    if not totals:
+        return None
+    result: dict[str, object] = {}
+    cost: dict[str, object] = {}
+    for key, total in totals.items():
+        value: object = int(total) if integral[key] else float(total)
+        if key.startswith("cost."):
+            cost[key.removeprefix("cost.")] = value
+        else:
+            result[key] = value
+    if cost:
+        result["cost"] = cost
+    return result
 
 
 def _terminal(value: object) -> tuple[str, int]:
@@ -1044,7 +1106,16 @@ def run_pi_sdk_execute(
     aborted = False
     domain_finished = False
     outcome_fact_id: str | None = None
-    usage: dict[str, object] | None = None
+    usage_totals: dict[str, Decimal] = {}
+    usage_integral: dict[str, bool] = {}
+    usage_field_counts: dict[str, int] = {}
+    provider_turn_count = 0
+    usage_bearing_turn_count = 0
+    agent_end_count = 0
+    retry_count = 0
+    tool_call_count = 0
+    tool_start_count = 0
+    tool_end_count = 0
     protocol_error: PiSdkBridgeError | None = None
     timed_out = False
     cancel_sent = False
@@ -1171,6 +1242,7 @@ def run_pi_sdk_execute(
                 call = decode_tool_call(
                     dispatcher.context.identity.execution_id, name, pi_id, arguments
                 )
+                tool_call_count += 1
                 if cancellation.is_cancelled or lease_failed() or domain_finished:
                     raise PiSdkBridgeError("tool_authority_stopped")
                 result = dispatcher.invoke(call)
@@ -1203,17 +1275,27 @@ def run_pi_sdk_execute(
                     if pi_id in active_tool_events:
                         raise PiSdkBridgeError("duplicate_tool_event_start")
                     active_tool_events[pi_id] = (frame["name"], False)
+                    tool_start_count += 1
                 elif event == "tool_execution_end":
                     pi_id = frame["pi_tool_call_id"]
                     if pi_id not in active_tool_events:
                         raise PiSdkBridgeError("tool_event_end_without_start")
                     if active_tool_events.pop(pi_id)[0] != frame["name"]:
                         raise PiSdkBridgeError("tool_event_name_mismatch")
+                    tool_end_count += 1
+                elif event == "agent_end":
+                    agent_end_count += 1
+                    retry_count += int(bool(frame["will_retry"]))
                 if event == "agent_settled":
                     agent_settled = True
                     aborted = bool(frame["aborted"])
-                if event_usage is not None:
-                    usage = dict(event_usage)
+                if event == "provider_turn":
+                    provider_turn_count += 1
+                    if event_usage is not None:
+                        usage_bearing_turn_count += 1
+                        _accumulate_usage(
+                            usage_totals, usage_integral, usage_field_counts, event_usage,
+                        )
             elif frame_type == "error":
                 error = _exact(frame, {"v", "type", "code"}, "invalid_error")
                 if (
@@ -1270,6 +1352,7 @@ def run_pi_sdk_execute(
         if lease is not None:
             lease.attach_process(None)
         result = process.finish(timed_out=timed_out)
+    usage = _materialize_usage(usage_totals, usage_integral)
     run_result = PiSdkRunResult(
         agent_settled=agent_settled,
         aborted=aborted,
@@ -1282,6 +1365,20 @@ def run_pi_sdk_execute(
         terminal_validated=terminal_validated,
         protocol_eof_clean=protocol_eof_clean,
         host_error_code=None if protocol_error is None else protocol_error.code,
+        provider_turn_count=provider_turn_count,
+        usage_bearing_turn_count=usage_bearing_turn_count,
+        usage_field_counts=tuple(sorted(usage_field_counts.items())),
+        agent_end_count=agent_end_count,
+        retry_count=retry_count,
+        tool_call_count=tool_call_count,
+        tool_start_count=tool_start_count,
+        tool_end_count=tool_end_count,
+        emitted_usage_complete=(
+            provider_turn_count > 0
+            and all(usage_field_counts.get(field, 0) == provider_turn_count
+                    for field in _REQUIRED_USAGE_FIELDS)
+        ),
+        usage_all_attempts_observed=False,
     )
     if protocol_error is not None and not domain_finished:
         raise PiSdkBridgeError(protocol_error.code, run_result)

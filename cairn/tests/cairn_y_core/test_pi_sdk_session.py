@@ -138,6 +138,9 @@ send({"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":finish_id,"name"
 finished = json.loads(sys.stdin.readline())
 assert finished["status"] == "success" and finished["terminate"] is True
 send({"v":1,"type":"event","event":"tool_execution_end","pi_tool_call_id":finish_id,"name":"finish_step","is_error":False})
+send({"v":1,"type":"event","event":"provider_turn","stop_category":"tool_use","usage":{"input":3,"output":5,"cacheRead":7,"cacheWrite":11,"cost":{"total":0.0000011}}})
+send({"v":1,"type":"event","event":"provider_turn","stop_category":"stop","usage":{"input":13,"output":17,"cacheRead":19,"cacheWrite":23,"cost":{"total":0.0000022}}})
+send({"v":1,"type":"event","event":"agent_end","will_retry":False})
 send({"v":1,"type":"event","event":"agent_settled","aborted":False})
 send({"v":1,"type":"terminal","outcome":"domain_finished","exit_code":0})
 '''
@@ -324,6 +327,17 @@ def test_fake_sidecar_commits_one_fact_finishes_and_next_decision_sees_provenanc
 
     assert result.domain_finished and result.agent_settled and not result.aborted
     assert finished == [result.outcome_fact_id]
+    assert result.usage == {
+        "input": 16, "output": 22, "cacheRead": 26, "cacheWrite": 34,
+        "cost": {"total": pytest.approx(0.0000033)},
+    }
+    assert result.provider_turn_count == result.usage_bearing_turn_count == 2
+    assert dict(result.usage_field_counts) == {
+        "cacheRead": 2, "cacheWrite": 2, "cost.total": 2, "input": 2, "output": 2,
+    }
+    assert result.agent_end_count == 1 and result.retry_count == 0
+    assert (result.tool_call_count, result.tool_start_count, result.tool_end_count) == (2, 2, 2)
+    assert result.emitted_usage_complete and not result.usage_all_attempts_observed
     assert result.process.processes_remaining is None
     assert "sdk-secret-value" not in result.process.stderr
     assert result.process.stderr.startswith("sidecar_stderr_suppressed")
@@ -506,6 +520,72 @@ def test_session_ended_without_finish_is_not_domain_success(tmp_path) -> None:
         ),
     )
     assert result.agent_settled and not result.domain_finished
+
+
+def test_provider_usage_missing_turn_and_retry_remain_incomplete(tmp_path) -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000096",
+        project_epoch=0, generation=1, lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class ContextDispatcher:
+        context = type("Context", (), {"identity": identity})()
+
+        def invoke(self, _call):
+            raise AssertionError("must not invoke")
+
+    body = (
+        'send({"v":1,"type":"event","event":"session_started"})\n'
+        'send({"v":1,"type":"event","event":"provider_turn","stop_category":"tool_use",'
+        '"usage":{"input":1,"output":2,"cacheRead":3,"cost":{"total":0.1}}})\n'
+        'send({"v":1,"type":"event","event":"provider_turn","stop_category":"error"})\n'
+        'send({"v":1,"type":"event","event":"agent_end","will_retry":True})\n'
+        'send({"v":1,"type":"event","event":"agent_end","will_retry":False})\n'
+        'send({"v":1,"type":"event","event":"agent_settled","aborted":False})\n'
+        'send({"v":1,"type":"terminal","outcome":"session_ended","exit_code":0})'
+    )
+    result = run_pi_sdk_execute(
+        worker=_worker(), prompt="prompt", cwd=tmp_path,
+        dispatcher=ContextDispatcher(), cancellation=TaskCancellation(),
+        deadline_monotonic=time.monotonic() + 5,
+        on_domain_finish=lambda _fact: None,
+        adapter_argv=_protocol_only_sidecar(tmp_path / "usage-incomplete.py", body),
+    )
+
+    assert result.usage == {
+        "input": 1, "output": 2, "cacheRead": 3, "cost": {"total": 0.1},
+    }
+    assert result.provider_turn_count == 2 and result.usage_bearing_turn_count == 1
+    assert dict(result.usage_field_counts)["input"] == 1
+    assert "cacheWrite" not in dict(result.usage_field_counts)
+    assert result.agent_end_count == 2 and result.retry_count == 1
+    assert not result.emitted_usage_complete and not result.usage_all_attempts_observed
+
+
+@pytest.mark.parametrize("bad", [-1, 2**53])
+def test_provider_usage_invalid_numbers_are_protocol_failure(tmp_path, bad) -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000095",
+        project_epoch=0, generation=1, lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class ContextDispatcher:
+        context = type("Context", (), {"identity": identity})()
+
+    literal = json.dumps(bad)
+    body = (
+        'send({"v":1,"type":"event","event":"session_started"})\n'
+        f'send({{"v":1,"type":"event","event":"provider_turn","stop_category":"stop",'
+        f'"usage":{{"input":{literal}}}}})'
+    )
+    with pytest.raises(PiSdkBridgeError, match="invalid_usage"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=ContextDispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / f"usage-bad-{bad}.py", body),
+        )
 
 
 def test_eof_oversize_and_cancellation_fail_closed(tmp_path) -> None:

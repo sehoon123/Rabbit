@@ -14,6 +14,8 @@ from cairn.dispatcher.tools.domain import (
     ToolResult,
 )
 from cairn.dispatcher.tools.recovery import (
+    ToolCallAudit,
+    ToolExecutionAudit,
     ToolRecoveryConflict,
     ToolRecoveryError,
     ToolRecoveryLimitExceeded,
@@ -39,7 +41,9 @@ __all__ = [
     "ReadArtifactDraft",
     "StepRef",
     "ToolCall",
+    "ToolCallAudit",
     "ToolDispatcher",
+    "ToolExecutionAudit",
     "ToolRecoveryConflict",
     "ToolRecoveryError",
     "ToolRecoveryLimitExceeded",

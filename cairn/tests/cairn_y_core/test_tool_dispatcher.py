@@ -202,6 +202,66 @@ def dispatcher(
     )
 
 
+def test_recovery_audit_is_exact_read_only_single_execution_snapshot(tmp_path) -> None:
+    path = tmp_path / "audit.db"
+    store = ToolRecoveryStore(path)
+    ctx = context(max_calls=2, max_artifact_bytes=8, max_result_bytes=0)
+    client = FakeClient()
+    client.artifact_results = [ApiResult(201, artifact(b"R"))]
+    tool = dispatcher(client, ctx, store)
+    published = tool.invoke(publish_call("publish", b"R"))
+    assert published.status == "success" and published.fact is not None
+    finished = tool.invoke(ToolCall("finish", "finish_step", FinishStepDraft("f001")))
+    assert finished.status == "success"
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        schema_before = tuple(conn.execute(
+            "SELECT type, name, sql FROM sqlite_schema ORDER BY type, name"
+        ))
+    bytes_before = path.read_bytes()
+
+    audit = store.audit_execution(ctx)
+
+    assert audit.max_calls == 2
+    assert audit.max_artifact_bytes == 8 and audit.max_result_bytes == 0
+    assert (audit.charged_calls, audit.charged_artifact_bytes, audit.charged_result_bytes) == (2, 1, 0)
+    by_name = {call.tool_name: call for call in audit.calls}
+    assert by_name["publish_observation"].call_hash == store.call_hash("publish")
+    assert by_name["publish_observation"].artifact_bytes == 1
+    assert by_name["publish_observation"].result_bytes is None
+    assert by_name["publish_observation"].stages == (
+        ("artifact", "confirmed"), ("fact", "confirmed"),
+    )
+    assert by_name["finish_step"].call_hash == store.call_hash("finish")
+    assert by_name["finish_step"].artifact_bytes is None
+    assert by_name["finish_step"].result_bytes is None
+    assert by_name["finish_step"].stages == (("finish", "confirmed"),)
+    assert path.read_bytes() == bytes_before
+    with sqlite3.connect(path) as conn:
+        assert tuple(conn.execute(
+            "SELECT type, name, sql FROM sqlite_schema ORDER BY type, name"
+        )) == schema_before
+    with pytest.raises((AttributeError, TypeError)):
+        audit.charged_calls = 3  # type: ignore[misc]
+
+
+def test_recovery_audit_unknown_mismatch_and_corruption_fail_closed(tmp_path) -> None:
+    path = tmp_path / "audit-fail.db"
+    store = ToolRecoveryStore(path)
+    ctx = context()
+    with pytest.raises(ToolRecoveryUnavailable):
+        store.audit_execution(ctx)
+    store.open_execution(ctx)
+    with pytest.raises(ToolRecoveryConflict):
+        store.audit_execution(context(max_calls=9))
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE tool_executions SET charged_calls = 1")
+    before = path.read_bytes()
+    with pytest.raises(ToolRecoveryUnavailable):
+        store.audit_execution(ctx)
+    assert path.read_bytes() == before
+
+
 def test_registry_is_deterministic_transport_neutral_and_changes_with_spec() -> None:
     assert [spec.name for spec in DEFAULT_TOOL_REGISTRY.specs] == [
         "finish_step", "publish_observation", "read_artifact",

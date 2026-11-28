@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 import time
+from urllib.parse import quote
 
 from cairn.dispatcher.tools.domain import ExecutionToolContext
 
@@ -32,6 +33,26 @@ class CallReservation:
     replay: bool
     artifact_bytes: int | None
     result_bytes: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCallAudit:
+    call_hash: str
+    tool_name: str
+    artifact_bytes: int | None
+    result_bytes: int | None
+    stages: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolExecutionAudit:
+    max_calls: int
+    max_artifact_bytes: int
+    max_result_bytes: int
+    charged_calls: int
+    charged_artifact_bytes: int
+    charged_result_bytes: int
+    calls: tuple[ToolCallAudit, ...]
 
 
 class ToolRecoveryStore:
@@ -170,6 +191,51 @@ class ToolRecoveryStore:
         if computed is None or tuple(row[5:]) != tuple(computed):
             raise ToolRecoveryUnavailable("tool recovery usage is inconsistent")
         return tuple(int(value) for value in row[2:])  # type: ignore[return-value]
+
+    def audit_execution(self, context: ExecutionToolContext) -> ToolExecutionAudit:
+        """Read one validated execution snapshot without write or replay authority."""
+        uri = f"file:{quote(self._path, safe='/')}?mode=ro"
+        timeout = self._timeout_seconds
+        if self._deadline_monotonic is not None:
+            timeout = min(timeout, max(0.0, self._deadline_monotonic - time.monotonic()))
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("BEGIN DEFERRED")
+            limits = self._validated_execution(conn, context)
+            execution_hash = self._execution_hash(context)
+            rows = conn.execute(
+                "SELECT call_hash, tool_name, artifact_bytes, result_bytes "
+                "FROM tool_calls WHERE execution_hash = ? ORDER BY call_hash",
+                (execution_hash,),
+            ).fetchall()
+            calls = tuple(
+                ToolCallAudit(
+                    call_hash=str(call_hash),
+                    tool_name=str(tool_name),
+                    artifact_bytes=None if artifact_bytes is None else int(artifact_bytes),
+                    result_bytes=None if result_bytes is None else int(result_bytes),
+                    stages=tuple(
+                        (str(stage), str(state))
+                        for stage, state in conn.execute(
+                            "SELECT stage, state FROM tool_stages "
+                            "WHERE execution_hash = ? AND call_hash = ? ORDER BY stage",
+                            (execution_hash, call_hash),
+                        ).fetchall()
+                    ),
+                )
+                for call_hash, tool_name, artifact_bytes, result_bytes in rows
+            )
+            conn.commit()
+            return ToolExecutionAudit(*limits, calls)
+        except (ToolRecoveryConflict, ToolRecoveryUnavailable):
+            raise
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            raise ToolRecoveryUnavailable("tool recovery audit is unavailable") from exc
+        finally:
+            if conn is not None:
+                conn.close()
 
     def open_execution(self, context: ExecutionToolContext) -> None:
         execution_hash = self._execution_hash(context)
