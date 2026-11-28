@@ -168,7 +168,10 @@ class ToolRecoveryStore:
         execution_hash = self._execution_hash(context)
         row = conn.execute(
             "SELECT scope_hash, deadline_monotonic, max_calls, max_artifact_bytes, "
-            "max_result_bytes, charged_calls, charged_artifact_bytes, charged_result_bytes "
+            "max_result_bytes, charged_calls, charged_artifact_bytes, charged_result_bytes, "
+            "typeof(max_calls), typeof(max_artifact_bytes), typeof(max_result_bytes), "
+            "typeof(charged_calls), typeof(charged_artifact_bytes), "
+            "typeof(charged_result_bytes) "
             "FROM tool_executions WHERE execution_hash = ?",
             (execution_hash,),
         ).fetchone()
@@ -181,6 +184,8 @@ class ToolRecoveryStore:
         )
         if row is None:
             raise ToolRecoveryUnavailable("execution recovery state is missing")
+        if tuple(row[8:]) != ("integer",) * 6:
+            raise ToolRecoveryUnavailable("tool recovery numeric storage is inconsistent")
         if tuple(row[:5]) != expected:
             raise ToolRecoveryConflict("execution recovery scope or configured limits do not match")
         computed = conn.execute(
@@ -188,9 +193,9 @@ class ToolRecoveryStore:
             "COALESCE(SUM(result_bytes), 0) FROM tool_calls WHERE execution_hash = ?",
             (execution_hash,),
         ).fetchone()
-        if computed is None or tuple(row[5:]) != tuple(computed):
+        if computed is None or tuple(row[5:8]) != tuple(computed):
             raise ToolRecoveryUnavailable("tool recovery usage is inconsistent")
-        return tuple(int(value) for value in row[2:])  # type: ignore[return-value]
+        return tuple(int(value) for value in row[2:8])  # type: ignore[return-value]
 
     def audit_execution(self, context: ExecutionToolContext) -> ToolExecutionAudit:
         """Read one validated execution snapshot without write or replay authority."""
@@ -206,10 +211,27 @@ class ToolRecoveryStore:
             limits = self._validated_execution(conn, context)
             execution_hash = self._execution_hash(context)
             rows = conn.execute(
-                "SELECT call_hash, tool_name, artifact_bytes, result_bytes "
+                "SELECT call_hash, tool_name, artifact_bytes, result_bytes, "
+                "typeof(artifact_bytes), typeof(result_bytes) "
                 "FROM tool_calls WHERE execution_hash = ? ORDER BY call_hash",
                 (execution_hash,),
             ).fetchall()
+            if any(
+                (artifact_bytes is not None and artifact_type != "integer")
+                or (result_bytes is not None and result_type != "integer")
+                for _call_hash, _tool_name, artifact_bytes, result_bytes,
+                artifact_type, result_type in rows
+            ):
+                raise ToolRecoveryUnavailable("tool recovery numeric storage is inconsistent")
+            orphan = conn.execute(
+                "SELECT 1 FROM tool_stages AS stages "
+                "LEFT JOIN tool_calls AS calls ON calls.execution_hash = stages.execution_hash "
+                "AND calls.call_hash = stages.call_hash "
+                "WHERE stages.execution_hash = ? AND calls.call_hash IS NULL LIMIT 1",
+                (execution_hash,),
+            ).fetchone()
+            if orphan is not None:
+                raise ToolRecoveryUnavailable("tool recovery stage is orphaned")
             calls = tuple(
                 ToolCallAudit(
                     call_hash=str(call_hash),
@@ -225,7 +247,7 @@ class ToolRecoveryStore:
                         ).fetchall()
                     ),
                 )
-                for call_hash, tool_name, artifact_bytes, result_bytes in rows
+                for call_hash, tool_name, artifact_bytes, result_bytes, _artifact_type, _result_type in rows
             )
             if any(value < 0 for value in limits) or any(
                 len(call.call_hash) != 64

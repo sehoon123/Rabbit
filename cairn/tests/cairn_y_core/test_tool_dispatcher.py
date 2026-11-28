@@ -262,6 +262,52 @@ def test_recovery_audit_unknown_mismatch_and_corruption_fail_closed(tmp_path) ->
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("column", [
+    "max_calls", "max_artifact_bytes", "max_result_bytes", "charged_calls",
+    "charged_artifact_bytes", "charged_result_bytes",
+])
+def test_recovery_audit_rejects_real_execution_numeric_storage(
+    tmp_path, column: str,
+) -> None:
+    path = tmp_path / f"real-{column}.db"
+    store = ToolRecoveryStore(path)
+    ctx = context()
+    store.open_execution(ctx)
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"UPDATE tool_executions SET {column} = 1.5")
+    with pytest.raises(ToolRecoveryUnavailable):
+        store.audit_execution(ctx)
+
+
+def test_recovery_audit_rejects_real_call_charges_and_orphan_stage(tmp_path) -> None:
+    path = tmp_path / "real-call.db"
+    store = ToolRecoveryStore(path)
+    ctx = context(max_calls=2)
+    client = FakeClient()
+    client.artifact_results = [ApiResult(201, artifact(b"R"))]
+    tool = dispatcher(client, ctx, store)
+    assert tool.invoke(publish_call("publish", b"R")).status == "success"
+    assert tool.invoke(
+        ToolCall("finish", "finish_step", FinishStepDraft("f001"))
+    ).status == "success"
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE tool_calls SET artifact_bytes = 0.5")
+    with pytest.raises(ToolRecoveryUnavailable):
+        store.audit_execution(ctx)
+
+    orphan_path = tmp_path / "orphan.db"
+    orphan_store = ToolRecoveryStore(orphan_path)
+    orphan_store.open_execution(ctx)
+    with sqlite3.connect(orphan_path) as conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            "INSERT INTO tool_stages VALUES (?, ?, 'finish', 'confirmed')",
+            (orphan_store._execution_hash(ctx), "f" * 64),
+        )
+    with pytest.raises(ToolRecoveryUnavailable):
+        orphan_store.audit_execution(ctx)
+
+
 def test_registry_is_deterministic_transport_neutral_and_changes_with_spec() -> None:
     assert [spec.name for spec in DEFAULT_TOOL_REGISTRY.specs] == [
         "finish_step", "publish_observation", "read_artifact",
