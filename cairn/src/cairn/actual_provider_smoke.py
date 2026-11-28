@@ -38,7 +38,6 @@ from cairn.dispatcher.protocol.client import (
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.sessions.pi_sdk import PiSdkRunResult, run_pi_sdk_execute
 from cairn.dispatcher.tools import (
-    ArtifactDraft,
     ExecutionToolContext,
     FinishStepDraft,
     ObservationDraft,
@@ -58,7 +57,6 @@ from cairn.objective_evaluator import (
     RunBudgets,
     UsageRecord,
     atomic_create_new,
-    canonical_bytes,
     derive_source_state,
     run_evaluator_subprocess,
     session_bundle_sha256,
@@ -71,8 +69,10 @@ from cairn.server.app import app
 from cairn.server.models import ProjectDetail
 
 _EXPECTED = b"R"
+_DESCRIPTION = "one-byte structural evidence"
 _PROMPT = (
-    "Publish exactly one observation containing the single byte base64 Ug== with kind "
+    "Publish exactly one observation described as 'one-byte structural evidence' containing "
+    "the single byte base64 Ug== with kind "
     "tool_output, media type application/octet-stream, and redaction none. Then call "
     "finish_step exactly once with the returned Fact ID. Do not read an Artifact. "
     "Assistant prose has no authority."
@@ -230,7 +230,8 @@ def _preflight(
     ):
         raise SmokePreflightError("invalid_budget")
     source = options.source_root.resolve(strict=True)
-    if source != options.source_root or not source.is_dir():
+    implementation_root = Path(__file__).resolve().parents[3]
+    if source != options.source_root or source != implementation_root or not source.is_dir():
         raise SmokePreflightError("invalid_source")
     revision, clean = derive_source_state(source)
     if not clean:
@@ -535,7 +536,14 @@ def _reconcile(
     publish, finish = records
     if (
         not isinstance(publish.call.arguments, ObservationDraft)
+        or publish.call.arguments.description != _DESCRIPTION
+        or publish.call.arguments.kind != "observation"
+        or publish.call.arguments.source_fact_ids != ()
         or publish.call.arguments.artifact.content != _EXPECTED
+        or publish.call.arguments.artifact.kind != "tool_output"
+        or publish.call.arguments.artifact.media_type != "application/octet-stream"
+        or publish.call.arguments.artifact.redaction != "none"
+        or publish.call.arguments.artifact.provenance is not None
         or not isinstance(finish.call.arguments, FinishStepDraft)
         or publish.result.artifact is None
         or publish.result.fact is None
@@ -590,6 +598,9 @@ def _reconcile(
     if (
         len(facts) != 1
         or len(steps) != 1
+        or facts[0].description != _DESCRIPTION
+        or facts[0].kind != "observation"
+        or facts[0].source_fact_ids != []
         or facts[0].artifact_ids != [publish.result.artifact.artifact_id]
         or facts[0].producer_step_id != context.step_id
         or facts[0].producer_execution_id != context.identity.execution_id
@@ -608,7 +619,13 @@ def _reconcile(
         or metadata.byte_length != 1
         or metadata.sha256 != hashlib.sha256(_EXPECTED).hexdigest()
         or metadata.artifact_id != publish.result.artifact.artifact_id
+        or metadata.execution_id != context.identity.execution_id
+        or metadata.kind != "tool_output"
+        or metadata.media_type != "application/octet-stream"
+        or metadata.redaction != "none"
         or publish.result.artifact.byte_length != 1
+        or publish.result.artifact.kind != metadata.kind
+        or publish.result.artifact.media_type != metadata.media_type
         or publish.result.artifact.sha256 != metadata.sha256
     ):
         raise SmokeRunError("artifact_mismatch")
