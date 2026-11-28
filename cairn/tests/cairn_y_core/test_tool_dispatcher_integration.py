@@ -4,6 +4,7 @@ import time
 
 from fastapi.testclient import TestClient
 import pytest
+import requests
 
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
 from cairn.dispatcher.tools import (
@@ -44,9 +45,9 @@ def _protocol(server: TestClient, monkeypatch) -> CairnClient:
         data = response.json() if response.headers.get("content-type", "").startswith("application/json") else None
         return ApiResult(response.status_code, data, response.text, response.headers)
 
-    class Session:
-        def get(self, url, **_kwargs):
-            response = server.get(url.removeprefix("http://in-process"))
+    class Session(requests.Session):
+        def send(self, request, **_kwargs):
+            response = server.get(request.url.removeprefix("http://in-process"))
             response.iter_content = lambda chunk_size: (
                 response.content[index:index + chunk_size]
                 for index in range(0, len(response.content), chunk_size)

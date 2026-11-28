@@ -130,22 +130,41 @@ class ToolDispatcher:
 
     def invoke(self, call: ToolCall) -> ToolResult:
         if not self._acquire_thread_lock():
-            return self._result(call, "refusal", "execution tool context is no longer active")
+            return self._result(
+                call,
+                "uncertain",
+                "execution stopped before the durable outcome could be checked",
+                **self._keys(call),
+            )
         lock_fd: int | None = None
         try:
-            lock_fd = self._acquire_execution_lock()
-            if lock_fd is None:
-                return self._result(call, "refusal", "execution tool context is no longer active")
-            return self._invoke(call)
-        except Exception:
-            # Client/content/credential exception text is deliberately not surfaced.
-            return self._result(call, "uncertain", "unexpected managed tool failure")
-        finally:
             try:
-                if lock_fd is not None:
+                lock_fd = self._acquire_execution_lock()
+                if lock_fd is None:
+                    return self._result(
+                        call,
+                        "uncertain",
+                        "execution stopped before the durable outcome could be checked",
+                        **self._keys(call),
+                    )
+                result = self._invoke(call)
+            except Exception:
+                # Client/content/credential exception text is deliberately not surfaced.
+                result = self._result(call, "uncertain", "unexpected managed tool failure")
+            if lock_fd is not None:
+                try:
                     self._release_execution_lock(lock_fd)
-            finally:
-                self._lock.release()
+                except Exception:
+                    pass
+                lock_fd = None
+            return result
+        finally:
+            if lock_fd is not None:
+                try:
+                    self._release_execution_lock(lock_fd)
+                except Exception:
+                    pass
+            self._lock.release()
 
     def _acquire_thread_lock(self) -> bool:
         while not self._lock.acquire(blocking=False):
@@ -157,33 +176,38 @@ class ToolDispatcher:
     def _acquire_execution_lock(self) -> int | None:
         path = self._recovery.lock_path(self.context)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-        if os.name == "nt":
-            import msvcrt
+        acquired = False
+        try:
+            if os.name == "nt":
+                import msvcrt
 
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"0")
-            while True:
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    return fd
-                except OSError:
-                    if self._stopped():
-                        os.close(fd)
-                        return None
-                    time.sleep(_LOCK_POLL_SECONDS)
-        else:
-            import fcntl
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"0")
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        acquired = True
+                        return fd
+                    except OSError:
+                        if self._stopped():
+                            return None
+                        time.sleep(_LOCK_POLL_SECONDS)
+            else:
+                import fcntl
 
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return fd
-                except BlockingIOError:
-                    if self._stopped():
-                        os.close(fd)
-                        return None
-                    time.sleep(_LOCK_POLL_SECONDS)
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        return fd
+                    except BlockingIOError:
+                        if self._stopped():
+                            return None
+                        time.sleep(_LOCK_POLL_SECONDS)
+        finally:
+            if not acquired:
+                os.close(fd)
 
     @staticmethod
     def _release_execution_lock(fd: int) -> None:
@@ -203,8 +227,6 @@ class ToolDispatcher:
     def _invoke(self, call: ToolCall) -> ToolResult:
         if type(call) is not ToolCall:
             return ToolResult("invalid", "invalid", "refusal", "malformed tool call")
-        if self._stopped():
-            return self._result(call, "refusal", "execution tool context is no longer active")
         if type(call.call_id) is not str or _CALL_ID.fullmatch(call.call_id) is None:
             return self._result(call, "refusal", "call_id is invalid")
         if type(call.name) is not str or call.name not in _SUPPORTED_NAMES:
@@ -215,6 +237,11 @@ class ToolDispatcher:
         try:
             arguments = spec.validate(call.arguments)
             artifact_bytes = self._cheap_artifact_length(arguments)
+            if self._stopped():
+                fingerprint = hashlib.sha256(
+                    self._canonical_input(call.name, arguments)
+                ).hexdigest()
+                return self._stopped_replay(call, fingerprint)
             self._recovery.preflight_call(self.context, call.call_id, artifact_bytes)
             canonical = self._canonical_input(call.name, arguments)
             fingerprint = hashlib.sha256(canonical).hexdigest()
@@ -538,7 +565,10 @@ class ToolDispatcher:
                 draft.artifact_id,
                 timeout=timeout,
                 allow_redirects=False,
+                send_guard=lambda: self._before_read("read_artifact"),
             )
+        except _SendStopped:
+            return self._result(call, "refusal", "execution tool context is no longer active")
         except ProtocolError as exc:
             return self._read_failure(call, exc, "Artifact metadata read")
         except Exception:
@@ -576,8 +606,21 @@ class ToolDispatcher:
                 expected_metadata=metadata,
                 timeout=timeout,
                 active=lambda: not self._stopped(),
+                send_guard=lambda: self._before_read("read_artifact"),
+            )
+        except _SendStopped:
+            return self._result(
+                call, "refusal", "Artifact content was withheld because the context stopped",
+                artifact=artifact_ref,
             )
         except ProtocolError as exc:
+            if self._stopped():
+                return self._result(
+                    call,
+                    "refusal",
+                    "Artifact content was withheld because the context stopped",
+                    artifact=artifact_ref,
+                )
             return self._read_failure(call, exc, "Artifact content read", artifact_ref)
         except Exception:
             return self._result(
@@ -722,6 +765,12 @@ class ToolDispatcher:
             raise _SendStopped
         return timeout
 
+    def _before_read(self, name: str) -> float:
+        timeout = self._next_timeout(name)
+        if timeout is None:
+            raise _SendStopped
+        return timeout
+
     def _next_timeout(self, name: str) -> float | None:
         if self._stopped():
             return None
@@ -787,6 +836,26 @@ class ToolDispatcher:
         if call.name == "finish_step":
             return {"step_key": self._key(call.call_id, "finish")}
         return {}
+
+    def _stopped_replay(self, call: ToolCall, fingerprint: str) -> ToolResult:
+        stages = self._recovery.recover_call(
+            self.context, call.call_id, call.name, fingerprint,
+        )
+        if stages is not None and any(
+            state in {"possibly_sent", "confirmed"} for state in stages.values()
+        ):
+            return self._result(
+                call,
+                "uncertain",
+                "prior managed write outcome is uncertain after the context stopped",
+                **self._keys(call),
+            )
+        return self._result(
+            call,
+            "refusal",
+            "execution tool context is no longer active",
+            **self._keys(call),
+        )
 
     def _bound_conflict(self, call: ToolCall) -> ToolResult:
         return self._result(

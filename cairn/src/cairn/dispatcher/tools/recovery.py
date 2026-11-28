@@ -287,6 +287,47 @@ class ToolRecoveryStore:
         except (OSError, sqlite3.Error) as exc:
             raise ToolRecoveryUnavailable("tool recovery store is unavailable") from exc
 
+    def recover_call(
+        self,
+        context: ExecutionToolContext,
+        call_id: str,
+        tool_name: str,
+        input_fingerprint: str,
+    ) -> dict[str, str] | None:
+        """Return exact durable stage state without admitting or charging a call."""
+        execution_hash = self._execution_hash(context)
+        call_hash = self.call_hash(call_id)
+        try:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._validated_execution(conn, context)
+                row = conn.execute(
+                    "SELECT tool_name, input_fingerprint FROM tool_calls "
+                    "WHERE execution_hash = ? AND call_hash = ?",
+                    (execution_hash, call_hash),
+                ).fetchone()
+                if row is None:
+                    conn.commit()
+                    return None
+                if tuple(row) != (tool_name, input_fingerprint):
+                    raise ToolRecoveryConflict(
+                        "call_id was already bound to different tool input"
+                    )
+                stages = {
+                    str(stage): str(state)
+                    for stage, state in conn.execute(
+                        "SELECT stage, state FROM tool_stages "
+                        "WHERE execution_hash = ? AND call_hash = ?",
+                        (execution_hash, call_hash),
+                    ).fetchall()
+                }
+                conn.commit()
+                return stages
+        except (ToolRecoveryConflict, ToolRecoveryUnavailable):
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise ToolRecoveryUnavailable("tool recovery store is unavailable") from exc
+
     def reserve_result(
         self,
         context: ExecutionToolContext,

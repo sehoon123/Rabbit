@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import hashlib
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -149,6 +150,7 @@ class FakeClient:
         return self._next(self.finish_results)
 
     def get_artifact_metadata(self, *args, **kwargs):
+        self._before_send(kwargs)
         self.calls.append(("metadata",) + args)
         self.kwargs.append(kwargs)
         if isinstance(self.metadata, BaseException):
@@ -156,6 +158,7 @@ class FakeClient:
         return self.metadata
 
     def get_artifact_content(self, *args, **kwargs):
+        self._before_send(kwargs)
         self.calls.append(("content",) + args)
         self.kwargs.append(kwargs)
         if isinstance(self.content, BaseException):
@@ -686,7 +689,7 @@ def test_process_lock_wait_stops_without_client_call(stop_kind: str) -> None:
     (cancelled if stop_kind == "cancellation" else expired).set()
     waiter_thread.join(1)
     assert not waiter_thread.is_alive()
-    assert result[0].status == "refusal" and waiting_client.calls == []
+    assert result[0].status == "uncertain" and waiting_client.calls == []
     release.set()
     holder_thread.join(2)
 
@@ -727,6 +730,277 @@ def test_cancellation_after_request_preparation_prevents_first_post(monkeypatch)
     result = dispatcher(client, context(cancellation=cancelled)).invoke(publish_call())
     assert result.status == "refusal"
     assert len(prepared) == 1 and sends == []
+
+
+def test_cancellation_during_environment_merge_prevents_first_post(monkeypatch) -> None:
+    cancelled = threading.Event()
+    sends = []
+
+    class NoSend(HTTPAdapter):
+        def send(self, request, **kwargs):
+            sends.append(request)
+            raise AssertionError("request must not start after cancellation")
+
+    session = requests.Session()
+    session.mount("https://", NoSend())
+    merge_settings = session.merge_environment_settings
+
+    def cancel_during_merge(*args, **kwargs):
+        settings = merge_settings(*args, **kwargs)
+        cancelled.set()
+        return settings
+
+    monkeypatch.setattr(session, "merge_environment_settings", cancel_during_merge)
+    client = CairnClient("https://managed.invalid", internal_token="secret")
+    monkeypatch.setattr(client, "_session", lambda: session)
+    result = dispatcher(client, context(cancellation=cancelled)).invoke(publish_call())
+    assert result.status == "refusal"
+    assert sends == []
+
+
+def test_final_send_guard_recomputed_timeout_reaches_adapter(monkeypatch) -> None:
+    now = 1.0
+    sent_timeouts = []
+
+    class RejectingAdapter(HTTPAdapter):
+        def send(self, request, **kwargs):
+            sent_timeouts.append(kwargs["timeout"])
+            response = requests.Response()
+            response.status_code = 409
+            response.headers["Content-Type"] = "application/json"
+            response._content = b'{"detail":"rejected"}'
+            response.request = request
+            response.url = request.url
+            return response
+
+    session = requests.Session()
+    session.mount("https://", RejectingAdapter())
+    merge_settings = session.merge_environment_settings
+
+    def advance_during_merge(*args, **kwargs):
+        nonlocal now
+        settings = merge_settings(*args, **kwargs)
+        now = 3.0
+        return settings
+
+    monkeypatch.setattr(session, "merge_environment_settings", advance_during_merge)
+    client = CairnClient("https://managed.invalid", internal_token="secret")
+    monkeypatch.setattr(client, "_session", lambda: session)
+    result = dispatcher(
+        client,
+        context(deadline_monotonic=6.0),
+        monotonic=lambda: now,
+    ).invoke(publish_call())
+    assert result.status == "refusal"
+    assert sent_timeouts == [3.0]
+
+
+@pytest.mark.parametrize("target", ["metadata", "content"])
+@pytest.mark.parametrize("stop_during", ["prepare", "merge"])
+def test_managed_get_final_guard_prevents_send_after_stop(
+    monkeypatch, target: str, stop_during: str,
+) -> None:
+    cancelled = threading.Event()
+    seen = []
+    metadata = artifact()
+
+    class MetadataOnlyAdapter(HTTPAdapter):
+        def send(self, request, **kwargs):
+            seen.append(request.url)
+            response = requests.Response()
+            response.status_code = 200
+            response.headers["Content-Type"] = "application/json"
+            response._content = metadata.model_dump_json().encode("utf-8")
+            response.request = request
+            response.url = request.url
+            return response
+
+    def matches(url: str) -> bool:
+        is_content = url.endswith("/content")
+        return is_content if target == "content" else not is_content
+
+    session = requests.Session()
+    session.mount("https://", MetadataOnlyAdapter())
+    prepare_request = session.prepare_request
+    merge_settings = session.merge_environment_settings
+
+    def stop_after_prepare(request):
+        prepared = prepare_request(request)
+        if matches(prepared.url):
+            cancelled.set()
+        return prepared
+
+    def stop_during_merge(url, *args, **kwargs):
+        settings = merge_settings(url, *args, **kwargs)
+        if matches(url):
+            cancelled.set()
+        return settings
+
+    if stop_during == "prepare":
+        monkeypatch.setattr(session, "prepare_request", stop_after_prepare)
+    else:
+        monkeypatch.setattr(session, "merge_environment_settings", stop_during_merge)
+    client = CairnClient("https://managed.invalid", internal_token="secret")
+    monkeypatch.setattr(client, "_session", lambda: session)
+    result = dispatcher(client, context(cancellation=cancelled)).invoke(
+        ToolCall("read-guard", "read_artifact", ReadArtifactDraft(metadata.artifact_id))
+    )
+
+    target_suffix = "/content" if target == "content" else f"/{metadata.artifact_id}"
+    assert result.status == "refusal" and result.content is None
+    assert not any(url.endswith(target_suffix) for url in seen)
+
+
+@pytest.mark.parametrize("stop_kind", ["cancellation", "deadline"])
+def test_content_header_wait_stops_promptly_without_holding_invocation_lock(
+    stop_kind: str, monkeypatch,
+) -> None:
+    stopped = threading.Event()
+    entered = threading.Event()
+    release = threading.Event()
+    metadata = artifact()
+
+    class BlockingHeaderAdapter(HTTPAdapter):
+        def send(self, request, **kwargs):
+            if request.url.endswith("/content"):
+                entered.set()
+                release.wait(2)
+                response = requests.Response()
+                response.status_code = 200
+                response.headers.update(
+                    {
+                        "Content-Type": metadata.media_type,
+                        "Content-Length": str(metadata.byte_length),
+                        "X-Content-SHA256": metadata.sha256,
+                        "ETag": f'"{metadata.sha256}"',
+                        "X-Content-Type-Options": "nosniff",
+                        "Content-Disposition": (
+                            f'attachment; filename="{metadata.artifact_id}"'
+                        ),
+                    }
+                )
+                response._content = b"evidence"
+            else:
+                response = requests.Response()
+                response.status_code = 200
+                response.headers["Content-Type"] = "application/json"
+                response._content = metadata.model_dump_json().encode("utf-8")
+            response.request = request
+            response.url = request.url
+            return response
+
+        def close(self):
+            release.set()
+            super().close()
+
+    session = requests.Session()
+    session.mount("https://", BlockingHeaderAdapter())
+    client = CairnClient("https://managed.invalid", internal_token="secret")
+    monkeypatch.setattr(client, "_session", lambda: session)
+    monotonic = lambda: 101.0 if stop_kind == "deadline" and stopped.is_set() else 1.0
+    tool = ToolDispatcher(
+        client,
+        context(
+            cancellation=stopped if stop_kind == "cancellation" else None,
+            deadline_monotonic=100.0,
+        ),
+        recovery(),
+        monotonic=monotonic,
+    )
+    timer = threading.Timer(0.03, stopped.set)
+    timer.start()
+    started = time.monotonic()
+    result = tool.invoke(
+        ToolCall("blocked-content", "read_artifact", ReadArtifactDraft(metadata.artifact_id))
+    )
+    elapsed = time.monotonic() - started
+    timer.join()
+    release.set()
+
+    assert entered.is_set()
+    assert elapsed < 0.3
+    assert result.status == "refusal" and result.content is None
+    assert tool._lock.acquire(blocking=False)
+    tool._lock.release()
+
+
+def test_stopped_exact_replay_preserves_possible_and_confirmed_write_uncertainty() -> None:
+    cancelled = threading.Event()
+    ctx = context(cancellation=cancelled)
+
+    possible_path = Path(tempfile.mkdtemp()) / "possible.db"
+    possible_client = FakeClient()
+    possible_client.artifact_results = [ApiResult(503)]
+    first = dispatcher(possible_client, ctx, ToolRecoveryStore(possible_path)).invoke(
+        publish_call()
+    )
+    assert first.status == "uncertain"
+    cancelled.set()
+    replay_client = FakeClient()
+    replay = dispatcher(replay_client, ctx, ToolRecoveryStore(possible_path)).invoke(
+        publish_call()
+    )
+    assert replay.status == "uncertain" and replay_client.calls == []
+    assert (replay.artifact_key, replay.fact_key) == (first.artifact_key, first.fact_key)
+    changed = dispatcher(
+        replay_client, ctx, ToolRecoveryStore(possible_path),
+    ).invoke(publish_call(description="changed while stopped"))
+    assert changed.status == "refusal" and replay_client.calls == []
+
+    confirmed_cancelled = threading.Event()
+    confirmed_ctx = context(cancellation=confirmed_cancelled)
+    confirmed_path = Path(tempfile.mkdtemp()) / "confirmed.db"
+    finish_call = ToolCall("finish-confirmed", "finish_step", FinishStepDraft("f001"))
+    confirmed = dispatcher(
+        FakeClient(), confirmed_ctx, ToolRecoveryStore(confirmed_path),
+    ).invoke(finish_call)
+    assert confirmed.status == "success"
+    confirmed_cancelled.set()
+    confirmed_client = FakeClient()
+    stopped_replay = dispatcher(
+        confirmed_client, confirmed_ctx, ToolRecoveryStore(confirmed_path),
+    ).invoke(finish_call)
+    assert stopped_replay.status == "uncertain" and confirmed_client.calls == []
+    assert stopped_replay.step_key == confirmed.step_key
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor regression")
+def test_lock_wait_callback_exception_closes_descriptor(monkeypatch) -> None:
+    path = Path(tempfile.mkdtemp()) / "callback.db"
+    ctx = context(cancellation=lambda: (_ for _ in ()).throw(RuntimeError("cancel failed")))
+    holder = dispatcher(FakeClient(), ctx, ToolRecoveryStore(path))
+    waiter = dispatcher(FakeClient(), ctx, ToolRecoveryStore(path))
+    holder_fd = holder._acquire_execution_lock()
+    assert holder_fd is not None
+    opened = []
+    original_open = os.open
+
+    def tracked_open(*args, **kwargs):
+        fd = original_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(os, "open", tracked_open)
+    try:
+        result = waiter.invoke(publish_call())
+        assert result.status == "uncertain" and len(opened) == 1
+        with pytest.raises(OSError):
+            os.fstat(opened[0])
+    finally:
+        holder._release_execution_lock(holder_fd)
+
+
+def test_unlock_error_does_not_replace_completed_result(monkeypatch) -> None:
+    tool = dispatcher(FakeClient())
+    release = tool._release_execution_lock
+
+    def fail_after_release(fd: int) -> None:
+        release(fd)
+        raise OSError("synthetic unlock failure")
+
+    monkeypatch.setattr(tool, "_release_execution_lock", fail_after_release)
+    result = tool.invoke(publish_call())
+    assert result.status == "success"
 
 
 def test_managed_redirect_never_posts_or_forwards_to_redirect_target(monkeypatch) -> None:

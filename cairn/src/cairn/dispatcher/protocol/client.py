@@ -833,19 +833,31 @@ class CairnClient:
         *,
         timeout: float | None = None,
         allow_redirects: bool = True,
+        send_guard: Callable[[], float] | None = None,
     ) -> ArtifactMetadata:
         path = f"/projects/{project_id}/artifacts/{artifact_id}"
+        hooks = (
+            None
+            if allow_redirects
+            else {"response": _reject_artifact_content_redirect}
+        )
         try:
-            response = self._session().get(
-                self._url(path),
-                timeout=self._timeout if timeout is None else timeout,
-                allow_redirects=allow_redirects,
-                hooks=(
-                    None
-                    if allow_redirects
-                    else {"response": _reject_artifact_content_redirect}
-                ),
-            )
+            session = self._session()
+            if send_guard is None:
+                response = session.get(
+                    self._url(path),
+                    timeout=self._timeout if timeout is None else timeout,
+                    allow_redirects=allow_redirects,
+                    hooks=hooks,
+                )
+            else:
+                response = self._send_prepared(
+                    session,
+                    requests.Request("GET", self._url(path), hooks=hooks),
+                    allow_redirects=allow_redirects,
+                    stream=False,
+                    send_guard=send_guard,
+                )
         except requests.RequestException as exc:
             raise ProtocolError("Artifact metadata transport failed", 0, str(exc)) from exc
         if response.status_code != 200:
@@ -872,6 +884,7 @@ class CairnClient:
         expected_metadata: ArtifactMetadata | None = None,
         timeout: float | None = None,
         active: Callable[[], bool] | None = None,
+        send_guard: Callable[[], float] | None = None,
     ) -> bytes:
         if active is not None and not active():
             raise ProtocolError("Artifact content read stopped", 0)
@@ -886,44 +899,61 @@ class CairnClient:
             or metadata.artifact_id != artifact_id
         ):
             raise ProtocolError("Expected Artifact metadata does not match request", 0)
-        path = f"/projects/{project_id}/artifacts/{artifact_id}/content"
-        try:
-            response = self._session().get(
-                self._url(path),
-                timeout=self._timeout if timeout is None else timeout,
-                stream=True,
-                allow_redirects=False,
-                hooks={"response": _reject_artifact_content_redirect},
-            )
-        except requests.RequestException as exc:
-            raise ProtocolError("Artifact content transport failed", 0, str(exc)) from exc
-        if response.status_code != 200:
-            response.close()
-            raise ProtocolError("Artifact content request rejected", response.status_code)
-        headers = CaseInsensitiveDict(response.headers)
-        try:
-            length = _parse_canonical_integer(headers["Content-Length"])
-        except (KeyError, TypeError, ValueError) as exc:
-            response.close()
-            raise ProtocolError("Artifact content headers are malformed", response.status_code) from exc
-        if (
-            not 0 <= length <= _MAX_ARTIFACT_BYTES
-            or length != metadata.byte_length
-            or headers.get("Content-Type") != metadata.media_type
-            or headers.get("X-Content-SHA256") != metadata.sha256
-            or headers.get("ETag") != f'"{metadata.sha256}"'
-            or headers.get("X-Content-Type-Options") != "nosniff"
-            or headers.get("Content-Disposition")
-            != f'attachment; filename="{metadata.artifact_id}"'
-        ):
-            response.close()
-            raise ProtocolError("Artifact content response is malformed", response.status_code)
-        content = bytearray()
-        digest = hashlib.sha256()
-        finished = threading.Event()
-        failure: list[BaseException] = []
+        transport: dict[str, Any] = {}
 
-        def read_stream() -> None:
+        def operation() -> bytes:
+            path = f"/projects/{project_id}/artifacts/{artifact_id}/content"
+            session = self._session()
+            transport["session"] = session
+            try:
+                if send_guard is None:
+                    response = session.get(
+                        self._url(path),
+                        timeout=self._timeout if timeout is None else timeout,
+                        stream=True,
+                        allow_redirects=False,
+                        hooks={"response": _reject_artifact_content_redirect},
+                    )
+                else:
+                    response = self._send_prepared(
+                        session,
+                        requests.Request(
+                            "GET",
+                            self._url(path),
+                            hooks={"response": _reject_artifact_content_redirect},
+                        ),
+                        allow_redirects=False,
+                        stream=True,
+                        send_guard=send_guard,
+                    )
+            except requests.RequestException as exc:
+                raise ProtocolError("Artifact content transport failed", 0, str(exc)) from exc
+            transport["response"] = response
+            if response.status_code != 200:
+                response.close()
+                raise ProtocolError("Artifact content request rejected", response.status_code)
+            headers = CaseInsensitiveDict(response.headers)
+            try:
+                length = _parse_canonical_integer(headers["Content-Length"])
+            except (KeyError, TypeError, ValueError) as exc:
+                response.close()
+                raise ProtocolError(
+                    "Artifact content headers are malformed", response.status_code,
+                ) from exc
+            if (
+                not 0 <= length <= _MAX_ARTIFACT_BYTES
+                or length != metadata.byte_length
+                or headers.get("Content-Type") != metadata.media_type
+                or headers.get("X-Content-SHA256") != metadata.sha256
+                or headers.get("ETag") != f'"{metadata.sha256}"'
+                or headers.get("X-Content-Type-Options") != "nosniff"
+                or headers.get("Content-Disposition")
+                != f'attachment; filename="{metadata.artifact_id}"'
+            ):
+                response.close()
+                raise ProtocolError("Artifact content response is malformed", response.status_code)
+            content = bytearray()
+            digest = hashlib.sha256()
             try:
                 for chunk in response.iter_content(chunk_size=_ARTIFACT_STREAM_CHUNK_BYTES):
                     if active is not None and not active():
@@ -938,30 +968,58 @@ class CairnClient:
                     content.extend(chunk)
                     digest.update(chunk)
             except (requests.RequestException, TypeError, ValueError) as exc:
+                raise ProtocolError(
+                    "Artifact content response is malformed", response.status_code,
+                ) from exc
+            finally:
+                response.close()
+            if (
+                len(content) != length
+                or digest.hexdigest() != metadata.sha256
+                or (active is not None and not active())
+            ):
+                raise ProtocolError("Artifact content response is malformed", response.status_code)
+            return bytes(content)
+
+        if active is None:
+            return operation()
+
+        finished = threading.Event()
+        result: list[bytes] = []
+        failure: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                result.append(operation())
+            except BaseException as exc:
                 failure.append(exc)
             finally:
-                try:
-                    response.close()
-                finally:
-                    finished.set()
+                finished.set()
 
-        reader = threading.Thread(target=read_stream, daemon=True)
-        reader.start()
+        threading.Thread(target=run, daemon=True).start()
         while not finished.wait(_STREAM_STOP_POLL_SECONDS):
-            if active is not None and not active():
-                threading.Thread(target=response.close, daemon=True).start()
+            if not active():
+                def close_transport() -> None:
+                    response_close = getattr(transport.get("response"), "close", None)
+                    session_close = getattr(transport.get("session"), "close", None)
+                    try:
+                        if callable(response_close):
+                            response_close()
+                    except Exception:
+                        pass
+                    try:
+                        if callable(session_close):
+                            session_close()
+                    except Exception:
+                        pass
+
+                threading.Thread(target=close_transport, daemon=True).start()
                 raise ProtocolError("Artifact content read stopped", 0)
+        if not active():
+            raise ProtocolError("Artifact content read stopped", 0)
         if failure:
-            raise ProtocolError(
-                "Artifact content response is malformed", response.status_code,
-            ) from failure[0]
-        if (
-            len(content) != length
-            or digest.hexdigest() != metadata.sha256
-            or (active is not None and not active())
-        ):
-            raise ProtocolError("Artifact content response is malformed", response.status_code)
-        return bytes(content)
+            raise failure[0]
+        return result[0]
 
     # ── Steps ──────────────────────────────────────────────────────────
 
@@ -1289,21 +1347,38 @@ class CairnClient:
                     headers=request_headers,
                     hooks=hooks,
                 )
-                prepared = session.prepare_request(request)
-                guarded_timeout = send_guard()
-                settings = session.merge_environment_settings(
-                    prepared.url, {}, None, None, None,
-                )
-                response = session.send(
-                    prepared,
-                    timeout=guarded_timeout,
+                response = self._send_prepared(
+                    session,
+                    request,
                     allow_redirects=allow_redirects,
-                    **settings,
+                    stream=False,
+                    send_guard=send_guard,
                 )
         except requests.RequestException as exc:
             LOG.warning("请求失败 method=%s path=%s 错误=%s", method, path, exc)
             return ApiResult(status_code=0, text=str(exc))
         return self._response_json(response)
+
+    @staticmethod
+    def _send_prepared(
+        session: requests.Session,
+        request: requests.Request,
+        *,
+        allow_redirects: bool,
+        stream: bool,
+        send_guard: Callable[[], float],
+    ) -> requests.Response:
+        prepared = session.prepare_request(request)
+        settings = session.merge_environment_settings(
+            prepared.url, {}, stream, None, None,
+        )
+        guarded_timeout = send_guard()
+        return session.send(
+            prepared,
+            timeout=guarded_timeout,
+            allow_redirects=allow_redirects,
+            **settings,
+        )
 
     @staticmethod
     def _response_json(response) -> ApiResult:
