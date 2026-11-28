@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -225,15 +227,25 @@ def test_reconciliation_requires_json_content_type_and_utf8_wire_encoding(
         "detail": "Step reconciliation request is invalid"
     }
 
-    non_ows_content_type = client.post(
-        path,
-        headers=[
+    async def send_non_ows_content_type() -> httpx.Response:
+        raw_headers = [
             (key.encode("ascii"), value.encode("ascii"))
             for key, value in headers.items()
             if key.lower() != "content-type"
-        ] + [(b"content-type", b"application/json; charset=\xa0utf-8")],
-        content=body,
-    )
+        ] + [
+            (b"content-type", b"application/json; charset=\xa0utf-8"),
+            (
+                b"x-cairn-internal-token",
+                client.headers["X-Cairn-Internal-Token"].encode("ascii"),
+            ),
+        ]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as raw_client:
+            return await raw_client.post(path, headers=raw_headers, content=body)
+
+    non_ows_content_type = asyncio.run(send_non_ows_content_type())
     assert non_ows_content_type.status_code == 422
     assert non_ows_content_type.json() == {
         "detail": "Step reconciliation request is invalid"
