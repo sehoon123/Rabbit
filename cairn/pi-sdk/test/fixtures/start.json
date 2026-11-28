@@ -1,6 +1,6 @@
 {
+  "budget_ms": 3600000,
   "cwd": "/tmp/rabbit-fixture",
-  "deadline_monotonic": 3600.0,
   "model": "fixture-model",
   "prompt": "Call the managed tools only.",
   "provider": "anthropic",

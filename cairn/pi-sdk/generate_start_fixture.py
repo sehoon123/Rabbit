@@ -24,7 +24,7 @@ def build_fixture() -> dict[str, object]:
         "prompt": "Call the managed tools only.",
         "tools": list(DEFAULT_TOOL_REGISTRY.schemas()),
         "tool_registry_sha256": DEFAULT_TOOL_REGISTRY.sha256,
-        "deadline_monotonic": 3_600.0,
+        "budget_ms": 3_600_000,
     }
 
 

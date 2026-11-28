@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,10 +13,32 @@ export const PI_VERSION = "1.6.0";
 export const TOOL_NAMES = Object.freeze(["finish_step", "publish_observation", "read_artifact"]);
 export const MAX_FRAME_BYTES = 12 * 1024 * 1024;
 export const MAX_TOTAL_INPUT_BYTES = 32 * 1024 * 1024;
-export const MAX_STDERR_BYTES = 16 * 1024;
+export const MAX_TOTAL_OUTPUT_BYTES = 64 * 1024 * 1024;
+export const MAX_OUTPUT_QUEUE_BYTES = 16 * 1024 * 1024;
 export const MAX_RUN_SECONDS = 60 * 60;
+export const EXECUTABLE_ENV_ALLOWLIST = Object.freeze([
+  "PI_API_KEY", "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TZ",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+]);
 
 const REGISTRY = Object.freeze(JSON.parse(readFileSync(new URL("./registry.json", import.meta.url), "utf8")));
+const SUCCESS_OUTCOMES = new Set(["domain_finished", "session_ended"]);
+const STOP_CATEGORIES = Object.freeze({
+  stop: "stop", toolUse: "tool_use", length: "length", error: "error", aborted: "aborted",
+});
+
+export class ProtocolError extends Error {
+  constructor(code) {
+    super(code);
+    this.name = "ProtocolError";
+    this.code = code;
+  }
+}
+
+function fail(code) {
+  throw new ProtocolError(code);
+}
 
 export function validateInstalledPiVersion() {
   let installed;
@@ -28,18 +51,6 @@ export function validateInstalledPiVersion() {
   }
   if (installed !== PI_VERSION) fail("pi_version_mismatch");
   return installed;
-}
-
-export class ProtocolError extends Error {
-  constructor(code) {
-    super(code);
-    this.name = "ProtocolError";
-    this.code = code;
-  }
-}
-
-function fail(code) {
-  throw new ProtocolError(code);
 }
 
 export function isRecord(value) {
@@ -58,17 +69,67 @@ function boundedString(value, min, max, code) {
   return value;
 }
 
-function finiteNumber(value, code) {
-  if (typeof value !== "number" || !Number.isFinite(value)) fail(code);
-  return value;
-}
-
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (isRecord(value)) {
     return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`;
   }
   return JSON.stringify(value);
+}
+
+function scanJsonString(text, start) {
+  let index = start + 1;
+  while (index < text.length) {
+    if (text[index] === "\\") index += 2;
+    else if (text[index++] === "\"") return index;
+  }
+  fail("invalid_json");
+}
+
+// JSON.parse intentionally remains the grammar authority; this pass preserves duplicate-member strictness.
+function rejectDuplicateJsonMembers(text) {
+  let index = 0;
+  const whitespace = () => { while (/\s/u.test(text[index] ?? "")) index += 1; };
+  const value = () => {
+    whitespace();
+    if (text[index] === "{") {
+      index += 1;
+      whitespace();
+      const keys = new Set();
+      if (text[index] === "}") { index += 1; return; }
+      for (;;) {
+        whitespace();
+        if (text[index] !== "\"") fail("invalid_json");
+        const end = scanJsonString(text, index);
+        const key = JSON.parse(text.slice(index, end));
+        if (keys.has(key)) fail("duplicate_json_member");
+        keys.add(key);
+        index = end;
+        whitespace();
+        if (text[index++] !== ":") fail("invalid_json");
+        value();
+        whitespace();
+        const delimiter = text[index++];
+        if (delimiter === "}") return;
+        if (delimiter !== ",") fail("invalid_json");
+      }
+    }
+    if (text[index] === "[") {
+      index += 1;
+      whitespace();
+      if (text[index] === "]") { index += 1; return; }
+      for (;;) {
+        value();
+        whitespace();
+        const delimiter = text[index++];
+        if (delimiter === "]") return;
+        if (delimiter !== ",") fail("invalid_json");
+      }
+    }
+    if (text[index] === "\"") { index = scanJsonString(text, index); return; }
+    while (index < text.length && !/[\s,}\]]/u.test(text[index])) index += 1;
+  };
+  value();
 }
 
 export class JsonlDecoder {
@@ -80,7 +141,7 @@ export class JsonlDecoder {
     this.decoder = new TextDecoder("utf-8", { fatal: true });
   }
 
-  push(chunk) {
+  push(chunk, onFrame) {
     const bytes = Buffer.from(chunk);
     this.totalBytes += bytes.length;
     if (this.totalBytes > this.maxTotalBytes) fail("total_input_too_large");
@@ -100,14 +161,16 @@ export class JsonlDecoder {
       } catch {
         fail("invalid_utf8");
       }
-      let value;
+      let parsed;
       try {
-        value = JSON.parse(text);
+        parsed = JSON.parse(text);
       } catch {
         fail("invalid_json");
       }
-      if (!isRecord(value)) fail("frame_not_object");
-      frames.push(value);
+      rejectDuplicateJsonMembers(text);
+      if (!isRecord(parsed)) fail("frame_not_object");
+      frames.push(parsed);
+      onFrame?.(parsed);
     }
     if (this.buffer.length > this.maxFrameBytes) fail("frame_too_large");
     return frames;
@@ -121,7 +184,7 @@ export class JsonlDecoder {
 export function validateStart(value, { registry = REGISTRY } = {}) {
   exactKeys(value, [
     "v", "type", "run_id", "cwd", "provider", "model", "system_prompt", "prompt",
-    "tools", "tool_registry_sha256", "deadline_monotonic",
+    "tools", "tool_registry_sha256", "budget_ms",
   ], "invalid_start_keys");
   if (value.v !== PROTOCOL_VERSION) fail("unsupported_version");
   if (value.type !== "start") fail("expected_start");
@@ -131,8 +194,8 @@ export function validateStart(value, { registry = REGISTRY } = {}) {
   boundedString(value.model, 1, 512, "invalid_model");
   boundedString(value.system_prompt, 1, 256 * 1024, "invalid_system_prompt");
   boundedString(value.prompt, 1, 256 * 1024, "invalid_prompt");
-  finiteNumber(value.deadline_monotonic, "invalid_deadline");
-  if (value.deadline_monotonic <= 0) fail("invalid_deadline");
+  if (!Number.isSafeInteger(value.budget_ms) || value.budget_ms < 1) fail("invalid_budget");
+  if (value.budget_ms > MAX_RUN_SECONDS * 1000) fail("budget_too_large");
   if (!Array.isArray(value.tools) || value.tools.length !== TOOL_NAMES.length) fail("invalid_tools");
   for (const tool of value.tools) {
     exactKeys(tool, ["name", "description", "input_schema"], "invalid_tool_keys");
@@ -156,7 +219,34 @@ export function validateCancel(value) {
   return value;
 }
 
-export function validateToolResult(value, pendingName) {
+function validateArtifact(value) {
+  if (value === null) return;
+  exactKeys(value, ["artifact_id", "kind", "media_type", "byte_length", "sha256", "key"], "invalid_artifact");
+  boundedString(value.artifact_id, 1, 256, "invalid_artifact");
+  if (!["tool_output", "http_request", "http_response", "screenshot", "diagnostic"].includes(value.kind)) fail("invalid_artifact");
+  boundedString(value.media_type, 3, 255, "invalid_artifact");
+  if (!Number.isSafeInteger(value.byte_length) || value.byte_length < 0) fail("invalid_artifact");
+  if (typeof value.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.sha256)) fail("invalid_artifact");
+  if (value.key !== null) boundedString(value.key, 1, 256, "invalid_artifact");
+}
+
+function decodeCanonicalBase64(value, code = "invalid_content_base64") {
+  boundedString(value, 0, 12 * 1024 * 1024, code);
+  const decoded = Buffer.from(value, "base64");
+  if (decoded.length > 8 * 1024 * 1024 || value.length % 4 !== 0 || decoded.toString("base64") !== value) fail(code);
+  return decoded;
+}
+
+function artifactMatchesPublish(artifact, args) {
+  if (!isRecord(args.artifact)) fail("invalid_tool_arguments");
+  const content = decodeCanonicalBase64(args.artifact.content, "invalid_tool_arguments");
+  return artifact.kind === args.artifact.kind
+    && artifact.media_type === args.artifact.media_type
+    && artifact.byte_length === content.length
+    && artifact.sha256 === createHash("sha256").update(content).digest("hex");
+}
+
+export function validateToolResult(value, pending) {
   exactKeys(value, [
     "v", "type", "request_id", "status", "diagnostic", "artifact", "fact", "step",
     "content_base64", "terminate",
@@ -166,15 +256,7 @@ export function validateToolResult(value, pendingName) {
   if (!Number.isSafeInteger(value.request_id) || value.request_id < 1) fail("invalid_request_id");
   if (!["success", "refusal", "uncertain"].includes(value.status)) fail("invalid_tool_status");
   boundedString(value.diagnostic, 0, 16 * 1024, "invalid_diagnostic");
-  if (value.artifact !== null) {
-    exactKeys(value.artifact, ["artifact_id", "kind", "media_type", "byte_length", "sha256", "key"], "invalid_artifact");
-    boundedString(value.artifact.artifact_id, 1, 256, "invalid_artifact");
-    if (!["tool_output", "http_request", "http_response", "screenshot", "diagnostic"].includes(value.artifact.kind)) fail("invalid_artifact");
-    boundedString(value.artifact.media_type, 3, 255, "invalid_artifact");
-    if (!Number.isSafeInteger(value.artifact.byte_length) || value.artifact.byte_length < 0) fail("invalid_artifact");
-    if (typeof value.artifact.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.artifact.sha256)) fail("invalid_artifact");
-    if (value.artifact.key !== null) boundedString(value.artifact.key, 1, 256, "invalid_artifact");
-  }
+  validateArtifact(value.artifact);
   if (value.fact !== null) {
     exactKeys(value.fact, ["fact_id", "key"], "invalid_fact");
     boundedString(value.fact.fact_id, 1, 256, "invalid_fact");
@@ -186,26 +268,40 @@ export function validateToolResult(value, pendingName) {
     boundedString(value.step.outcome_fact_id, 1, 256, "invalid_step");
     boundedString(value.step.key, 1, 256, "invalid_step");
   }
-  if (value.content_base64 !== null) {
-    boundedString(value.content_base64, 0, 12 * 1024 * 1024, "invalid_content");
-    const decoded = Buffer.from(value.content_base64, "base64");
-    if (decoded.length > 8 * 1024 * 1024 || value.content_base64.length % 4 !== 0 || decoded.toString("base64") !== value.content_base64) {
-      fail("invalid_content_base64");
-    }
-  }
+  const content = value.content_base64 === null ? null : decodeCanonicalBase64(value.content_base64);
   if (typeof value.terminate !== "boolean") fail("invalid_terminate");
-  if (value.terminate && (pendingName !== "finish_step" || value.status !== "success")) fail("invalid_terminate");
+
+  const { name, argumentsValue } = typeof pending === "string"
+    ? { name: pending, argumentsValue: {} }
+    : pending;
+  if (name === "publish_observation") {
+    if (value.step !== null || content !== null || value.terminate) fail("invalid_publish_result");
+    if (value.artifact !== null && !artifactMatchesPublish(value.artifact, argumentsValue)) fail("publish_artifact_mismatch");
+    if (value.status === "success" && (value.artifact === null || value.fact === null)) fail("invalid_publish_result");
+    if (value.status !== "success" && value.fact !== null) fail("invalid_publish_result");
+  } else if (name === "finish_step") {
+    if (value.artifact !== null || value.fact !== null || content !== null) fail("invalid_finish_result");
+    if (value.status === "success") {
+      if (value.step === null || value.terminate !== true || value.step.outcome_fact_id !== argumentsValue.outcome_fact_id) {
+        fail("invalid_finish_result");
+      }
+    } else if (value.step !== null || value.terminate) fail("invalid_finish_result");
+  } else if (name === "read_artifact") {
+    if (value.fact !== null || value.step !== null || value.terminate) fail("invalid_read_result");
+    if (value.artifact !== null && value.artifact.artifact_id !== argumentsValue.artifact_id) fail("read_artifact_mismatch");
+    if (value.status === "success") {
+      if (value.artifact === null || content === null) fail("invalid_read_result");
+      if (content.length !== value.artifact.byte_length
+        || createHash("sha256").update(content).digest("hex") !== value.artifact.sha256) fail("read_content_mismatch");
+    } else if (content !== null) fail("invalid_read_result");
+  } else fail("unknown_tool");
   return value;
 }
 
 function toolResultForPi(value) {
   const payload = {
-    status: value.status,
-    diagnostic: value.diagnostic,
-    artifact: value.artifact,
-    fact: value.fact,
-    step: value.step,
-    content_base64: value.content_base64,
+    status: value.status, diagnostic: value.diagnostic, artifact: value.artifact,
+    fact: value.fact, step: value.step, content_base64: value.content_base64,
   };
   return {
     content: [{ type: "text", text: JSON.stringify(payload) }],
@@ -215,76 +311,109 @@ function toolResultForPi(value) {
   };
 }
 
+export function stablePiToolCallId(value) {
+  boundedString(value, 1, 4096, "invalid_pi_tool_call_id");
+  return `pi_${createHash("sha256").update(value).digest("hex")}`;
+}
+
 export class ToolBroker {
-  constructor(send) {
+  constructor(send, { onDomainFinish = () => {} } = {}) {
     this.send = send;
+    this.onDomainFinish = onDomainFinish;
     this.nextRequestId = 1;
     this.pending = new Map();
     this.seenPiToolCallIds = new Set();
     this.seenRequestIds = new Set();
+    this.cancelledRequestIds = new Set();
+    this.resolvedResults = [];
     this.closed = false;
+    this.domainFinished = false;
   }
 
-  call(piToolCallId, name, argumentsValue, signals = []) {
-    if (this.closed) return Promise.reject(new ProtocolError("broker_closed"));
-    boundedString(piToolCallId, 1, 1024, "invalid_pi_tool_call_id");
+  async call(piToolCallId, name, argumentsValue, signals = []) {
+    if (this.domainFinished) {
+      return {
+        content: [{ type: "text", text: JSON.stringify({ status: "refusal", diagnostic: "domain already finished" }) }],
+        details: { status: "refusal", diagnostic: "domain already finished" },
+        isError: true,
+        terminate: true,
+      };
+    }
+    if (this.closed) fail("broker_closed");
+    const externalId = stablePiToolCallId(piToolCallId);
     if (!TOOL_NAMES.includes(name)) fail("unknown_tool");
     if (!isRecord(argumentsValue)) fail("invalid_tool_arguments");
-    if (this.seenPiToolCallIds.has(piToolCallId)) fail("duplicate_pi_tool_call_id");
-    this.seenPiToolCallIds.add(piToolCallId);
+    const retainedArguments = structuredClone(argumentsValue);
+    if (this.seenPiToolCallIds.has(externalId)) fail("duplicate_pi_tool_call_id");
+    this.seenPiToolCallIds.add(externalId);
     const requestId = this.nextRequestId++;
-    return new Promise((resolve, reject) => {
-      const listeners = [];
-      const cleanup = () => {
-        for (const [signal, listener] of listeners) signal.removeEventListener("abort", listener);
-      };
-      const rejectPending = (code) => {
-        if (!this.pending.delete(requestId)) return;
+    let settle;
+    const result = new Promise((resolve, reject) => { settle = { resolve, reject }; });
+    void result.catch(() => {});
+    const listeners = [];
+    const cleanup = () => {
+      for (const [signal, listener] of listeners) signal.removeEventListener("abort", listener);
+    };
+    const rejectPending = (code) => {
+      if (!this.pending.delete(requestId)) return;
+      this.cancelledRequestIds.add(requestId);
+      cleanup();
+      settle.reject(new ProtocolError(code));
+    };
+    for (const signal of signals.filter(Boolean)) {
+      if (signal.aborted) {
         cleanup();
-        reject(new ProtocolError(code));
-      };
-      for (const signal of signals.filter(Boolean)) {
-        if (signal.aborted) {
-          reject(new ProtocolError("tool_call_aborted"));
-          return;
-        }
-        const listener = () => rejectPending("tool_call_aborted");
-        signal.addEventListener("abort", listener, { once: true });
-        listeners.push([signal, listener]);
+        throw new ProtocolError("tool_call_aborted");
       }
-      this.pending.set(requestId, { name, resolve, reject, cleanup });
-      try {
-        this.send({
-          v: PROTOCOL_VERSION,
-          type: "tool_call",
-          request_id: requestId,
-          pi_tool_call_id: piToolCallId,
-          name,
-          arguments: argumentsValue,
-        });
-      } catch (error) {
-        this.pending.delete(requestId);
+      const listener = () => rejectPending("tool_call_aborted");
+      signal.addEventListener("abort", listener, { once: true });
+      listeners.push([signal, listener]);
+    }
+    this.pending.set(requestId, { name, argumentsValue: retainedArguments, ...settle, cleanup });
+    try {
+      await this.send({
+        v: PROTOCOL_VERSION, type: "tool_call", request_id: requestId,
+        pi_tool_call_id: externalId, name, arguments: retainedArguments,
+      });
+    } catch (error) {
+      if (this.pending.delete(requestId)) {
         cleanup();
-        reject(error);
+        settle.reject(error);
       }
-    });
+      throw error;
+    }
+    return result;
   }
 
   accept(value) {
     if (!isRecord(value) || !Number.isSafeInteger(value.request_id)) fail("invalid_request_id");
     if (this.seenRequestIds.has(value.request_id)) fail("duplicate_tool_result");
+    if (this.cancelledRequestIds.has(value.request_id)) {
+      this.seenRequestIds.add(value.request_id);
+      return false;
+    }
     const pending = this.pending.get(value.request_id);
     if (!pending) fail("unknown_request_id");
-    validateToolResult(value, pending.name);
+    validateToolResult(value, pending);
     this.pending.delete(value.request_id);
     this.seenRequestIds.add(value.request_id);
     pending.cleanup();
-    pending.resolve(toolResultForPi(value));
+    const piResult = toolResultForPi(value);
+    this.resolvedResults.push(piResult);
+    if (pending.name === "finish_step" && value.status === "success") {
+      this.domainFinished = true;
+      for (const result of this.resolvedResults) result.terminate = true;
+    }
+    pending.resolve(piResult);
+    if (this.domainFinished && pending.name === "finish_step") this.onDomainFinish();
+    return true;
   }
 
   rejectAll(code) {
+    if (this.closed) return;
     this.closed = true;
-    for (const pending of this.pending.values()) {
+    for (const [requestId, pending] of this.pending) {
+      this.cancelledRequestIds.add(requestId);
       pending.cleanup();
       pending.reject(new ProtocolError(code));
     }
@@ -352,42 +481,31 @@ function safeUsage(usage) {
       if (typeof usage.cost[key] === "number" && Number.isFinite(usage.cost[key])) output.cost[key] = usage.cost[key];
     }
   }
-  return output;
+  return Object.keys(output).length ? output : null;
 }
 
 export function normalizePiEvent(event) {
   if (!isRecord(event) || typeof event.type !== "string") return null;
   if (event.type === "tool_execution_start") {
     if (typeof event.toolCallId !== "string" || !TOOL_NAMES.includes(event.toolName)) return null;
-    return { event: "tool_execution_start", pi_tool_call_id: event.toolCallId, name: event.toolName };
+    return { event: "tool_execution_start", pi_tool_call_id: stablePiToolCallId(event.toolCallId), name: event.toolName };
   }
   if (event.type === "tool_execution_end") {
     if (typeof event.toolCallId !== "string" || !TOOL_NAMES.includes(event.toolName)) return null;
     return {
-      event: "tool_execution_end",
-      pi_tool_call_id: event.toolCallId,
-      name: event.toolName,
+      event: "tool_execution_end", pi_tool_call_id: stablePiToolCallId(event.toolCallId), name: event.toolName,
       is_error: event.isError === true,
       ...(typeof event.durationMs === "number" && Number.isFinite(event.durationMs) ? { duration_ms: event.durationMs } : {}),
     };
   }
   if (event.type === "agent_end") return { event: "agent_end", will_retry: event.willRetry === true };
   if (event.type === "agent_settled") return { event: "agent_settled", aborted: event.aborted === true };
-  if (event.type === "message_update" || event.type === "message_end") {
-    const usage = safeUsage(event.type === "message_end" && isRecord(event.message) ? event.message.usage : event.usage);
-    return usage ? { event: "usage", usage } : null;
+  if (event.type === "message_end" && isRecord(event.message) && event.message.role === "assistant") {
+    const stopCategory = STOP_CATEGORIES[event.message.stopReason] ?? "other";
+    const usage = safeUsage(event.message.usage);
+    return { event: "provider_turn", stop_category: stopCategory, ...(usage ? { usage } : {}) };
   }
   return null;
-}
-
-export function redactDiagnostic(value, secrets = []) {
-  let text = typeof value === "string" ? value : "adapter diagnostic";
-  for (const secret of secrets) {
-    if (typeof secret === "string" && secret) text = text.split(secret).join("[REDACTED]");
-  }
-  text = text.replace(/\bbearer\s+[^\s,;]+/gi, "Bearer [REDACTED]");
-  text = text.replace(/(api[_-]?key|authorization)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]");
-  return Buffer.from(text, "utf8").subarray(0, MAX_STDERR_BYTES).toString("utf8");
 }
 
 export async function loadSdk() {
@@ -395,192 +513,313 @@ export async function loadSdk() {
 }
 
 export async function runSession(start, {
-  sdk,
-  apiKey,
-  broker,
-  send,
-  sessionAbortController,
-  onSession = () => {},
-  monotonicSeconds = () => Number(process.hrtime.bigint()) / 1e9,
+  sdk, apiKey, broker, send, sessionAbortController, onSession = () => {}, isStopped = () => false,
 }) {
   if (typeof apiKey !== "string" || !apiKey) fail("missing_api_key");
-  const remainingMs = Math.floor((start.deadline_monotonic - monotonicSeconds()) * 1000);
-  if (remainingMs <= 0) fail("deadline_expired");
-  if (remainingMs > MAX_RUN_SECONDS * 1000) fail("deadline_too_far");
+  const throwIfStopped = () => {
+    if (isStopped() || sessionAbortController.signal.aborted) fail("session_stopped");
+  };
+  throwIfStopped();
   const privateDir = await mkdtemp(join(tmpdir(), "rabbit-pi-sdk-"));
   let session;
   let unsubscribe = () => {};
-  let deadlineTimer;
+  let providerFailed = false;
   try {
+    throwIfStopped();
     const modelRuntime = await sdk.ModelRuntime.create({
-      authPath: join(privateDir, "auth.json"),
-      modelsPath: null,
-      allowModelNetwork: false,
-      refreshOnCreate: false,
-      signal: sessionAbortController.signal,
+      authPath: join(privateDir, "auth.json"), modelsPath: null,
+      allowModelNetwork: false, refreshOnCreate: false, signal: sessionAbortController.signal,
     });
+    throwIfStopped();
     await modelRuntime.setRuntimeApiKey(start.provider, apiKey, { signal: sessionAbortController.signal });
+    throwIfStopped();
     const model = modelRuntime.getModel(start.provider, start.model);
-    if (!model) fail("model_not_found");
-    const options = createSessionOptions(
-      start, sdk, broker, sessionAbortController.signal, modelRuntime, model, privateDir,
-    );
+    if (!model || model.provider !== start.provider || model.id !== start.model) fail("model_not_found");
+    const options = createSessionOptions(start, sdk, broker, sessionAbortController.signal, modelRuntime, model, privateDir);
     const created = await sdk.createAgentSession(options);
     session = created.session;
     onSession(session);
-    send({ v: PROTOCOL_VERSION, type: "event", event: "session_started" });
+    throwIfStopped();
     unsubscribe = session.subscribe((event) => {
-      const normalized = normalizePiEvent(event);
-      if (normalized) send({ v: PROTOCOL_VERSION, type: "event", ...normalized });
+      if (event?.type === "message_end" && event.message?.role === "assistant" && event.message.stopReason === "error") {
+        providerFailed = true;
+      }
+      let normalized;
+      try { normalized = normalizePiEvent(event); } catch { normalized = null; }
+      if (normalized) void send({ v: PROTOCOL_VERSION, type: "event", ...normalized }).catch(() => {});
     });
-    deadlineTimer = setTimeout(() => {
-      sessionAbortController.abort(new ProtocolError("deadline_exceeded"));
-      broker.rejectAll("deadline_exceeded");
-      void session.abort().catch(() => {});
-    }, Math.min(remainingMs, 2_147_483_647));
+    await send({ v: PROTOCOL_VERSION, type: "event", event: "session_started" });
+    throwIfStopped();
     await session.prompt(start.prompt);
-  } catch (error) {
-    if (sessionAbortController.signal.aborted) {
-      send({ v: PROTOCOL_VERSION, type: "event", event: "session_error", code: "aborted" });
-    } else {
-      send({ v: PROTOCOL_VERSION, type: "event", event: "session_error", code: error instanceof ProtocolError ? error.code : "session_failed" });
-    }
+    return providerFailed ? "provider_error" : broker.domainFinished ? "domain_finished" : "session_ended";
   } finally {
-    clearTimeout(deadlineTimer);
-    broker.rejectAll("session_closed");
     unsubscribe();
-    if (session) session.dispose();
+    session?.dispose();
     await rm(privateDir, { recursive: true, force: true });
   }
 }
 
-function makeSender(output) {
-  return (value) => {
+export class ProtocolWriter {
+  constructor(output, {
+    maxFrameBytes = MAX_FRAME_BYTES,
+    maxTotalBytes = MAX_TOTAL_OUTPUT_BYTES,
+    maxQueueBytes = MAX_OUTPUT_QUEUE_BYTES,
+    onFailure = () => {},
+  } = {}) {
+    this.output = output;
+    this.maxFrameBytes = maxFrameBytes;
+    this.maxTotalBytes = maxTotalBytes;
+    this.maxQueueBytes = maxQueueBytes;
+    this.onFailure = onFailure;
+    this.totalBytes = 0;
+    this.queuedBytes = 0;
+    this.failure = null;
+    this.tail = Promise.resolve();
+    this.onError = () => this.fail(new ProtocolError("output_error"));
+    this.onClose = () => this.fail(new ProtocolError("output_closed"));
+    output.on?.("error", this.onError);
+    output.on?.("close", this.onClose);
+  }
+
+  fail(error) {
+    if (this.failure) return;
+    this.failure = error instanceof ProtocolError ? error : new ProtocolError("output_error");
+    this.onFailure(this.failure);
+  }
+
+  send(value) {
+    if (this.failure) return Promise.reject(this.failure);
     const encoded = Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
-    if (encoded.length > MAX_FRAME_BYTES) fail("output_frame_too_large");
-    output.write(encoded);
-  };
+    if (encoded.length > this.maxFrameBytes) {
+      const error = new ProtocolError("output_frame_too_large");
+      this.fail(error);
+      return Promise.reject(error);
+    }
+    this.totalBytes += encoded.length;
+    this.queuedBytes += encoded.length;
+    if (this.totalBytes > this.maxTotalBytes || this.queuedBytes > this.maxQueueBytes) {
+      const error = new ProtocolError(this.totalBytes > this.maxTotalBytes ? "total_output_too_large" : "output_queue_too_large");
+      this.fail(error);
+      return Promise.reject(error);
+    }
+    const operation = this.tail.then(() => this.write(encoded));
+    this.tail = operation.catch(() => {});
+    return operation.finally(() => { this.queuedBytes -= encoded.length; });
+  }
+
+  write(encoded) {
+    if (this.failure) return Promise.reject(this.failure);
+    return new Promise((resolve, reject) => {
+      let waitingDrain = false;
+      let callbackDone = false;
+      const cleanup = () => {
+        this.output.off?.("drain", onDrain);
+        this.output.off?.("error", onWriteError);
+        this.output.off?.("close", onWriteClose);
+      };
+      const done = () => {
+        if (!callbackDone || waitingDrain) return;
+        cleanup();
+        resolve();
+      };
+      const rejectWith = (code) => {
+        cleanup();
+        const error = new ProtocolError(code);
+        this.fail(error);
+        reject(error);
+      };
+      const onDrain = () => { waitingDrain = false; done(); };
+      const onWriteError = () => rejectWith("output_error");
+      const onWriteClose = () => rejectWith("output_closed");
+      this.output.once?.("error", onWriteError);
+      this.output.once?.("close", onWriteClose);
+      try {
+        waitingDrain = this.output.write(encoded, (error) => {
+          if (error) { rejectWith("output_error"); return; }
+          callbackDone = true;
+          done();
+        }) === false;
+        if (waitingDrain) this.output.once?.("drain", onDrain);
+      } catch {
+        rejectWith("output_error");
+      }
+    });
+  }
+
+  async flush() {
+    await this.tail;
+    if (this.failure) throw this.failure;
+  }
+
+  dispose() {
+    this.output.off?.("error", this.onError);
+    this.output.off?.("close", this.onClose);
+  }
 }
 
 export function runAdapter({
   input = process.stdin,
   output = process.stdout,
-  errorOutput = process.stderr,
   env = process.env,
   sdkLoader = loadSdk,
-  monotonicSeconds,
+  writerOptions = {},
 } = {}) {
-  const send = makeSender(output);
   const decoder = new JsonlDecoder();
   const sessionAbortController = new AbortController();
   let started = false;
+  let stopped = false;
+  let stopOutcome;
+  let stopError;
   let sessionPromise;
   let activeSession;
+  let abortPromise = Promise.resolve();
+  let deadlineTimer;
   let settled = false;
-  const broker = new ToolBroker(send);
+  let resolveCompletion;
+  let rejectCompletion;
+  const completion = new Promise((resolve, reject) => { resolveCompletion = resolve; rejectCompletion = reject; });
+  let writer;
+  let broker;
 
-  return new Promise((resolve, reject) => {
-    const cleanup = () => {
-      input.off("data", onData);
-      input.off("end", onEnd);
-      input.off("error", onInputError);
-    };
-    const finish = (error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (error) reject(error);
-      else resolve();
-    };
-    const abortSession = (code) => {
-      sessionAbortController.abort(new ProtocolError(code));
-      broker.rejectAll(code);
-      if (activeSession && typeof activeSession.abort === "function") void activeSession.abort().catch(() => {});
-    };
-    const protocolFailure = (error) => {
-      abortSession(error instanceof ProtocolError ? error.code : "protocol_error");
+  const cleanupInput = () => {
+    input.off("data", onData);
+    input.off("end", onEnd);
+    input.off("error", onInputError);
+    input.pause?.();
+  };
+  const settle = async () => {
+    try { await sessionPromise; } catch {}
+    try { await abortPromise; } catch {}
+    clearTimeout(deadlineTimer);
+    if (!writer.failure) {
       try {
-        send({ v: PROTOCOL_VERSION, type: "error", code: error instanceof ProtocolError ? error.code : "protocol_error" });
+        if (stopError instanceof ProtocolError && stopOutcome === "protocol_error") {
+          await writer.send({ v: PROTOCOL_VERSION, type: "error", code: stopError.code });
+        }
+        await writer.send({
+          v: PROTOCOL_VERSION, type: "terminal", outcome: stopOutcome,
+          exit_code: SUCCESS_OUTCOMES.has(stopOutcome) ? 0 : 1,
+        });
+        await writer.flush();
       } catch {}
-      finish(error);
-    };
-    const handle = (value) => {
-      if (!started) {
-        const start = validateStart(value);
-        started = true;
-        sessionPromise = sdkLoader().then((sdk) => runSession(start, {
-          sdk,
-          apiKey: env.PI_API_KEY,
-          broker,
-          send,
-          sessionAbortController,
-          onSession: (value) => { activeSession = value; },
-          monotonicSeconds,
-        }));
-        sessionPromise.then(() => finish(), protocolFailure);
-        return;
-      }
-      if (value.type === "tool_result") {
-        broker.accept(value);
-        return;
-      }
-      if (value.type === "cancel") {
-        validateCancel(value);
-        abortSession("cancelled");
-        return;
-      }
-      fail(value.type === "start" ? "duplicate_start" : "invalid_message_type");
-    };
-    const onData = (chunk) => {
-      try {
-        for (const value of decoder.push(chunk)) handle(value);
-      } catch (error) {
-        protocolFailure(error);
-      }
-    };
-    const onEnd = () => {
-      try {
-        decoder.finish();
-      } catch (error) {
-        protocolFailure(error);
-        return;
-      }
-      abortSession("unexpected_eof");
-      finish(new ProtocolError(started ? "unexpected_eof" : "eof_before_start"));
-    };
-    const onInputError = () => {
-      abortSession("input_error");
-      finish(new ProtocolError("input_error"));
-    };
+    }
+    writer.dispose();
+    if (settled) return;
+    settled = true;
+    if (SUCCESS_OUTCOMES.has(stopOutcome)) resolveCompletion();
+    else rejectCompletion(stopError ?? new ProtocolError(stopOutcome));
+  };
+  const stop = (outcome, error = new ProtocolError(outcome)) => {
+    if (stopped) return false;
+    stopped = true;
+    stopOutcome = outcome;
+    stopError = error;
+    cleanupInput();
+    clearTimeout(deadlineTimer);
+    if (!sessionAbortController.signal.aborted) sessionAbortController.abort(error);
+    broker?.rejectAll(outcome);
+    if (activeSession && typeof activeSession.abort === "function") {
+      abortPromise = Promise.resolve().then(() => activeSession.abort()).catch(() => {});
+    }
+    void settle();
+    return true;
+  };
+  writer = new ProtocolWriter(output, { ...writerOptions, onFailure: (error) => stop("output_error", error) });
+  const send = (value) => writer.send(value);
+  broker = new ToolBroker(send);
 
-    try {
-      validateInstalledPiVersion();
-      send({
-        v: PROTOCOL_VERSION,
-        type: "hello",
-        pi_package: PI_PACKAGE,
-        pi_version: PI_VERSION,
-        registry_sha256: REGISTRY.sha256,
-      });
-    } catch (error) {
-      errorOutput.write(`${redactDiagnostic("adapter output failure", [env.PI_API_KEY])}\n`);
-      finish(error);
+  const handle = (value) => {
+    if (!started) {
+      const start = validateStart(value);
+      started = true;
+      deadlineTimer = setTimeout(() => stop("deadline_exceeded"), start.budget_ms);
+      sessionPromise = Promise.resolve()
+        .then(() => sdkLoader())
+        .then((sdk) => runSession(start, {
+          sdk, apiKey: env.PI_API_KEY, broker, send, sessionAbortController,
+          onSession: (value) => { activeSession = value; }, isStopped: () => stopped,
+        }));
+      sessionPromise.then(
+        (outcome) => stop(outcome),
+        (error) => {
+          if (!stopped) stop(error instanceof ProtocolError ? error.code : "session_failed", error);
+        },
+      );
       return;
     }
+    if (value.type === "tool_result") {
+      broker.accept(value);
+      return;
+    }
+    if (value.type === "cancel") {
+      validateCancel(value);
+      stop("cancelled");
+      return;
+    }
+    fail(value.type === "start" ? "duplicate_start" : "invalid_message_type");
+  };
+  function onData(chunk) {
+    try {
+      decoder.push(chunk, handle);
+    } catch (error) {
+      stop("protocol_error", error instanceof ProtocolError ? error : new ProtocolError("protocol_error"));
+    }
+  }
+  function onEnd() {
+    try { decoder.finish(); } catch (error) {
+      stop("protocol_error", error);
+      return;
+    }
+    stop(started ? "unexpected_eof" : "eof_before_start");
+  }
+  function onInputError() { stop("input_error"); }
+
+  try {
+    validateInstalledPiVersion();
+    void send({
+      v: PROTOCOL_VERSION, type: "hello", pi_package: PI_PACKAGE,
+      pi_version: PI_VERSION, registry_sha256: REGISTRY.sha256,
+    }).catch(() => {});
+  } catch (error) {
+    stop("startup_error", error);
+    return completion;
+  }
+  if (!stopped) {
     input.on("data", onData);
     input.on("end", onEnd);
     input.on("error", onInputError);
-  });
+  }
+  return completion;
+}
+
+export function isolateExecutable({ env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
+  const rawStdoutWrite = stdout.write.bind(stdout);
+  const protocolOutput = {
+    write: rawStdoutWrite,
+    on: stdout.on.bind(stdout), once: stdout.once.bind(stdout), off: stdout.off.bind(stdout),
+  };
+  for (const key of Object.keys(env)) {
+    if (!EXECUTABLE_ENV_ALLOWLIST.includes(key)) delete env[key];
+  }
+  const suppress = (_chunk, encoding, callback) => {
+    if (typeof encoding === "function") encoding();
+    else if (typeof callback === "function") callback();
+    return true;
+  };
+  stdout.write = suppress;
+  stderr.write = suppress;
+  for (const method of Object.keys(console)) {
+    if (typeof console[method] === "function") console[method] = () => {};
+  }
+  return protocolOutput;
 }
 
 async function main() {
   if (process.argv.length !== 2) throw new ProtocolError("argv_not_allowed");
-  await runAdapter();
+  const output = isolateExecutable();
+  await runAdapter({ output });
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
-  main().catch((error) => {
-    process.stderr.write(`${redactDiagnostic(error instanceof ProtocolError ? error.code : "adapter failed", [process.env.PI_API_KEY])}\n`);
-    process.exitCode = 1;
-  });
+  main().then(() => process.exit(0), () => process.exit(1));
 }
