@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 import time
 
 import pytest
@@ -311,21 +310,16 @@ def test_sdk_tool_recovery_store_is_isolated_per_execution(tmp_path) -> None:
         lease_expires_at=first_identity.lease_expires_at,
     )
 
-    first = loop._tool_recovery_store(first_identity, worker)
-    assert first is not None
-    with sqlite3.connect(first.path, isolation_level=None) as held:
-        held.execute("BEGIN IMMEDIATE")
-        started = time.monotonic()
-        second = loop._tool_recovery_store(second_identity, worker)
-        elapsed = time.monotonic() - started
+    first = loop._tool_recovery_path(first_identity, worker)
+    second = loop._tool_recovery_path(second_identity, worker)
 
-    assert second is not None and first.path != second.path
-    assert elapsed < 1
+    assert first is not None and second is not None and first != second
+    assert not first.exists() and not second.exists()
 
 
 def test_cli_worker_does_not_create_tool_recovery_store(tmp_path) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.tool_recovery_root = tmp_path / "tools"
 
-    assert loop._tool_recovery_store(make_execute_identity(), make_config().workers[0]) is None
+    assert loop._tool_recovery_path(make_execute_identity(), make_config().workers[0]) is None
     assert not loop.tool_recovery_root.exists()

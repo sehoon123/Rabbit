@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import time
 
 from cairn.dispatcher.tools.domain import ExecutionToolContext
 
@@ -38,8 +39,16 @@ class ToolRecoveryStore:
 
     _STAGES = frozenset({"artifact", "fact", "finish"})
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        timeout_seconds: float = 30,
+        deadline_monotonic: float | None = None,
+    ) -> None:
         self._path = str(Path(path).expanduser().resolve())
+        self._timeout_seconds = max(0.0, min(30.0, float(timeout_seconds)))
+        self._deadline_monotonic = deadline_monotonic
         if not self._path or self._path == ":memory:":
             raise ValueError("Tool recovery requires a durable filesystem path")
         try:
@@ -94,7 +103,10 @@ class ToolRecoveryStore:
         return self._path
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._path, timeout=30, isolation_level=None)
+        timeout = self._timeout_seconds
+        if self._deadline_monotonic is not None:
+            timeout = min(timeout, max(0.0, self._deadline_monotonic - time.monotonic()))
+        conn = sqlite3.connect(self._path, timeout=timeout, isolation_level=None)
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = FULL")
         conn.execute("PRAGMA journal_mode = WAL")

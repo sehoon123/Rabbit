@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import math
@@ -61,13 +62,18 @@ _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _ADAPTER_ERROR_CODES = frozenset(
     {
         "argv_not_allowed", "broker_closed", "budget_too_large", "duplicate_json_member",
-        "duplicate_pi_tool_call_id", "duplicate_tool_result", "empty_frame", "expected_start",
-        "frame_not_object", "frame_too_large", "invalid_artifact", "invalid_budget",
-        "invalid_finish_result", "invalid_json", "invalid_message_type", "invalid_publish_result",
-        "invalid_read_result", "invalid_registry_digest", "invalid_request_id", "invalid_terminate",
-        "invalid_tool_arguments", "invalid_tool_schema", "invalid_tool_status", "invalid_tools",
-        "invalid_utf8", "missing_api_key", "model_not_found", "output_closed", "output_drain_timeout",
-        "output_error", "output_frame_too_large", "output_queue_too_large", "output_write_aborted",
+        "duplicate_pi_tool_call_id", "duplicate_start", "duplicate_tool_result", "empty_frame",
+        "expected_start", "frame_not_object", "frame_too_large", "invalid_artifact",
+        "invalid_budget", "invalid_cancel_keys", "invalid_cancel_reason", "invalid_content_base64",
+        "invalid_cwd", "invalid_diagnostic", "invalid_fact", "invalid_finish_result", "invalid_json",
+        "invalid_keys", "invalid_message_type", "invalid_model", "invalid_pi_tool_call_id",
+        "invalid_prompt", "invalid_provider", "invalid_publish_result", "invalid_read_result",
+        "invalid_registry_digest", "invalid_request_id", "invalid_run_id", "invalid_start_keys",
+        "invalid_step", "invalid_system_prompt", "invalid_terminate", "invalid_tool_arguments",
+        "invalid_tool_description", "invalid_tool_keys", "invalid_tool_name", "invalid_tool_result_keys",
+        "invalid_tool_schema", "invalid_tool_status", "invalid_tools", "invalid_utf8", "missing_api_key",
+        "model_not_found", "output_closed", "output_drain_timeout", "output_error",
+        "output_frame_too_large", "output_queue_too_large", "output_write_aborted",
         "partial_frame_at_eof", "pi_package_unavailable", "pi_version_mismatch", "protocol_error",
         "publish_artifact_mismatch", "read_artifact_mismatch", "read_content_mismatch",
         "registry_digest_mismatch", "session_stopped", "teardown_timeout", "tool_call_aborted",
@@ -89,9 +95,16 @@ _SUCCESS_TERMINALS = frozenset({"domain_finished", "session_ended"})
 class PiSdkBridgeError(RuntimeError):
     """A coded bridge failure; protocol/provider text is never included."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, result: PiSdkRunResult | None = None):
         self.code = code if _SAFE_CODE.fullmatch(code) else "bridge_failure"
+        self.result = result
         super().__init__(self.code)
+
+    @property
+    def runtime_terminal_payload(self) -> dict[str, object | None]:
+        if self.result is not None:
+            return self.result.runtime_terminal_payload
+        return {"outcome": "failed", "exit_code": None, "reason": self.code}
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +117,9 @@ class PiSdkRunResult:
     usage_unavailable_reason: str | None
     process: ProcessResult
     terminal_outcome: str | None
+    terminal_validated: bool = False
+    protocol_eof_clean: bool = False
+    host_error_code: str | None = None
 
     @property
     def runtime_terminal_payload(self) -> dict[str, object | None]:
@@ -111,17 +127,40 @@ class PiSdkRunResult:
             return {
                 "outcome": "cancelled",
                 "exit_code": self.process.returncode,
-                "reason": self.process.cancel_reason or "sidecar_cancelled",
+                "reason": self.process.cancel_reason or self.host_error_code or "sidecar_cancelled",
             }
-        if self.process.returncode != 0:
+        if self.host_error_code is not None:
             return {
                 "outcome": "failed",
                 "exit_code": self.process.returncode,
-                "reason": self.terminal_outcome or "sidecar_exit",
+                "reason": self.host_error_code,
             }
-        if self.terminal_outcome is None:
-            return {"outcome": "lost", "exit_code": 0, "reason": "terminal_not_observed"}
-        return {"outcome": "settled", "exit_code": 0, "reason": None}
+        if not self.terminal_validated or self.terminal_outcome is None:
+            return {
+                "outcome": "failed" if self.process.returncode != 0 else "lost",
+                "exit_code": self.process.returncode,
+                "reason": "sidecar_exit" if self.process.returncode != 0 else "terminal_not_observed",
+            }
+        expected_exit = 0 if self.terminal_outcome in _SUCCESS_TERMINALS else 1
+        if not self.protocol_eof_clean:
+            return {
+                "outcome": "lost",
+                "exit_code": self.process.returncode,
+                "reason": "protocol_eof_not_observed",
+            }
+        if self.process.returncode != expected_exit:
+            return {
+                "outcome": "failed",
+                "exit_code": self.process.returncode,
+                "reason": "terminal_exit_mismatch",
+            }
+        if self.terminal_outcome not in _SUCCESS_TERMINALS:
+            return {
+                "outcome": "failed",
+                "exit_code": self.process.returncode,
+                "reason": self.terminal_outcome,
+            }
+        return {"outcome": "settled", "exit_code": self.process.returncode, "reason": None}
 
 
 def rabbit_call_id(execution_id: str, pi_tool_call_id: str) -> str:
@@ -265,7 +304,7 @@ def encode_tool_result(result: ToolResult, request_id: int) -> dict[str, object]
     if (
         type(result) is not ToolResult
         or type(request_id) is not int
-        or request_id < 1
+        or not 1 <= request_id <= 2**53 - 1
         or result.status not in {"success", "refusal", "uncertain"}
         or type(result.diagnostic) is not str
         or len(result.diagnostic.encode("utf-8")) > 16 * 1024
@@ -403,7 +442,7 @@ def _json_loads_strict(raw: bytes) -> dict[str, object]:
         validate_depth(value)
     except PiSdkBridgeError:
         raise
-    except (UnicodeError, json.JSONDecodeError, RecursionError, ValueError, OverflowError):
+    except (UnicodeError, json.JSONDecodeError, RecursionError, ValueError, OverflowError, MemoryError):
         raise PiSdkBridgeError("invalid_json") from None
     if type(value) is not dict:
         raise PiSdkBridgeError("frame_not_object")
@@ -435,8 +474,12 @@ class InteractiveJsonlProcess:
         self.cwd = resolved_cwd
         self.env = dict(env)
         self._process: subprocess.Popen[bytes] | None = None
+        self._process_group: int | None = None
+        self._root_ownership = "owned"
+        self._waitid_state = "unknown"
         self._frames: queue.Queue[object] = queue.Queue(maxsize=_QUEUE_SIZE)
-        self._writes: queue.Queue[_WriteRequest] = queue.Queue(maxsize=2)
+        self._writes: queue.Queue[_WriteRequest | object] = queue.Queue(maxsize=2)
+        self._writer_stop = threading.Event()
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._writer_thread: threading.Thread | None = None
@@ -458,6 +501,8 @@ class InteractiveJsonlProcess:
             )
         except OSError:
             raise PiSdkBridgeError("sidecar_spawn_failed") from None
+        if os.name == "posix" and self._process.pid != os.getpgrp():
+            self._process_group = self._process.pid
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
         self._writer_thread = threading.Thread(target=self._write_stdin, daemon=True)
@@ -532,37 +577,33 @@ class InteractiveJsonlProcess:
             return self._force
 
     def finish(self, *, timed_out: bool = False) -> ProcessResult:
+        """The bridge owner thread alone observes, signals, and reaps the root."""
         process = self._process
         assert process is not None
-        if process.poll() is None:
+        self._writer_stop.set()
+        with suppress(queue.Full):
+            self._writes.put_nowait(_WRITE_STOP)
+
+        exited = self._wait_root(0.25)
+        if not exited:
+            self._signal_owned_process(force=False)
+            exited = self._wait_root(_TERM_GRACE_SECONDS)
+        if not exited:
+            self._signal_owned_process(force=True)
+            exited = self._wait_root(_REAP_GRACE_SECONDS)
+
+        if not exited and self._root_ownership == "owned":
+            # Last bounded reap attempt; no cached PGID is used after this point.
             try:
-                process.wait(timeout=0.25)
+                process.wait(timeout=0)
             except subprocess.TimeoutExpired:
                 pass
-        if process.poll() is None:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                if os.name == "posix":
-                    os.killpg(process.pid, signal.SIGTERM)
-                else:
-                    process.terminate()
-            try:
-                process.wait(timeout=_TERM_GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    if os.name == "posix":
-                        os.killpg(process.pid, signal.SIGKILL)
-                    else:
-                        process.kill()
-        reaped = False
-        try:
-            process.wait(timeout=_REAP_GRACE_SECONDS)
-            reaped = True
-        except (subprocess.TimeoutExpired, ChildProcessError, OSError):
-            pass
-        if self._writer_thread is None or not self._writer_thread.is_alive():
-            with suppress(Exception):
-                if process.stdin is not None:
-                    process.stdin.close()
+            except (ChildProcessError, OSError):
+                self._lose_root_ownership()
+        self._writer_stop.set()
+        with suppress(Exception):
+            if process.stdin is not None:
+                process.stdin.close()
         for thread in (self._writer_thread, self._stdout_thread, self._stderr_thread):
             if thread is not None:
                 thread.join(timeout=1)
@@ -584,21 +625,130 @@ class InteractiveJsonlProcess:
             timed_out=timed_out,
             cancelled=self.cancel_reason is not None,
             cancel_reason=self.cancel_reason,
-            reaped=reaped,
+            reaped=process.returncode is not None,
             pipes_drained=pipes_drained,
             processes_remaining=None,
         )
 
+    def _wait_root(self, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while self._root_ownership == "owned":
+            observation = self._observe_root_without_reaping()
+            if observation == "exited":
+                self._final_group_probe_and_reap()
+                return True
+            if observation == "lost":
+                return True
+            if observation == "unsupported":
+                try:
+                    self._process.wait(timeout=max(0.0, deadline - time.monotonic()))  # type: ignore[union-attr]
+                    self._process_group = None
+                    return True
+                except subprocess.TimeoutExpired:
+                    return False
+                except (ChildProcessError, OSError):
+                    self._lose_root_ownership()
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.02, remaining))
+        return True
+
+    def _observe_root_without_reaping(self) -> str:
+        if self._root_ownership != "owned":
+            return "lost"
+        process = self._process
+        assert process is not None
+        required = ("waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT")
+        if os.name != "posix" or not all(hasattr(os, name) for name in required):
+            self._waitid_state = "unsupported"
+            return "unsupported"
+        try:
+            status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            self._lose_root_ownership()
+            return "lost"
+        except OSError as exc:
+            unsupported = {
+                value for name in ("ENOSYS", "EINVAL", "ENOTSUP")
+                if (value := getattr(errno, name, None)) is not None
+            }
+            if exc.errno in unsupported:
+                self._waitid_state = "unsupported"
+                return "unsupported"
+            self._lose_root_ownership()
+            return "lost"
+        self._waitid_state = "usable"
+        return "exited" if status is not None else "running"
+
+    def _final_group_probe_and_reap(self) -> None:
+        process = self._process
+        assert process is not None
+        # WNOWAIT retains the root PID as the ownership anchor through this final probe.
+        self._group_exists()
+        try:
+            process.wait(timeout=0)
+        except (subprocess.TimeoutExpired, ChildProcessError, OSError):
+            self._lose_root_ownership()
+        else:
+            self._process_group = None
+
+    def _signal_owned_process(self, *, force: bool) -> bool:
+        process = self._process
+        assert process is not None
+        observation = self._observe_root_without_reaping()
+        if observation == "exited":
+            self._final_group_probe_and_reap()
+            return False
+        if observation == "lost":
+            return False
+        action = process.kill if force else process.terminate
+        if observation == "unsupported":
+            # Without WNOWAIT, fail closed to the root handle rather than a cached PGID.
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                action()
+            return True
+        if self._group_exists() is True:
+            sig = signal.SIGKILL if force else signal.SIGTERM
+            group = self._process_group
+            if group is not None and group != os.getpgrp():
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(group, sig)
+                return True
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            action()
+        return True
+
+    def _group_exists(self) -> bool | None:
+        group = self._process_group
+        if group is None or self._root_ownership != "owned":
+            return None
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return None
+        except OSError as exc:
+            return False if exc.errno == errno.ESRCH else None
+        return True
+
+    def _lose_root_ownership(self) -> None:
+        self._root_ownership = "lost"
+        self._process_group = None
+
     def _write_stdin(self) -> None:
         process = self._process
         assert process is not None and process.stdin is not None
-        while True:
+        while not self._writer_stop.is_set():
             try:
                 request = self._writes.get(timeout=0.05)
             except queue.Empty:
-                if process.poll() is not None:
-                    return
                 continue
+            if request is _WRITE_STOP:
+                return
+            assert isinstance(request, _WriteRequest)
             try:
                 process.stdin.write(request.encoded)
                 process.stdin.flush()
@@ -694,6 +844,7 @@ class InteractiveJsonlProcess:
 
 
 _EOF = object()
+_WRITE_STOP = object()
 
 
 def _validate_hello(value: object) -> None:
@@ -721,7 +872,7 @@ def _tool_call_frame(value: object) -> tuple[int, str, str, object]:
     if (
         type(frame["v"]) is not int or frame["v"] != PROTOCOL_VERSION
         or type(frame["type"]) is not str or frame["type"] != "tool_call"
-        or type(request_id) is not int or request_id < 1
+        or type(request_id) is not int or not 1 <= request_id <= 2**53 - 1
         or type(frame["name"]) is not str
         or type(frame["pi_tool_call_id"]) is not str
     ):
@@ -859,12 +1010,22 @@ def run_pi_sdk_execute(
         raise PiSdkBridgeError("cwd_not_absolute")
 
     argv = tuple(adapter_argv) if adapter_argv is not None else default_adapter_argv()
-    process = InteractiveJsonlProcess(argv, absolute_cwd, build_child_environment(worker))
+    child_environment = build_child_environment(worker)
+    # Discovery may consume seconds; authority and deadline must be rechecked before spawn.
+    if cancellation.is_cancelled:
+        raise PiSdkBridgeError("cancelled_before_spawn")
+    if lease_failed():
+        raise PiSdkBridgeError("lease_failed_before_spawn")
+    if deadline_monotonic <= time.monotonic():
+        raise PiSdkBridgeError("deadline_exceeded")
+    process = InteractiveJsonlProcess(argv, absolute_cwd, child_environment)
     process.start()
     cancellation.attach_process(process)
     if lease is not None:
         lease.attach_process(process)
     terminal_outcome: str | None = None
+    terminal_validated = False
+    protocol_eof_clean = False
     agent_settled = False
     aborted = False
     domain_finished = False
@@ -876,7 +1037,7 @@ def run_pi_sdk_execute(
     cancel_deadline: float | None = None
     seen_request_ids: set[int] = set()
     session_started = False
-    active_tool_events: set[str] = set()
+    active_tool_events: dict[str, str] = {}
     admission_closed = False
 
     def write_stopped() -> bool:
@@ -969,6 +1130,8 @@ def run_pi_sdk_execute(
                 raise PiSdkBridgeError("unknown_frame")
             if protocol_error is not None and frame_type != "terminal":
                 raise PiSdkBridgeError("frame_after_error")
+            if agent_settled and frame_type in {"event", "tool_call"}:
+                raise PiSdkBridgeError("frame_after_agent_settled")
             if not session_started and not (
                 frame_type in {"error", "terminal"}
                 or (frame_type == "event" and frame.get("event") == "session_started")
@@ -1017,12 +1180,13 @@ def run_pi_sdk_execute(
                     pi_id = frame["pi_tool_call_id"]
                     if pi_id in active_tool_events:
                         raise PiSdkBridgeError("duplicate_tool_event_start")
-                    active_tool_events.add(pi_id)
+                    active_tool_events[pi_id] = frame["name"]
                 elif event == "tool_execution_end":
                     pi_id = frame["pi_tool_call_id"]
                     if pi_id not in active_tool_events:
                         raise PiSdkBridgeError("tool_event_end_without_start")
-                    active_tool_events.remove(pi_id)
+                    if active_tool_events.pop(pi_id) != frame["name"]:
+                        raise PiSdkBridgeError("tool_event_name_mismatch")
                 if event == "agent_settled":
                     agent_settled = True
                     aborted = bool(frame["aborted"])
@@ -1041,9 +1205,10 @@ def run_pi_sdk_execute(
                 protocol_error = PiSdkBridgeError(error["code"])
             elif frame_type == "terminal":
                 terminal_outcome, _exit_code = _terminal(frame)
+                terminal_validated = True
                 if not session_started and terminal_outcome in _SUCCESS_TERMINALS:
                     raise PiSdkBridgeError("terminal_before_session")
-                if active_tool_events:
+                if terminal_outcome in _SUCCESS_TERMINALS and active_tool_events:
                     raise PiSdkBridgeError("terminal_with_active_tool_event")
                 if terminal_outcome in _SUCCESS_TERMINALS and not agent_settled:
                     raise PiSdkBridgeError("terminal_before_agent_settled")
@@ -1052,6 +1217,8 @@ def run_pi_sdk_execute(
 
         if terminal_outcome == "domain_finished" and not domain_finished:
             raise PiSdkBridgeError("unconfirmed_domain_finish")
+        if domain_finished and terminal_outcome != "domain_finished":
+            raise PiSdkBridgeError("inconsistent_terminal")
         drain_deadline = min(
             deadline_monotonic + _TERM_GRACE_SECONDS,
             time.monotonic() + _POST_TERMINAL_DRAIN_SECONDS,
@@ -1061,6 +1228,7 @@ def run_pi_sdk_execute(
                 raise PiSdkBridgeError("post_terminal_eof_timeout")
             trailing = process.next_frame(0.02, allow_eof=True)
             if trailing is _EOF:
+                protocol_eof_clean = True
                 break
             if trailing is not None:
                 raise PiSdkBridgeError("frame_after_terminal")
@@ -1077,13 +1245,7 @@ def run_pi_sdk_execute(
         if lease is not None:
             lease.attach_process(None)
         result = process.finish(timed_out=timed_out)
-    if protocol_error is not None and not domain_finished:
-        raise PiSdkBridgeError(protocol_error.code)
-    if not domain_finished and (
-        terminal_outcome not in _SUCCESS_TERMINALS or result.returncode != 0
-    ):
-        raise PiSdkBridgeError(protocol_error.code if protocol_error else "sidecar_failed")
-    return PiSdkRunResult(
+    run_result = PiSdkRunResult(
         agent_settled=agent_settled,
         aborted=aborted,
         domain_finished=domain_finished,
@@ -1092,4 +1254,17 @@ def run_pi_sdk_execute(
         usage_unavailable_reason=None if usage is not None else "provider_usage_not_emitted",
         process=result,
         terminal_outcome=terminal_outcome,
+        terminal_validated=terminal_validated,
+        protocol_eof_clean=protocol_eof_clean,
+        host_error_code=None if protocol_error is None else protocol_error.code,
     )
+    if protocol_error is not None and not domain_finished:
+        raise PiSdkBridgeError(protocol_error.code, run_result)
+    if not domain_finished and (
+        terminal_outcome not in _SUCCESS_TERMINALS or result.returncode != 0
+    ):
+        raise PiSdkBridgeError(
+            protocol_error.code if protocol_error else terminal_outcome or "sidecar_failed",
+            run_result,
+        )
+    return run_result

@@ -42,7 +42,8 @@ LOG = logging.getLogger(__name__)
 
 def run_execute_task(config, client, container_manager, project, export_yaml, step,
                      worker, identity: ExecuteIdentity, release_key: str, commit_key: str,
-                     cancellation, *, recovery_store=None, tool_recovery_store=None) -> str:
+                     cancellation, *, recovery_store=None, tool_recovery_store=None,
+                     tool_recovery_path=None) -> str:
     pid = project.project.id
     runtime_observation: dict[str, dict[str, object | None]] = {}
     if recovery_store is None:
@@ -51,6 +52,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
             config, client, container_manager, project, export_yaml, step, worker,
             identity, release_key, commit_key, cancellation,
             tool_recovery_store=tool_recovery_store,
+            tool_recovery_path=tool_recovery_path,
             runtime_observation=runtime_observation,
         )
         report_runtime_terminal_best_effort(
@@ -137,6 +139,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
             recovery=record,
             checkpoint=checkpoint,
             tool_recovery_store=tool_recovery_store,
+            tool_recovery_path=tool_recovery_path,
             runtime_observation=runtime_observation,
         )
     except Exception:
@@ -244,6 +247,7 @@ def _run_pi_sdk_task(
     recovery: dict | None,
     checkpoint,
     tool_recovery_store,
+    tool_recovery_path,
     runtime_observation: dict[str, dict[str, object | None]],
 ) -> str:
     lease = HeartbeatLease.for_step(
@@ -258,18 +262,26 @@ def _run_pi_sdk_task(
     lease_stopped = False
     domain_finished = False
     try:
-        if tool_recovery_store is None:
-            raise PiSdkBridgeError("tool_recovery_unavailable")
         if cancellation.is_cancelled or lease.failure is not None:
             raise PiSdkBridgeError("sdk_authority_stopped")
+        timeout = config.tasks.execute.timeout
+        deadline = time.monotonic() + timeout
+        if tool_recovery_store is None and tool_recovery_path is not None:
+            from cairn.dispatcher.tools import ToolRecoveryStore
+
+            tool_recovery_store = ToolRecoveryStore(
+                tool_recovery_path,
+                timeout_seconds=max(0.0, deadline - time.monotonic()),
+                deadline_monotonic=deadline,
+            )
+        if tool_recovery_store is None:
+            raise PiSdkBridgeError("tool_recovery_unavailable")
         cwd = Path(container_manager.ensure_running(project.project.id)).resolve()
         if cancellation.is_cancelled or lease.failure is not None or project.project.status != "active":
             best_effort_release(
                 client, project.project.id, step.id, worker.name, identity, release_key,
             )
             return "cancelled"
-        timeout = config.tasks.execute.timeout
-        deadline = time.monotonic() + timeout
         prompt = operator_context(project) + render_prompt(
             load_prompt(config.runtime.prompt_group, "execute_sdk.md"),
             {
@@ -301,6 +313,7 @@ def _run_pi_sdk_task(
             lease.stop()
             lease_stopped = True
             if checkpoint is not None:
+                # Next lifecycle unit: recover a missing runtime event from this marker after a crash.
                 checkpoint(sdk_domain_finished=True, sdk_outcome_fact_id=fact_id)
 
         result = run_pi_sdk_execute(
@@ -321,11 +334,13 @@ def _run_pi_sdk_task(
         )
         return "cancelled" if cancellation.is_cancelled else "failed"
     except PiSdkBridgeError as exc:
-        runtime_observation["payload"] = {
-            "outcome": "cancelled" if cancellation.is_cancelled else "failed",
-            "exit_code": None,
-            "reason": cancellation.reason if cancellation.is_cancelled else exc.code,
-        }
+        runtime_observation["payload"] = exc.runtime_terminal_payload
+        if cancellation.is_cancelled and exc.result is None:
+            runtime_observation["payload"] = {
+                "outcome": "cancelled",
+                "exit_code": None,
+                "reason": cancellation.reason,
+            }
         LOG.warning(
             "Pi SDK Execute failed project=%s step=%s code=%s",
             project.project.id,
@@ -374,7 +389,7 @@ def _run_execute_task_once(
     commit_key: str,
     cancellation: TaskCancellation,
     *, recovery=None, checkpoint=None, tool_recovery_store=None,
-    runtime_observation=None,
+    tool_recovery_path=None, runtime_observation=None,
 ) -> str:
     if worker.type == "pi" and worker.pi_execute_backend == "sdk":
         return _run_pi_sdk_task(
@@ -382,6 +397,7 @@ def _run_execute_task_once(
             identity, release_key, cancellation,
             recovery=recovery, checkpoint=checkpoint,
             tool_recovery_store=tool_recovery_store,
+            tool_recovery_path=tool_recovery_path,
             runtime_observation=runtime_observation if runtime_observation is not None else {},
         )
 

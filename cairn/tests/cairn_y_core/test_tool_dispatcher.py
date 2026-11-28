@@ -25,6 +25,7 @@ from cairn.dispatcher.tools import (
     ToolDispatcher,
     ToolRecoveryConflict,
     ToolRecoveryStore,
+    ToolRecoveryUnavailable,
     ToolRegistry,
     render_tool_prompt_summary,
     render_tool_schemas,
@@ -164,6 +165,26 @@ class FakeClient:
         if isinstance(self.content, BaseException):
             raise self.content
         return self.content
+
+
+def test_tool_recovery_initialization_is_bounded_by_execution_deadline(tmp_path) -> None:
+    path = tmp_path / "deadline-lock.db"
+    ToolRecoveryStore(path)
+    lock = sqlite3.connect(path, isolation_level=None)
+    lock.execute("BEGIN IMMEDIATE")
+    bounded = ToolRecoveryStore(
+        path,
+        timeout_seconds=5,
+        deadline_monotonic=time.monotonic() + 0.1,
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(ToolRecoveryUnavailable):
+            bounded.open_execution(context(deadline_monotonic=started + 0.1))
+    finally:
+        lock.rollback()
+        lock.close()
+    assert time.monotonic() - started < 1
 
 
 def recovery() -> ToolRecoveryStore:

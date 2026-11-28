@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { availableWorkerPresets } from "./workerPresets.js";
 import cytoscape from "cytoscape";
 import dagre from "cytoscape-dagre";
 import elk from "cytoscape-elk";
@@ -6028,7 +6029,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
               <option value="" disabled>
                 选择模型模板
               </option>
-              {WORKER_PRESETS.map((preset) => (
+              {availableWorkerPresets(draft, WORKER_PRESETS).map((preset) => (
                 <option key={preset.id} value={preset.id}>
                   {preset.label}
                 </option>

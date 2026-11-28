@@ -32,7 +32,6 @@ from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.startup_healthcheck import format_failure_summary, run_startup_healthchecks
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
-from cairn.dispatcher.tools.recovery import ToolRecoveryStore
 from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.dispatcher.tasks.decide import run_decide_task, run_decision_receipt_recovery
@@ -137,15 +136,15 @@ class DispatcherLoop:
             }
         )
 
-    def _tool_recovery_store(
+    def _tool_recovery_path(
         self, identity: ExecuteIdentity, worker: WorkerConfig,
-    ) -> ToolRecoveryStore | None:
+    ) -> Path | None:
         root = getattr(self, "tool_recovery_root", None)
         if root is None or worker.type != "pi" or worker.pi_execute_backend != "sdk":
             return None
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         digest = hashlib.sha256(identity.execution_id.encode("ascii")).hexdigest()
-        return ToolRecoveryStore(root / f"{digest}.sqlite")
+        return root / f"{digest}.sqlite"
 
     def close(self) -> None:
         if self.futures:
@@ -976,7 +975,7 @@ class DispatcherLoop:
                     project, export_yaml, step, worker, identity, release_key,
                     record["commit_key"], cancellation := TaskCancellation(),
                     recovery_store=store,
-                    tool_recovery_store=self._tool_recovery_store(identity, worker),
+                    tool_recovery_path=self._tool_recovery_path(identity, worker),
                 )
             except Exception:
                 LOG.exception("提交执行恢复任务失败 项目=%s 步骤=%s", project.project.id, step.id)
@@ -1131,7 +1130,7 @@ class DispatcherLoop:
                 run_execute_task, self.config, self.client, self.container_manager,
                 project, export_yaml, step, worker, identity, release_key,
                 record["commit_key"], cancellation := TaskCancellation(),
-                tool_recovery_store=self._tool_recovery_store(identity, worker),
+                tool_recovery_path=self._tool_recovery_path(identity, worker),
                 **({"recovery_store": store} if store else {}),
             )
         except Exception:

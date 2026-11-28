@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -21,6 +22,7 @@ from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
 from cairn.dispatcher.sessions import pi_sdk
 from cairn.dispatcher.sessions.pi_sdk import (
     MAX_FRAME_BYTES,
+    InteractiveJsonlProcess,
     PiSdkBridgeError,
     build_child_environment,
     decode_tool_call,
@@ -30,6 +32,7 @@ from cairn.dispatcher.sessions.pi_sdk import (
     run_pi_sdk_execute,
 )
 from cairn.dispatcher.tasks import execute
+from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.dispatcher.tools import ExecutionToolContext, ToolDispatcher, ToolRecoveryStore
 from cairn.dispatcher.tools.domain import StepRef, ToolResult
 from cairn.dispatcher.tools.registry import DEFAULT_TOOL_REGISTRY
@@ -453,15 +456,77 @@ time.sleep(30)
         encoding="utf-8",
     )
     started = time.monotonic()
-    with pytest.raises(PiSdkBridgeError, match="sidecar_write"):
+    with pytest.raises(PiSdkBridgeError, match="sidecar_write") as failure:
         run_pi_sdk_execute(
-            worker=_worker(), prompt="x" * (2 * 1024 * 1024), cwd=tmp_path,
+            worker=_worker(), prompt="x" * (200 * 1024), cwd=tmp_path,
             dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
             deadline_monotonic=time.monotonic() + 0.15,
             on_domain_finish=lambda _fact: None,
             adapter_argv=(sys.executable, str(sidecar)),
         )
     assert time.monotonic() - started < 4
+    assert failure.value.result is not None and failure.value.result.process.reaped
+    assert failure.value.result.process.processes_remaining is None
+
+
+def test_process_group_is_never_signalled_after_root_ownership_loss(
+    monkeypatch, tmp_path,
+) -> None:
+    process = InteractiveJsonlProcess((sys.executable, "sidecar.py"), tmp_path, {})
+
+    class Root:
+        pid = 12345
+        returncode = None
+        terminate_calls = 0
+        kill_calls = 0
+
+        def terminate(self):
+            self.terminate_calls += 1
+
+        def kill(self):
+            self.kill_calls += 1
+
+    root = Root()
+    process._process = root
+    process._process_group = root.pid
+    group_signals = []
+    monkeypatch.setattr(
+        pi_sdk.os, "waitid", lambda *_args: (_ for _ in ()).throw(ChildProcessError()),
+        raising=False,
+    )
+    for name, value in {
+        "P_PID": 1, "WEXITED": 2, "WNOHANG": 4, "WNOWAIT": 8,
+    }.items():
+        monkeypatch.setattr(pi_sdk.os, name, value, raising=False)
+    monkeypatch.setattr(pi_sdk.os, "killpg", lambda *args: group_signals.append(args))
+
+    assert process._signal_owned_process(force=True) is False
+    assert process._root_ownership == "lost"
+    assert process._process_group is None
+    assert group_signals == [] and root.kill_calls == 0
+
+
+def test_safe_request_id_is_rejected_before_dispatch(tmp_path) -> None:
+    class Dispatcher:
+        context = _no_tool_dispatcher().context
+        calls = 0
+
+        def invoke(self, _call):
+            self.calls += 1
+            raise AssertionError("unsafe request id reached the dispatcher")
+
+    dispatcher = Dispatcher()
+    body = '''send({"v":1,"type":"event","event":"session_started"})
+send({"v":1,"type":"tool_call","request_id":9007199254740992,"pi_tool_call_id":"pi_" + "1" * 64,"name":"finish_step","arguments":{"outcome_fact_id":"f001"}})'''
+    with pytest.raises(PiSdkBridgeError, match="invalid_tool_call"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=dispatcher, cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / "unsafe_request.py", body),
+        )
+    assert dispatcher.calls == 0
 
 
 def test_cancel_grace_expires_while_endless_events_arrive(tmp_path) -> None:
@@ -641,6 +706,48 @@ time.sleep(2)'''
     protocol.close()
 
 
+def test_provider_failure_keeps_terminal_and_process_runtime_evidence(tmp_path) -> None:
+    body = (
+        'send({"v":1,"type":"event","event":"session_started"})\n'
+        'send({"v":1,"type":"error","code":"model_not_found"})\n'
+        'send({"v":1,"type":"terminal","outcome":"model_not_found","exit_code":1})\n'
+        'sys.exit(1)'
+    )
+    with pytest.raises(PiSdkBridgeError, match="model_not_found") as failure:
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / "provider_error.py", body),
+        )
+    assert failure.value.result is not None
+    assert failure.value.result.terminal_validated
+    assert failure.value.result.protocol_eof_clean
+    assert failure.value.runtime_terminal_payload == {
+        "outcome": "failed", "exit_code": 1, "reason": "model_not_found",
+    }
+
+
+def test_python_error_allowlist_covers_adapter_protocol_codes() -> None:
+    source = (Path(pi_sdk.__file__).resolve().parents[4] / "pi-sdk" / "adapter.mjs").read_text()
+    emitted = set(re.findall(
+        r'(?:fail|new ProtocolError)\(\s*["\']([a-z][a-z0-9_]+)', source,
+    ))
+    emitted.update(re.findall(
+        r'exactKeys\([^;]*?["\']([a-z][a-z0-9_]+)["\']\s*\)', source, re.S,
+    ))
+    emitted.update(re.findall(
+        r'boundedString\([^;]*?["\']([a-z][a-z0-9_]+)["\']\s*\)', source, re.S,
+    ))
+    emitted.discard("utf8")  # Buffer encoding argument crossed by the boundedString source regex.
+    emitted.update({
+        "duplicate_start", "invalid_content_base64", "output_queue_too_large",
+        "teardown_timeout", "total_output_too_large",
+    })
+    assert emitted <= pi_sdk._ADAPTER_ERROR_CODES
+
+
 def test_json_limits_return_fixed_host_codes() -> None:
     deep = (b'{"x":' * 70) + b"0" + (b"}" * 70)
     with pytest.raises(PiSdkBridgeError) as depth:
@@ -680,7 +787,7 @@ def test_default_node_argv_resolves_relative_path_before_workspace_launch(
     assert Path(argv[1]).is_absolute()
 
 
-def test_confirmed_finish_survives_later_bridge_and_heartbeat_failure(
+def test_confirmed_finish_survives_inflight_heartbeat_409_and_bridge_failure(
     monkeypatch, tmp_path,
 ) -> None:
     payload = make_config().model_dump()
@@ -697,7 +804,7 @@ def test_confirmed_finish_survives_later_bridge_and_heartbeat_failure(
 
     def finish_then_fail(**kwargs):
         kwargs["on_domain_finish"]("f002")
-        lease.failure = object()
+        lease.failure = ApiResult(409, text="execution already finished")
         raise PiSdkBridgeError("heartbeat_lease_failed")
 
     monkeypatch.setattr(execute, "run_pi_sdk_execute", finish_then_fail)
@@ -732,6 +839,18 @@ def test_real_execute_wrapper_checkpoints_finish_and_runtime_event(
     )
     identity = ExecuteIdentity.from_headers(claimed.headers)
     protocol = _protocol(server, monkeypatch)
+    request = protocol._request_json
+    runtime_event_sends = 0
+
+    def commit_event_then_drop(method, path, json, headers, **kwargs):
+        nonlocal runtime_event_sends
+        result = request(method, path, json, headers, **kwargs)
+        if "/executions/" in path and path.endswith("/events"):
+            runtime_event_sends += 1
+            return ApiResult(0, text="response lost", uncertain=True)
+        return result
+
+    monkeypatch.setattr(protocol, "_request_json", commit_event_then_drop)
     project = protocol.get_project(project_id)
     step = next(item for item in project.steps if item.id == step_id)
     payload = make_config().model_dump()
@@ -741,7 +860,13 @@ def test_real_execute_wrapper_checkpoints_finish_and_runtime_event(
     payload["workers"][0] = _worker().model_dump()
     payload["workers"][0]["task_types"] = ["decide", "execute"]
     config = DispatchConfig.model_validate(payload)
-    adapter = _fake_sidecar(tmp_path / "wrapper_sidecar.py")
+    adapter_path = tmp_path / "wrapper_sidecar.py"
+    adapter = _fake_sidecar(adapter_path)
+    adapter_path.write_text(
+        adapter_path.read_text(encoding="utf-8")
+        + 'send({"v":1,"type":"event","event":"provider_turn","stop_category":"other"})\n',
+        encoding="utf-8",
+    )
     real_run = execute.run_pi_sdk_execute
     monkeypatch.setattr(
         execute, "run_pi_sdk_execute",
@@ -758,22 +883,102 @@ def test_real_execute_wrapper_checkpoints_finish_and_runtime_event(
 
     record = recovery.load(project_id, step_id)
     assert outcome == "success"
-    assert record is not None and record["status"] == "done"
+    assert record is not None and record["status"] == "runtime_event_pending"
     assert record["sdk_domain_finished"] is True
-    assert record["runtime_terminal_recorded"] is True
+    assert record["runtime_terminal_recorded"] is False
+    assert runtime_event_sends == 2
+    monkeypatch.setattr(protocol, "_request_json", request)
+    record["retry_after"] = 0
+    recovery.save(record)
+    assert run_runtime_event_task(protocol, project_id, step_id, recovery) == "delivered"
+    replayed = recovery.load(project_id, step_id)
+    assert replayed is not None and replayed["status"] == "done"
+    assert replayed["runtime_terminal_recorded"] is True
     with db.get_conn() as conn:
-        event = conn.execute(
+        events = conn.execute(
             "SELECT payload_json FROM events WHERE project_id = ? AND type = 'runtime_terminal'",
             (project_id,),
-        ).fetchone()
+        ).fetchall()
         execution = conn.execute(
             "SELECT status, cleanup_confirmed FROM executions WHERE execution_id = ?",
             (identity.execution_id,),
         ).fetchone()
-    assert json.loads(event["payload_json"])["payload"] == {
-        "outcome": "settled", "exit_code": 0, "reason": None,
-    }
+    assert len(events) == 1
+    payload = json.loads(events[0]["payload_json"])["payload"]
+    assert payload["outcome"] == "failed"
+    assert payload["reason"] == "frame_after_terminal"
+    assert payload["exit_code"] is not None
     assert tuple(execution) == ("succeeded", 0)
+    protocol.close()
+
+
+def test_finish_commit_with_both_responses_lost_preserves_domain_authority(
+    server: TestClient, monkeypatch, tmp_path,
+) -> None:
+    created = server.post(
+        "/projects", headers={"Idempotency-Key": "finish-drop-project"},
+        json={"title": "sdk", "origin": "origin", "goal": "finish"},
+    )
+    project_id = created.json()["project"]["id"]
+    step_id = server.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "inspect", "creator": "decider"},
+    ).json()["id"]
+    claimed = server.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "finish-drop-claim"}, json={"worker": "pi-sdk"},
+    )
+    identity = ExecuteIdentity.from_headers(claimed.headers)
+    protocol = _protocol(server, monkeypatch)
+    request = protocol._request_json
+    finish_sends = 0
+
+    def commit_finish_then_drop(method, path, json, headers, **kwargs):
+        nonlocal finish_sends
+        result = request(method, path, json, headers, **kwargs)
+        if path.endswith("/finish"):
+            finish_sends += 1
+            return ApiResult(0, text="response lost", uncertain=True)
+        return result
+
+    monkeypatch.setattr(protocol, "_request_json", commit_finish_then_drop)
+    project = protocol.get_project(project_id)
+    step = next(item for item in project.steps if item.id == step_id)
+    payload = make_config().model_dump()
+    payload["runtime"].update({"execution": "local", "interval": 30})
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path / "workspaces")}
+    payload["workers"][0] = _worker().model_dump()
+    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    config = DispatchConfig.model_validate(payload)
+    adapter = _fake_sidecar(tmp_path / "finish_drop_sidecar.py")
+    real_run = execute.run_pi_sdk_execute
+    monkeypatch.setattr(
+        execute, "run_pi_sdk_execute",
+        lambda **kwargs: real_run(**kwargs, adapter_argv=adapter),
+    )
+
+    outcome = execute.run_execute_task(
+        config, protocol, LocalBackend(config.local), project, "facts: []", step,
+        config.workers[0], identity, "finish-drop-release", "unused-commit",
+        TaskCancellation(),
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "finish-drop-tools.sqlite"),
+    )
+
+    detail = server.get(f"/projects/{project_id}").json()
+    finished_step = next(item for item in detail["steps"] if item["id"] == step_id)
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?", (identity.execution_id,),
+        ).fetchone()
+        facts = conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE producer_execution_id = ?", (identity.execution_id,),
+        ).fetchone()[0]
+    assert outcome == "failed"
+    assert finish_sends == 2
+    assert tuple(execution) == ("succeeded",)
+    assert finished_step["to"] is not None
+    assert facts == 1
     protocol.close()
 
 
@@ -812,3 +1017,9 @@ time.sleep(2)'''
     assert result.domain_finished and finished == ["f001"]
     assert dispatcher.calls == 1
     assert result.process.returncode != 0
+    assert result.host_error_code == "tool_call_after_authority_closed"
+    assert result.runtime_terminal_payload == {
+        "outcome": "failed",
+        "exit_code": result.process.returncode,
+        "reason": "tool_call_after_authority_closed",
+    }
