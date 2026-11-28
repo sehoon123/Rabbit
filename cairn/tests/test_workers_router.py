@@ -313,6 +313,24 @@ def test_worker_config_proxy_returns_masked_config(client, monkeypatch):
     assert resp.json()["workers"][0]["name"] == "mock-1"
 
 
+def test_worker_config_proxy_round_trips_pi_execute_backend(client, monkeypatch):
+    _patch_internal_request(
+        monkeypatch,
+        response=_FakeResponse({
+            "workers": [{
+                "name": "pi-sdk", "type": "pi", "enabled": True,
+                "task_types": ["execute"], "max_running": 1, "priority": 0,
+                "env": {}, "secret_env_keys": [], "pi_execute_backend": "sdk",
+            }],
+        }),
+    )
+
+    response = client.get("/api/workers/config")
+
+    assert response.status_code == 200
+    assert response.json()["workers"][0]["pi_execute_backend"] == "sdk"
+
+
 def test_worker_config_update_proxies_payload(client, monkeypatch):
     seen = {}
 

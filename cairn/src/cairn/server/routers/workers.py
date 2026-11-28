@@ -513,7 +513,7 @@ def worker_observability() -> WorkerObservability:
     )
 
 
-@router.get("/config", response_model=WorkerConfigResponse)
+@router.get("/config", response_model=WorkerConfigResponse, response_model_exclude_none=True)
 def get_worker_config() -> WorkerConfigResponse:
     """Return editable worker configuration with secret values masked."""
     payload = _request_internal_json(
@@ -525,7 +525,7 @@ def get_worker_config() -> WorkerConfigResponse:
     return WorkerConfigResponse.model_validate(payload)
 
 
-@router.put("/config", response_model=WorkerConfigResponse)
+@router.put("/config", response_model=WorkerConfigResponse, response_model_exclude_none=True)
 def update_worker_config(config: WorkerConfigUpdate, request: Request) -> WorkerConfigResponse:
     """Persist and apply the dispatcher worker list.
 

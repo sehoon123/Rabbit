@@ -117,10 +117,14 @@ class HeartbeatLease:
     def attach_process(self, process: ExecProcess | None) -> None:
         with self._lock:
             self._process = process
+            failed = self._failure is not None
+        if process is not None and failed:
+            process.kill()
 
     @property
     def failure(self) -> HeartbeatFailure | None:
-        return self._failure
+        with self._lock:
+            return self._failure
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval):
@@ -143,12 +147,14 @@ class HeartbeatLease:
             return
 
     def _fail(self, status_code: int | None, text: str) -> None:
-        self._failure = HeartbeatFailure(status_code, text)
+        with self._lock:
+            if self._failure is not None:
+                return
+            self._failure = HeartbeatFailure(status_code, text)
+            process = self._process
         LOG.warning(
             "心跳失败 scope=%s 工人=%s 状态=%s",
             self._scope, self._worker_name, status_code,
         )
-        with self._lock:
-            process = self._process
         if process is not None:
             process.kill()

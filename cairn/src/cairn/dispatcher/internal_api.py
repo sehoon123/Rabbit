@@ -191,6 +191,8 @@ def _preserve_masked_secrets(
                     old_value = existing.env.get(key)
                     if old_value:
                         env[key] = old_value
+            if worker_data.get("pi_execute_backend") is None:
+                worker_data["pi_execute_backend"] = existing.pi_execute_backend
         worker_data["env"] = env
         worker_data.pop("secret_env_keys", None)
         resolved.append(worker_data)
@@ -574,7 +576,12 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
         try:
             result = _run_single_startup_healthcheck_compat(config, loop.container_manager, worker)
         except Exception as exc:
-            LOG.warning("worker connectivity test failed before command execution worker=%s", worker.name, exc_info=True)
+            LOG.warning("worker connectivity test failed before command execution worker=%s", worker.name)
+            preview = (
+                _validation_detail(exc)["message"]
+                if isinstance(exc, ValidationError)
+                else "worker connectivity check failed before command execution"
+            )
             return {
                 "worker_name": worker.name,
                 "ok": False,
@@ -582,8 +589,8 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
                 "duration_ms": 0,
                 "http_status": None,
                 "response_preview": "",
-                "stderr_preview": str(exc),
-                "preview": str(exc),
+                "stderr_preview": preview,
+                "preview": preview,
                 "command": "-",
             }
         unhealthy_until = getattr(loop, "worker_unhealthy_until", None)

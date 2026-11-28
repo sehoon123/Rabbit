@@ -59,6 +59,16 @@ def test_task_cancellation_keeps_first_reason_and_cancels_late_process() -> None
     assert process.cancelled == ["project stopped"]
 
 
+def test_heartbeat_failure_is_replayed_to_process_attached_later() -> None:
+    lease = HeartbeatLease(lambda: ApiResult(409, text="lost"), "intent", "worker", interval=60)
+    lease._fail(409, "lost")
+    process = FakeProcess()
+
+    lease.attach_process(process)
+
+    assert process.kill_count == 1
+
+
 def test_heartbeat_conflict_failure_kills_attached_process() -> None:
     process = FakeProcess()
     lease = HeartbeatLease(lambda: ApiResult(409, text="lost"), "intent", "worker", interval=60)

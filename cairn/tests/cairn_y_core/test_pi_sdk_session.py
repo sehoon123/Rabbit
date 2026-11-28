@@ -17,6 +17,8 @@ from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIden
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
+from cairn.dispatcher.sessions import pi_sdk
 from cairn.dispatcher.sessions.pi_sdk import (
     MAX_FRAME_BYTES,
     PiSdkBridgeError,
@@ -24,10 +26,12 @@ from cairn.dispatcher.sessions.pi_sdk import (
     decode_tool_call,
     rabbit_call_id,
     PiSdkRunResult,
+    _json_loads_strict,
     run_pi_sdk_execute,
 )
 from cairn.dispatcher.tasks import execute
 from cairn.dispatcher.tools import ExecutionToolContext, ToolDispatcher, ToolRecoveryStore
+from cairn.dispatcher.tools.domain import StepRef, ToolResult
 from cairn.dispatcher.tools.registry import DEFAULT_TOOL_REGISTRY
 from cairn.server import db
 from cairn.server.app import app
@@ -170,6 +174,9 @@ def test_execute_sdk_branch_uses_domain_finish_and_never_compatibility_conclude(
     assert outcome == "success"
     assert lease.started and lease.stopped
     assert client.concluded == [] and client.released == []
+    assert client.runtime_events[0][4] == {
+        "outcome": "failed", "exit_code": 1, "reason": "sidecar_exit",
+    }
 
 
 def test_call_identity_decode_result_and_environment_are_strict(monkeypatch) -> None:
@@ -341,6 +348,7 @@ def test_session_ended_without_finish_is_not_domain_success(tmp_path) -> None:
         on_domain_finish=lambda _fact: None,
         adapter_argv=_protocol_only_sidecar(
             tmp_path / "ended.py",
+            'send({"v":1,"type":"event","event":"session_started"})\n'
             'send({"v":1,"type":"event","event":"agent_settled","aborted":False})\n'
             'send({"v":1,"type":"terminal","outcome":"session_ended","exit_code":0})',
         ),
@@ -417,3 +425,390 @@ def test_malformed_hello_and_session_without_finish_fail_closed(
             on_domain_finish=lambda _fact: None,
             adapter_argv=_fake_sidecar(tmp_path / "bad.py", digest="0" * 64),
         )
+
+
+def _no_tool_dispatcher():
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000096",
+        project_epoch=0, generation=1, lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class Dispatcher:
+        context = type("Context", (), {"identity": identity})()
+
+        def invoke(self, _call):
+            raise AssertionError("must not invoke")
+
+    return Dispatcher()
+
+
+def test_never_read_stdin_cannot_block_deadline_or_reap(tmp_path) -> None:
+    sidecar = tmp_path / "never_read.py"
+    sidecar.write_text(
+        f'''import json, sys, time
+sys.stdout.write(json.dumps({{"v":1,"type":"hello","pi_package":"@earendil-works/pi-coding-agent","pi_version":"1.6.0","registry_sha256":"{DEFAULT_TOOL_REGISTRY.sha256}"}}) + "\\n")
+sys.stdout.flush()
+time.sleep(30)
+''',
+        encoding="utf-8",
+    )
+    started = time.monotonic()
+    with pytest.raises(PiSdkBridgeError, match="sidecar_write"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="x" * (2 * 1024 * 1024), cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 0.15,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=(sys.executable, str(sidecar)),
+        )
+    assert time.monotonic() - started < 4
+
+
+def test_cancel_grace_expires_while_endless_events_arrive(tmp_path) -> None:
+    body = (
+        'send({"v":1,"type":"event","event":"session_started"})\n'
+        'while True:\n'
+        ' send({"v":1,"type":"event","event":"provider_turn","stop_category":"other"})\n'
+        ' time.sleep(0.005)'
+    )
+    cancellation = TaskCancellation()
+    threading.Timer(0.1, lambda: cancellation.cancel("operator_update")).start()
+    started = time.monotonic()
+    with pytest.raises(PiSdkBridgeError, match="cancel_grace_exceeded"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=cancellation,
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / "events.py", body),
+        )
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        (
+            'send({"v":1,"type":"event","event":"session_started"})\n'
+            'send({"v":1,"type":"event","event":"agent_settled","aborted":False})\n'
+            'send({"v":1,"type":"terminal","outcome":"session_ended","exit_code":0})\n'
+            'send({"v":1,"type":"event","event":"provider_turn","stop_category":"other"})',
+            "frame_after_terminal",
+        ),
+        (
+            'send({"v":1,"type":"event","event":"session_started"})\n'
+            'send({"v":1,"type":"error","code":"invalid_json"})\n'
+            'send({"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":"pi_" + "3" * 64,"name":"finish_step","arguments":{"outcome_fact_id":"f001"}})',
+            "frame_after_error",
+        ),
+        (
+            'send({"v":1,"type":"event","event":"session_started"})\n'
+            'send({"v":1,"type":"event","event":[]})',
+            "invalid_event",
+        ),
+    ],
+)
+def test_protocol_rejects_trailing_error_then_tool_and_nonprimitive_event(
+    tmp_path, body: str, code: str,
+) -> None:
+    with pytest.raises(PiSdkBridgeError, match=code):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / f"{code}.py", body),
+        )
+
+
+def test_uncertain_write_stops_before_new_pi_id(tmp_path) -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000095",
+        project_epoch=0, generation=1, lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class Dispatcher:
+        context = type("Context", (), {"identity": identity})()
+        calls = 0
+
+        def invoke(self, call):
+            self.calls += 1
+            return ToolResult(
+                call.call_id, call.name, "uncertain", "response lost",
+                artifact_key="artifact-key", fact_key="fact-key",
+            )
+
+    dispatcher = Dispatcher()
+    encoded = base64.b64encode(b"same effect").decode()
+    body = f'''send({{"v":1,"type":"event","event":"session_started"}})
+args = {{"description":"same","artifact":{{"content":"{encoded}","kind":"tool_output","media_type":"text/plain","redaction":"none"}}}}
+send({{"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":"pi_" + "4" * 64,"name":"publish_observation","arguments":args}})
+send({{"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":"pi_" + "5" * 64,"name":"publish_observation","arguments":args}})
+time.sleep(2)'''
+
+    with pytest.raises(PiSdkBridgeError, match="managed_write_uncertain"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=dispatcher, cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / "uncertain.py", body),
+        )
+    assert dispatcher.calls == 1
+
+
+def test_hello_rejects_bool_protocol_version(tmp_path) -> None:
+    sidecar = tmp_path / "bool_version.py"
+    sidecar.write_text(
+        f'''import json, sys
+sys.stdout.write(json.dumps({{"v":True,"type":"hello","pi_package":"@earendil-works/pi-coding-agent","pi_version":"1.6.0","registry_sha256":"{DEFAULT_TOOL_REGISTRY.sha256}"}}) + "\\n")
+sys.stdout.flush()
+''',
+        encoding="utf-8",
+    )
+    with pytest.raises(PiSdkBridgeError, match="hello_mismatch"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=(sys.executable, str(sidecar)),
+        )
+
+
+def test_fact_commit_with_both_responses_lost_stops_new_pi_id_without_duplicate(
+    server: TestClient, monkeypatch, tmp_path,
+) -> None:
+    created = server.post(
+        "/projects", headers={"Idempotency-Key": "uncertain-project"},
+        json={"title": "sdk", "origin": "origin", "goal": "finish"},
+    )
+    project_id = created.json()["project"]["id"]
+    step_id = server.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "inspect", "creator": "decider"},
+    ).json()["id"]
+    claimed = server.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "uncertain-claim"}, json={"worker": "pi-sdk"},
+    )
+    identity = ExecuteIdentity.from_headers(claimed.headers)
+    protocol = _protocol(server, monkeypatch)
+    request = protocol._request_json
+    fact_sends = 0
+
+    def commit_then_drop(method, path, json, headers, **kwargs):
+        nonlocal fact_sends
+        result = request(method, path, json, headers, **kwargs)
+        if path.endswith("/facts"):
+            fact_sends += 1
+            return ApiResult(0, text="response lost", uncertain=True)
+        return result
+
+    monkeypatch.setattr(protocol, "_request_json", commit_then_drop)
+    context = ExecutionToolContext(
+        project_id=project_id, step_id=step_id, identity=identity,
+        deadline_monotonic=time.monotonic() + 10, max_calls=8,
+        max_artifact_bytes=1024 * 1024, max_result_bytes=1024 * 1024,
+        cancellation=TaskCancellation(),
+    )
+    dispatcher = ToolDispatcher(protocol, context, ToolRecoveryStore(tmp_path / "uncertain.sqlite"))
+    encoded = base64.b64encode(b"single effect").decode()
+    body = f'''send({{"v":1,"type":"event","event":"session_started"}})
+args = {{"description":"single","artifact":{{"content":"{encoded}","kind":"tool_output","media_type":"text/plain","redaction":"none"}}}}
+send({{"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":"pi_" + "6" * 64,"name":"publish_observation","arguments":args}})
+send({{"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":"pi_" + "7" * 64,"name":"publish_observation","arguments":args}})
+time.sleep(2)'''
+
+    with pytest.raises(PiSdkBridgeError, match="managed_write_uncertain"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=dispatcher, cancellation=context.cancellation,
+            deadline_monotonic=context.deadline_monotonic,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / "commit_drop.py", body),
+        )
+
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE project_id = ?", (project_id,),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE project_id = ? AND producer_execution_id = ?",
+            (project_id, identity.execution_id),
+        ).fetchone()[0] == 1
+    assert fact_sends == 2  # same idempotency key retry only
+    protocol.close()
+
+
+def test_json_limits_return_fixed_host_codes() -> None:
+    deep = (b'{"x":' * 70) + b"0" + (b"}" * 70)
+    with pytest.raises(PiSdkBridgeError) as depth:
+        _json_loads_strict(deep)
+    assert depth.value.code == "json_depth_exceeded"
+    with pytest.raises(PiSdkBridgeError) as integer:
+        _json_loads_strict(b'{"v":999999999999999999999999999999999999}')
+    assert integer.value.code == "invalid_json_number"
+
+
+def test_default_node_argv_resolves_relative_path_before_workspace_launch(
+    tmp_path, monkeypatch,
+) -> None:
+    node = tmp_path / "relative-bin" / "node"
+    node.parent.mkdir()
+    node.write_text("", encoding="utf-8")
+    root = tmp_path / "pi-sdk"
+    package = root / "node_modules" / pi_sdk.PI_PACKAGE
+    package.mkdir(parents=True)
+    (package / "package.json").write_text('{"version":"1.6.0"}', encoding="utf-8")
+    (root / "package-lock.json").write_text(
+        '{"packages":{"node_modules/@earendil-works/pi-coding-agent":{"version":"1.6.0"}}}',
+        encoding="utf-8",
+    )
+    (root / "adapter.mjs").write_text("", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pi_sdk.shutil, "which", lambda _name: "relative-bin/node")
+    monkeypatch.setattr(pi_sdk, "_adapter_root", lambda: root)
+    monkeypatch.setattr(
+        pi_sdk.subprocess, "run",
+        lambda *_args, **_kwargs: type("Result", (), {"stdout": "v22.19.0\n"})(),
+    )
+
+    argv = pi_sdk.default_adapter_argv()
+
+    assert Path(argv[0]).is_absolute() and argv[0] == str(node.resolve())
+    assert Path(argv[1]).is_absolute()
+
+
+def test_confirmed_finish_survives_later_bridge_and_heartbeat_failure(
+    monkeypatch, tmp_path,
+) -> None:
+    payload = make_config().model_dump()
+    payload["runtime"]["execution"] = "local"
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path)}
+    payload["workers"][0] = _worker().model_dump()
+    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    config = DispatchConfig.model_validate(payload)
+    project = make_project(steps=[make_step()])
+    client = FakeClient(project)
+    lease = FakeLease()
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", lambda *_args, **_kwargs: lease)
+
+    def finish_then_fail(**kwargs):
+        kwargs["on_domain_finish"]("f002")
+        lease.failure = object()
+        raise PiSdkBridgeError("heartbeat_lease_failed")
+
+    monkeypatch.setattr(execute, "run_pi_sdk_execute", finish_then_fail)
+    outcome = execute.run_execute_task(
+        config, client, LocalBackend(config.local), project, "facts: []", project.steps[0],
+        config.workers[0], make_execute_identity(), "release-key", "unused-conclude-key",
+        TaskCancellation(), tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+    )
+
+    assert outcome == "success"
+    assert client.released == []
+    assert client.runtime_events[0][4] == {
+        "outcome": "failed", "exit_code": None, "reason": "heartbeat_lease_failed",
+    }
+
+
+def test_real_execute_wrapper_checkpoints_finish_and_runtime_event(
+    server: TestClient, monkeypatch, tmp_path,
+) -> None:
+    created = server.post(
+        "/projects", headers={"Idempotency-Key": "wrapper-project"},
+        json={"title": "sdk", "origin": "origin", "goal": "finish"},
+    )
+    project_id = created.json()["project"]["id"]
+    step_id = server.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "inspect", "creator": "decider"},
+    ).json()["id"]
+    claimed = server.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "wrapper-claim"}, json={"worker": "pi-sdk"},
+    )
+    identity = ExecuteIdentity.from_headers(claimed.headers)
+    protocol = _protocol(server, monkeypatch)
+    project = protocol.get_project(project_id)
+    step = next(item for item in project.steps if item.id == step_id)
+    payload = make_config().model_dump()
+    payload["runtime"].update({"execution": "local", "interval": 30})
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path / "workspaces")}
+    payload["workers"][0] = _worker().model_dump()
+    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    config = DispatchConfig.model_validate(payload)
+    adapter = _fake_sidecar(tmp_path / "wrapper_sidecar.py")
+    real_run = execute.run_pi_sdk_execute
+    monkeypatch.setattr(
+        execute, "run_pi_sdk_execute",
+        lambda **kwargs: real_run(**kwargs, adapter_argv=adapter),
+    )
+    recovery = StepRecoveryStore(tmp_path / "step-recovery")
+
+    outcome = execute.run_execute_task(
+        config, protocol, LocalBackend(config.local), project, "facts: []", step,
+        config.workers[0], identity, "wrapper-release", "unused-commit",
+        TaskCancellation(), recovery_store=recovery,
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "wrapper-tools.sqlite"),
+    )
+
+    record = recovery.load(project_id, step_id)
+    assert outcome == "success"
+    assert record is not None and record["status"] == "done"
+    assert record["sdk_domain_finished"] is True
+    assert record["runtime_terminal_recorded"] is True
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT payload_json FROM events WHERE project_id = ? AND type = 'runtime_terminal'",
+            (project_id,),
+        ).fetchone()
+        execution = conn.execute(
+            "SELECT status, cleanup_confirmed FROM executions WHERE execution_id = ?",
+            (identity.execution_id,),
+        ).fetchone()
+    assert json.loads(event["payload_json"])["payload"] == {
+        "outcome": "settled", "exit_code": 0, "reason": None,
+    }
+    assert tuple(execution) == ("succeeded", 0)
+    protocol.close()
+
+
+def test_post_finish_tool_frame_is_rejected_by_python_authority(tmp_path) -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000094",
+        project_epoch=0, generation=1, lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class Dispatcher:
+        context = type("Context", (), {"identity": identity})()
+        calls = 0
+
+        def invoke(self, call):
+            self.calls += 1
+            return ToolResult(
+                call.call_id, call.name, "success", "finished",
+                step=StepRef("s001", "f001", "finish-key"), step_key="finish-key",
+            )
+
+    dispatcher = Dispatcher()
+    body = '''send({"v":1,"type":"event","event":"session_started"})
+send({"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":"pi_" + "8" * 64,"name":"finish_step","arguments":{"outcome_fact_id":"f001"}})
+send({"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":"pi_" + "9" * 64,"name":"read_artifact","arguments":{"artifact_id":"art_" + "1" * 32}})
+time.sleep(2)'''
+    finished = []
+
+    result = run_pi_sdk_execute(
+        worker=_worker(), prompt="prompt", cwd=tmp_path,
+        dispatcher=dispatcher, cancellation=TaskCancellation(),
+        deadline_monotonic=time.monotonic() + 5,
+        on_domain_finish=finished.append,
+        adapter_argv=_protocol_only_sidecar(tmp_path / "post_finish.py", body),
+    )
+
+    assert result.domain_finished and finished == ["f001"]
+    assert dispatcher.calls == 1
+    assert result.process.returncode != 0

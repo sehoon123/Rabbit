@@ -142,6 +142,7 @@ class WorkerObservability(BaseModel):
 
 TaskType = Literal["decide", "execute"]
 WorkerType = Literal["claudecode", "codex", "pi", "mock"]
+PiExecuteBackend = Literal["cli", "sdk"]
 
 
 class WorkerConfigItem(BaseModel):
@@ -155,6 +156,8 @@ class WorkerConfigItem(BaseModel):
     priority: int = Field(ge=0)
     env: dict[str, str] = Field(default_factory=dict)
     secret_env_keys: list[str] = Field(default_factory=list)
+    # None means an older client omitted the field; the dispatcher preserves it.
+    pi_execute_backend: PiExecuteBackend | None = None
 
     @field_validator("task_types", mode="before")
     @classmethod

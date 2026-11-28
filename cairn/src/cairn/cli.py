@@ -2,6 +2,7 @@ from pathlib import Path
 
 import click
 import uvicorn
+from pydantic import ValidationError
 
 from cairn.dispatcher.logging import configure_logging
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
@@ -94,7 +95,14 @@ def migrate(db_path: str):
 def dispatch(config_path: Path, once: bool, startup_healthcheck_only: bool, log_level: str):
     """Run the Cairn dispatcher."""
     configure_logging(log_level, bare=startup_healthcheck_only)
-    loop = DispatcherLoop(config_path)
+    try:
+        loop = DispatcherLoop(config_path)
+    except ValidationError as exc:
+        messages = [
+            f"{'.'.join(str(item) for item in error.get('loc', ()))}: {error.get('msg', 'validation error')}"
+            for error in exc.errors(include_input=False)
+        ]
+        raise click.ClickException("; ".join(messages) or "invalid dispatcher config") from exc
     try:
         if startup_healthcheck_only:
             loop.run_startup_healthchecks_only()

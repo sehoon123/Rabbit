@@ -45,6 +45,9 @@ _QUEUE_SIZE = 16
 _READ_CHUNK = 64 * 1024
 _TERM_GRACE_SECONDS = 1.0
 _REAP_GRACE_SECONDS = 2.0
+_POST_TERMINAL_DRAIN_SECONDS = 0.5
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_INTEGER_DIGITS = 19
 _ENV_ALLOWLIST = frozenset(
     {
         "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TZ",
@@ -55,6 +58,23 @@ _ENV_ALLOWLIST = frozenset(
 _PI_TOOL_CALL_ID = re.compile(r"^pi_[0-9a-f]{64}$")
 _ARTIFACT_ID = re.compile(r"^art_[0-9a-f]{32}$")
 _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_ADAPTER_ERROR_CODES = frozenset(
+    {
+        "argv_not_allowed", "broker_closed", "budget_too_large", "duplicate_json_member",
+        "duplicate_pi_tool_call_id", "duplicate_tool_result", "empty_frame", "expected_start",
+        "frame_not_object", "frame_too_large", "invalid_artifact", "invalid_budget",
+        "invalid_finish_result", "invalid_json", "invalid_message_type", "invalid_publish_result",
+        "invalid_read_result", "invalid_registry_digest", "invalid_request_id", "invalid_terminate",
+        "invalid_tool_arguments", "invalid_tool_schema", "invalid_tool_status", "invalid_tools",
+        "invalid_utf8", "missing_api_key", "model_not_found", "output_closed", "output_drain_timeout",
+        "output_error", "output_frame_too_large", "output_queue_too_large", "output_write_aborted",
+        "partial_frame_at_eof", "pi_package_unavailable", "pi_version_mismatch", "protocol_error",
+        "publish_artifact_mismatch", "read_artifact_mismatch", "read_content_mismatch",
+        "registry_digest_mismatch", "session_stopped", "teardown_timeout", "tool_call_aborted",
+        "tool_schema_mismatch", "total_input_too_large", "total_output_too_large", "unknown_request_id",
+        "unknown_tool", "unsupported_version",
+    }
+)
 _TERMINAL_OUTCOMES = frozenset(
     {
         "domain_finished", "session_ended", "cancelled", "deadline_exceeded",
@@ -84,6 +104,24 @@ class PiSdkRunResult:
     usage_unavailable_reason: str | None
     process: ProcessResult
     terminal_outcome: str | None
+
+    @property
+    def runtime_terminal_payload(self) -> dict[str, object | None]:
+        if self.process.cancelled:
+            return {
+                "outcome": "cancelled",
+                "exit_code": self.process.returncode,
+                "reason": self.process.cancel_reason or "sidecar_cancelled",
+            }
+        if self.process.returncode != 0:
+            return {
+                "outcome": "failed",
+                "exit_code": self.process.returncode,
+                "reason": self.terminal_outcome or "sidecar_exit",
+            }
+        if self.terminal_outcome is None:
+            return {"outcome": "lost", "exit_code": 0, "reason": "terminal_not_observed"}
+        return {"outcome": "settled", "exit_code": 0, "reason": None}
 
 
 def rabbit_call_id(execution_id: str, pi_tool_call_id: str) -> str:
@@ -144,7 +182,9 @@ def decode_tool_call(
             value["description"], maximum=16 * 1024, code="invalid_tool_arguments"
         )
         kind = value.get("kind", "observation")
-        if kind not in {"observation", "inference", "negative_result", "execution_error"}:
+        if type(kind) is not str or kind not in {
+            "observation", "inference", "negative_result", "execution_error"
+        }:
             raise PiSdkBridgeError("invalid_tool_arguments")
         sources = value.get("source_fact_ids", [])
         if type(sources) is not list or len(sources) > 64:
@@ -159,12 +199,12 @@ def decode_tool_call(
             "invalid_tool_arguments",
         )
         artifact_kind = artifact["kind"]
-        if artifact_kind not in {
+        if type(artifact_kind) is not str or artifact_kind not in {
             "tool_output", "http_request", "http_response", "screenshot", "diagnostic"
         }:
             raise PiSdkBridgeError("invalid_tool_arguments")
         redaction = artifact["redaction"]
-        if redaction not in {"none", "credentials_removed"}:
+        if type(redaction) is not str or redaction not in {"none", "credentials_removed"}:
             raise PiSdkBridgeError("invalid_tool_arguments")
         media_type = _bounded_string(
             artifact["media_type"], minimum=3, maximum=255, code="invalid_tool_arguments"
@@ -289,6 +329,7 @@ def default_adapter_argv() -> tuple[str, ...]:
     if node is None:
         raise PiSdkBridgeError("node_unavailable")
     try:
+        node = str(Path(node).resolve(strict=True))
         version = subprocess.run(
             [node, "--version"], check=True, capture_output=True, text=True, timeout=5,
             env={key: value for key, value in os.environ.items() if key in _ENV_ALLOWLIST},
@@ -309,12 +350,13 @@ def default_adapter_argv() -> tuple[str, ...]:
     lock_version = lock.get("packages", {}).get("node_modules/" + PI_PACKAGE, {}).get("version")
     if package.get("version") != PI_VERSION or lock_version != PI_VERSION:
         raise PiSdkBridgeError("pi_version_mismatch")
-    return (node, str(root / "adapter.mjs"))
+    return (node, str((root / "adapter.mjs").resolve(strict=True)))
 
 
 def _json_loads_strict(raw: bytes) -> dict[str, object]:
     try:
         text = raw.decode("utf-8", errors="strict")
+
         def pairs(items: list[tuple[str, object]]) -> dict[str, object]:
             value: dict[str, object] = {}
             for key, item in items:
@@ -322,18 +364,57 @@ def _json_loads_strict(raw: bytes) -> dict[str, object]:
                     raise PiSdkBridgeError("duplicate_json_member")
                 value[key] = item
             return value
+
+        def integer(encoded: str) -> int:
+            digits = encoded.removeprefix("-")
+            if len(digits) > _MAX_JSON_INTEGER_DIGITS:
+                raise PiSdkBridgeError("invalid_json_number")
+            value = int(encoded)
+            if not -(2**63) <= value <= 2**63 - 1:
+                raise PiSdkBridgeError("invalid_json_number")
+            return value
+
+        def floating(encoded: str) -> float:
+            value = float(encoded)
+            if not math.isfinite(value):
+                raise PiSdkBridgeError("invalid_json_number")
+            return value
+
         value = json.loads(
             text,
             object_pairs_hook=pairs,
+            parse_int=integer,
+            parse_float=floating,
             parse_constant=lambda _value: (_ for _ in ()).throw(PiSdkBridgeError("invalid_json")),
         )
+
+        def validate_depth(item: object, depth: int = 0) -> None:
+            if depth > _MAX_JSON_DEPTH:
+                raise PiSdkBridgeError("json_depth_exceeded")
+            if type(item) is dict:
+                for key, child in item.items():
+                    if type(key) is not str:
+                        raise PiSdkBridgeError("invalid_json")
+                    validate_depth(child, depth + 1)
+            elif type(item) is list:
+                for child in item:
+                    validate_depth(child, depth + 1)
+
+        validate_depth(value)
     except PiSdkBridgeError:
         raise
-    except (UnicodeError, json.JSONDecodeError):
+    except (UnicodeError, json.JSONDecodeError, RecursionError, ValueError, OverflowError):
         raise PiSdkBridgeError("invalid_json") from None
     if type(value) is not dict:
         raise PiSdkBridgeError("frame_not_object")
     return value
+
+
+@dataclass(slots=True)
+class _WriteRequest:
+    encoded: bytes
+    done: threading.Event
+    error: str | None = None
 
 
 class InteractiveJsonlProcess:
@@ -343,13 +424,22 @@ class InteractiveJsonlProcess:
         if not argv or any(type(item) is not str or not item for item in argv):
             raise PiSdkBridgeError("invalid_adapter_argv")
         self.argv = tuple(argv)
-        self.cwd = cwd
+        if not cwd.is_absolute():
+            raise PiSdkBridgeError("cwd_not_absolute")
+        try:
+            resolved_cwd = cwd.resolve(strict=True)
+        except OSError:
+            raise PiSdkBridgeError("cwd_unavailable") from None
+        if not resolved_cwd.is_dir():
+            raise PiSdkBridgeError("cwd_unavailable")
+        self.cwd = resolved_cwd
         self.env = dict(env)
         self._process: subprocess.Popen[bytes] | None = None
         self._frames: queue.Queue[object] = queue.Queue(maxsize=_QUEUE_SIZE)
+        self._writes: queue.Queue[_WriteRequest] = queue.Queue(maxsize=2)
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
-        self._write_lock = threading.Lock()
+        self._writer_thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
         self._cancel_reason: str | None = None
         self._force = False
@@ -370,24 +460,45 @@ class InteractiveJsonlProcess:
             raise PiSdkBridgeError("sidecar_spawn_failed") from None
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
+        self._writer_thread = threading.Thread(target=self._write_stdin, daemon=True)
         self._stdout_thread.start()
         self._stderr_thread.start()
+        self._writer_thread.start()
 
-    def write(self, value: dict[str, object]) -> None:
+    def write(
+        self,
+        value: dict[str, object],
+        *,
+        deadline_monotonic: float,
+        stopped: Callable[[], bool],
+    ) -> None:
         encoded = (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         if len(encoded) > MAX_FRAME_BYTES:
             raise PiSdkBridgeError("input_frame_too_large")
-        process = self._process
-        if process is None or process.stdin is None:
+        if self._process is None:
             raise PiSdkBridgeError("sidecar_not_started")
-        with self._write_lock:
+        request = _WriteRequest(encoded, threading.Event())
+        while True:
+            if stopped():
+                raise PiSdkBridgeError("sidecar_write_stopped")
+            if time.monotonic() >= deadline_monotonic:
+                raise PiSdkBridgeError("sidecar_write_timeout")
             try:
-                process.stdin.write(encoded)
-                process.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError):
-                raise PiSdkBridgeError("sidecar_input_closed") from None
+                self._writes.put(request, timeout=0.02)
+                break
+            except queue.Full:
+                continue
+        while not request.done.wait(0.02):
+            if stopped():
+                raise PiSdkBridgeError("sidecar_write_stopped")
+            if time.monotonic() >= deadline_monotonic:
+                raise PiSdkBridgeError("sidecar_write_timeout")
+        if request.error is not None:
+            raise PiSdkBridgeError(request.error)
 
-    def next_frame(self, timeout: float) -> dict[str, object] | None:
+    def next_frame(
+        self, timeout: float, *, allow_eof: bool = False,
+    ) -> dict[str, object] | object | None:
         try:
             item = self._frames.get(timeout=max(0.0, timeout))
         except queue.Empty:
@@ -395,6 +506,8 @@ class InteractiveJsonlProcess:
         if isinstance(item, PiSdkBridgeError):
             raise item
         if item is _EOF:
+            if allow_eof:
+                return _EOF
             raise PiSdkBridgeError("unexpected_eof")
         assert type(item) is dict
         return item
@@ -421,9 +534,6 @@ class InteractiveJsonlProcess:
     def finish(self, *, timed_out: bool = False) -> ProcessResult:
         process = self._process
         assert process is not None
-        with suppress(Exception):
-            if process.stdin is not None:
-                process.stdin.close()
         if process.poll() is None:
             try:
                 process.wait(timeout=0.25)
@@ -449,7 +559,11 @@ class InteractiveJsonlProcess:
             reaped = True
         except (subprocess.TimeoutExpired, ChildProcessError, OSError):
             pass
-        for thread in (self._stdout_thread, self._stderr_thread):
+        if self._writer_thread is None or not self._writer_thread.is_alive():
+            with suppress(Exception):
+                if process.stdin is not None:
+                    process.stdin.close()
+        for thread in (self._writer_thread, self._stdout_thread, self._stderr_thread):
             if thread is not None:
                 thread.join(timeout=1)
         pipes_drained = bool(
@@ -474,6 +588,26 @@ class InteractiveJsonlProcess:
             pipes_drained=pipes_drained,
             processes_remaining=None,
         )
+
+    def _write_stdin(self) -> None:
+        process = self._process
+        assert process is not None and process.stdin is not None
+        while True:
+            try:
+                request = self._writes.get(timeout=0.05)
+            except queue.Empty:
+                if process.poll() is not None:
+                    return
+                continue
+            try:
+                process.stdin.write(request.encoded)
+                process.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                request.error = "sidecar_input_closed"
+            finally:
+                request.done.set()
+            if request.error is not None:
+                return
 
     def _offer(self, value: object) -> None:
         try:
@@ -568,10 +702,11 @@ def _validate_hello(value: object) -> None:
         "invalid_hello",
     )
     if (
-        hello["v"] != PROTOCOL_VERSION
-        or hello["type"] != "hello"
-        or hello["pi_package"] != PI_PACKAGE
-        or hello["pi_version"] != PI_VERSION
+        type(hello["v"]) is not int or hello["v"] != PROTOCOL_VERSION
+        or type(hello["type"]) is not str or hello["type"] != "hello"
+        or type(hello["pi_package"]) is not str or hello["pi_package"] != PI_PACKAGE
+        or type(hello["pi_version"]) is not str or hello["pi_version"] != PI_VERSION
+        or type(hello["registry_sha256"]) is not str
         or hello["registry_sha256"] != DEFAULT_TOOL_REGISTRY.sha256
     ):
         raise PiSdkBridgeError("hello_mismatch")
@@ -584,7 +719,8 @@ def _tool_call_frame(value: object) -> tuple[int, str, str, object]:
     )
     request_id = frame["request_id"]
     if (
-        frame["v"] != PROTOCOL_VERSION or frame["type"] != "tool_call"
+        type(frame["v"]) is not int or frame["v"] != PROTOCOL_VERSION
+        or type(frame["type"]) is not str or frame["type"] != "tool_call"
         or type(request_id) is not int or request_id < 1
         or type(frame["name"]) is not str
         or type(frame["pi_tool_call_id"]) is not str
@@ -594,14 +730,20 @@ def _tool_call_frame(value: object) -> tuple[int, str, str, object]:
 
 
 def _validate_event(value: object) -> tuple[str, dict[str, object] | None]:
-    if type(value) is not dict or value.get("v") != PROTOCOL_VERSION or value.get("type") != "event":
+    if (
+        type(value) is not dict or type(value.get("v")) is not int
+        or value.get("v") != PROTOCOL_VERSION or type(value.get("type")) is not str
+        or value.get("type") != "event" or type(value.get("event")) is not str
+    ):
         raise PiSdkBridgeError("invalid_event")
-    event = value.get("event")
+    event = value["event"]
     if event == "session_started":
         _exact(value, {"v", "type", "event"}, "invalid_event")
     elif event in {"tool_execution_start"}:
         _exact(value, {"v", "type", "event", "pi_tool_call_id", "name"}, "invalid_event")
-        if value["name"] not in {spec.name for spec in DEFAULT_TOOL_REGISTRY.specs}:
+        if type(value["name"]) is not str or value["name"] not in {
+            spec.name for spec in DEFAULT_TOOL_REGISTRY.specs
+        }:
             raise PiSdkBridgeError("invalid_event")
         rabbit_call_id("event", value["pi_tool_call_id"])
     elif event == "tool_execution_end":
@@ -609,7 +751,7 @@ def _validate_event(value: object) -> tuple[str, dict[str, object] | None]:
         if "duration_ms" in value:
             expected.add("duration_ms")
         _exact(value, expected, "invalid_event")
-        if type(value["is_error"]) is not bool or value["name"] not in {
+        if type(value["is_error"]) is not bool or type(value["name"]) is not str or value["name"] not in {
             spec.name for spec in DEFAULT_TOOL_REGISTRY.specs
         }:
             raise PiSdkBridgeError("invalid_event")
@@ -633,7 +775,9 @@ def _validate_event(value: object) -> tuple[str, dict[str, object] | None]:
         if "usage" in value:
             expected.add("usage")
         _exact(value, expected, "invalid_event")
-        if value["stop_category"] not in {"stop", "tool_use", "length", "error", "aborted", "other"}:
+        if type(value["stop_category"]) is not str or value["stop_category"] not in {
+            "stop", "tool_use", "length", "error", "aborted", "other"
+        }:
             raise PiSdkBridgeError("invalid_event")
         if "usage" in value:
             _validate_usage(value["usage"])
@@ -667,8 +811,10 @@ def _terminal(value: object) -> tuple[str, int]:
     outcome = frame["outcome"]
     exit_code = frame["exit_code"]
     if (
-        frame["v"] != PROTOCOL_VERSION or frame["type"] != "terminal"
-        or outcome not in _TERMINAL_OUTCOMES or type(exit_code) is not int
+        type(frame["v"]) is not int or frame["v"] != PROTOCOL_VERSION
+        or type(frame["type"]) is not str or frame["type"] != "terminal"
+        or type(outcome) is not str or outcome not in _TERMINAL_OUTCOMES
+        or type(exit_code) is not int
         or exit_code != (0 if outcome in _SUCCESS_TERMINALS else 1)
     ):
         raise PiSdkBridgeError("invalid_terminal")
@@ -693,11 +839,27 @@ def run_pi_sdk_execute(
     model = worker.env.get("PI_MODEL", "")
     if not provider or not model or not worker.env.get("PI_API_KEY"):
         raise PiSdkBridgeError("missing_sdk_environment")
-    remaining = deadline_monotonic - time.monotonic()
-    if remaining <= 0:
+    if any(worker.env.get(key, "").strip() for key in ("PI_BASE_URL", "PI_PROVIDER_API")):
+        raise PiSdkBridgeError("unsupported_sdk_routing")
+
+    def lease_failed() -> bool:
+        return lease is not None and getattr(lease, "failure", None) is not None
+
+    if cancellation.is_cancelled:
+        raise PiSdkBridgeError("cancelled_before_start")
+    if lease_failed():
+        raise PiSdkBridgeError("lease_failed_before_start")
+    if deadline_monotonic <= time.monotonic():
         raise PiSdkBridgeError("deadline_exceeded")
+    try:
+        absolute_cwd = cwd.resolve(strict=True)
+    except OSError:
+        raise PiSdkBridgeError("cwd_unavailable") from None
+    if not absolute_cwd.is_absolute() or not absolute_cwd.is_dir():
+        raise PiSdkBridgeError("cwd_not_absolute")
+
     argv = tuple(adapter_argv) if adapter_argv is not None else default_adapter_argv()
-    process = InteractiveJsonlProcess(argv, cwd, build_child_environment(worker))
+    process = InteractiveJsonlProcess(argv, absolute_cwd, build_child_environment(worker))
     process.start()
     cancellation.attach_process(process)
     if lease is not None:
@@ -714,26 +876,50 @@ def run_pi_sdk_execute(
     cancel_deadline: float | None = None
     seen_request_ids: set[int] = set()
     session_started = False
+    active_tool_events: set[str] = set()
+    admission_closed = False
+
+    def write_stopped() -> bool:
+        return (
+            cancellation.is_cancelled or lease_failed()
+            or process.force_requested or time.monotonic() >= deadline_monotonic
+        )
+
+    def write_frame(value: dict[str, object], *, include_domain_finish: bool = True) -> None:
+        process.write(
+            value,
+            deadline_monotonic=deadline_monotonic,
+            stopped=lambda: write_stopped() or (include_domain_finish and domain_finished),
+        )
+
     try:
         hello_deadline = min(deadline_monotonic, time.monotonic() + 5.0)
-        hello = None
+        hello: object | None = None
         while hello is None:
             if cancellation.is_cancelled or process.cancel_reason is not None:
                 raise PiSdkBridgeError("cancelled_before_start")
+            if lease_failed():
+                raise PiSdkBridgeError("lease_failed_before_start")
             if process.force_requested:
                 raise PiSdkBridgeError("process_killed")
-            if time.monotonic() >= hello_deadline:
-                code = "deadline_exceeded" if time.monotonic() >= deadline_monotonic else "hello_timeout"
+            now = time.monotonic()
+            if now >= hello_deadline:
+                code = "deadline_exceeded" if now >= deadline_monotonic else "hello_timeout"
                 raise PiSdkBridgeError(code)
             hello = process.next_frame(0.05)
         _validate_hello(hello)
-        budget_ms = min(MAX_CHILD_BUDGET_MS, max(1, math.ceil((deadline_monotonic - time.monotonic()) * 1000)))
-        process.write(
+        if write_stopped():
+            raise PiSdkBridgeError("stopped_before_start")
+        budget_ms = min(
+            MAX_CHILD_BUDGET_MS,
+            max(1, math.ceil((deadline_monotonic - time.monotonic()) * 1000)),
+        )
+        write_frame(
             {
                 "v": PROTOCOL_VERSION,
                 "type": "start",
                 "run_id": dispatcher.context.identity.execution_id,
-                "cwd": str(cwd),
+                "cwd": str(absolute_cwd),
                 "provider": provider,
                 "model": model,
                 "system_prompt": (
@@ -745,31 +931,54 @@ def run_pi_sdk_execute(
                 "tools": list(DEFAULT_TOOL_REGISTRY.schemas()),
                 "tool_registry_sha256": DEFAULT_TOOL_REGISTRY.sha256,
                 "budget_ms": budget_ms,
-            }
+            },
+            include_domain_finish=False,
         )
         while terminal_outcome is None:
             now = time.monotonic()
+            if cancel_deadline is not None and now >= cancel_deadline:
+                raise PiSdkBridgeError("cancel_grace_exceeded")
             reason = cancellation.reason or process.cancel_reason
+            if lease_failed():
+                raise PiSdkBridgeError("heartbeat_lease_failed")
             if process.force_requested:
                 raise PiSdkBridgeError("process_killed")
             if reason is not None and not cancel_sent:
-                process.write({"v": PROTOCOL_VERSION, "type": "cancel", "reason": "task_cancelled"})
+                cancel_deadline = min(deadline_monotonic, now + _TERM_GRACE_SECONDS)
+                process.write(
+                    {"v": PROTOCOL_VERSION, "type": "cancel", "reason": "task_cancelled"},
+                    deadline_monotonic=cancel_deadline,
+                    stopped=lambda: process.force_requested or lease_failed(),
+                )
                 cancel_sent = True
-                cancel_deadline = now + _TERM_GRACE_SECONDS
             if now >= deadline_monotonic and not cancel_sent:
                 timed_out = True
-                process.write({"v": PROTOCOL_VERSION, "type": "cancel", "reason": "deadline_exceeded"})
-                cancel_sent = True
                 cancel_deadline = now + _TERM_GRACE_SECONDS
+                process.write(
+                    {"v": PROTOCOL_VERSION, "type": "cancel", "reason": "deadline_exceeded"},
+                    deadline_monotonic=cancel_deadline,
+                    stopped=lambda: process.force_requested or lease_failed(),
+                )
+                cancel_sent = True
             frame = process.next_frame(0.05)
             if frame is None:
-                if cancel_deadline is not None and now >= cancel_deadline:
-                    raise PiSdkBridgeError("cancel_grace_exceeded")
                 continue
+            assert type(frame) is dict
             frame_type = frame.get("type")
+            if type(frame_type) is not str:
+                raise PiSdkBridgeError("unknown_frame")
+            if protocol_error is not None and frame_type != "terminal":
+                raise PiSdkBridgeError("frame_after_error")
+            if not session_started and not (
+                frame_type in {"error", "terminal"}
+                or (frame_type == "event" and frame.get("event") == "session_started")
+            ):
+                raise PiSdkBridgeError("frame_before_session")
             if frame_type == "tool_call":
-                if not session_started:
-                    raise PiSdkBridgeError("tool_call_before_session")
+                if admission_closed or domain_finished:
+                    raise PiSdkBridgeError("tool_call_after_authority_closed")
+                if cancellation.is_cancelled or lease_failed():
+                    raise PiSdkBridgeError("tool_authority_stopped")
                 request_id, pi_id, name, arguments = _tool_call_frame(frame)
                 if request_id in seen_request_ids:
                     raise PiSdkBridgeError("duplicate_request_id")
@@ -777,23 +986,43 @@ def run_pi_sdk_execute(
                 call = decode_tool_call(
                     dispatcher.context.identity.execution_id, name, pi_id, arguments
                 )
+                if cancellation.is_cancelled or lease_failed() or domain_finished:
+                    raise PiSdkBridgeError("tool_authority_stopped")
                 result = dispatcher.invoke(call)
+                if result.status == "uncertain" and result.name in {
+                    "publish_observation", "finish_step",
+                }:
+                    admission_closed = True
+                    raise PiSdkBridgeError("managed_write_uncertain")
                 if result.name == "finish_step" and result.status == "success":
                     assert result.step is not None
                     outcome_fact_id = result.step.outcome_fact_id
                     domain_finished = True
+                    admission_closed = True
                     try:
                         on_domain_finish(outcome_fact_id)
                     except Exception:
-                        # The Server finish is authoritative; local lifecycle bookkeeping cannot undo it.
                         pass
-                process.write(encode_tool_result(result, request_id))
+                write_frame(
+                    encode_tool_result(result, request_id),
+                    include_domain_finish=False,
+                )
             elif frame_type == "event":
                 event, event_usage = _validate_event(frame)
                 if event == "session_started":
                     if session_started:
                         raise PiSdkBridgeError("duplicate_session_started")
                     session_started = True
+                elif event == "tool_execution_start":
+                    pi_id = frame["pi_tool_call_id"]
+                    if pi_id in active_tool_events:
+                        raise PiSdkBridgeError("duplicate_tool_event_start")
+                    active_tool_events.add(pi_id)
+                elif event == "tool_execution_end":
+                    pi_id = frame["pi_tool_call_id"]
+                    if pi_id not in active_tool_events:
+                        raise PiSdkBridgeError("tool_event_end_without_start")
+                    active_tool_events.remove(pi_id)
                 if event == "agent_settled":
                     agent_settled = True
                     aborted = bool(frame["aborted"])
@@ -801,17 +1030,47 @@ def run_pi_sdk_execute(
                     usage = dict(event_usage)
             elif frame_type == "error":
                 error = _exact(frame, {"v", "type", "code"}, "invalid_error")
-                if error["v"] != PROTOCOL_VERSION or type(error["code"]) is not str or not _SAFE_CODE.fullmatch(error["code"]):
+                if (
+                    type(error["v"]) is not int or error["v"] != PROTOCOL_VERSION
+                    or type(error["type"]) is not str or error["type"] != "error"
+                    or type(error["code"]) is not str
+                    or error["code"] not in _ADAPTER_ERROR_CODES
+                ):
                     raise PiSdkBridgeError("invalid_error")
+                admission_closed = True
                 protocol_error = PiSdkBridgeError(error["code"])
             elif frame_type == "terminal":
                 terminal_outcome, _exit_code = _terminal(frame)
+                if not session_started and terminal_outcome in _SUCCESS_TERMINALS:
+                    raise PiSdkBridgeError("terminal_before_session")
+                if active_tool_events:
+                    raise PiSdkBridgeError("terminal_with_active_tool_event")
+                if terminal_outcome in _SUCCESS_TERMINALS and not agent_settled:
+                    raise PiSdkBridgeError("terminal_before_agent_settled")
             else:
                 raise PiSdkBridgeError("unknown_frame")
+
         if terminal_outcome == "domain_finished" and not domain_finished:
             raise PiSdkBridgeError("unconfirmed_domain_finish")
+        drain_deadline = min(
+            deadline_monotonic + _TERM_GRACE_SECONDS,
+            time.monotonic() + _POST_TERMINAL_DRAIN_SECONDS,
+        )
+        while True:
+            if time.monotonic() >= drain_deadline:
+                raise PiSdkBridgeError("post_terminal_eof_timeout")
+            trailing = process.next_frame(0.02, allow_eof=True)
+            if trailing is _EOF:
+                break
+            if trailing is not None:
+                raise PiSdkBridgeError("frame_after_terminal")
     except PiSdkBridgeError as exc:
         protocol_error = exc
+        admission_closed = True
+        process.kill()
+    except Exception:
+        protocol_error = PiSdkBridgeError("bridge_failure")
+        admission_closed = True
         process.kill()
     finally:
         cancellation.attach_process(None)

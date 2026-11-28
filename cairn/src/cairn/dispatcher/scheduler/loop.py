@@ -77,9 +77,8 @@ class DispatcherLoop:
             runtime_root / "step-recovery" / namespace)
         self.decision_recovery = DecisionRecoveryStore(
             runtime_root / "decision-recovery" / namespace)
-        tool_recovery_root = runtime_root / "tool-recovery"
-        tool_recovery_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.tool_recovery = ToolRecoveryStore(tool_recovery_root / f"{namespace}.sqlite")
+        # A path is inert; SDK executions create their own isolated store lazily.
+        self.tool_recovery_root = runtime_root / "tool-recovery" / namespace
         if self.config.runtime.execution == "local":
             self.container_manager = LocalBackend(self.config.local or LocalConfig())
         else:
@@ -137,6 +136,16 @@ class DispatcherLoop:
                 "outcome": normalized,
             }
         )
+
+    def _tool_recovery_store(
+        self, identity: ExecuteIdentity, worker: WorkerConfig,
+    ) -> ToolRecoveryStore | None:
+        root = getattr(self, "tool_recovery_root", None)
+        if root is None or worker.type != "pi" or worker.pi_execute_backend != "sdk":
+            return None
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        digest = hashlib.sha256(identity.execution_id.encode("ascii")).hexdigest()
+        return ToolRecoveryStore(root / f"{digest}.sqlite")
 
     def close(self) -> None:
         if self.futures:
@@ -967,7 +976,7 @@ class DispatcherLoop:
                     project, export_yaml, step, worker, identity, release_key,
                     record["commit_key"], cancellation := TaskCancellation(),
                     recovery_store=store,
-                    tool_recovery_store=getattr(self, "tool_recovery", None),
+                    tool_recovery_store=self._tool_recovery_store(identity, worker),
                 )
             except Exception:
                 LOG.exception("提交执行恢复任务失败 项目=%s 步骤=%s", project.project.id, step.id)
@@ -1122,7 +1131,7 @@ class DispatcherLoop:
                 run_execute_task, self.config, self.client, self.container_manager,
                 project, export_yaml, step, worker, identity, release_key,
                 record["commit_key"], cancellation := TaskCancellation(),
-                tool_recovery_store=getattr(self, "tool_recovery", None),
+                tool_recovery_store=self._tool_recovery_store(identity, worker),
                 **({"recovery_store": store} if store else {}),
             )
         except Exception:

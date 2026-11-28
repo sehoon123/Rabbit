@@ -95,6 +95,39 @@ def test_internal_worker_config_masks_secret_env_values(tmp_path):
     assert "secret-token" not in str(body)
 
 
+def test_internal_worker_config_older_update_preserves_sdk_backend(tmp_path):
+    payload = _config([
+        {
+            "name": "mock-decide", "type": "mock", "enabled": True,
+            "task_types": ["decide"], "max_running": 1, "priority": 0, "env": {},
+        },
+        {
+            "name": "mock-decide-spare", "type": "mock", "enabled": True,
+            "task_types": ["decide", "execute"], "max_running": 1, "priority": 0, "env": {},
+        },
+    ]).model_dump(mode="json")
+    payload["runtime"]["execution"] = "local"
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path)}
+    payload["workers"].append({
+        "name": "pi-sdk", "type": "pi", "enabled": True,
+        "pi_execute_backend": "sdk", "task_types": ["execute"],
+        "max_running": 1, "priority": 0,
+        "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret-token"},
+    })
+    config = DispatchConfig.model_validate(payload)
+    client, loop = _client(tmp_path, config)
+    body = client.get("/internal/workers/config").json()
+    assert body["workers"][2]["pi_execute_backend"] == "sdk"
+    body["workers"][0]["enabled"] = False
+    body["workers"][2].pop("pi_execute_backend")  # old dashboard payload
+
+    response = client.put("/internal/workers/config", json=body)
+
+    assert response.status_code == 200, response.text
+    assert loop.config.workers[2].pi_execute_backend == "sdk"
+
+
 def test_internal_worker_config_preserves_masked_secret_on_update(tmp_path):
     client, loop = _client(
         tmp_path,

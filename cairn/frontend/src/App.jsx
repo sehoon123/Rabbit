@@ -5906,6 +5906,7 @@ function workerDraftFromStatus(worker, existingWorkers) {
     task_types: worker.task_types?.length ? worker.task_types : [...TASK_TYPES],
     max_running: worker.max_running ?? 1,
     priority: worker.priority ?? 0,
+    pi_execute_backend: worker.pi_execute_backend || "cli",
     env: { ...(worker.env || {}) },
     secret_env_keys: worker.secret_env_keys || [],
   };
@@ -5922,6 +5923,7 @@ function defaultWorkerDraft(existingWorkers) {
     task_types: [...TASK_TYPES],
     max_running: 1,
     priority: 0,
+    pi_execute_backend: "cli",
     env: {
       PI_MODEL: "",
       PI_BASE_URL: "",
@@ -5940,6 +5942,7 @@ function normalizeWorkerForSave(worker) {
     task_types: worker.task_types?.length ? worker.task_types : [...TASK_TYPES],
     max_running: Number(worker.max_running) || 1,
     priority: Number(worker.priority) || 0,
+    pi_execute_backend: worker.type === "pi" ? (worker.pi_execute_backend || "cli") : "cli",
     env: Object.fromEntries(Object.entries(worker.env || {}).map(([key, value]) => [key, String(value ?? "")])),
     secret_env_keys: worker.secret_env_keys || [],
   };
@@ -5988,7 +5991,10 @@ const WORKER_PRESETS = [
 function WorkerEditor({ worker, onClose, onSave, onDelete }) {
   const [draft, setDraft] = useState(() => JSON.parse(JSON.stringify(worker)));
   const [saving, setSaving] = useState(false);
-  const envKeys = useMemo(() => workerEnvKeys(draft.type), [draft.type]);
+  const envKeys = useMemo(
+    () => workerEnvKeys(draft.type, draft.pi_execute_backend),
+    [draft.type, draft.pi_execute_backend],
+  );
 
   const applyPreset = (presetId) => {
     const preset = WORKER_PRESETS.find((item) => item.id === presetId);
@@ -5996,6 +6002,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
     setDraft((prev) => ({
       ...prev,
       type: preset.type,
+      pi_execute_backend: "cli",
       env: { ...preset.env },
       secret_env_keys: Object.keys(preset.env).filter((key) => /KEY|TOKEN|SECRET/i.test(key)),
     }));
@@ -6050,7 +6057,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
               value={draft.type}
               onChange={(event) => {
                 const type = event.target.value;
-                setDraft({ ...draft, type, env: defaultEnvForType(type), secret_env_keys: workerEnvKeys(type).filter((key) => /KEY|TOKEN|SECRET/i.test(key)) });
+                setDraft({ ...draft, type, pi_execute_backend: "cli", env: defaultEnvForType(type), secret_env_keys: workerEnvKeys(type, "cli").filter((key) => /KEY|TOKEN|SECRET/i.test(key)) });
               }}
             >
               <option value="pi">pi</option>
@@ -6060,6 +6067,27 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
             </select>
           </label>
         </div>
+        {draft.type === "pi" && (
+          <label>
+            <span>Execute 后端</span>
+            <select
+              value={draft.pi_execute_backend || "cli"}
+              onChange={(event) => {
+                const backend = event.target.value;
+                setDraft({
+                  ...draft,
+                  pi_execute_backend: backend,
+                  env: backend === "sdk"
+                    ? { ...(draft.env || {}), PI_BASE_URL: "", PI_PROVIDER_API: "", PI_PROVIDER: draft.env?.PI_PROVIDER || "" }
+                    : { ...(draft.env || {}) },
+                });
+              }}
+            >
+              <option value="cli">CLI</option>
+              <option value="sdk">Pi SDK（托管工具）</option>
+            </select>
+          </label>
+        )}
         <div className="three-col">
           <label>
             <span>最大并发</span>
@@ -6149,9 +6177,10 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
   );
 }
 
-function workerEnvKeys(type) {
+function workerEnvKeys(type, piExecuteBackend = "cli") {
   if (type === "claudecode") return ["ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"];
   if (type === "codex") return ["CODEX_MODEL", "CODEX_BASE_URL", "OPENAI_API_KEY"];
+  if (type === "pi" && piExecuteBackend === "sdk") return ["PI_PROVIDER", "PI_MODEL", "PI_API_KEY"];
   if (type === "pi") return ["PI_MODEL", "PI_BASE_URL", "PI_API_KEY", "PI_PROVIDER_API", "PI_MODEL_CONTEXT_WINDOW"];
   return [];
 }

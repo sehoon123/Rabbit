@@ -222,6 +222,15 @@ class WorkerConfig(BaseModel):
                     raise ValueError(
                         f"worker {self.name} missing Pi SDK env names: {', '.join(missing)}"
                     )
+                unsupported = [
+                    key for key in ("PI_BASE_URL", "PI_PROVIDER_API")
+                    if self.env.get(key, "").strip()
+                ]
+                if unsupported:
+                    raise ValueError(
+                        f"worker {self.name} Pi SDK Execute does not support routing env names: "
+                        f"{', '.join(unsupported)}"
+                    )
             provider_api = self.env.get("PI_PROVIDER_API")
             if provider_api in {"openai", "openai-chat-completions"}:
                 # Pi's custom-provider schema calls the Chat Completions

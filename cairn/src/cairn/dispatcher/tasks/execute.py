@@ -44,19 +44,21 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
                      worker, identity: ExecuteIdentity, release_key: str, commit_key: str,
                      cancellation, *, recovery_store=None, tool_recovery_store=None) -> str:
     pid = project.project.id
+    runtime_observation: dict[str, dict[str, object | None]] = {}
     if recovery_store is None:
         runtime_terminal_key = uuid.uuid4().hex
         result = _run_execute_task_once(
             config, client, container_manager, project, export_yaml, step, worker,
             identity, release_key, commit_key, cancellation,
             tool_recovery_store=tool_recovery_store,
+            runtime_observation=runtime_observation,
         )
         report_runtime_terminal_best_effort(
             client,
             pid,
             identity,
             runtime_terminal_key,
-            terminal_payload(result, cancellation.reason),
+            runtime_observation.get("payload", terminal_payload(result, cancellation.reason)),
         )
         return result
 
@@ -135,6 +137,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
             recovery=record,
             checkpoint=checkpoint,
             tool_recovery_store=tool_recovery_store,
+            runtime_observation=runtime_observation,
         )
     except Exception:
         LOG.exception("步骤检查点任务失败 项目=%s 步骤=%s", pid, step.id)
@@ -186,7 +189,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
                 pid,
                 identity,
                 record,
-                terminal_payload(result, reason),
+                runtime_observation.get("payload", terminal_payload(result, reason)),
                 pending,
                 result,
                 checkpoint,
@@ -214,6 +217,18 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
     return result
 
 
+def _pi_sdk_runtime_payload(
+    result, cancellation_reason: str | None,
+) -> dict[str, object | None]:
+    if cancellation_reason is not None and not result.process.cancelled:
+        return {
+            "outcome": "cancelled",
+            "exit_code": result.process.returncode,
+            "reason": cancellation_reason,
+        }
+    return result.runtime_terminal_payload
+
+
 def _run_pi_sdk_task(
     config: DispatchConfig,
     client: CairnClient,
@@ -229,6 +244,7 @@ def _run_pi_sdk_task(
     recovery: dict | None,
     checkpoint,
     tool_recovery_store,
+    runtime_observation: dict[str, dict[str, object | None]],
 ) -> str:
     lease = HeartbeatLease.for_step(
         client,
@@ -240,11 +256,14 @@ def _run_pi_sdk_task(
     )
     lease.start()
     lease_stopped = False
+    domain_finished = False
     try:
         if tool_recovery_store is None:
             raise PiSdkBridgeError("tool_recovery_unavailable")
-        cwd = Path(container_manager.ensure_running(project.project.id))
-        if cancellation.is_cancelled or project.project.status != "active":
+        if cancellation.is_cancelled or lease.failure is not None:
+            raise PiSdkBridgeError("sdk_authority_stopped")
+        cwd = Path(container_manager.ensure_running(project.project.id)).resolve()
+        if cancellation.is_cancelled or lease.failure is not None or project.project.status != "active":
             best_effort_release(
                 client, project.project.id, step.id, worker.name, identity, release_key,
             )
@@ -269,13 +288,16 @@ def _run_pi_sdk_task(
                 max_calls=8,
                 max_artifact_bytes=1024 * 1024,
                 max_result_bytes=1024 * 1024,
-                cancellation=cancellation,
+                cancellation=lambda: (
+                    cancellation.is_cancelled or lease.failure is not None or domain_finished
+                ),
             ),
             tool_recovery_store,
         )
 
         def finished(fact_id: str) -> None:
-            nonlocal lease_stopped
+            nonlocal lease_stopped, domain_finished
+            domain_finished = True
             lease.stop()
             lease_stopped = True
             if checkpoint is not None:
@@ -291,6 +313,7 @@ def _run_pi_sdk_task(
             on_domain_finish=finished,
             lease=lease,
         )
+        runtime_observation["payload"] = _pi_sdk_runtime_payload(result, cancellation.reason)
         if result.domain_finished:
             return "success"
         best_effort_release(
@@ -298,12 +321,19 @@ def _run_pi_sdk_task(
         )
         return "cancelled" if cancellation.is_cancelled else "failed"
     except PiSdkBridgeError as exc:
+        runtime_observation["payload"] = {
+            "outcome": "cancelled" if cancellation.is_cancelled else "failed",
+            "exit_code": None,
+            "reason": cancellation.reason if cancellation.is_cancelled else exc.code,
+        }
         LOG.warning(
             "Pi SDK Execute failed project=%s step=%s code=%s",
             project.project.id,
             step.id,
             exc.code,
         )
+        if domain_finished:
+            return "success"
         best_effort_release(
             client, project.project.id, step.id, worker.name, identity, release_key,
         )
@@ -313,11 +343,16 @@ def _run_pi_sdk_task(
             return lease_failure_outcome(lease)
         return "failed"
     except Exception:
+        runtime_observation["payload"] = {
+            "outcome": "failed", "exit_code": None, "reason": "sdk_bridge_failure",
+        }
         LOG.exception(
             "Pi SDK Execute bridge failure project=%s step=%s",
             project.project.id,
             step.id,
         )
+        if domain_finished:
+            return "success"
         best_effort_release(
             client, project.project.id, step.id, worker.name, identity, release_key,
         )
@@ -325,7 +360,6 @@ def _run_pi_sdk_task(
     finally:
         if not lease_stopped:
             lease.stop()
-
 
 def _run_execute_task_once(
     config: DispatchConfig,
@@ -340,6 +374,7 @@ def _run_execute_task_once(
     commit_key: str,
     cancellation: TaskCancellation,
     *, recovery=None, checkpoint=None, tool_recovery_store=None,
+    runtime_observation=None,
 ) -> str:
     if worker.type == "pi" and worker.pi_execute_backend == "sdk":
         return _run_pi_sdk_task(
@@ -347,6 +382,7 @@ def _run_execute_task_once(
             identity, release_key, cancellation,
             recovery=recovery, checkpoint=checkpoint,
             tool_recovery_store=tool_recovery_store,
+            runtime_observation=runtime_observation if runtime_observation is not None else {},
         )
 
     if recovery and recovery.get("payload"):

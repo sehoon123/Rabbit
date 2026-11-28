@@ -162,7 +162,11 @@ class StepRecoveryStore:
 
 
 def worker_identity(worker) -> str:
-    # Do not include credentials, but detect incompatible session/model changes.
-    identity = [worker.name, worker.type, worker.pi_execute_backend, {k: worker.env.get(k) for k in
-                ('PI_PROVIDER', 'PI_MODEL', 'PI_BASE_URL', 'PI_PROVIDER_API', 'PI_CLI')}]
+    # Preserve the pre-SDK digest exactly so existing CLI journals remain eligible.
+    legacy = [worker.name, worker.type, {k: worker.env.get(k) for k in
+              ('PI_MODEL', 'PI_BASE_URL', 'PI_PROVIDER_API', 'PI_CLI')}]
+    if worker.type != "pi" or worker.pi_execute_backend == "cli":
+        identity = legacy
+    else:
+        identity = ["pi-sdk-v1", legacy, worker.env.get("PI_PROVIDER")]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
