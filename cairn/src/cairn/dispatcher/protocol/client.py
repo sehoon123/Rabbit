@@ -412,10 +412,17 @@ class SchedulingProjectDetail:
     unclaimed_step_count: int
     reconciliation_required_count: int
     reconciliation_required_step_ids: tuple[str, ...]
+    decision_trigger: str | None
 
     @property
     def reconciliation_sample_complete(self) -> bool:
         return self.reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+
+
+class SchedulingMetadataUnavailable(ValueError):
+    def __init__(self, project: ProjectDetail):
+        super().__init__("scheduling metadata is unavailable")
+        self.project = project
 
 
 def validate_scheduling_project_response(
@@ -424,18 +431,27 @@ def validate_scheduling_project_response(
     *,
     project_id: str,
 ) -> SchedulingProjectDetail:
+    project = ProjectDetail.model_validate(data, strict=True)
+    if project.project.id != project_id:
+        raise ValueError("scheduling metadata does not match ProjectDetail")
+
     values = CaseInsensitiveDict(headers)
+    header_names = (
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids",
+        "X-Rabbit-Scheduling-Decision-Trigger",
+    )
+    if not any(name in values for name in header_names):
+        raise SchedulingMetadataUnavailable(project)
     try:
-        unclaimed_step_count = _parse_canonical_integer(
-            values["X-Rabbit-Scheduling-Unclaimed-Step-Count"]
-        )
-        reconciliation_required_count = _parse_canonical_integer(
-            values["X-Rabbit-Scheduling-Reconciliation-Required-Count"]
-        )
-        raw_step_ids = values[
-            "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids"
-        ]
+        unclaimed_step_count = _parse_canonical_integer(values[header_names[0]])
+        reconciliation_required_count = _parse_canonical_integer(values[header_names[1]])
+        raw_step_ids = values[header_names[2]]
         reconciliation_required_step_ids = json.loads(raw_step_ids)
+        raw_decision_trigger = values[header_names[3]]
+        if raw_decision_trigger not in {"none", "initial", "knowledge", "event"}:
+            raise ValueError("invalid Decision trigger")
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError("scheduling metadata is malformed") from exc
     expected_sample_size = min(
@@ -459,11 +475,8 @@ def validate_scheduling_project_response(
     ):
         raise ValueError("scheduling metadata is malformed")
 
-    project = ProjectDetail.model_validate(data, strict=True)
     step_by_id = {step.id: step for step in project.steps}
-    if project.project.id != project_id or any(
-        step_id not in step_by_id for step_id in reconciliation_required_step_ids
-    ):
+    if any(step_id not in step_by_id for step_id in reconciliation_required_step_ids):
         raise ValueError("scheduling metadata does not match ProjectDetail")
     candidate_ids = {
         step.id for step in project.steps
@@ -478,16 +491,28 @@ def validate_scheduling_project_response(
     }:
         raise ValueError("scheduling metadata does not match ProjectDetail")
     visible_unclaimed = candidate_ids - sampled_ids
-    if (
-        reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
-        and unclaimed_step_count != len(visible_unclaimed)
-    ) or unclaimed_step_count > len(visible_unclaimed):
+    if reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT:
+        counts_match = unclaimed_step_count == len(visible_unclaimed)
+    else:
+        omitted_quarantines = reconciliation_required_count - len(sampled_ids)
+        unsampled_eligible = (
+            candidate_ids
+            | {step.id for step in project.steps if step.abandoned}
+        ) - sampled_ids
+        counts_match = (
+            omitted_quarantines <= len(unsampled_eligible)
+            and max(0, len(visible_unclaimed) - omitted_quarantines)
+            <= unclaimed_step_count
+            <= len(visible_unclaimed)
+        )
+    if not counts_match:
         raise ValueError("scheduling metadata does not match ProjectDetail")
     return SchedulingProjectDetail(
         project=project,
         unclaimed_step_count=unclaimed_step_count,
         reconciliation_required_count=reconciliation_required_count,
         reconciliation_required_step_ids=tuple(reconciliation_required_step_ids),
+        decision_trigger=None if raw_decision_trigger == "none" else raw_decision_trigger,
     )
 
 

@@ -42,6 +42,7 @@ from cairn.server.services import (
     check_project_active,
     check_project_mutable,
     clear_project_decide,
+    decision_event_pending,
     expire_decide_leases,
     expire_workers,
     fact_to_model,
@@ -305,6 +306,22 @@ def get_project(project_id: str, response: Response):
         response.headers["X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids"] = (
             scheduling["reconciliation_required_step_ids"]
         )
+        project = conn.execute(
+            "SELECT decide_generation, knowledge_revision, acknowledged_knowledge_revision, "
+            "acknowledged_decision_event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        if project["decide_generation"] == 0:
+            decision_trigger = "initial"
+        elif project["knowledge_revision"] > project["acknowledged_knowledge_revision"]:
+            decision_trigger = "knowledge"
+        elif decision_event_pending(
+            conn, project_id, project["acknowledged_decision_event_seq"]
+        ):
+            decision_trigger = "event"
+        else:
+            decision_trigger = "none"
+        response.headers["X-Rabbit-Scheduling-Decision-Trigger"] = decision_trigger
         return detail
 
 

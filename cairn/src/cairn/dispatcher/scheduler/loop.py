@@ -23,6 +23,7 @@ from cairn.dispatcher.protocol.client import (
     DecisionIdentity,
     ExecuteIdentity,
     ProtocolError,
+    SchedulingMetadataUnavailable,
     SchedulingProjectDetail,
 )
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -333,9 +334,14 @@ class DispatcherLoop:
             unclaimed_step_count = scheduling.unclaimed_step_count
             reconciliation_required_count = scheduling.reconciliation_required_count
             sample_complete = scheduling.reconciliation_sample_complete
+        decision_trigger = (
+            scheduling.decision_trigger
+            if scheduling is not None
+            else self._decision_trigger(summary)
+        )
         legitimate_work = status == "active" and (
             decide is not None
-            or self._decision_trigger(summary) is not None
+            or decision_trigger is not None
             or working_step_count > 0
             or (sample_complete and unclaimed_step_count > 0)
         )
@@ -406,10 +412,32 @@ class DispatcherLoop:
         LOG.info("提交 Decision receipt 恢复 项目=%s 状态=%s", summary.id, record["status"])
         return True
 
+    def _project_scheduling_view(
+        self, summary: ProjectSummary,
+    ) -> tuple[ProjectDetail, SchedulingProjectDetail | None, bool]:
+        if (
+            "reconciliation_required_step_ids" not in summary.model_fields_set
+            or not hasattr(self.client, "get_project_for_scheduling")
+        ):
+            return self.client.get_project(summary.id), None, True
+        try:
+            scheduling = self.client.get_project_for_scheduling(summary.id)
+        except SchedulingMetadataUnavailable as exc:
+            self._log_changed(
+                f"project:{summary.id}:scheduling_metadata_unavailable",
+                logging.WARNING,
+                "scheduling metadata unavailable; reconciliation/fresh claims disabled 项目=%s",
+                summary.id,
+            )
+            return exc.project, None, False
+        self._clear_log_state(f"project:{summary.id}:scheduling_metadata_unavailable")
+        self._update_project_reconciliation_attention(summary, scheduling)
+        return scheduling.project, scheduling, True
+
     def _try_dispatch_runtime_event(self, summary: ProjectSummary) -> bool:
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
             return False
-        project = self.client.get_project(summary.id)
+        project, _scheduling, _metadata_available = self._project_scheduling_view(summary)
         running_step_ids = self._project_running_execute_steps(summary.id)
         store = self.step_recovery
         pending_steps = [
@@ -453,16 +481,7 @@ class DispatcherLoop:
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
             return False
 
-        scheduling = None
-        if (
-            "reconciliation_required_step_ids" in summary.model_fields_set
-            and hasattr(self.client, "get_project_for_scheduling")
-        ):
-            scheduling = self.client.get_project_for_scheduling(summary.id)
-            project = scheduling.project
-            self._update_project_reconciliation_attention(summary, scheduling)
-        else:
-            project = self.client.get_project(summary.id)
+        project, scheduling, metadata_available = self._project_scheduling_view(summary)
         if project.project.status != "active":
             return False
 
@@ -521,7 +540,14 @@ class DispatcherLoop:
             )
             return False
 
-        decide_trigger = self._decision_trigger(summary)
+        if not metadata_available:
+            return False
+
+        decide_trigger = (
+            scheduling.decision_trigger
+            if scheduling is not None
+            else self._decision_trigger(summary)
+        )
         if decide_trigger is not None:
             if self._project_has_running_decide(project.project.id):
                 return False

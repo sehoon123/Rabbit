@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 import pytest
 
-from cairn.dispatcher.protocol.client import ApiResult
+from cairn.dispatcher.protocol.client import (
+    ApiResult, SchedulingProjectDetail, validate_scheduling_project_response,
+)
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop, WorkerSelection
@@ -180,6 +182,125 @@ def test_count_only_quarantine_blocks_only_affected_project_and_warns(caplog) ->
     assert not count_only.reconciliation_sample_complete
     assert dispatched == ["proj_002"]
     assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
+
+
+def test_headerless_scheduling_detail_blocks_only_affected_project_and_warns_once(
+    caplog,
+) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.step_recovery = None
+    loop.decision_recovery = None
+    affected = make_project(steps=[make_step()])
+    affected.steps[0].worker = None
+    ordinary = make_project(steps=[make_step()])
+    ordinary.project.id = "proj_002"
+    ordinary.steps[0].worker = None
+    calls: list[str] = []
+
+    class Client:
+        @staticmethod
+        def get_project_for_scheduling(project_id: str) -> SchedulingProjectDetail:
+            calls.append(project_id)
+            if project_id == "proj_001":
+                return validate_scheduling_project_response(
+                    affected.model_dump(mode="json", by_alias=True),
+                    {},
+                    project_id=project_id,
+                )
+            return SchedulingProjectDetail(ordinary, 1, 0, (), None)
+
+        @staticmethod
+        def export_project(_project_id: str) -> str:
+            return "graph"
+
+    loop.client = Client()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    dispatched: list[str] = []
+    loop._dispatch_execute = lambda project, *_args: dispatched.append(project.project.id) or True
+    affected_summary = _summary(reconciliation_required_count=1)
+    ordinary_summary = _summary(
+        id="proj_002", step_count=1, unclaimed_step_count=1,
+        reconciliation_required_count=0,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert loop._try_dispatch_project(affected_summary) is False
+        assert loop._try_dispatch_project(affected_summary) is False
+        assert loop._try_dispatch_project(ordinary_summary) is True
+
+    assert calls == ["proj_001", "proj_001", "proj_002"]
+    assert dispatched == ["proj_002"]
+    assert len([
+        record for record in caplog.records
+        if "scheduling metadata unavailable" in record.message
+    ]) == 1
+
+
+def test_runtime_event_same_read_warns_and_retries_with_saturated_admission(caplog) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.decision_recovery = None
+    loop.runtime_project_ids = {"proj_002"}
+    loop.project_cursor = 0
+    project = make_project(steps=[make_step()])
+    project.steps[0].worker = None
+    slot_project = make_project(steps=[])
+    slot_project.project.id = "proj_002"
+    record = {"status": "runtime_event_pending"}
+    loop.step_recovery = type(
+        "Store", (), {
+            "for_step": lambda _self, candidate, *_args: (
+                record if candidate.project.id == "proj_001" else None
+            ),
+            "eligible": staticmethod(lambda _record: True),
+        },
+    )()
+    scheduling = {
+        "proj_001": SchedulingProjectDetail(project, 0, 1, ("s001",), None),
+        "proj_002": SchedulingProjectDetail(slot_project, 0, 0, (), None),
+    }
+    loop.client = type(
+        "Client", (), {
+            "get_project_for_scheduling": lambda _self, project_id: scheduling[project_id],
+        },
+    )()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    submitted: list[Future[str]] = []
+
+    class Executor:
+        @staticmethod
+        def submit(*_args):
+            future: Future[str] = Future()
+            submitted.append(future)
+            return future
+
+    loop.executor = Executor()
+    stale = _summary(
+        step_count=1, working_step_count=1, reconciliation_required_count=0,
+    )
+    current = _summary(step_count=1, reconciliation_required_count=1)
+    slot_holder = _summary(id="proj_002", title="slot holder", reconciliation_required_count=0)
+
+    with caplog.at_level(logging.WARNING):
+        loop._dispatch_available([stale, slot_holder])
+        submitted[0].set_result("pending")
+        loop._reap_futures()
+        loop._dispatch_available([current, slot_holder])
+
+    assert len(submitted) == 2
+    assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
+    assert "project:proj_001:needs_reconciliation" in loop._log_state
 
 
 def test_runtime_event_uncertain_retry_preserves_reconciliation_warning_dedup(caplog) -> None:

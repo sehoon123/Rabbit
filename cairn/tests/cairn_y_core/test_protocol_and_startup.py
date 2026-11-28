@@ -9,7 +9,8 @@ import pytest
 from cairn.cli import main
 from cairn.dispatcher.protocol.client import (
     CairnClient, DecisionClaim, DecisionIdentity, ExecuteIdentity,
-    validate_decision_state_response,
+    SchedulingMetadataUnavailable, validate_decision_state_response,
+    validate_scheduling_project_response,
 )
 from cairn.dispatcher.scheduler.loop import resolve_runtime_root
 from cairn.dispatcher.runtime.startup_healthcheck import (    StartupHealthcheckResult,
@@ -128,6 +129,7 @@ def test_scheduling_project_client_validates_body_with_same_read_metadata() -> N
         "X-Rabbit-Scheduling-Unclaimed-Step-Count": "0",
         "X-Rabbit-Scheduling-Reconciliation-Required-Count": "1",
         "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": '["s001"]',
+        "X-Rabbit-Scheduling-Decision-Trigger": "event",
     }
 
     class Response:
@@ -153,10 +155,64 @@ def test_scheduling_project_client_validates_body_with_same_read_metadata() -> N
     scheduling = client.get_project_for_scheduling("proj_001")
     assert scheduling.project == detail
     assert scheduling.reconciliation_required_step_ids == ("s001",)
+    assert scheduling.decision_trigger == "event"
 
     headers["X-Rabbit-Scheduling-Unclaimed-Step-Count"] = "1"
     with pytest.raises(ValueError, match="does not match"):
         client.get_project_for_scheduling("proj_001")
+
+    headers["X-Rabbit-Scheduling-Unclaimed-Step-Count"] = "0"
+    headers["X-Rabbit-Scheduling-Decision-Trigger"] = "initial,event"
+    with pytest.raises(ValueError, match="malformed"):
+        client.get_project_for_scheduling("proj_001")
+
+
+def test_scheduling_project_client_distinguishes_missing_from_partial_headers() -> None:
+    detail = make_project()
+    body = detail.model_dump(mode="json", by_alias=True)
+
+    with pytest.raises(SchedulingMetadataUnavailable) as unavailable:
+        validate_scheduling_project_response(body, {}, project_id="proj_001")
+    assert unavailable.value.project == detail
+
+    with pytest.raises(ValueError, match="malformed"):
+        validate_scheduling_project_response(
+            body,
+            {"X-Rabbit-Scheduling-Unclaimed-Step-Count": "0"},
+            project_id="proj_001",
+        )
+
+
+@pytest.mark.parametrize(
+    ("extra_candidate_count", "unclaimed_count", "valid"),
+    [(0, 0, False), (2, 0, False), (2, 1, True)],
+)
+def test_truncated_scheduling_counts_require_explainable_omitted_quarantine(
+    extra_candidate_count: int, unclaimed_count: int, valid: bool,
+) -> None:
+    steps = [make_step(f"s{index:03d}") for index in range(1, 65 + extra_candidate_count)]
+    for step in steps:
+        step.worker = None
+    detail = make_project(steps=steps)
+    headers = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": str(unclaimed_count),
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "65",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": json.dumps(
+            [f"s{index:03d}" for index in range(1, 65)], separators=(",", ":"),
+        ),
+        "X-Rabbit-Scheduling-Decision-Trigger": "none",
+    }
+
+    if valid:
+        scheduling = validate_scheduling_project_response(
+            detail.model_dump(mode="json", by_alias=True), headers, project_id="proj_001",
+        )
+        assert scheduling.unclaimed_step_count == 1
+    else:
+        with pytest.raises(ValueError, match="does not match"):
+            validate_scheduling_project_response(
+                detail.model_dump(mode="json", by_alias=True), headers, project_id="proj_001",
+            )
 
 
 def test_claim_step_retries_transport_once_with_same_key_and_copies_headers() -> None:

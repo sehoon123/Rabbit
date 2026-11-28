@@ -1494,6 +1494,52 @@ def test_detail_materialized_expiry_blocks_claim_and_warns_in_same_poll(
     assert tuple(row) == (None, 1)
 
 
+def test_decision_expiry_between_list_and_detail_uses_current_event_trigger(
+    client: TestClient, caplog,
+) -> None:
+    project_id, _step = _quarantine_execute_step(
+        client, "release", title="decision-detail-expiry-trigger",
+    )
+    decision = _claim(client, project_id, "decision-detail-expiry-claim")
+    scheduler_client = _SchedulerHttpClient(client)
+    listed = next(
+        summary for summary in scheduler_client.list_projects() if summary.id == project_id
+    )
+    assert listed.decide is not None
+    assert listed.reconciliation_required_count == 1
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+            "WHERE execution_id = ?",
+            (decision.headers["X-Rabbit-Execution-Id"],),
+        )
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.client = scheduler_client
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.step_recovery = None
+    loop.decision_recovery = None
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    triggers: list[str] = []
+    loop._dispatch_decision = (
+        lambda _project, _summary, trigger, **_kwargs: triggers.append(trigger) or True
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert loop._try_dispatch_project(listed) is True
+
+    current = scheduler_client.get_project_for_scheduling(project_id)
+    assert current.decision_trigger == "event"
+    assert triggers == ["event"]
+    assert not [r for r in caplog.records if "needs_reconciliation" in r.message]
+    assert f"project:{project_id}:needs_reconciliation" not in loop._log_state
+
+
 def test_truncated_quarantine_sample_blocks_legitimate_step_and_warns(
     client: TestClient, caplog,
 ) -> None:
