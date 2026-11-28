@@ -283,7 +283,7 @@ def _run_pi_sdk_task(
             )
         if tool_recovery_store is None:
             raise PiSdkBridgeError("tool_recovery_unavailable")
-        cwd = Path(container_manager.ensure_running(project.project.id)).resolve()
+        cwd = Path(container_manager.ensure_running(project.project.id))
         if cancellation.is_cancelled or lease.failure is not None or project.project.status != "active":
             best_effort_release(
                 client, project.project.id, step.id, worker.name, identity, release_key,

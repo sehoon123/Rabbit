@@ -257,6 +257,53 @@ def test_execute_sdk_prompt_replaces_workflow_before_untrusted_graph_and_step_te
     assert f"Call `{expected_tool}`" in prompts[0]
 
 
+def test_execute_sdk_rejects_symlinked_project_root_before_session(
+    monkeypatch, tmp_path,
+) -> None:
+    payload = make_config().model_dump()
+    payload["runtime"]["execution"] = "local"
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path)}
+    payload["workers"][0] = _worker().model_dump()
+    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    config = DispatchConfig.model_validate(payload)
+    project = make_project(steps=[make_step()])
+    replacement = tmp_path / "replacement"
+    task_input = replacement / ".rabbit" / "observations" / "task-input.json"
+    task_input.parent.mkdir(parents=True)
+    task_input.write_text('{"signal":"amber"}', encoding="utf-8")
+    task_input.chmod(0o600)
+    (tmp_path / project.project.id).symlink_to(replacement, target_is_directory=True)
+    lease = FakeLease()
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", lambda *_args, **_kwargs: lease)
+    sdk_started = False
+
+    def must_not_start_sdk(**_kwargs):
+        nonlocal sdk_started
+        sdk_started = True
+        raise AssertionError("SDK session must not start for a symlinked project root")
+
+    monkeypatch.setattr(execute, "run_pi_sdk_execute", must_not_start_sdk)
+    outcome = execute.run_execute_task(
+        config,
+        FakeClient(project),
+        LocalBackend(config.local),
+        project,
+        "facts: []",
+        project.steps[0],
+        config.workers[0],
+        make_execute_identity(),
+        "release-key",
+        "unused-conclude-key",
+        TaskCancellation(),
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "symlink-tools.sqlite"),
+    )
+
+    assert outcome == "failed"
+    assert not sdk_started
+    assert lease.started and lease.stopped
+
+
 def test_runtime_payload_does_not_infer_physical_exit_from_synthetic_returncode() -> None:
     successful_terminal = PiSdkRunResult(
         agent_settled=True, aborted=False, domain_finished=True,
