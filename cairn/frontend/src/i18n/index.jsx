@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   DEFAULT_LOCALE,
@@ -11,8 +11,8 @@ import {
   formatDateTime,
   formatRelative,
   formatTimeOfDay,
+  getBrowserStorage,
   readStoredLocale,
-  setRuntimeLocale,
   validateLocale,
 } from "./core.js";
 
@@ -21,20 +21,23 @@ const I18nContext = createContext(null);
 export { DEFAULT_LOCALE, DISPLAY_TIME_ZONE, SUPPORTED_LOCALES };
 
 export function I18nProvider({ children }) {
+  const warningHistory = useRef(new Set());
   const [locale, setLocaleState] = useState(() =>
-    readStoredLocale(typeof window === "undefined" ? null : window.localStorage)
+    readStoredLocale(getBrowserStorage(typeof window === "undefined" ? null : window))
   );
-  setRuntimeLocale(locale);
   const t = useMemo(
-    () => createTranslator(locale, { development: import.meta.env.DEV }),
+    () => createTranslator(locale, {
+      development: import.meta.env.DEV,
+      warningHistory: warningHistory.current,
+    }),
     [locale],
   );
   const setLocale = useCallback((nextLocale) => setLocaleState(validateLocale(nextLocale)), []);
 
   useEffect(() => {
     applyLocale(locale, {
-      storage: window.localStorage,
-      documentElement: document.documentElement,
+      storage: getBrowserStorage(typeof window === "undefined" ? null : window),
+      documentElement: typeof document === "undefined" ? null : document.documentElement,
     });
   }, [locale]);
 

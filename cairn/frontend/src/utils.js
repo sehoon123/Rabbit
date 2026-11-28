@@ -1,6 +1,8 @@
-import { formatDateKey, formatDateTime, formatRelative, offsetDateKey } from "./i18n/core.js";
+import { formatDateKey, offsetDateKey } from "./i18n/core.js";
 
 export { formatDateKey, offsetDateKey };
+
+const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 
 export const SEVERITY_META = Object.freeze({
   critical: { tone: "critical" },
@@ -27,25 +29,25 @@ const LABEL_KEYS = Object.freeze({
   goal: { achieved: "goalStatus.achieved", in_progress: "goalStatus.in_progress", blocked: "goalStatus.blocked", completed: "goalStatus.completed", active: "goalStatus.active" },
   step: { pending: "stepStatus.pending", in_progress: "stepStatus.in_progress", completed: "stepStatus.completed", abandoned: "stepStatus.abandoned", concluded: "stepStatus.concluded", unclaimed: "stepStatus.unclaimed" },
   worker: { idle: "workerStatus.idle", busy: "workerStatus.busy", offline: "workerStatus.offline", disabled: "workerStatus.disabled" },
-  confidence: { confirmed: "confidence.confirmed", supported: "confidence.supported", unverified: "confidence.unverified" },
+  confidence: { confirmed: "confidence.confirmed", supported: "confidence.supported", tentative: "confidence.tentative", unverified: "confidence.unverified" },
   source: { vulnerability: "source.vulnerability", fact: "source.fact", hint: "source.hint" },
-  health: { error: "health.error", warning: "health.warning", normal: "health.normal" },
+  health: { error: "health.error", warning: "health.warning", normal: "health.normal", ok: "health.ok" },
   outcome: { success: "outcome.success", failed: "outcome.failed", rejected: "outcome.rejected", released: "outcome.released" },
   notification: { info: "notification.info", success: "notification.success", warning: "notification.warning", danger: "notification.danger" },
 });
 
-const warnedUnknownLabels = new Set();
-
 function runtimeLabel(t, family, value, {
   development = Boolean(import.meta.env?.DEV),
   warn = console.warn,
+  warningHistory = t.warningHistory,
 } = {}) {
   if (!value) return "-";
-  const key = LABEL_KEYS[family]?.[value];
+  const familyKeys = hasOwn(LABEL_KEYS, family) ? LABEL_KEYS[family] : null;
+  const key = familyKeys && hasOwn(familyKeys, value) ? familyKeys[value] : null;
   if (key) return t(key);
   const warningKey = `${family}:${value}`;
-  if (development && !warnedUnknownLabels.has(warningKey)) {
-    warnedUnknownLabels.add(warningKey);
+  if (development && !warningHistory?.has(warningKey)) {
+    warningHistory?.add(warningKey);
     warn("[i18n] unknown enum:", family, value);
   }
   return String(value);
@@ -63,15 +65,15 @@ export const outcomeLabel = (t, value, options) => runtimeLabel(t, "outcome", va
 export const notificationLevelLabel = (t, value, options) => runtimeLabel(t, "notification", value, options);
 
 export function severityMeta(t, value) {
-  return { ...(SEVERITY_META[value] || { tone: "muted" }), label: severityLabel(t, value) };
+  return { ...(hasOwn(SEVERITY_META, value) ? SEVERITY_META[value] : { tone: "muted" }), label: severityLabel(t, value) };
 }
 
 export function projectStatusMeta(t, value) {
-  return { ...(STATUS_META[value] || { tone: "muted" }), label: projectStatusLabel(t, value) };
+  return { ...(hasOwn(STATUS_META, value) ? STATUS_META[value] : { tone: "muted" }), label: projectStatusLabel(t, value) };
 }
 
 export function workerStatusMeta(t, value) {
-  return { ...(STATUS_META[value] || { tone: "muted" }), label: workerStatusLabel(t, value) };
+  return { ...(hasOwn(STATUS_META, value) ? STATUS_META[value] : { tone: "muted" }), label: workerStatusLabel(t, value) };
 }
 
 export function cn(...parts) {
@@ -82,9 +84,6 @@ export function clampText(value, length = 120) {
   const text = String(value || "");
   return text.length > length ? `${text.slice(0, length)}...` : text;
 }
-
-export const formatTime = formatDateTime;
-export const relativeHeartbeat = formatRelative;
 
 export function groupNotificationsByDate(items) {
   const groups = new Map();

@@ -14,15 +14,21 @@ export function workerDraftForPiBackend(draft, backend) {
   };
 }
 
-export function workerTestSuccessMessage(t, worker, workerName) {
-  return worker.type === "pi" && worker.pi_execute_backend === "sdk"
-    ? t("worker.sdkPreflightPassed", { worker: workerName })
-    : t("worker.connectivityPassed", { worker: workerName });
+export function workerTestSuccessMessage(worker, workerName) {
+  return {
+    messageKey: worker.type === "pi" && worker.pi_execute_backend === "sdk"
+      ? "worker.sdkPreflightPassed"
+      : "worker.connectivityPassed",
+    messageParams: { worker: workerName },
+  };
 }
 
-export function batchWorkerTestSuccessMessage(t, workers, count) {
+export function batchWorkerTestSuccessMessage(workers, count) {
   const sdkCount = workers.filter((worker) => worker.type === "pi" && worker.pi_execute_backend === "sdk").length;
-  if (sdkCount === 0) return t("worker.batchConnectivityPassed", { count });
-  if (sdkCount === workers.length) return t("worker.batchSdkPassed", { count });
-  return t("worker.batchMixedPassed", { count });
+  const messageKey = sdkCount === 0
+    ? "worker.batchConnectivityPassed"
+    : sdkCount === workers.length
+      ? "worker.batchSdkPassed"
+      : "worker.batchMixedPassed";
+  return { messageKey, messageParams: { count } };
 }

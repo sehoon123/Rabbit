@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 
 import {
@@ -12,8 +13,11 @@ import {
   formatDateKey,
   formatDateTime,
   formatRelative,
+  formatTimeOfDay,
+  getBrowserStorage,
+  offsetDateKey,
   readStoredLocale,
-  setRuntimeLocale,
+  resolveLocalizedMessage,
 } from "./core.js";
 
 test("Korean is the default with English lookup, fallback, and named interpolation", () => {
@@ -26,15 +30,35 @@ test("Korean is the default with English lookup, fallback, and named interpolati
   assert.equal(ko("locale.englishName"), "English");
   assert.equal(ko("common.retryAfterSeconds", { count: 3 }), "3초 후 다시 시도");
   assert.equal(ko("common.retryAfterSeconds"), "{count}초 후 다시 시도");
+  assert.equal(en("common.retryAfterSeconds", { count: 1 }), "Retry in 1 sec");
+  assert.equal(
+    en("auth.failureCount", { count: 1 }),
+    "Failed attempts recorded by this browser: 1. The server rate-limits each account over a 15-minute window.",
+  );
 });
 
-test("missing-key warnings are development-only, deduplicated, and explicit fallbacks are allowed", () => {
+test("dictionary lookup rejects inherited property names", () => {
+  const t = createTranslator("en");
+  for (const key of ["constructor", "toString", "__proto__"]) {
+    assert.equal(t(key), key);
+  }
+});
+
+test("missing warning history can remain provider-scoped across locale switches", () => {
   const warnings = [];
-  const t = createTranslator("ko-KR", { development: true, warn: (...args) => warnings.push(args) });
-  assert.equal(t("missing.example"), "missing.example");
-  assert.equal(t("missing.example"), "missing.example");
-  assert.equal(t("locale.englishName"), "English");
-  assert.deepEqual(warnings, [["[i18n] missing key:", "ko-KR", "missing.example"]]);
+  const warningHistory = new Set();
+  const options = { development: true, warn: (...args) => warnings.push(args), warningHistory };
+  const koBefore = createTranslator("ko-KR", options);
+  const en = createTranslator("en", options);
+  const koAfter = createTranslator("ko-KR", options);
+  assert.equal(koBefore("missing.example"), "missing.example");
+  assert.equal(en("missing.example"), "missing.example");
+  assert.equal(koAfter("missing.example"), "missing.example");
+  assert.equal(koAfter("locale.englishName"), "English");
+  assert.deepEqual(warnings, [
+    ["[i18n] missing key:", "ko-KR", "missing.example"],
+    ["[i18n] missing key:", "en", "missing.example"],
+  ]);
 });
 
 test("dictionary parity permits only the reviewed Korean fallback allowlist", () => {
@@ -43,7 +67,7 @@ test("dictionary parity permits only the reviewed Korean fallback allowlist", ()
   assert.deepEqual(parity.extraKorean, []);
 });
 
-test("locale validation, persistence, and document lang application are DOM-free", () => {
+test("locale persistence and document lang application tolerate denied storage", () => {
   const values = new Map([[LOCALE_STORAGE_KEY, "en"]]);
   const storage = {
     getItem: (key) => values.get(key) ?? null,
@@ -56,18 +80,47 @@ test("locale validation, persistence, and document lang application are DOM-free
   assert.equal(applyLocale("en", { storage, documentElement }), "en");
   assert.equal(values.get(LOCALE_STORAGE_KEY), "en");
   assert.equal(attributes.get("lang"), "en");
-  assert.equal(applyLocale("unsupported", { storage, documentElement }), "ko-KR");
-  assert.equal(values.get(LOCALE_STORAGE_KEY), "ko-KR");
+
+  const deniedBrowser = {};
+  Object.defineProperty(deniedBrowser, "localStorage", { get: () => { throw new Error("blocked"); } });
+  assert.equal(getBrowserStorage(deniedBrowser), null);
+  assert.equal(applyLocale("ko-KR", { storage: getBrowserStorage(deniedBrowser), documentElement }), "ko-KR");
   assert.equal(attributes.get("lang"), "ko-KR");
   assert.equal(readStoredLocale({ getItem: () => { throw new Error("blocked"); } }), "ko-KR");
 });
 
-test("date presentation uses Seoul across UTC midnight without changing the input", () => {
+test("independent consumers retain their own translators and explicit format locales", () => {
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
   const instant = "2024-01-01T15:30:00.000Z";
-  assert.equal(formatDateKey(instant), "2024-01-02");
+  assert.equal(ko("severity.critical"), "치명적");
+  assert.equal(en("severity.critical"), "Critical");
   assert.match(formatDateTime(instant, "ko-KR"), /2024.*01.*02/);
   assert.match(formatDateTime(instant, "en"), /01.*02.*2024/);
-  assert.equal(instant, "2024-01-01T15:30:00.000Z");
+  assert.throws(() => formatDateTime(instant), /Unsupported locale/);
+});
+
+test("date presentation covers Seoul time, trend offsets, epoch, invalid, and future policy", () => {
+  const instant = "2024-01-01T15:30:00.000Z";
+  assert.equal(formatDateKey(instant), "2024-01-02");
+  assert.match(formatTimeOfDay(instant, "ko-KR"), /12:30:00/);
+  assert.equal(offsetDateKey(instant, -1), "2024-01-01");
+  assert.equal(formatDateKey(0), "1970-01-01");
+  assert.equal(formatDateTime("not-a-date", "en"), "not-a-date");
+  assert.equal(formatDateTime(Number.POSITIVE_INFINITY, "en"), "-");
+  assert.equal(formatDateTime(new Date(Number.NaN), "en"), "-");
+  assert.equal(formatRelative(Number.NEGATIVE_INFINITY, "en"), "-");
+  assert.equal(formatRelative(-3600, "en"), "0 seconds ago");
+});
+
+test("zone-less timestamps retain host-local parsing before Seoul display", () => {
+  const moduleUrl = new URL("./core.js", import.meta.url).href;
+  const output = execFileSync(
+    process.execPath,
+    ["--input-type=module", "--eval", `import { formatDateKey } from ${JSON.stringify(moduleUrl)}; process.stdout.write(formatDateKey("2024-01-01T08:00:00"));`],
+    { encoding: "utf8", env: { ...process.env, TZ: "America/Los_Angeles" } },
+  );
+  assert.equal(output, "2024-01-02");
 });
 
 test("relative presentation covers seconds, minutes, hours, and days in both locales", () => {
@@ -80,5 +133,17 @@ test("relative presentation covers seconds, minutes, hours, and days in both loc
     assert.match(formatRelative(seconds, "ko-KR"), new RegExp(koUnit));
     assert.match(formatRelative(seconds, "en"), new RegExp(enUnit));
   }
-  setRuntimeLocale("ko-KR");
+});
+
+test("delayed message descriptors resolve with the translator current at render", () => {
+  const delayedMessage = { messageKey: "worker.batchSdkPassed", messageParams: { count: 1 } };
+  assert.equal(
+    resolveLocalizedMessage(delayedMessage, createTranslator("ko-KR")),
+    "일괄 테스트 완료: Worker 1개 로컬 SDK 사전 점검 통과",
+  );
+  assert.equal(
+    resolveLocalizedMessage(delayedMessage, createTranslator("en")),
+    "Batch Worker local SDK preflight checks passed: 1",
+  );
+  assert.equal(resolveLocalizedMessage({ message: "raw server detail" }, createTranslator("ko-KR")), "raw server detail");
 });

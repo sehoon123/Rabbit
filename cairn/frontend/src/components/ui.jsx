@@ -1,5 +1,6 @@
 import { AlertCircle, AlertTriangle, Sparkles, X } from "lucide-react";
 
+import { resolveLocalizedMessage } from "../i18n/core.js";
 import { useI18n } from "../i18n/index.jsx";
 import { cn } from "../utils";
 
@@ -66,7 +67,7 @@ export function Toast({ toast, onClose }) {
   const { t } = useI18n();
   return (
     <div className={cn("toast", toast.type || "info")}>
-      <span>{toast.message}</span>
+      <span>{resolveLocalizedMessage(toast, t)}</span>
       <button type="button" onClick={onClose} aria-label={t("common.closeToast")}>
         <X size={16} />
       </button>

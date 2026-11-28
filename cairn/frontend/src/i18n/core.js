@@ -9,7 +9,7 @@ export const SUPPORTED_LOCALES = Object.freeze([DEFAULT_LOCALE, FALLBACK_LOCALE]
 export const KOREAN_FALLBACK_ALLOWLIST = Object.freeze(["locale.englishName"]);
 export const DICTIONARIES = Object.freeze({ "ko-KR": koKR, en });
 
-let runtimeLocale = DEFAULT_LOCALE;
+const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 
 export function validateLocale(value) {
   return SUPPORTED_LOCALES.includes(value) ? value : DEFAULT_LOCALE;
@@ -23,9 +23,16 @@ export function readStoredLocale(storage) {
   }
 }
 
+export function getBrowserStorage(browser) {
+  try {
+    return browser?.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function applyLocale(locale, { storage, documentElement } = {}) {
   const next = validateLocale(locale);
-  runtimeLocale = next;
   try {
     storage?.setItem(LOCALE_STORAGE_KEY, next);
   } catch {
@@ -35,40 +42,40 @@ export function applyLocale(locale, { storage, documentElement } = {}) {
   return next;
 }
 
-export function setRuntimeLocale(locale) {
-  runtimeLocale = validateLocale(locale);
-  return runtimeLocale;
-}
-
-export function getRuntimeLocale() {
-  return runtimeLocale;
-}
-
 export function createTranslator(locale, {
   dictionaries = DICTIONARIES,
   development = false,
   warn = console.warn,
   fallbackAllowlist = KOREAN_FALLBACK_ALLOWLIST,
+  warningHistory = new Set(),
 } = {}) {
   const selectedLocale = validateLocale(locale);
-  const warned = new Set();
-  return (key, params = {}) => {
-    const selected = dictionaries[selectedLocale] || {};
-    let template = selected[key];
+  const translate = (key, params = {}) => {
+    const selected = hasOwn(dictionaries, selectedLocale) ? dictionaries[selectedLocale] : {};
+    let template = hasOwn(selected, key) ? selected[key] : undefined;
     if (template === undefined) {
       const allowedFallback = selectedLocale === DEFAULT_LOCALE && fallbackAllowlist.includes(key);
       const warningKey = `${selectedLocale}:${key}`;
-      if (development && !allowedFallback && !warned.has(warningKey)) {
-        warned.add(warningKey);
+      if (development && !allowedFallback && !warningHistory.has(warningKey)) {
+        warningHistory.add(warningKey);
         warn("[i18n] missing key:", selectedLocale, key);
       }
-      template = dictionaries[FALLBACK_LOCALE]?.[key];
+      const fallback = hasOwn(dictionaries, FALLBACK_LOCALE) ? dictionaries[FALLBACK_LOCALE] : {};
+      template = hasOwn(fallback, key) ? fallback[key] : undefined;
     }
     if (template === undefined) template = key;
     return String(template).replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/g, (match, name) =>
       Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match
     );
   };
+  Object.defineProperty(translate, "warningHistory", { value: warningHistory });
+  return translate;
+}
+
+export function resolveLocalizedMessage(message, t) {
+  return message?.messageKey
+    ? t(message.messageKey, message.messageParams)
+    : message?.message ?? "";
 }
 
 export function dictionaryParity() {
@@ -80,16 +87,25 @@ export function dictionaryParity() {
   };
 }
 
-function validDate(value) {
-  if (!value) return null;
-  const date = value instanceof Date ? value : new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date;
+function requireLocale(locale) {
+  if (!SUPPORTED_LOCALES.includes(locale)) throw new RangeError(`Unsupported locale: ${locale}`);
+  return locale;
 }
 
-export function formatDateTime(value, locale = runtimeLocale) {
+function validDate(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
+function invalidDateFallback(value) {
+  return typeof value === "string" && value ? value : "-";
+}
+
+export function formatDateTime(value, locale) {
   const date = validDate(value);
-  if (!date) return value || "-";
-  return new Intl.DateTimeFormat(validateLocale(locale), {
+  if (!date) return invalidDateFallback(value);
+  return new Intl.DateTimeFormat(requireLocale(locale), {
     timeZone: DISPLAY_TIME_ZONE,
     year: "numeric",
     month: "2-digit",
@@ -99,10 +115,10 @@ export function formatDateTime(value, locale = runtimeLocale) {
   }).format(date);
 }
 
-export function formatDate(value, locale = runtimeLocale) {
+export function formatDate(value, locale) {
   const date = validDate(value);
-  if (!date) return value || "-";
-  return new Intl.DateTimeFormat(validateLocale(locale), {
+  if (!date) return invalidDateFallback(value);
+  return new Intl.DateTimeFormat(requireLocale(locale), {
     timeZone: DISPLAY_TIME_ZONE,
     year: "numeric",
     month: "long",
@@ -110,10 +126,10 @@ export function formatDate(value, locale = runtimeLocale) {
   }).format(date);
 }
 
-export function formatTimeOfDay(value, locale = runtimeLocale) {
+export function formatTimeOfDay(value, locale) {
   const date = validDate(value);
-  if (!date) return value || "-";
-  return new Intl.DateTimeFormat(validateLocale(locale), {
+  if (!date) return invalidDateFallback(value);
+  return new Intl.DateTimeFormat(requireLocale(locale), {
     timeZone: DISPLAY_TIME_ZONE,
     hour: "2-digit",
     minute: "2-digit",
@@ -142,10 +158,11 @@ export function offsetDateKey(value, dayOffset) {
   return formatDateKey(seoulNoon);
 }
 
-export function formatRelative(secondsAgo, locale = runtimeLocale) {
-  if (secondsAgo === null || secondsAgo === undefined) return "-";
-  const seconds = Math.max(0, Number(secondsAgo));
-  if (!Number.isFinite(seconds)) return "-";
+export function formatRelative(secondsAgo, locale) {
+  if (secondsAgo === null || secondsAgo === undefined || secondsAgo === "") return "-";
+  const numericSeconds = Number(secondsAgo);
+  if (!Number.isFinite(numericSeconds)) return "-";
+  const seconds = Math.max(0, numericSeconds);
   let value;
   let unit;
   if (seconds < 60) {
@@ -161,5 +178,5 @@ export function formatRelative(secondsAgo, locale = runtimeLocale) {
     value = Math.round(seconds / 86400);
     unit = "day";
   }
-  return new Intl.RelativeTimeFormat(validateLocale(locale), { numeric: "always" }).format(-value, unit);
+  return new Intl.RelativeTimeFormat(requireLocale(locale), { numeric: "always" }).format(-value, unit);
 }

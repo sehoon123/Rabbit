@@ -1,9 +1,8 @@
-import { DEFAULT_LOCALE, createTranslator } from "./i18n/core.js";
-
-let translate = createTranslator(DEFAULT_LOCALE);
-
-export function configureApiTranslator(t) {
-  translate = typeof t === "function" ? t : createTranslator(DEFAULT_LOCALE);
+function clientMessageError(messageKey, messageParams = {}) {
+  const error = new Error();
+  error.messageKey = messageKey;
+  error.messageParams = messageParams;
+  return error;
 }
 
 export async function apiRequest(path, options = {}) {
@@ -29,10 +28,9 @@ export async function apiRequest(path, options = {}) {
       payload = await response.json();
     } catch {
       if (response.ok) {
-        const message = receiptBacked
-          ? translate("api.incompleteReceipt")
-          : translate("api.incompleteUncertain");
-        const error = new Error(message);
+        const error = clientMessageError(
+          receiptBacked ? "api.incompleteReceipt" : "api.incompleteUncertain",
+        );
         error.status = response.status;
         error.uncertain = true;
         throw error;
@@ -62,7 +60,10 @@ export async function downloadFromApi(path, fallbackName = "rabbit-export.md") {
   const response = await fetch(path, { credentials: "same-origin" });
   if (!response.ok) {
     const text = await response.text().catch(() => "");
-    throw new Error(text || translate("api.downloadFailed", { status: response.status }));
+    if (text) throw new Error(text);
+    const error = clientMessageError("api.downloadFailed", { status: response.status });
+    error.status = response.status;
+    throw error;
   }
   const blob = await response.blob();
   const disposition = response.headers.get("content-disposition") || "";

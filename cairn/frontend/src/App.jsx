@@ -60,7 +60,8 @@ import {
   User,
   X,
 } from "lucide-react";
-import { apiRequest, configureApiTranslator, downloadFromApi } from "./api";
+import { apiRequest, downloadFromApi } from "./api";
+import { getBrowserStorage } from "./i18n/core.js";
 import { SUPPORTED_LOCALES, useI18n } from "./i18n/index.jsx";
 import {
   createAuthGenerationController,
@@ -95,7 +96,6 @@ import {
   clampText,
   cn,
   confidenceLabel,
-  formatTime,
   go,
   goalStatusLabel,
   healthLabel as localizedHealthLabel,
@@ -109,7 +109,6 @@ import {
   shouldOpenVulnerabilityFromKey,
   sourceLabel,
   workerStatusMeta,
-  relativeHeartbeat,
 } from "./utils";
 
 try {
@@ -169,7 +168,13 @@ function useRoute() {
   return route;
 }
 
-function useAsyncAction(setToast, authController, t) {
+function toastMessage(error, fallbackMessage = "") {
+  return error?.messageKey
+    ? { messageKey: error.messageKey, messageParams: error.messageParams, message: error.message }
+    : { message: error?.message || fallbackMessage };
+}
+
+function useAsyncAction(setToast, authController) {
   return useCallback(
     async (label, action) => {
       const snapshot = authController.capture();
@@ -182,15 +187,20 @@ function useAsyncAction(setToast, authController, t) {
       } catch (error) {
         if (authController.isCurrent(snapshot)) {
           if (error?.status === 401) {
-            setToast({ type: "danger", message: t("shell.sessionExpired") });
+            setToast({ type: "danger", messageKey: "shell.sessionExpired" });
           } else {
-            setToast({ type: "danger", message: error.message || t("common.operationFailed") });
+            setToast({
+              type: "danger",
+              message: error.message,
+              messageKey: error.messageKey || (!error.message ? "common.operationFailed" : undefined),
+              messageParams: error.messageParams,
+            });
           }
         }
         throw error;
       }
     },
-    [authController, setToast, t],
+    [authController, setToast],
   );
 }
 
@@ -208,7 +218,11 @@ export default function App() {
     // Dark is the default (Terminal CLI aesthetic). Only flip to light when
     // the user has explicitly opted into it; absent storage → dark.
     if (typeof window === "undefined") return "dark";
-    return window.localStorage.getItem("rabbit-theme") === "light" ? "light" : "dark";
+    try {
+      return getBrowserStorage(window)?.getItem("rabbit-theme") === "light" ? "light" : "dark";
+    } catch {
+      return "dark";
+    }
   });
   const [, setStatusRegistryVersion] = useState(0);
   const statusControllerRef = useRef(null);
@@ -240,13 +254,15 @@ export default function App() {
   const statusRefreshRegistry = statusRefreshRegistryRef.current;
   const authController = authControllerRef.current;
   const authProbe = authProbeRef.current;
-  const runAction = useAsyncAction(setToast, authController, t);
-
-  useEffect(() => configureApiTranslator(t), [t]);
+  const runAction = useAsyncAction(setToast, authController);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
-    window.localStorage.setItem("rabbit-theme", theme);
+    try {
+      getBrowserStorage(window)?.setItem("rabbit-theme", theme);
+    } catch {
+      // Theme persistence is optional in storage-restricted browsers.
+    }
   }, [theme]);
 
   const toggleTheme = useCallback(() => {
@@ -314,7 +330,7 @@ export default function App() {
         return true;
       } catch (error) {
         authController.completeLogout(ticket, false);
-        setToast({ type: "danger", message: error.message || t("shell.logoutFailed") });
+        setToast({ type: "danger", ...toastMessage(error, t("shell.logoutFailed")) });
         return false;
       } finally {
         logoutPromiseRef.current = null;
@@ -360,7 +376,7 @@ export default function App() {
         }
         return false;
       }
-      setToast({ type: "danger", message: error.message || t("common.operationFailed") });
+      setToast({ type: "danger", ...toastMessage(error, t("common.operationFailed")) });
       if (isDefinitiveProjectStatusError(error)) {
         publishStatusRefresh(snapshot, command.projectId);
       }
@@ -670,7 +686,7 @@ function GlobalSearch({ setToast, placeholder, shortcutLabel = "" }) {
         setData({ vulnerabilities, projects });
         setOpen(true);
       } catch (error) {
-        if (!cancelled && setToast) setToast({ type: "danger", message: error.message || t("search.failed") });
+        if (!cancelled && setToast) setToast({ type: "danger", ...toastMessage(error, t("search.failed")) });
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -785,6 +801,7 @@ function GlobalSearch({ setToast, placeholder, shortcutLabel = "" }) {
 }
 
 function AuditPage({ setToast }) {
+  const { formatDateTime } = useI18n();
   const [entries, setEntries] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -794,7 +811,7 @@ function AuditPage({ setToast }) {
       const list = await apiRequest("/api/audit?limit=100");
       setEntries(Array.isArray(list) ? list : []);
     } catch (error) {
-      if (!silent) setToast({ type: "danger", message: error.message || "审计日志加载失败" });
+      if (!silent) setToast({ type: "danger", ...toastMessage(error, "审计日志加载失败") });
     } finally {
       if (!silent) setLoading(false);
     }
@@ -857,7 +874,7 @@ function AuditPage({ setToast }) {
             ) : (
               entries.map((entry) => (
                 <div className="audit-row" key={entry.id}>
-                  <time>{formatTime(entry.created_at)}</time>
+                  <time>{formatDateTime(entry.created_at)}</time>
                   <span>
                     <Badge tone={actionTone(entry.action)}>{entry.action}</Badge>
                   </span>
@@ -906,7 +923,7 @@ function AuthPage({ onAuthed, setToast }) {
   }, []);
 
   useEffect(() => {
-    loadCaptcha().catch((error) => setToast({ type: "danger", message: error.message }));
+    loadCaptcha().catch((error) => setToast({ type: "danger", ...toastMessage(error) }));
   }, [loadCaptcha, setToast]);
 
   useEffect(() => {
@@ -1186,7 +1203,7 @@ function AuthPage({ onAuthed, setToast }) {
 }
 
 function DashboardPage({ runAction, setToast }) {
-  const { t, formatTimeOfDay } = useI18n();
+  const { t, formatDateTime, formatRelative, formatTimeOfDay } = useI18n();
   const [vulnerabilities, setVulnerabilities] = useState([]);
   const [projects, setProjects] = useState([]);
   const [workers, setWorkers] = useState([]);
@@ -1210,7 +1227,7 @@ function DashboardPage({ runAction, setToast }) {
       setWorkerObservability(workerTelemetry);
       setLastUpdated(new Date());
     } catch (error) {
-      if (!silent) setToast({ type: "danger", message: error.message || "仪表盘数据加载失败" });
+      if (!silent) setToast({ type: "danger", ...toastMessage(error, "仪表盘数据加载失败") });
     } finally {
       if (!silent) setLoading(false);
     }
@@ -1386,7 +1403,7 @@ function DashboardPage({ runAction, setToast }) {
                           <div className="dashboard-entity-copy">
                             <strong title={project.title}>{project.title}</strong>
                             <small>
-                              {project.id} · 更新于 {formatTime(project.updated_at || project.created_at)}
+                              {project.id} · 更新于 {formatDateTime(project.updated_at || project.created_at)}
                             </small>
                           </div>
                           <Badge tone={meta.tone}>{meta.label}</Badge>
@@ -1425,7 +1442,7 @@ function DashboardPage({ runAction, setToast }) {
                             <small title={worker.current_task || ""}>
                               {worker.current_task
                                 ? clampText(worker.current_task, 56)
-                                : `最近心跳 ${relativeHeartbeat(worker.last_heartbeat_seconds_ago)}`}
+                                : `最近心跳 ${formatRelative(worker.last_heartbeat_seconds_ago)}`}
                             </small>
                           </div>
                           <Badge tone={meta.tone}>{meta.label}</Badge>
@@ -1461,7 +1478,7 @@ function DashboardPage({ runAction, setToast }) {
                           </div>
                           <strong title={item.title}>{item.title}</strong>
                           <p>
-                            {item.project_name} · {formatTime(item.discovered_at)}
+                            {item.project_name} · {formatDateTime(item.discovered_at)}
                           </p>
                         </button>
                       );
@@ -1550,7 +1567,7 @@ function ProjectsPage({
       if (isCurrentRequest()) setProjects(nextProjects);
     } catch (error) {
       if (isCurrentRequest()) {
-        setToast({ type: "danger", message: error.message || "项目加载失败" });
+        setToast({ type: "danger", ...toastMessage(error, "项目加载失败") });
       }
     } finally {
       if (isCurrentRequest()) setLoading(false);
@@ -1690,7 +1707,7 @@ function ProjectsPage({
         await load();
       },
       onCurrentError: (error) => {
-        setToast({ type: "danger", message: error.message || "操作失败" });
+        setToast({ type: "danger", ...toastMessage(error, "操作失败") });
       },
     });
   };
@@ -1921,9 +1938,9 @@ function ProjectCard({
   onRetryStatus,
   onReopen,
 }) {
-  const { t } = useI18n();
+  const { t, formatDateTime } = useI18n();
   const statusMeta = projectStatusMeta(t, project.status);
-  const updatedAt = formatTime(project.updated_at || project.created_at);
+  const updatedAt = formatDateTime(project.updated_at || project.created_at);
   return (
     <article className="project-card">
       <div className="project-card-head">
@@ -1937,7 +1954,7 @@ function ProjectCard({
               <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
             </span>
             <span className="project-sub">
-              {project.id} · 创建于 {formatTime(project.created_at)}
+              {project.id} · 创建于 {formatDateTime(project.created_at)}
             </span>
           </span>
         </button>
@@ -2261,7 +2278,7 @@ function ProjectWorkspace({
     } catch (error) {
       if (!isCurrentRequest()) return;
       setCampaign(null);
-      setToast({ type: "danger", message: error.message || "项目加载失败" });
+      setToast({ type: "danger", ...toastMessage(error, "项目加载失败") });
     } finally {
       if (finishLoading && isCurrentRequest()) setLoading(false);
     }
@@ -2361,7 +2378,7 @@ function ProjectWorkspace({
         go("#/projects");
       },
       onCurrentError: (error) => {
-        setToast({ type: "danger", message: error.message || "操作失败" });
+        setToast({ type: "danger", ...toastMessage(error, "操作失败") });
       },
     });
   };
@@ -3282,6 +3299,7 @@ function InspectorListItem({ title, description, meta, onClick }) {
 }
 
 function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timeline, onRefresh, runAction }) {
+  const { formatDateTime } = useI18n();
   const facts = detail.facts;
   const steps = detail.steps;
   const fact = selected?.type === "fact" ? facts.find((item) => item.id === selected.id) : null;
@@ -3418,7 +3436,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                   key={hint.id}
                   title={hint.id}
                   description={hint.content}
-                  meta={`${hint.creator} · ${formatTime(hint.created_at)}`}
+                  meta={`${hint.creator} · ${formatDateTime(hint.created_at)}`}
                 />
               ))
             )}
@@ -3450,7 +3468,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                   key={event.id}
                   title={event.event_type}
                   description={event.description}
-                  meta={`${formatTime(event.timestamp)}${event.actor ? ` · ${event.actor}` : ""}`}
+                  meta={`${formatDateTime(event.timestamp)}${event.actor ? ` · ${event.actor}` : ""}`}
                   onClick={() => {
                     if (!event.node_id) return;
                     const prefix = event.node_id[0];
@@ -3775,7 +3793,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
       setProjects(projectList);
       setReportTemplates(templateList);
     } catch (error) {
-      if (!silent) setToast({ type: "danger", message: error.message || "漏洞报告加载失败" });
+      if (!silent) setToast({ type: "danger", ...toastMessage(error, "漏洞报告加载失败") });
     } finally {
       if (!silent) setLoading(false);
     }
@@ -3838,7 +3856,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
       setToast({ type: "success", message: "报告 Agent 已识别并启用该模板" });
       await load({ silent: true });
     } catch (error) {
-      setToast({ type: "danger", message: error.message || "报告模板导入失败" });
+      setToast({ type: "danger", ...toastMessage(error, "报告模板导入失败") });
     } finally {
       setTemplateUploading(false);
     }
@@ -4279,6 +4297,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
 }
 
 function ExportRecordsView({ setToast, confirmAction }) {
+  const { formatDateTime } = useI18n();
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState(null);
@@ -4289,7 +4308,7 @@ function ExportRecordsView({ setToast, confirmAction }) {
       const list = await apiRequest("/api/vulnerabilities/export-records");
       setRecords(Array.isArray(list) ? list : []);
     } catch (error) {
-      if (!silent) setToast({ type: "danger", message: error.message || "导出记录加载失败" });
+      if (!silent) setToast({ type: "danger", ...toastMessage(error, "导出记录加载失败") });
     } finally {
       if (!silent) setLoading(false);
     }
@@ -4318,7 +4337,7 @@ function ExportRecordsView({ setToast, confirmAction }) {
       setToast({ type: "success", message: "已重新导出报告" });
       await load({ silent: true });
     } catch (error) {
-      setToast({ type: "danger", message: error.message || "重新导出失败" });
+      setToast({ type: "danger", ...toastMessage(error, "重新导出失败") });
     } finally {
       setBusyId(null);
     }
@@ -4337,7 +4356,7 @@ function ExportRecordsView({ setToast, confirmAction }) {
       setToast({ type: "success", message: "记录已删除" });
       await load({ silent: true });
     } catch (error) {
-      setToast({ type: "danger", message: error.message || "删除失败" });
+      setToast({ type: "danger", ...toastMessage(error, "删除失败") });
     }
   };
 
@@ -4354,7 +4373,7 @@ function ExportRecordsView({ setToast, confirmAction }) {
       setToast({ type: "success", message: "导出记录已清空" });
       await load({ silent: true });
     } catch (error) {
-      setToast({ type: "danger", message: error.message || "清空失败" });
+      setToast({ type: "danger", ...toastMessage(error, "清空失败") });
     }
   };
 
@@ -4404,7 +4423,7 @@ function ExportRecordsView({ setToast, confirmAction }) {
             ) : (
               records.map((record) => (
                 <div className="export-records-row" key={record.id}>
-                  <time>{formatTime(record.created_at)}</time>
+                  <time>{formatDateTime(record.created_at)}</time>
                   <div className="export-scope-cell">
                     <strong>{record.scope}</strong>
                     {record.project_name && <span>{record.project_name}</span>}
@@ -4687,7 +4706,7 @@ function VulnerabilityStatusDistribution({ data }) {
 }
 
 function VulnerabilityItem({ vuln, selected, active, onSelect, onOpen, onExport, onStatusChange }) {
-  const { t } = useI18n();
+  const { t, formatDateTime } = useI18n();
   const meta = severityMeta(t, vuln.severity);
   const ignored = vuln.status === "ignored";
   return (
@@ -4733,7 +4752,7 @@ function VulnerabilityItem({ vuln, selected, active, onSelect, onOpen, onExport,
         <div>
           <Badge tone={ignored ? "muted" : "success"}>{ignored ? "已忽略" : "已确认"}</Badge>
         </div>
-        <time>{formatTime(vuln.discovered_at)}</time>
+        <time>{formatDateTime(vuln.discovered_at)}</time>
         <div className="button-row vuln-table-actions" onClick={(event) => event.stopPropagation()}>
           <button className="table-inline-action detail" type="button" onClick={onOpen} title="查看详情" aria-label="查看详情">
             <Eye size={14} />
@@ -4764,7 +4783,7 @@ function VulnerabilityItem({ vuln, selected, active, onSelect, onOpen, onExport,
 }
 
 function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
-  const { t } = useI18n();
+  const { t, formatDateTime } = useI18n();
   const meta = severityMeta(t, vuln.severity);
   const ignored = vuln.status === "ignored";
   const [reportDraft, setReportDraft] = useState(null);
@@ -4909,7 +4928,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
             </div>
             <h2>{vuln.title}</h2>
             <p>
-              {vuln.project_name} · <span className="mono">{vuln.project_id}</span> · 发现于 {formatTime(vuln.discovered_at)}
+              {vuln.project_name} · <span className="mono">{vuln.project_id}</span> · 发现于 {formatDateTime(vuln.discovered_at)}
             </p>
           </div>
           <button className="icon-button drawer-close" type="button" onClick={onClose} aria-label="关闭详情">
@@ -4993,7 +5012,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
                           </strong>
                           {(step.worker || step.time) && (
                             <small>
-                              {step.worker || ""} {step.time ? `· ${formatTime(step.time)}` : ""}
+                              {step.worker || ""} {step.time ? `· ${formatDateTime(step.time)}` : ""}
                             </small>
                           )}
                         </div>
@@ -5297,7 +5316,7 @@ function InfoBox({ label, value }) {
 }
 
 function WorkersPage({ runAction, setToast, confirmAction }) {
-  const { t, formatTimeOfDay } = useI18n();
+  const { t, formatDateTime, formatRelative, formatTimeOfDay } = useI18n();
   const [workers, setWorkers] = useState([]);
   const [config, setConfig] = useState(null);
   const [observability, setObservability] = useState(null);
@@ -5318,11 +5337,11 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
     try {
       const [statusList, configPayload, observabilityPayload] = await Promise.all([
         apiRequest("/api/workers").catch((error) => {
-          setToast({ type: "warning", message: error.message || "工作节点状态暂不可用" });
+          setToast({ type: "warning", ...toastMessage(error, "工作节点状态暂不可用") });
           return [];
         }),
         apiRequest("/api/workers/config").catch((error) => {
-          setToast({ type: "warning", message: error.message || "Worker 配置暂不可用" });
+          setToast({ type: "warning", ...toastMessage(error, "Worker 配置暂不可用") });
           return null;
         }),
         apiRequest("/api/workers/observability").catch(() => null),
@@ -5376,7 +5395,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
         isManaged: configuredNames.has(worker.name),
         modelLabel: workerModelLabel(worker),
         runtimeLabel: workerRuntimeLabel(worker),
-        heartbeatLabel: relativeHeartbeat(live.last_heartbeat_seconds_ago),
+        heartbeatLabel: formatRelative(live.last_heartbeat_seconds_ago),
         taskTypes,
         searchBlob: [
           worker.name,
@@ -5452,9 +5471,9 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
     );
     setToast({
       type: result.ok ? "success" : "danger",
-      message: result.ok
-        ? workerTestSuccessMessage(t, source, result.worker_name)
-        : `${result.worker_name} 测试失败：${result.preview || result.stderr_preview}`,
+      ...(result.ok
+        ? workerTestSuccessMessage(source, result.worker_name)
+        : { message: `${result.worker_name} 测试失败：${result.preview || result.stderr_preview}` }),
     });
   };
 
@@ -5523,9 +5542,9 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
       }
       setToast({
         type: failed.length ? "warning" : "success",
-        message: failed.length
-          ? `批量测试完成：${ok} 个正常，${failed.length} 个失败`
-          : batchWorkerTestSuccessMessage(t, testedWorkers, ok),
+        ...(failed.length
+          ? { message: `批量测试完成：${ok} 个正常，${failed.length} 个失败` }
+          : batchWorkerTestSuccessMessage(testedWorkers, ok)),
       });
     } finally {
       setBatchTesting(false);
@@ -5677,7 +5696,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                         <article key={`${item.worker_name}-${item.started_at}-${index}`}>
                           <strong>{item.worker_name}</strong>
                           <span>{item.project_name} · {item.task_type}</span>
-                          <small>{outcomeLabel(t, item.outcome)} · {formatTime(item.started_at)}</small>
+                          <small>{outcomeLabel(t, item.outcome)} · {formatDateTime(item.started_at)}</small>
                         </article>
                       ))}
                     </div>
@@ -5843,7 +5862,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                                 <strong>{row.task_type}</strong>
                                 <span>{row.description}</span>
                                 <small>
-                                  {row.project_name} · {formatTime(row.started_at)} · {outcomeLabel(t, row.outcome)}
+                                  {row.project_name} · {formatDateTime(row.started_at)} · {outcomeLabel(t, row.outcome)}
                                 </small>
                               </article>
                             ))
@@ -6195,7 +6214,7 @@ function TemplatesPage({ runAction, setToast, confirmAction }) {
     try {
       setTemplates(await apiRequest("/api/templates"));
     } catch (error) {
-      setToast({ type: "danger", message: error.message || "模板加载失败" });
+      setToast({ type: "danger", ...toastMessage(error, "模板加载失败") });
     } finally {
       setLoading(false);
     }
@@ -6552,7 +6571,7 @@ function PasswordModal({ onClose, runAction }) {
 }
 
 function SettingsModal({ onClose, runAction }) {
-  const { locale, setLocale, t } = useI18n();
+  const { formatDateTime, locale, setLocale, t } = useI18n();
   const [settings, setSettings] = useState(null);
   const [health, setHealth] = useState(null);
   const [healthLoading, setHealthLoading] = useState(true);
@@ -6816,7 +6835,7 @@ function SettingsModal({ onClose, runAction }) {
                   <article className={cn("settings-health-card", health.summary.status)}>
                     <span>系统状态</span>
                     <strong>{healthLabel(health.summary.status)}</strong>
-                    <small>更新时间 {formatTime(health.generated_at)}</small>
+                    <small>更新时间 {formatDateTime(health.generated_at)}</small>
                   </article>
                   <article className="settings-health-card">
                     <span>活动项目</span>

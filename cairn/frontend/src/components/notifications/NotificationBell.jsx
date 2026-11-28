@@ -3,7 +3,7 @@ import { Bell, CheckCheck, Inbox, Loader2, Trash2 } from "lucide-react";
 
 import { apiRequest } from "../../api";
 import { useI18n } from "../../i18n/index.jsx";
-import { clampText, cn, groupNotificationsByDate, go } from "../../utils";
+import { clampText, cn, groupNotificationsByDate, go, notificationLevelLabel } from "../../utils";
 
 export default function NotificationBell({ setToast }) {
   const { t, formatDateTime } = useI18n();
@@ -38,8 +38,14 @@ export default function NotificationBell({ setToast }) {
   }, []);
 
   const showError = useCallback((error, fallbackKey) => {
-    if (setToast) setToast({ type: "danger", message: error.message || t(fallbackKey) });
-  }, [setToast, t]);
+    if (!setToast) return;
+    setToast({
+      type: "danger",
+      message: error.message,
+      messageKey: error.messageKey || (!error.message ? fallbackKey : undefined),
+      messageParams: error.messageParams,
+    });
+  }, [setToast]);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -120,7 +126,9 @@ export default function NotificationBell({ setToast }) {
         className="icon-button notification-button"
         type="button"
         onClick={togglePanel}
-        aria-label={t("notification.title")}
+        aria-label={t("notification.bellLabel", { count })}
+        aria-expanded={open}
+        aria-haspopup="dialog"
         title={t("notification.title")}
       >
         <Bell size={16} />
@@ -144,13 +152,12 @@ export default function NotificationBell({ setToast }) {
               </button>
             </div>
           </header>
-          <div className="notification-filter-tabs" role="tablist" aria-label={t("notification.filter")}>
+          <div className="notification-filter-tabs" role="group" aria-label={t("notification.filter")}>
             {filterTabs.map((tab) => (
               <button
                 key={tab.key}
                 type="button"
-                role="tab"
-                aria-selected={filter === tab.key}
+                aria-pressed={filter === tab.key}
                 className={cn("notification-filter-tab", filter === tab.key && "active")}
                 onClick={() => setFilter(tab.key)}
               >
@@ -181,7 +188,8 @@ export default function NotificationBell({ setToast }) {
                       className={cn("notification-item", !item.read && "unread", item.link && "linked")}
                       onClick={() => openNotification(item)}
                     >
-                      <span className={cn("notification-level", item.level || "info")} />
+                      <span className={cn("notification-level", item.level || "info")} aria-hidden="true" />
+                      <span className="sr-only">{notificationLevelLabel(t, item.level || "info")}</span>
                       <span className="notification-item-main">
                         <strong>{item.title}</strong>
                         {item.body && <p>{clampText(item.body, 90)}</p>}

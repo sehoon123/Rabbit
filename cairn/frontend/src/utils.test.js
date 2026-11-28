@@ -5,7 +5,9 @@ import { createTranslator } from "./i18n/core.js";
 import {
   TASK_TYPES,
   commonAriaLabels,
+  confidenceLabel,
   groupNotificationsByDate,
+  healthLabel,
   projectStatusLabel,
   severityLabel,
   shouldOpenVulnerabilityFromKey,
@@ -24,6 +26,19 @@ test("runtime labels switch locale while stable enum values stay unchanged", () 
   assert.deepEqual(TASK_TYPES, ["decide", "execute"]);
 });
 
+test("wire confidence and health values receive bilingual labels without mutation", () => {
+  const campaign = { findings: [{ confidence: "tentative" }] };
+  const settingsHealth = { summary: { status: "ok" } };
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  assert.equal(confidenceLabel(ko, campaign.findings[0].confidence), "잠정적");
+  assert.equal(confidenceLabel(en, campaign.findings[0].confidence), "Tentative");
+  assert.equal(healthLabel(ko, settingsHealth.summary.status), "정상");
+  assert.equal(healthLabel(en, settingsHealth.summary.status), "Normal");
+  assert.equal(campaign.findings[0].confidence, "tentative");
+  assert.equal(settingsHealth.summary.status, "ok");
+});
+
 test("unknown enum labels remain raw and warn once in development", () => {
   const warnings = [];
   const t = createTranslator("ko-KR");
@@ -31,6 +46,13 @@ test("unknown enum labels remain raw and warn once in development", () => {
   assert.equal(severityLabel(t, "future_level", options), "future_level");
   assert.equal(severityLabel(t, "future_level", options), "future_level");
   assert.deepEqual(warnings, [["[i18n] unknown enum:", "severity", "future_level"]]);
+});
+
+test("enum and metadata lookup reject inherited property names", () => {
+  const t = createTranslator("en");
+  for (const value of ["constructor", "toString", "__proto__"]) {
+    assert.equal(severityLabel(t, value, { development: false }), value);
+  }
 });
 
 test("notifications group by Seoul calendar date instead of source UTC date", () => {

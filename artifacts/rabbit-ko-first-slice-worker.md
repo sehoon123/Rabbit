@@ -65,3 +65,38 @@ Per the bounded first-slice scope, no Python server report, repair-state, Markdo
 - Korean DOCX needs licensed East Asian font handling and style-preservation checks.
 - PDF still uses unembedded Chinese `STSong-Light` / GB1 configuration without a Korean-capable embedded font or `/ToUnicode`; Korean render/search/copy cannot be accepted yet.
 - No provider/model call, benchmark, push, server report generation, or document-generation test was run.
+
+## Exact-review remediation follow-up
+
+Candidate reviewed: `85fb4cd4acfc16dc5601c6e8a205bbae86688259`.
+
+All eight proven findings were remediated without translating additional product screens or changing server/report contracts:
+
+- Removed the mutable formatter locale and API translator singletons. Provider formatters now close over their own locale. API uncertainty/download fallback errors and Worker completion messages carry stable `messageKey` plus named params, and `Toast` resolves them with the provider active at render. Raw server detail/payload and `error.uncertain` remain intact.
+- Wrapped the standalone graph preview in `I18nProvider`, added its own locale selector, and added a dedicated Vite graph-preview entry build.
+- Added labels for actual wire values `tentative` and `ok` while preserving those values.
+- Required own properties for dictionary, enum, and metadata lookups. Provider missing-key history now survives its locale switches in a provider-owned ref.
+- Guarded access to the `localStorage` property itself, kept root `lang` updates independent from persistence, and applied the same minimal guard to existing theme boot/persistence.
+- Added translated notification-level screen-reader text, unread count and expanded state to the bell, and native `aria-pressed` filter buttons in place of incomplete tab semantics. Notification titles and bodies remain server-authored raw content.
+- Made locale-bearing formatters explicit/context-bound; validated dates before presentation/clamping; retained host-local parsing for zone-less timestamps; and made epoch zero, invalid/infinite input, and future heartbeat behavior deterministic.
+- Changed reachable English count text to count-neutral wording.
+
+### Follow-up validation
+
+Run from `cairn/frontend` unless stated otherwise:
+
+- `npm ci --offline --ignore-scripts` — passed; 76 packages installed, 0 vulnerabilities reported.
+- `npm test` — passed; 48/48 Node tests.
+- `VITE_OUT_DIR=/tmp/rabbit-ko-production-build npm run build` — passed; Vite 6.4.3 transformed 1,899 modules. The pre-existing large-chunk warning remains (main JS about 2.91 MB / 898 KB gzip).
+- `npm run build:graph-preview` — passed; the standalone `tests/graph-preview.html` entry transformed 1,899 modules and emitted to `/tmp/rabbit-graph-preview`. The same large-chunk warning remains.
+- `git diff --check` — passed.
+- Generated tracked server static output was not touched; both builds used temporary output directories.
+
+New/updated tests cover delayed API completion followed by locale-dependent render, independent translators/formatters, provider-scoped warning history across locale switches, inherited `constructor`/`toString`/`__proto__` keys, denied `localStorage` property access, contract-shaped `tentative`/`ok` payloads, raw server payload preservation, epoch/invalid/infinite/future date behavior, Seoul time-of-day and trend offsets, zone-less parsing under a non-Seoul host timezone, and count-neutral English output.
+
+### Exact remaining limits
+
+- No browser automation harness is present. The graph preview locale selector and entry were compiled, but a mounted browser click-through, graph label repaint observation, notification accessibility-tree inspection, persistence reload, and `document.lang` observation were not run.
+- Native Korean IME behavior was not exercised; only the existing composition-event unit coverage remains.
+- The existing Vite chunk-size warning remains and was not expanded into performance work.
+- The product-screen and server/report/document-generation inventory above remains deliberately deferred. No server/PDF/DOCX code, generated static snapshot, dependency, benchmark, provider call, or wire/storage/schema value changed.

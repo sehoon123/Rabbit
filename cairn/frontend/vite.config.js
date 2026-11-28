@@ -10,5 +10,8 @@ export default defineConfig({
     outDir,
     emptyOutDir: false,
     assetsDir: "assets",
+    rollupOptions: process.env.VITE_GRAPH_PREVIEW
+      ? { input: "tests/graph-preview.html" }
+      : undefined,
   },
 });

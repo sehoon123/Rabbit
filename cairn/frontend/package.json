@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
+    "build:graph-preview": "VITE_GRAPH_PREVIEW=1 VITE_OUT_DIR=/tmp/rabbit-graph-preview vite build",
     "test": "node --test",
     "preview": "vite preview --host 0.0.0.0"
   },

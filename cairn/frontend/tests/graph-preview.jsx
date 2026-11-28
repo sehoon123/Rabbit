@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Maximize2, Plus, CheckCircle2, Sparkles, ShieldAlert } from "lucide-react";
 import { GraphCanvas } from "../src/App.jsx";
+import { I18nProvider, SUPPORTED_LOCALES, useI18n } from "../src/i18n/index.jsx";
 import "../src/styles.css";
 
 const facts = [{ id: "origin", description: "测试起点" }];
@@ -18,12 +19,14 @@ const pending = {
 };
 
 function Preview() {
+  const { locale, setLocale, t } = useI18n();
   const [mode, setMode] = useState("pending");
   const [layout, setLayout] = useState("dagre_tb");
   const [selected, setSelected] = useState(null);
   return <main style={{ height: "100dvh", display: "flex", flexDirection: "column" }}>
     <header style={{ padding: 8, display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center" }}>
       <label>测试数据 <select aria-label="测试数据" value={mode} onChange={event => { setMode(event.target.value); setSelected(null); }}><option value="pending">未完成项目</option><option value="completed">17 个事实项目</option></select></label>
+      <label>{t("locale.label")} <select aria-label={t("locale.label")} value={locale} onChange={event => setLocale(event.target.value)}>{SUPPORTED_LOCALES.map(value => <option key={value} value={value}>{value}</option>)}</select></label>
       <output aria-label="选中对象">{selected ? `${selected.type}:${selected.id}` : "未选择"}</output>
     </header>
     <section className="graph-panel" style={{ flex: 1 }}>
@@ -48,4 +51,4 @@ function Preview() {
   </main>;
 }
 
-createRoot(document.getElementById("root")).render(<Preview />);
+createRoot(document.getElementById("root")).render(<I18nProvider><Preview /></I18nProvider>);
