@@ -37,7 +37,7 @@ def _absence_without_snapshot(project_cwd: str | Path) -> tuple[HostObservationR
         raise HostObservationLoadError(
             "task input root cannot be established safely on this platform"
         ) from exc
-    checked: list[tuple[Path, tuple[int, int, int]]] = []
+    checked: list[tuple[Path, tuple[int, ...]]] = []
     components = (root,) + tuple(
         root.joinpath(*_TASK_INPUT_PARTS[:index])
         for index in range(1, len(_TASK_INPUT_PARTS) + 1)
@@ -57,12 +57,12 @@ def _absence_without_snapshot(project_cwd: str | Path) -> tuple[HostObservationR
                     raise HostObservationLoadError(
                         "task input ancestor vanished while establishing absence"
                     ) from verify_exc
-                if (verified.st_dev, verified.st_ino, verified.st_mode) != identity:
+                if _absence_identity(verified) != identity:
                     raise HostObservationLoadError(
                         "task input ancestor changed while establishing absence"
                     )
             return ()
-        identity = (current.st_dev, current.st_ino, current.st_mode)
+        identity = _absence_identity(current)
         if index < len(components) - 1:
             if not stat.S_ISDIR(current.st_mode):
                 raise HostObservationLoadError("task input path is unsafe")
@@ -75,7 +75,7 @@ def _absence_without_snapshot(project_cwd: str | Path) -> tuple[HostObservationR
                 raise HostObservationLoadError(
                     "task input ancestor vanished while establishing presence"
                 ) from exc
-            if (verified.st_dev, verified.st_ino, verified.st_mode) != expected:
+            if _absence_identity(verified) != expected:
                 raise HostObservationLoadError(
                     "task input ancestor changed while establishing presence"
                 )
@@ -85,6 +85,20 @@ def _absence_without_snapshot(project_cwd: str | Path) -> tuple[HostObservationR
     raise AssertionError("unreachable")
 
 
+def _absence_identity(value: os.stat_result) -> tuple[int, ...]:
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_uid,
+        value.st_gid,
+        value.st_nlink,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
+
+
 def snapshot_task_input_resource(project_cwd: str | Path) -> tuple[HostObservationResource, ...]:
     """Safely preload the sole SDK host observation; absence is not an error."""
 
@@ -92,11 +106,27 @@ def snapshot_task_input_resource(project_cwd: str | Path) -> tuple[HostObservati
         return _absence_without_snapshot(project_cwd)
 
     try:
-        root = Path(project_cwd).expanduser().resolve(strict=True)
-        if not root.is_absolute() or not root.is_dir():
+        root = Path(project_cwd).expanduser().absolute()
+        root_path = os.lstat(root)
+        if not root.is_absolute() or not stat.S_ISDIR(root_path.st_mode):
             raise HostObservationLoadError("project cwd is not a directory")
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_DIRECTORY
+        flags = (
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
         root_fd = os.open(root, flags)
+        try:
+            opened_root = os.fstat(root_fd)
+            if (
+                (root_path.st_dev, root_path.st_ino)
+                != (opened_root.st_dev, opened_root.st_ino)
+                or not stat.S_ISDIR(opened_root.st_mode)
+                or (opened_root.st_uid, opened_root.st_gid)
+                != (root_path.st_uid, root_path.st_gid)
+            ):
+                raise HostObservationLoadError("project cwd changed while opening")
+        except Exception:
+            os.close(root_fd)
+            raise
     except HostObservationLoadError:
         raise
     except OSError as exc:

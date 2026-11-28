@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -40,6 +41,9 @@ from conftest import make_execute_identity
 NOW = "2026-01-01T00:00:00Z"
 RAW = b'{"host":"bytes"}'
 ARTIFACT_ID = "art_" + "a" * 32
+CAPTURE_FINGERPRINT = hashlib.sha256(
+    b'{"name":"capture_local_observation","resource_id":"task-input"}'
+).hexdigest()
 
 
 class Client:
@@ -321,6 +325,88 @@ def test_distinct_capture_id_is_fenced_after_possibly_sent(tmp_path) -> None:
     ))
     assert first.status == "uncertain" and second.status == "refusal"
     assert client.calls == ["artifact", "artifact"]
+
+
+def test_capture_send_authority_fences_admitted_exact_replay_serially(tmp_path) -> None:
+    context = tool_context(
+        resources=(resource(),), max_artifact_bytes=2 * len(RAW),
+        max_result_bytes=2 * len(RAW),
+    )
+    recovery = ToolRecoveryStore(tmp_path / "capture-stage-fence.sqlite")
+    recovery.open_execution(context)
+    first = recovery.admit_call(
+        context, "capture-a", "capture_local_observation", CAPTURE_FINGERPRINT,
+        len(RAW), len(RAW),
+    )
+    second = recovery.admit_call(
+        context, "capture-b", "capture_local_observation", CAPTURE_FINGERPRINT,
+        len(RAW), len(RAW),
+    )
+
+    recovery.mark_stage_possible(context, second.call_hash, "artifact")
+    with pytest.raises(ToolRecoveryConflict, match="capture authority"):
+        recovery.mark_stage_possible(context, first.call_hash, "artifact")
+    assert recovery.stage_state(context, first.call_hash, "artifact") is None
+
+
+def test_capture_send_authority_is_granted_once_under_concurrency(tmp_path) -> None:
+    context = tool_context(
+        resources=(resource(),), max_artifact_bytes=2 * len(RAW),
+        max_result_bytes=2 * len(RAW),
+    )
+    path = tmp_path / "capture-stage-race.sqlite"
+    recovery = ToolRecoveryStore(path)
+    recovery.open_execution(context)
+    reservations = [
+        recovery.admit_call(
+            context, f"capture-{index}", "capture_local_observation", CAPTURE_FINGERPRINT,
+            len(RAW), len(RAW),
+        )
+        for index in range(2)
+    ]
+
+    def claim(call_hash: str) -> str:
+        try:
+            ToolRecoveryStore(path).mark_stage_possible(context, call_hash, "artifact")
+            return "granted"
+        except ToolRecoveryConflict:
+            return "fenced"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(claim, [item.call_hash for item in reservations]))
+    assert sorted(outcomes) == ["fenced", "granted"]
+    audit = recovery.audit_execution(context)
+    assert sum(
+        call.stages == (("artifact", "possibly_sent"),) for call in audit.calls
+    ) == 1
+
+
+def test_loaded_recovery_rejects_multiple_capture_authorities(tmp_path) -> None:
+    context = tool_context(
+        resources=(resource(),), max_artifact_bytes=2 * len(RAW),
+        max_result_bytes=2 * len(RAW),
+    )
+    path = tmp_path / "multiple-capture-authorities.sqlite"
+    recovery = ToolRecoveryStore(path)
+    recovery.open_execution(context)
+    reservations = [
+        recovery.admit_call(
+            context, f"capture-{index}", "capture_local_observation", CAPTURE_FINGERPRINT,
+            len(RAW), len(RAW),
+        )
+        for index in range(2)
+    ]
+    with sqlite3.connect(path) as conn:
+        execution_hash = recovery._execution_hash(context)
+        conn.executemany(
+            "INSERT INTO tool_stages VALUES (?, ?, 'artifact', 'confirmed', ?)",
+            [
+                (execution_hash, reservations[0].call_hash, "art_" + "a" * 32),
+                (execution_hash, reservations[1].call_hash, "art_" + "b" * 32),
+            ],
+        )
+    with pytest.raises(ToolRecoveryUnavailable, match="multiple capture"):
+        recovery.audit_execution(context)
 
 
 def test_definitively_rejected_capture_allows_a_new_call_id(tmp_path) -> None:
@@ -616,6 +702,29 @@ def test_schema_valid_wrong_capture_stage_or_output_fails_closed(
         ToolDispatcher(client, context, ToolRecoveryStore(path))
 
 
+def test_wrong_capture_fingerprint_blocks_fresh_publication_before_read_or_write(tmp_path) -> None:
+    context = tool_context(resources=(resource(),))
+    path = tmp_path / "wrong-capture-fingerprint.sqlite"
+    client = Client(context.identity.execution_id)
+    dispatcher = ToolDispatcher(client, context, ToolRecoveryStore(path))
+    assert dispatcher.invoke(ToolCall(
+        "capture", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+    )).status == "success"
+    client.calls.clear()
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE tool_calls SET input_fingerprint = ? "
+            "WHERE tool_name = 'capture_local_observation'",
+            ("b" * 64,),
+        )
+
+    result = dispatcher.invoke(ToolCall(
+        "fresh-publication", "publish_artifact_observation",
+        PublishArtifactObservationDraft(ARTIFACT_ID, "interpreted"),
+    ))
+    assert result.status == "uncertain" and client.calls == []
+
+
 def test_deleted_capture_stage_invalidates_publication_and_blocks_fresh_finish(tmp_path) -> None:
     context = tool_context(resources=(resource(),))
     path = tmp_path / "deleted-capture-stage.sqlite"
@@ -745,7 +854,7 @@ def test_capture_reservation_and_duplicate_outputs_fail_closed(tmp_path) -> None
         second_hash = duplicate.call_hash("two")
         conn.execute(
             "INSERT INTO tool_calls VALUES (?, ?, 'capture_local_observation', ?, ?, ?)",
-            (execution_hash, second_hash, "b" * 64, len(RAW), len(RAW)),
+            (execution_hash, second_hash, CAPTURE_FINGERPRINT, len(RAW), len(RAW)),
         )
         conn.execute(
             "INSERT INTO tool_stages VALUES (?, ?, 'artifact', 'confirmed', ?)",
@@ -778,7 +887,7 @@ def test_output_bindings_require_possibly_sent_transition(
         context,
         "call",
         tool_name,
-        "a" * 64,
+        CAPTURE_FINGERPRINT if tool_name == "capture_local_observation" else "a" * 64,
         len(RAW) if tool_name == "capture_local_observation" else None,
         len(RAW) if tool_name == "capture_local_observation" else None,
     )
@@ -919,7 +1028,7 @@ def test_pi_bridge_additive_decode_and_strict_result_shapes() -> None:
             ),
             1,
         )
-    for invalid_key in ("", "x" * 257, 123):
+    for invalid_key in ("", "x" * 257, "\ud800", 123):
         with pytest.raises(PiSdkBridgeError, match="invalid_tool_result"):
             encode_tool_result(
                 ToolResult(
@@ -1016,6 +1125,31 @@ def test_task_input_snapshot_detects_change_during_single_read(tmp_path, monkeyp
         snapshot_task_input_resource(tmp_path)
 
 
+def test_task_input_root_replacement_by_symlink_during_open_fails_closed(
+    tmp_path, monkeypatch,
+) -> None:
+    root = tmp_path / "project"
+    _task_input(root)
+    attacker = tmp_path / "attacker"
+    _task_input(attacker, b'{"attacker":true}')
+    moved = tmp_path / "project-original"
+    original_open = os.open
+    replaced = False
+
+    def replacing_open(target, flags, *args, **kwargs):
+        nonlocal replaced
+        if not replaced and Path(target) == root and kwargs.get("dir_fd") is None:
+            replaced = True
+            root.rename(moved)
+            root.symlink_to(attacker, target_is_directory=True)
+        return original_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr(resource_loader, "_supports_posix_snapshot", lambda: True)
+    monkeypatch.setattr(os, "open", replacing_open)
+    with pytest.raises(HostObservationLoadError):
+        snapshot_task_input_resource(root)
+
+
 def test_task_input_file_disappearance_after_stat_fails_closed(tmp_path, monkeypatch) -> None:
     path = _task_input(tmp_path)
     original_open = os.open
@@ -1063,6 +1197,34 @@ def test_unsupported_loader_rejects_dangling_intermediate_and_vanished_root(
     vanished = tmp_path / "vanished"
     with pytest.raises(HostObservationLoadError, match="absence"):
         snapshot_task_input_resource(vanished)
+
+
+def test_unsupported_absence_rejects_move_aside_and_restore_during_leaf_lookup(
+    tmp_path, monkeypatch,
+) -> None:
+    root = tmp_path / "project"
+    observations = root / ".rabbit" / "observations"
+    observations.mkdir(parents=True)
+    leaf = observations / "task-input.json"
+    moved = root / ".rabbit" / "observations-moved"
+    original_lstat = os.lstat
+    interrupted = False
+
+    def moving_lstat(target, *args, **kwargs):
+        nonlocal interrupted
+        if not interrupted and Path(target) == leaf:
+            interrupted = True
+            observations.rename(moved)
+            try:
+                return original_lstat(target, *args, **kwargs)
+            finally:
+                moved.rename(observations)
+        return original_lstat(target, *args, **kwargs)
+
+    monkeypatch.setattr(resource_loader, "_supports_posix_snapshot", lambda: False)
+    monkeypatch.setattr(os, "lstat", moving_lstat)
+    with pytest.raises(HostObservationLoadError, match="changed"):
+        snapshot_task_input_resource(root)
 
 
 def test_unavailable_safety_flags_select_absence_only_behavior(tmp_path, monkeypatch) -> None:

@@ -73,6 +73,12 @@ function boundedString(value, min, max, code) {
   return value;
 }
 
+function registrationKey(value, code) {
+  if (typeof value !== "string" || !value.isWellFormed()
+    || value.length < 1 || Buffer.byteLength(value, "utf8") > 256) fail(code);
+  return value;
+}
+
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (isRecord(value)) {
@@ -236,7 +242,7 @@ function validateArtifact(value) {
   boundedString(value.media_type, 3, 255, "invalid_artifact");
   if (!Number.isSafeInteger(value.byte_length) || value.byte_length < 0) fail("invalid_artifact");
   if (typeof value.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.sha256)) fail("invalid_artifact");
-  if (value.key !== null) boundedString(value.key, 1, 256, "invalid_artifact");
+  if (value.key !== null) registrationKey(value.key, "invalid_artifact");
 }
 
 function decodeCanonicalBase64(value, code = "invalid_content_base64") {
@@ -315,13 +321,13 @@ export function validateToolResult(value, pending) {
   if (value.fact !== null) {
     exactKeys(value.fact, ["fact_id", "key"], "invalid_fact");
     boundedString(value.fact.fact_id, 1, 256, "invalid_fact");
-    boundedString(value.fact.key, 1, 256, "invalid_fact");
+    registrationKey(value.fact.key, "invalid_fact");
   }
   if (value.step !== null) {
     exactKeys(value.step, ["step_id", "outcome_fact_id", "key"], "invalid_step");
     boundedString(value.step.step_id, 1, 256, "invalid_step");
     boundedString(value.step.outcome_fact_id, 1, 256, "invalid_step");
-    boundedString(value.step.key, 1, 256, "invalid_step");
+    registrationKey(value.step.key, "invalid_step");
   }
   const content = value.content_base64 === null ? null : decodeCanonicalBase64(value.content_base64);
   if (typeof value.terminate !== "boolean") fail("invalid_terminate");

@@ -218,7 +218,7 @@ test("result matrix matches Python normalization, registration keys, partials, a
   errorCode(() => validateToolResult(baseResult(2, {
     status: "success", artifact: artifact({ key: null }), content_base64: CONTENT.toString("base64"),
   }), capture), "invalid_capture_result");
-  for (const key of ["", "x".repeat(257), 123]) {
+  for (const key of ["", "x".repeat(257), JSON.parse('"\\ud800"'), 123]) {
     errorCode(() => validateToolResult(baseResult(2, {
       status: "success", artifact: artifact({ key }), content_base64: CONTENT.toString("base64"),
     }), capture), "invalid_artifact");

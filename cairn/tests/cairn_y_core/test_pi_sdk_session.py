@@ -196,6 +196,67 @@ def test_execute_sdk_branch_preserves_finish_and_null_unknown_exit(
     }
 
 
+@pytest.mark.parametrize("resource_present", [False, True])
+def test_execute_sdk_prompt_replaces_workflow_before_untrusted_graph_and_step_text(
+    monkeypatch, tmp_path, resource_present: bool,
+) -> None:
+    payload = make_config().model_dump()
+    payload["runtime"]["execution"] = "local"
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path)}
+    payload["workers"][0] = _worker().model_dump()
+    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    config = DispatchConfig.model_validate(payload)
+    step = make_step().model_copy(
+        update={"description": "step literal {observation_workflow}"}
+    )
+    project = make_project(steps=[step])
+    project_root = tmp_path / project.project.id
+    project_root.mkdir()
+    fixture_bytes = b'{"fixture":"must-not-leak"}'
+    if resource_present:
+        task_input = project_root / ".rabbit" / "observations" / "task-input.json"
+        task_input.parent.mkdir(parents=True)
+        task_input.write_bytes(fixture_bytes)
+        task_input.chmod(0o600)
+    lease = FakeLease()
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", lambda *_args, **_kwargs: lease)
+    prompts: list[str] = []
+
+    def capture_prompt(**kwargs):
+        prompts.append(kwargs["prompt"])
+        kwargs["on_domain_finish"]("f002")
+        return PiSdkRunResult(
+            agent_settled=False, aborted=False, domain_finished=True,
+            outcome_fact_id="f002", usage=None,
+            usage_unavailable_reason="provider_usage_not_emitted",
+            process=ProcessResult(1, "", "sidecar_failed_after_finish"),
+            terminal_outcome=None,
+        )
+
+    monkeypatch.setattr(execute, "run_pi_sdk_execute", capture_prompt)
+    outcome = execute.run_execute_task(
+        config,
+        FakeClient(project),
+        LocalBackend(config.local),
+        project,
+        "facts:\n- id: f-token\n  description: fact literal {observation_workflow}",
+        step,
+        config.workers[0],
+        make_execute_identity(),
+        "release-key",
+        "unused-conclude-key",
+        TaskCancellation(),
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "prompt-tools.sqlite"),
+    )
+
+    assert outcome == "success" and len(prompts) == 1
+    assert prompts[0].count("{observation_workflow}") == 2
+    assert fixture_bytes.decode() not in prompts[0]
+    expected_tool = "capture_local_observation" if resource_present else "publish_observation"
+    assert f"Call `{expected_tool}`" in prompts[0]
+
+
 def test_runtime_payload_does_not_infer_physical_exit_from_synthetic_returncode() -> None:
     successful_terminal = PiSdkRunResult(
         agent_settled=True, aborted=False, domain_finished=True,

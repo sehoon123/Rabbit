@@ -11,6 +11,16 @@ from urllib.parse import quote
 from cairn.dispatcher.tools.domain import ExecutionToolContext
 
 
+_CAPTURE_INPUT_FINGERPRINT = hashlib.sha256(
+    json.dumps(
+        {"name": "capture_local_observation", "resource_id": "task-input"},
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+).hexdigest()
+
+
 class ToolRecoveryError(Exception):
     """Base error for fail-closed local managed-tool recovery."""
 
@@ -257,6 +267,7 @@ class ToolRecoveryStore:
             None,
         )
         confirmed_capture = False
+        capture_authority_calls: set[str] = set()
         dependent_publication = False
         output_calls: dict[str, str] = {}
         for (
@@ -279,7 +290,8 @@ class ToolRecoveryStore:
                 raise ToolRecoveryUnavailable("tool recovery call state is inconsistent")
             if tool_name == "capture_local_observation":
                 reservations_valid = (
-                    capture_resource_bytes is not None
+                    fingerprint == _CAPTURE_INPUT_FINGERPRINT
+                    and capture_resource_bytes is not None
                     and artifact_bytes == capture_resource_bytes
                     and result_bytes == capture_resource_bytes
                 )
@@ -320,9 +332,10 @@ class ToolRecoveryStore:
                             "tool recovery output binding is duplicated"
                         )
             if tool_name == "capture_local_observation":
-                confirmed_capture = confirmed_capture or (
-                    stages.get("artifact", (None, None))[0] == "confirmed"
-                )
+                capture_state = stages.get("artifact", (None, None))[0]
+                if capture_state in {"possibly_sent", "confirmed"}:
+                    capture_authority_calls.add(call_hash)
+                confirmed_capture = confirmed_capture or capture_state == "confirmed"
             elif tool_name == "publish_artifact_observation":
                 dependent_publication = dependent_publication or (
                     stages.get("fact", (None, None))[0] in {"possibly_sent", "confirmed"}
@@ -331,6 +344,8 @@ class ToolRecoveryStore:
                 if stages.get("artifact", (None, None))[0] != "confirmed":
                     raise ToolRecoveryUnavailable("tool recovery stage order is inconsistent")
 
+        if len(capture_authority_calls) > 1:
+            raise ToolRecoveryUnavailable("multiple capture calls hold send authority")
         if dependent_publication and not confirmed_capture:
             raise ToolRecoveryUnavailable(
                 "tool recovery publication prerequisite is missing"
@@ -869,6 +884,21 @@ class ToolRecoveryStore:
                     ("capture_local_observation", "artifact"),
                     ("publish_artifact_observation", "fact"),
                 }
+                if call[0] == "capture_local_observation" and state in {
+                    "possibly_sent", "confirmed",
+                } and conn.execute(
+                    "SELECT 1 FROM tool_stages AS stages JOIN tool_calls AS calls "
+                    "ON calls.execution_hash = stages.execution_hash "
+                    "AND calls.call_hash = stages.call_hash "
+                    "WHERE stages.execution_hash = ? AND stages.call_hash != ? "
+                    "AND calls.tool_name = 'capture_local_observation' "
+                    "AND stages.stage = 'artifact' "
+                    "AND stages.state IN ('possibly_sent', 'confirmed') LIMIT 1",
+                    (execution_hash, call_hash),
+                ).fetchone() is not None:
+                    raise ToolRecoveryConflict(
+                        "host observation already has capture authority"
+                    )
                 if (
                     state == "confirmed"
                     and output_bearing

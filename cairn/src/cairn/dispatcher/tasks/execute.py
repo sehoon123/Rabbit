@@ -290,12 +290,9 @@ def _run_pi_sdk_task(
             )
             return "cancelled"
         observation_resources = snapshot_task_input_resource(cwd)
-        prompt = operator_context(project) + render_prompt(
+        prompt_template = render_prompt(
             load_prompt(config.runtime.prompt_group, "execute_sdk.md"),
             {
-                "graph_yaml": export_yaml.strip(),
-                "step_id": step.id,
-                "step_description": step.description,
                 "observation_workflow": (
                     "1. Call `capture_local_observation` with resource ID `task-input`.\n"
                     "2. Interpret the returned content, then call `publish_artifact_observation` "
@@ -309,6 +306,14 @@ def _run_pi_sdk_task(
                     "2. Wait for its successful Fact result.\n"
                     "3. Call `finish_step` with that exact Fact ID."
                 ),
+            },
+        )
+        prompt = operator_context(project) + render_prompt(
+            prompt_template,
+            {
+                "graph_yaml": export_yaml.strip(),
+                "step_id": step.id,
+                "step_description": step.description,
             },
         )
         dispatcher = ToolDispatcher(

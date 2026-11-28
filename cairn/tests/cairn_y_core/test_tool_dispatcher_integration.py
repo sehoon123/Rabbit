@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import time
 
 from fastapi.testclient import TestClient
@@ -303,20 +304,33 @@ def test_in_process_capture_publish_existing_finish_and_decision_snapshot(
             "task-input", raw, "tool_output", "application/json", "none", 64 * 1024,
         ),),
     )
-    dispatcher = ToolDispatcher(
-        _protocol(server, monkeypatch), context, ToolRecoveryStore(tmp_path / "host-tools.db"),
+    recovery = ToolRecoveryStore(tmp_path / "host-tools.db")
+    dispatcher = ToolDispatcher(_protocol(server, monkeypatch), context, recovery)
+    capture_arguments = CaptureLocalObservationDraft("task-input")
+    recovery.admit_call(
+        context,
+        "capture-admitted-first",
+        "capture_local_observation",
+        hashlib.sha256(
+            ToolDispatcher._canonical_input("capture_local_observation", capture_arguments)
+        ).hexdigest(),
+        len(raw),
+        len(raw),
     )
 
     captured = dispatcher.invoke(ToolCall(
-        "capture", "capture_local_observation", CaptureLocalObservationDraft("task-input"),
+        "capture-confirmed-second", "capture_local_observation", capture_arguments,
     ))
     assert captured.status == "success" and captured.content == raw
     assert captured.artifact is not None and captured.artifact.key is not None
-    duplicate = dispatcher.invoke(ToolCall(
-        "capture-distinct", "capture_local_observation",
-        CaptureLocalObservationDraft("task-input"),
+    replay = dispatcher.invoke(ToolCall(
+        "capture-admitted-first", "capture_local_observation", capture_arguments,
     ))
-    assert duplicate.status == "refusal"
+    fresh = dispatcher.invoke(ToolCall(
+        "capture-fresh-third", "capture_local_observation", capture_arguments,
+    ))
+    assert replay.status == "uncertain" and replay.artifact is None
+    assert fresh.status == "refusal"
     with db.get_conn() as conn:
         assert conn.execute(
             "SELECT COUNT(*) FROM artifacts WHERE project_id = ?", (project_id,),
