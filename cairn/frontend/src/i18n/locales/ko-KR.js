@@ -368,7 +368,7 @@ export const koKR = Object.freeze({
   "settings.projectIdleAlert": "프로젝트 정체 알림(시간)",
   "settings.projectIdleAlertHelp": "진행 중인 프로젝트에 새 사실, 지침, Step 또는 Decide 하트비트가 없으면 알립니다.",
   "settings.cleanupTitle": "이력 데이터 지금 정리",
-  "settings.cleanupHelp": "현재 보관 정책에 따라 만료된 로그, 읽은 알림, 내보내기 기록 및 Session을 삭제합니다.",
+  "settings.cleanupHelp": "보관 기간이 지난 로그, 읽은 알림, 내보내기 기록과 만료된 Session을 삭제합니다.",
   "settings.cleanup": "지금 정리",
   "settings.cleaning": "정리하는 중...",
   "settings.healthTitle": "시스템 상태",

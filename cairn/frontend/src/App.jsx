@@ -6546,6 +6546,7 @@ function PasswordModal({ onClose, runAction }) {
       subtitle={t("password.subtitle")}
       onClose={onClose}
       className="password-modal"
+      backdropClassName="password-modal-backdrop"
     >
       <form className="stack-form modal-body password-form" onSubmit={submit}>
         <label>
@@ -6699,6 +6700,7 @@ function SettingsModal({ onClose, runAction }) {
       onClose={onClose}
       wide
       className="settings-modal"
+      backdropClassName="settings-modal-backdrop"
     >
       {!settings ? (
         <EmptyState icon={Loader2} title={t("settings.loading")} />

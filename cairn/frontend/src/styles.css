@@ -1757,6 +1757,15 @@ input[aria-invalid="true"] {
   overflow-wrap: anywhere;
 }
 
+.settings-check-head .badge {
+  max-width: 50%;
+  padding: 4px 10px;
+  line-height: 1.3;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .settings-section-head p,
 .settings-action-card p,
 .settings-check-item small,
@@ -8117,12 +8126,13 @@ strong {
 }
 
 @media (max-width: 480px) {
-  .modal-backdrop {
+  .password-modal-backdrop,
+  .settings-modal-backdrop {
     padding: 12px;
   }
 
   .password-modal,
-  .settings-modal {
+  .modal-card.wide.settings-modal {
     width: 100%;
     max-height: calc(100vh - 24px);
     border-radius: 16px;

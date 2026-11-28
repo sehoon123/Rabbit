@@ -31,6 +31,19 @@ function sourceRange(start, end = null) {
 
 const passwordSource = sourceRange("function PasswordModal(", "function SettingsModal(");
 const settingsSource = sourceRange("function SettingsModal(");
+const EXPECTED_SETTINGS_FALLBACK = {
+  step_timeout: 15,
+  decide_timeout: 15,
+  worker_unhealthy_retry_after_seconds: 5,
+  worker_rejected_retry_after_seconds: 5,
+  max_failed_login_attempts: 5,
+  rate_limit_window_minutes: 15,
+  session_duration_hours: 24,
+  log_retention_days: 30,
+  export_retention_days: 30,
+  notification_retention_days: 14,
+  project_idle_alert_hours: 12,
+};
 
 function referencedLocalizationKeys(source) {
   const callKeys = [...source.matchAll(/\bt\(\s*["']([^"']+)["']/g)].map((match) => match[1]);
@@ -70,6 +83,10 @@ test("settings and password chrome switches locale while product names and raw h
   assert.equal(healthLabel(en, "warning"), "Warning");
   assert.equal(healthLabel(ko, "future_health_code", { development: false }), "future_health_code");
   assert.equal(healthLabel(en, "future_health_code", { development: false }), "future_health_code");
+  assert.equal(
+    ko("settings.cleanupHelp"),
+    "보관 기간이 지난 로그, 읽은 알림, 내보내기 기록과 만료된 Session을 삭제합니다.",
+  );
 });
 
 test("async operation descriptors resolve at render locale and preserve raw uncertain errors", () => {
@@ -91,8 +108,9 @@ test("async operation descriptors resolve at render locale and preserve raw unce
 });
 
 test("Korean and English presentation produce identical persisted settings and password bodies", () => {
+  assert.deepEqual(SETTINGS_FALLBACK, EXPECTED_SETTINGS_FALLBACK);
   const settings = {
-    ...SETTINGS_FALLBACK,
+    ...EXPECTED_SETTINGS_FALLBACK,
     step_timeout: 37,
     provider_model: "Pi SDK/provider/raw-model",
     masked_secret: "********",
@@ -123,6 +141,10 @@ test("Korean and English presentation produce identical persisted settings and p
   assert.notDeepEqual(requests["ko-KR"].chrome, requests.en.chrome);
   assert.deepEqual(settings, settingsBefore);
   assert.deepEqual(passwordForm, passwordBefore);
+  assert.deepEqual(requests.en.settings, {
+    path: "/settings",
+    options: { method: "PUT", body: settings },
+  });
   assert.deepEqual(requests.en.password, {
     path: "/api/auth/password",
     options: {
@@ -170,9 +192,14 @@ test("bounded modals keep native labels and wrap long localized or raw text at n
   assert.equal(settingsSource.match(/<input/g)?.length, 11);
   assert.equal(settingsSource.match(/<label>/g)?.length, 12);
   assert.equal(passwordSource.match(/aria-label=/g)?.length, 2);
+  assert.match(passwordSource, /backdropClassName="password-modal-backdrop"/);
+  assert.match(settingsSource, /backdropClassName="settings-modal-backdrop"/);
   assert.match(passwordSource, /className="field-hint danger" role="alert"/);
   assert.match(settingsSource, /className="soft-box" role="status"/);
   assert.match(styleSource, /\.settings-check-item strong,[\s\S]*?white-space:\s*pre-wrap;[\s\S]*?overflow-wrap:\s*anywhere;/);
-  assert.match(styleSource, /@media \(max-width: 480px\)[\s\S]*?\.password-modal,[\s\S]*?\.settings-modal \{[\s\S]*?width:\s*100%;/);
+  assert.match(styleSource, /\.settings-check-head \.badge \{[^}]*max-width:\s*50%;[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(styleSource, /@media \(max-width: 480px\)[\s\S]*?\.password-modal-backdrop,[\s\S]*?\.settings-modal-backdrop \{[\s\S]*?padding:\s*12px;/);
+  assert.match(styleSource, /\.password-modal,[\s\S]*?\.modal-card\.wide\.settings-modal \{[\s\S]*?width:\s*100%;/);
+  assert.doesNotMatch(styleSource, /@media \(max-width: 480px\) \{\s*\.modal-backdrop \{/);
   assert.match(styleSource, /@media \(max-width: 340px\)[\s\S]*?\.password-rules \{[\s\S]*?grid-template-columns:\s*1fr;/);
 });
