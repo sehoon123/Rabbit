@@ -138,11 +138,11 @@ class ToolDispatcher:
             keys: dict[str, str] = {}
             if call.name == "publish_observation":
                 keys = {
-                    "artifact_key": self._key(call.call_id, "artifact", fingerprint),
-                    "fact_key": self._key(call.call_id, "fact", fingerprint),
+                    "artifact_key": self._key(call.call_id, "artifact"),
+                    "fact_key": self._key(call.call_id, "fact"),
                 }
             elif call.name == "finish_step":
-                keys = {"step_key": self._key(call.call_id, "finish", fingerprint)}
+                keys = {"step_key": self._key(call.call_id, "finish")}
             return self._result(
                 call, "refusal", "call_id was already bound to different input", **keys,
             )
@@ -154,10 +154,10 @@ class ToolDispatcher:
 
         if call.name == "publish_observation":
             assert isinstance(arguments, ObservationDraft)
-            return self._publish(call, arguments, fingerprint, state)
+            return self._publish(call, arguments, state)
         if call.name == "finish_step":
             assert isinstance(arguments, FinishStepDraft)
-            return self._finish(call, arguments, fingerprint)
+            return self._finish(call, arguments)
         assert isinstance(arguments, ReadArtifactDraft)
         return self._read(call, arguments, state)
 
@@ -165,11 +165,10 @@ class ToolDispatcher:
         self,
         call: ToolCall,
         draft: ObservationDraft,
-        digest: str,
         state: _CallState,
     ) -> ToolResult:
-        artifact_key = self._key(call.call_id, "artifact", digest)
-        fact_key = self._key(call.call_id, "fact", digest)
+        artifact_key = self._key(call.call_id, "artifact")
+        fact_key = self._key(call.call_id, "fact")
         try:
             artifact_request, fact_request = self._validate_observation(draft)
         except (TypeError, ValueError, UnicodeError):
@@ -277,8 +276,8 @@ class ToolDispatcher:
             fact_key=fact_key,
         )
 
-    def _finish(self, call: ToolCall, draft: FinishStepDraft, digest: str) -> ToolResult:
-        step_key = self._key(call.call_id, "finish", digest)
+    def _finish(self, call: ToolCall, draft: FinishStepDraft) -> ToolResult:
+        step_key = self._key(call.call_id, "finish")
         try:
             finish = FinishStepRequest.model_validate(
                 {"outcome_fact_id": draft.outcome_fact_id}, strict=True,
@@ -517,10 +516,12 @@ class ToolDispatcher:
             raise ValueError("unsupported arguments")
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
-    def _key(self, call_id: str, stage: str, digest: str) -> str:
+    def _key(self, call_id: str, stage: str) -> str:
         execution = hashlib.sha256(self.context.identity.execution_id.encode("ascii")).hexdigest()[:16]
         call = hashlib.sha256(call_id.encode("ascii")).hexdigest()[:16]
-        key = f"td1-{execution}-{call}-{stage}-{digest}"
+        # call_id is the logical command identity. Input changes keep the same
+        # receipt key so the Server request hash rejects them after restart.
+        key = f"td1-{execution}-{call}-{stage}"
         if len(key) > 128:
             raise ValueError("generated key exceeds protocol limit")
         return key

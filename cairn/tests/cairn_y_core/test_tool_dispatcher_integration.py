@@ -119,6 +119,19 @@ def test_in_process_publish_replay_finish_read_and_decision_due(server: TestClie
         )
     )
     assert changed.status == "refusal"
+    changed_after_restart = ToolDispatcher(protocol, context).invoke(
+        ToolCall(
+            "stable-observation",
+            "publish_observation",
+            ObservationDraft(
+                "changed after restart",
+                ArtifactDraft(b"changed again", media_type="text/plain"),
+            ),
+        )
+    )
+    assert changed_after_restart.status == "refusal"
+    assert changed_after_restart.artifact_key == first.artifact_key
+    assert changed_after_restart.fact_key == first.fact_key
 
     with db.get_conn() as conn:
         assert conn.execute(
