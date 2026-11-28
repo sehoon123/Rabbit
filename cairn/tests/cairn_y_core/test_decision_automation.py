@@ -1,21 +1,24 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
+import logging
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 import pytest
 
+from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.server import automation, db
 from cairn.server.app import app
 from cairn.server.automation import expire_decision_executions
-from cairn.server.models import ProjectSummary
+from cairn.server.models import ProjectDetail, ProjectSummary
 from cairn.server.routers import automation as automation_router
 from cairn.server.services import utcnow
-from conftest import configure_authenticated_test_client
+from conftest import configure_authenticated_test_client, make_config
 
 
 @pytest.fixture
@@ -88,6 +91,81 @@ def _apply(client: TestClient, project_id: str, claim, body: dict, key: str = "p
         headers=_identity_headers(claim, key=key),
         json={"basis": _basis(claim)} | body,
     )
+
+
+class _SchedulerHttpClient:
+    def __init__(self, http: TestClient):
+        self.http = http
+        self.claimed_step_ids: list[str] = []
+        self._summaries = TypeAdapter(list[ProjectSummary])
+
+    def list_projects(self) -> list[ProjectSummary]:
+        response = self.http.get("/projects")
+        assert response.status_code == 200, response.text
+        return self._summaries.validate_python(response.json())
+
+    def get_project(self, project_id: str) -> ProjectDetail:
+        response = self.http.get(f"/projects/{project_id}")
+        assert response.status_code == 200, response.text
+        return ProjectDetail.model_validate(response.json())
+
+    def export_project(self, project_id: str) -> str:
+        response = self.http.get(f"/projects/{project_id}/export?format=yaml")
+        assert response.status_code == 200, response.text
+        return response.text
+
+    def claim_step(
+        self, project_id: str, step_id: str, worker: str, idempotency_key: str,
+    ) -> ApiResult:
+        self.claimed_step_ids.append(step_id)
+        response = self.http.post(
+            f"/projects/{project_id}/steps/{step_id}/claim",
+            headers={"Idempotency-Key": idempotency_key},
+            json={"worker": worker},
+        )
+        return ApiResult(
+            response.status_code,
+            response.json() if response.content else None,
+            response.text,
+            response.headers,
+        )
+
+
+class _CaptureExecutor:
+    def __init__(self):
+        self.calls: list[tuple[tuple, dict]] = []
+
+    def submit(self, *args, **kwargs) -> Future:
+        self.calls.append((args, kwargs))
+        return Future()
+
+
+def _scheduler_poll(http: TestClient) -> tuple[DispatcherLoop, _SchedulerHttpClient, _CaptureExecutor]:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    scheduler_client = _SchedulerHttpClient(http)
+    executor = _CaptureExecutor()
+    loop.client = scheduler_client
+    loop.executor = executor
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    loop.futures = {}
+    loop.runtime_project_ids = set()
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
+    loop.worker_failure_counts = {}
+    loop.decision_recovery = None
+    loop.step_recovery = None
+    loop._log_state = {}
+    loop._cleanup_pending = set()
+    loop._inactive_cleanup_done = {}
+    loop.project_cursor = 0
+    summaries = scheduler_client.list_projects()
+    loop._refresh_runtime_projects(summaries)
+    loop._dispatch_available(summaries)
+    return loop, scheduler_client, executor
 
 
 def test_exact_decision_state_reports_current_then_terminal_without_owning_state(client) -> None:
@@ -1279,40 +1357,33 @@ def test_goal_noop_after_terminal_limitation_emits_nothing_and_does_not_wake_dec
         ).fetchone()[0] == before_events
 
 
-@pytest.mark.parametrize("terminal", ["release", "expiry"])
-def test_execute_release_or_expiry_exposes_reconciliation_without_new_decision_trigger(
-    client: TestClient, terminal: str,
-) -> None:
-    project_id = _create_project(client, title=f"execute-{terminal}-reconciliation")
+def _quarantine_execute_step(
+    client: TestClient, terminal: str, *, title: str,
+) -> tuple[str, dict]:
+    project_id = _create_project(client, title=title)
     step = client.post(
         f"/projects/{project_id}/steps",
         json={"from": ["origin"], "description": "uncertain effect", "creator": "operator"},
     ).json()
-    decision = _claim(client, project_id, f"execute-{terminal}-decision")
+    decision = _claim(client, project_id, f"{title}-decision")
     limited = _apply(client, project_id, decision, {
         "no_op": {
             "kind": "terminal_limitation",
             "code": "execute_required",
             "description": "the existing Step must execute",
         }
-    }, f"execute-{terminal}-limitation")
+    }, f"{title}-limitation")
     assert limited.status_code == 200, limited.text
     execute = client.post(
         f"/projects/{project_id}/steps/{step['id']}/claim",
-        headers={"Idempotency-Key": f"execute-{terminal}-claim"},
+        headers={"Idempotency-Key": f"{title}-claim"},
         json={"worker": "executor"},
     )
     assert execute.status_code == 200, execute.text
-
     if terminal == "release":
         response = client.post(
             f"/projects/{project_id}/steps/{step['id']}/release",
-            headers={
-                "Idempotency-Key": "execute-release-terminal",
-                "X-Rabbit-Execution-Id": execute.headers["X-Rabbit-Execution-Id"],
-                "X-Rabbit-Project-Epoch": execute.headers["X-Rabbit-Project-Epoch"],
-                "X-Rabbit-Generation": execute.headers["X-Rabbit-Generation"],
-            },
+            headers=_identity_headers(execute, key=f"{title}-release"),
             json={"worker": "executor"},
         )
         assert response.status_code == 200, response.text
@@ -1323,19 +1394,86 @@ def test_execute_release_or_expiry_exposes_reconciliation_without_new_decision_t
                 "WHERE execution_id = ?",
                 (execute.headers["X-Rabbit-Execution-Id"],),
             )
+    return project_id, step
 
-    summary_data = next(
-        item for item in client.get("/projects").json() if item["id"] == project_id
+
+@pytest.mark.parametrize("terminal", ["release", "expiry"])
+def test_execute_release_or_expiry_scheduler_poll_only_warns_for_reconciliation(
+    client: TestClient, terminal: str, caplog,
+) -> None:
+    project_id, step = _quarantine_execute_step(
+        client, terminal, title=f"execute-{terminal}-reconciliation",
     )
-    summary = ProjectSummary.model_validate(summary_data)
+    with db.get_conn() as conn:
+        decision_count = conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id = ? AND kind = 'decide'",
+            (project_id,),
+        ).fetchone()[0]
+        fact_count = conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE project_id = ?", (project_id,),
+        ).fetchone()[0]
+
+    with caplog.at_level(logging.WARNING):
+        loop, scheduler_client, executor = _scheduler_poll(client)
+        loop._dispatch_available(scheduler_client.list_projects())
+
+    summary = next(item for item in scheduler_client.list_projects() if item.id == project_id)
     assert summary.reconciliation_required_count == 1
+    assert summary.reconciliation_required_step_ids == [step["id"]]
+    assert summary.unclaimed_step_count == 0
     assert summary.decision_event_pending is False
     assert DispatcherLoop._decision_trigger(summary) is None
+    assert scheduler_client.claimed_step_ids == []
+    assert executor.calls == []
+    assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
     with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT worker, to_fact_id, concluded_at, abandoned, reconciliation_required "
+            "FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step["id"]),
+        ).fetchone()
+        assert tuple(row) == (None, None, None, 0, 1)
         assert conn.execute(
             "SELECT COUNT(*) FROM executions WHERE project_id = ? AND kind = 'decide'",
             (project_id,),
+        ).fetchone()[0] == decision_count
+        assert conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id = ? AND kind = 'execute'",
+            (project_id,),
         ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE project_id = ?", (project_id,),
+        ).fetchone()[0] == fact_count
+
+
+def test_scheduler_dispatches_legitimate_step_beside_quarantined_step(client: TestClient) -> None:
+    project_id, quarantined = _quarantine_execute_step(
+        client, "release", title="mixed-reconciliation",
+    )
+    legitimate = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "safe follow-up", "creator": "operator"},
+    ).json()
+
+    loop, scheduler_client, executor = _scheduler_poll(client)
+
+    assert scheduler_client.claimed_step_ids == [legitimate["id"]]
+    assert len(executor.calls) == 1
+    assert executor.calls[0][0][6].id == legitimate["id"]
+    summary = next(item for item in scheduler_client.list_projects() if item.id == project_id)
+    assert summary.reconciliation_required_step_ids == [quarantined["id"]]
+    with db.get_conn() as conn:
+        quarantined_row = conn.execute(
+            "SELECT worker, reconciliation_required FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, quarantined["id"]),
+        ).fetchone()
+        legitimate_row = conn.execute(
+            "SELECT worker, reconciliation_required FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, legitimate["id"]),
+        ).fetchone()
+    assert tuple(quarantined_row) == (None, 1)
+    assert tuple(legitimate_row) == ("test-worker", 0)
+    assert loop._log_state.get(f"project:{project_id}:needs_reconciliation") is None
 
 
 def test_noop_frontier_rules_and_terminal_limitation_consumption(client) -> None:

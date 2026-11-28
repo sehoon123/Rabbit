@@ -34,6 +34,14 @@ def _summary(**changes) -> ProjectSummary:
         planning_revision=0, event_seq=0, acknowledged_decision_event_seq=0,
         decide_generation=1, decision_event_pending=False,
     )
+    if (
+        "reconciliation_required_count" in changes
+        and "reconciliation_required_step_ids" not in changes
+    ):
+        count = changes["reconciliation_required_count"]
+        changes["reconciliation_required_step_ids"] = [
+            f"s{index:03d}" for index in range(1, min(count, 64) + 1)
+        ]
     values.update(changes)
     return ProjectSummary(**values)
 
@@ -53,23 +61,12 @@ def test_decision_trigger_uses_durable_initial_knowledge_and_relevant_event_stat
 
 def test_reconciliation_only_emits_one_stable_attention_diagnostic(caplog) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
-    loop.config = make_config()
-    loop.futures = {}
-    loop._cleanup_pending = set()
     loop._log_state = {}
-    loop.decision_recovery = None
-    loop.step_recovery = None
-    loop.container_manager = type(
-        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
-    )()
-    loop.client = type(
-        "Client", (), {"get_project": lambda _self, _id: make_project()},
-    )()
     summary = _summary(reconciliation_required_count=1)
 
     with caplog.at_level(logging.WARNING):
-        assert loop._try_dispatch_project(summary) is False
-        assert loop._try_dispatch_project(summary) is False
+        loop._update_reconciliation_attention([summary])
+        loop._update_reconciliation_attention([summary])
 
     records = [record for record in caplog.records if "needs_reconciliation" in record.message]
     assert len(records) == 1
@@ -80,36 +77,66 @@ def test_reconciliation_only_emits_one_stable_attention_diagnostic(caplog) -> No
 @pytest.mark.parametrize("legitimate_work", ["decision", "execute"])
 def test_reconciliation_attention_waits_behind_legitimate_work(legitimate_work: str) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop._log_state = {}
+    summary = _summary(
+        reconciliation_required_count=1,
+        event_seq=2 if legitimate_work == "decision" else 0,
+        acknowledged_decision_event_seq=1 if legitimate_work == "decision" else 0,
+        decision_event_pending=legitimate_work == "decision",
+        step_count=2 if legitimate_work == "execute" else 1,
+        unclaimed_step_count=1 if legitimate_work == "execute" else 0,
+    )
+
+    loop._update_reconciliation_attention([summary])
+    assert loop._log_state == {}
+
+
+def test_reconciliation_attention_precedes_saturated_project_admission(caplog) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
     loop.futures = {}
     loop._cleanup_pending = set()
     loop._log_state = {}
     loop.decision_recovery = None
     loop.step_recovery = None
+    loop.runtime_project_ids = {"proj_002"}
+    loop.project_cursor = 0
     loop.container_manager = type(
         "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
     )()
-    step = make_step().model_copy(update={"worker": None})
-    project = make_project(steps=[step] if legitimate_work == "execute" else [])
     loop.client = type(
-        "Client", (), {
-            "get_project": lambda _self, _id: project,
-            "export_project": lambda _self, _id: "graph",
-        },
+        "Client", (), {"get_project": lambda _self, _id: make_project()},
     )()
-    loop._dispatch_decision = lambda *_args: False
-    loop._dispatch_execute = lambda *_args: False
-    summary = _summary(
-        reconciliation_required_count=1,
-        event_seq=2 if legitimate_work == "decision" else 0,
-        acknowledged_decision_event_seq=1 if legitimate_work == "decision" else 0,
-        decision_event_pending=legitimate_work == "decision",
-        step_count=1 if legitimate_work == "execute" else 0,
-        unclaimed_step_count=1 if legitimate_work == "execute" else 0,
-    )
+    quarantined = _summary(reconciliation_required_count=1)
+    slot_holder = _summary(id="proj_002", title="slot holder")
 
-    assert loop._try_dispatch_project(summary) is False
+    with caplog.at_level(logging.WARNING):
+        loop._dispatch_available([quarantined, slot_holder])
+
+    assert loop.runtime_project_ids == {"proj_002"}
+    assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
+    assert "project:proj_001:needs_reconciliation" in loop._log_state
+
+
+def test_reconciliation_attention_state_clears_on_zero_and_project_deletion() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop._log_state = {}
+
+    loop._update_reconciliation_attention([_summary(reconciliation_required_count=1)])
+    assert len(loop._log_state) == 1
+    loop._update_reconciliation_attention([_summary()])
     assert loop._log_state == {}
+
+    for index in range(5):
+        loop._update_reconciliation_attention([
+            _summary(
+                id=f"proj_{index:03d}",
+                reconciliation_required_count=1,
+            ),
+        ])
+        assert len(loop._log_state) == 1
+        loop._update_reconciliation_attention([])
+        assert loop._log_state == {}
 
 
 def test_refresh_runtime_projects_discards_active_and_changed_cleanup_markers() -> None:

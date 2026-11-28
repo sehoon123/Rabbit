@@ -147,6 +147,9 @@ class DecisionState(BaseModel):
     project_status: Literal["active", "stopped", "completed"]
 
 
+PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT = 64
+
+
 class ProjectSummary(ProjectMeta):
     fact_count: int
     intent_count: int
@@ -166,6 +169,28 @@ class ProjectSummary(ProjectMeta):
     decide_generation: int = Field(default=0, ge=0)
     decision_event_pending: bool = False
     reconciliation_required_count: int = Field(default=0, ge=0)
+    reconciliation_required_step_ids: list[str] = Field(
+        default_factory=list, max_length=PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
+    )
+
+    @field_validator("reconciliation_required_step_ids")
+    @classmethod
+    def validate_reconciliation_required_step_ids(cls, value: list[str]) -> list[str]:
+        if value != sorted(value) or len(value) != len(set(value)):
+            raise ValueError("reconciliation-required Step IDs must be unique and sorted")
+        if any(not step_id or len(step_id) > 256 for step_id in value):
+            raise ValueError("reconciliation-required Step IDs must contain 1..256 characters")
+        return value
+
+    @model_validator(mode="after")
+    def validate_reconciliation_required_summary(self) -> "ProjectSummary":
+        expected = min(
+            self.reconciliation_required_count,
+            PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
+        )
+        if len(self.reconciliation_required_step_ids) != expected:
+            raise ValueError("reconciliation-required Step ID sample must match its count")
+        return self
 
 
 class ProjectDetail(BaseModel):

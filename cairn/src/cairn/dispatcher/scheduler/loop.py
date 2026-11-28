@@ -244,6 +244,7 @@ class DispatcherLoop:
     # ── Dispatch main loop ─────────────────────────────────────────────
 
     def _dispatch_available(self, summaries: list[ProjectSummary]) -> None:
+        self._update_reconciliation_attention(summaries)
         if len(self.futures) >= self.config.runtime.max_workers:
             self._log_changed("dispatch/global", logging.INFO,
                               "跳过调度 max_workers 已满 运行任务=%s", len(self.futures))
@@ -290,6 +291,35 @@ class DispatcherLoop:
                 if self._try_dispatch_project(summary):
                     dispatched = True
                     break
+
+    def _update_reconciliation_attention(
+        self, summaries: list[ProjectSummary],
+    ) -> None:
+        current_scopes = {
+            f"project:{summary.id}:needs_reconciliation" for summary in summaries
+        }
+        for scope in list(self._log_state):
+            if scope.startswith("project:") and scope.endswith(":needs_reconciliation"):
+                if scope not in current_scopes:
+                    self._clear_log_state(scope)
+        for summary in summaries:
+            scope = f"project:{summary.id}:needs_reconciliation"
+            legitimate_work = summary.status == "active" and (
+                summary.decide is not None
+                or self._decision_trigger(summary) is not None
+                or summary.working_step_count > 0
+                or summary.unclaimed_step_count > 0
+            )
+            if not summary.reconciliation_required_count or legitimate_work:
+                self._clear_log_state(scope)
+                continue
+            self._log_changed(
+                scope,
+                logging.WARNING,
+                "needs_reconciliation 项目=%s count=%s",
+                summary.id,
+                summary.reconciliation_required_count,
+            )
 
     def _ordered_projects(self, summaries: list[ProjectSummary]) -> list[ProjectSummary]:
         if not summaries:
@@ -402,6 +432,10 @@ class DispatcherLoop:
         decision_store = getattr(self, "decision_recovery", None)
         decision_record = decision_store.for_project(project) if decision_store else None
         store = getattr(self, "step_recovery", None)
+        quarantined_step_ids = set(summary.reconciliation_required_step_ids)
+        reconciliation_sample_complete = (
+            len(quarantined_step_ids) == summary.reconciliation_required_count
+        )
 
         # Existing Execute authority continues before any fresh Decision or
         # Server display barrier; these paths do not create a new claim.
@@ -456,7 +490,9 @@ class DispatcherLoop:
         if store is not None:
             pending_steps = [
                 step for step in project.steps
-                if step.id not in running_step_ids
+                if reconciliation_sample_complete
+                and step.id not in quarantined_step_ids
+                and step.id not in running_step_ids
                 and step.to is None
                 and step.concluded_at is None
                 and not step.abandoned
@@ -485,7 +521,9 @@ class DispatcherLoop:
         # local Decide future are admission barriers for a new claim.
         unclaimed_steps = [
             s for s in project.steps
-            if s.to is None and s.worker is None
+            if reconciliation_sample_complete
+            and s.id not in quarantined_step_ids
+            and s.to is None and s.worker is None
             and s.concluded_at is None
             and s.id not in running_step_ids
             and not s.abandoned
@@ -501,14 +539,6 @@ class DispatcherLoop:
             export_yaml = self.client.export_project(summary.id)
             return self._dispatch_execute(project, export_yaml, unclaimed_steps[0])
 
-        if summary.reconciliation_required_count:
-            self._log_changed(
-                f"project:{summary.id}:needs_reconciliation",
-                logging.WARNING,
-                "needs_reconciliation 项目=%s count=%s",
-                summary.id,
-                summary.reconciliation_required_count,
-            )
         return False
 
     # ── Decide dispatch ────────────────────────────────────────────────

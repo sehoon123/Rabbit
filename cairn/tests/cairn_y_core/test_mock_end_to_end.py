@@ -1620,7 +1620,7 @@ def test_scheduler_recovers_committed_claim_with_same_durable_key_after_restart(
     assert executions[0]["execution_id"] == recovered["execution_id"]
 
 
-def test_definitive_claim_rejection_quarantines_step_without_starving_next_step(
+def test_authoritative_quarantine_skips_stale_claim_journal_without_starving_next_step(
     http_client: TestClient, tmp_path,
 ) -> None:
     client = InProcessClient(http_client)
@@ -1668,15 +1668,11 @@ def test_definitive_claim_rejection_quarantines_step_without_starving_next_step(
     )
     summaries = client.list_projects()
 
-    assert loop._try_dispatch_project(summaries[0]) is False
-    rejected = loop.step_recovery.load(project_id, first_id)
-    assert rejected is not None
-    assert rejected["status"] == "needs_attention"
-    assert rejected["reason"] == "claim_rejected"
-    assert rejected["last_claim_status"] == 409
-
-    summaries = client.list_projects()
     assert loop._try_dispatch_project(summaries[0]) is True
+    skipped = loop.step_recovery.load(project_id, first_id)
+    assert skipped is not None
+    assert skipped["status"] == "claim_pending"
+    assert skipped["claim_attempts"] == 0
     assert len(loop.executor.calls) == 1
     assert loop.executor.calls[0][0][6].id == second_id
     with db.get_conn() as conn:

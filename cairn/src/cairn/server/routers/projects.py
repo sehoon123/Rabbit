@@ -27,6 +27,7 @@ from cairn.server.models import (
     ProjectDetail,
     ProjectMeta,
     ProjectSummary,
+    PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
     ReopenRequest,
     ReopenResponse,
     UpdateProjectTitleRequest,
@@ -75,11 +76,17 @@ def list_projects():
                 (SELECT COUNT(*) FROM facts WHERE project_id = p.id) AS fact_count,
                 (SELECT COUNT(*) FROM steps WHERE project_id = p.id) AS step_count,
                 (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND concluded_at IS NULL AND worker IS NOT NULL AND abandoned = 0) AS working_step_count,
-                (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND concluded_at IS NULL AND worker IS NULL AND abandoned = 0) AS unclaimed_step_count,
+                (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND concluded_at IS NULL AND worker IS NULL AND abandoned = 0 AND reconciliation_required = 0) AS unclaimed_step_count,
                 (SELECT COUNT(*) FROM goals WHERE project_id = p.id) AS goal_count,
                 (SELECT COUNT(*) FROM findings WHERE project_id = p.id) AS finding_count,
                 (SELECT COUNT(*) FROM hints WHERE project_id = p.id) AS hint_count,
                 (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND reconciliation_required = 1) AS reconciliation_required_count,
+                (SELECT json_group_array(id) FROM (
+                    SELECT id FROM steps
+                    WHERE project_id = p.id AND reconciliation_required = 1
+                    ORDER BY id
+                    LIMIT {PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT}
+                )) AS reconciliation_required_step_ids,
                 (p.knowledge_revision > p.acknowledged_knowledge_revision OR EXISTS(
                     SELECT 1 FROM events e
                     WHERE e.project_id = p.id
@@ -116,6 +123,9 @@ def list_projects():
                 decide_generation=row["decide_generation"],
                 decision_event_pending=bool(row["decision_event_pending"]),
                 reconciliation_required_count=row["reconciliation_required_count"],
+                reconciliation_required_step_ids=json.loads(
+                    row["reconciliation_required_step_ids"]
+                ),
             )
             for row in rows
         ]
