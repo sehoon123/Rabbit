@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import base64
+import binascii
+from datetime import datetime
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -599,6 +603,126 @@ class ConcludeRequest(BaseModel):
         if not text:
             raise ValueError("must not be empty")
         return text
+
+
+_MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+_MAX_ARTIFACT_BASE64_LENGTH = ((_MAX_ARTIFACT_BYTES + 2) // 3) * 4
+_MEDIA_TYPE_TOKEN = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+$")
+
+
+class ArtifactProvenance(_StrictPlanModel):
+    source_type: Literal["tool", "burp", "manual", "legacy_screenshot"]
+    source_id: str | None = Field(default=None, min_length=1, max_length=256)
+    tool_invocation_id: str | None = Field(default=None, min_length=1, max_length=256)
+    captured_at: str | None = None
+    redaction_policy_version: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @field_validator("source_id", "tool_invocation_id", "redaction_policy_version")
+    @classmethod
+    def validate_optional_text(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("captured_at")
+    @classmethod
+    def validate_captured_at(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError as exc:
+            raise ValueError("must be a canonical UTC timestamp") from exc
+        if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
+            raise ValueError("must be a canonical UTC timestamp")
+        return value
+
+
+class RegisterArtifactRequest(_StrictPlanModel):
+    kind: Literal["tool_output", "http_request", "http_response", "screenshot", "diagnostic"]
+    media_type: str = Field(min_length=3, max_length=255)
+    content_base64: str = Field(max_length=_MAX_ARTIFACT_BASE64_LENGTH)
+    redaction: Literal["none", "credentials_removed"]
+    provenance: ArtifactProvenance | None = None
+
+    @field_validator("media_type")
+    @classmethod
+    def normalize_media_type(cls, value: str) -> str:
+        if any(character in value for character in "\r\n") or not value.isascii():
+            raise ValueError("must be a valid ASCII media type")
+        parts = [part.strip() for part in value.split(";")]
+        if not parts or "/" not in parts[0]:
+            raise ValueError("must be a valid media type")
+        media_parts = parts[0].split("/")
+        if len(media_parts) != 2 or any(_MEDIA_TYPE_TOKEN.fullmatch(part) is None for part in media_parts):
+            raise ValueError("must be a valid media type")
+        normalized = "/".join(part.lower() for part in media_parts)
+        for parameter in parts[1:]:
+            if "=" not in parameter:
+                raise ValueError("must have valid media type parameters")
+            name, parameter_value = (part.strip() for part in parameter.split("=", 1))
+            if _MEDIA_TYPE_TOKEN.fullmatch(name) is None or not parameter_value:
+                raise ValueError("must have valid media type parameters")
+            if not (
+                _MEDIA_TYPE_TOKEN.fullmatch(parameter_value) is not None
+                or (len(parameter_value) >= 2 and parameter_value[0] == parameter_value[-1] == '"')
+            ):
+                raise ValueError("must have valid media type parameters")
+            normalized += f";{name.lower()}={parameter_value}"
+        if len(normalized) > 255:
+            raise ValueError("normalized media type exceeds 255 characters")
+        return normalized
+
+    @field_validator("content_base64")
+    @classmethod
+    def validate_content_base64(cls, value: str) -> str:
+        try:
+            encoded = value.encode("ascii")
+            decoded = base64.b64decode(encoded, validate=True)
+        except (UnicodeEncodeError, binascii.Error) as exc:
+            raise ValueError("must be canonical base64") from exc
+        if len(decoded) > _MAX_ARTIFACT_BYTES:
+            raise ValueError("decoded Artifact exceeds 8 MiB")
+        if base64.b64encode(decoded) != encoded:
+            raise ValueError("must be canonical base64")
+        return value
+
+    def decoded_content(self) -> bytes:
+        return base64.b64decode(self.content_base64.encode("ascii"), validate=True)
+
+
+class ArtifactMetadata(_StrictPlanModel):
+    artifact_id: str = Field(pattern=r"^art_[0-9a-f]{32}$")
+    project_id: str = Field(min_length=1, max_length=256)
+    execution_id: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    )
+    kind: Literal["tool_output", "http_request", "http_response", "screenshot", "diagnostic"]
+    media_type: str = Field(min_length=3, max_length=255)
+    byte_length: int = Field(ge=0, le=_MAX_ARTIFACT_BYTES)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    redaction: Literal["none", "credentials_removed"]
+    provenance: ArtifactProvenance | None = None
+    created_at: str
+
+    @field_validator("media_type")
+    @classmethod
+    def validate_normalized_media_type(cls, value: str) -> str:
+        if RegisterArtifactRequest.normalize_media_type(value) != value:
+            raise ValueError("must be normalized")
+        return value
+
+    @field_validator("created_at")
+    @classmethod
+    def validate_created_at(cls, value: str) -> str:
+        try:
+            parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError as exc:
+            raise ValueError("must be a canonical UTC timestamp") from exc
+        if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
+            raise ValueError("must be a canonical UTC timestamp")
+        return value
 
 
 class PublishFactRequest(_StrictPlanModel):

@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+import base64
 import hashlib
 import logging
 import os
@@ -17,6 +18,8 @@ from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 
 from cairn.server.models import (
+    ArtifactMetadata,
+    ArtifactProvenance,
     ConcludeResponse,
     DecisionState,
     Fact,
@@ -27,6 +30,7 @@ from cairn.server.models import (
     ProjectMeta,
     ProjectSummary,
     PublishFactRequest,
+    RegisterArtifactRequest,
     RuntimeLifecycleEventRequest,
     RuntimeLifecycleEventResponse,
     Settings,
@@ -315,6 +319,45 @@ def validate_execute_command_headers(
     return revisions, returned
 
 
+def validate_artifact_metadata_response(
+    data: Any,
+    *,
+    project_id: str,
+    identity: ExecuteIdentity | None = None,
+    submitted: RegisterArtifactRequest | None = None,
+) -> ArtifactMetadata:
+    if not isinstance(data, dict) or set(data) != set(ArtifactMetadata.model_fields):
+        raise ValueError("Artifact metadata response fields are malformed")
+    artifact = ArtifactMetadata.model_validate(data, strict=True)
+    if artifact.project_id != project_id:
+        raise ValueError("Artifact metadata Project does not match request")
+    _parse_canonical_timestamp(artifact.created_at)
+    if identity is not None and artifact.execution_id != identity.execution_id:
+        raise ValueError("Artifact metadata execution does not match request")
+    if submitted is not None:
+        content = submitted.decoded_content()
+        expected_provenance = (
+            submitted.provenance.model_dump(mode="json")
+            if submitted.provenance is not None
+            else None
+        )
+        returned_provenance = (
+            artifact.provenance.model_dump(mode="json")
+            if artifact.provenance is not None
+            else None
+        )
+        if (
+            artifact.kind != submitted.kind
+            or artifact.media_type != submitted.media_type
+            or artifact.byte_length != len(content)
+            or artifact.sha256 != hashlib.sha256(content).hexdigest()
+            or artifact.redaction != submitted.redaction
+            or returned_provenance != expected_provenance
+        ):
+            raise ValueError("Artifact metadata does not match registration request")
+    return artifact
+
+
 def validate_publish_fact_response(
     data: Any,
     *,
@@ -399,6 +442,7 @@ class CairnClient:
         self._summary_adapter = TypeAdapter(list[ProjectSummary])
         self._runtime_event_adapter = TypeAdapter(RuntimeLifecycleEventRequest)
         self._plan_delta_adapter = TypeAdapter(PlanDeltaRequest)
+        self._artifact_adapter = TypeAdapter(RegisterArtifactRequest)
         self._publish_fact_adapter = TypeAdapter(PublishFactRequest)
         self._finish_step_adapter = TypeAdapter(FinishStepRequest)
         self._local = threading.local()
@@ -669,6 +713,116 @@ class CairnClient:
     claim_reason = claim_decide
     reason_heartbeat = decide_heartbeat
     release_reason = release_decide
+
+    # ── Managed Artifacts ──────────────────────────────────────────────
+
+    def register_artifact(
+        self,
+        project_id: str,
+        kind: str,
+        media_type: str,
+        content: bytes,
+        redaction: str,
+        provenance: ArtifactProvenance | dict[str, Any] | None,
+        identity: ExecuteIdentity,
+        idempotency_key: str,
+    ) -> ApiResult:
+        if type(content) is not bytes:
+            raise ValueError("Artifact content must be bytes")
+        request = self._artifact_adapter.validate_python(
+            {
+                "kind": kind,
+                "media_type": media_type,
+                "content_base64": base64.b64encode(content).decode("ascii"),
+                "redaction": redaction,
+                "provenance": (
+                    provenance.model_dump(mode="json")
+                    if isinstance(provenance, ArtifactProvenance)
+                    else provenance
+                ),
+            },
+            strict=True,
+        )
+        body = request.model_dump(mode="json")
+        path = f"/projects/{project_id}/artifacts"
+        headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
+
+        def send() -> ApiResult:
+            result = self._request_json("POST", path, json=body, headers=headers)
+            if result.ok:
+                try:
+                    artifact = validate_artifact_metadata_response(
+                        result.data,
+                        project_id=project_id,
+                        identity=identity,
+                        submitted=request,
+                    )
+                    _revisions, returned = validate_execute_command_headers(
+                        result.headers, identity,
+                    )
+                    if returned.lease_expires_at <= artifact.created_at:
+                        raise ValueError("Artifact registration lease does not extend past command time")
+                    result.data = artifact
+                except ValueError:
+                    result.uncertain = True
+            return result
+
+        result = send()
+        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+            result = send()
+        return result
+
+    def get_artifact_metadata(self, project_id: str, artifact_id: str) -> ArtifactMetadata:
+        path = f"/projects/{project_id}/artifacts/{artifact_id}"
+        try:
+            response = self._session().get(self._url(path), timeout=self._timeout)
+        except requests.RequestException as exc:
+            raise ProtocolError("Artifact metadata transport failed", 0, str(exc)) from exc
+        if not 200 <= response.status_code < 300:
+            raise ProtocolError(
+                "Artifact metadata request rejected", response.status_code, response.text,
+            )
+        try:
+            artifact = validate_artifact_metadata_response(
+                response.json(), project_id=project_id,
+            )
+        except ValueError as exc:
+            raise ProtocolError(
+                "Artifact metadata response is malformed", response.status_code, response.text,
+            ) from exc
+        if artifact.artifact_id != artifact_id:
+            raise ProtocolError("Artifact metadata ID does not match request", response.status_code)
+        return artifact
+
+    def get_artifact_content(self, project_id: str, artifact_id: str) -> bytes:
+        metadata = self.get_artifact_metadata(project_id, artifact_id)
+        path = f"/projects/{project_id}/artifacts/{artifact_id}/content"
+        try:
+            response = self._session().get(self._url(path), timeout=self._timeout)
+        except requests.RequestException as exc:
+            raise ProtocolError("Artifact content transport failed", 0, str(exc)) from exc
+        if not 200 <= response.status_code < 300:
+            raise ProtocolError(
+                "Artifact content request rejected", response.status_code, response.text,
+            )
+        content = bytes(response.content)
+        headers = CaseInsensitiveDict(response.headers)
+        try:
+            length = _parse_canonical_integer(headers["Content-Length"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ProtocolError("Artifact content headers are malformed", response.status_code) from exc
+        if (
+            headers.get("Content-Type") != metadata.media_type
+            or length != metadata.byte_length
+            or len(content) != metadata.byte_length
+            or hashlib.sha256(content).hexdigest() != metadata.sha256
+            or headers.get("X-Content-SHA256") != metadata.sha256
+            or headers.get("ETag") != f'"{metadata.sha256}"'
+            or headers.get("X-Content-Type-Options") != "nosniff"
+            or not headers.get("Content-Disposition", "").lower().startswith("attachment;")
+        ):
+            raise ProtocolError("Artifact content response is malformed", response.status_code)
+        return content
 
     # ── Steps ──────────────────────────────────────────────────────────
 

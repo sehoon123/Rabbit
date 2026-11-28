@@ -12,6 +12,7 @@ from cairn.server.app_extensions import include_extension_routers
 from cairn.server.middleware.auth import require_auth
 from cairn.server.report_agent_service import start_report_agent, stop_report_agent
 from cairn.server.routers import (
+    artifacts,
     automation,
     export,
     findings,
@@ -51,6 +52,7 @@ app = FastAPI(
 
 app.include_router(settings.router, dependencies=_protected)
 app.include_router(projects.router, dependencies=_protected)
+app.include_router(artifacts.router, dependencies=_protected)
 app.include_router(automation.router, dependencies=_protected)
 app.include_router(hints.router, dependencies=_protected)
 app.include_router(intents.router, dependencies=_protected)
