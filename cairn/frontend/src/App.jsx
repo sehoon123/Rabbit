@@ -96,6 +96,7 @@ import {
 import {
   SEVERITY_META,
   TASK_TYPES,
+  auditRowModel,
   authErrorDescriptor,
   clampText,
   cn,
@@ -107,6 +108,7 @@ import {
   outcomeLabel,
   parseHash,
   parseHintLines,
+  pageLoadErrorDescriptor,
   projectStatusMeta,
   severityLabel as localizedSeverityLabel,
   severityMeta,
@@ -821,7 +823,7 @@ function AuditPage({ setToast }) {
       const list = await apiRequest("/api/audit?limit=100");
       setEntries(Array.isArray(list) ? list : []);
     } catch (error) {
-      if (!silent) setToast({ type: "danger", ...toastMessage(error, { messageKey: "audit.loadFailed" }) });
+      if (!silent) setToast(pageLoadErrorDescriptor(error, "audit.loadFailed"));
     } finally {
       if (!silent) setLoading(false);
     }
@@ -882,22 +884,23 @@ function AuditPage({ setToast }) {
             ) : entries.length === 0 ? (
               <EmptyState icon={History} title={t("audit.emptyTitle")} subtitle={t("audit.emptyBody")} />
             ) : (
-              entries.map((entry) => (
-                <div className="audit-row" key={entry.id}>
-                  <time>{formatDateTime(entry.created_at)}</time>
-                  <span>
-                    <Badge tone={actionTone(entry.action)}>{entry.action}</Badge>
-                  </span>
-                  <div className="audit-summary-cell">
-                    <strong title={entry.summary}>{entry.summary}</strong>
-                    {entry.detail && <span title={entry.detail}>{entry.detail}</span>}
+              entries.map((entry) => {
+                const row = auditRowModel(entry, t("audit.notAvailable"));
+                return (
+                  <div className="audit-row" key={entry.id}>
+                    <time>{formatDateTime(entry.created_at)}</time>
+                    <span>
+                      <Badge tone={actionTone(entry.action)}>{entry.action}</Badge>
+                    </span>
+                    <div className="audit-summary-cell">
+                      <strong className="audit-evidence-text" title={row.summary}>{row.summary}</strong>
+                      {row.detail && <span className="audit-evidence-text" title={row.detail}>{row.detail}</span>}
+                    </div>
+                    <code className="audit-evidence-text" title={row.target}>{row.target}</code>
+                    <span className="audit-actor audit-evidence-text">{row.actor}</span>
                   </div>
-                  <code title={`${entry.target_type || ""} ${entry.target_id || ""}`.trim()}>
-                    {entry.target_type ? `${entry.target_type}${entry.target_id ? `:${entry.target_id}` : ""}` : t("audit.notAvailable")}
-                  </code>
-                  <span className="audit-actor">{entry.actor || t("audit.notAvailable")}</span>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </article>
@@ -1212,7 +1215,7 @@ function DashboardPage({ runAction, setToast }) {
       setWorkerObservability(workerTelemetry);
       setLastUpdated(new Date());
     } catch (error) {
-      if (!silent) setToast({ type: "danger", ...toastMessage(error, { messageKey: "dashboard.loadFailed" }) });
+      if (!silent) setToast(pageLoadErrorDescriptor(error, "dashboard.loadFailed"));
     } finally {
       if (!silent) setLoading(false);
     }

@@ -2,10 +2,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { createTranslator, DICTIONARIES } from "./core.js";
-import { projectStatusLabel, severityLabel, workerStatusLabel } from "../utils.js";
+import { createTranslator, DICTIONARIES, resolveLocalizedMessage } from "./core.js";
+import {
+  auditRowModel,
+  pageLoadErrorDescriptor,
+  projectStatusLabel,
+  severityLabel,
+  workerStatusLabel,
+} from "../utils.js";
 
 const appSource = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+const styleSource = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
 
 function sourceRange(start, end) {
   const startIndex = appSource.indexOf(start);
@@ -15,9 +22,11 @@ function sourceRange(start, end) {
   return appSource.slice(startIndex, endIndex);
 }
 
+const auditSource = sourceRange("function AuditPage(", "function AuthPage(");
+const dashboardSource = sourceRange("function DashboardPage(", "function ProjectsPage(");
 const localizedRanges = [
-  sourceRange("function AuditPage(", "function AuthPage("),
-  sourceRange("function DashboardPage(", "function ProjectsPage("),
+  auditSource,
+  dashboardSource,
   sourceRange("function VulnerabilityTrend(", "function VulnerabilityItem("),
 ];
 
@@ -42,12 +51,70 @@ test("Dashboard runtime enum labels switch locale and unknown wire values remain
   assert.equal(severityLabel(ko, "future_wire_value", { development: false }), "future_wire_value");
 });
 
-test("Audit and Dashboard source ranges have complete keys and no Han UI literals", () => {
+test("Audit evidence model preserves multiline and long raw fields with a wrapping row contract", () => {
+  const targetId = `target-line-one\n${"x".repeat(180)}`;
+  const entry = {
+    summary: "summary line one\nsummary line two",
+    detail: `detail line one\n${"detail-token".repeat(30)}`,
+    actor: "raw-actor\nsecond-line",
+    target_type: "vulnerability",
+    target_id: targetId,
+  };
+
+  const expected = {
+    summary: entry.summary,
+    detail: entry.detail,
+    actor: entry.actor,
+    target: `vulnerability:${targetId}`,
+  };
+  for (const locale of ["ko-KR", "en"]) {
+    assert.deepEqual(auditRowModel(entry, createTranslator(locale)("audit.notAvailable")), expected);
+  }
+  assert.equal(auditRowModel({ target_id: targetId }).target, targetId);
+  assert.equal(auditRowModel({ actor: "" }, "not available").actor, "");
+  assert.match(auditSource, /\bauditRowModel\(entry,/);
+  assert.doesNotMatch(auditSource, /\bclampText\s*\(/);
+  assert.equal(auditSource.match(/className="[^"]*audit-evidence-text[^"]*"/g)?.length, 4);
+  assert.match(
+    styleSource,
+    /\.audit-evidence-text\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;[^}]*\}/s,
+  );
+  for (const selector of [".audit-summary-cell strong", ".audit-summary-cell span", ".audit-row code"]) {
+    const start = styleSource.indexOf(`${selector} {`);
+    assert.notEqual(start, -1, `missing audit evidence selector: ${selector}`);
+    const block = styleSource.slice(start, styleSource.indexOf("}", start));
+    assert.doesNotMatch(block, /overflow:\s*hidden|text-overflow:\s*ellipsis|white-space:\s*nowrap/);
+  }
+});
+
+test("page load descriptors resolve after a locale switch and preserve raw server uncertainty", () => {
+  assert.equal(`${auditSource}\n${dashboardSource}`.match(/\bpageLoadErrorDescriptor\(/g)?.length, 2);
+  const auditFailure = pageLoadErrorDescriptor({}, "audit.loadFailed");
+  let currentTranslator = createTranslator("ko-KR");
+  assert.equal(resolveLocalizedMessage(auditFailure, currentTranslator), "감사 로그를 불러오지 못했습니다");
+  currentTranslator = createTranslator("en");
+  assert.equal(resolveLocalizedMessage(auditFailure, currentTranslator), "Failed to load the audit log");
+
+  const dashboardFailure = pageLoadErrorDescriptor({}, "dashboard.loadFailed");
+  assert.equal(resolveLocalizedMessage(dashboardFailure, currentTranslator), "Failed to load dashboard data");
+
+  const rawFailure = pageLoadErrorDescriptor(
+    { message: "raw server message", uncertain: true },
+    "dashboard.loadFailed",
+  );
+  assert.equal(resolveLocalizedMessage(rawFailure, createTranslator("ko-KR")), "raw server message");
+  assert.equal(rawFailure.uncertain, true);
+});
+
+test("Audit and Dashboard source ranges have complete literal keys and no Han UI literals", () => {
   const source = localizedRanges.join("\n");
-  const keys = [...source.matchAll(/\bt\("((?:audit|dashboard|common|projectStatus|workerStatus|review)\.[^"]+)"/g)]
+  const keys = [...source.matchAll(/["']((?:audit|dashboard|common|projectStatus|workerStatus|review)\.[A-Za-z0-9_.]+)["']/g)]
     .map((match) => match[1]);
 
   assert.ok(keys.length > 0);
+  for (const descriptorKey of ["audit.loadFailed", "dashboard.loadFailed"]) {
+    assert.ok(keys.includes(descriptorKey), `missing page descriptor key: ${descriptorKey}`);
+  }
   for (const key of keys) {
     assert.ok(Object.hasOwn(DICTIONARIES.en, key), `missing English key: ${key}`);
     assert.ok(Object.hasOwn(DICTIONARIES["ko-KR"], key), `missing Korean key: ${key}`);

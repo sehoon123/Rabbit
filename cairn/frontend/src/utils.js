@@ -131,6 +131,22 @@ export function clampText(value, length = 120) {
   return text.length > length ? `${text.slice(0, length)}...` : text;
 }
 
+export function auditRowModel(entry, notAvailable = "-") {
+  const target = [entry?.target_type, entry?.target_id]
+    .filter((value) => value !== null && value !== undefined && value !== "")
+    .join(":");
+  return {
+    summary: entry?.summary,
+    detail: entry?.detail,
+    actor: entry?.actor ?? notAvailable,
+    target: target || notAvailable,
+  };
+}
+
+export function pageLoadErrorDescriptor(error, fallbackKey) {
+  return { type: "danger", ...errorMessageDescriptor(error, { messageKey: fallbackKey }) };
+}
+
 export function groupNotificationsByDate(items) {
   const groups = new Map();
   for (const item of items) {

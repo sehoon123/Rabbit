@@ -15,7 +15,16 @@ Async load fallbacks now remain message descriptors until render so a locale swi
 - Flat Korean/English dictionary parity and named interpolation remain covered.
 - Audit/Dashboard Korean and English labels, count/ID/time interpolation, runtime enum switching, and raw unknown enum fallback are covered.
 - A deterministic source-range test checks `AuditPage`, `DashboardPage`, and their three dashboard chart components for complete dictionary keys and rejects Han literals. There are no reviewed raw compatibility literals in these ranges; server-provided Han evidence can still render unchanged at runtime.
-- Audit detail is no longer visually truncated, so the server-provided evidence text is rendered unchanged.
+- Audit summary, detail, actor, and target evidence use one pure row model with no clamping. Audit-only `pre-wrap`/`overflow-wrap: anywhere` styling preserves line breaks and long unbroken values in the visible row; `title` remains optional supplemental text.
+
+## Exact-review remediation
+
+The two blocking P1 findings on candidate `2989791959b80a0bd3cd604f38c58956e668dd19` are closed in this follow-up:
+
+- Removed audit-only nowrap, ellipsis, and overflow clipping from summary/detail/target cells and applied a shared evidence wrapping class. A multiline/long-token fixture checks exact row-model output, direct page use, no `clampText` in `AuditPage`, four visible wrapping-class connections, and the CSS contract.
+- Added page-connected `pageLoadErrorDescriptor` use in both load callbacks. Tests create the descriptor under Korean, resolve it after switching to English, preserve a raw uncertain server message, scan all literal dictionary-key references (including descriptor arguments), and require both page load keys explicitly.
+
+No server evidence, wire/UTC value, API behavior, navigation, or role changed.
 
 ## Deferred inventory
 
