@@ -82,6 +82,12 @@ import {
   projectStatusErrorToast,
 } from "./projectSubmission";
 import { buildFactGraph, fitFactGraph } from "./graphModel";
+import {
+  SETTINGS_FALLBACK,
+  buildPasswordUpdateRequest,
+  buildSettingsCleanupRequest,
+  buildSettingsUpdateRequest,
+} from "./settingsOperations.js";
 import NotificationBell from "./components/notifications/NotificationBell";
 import {
   Badge,
@@ -203,6 +209,7 @@ function useAsyncAction(setToast, authController) {
               message: error.message,
               messageKey: error.messageKey || (!error.message ? "common.operationFailed" : undefined),
               messageParams: error.messageParams,
+              uncertain: error.uncertain,
             });
           }
         }
@@ -6505,15 +6512,16 @@ function TemplateEditor({ onClose, onSave }) {
 }
 
 function PasswordModal({ onClose, runAction }) {
+  const { t } = useI18n();
   const [form, setForm] = useState({ current_password: "", new_password: "", confirm_password: "" });
   const [show, setShow] = useState({ current: false, next: false });
   const [saving, setSaving] = useState(false);
 
   const rules = [
-    { key: "len", label: "至少 8 个字符", ok: form.new_password.length >= 8 },
-    { key: "case", label: "包含大小写字母", ok: /[a-z]/.test(form.new_password) && /[A-Z]/.test(form.new_password) },
-    { key: "num", label: "包含数字", ok: /\d/.test(form.new_password) },
-    { key: "sym", label: "包含特殊字符", ok: /[^A-Za-z0-9]/.test(form.new_password) },
+    { key: "len", label: t("password.ruleLength"), ok: form.new_password.length >= 8 },
+    { key: "case", label: t("password.ruleCase"), ok: /[a-z]/.test(form.new_password) && /[A-Z]/.test(form.new_password) },
+    { key: "num", label: t("password.ruleNumber"), ok: /\d/.test(form.new_password) },
+    { key: "sym", label: t("password.ruleSymbol"), ok: /[^A-Za-z0-9]/.test(form.new_password) },
   ];
   const allOk = rules.every((rule) => rule.ok);
   const matched = form.confirm_password.length > 0 && form.new_password === form.confirm_password;
@@ -6524,15 +6532,8 @@ function PasswordModal({ onClose, runAction }) {
     if (!canSubmit) return;
     setSaving(true);
     try {
-      await runAction("密码已修改", () =>
-        apiRequest("/api/auth/password", {
-          method: "PUT",
-          body: {
-            current_password: form.current_password,
-            new_password: form.new_password,
-          },
-        }),
-      );
+      const request = buildPasswordUpdateRequest(form);
+      await runAction({ messageKey: "password.changed" }, () => apiRequest(request.path, request.options));
       onClose();
     } finally {
       setSaving(false);
@@ -6540,56 +6541,73 @@ function PasswordModal({ onClose, runAction }) {
   };
 
   return (
-    <Modal title="修改密码" subtitle="为账号设置一个更安全的新密码" onClose={onClose}>
+    <Modal
+      title={t("password.title")}
+      subtitle={t("password.subtitle")}
+      onClose={onClose}
+      className="password-modal"
+    >
       <form className="stack-form modal-body password-form" onSubmit={submit}>
         <label>
-          <span>当前密码</span>
+          <span>{t("password.current")}</span>
           <div className="input-affix">
             <KeyRound size={16} className="affix-icon" />
             <input
               type={show.current ? "text" : "password"}
               value={form.current_password}
               onChange={(event) => setForm({ ...form, current_password: event.target.value })}
-              placeholder="请输入当前密码"
+              placeholder={t("password.currentPlaceholder")}
               autoComplete="current-password"
               required
             />
-            <button type="button" className="affix-toggle" onClick={() => setShow({ ...show, current: !show.current })} aria-label="显示/隐藏密码">
+            <button
+              type="button"
+              className="affix-toggle"
+              onClick={() => setShow({ ...show, current: !show.current })}
+              aria-label={show.current ? t("password.hide") : t("password.show")}
+            >
               {show.current ? <EyeOff size={16} /> : <Eye size={16} />}
             </button>
           </div>
         </label>
         <label>
-          <span>新密码</span>
+          <span>{t("password.new")}</span>
           <div className="input-affix">
             <Lock size={16} className="affix-icon" />
             <input
               type={show.next ? "text" : "password"}
               value={form.new_password}
               onChange={(event) => setForm({ ...form, new_password: event.target.value })}
-              placeholder="请输入新密码"
+              placeholder={t("password.newPlaceholder")}
               autoComplete="new-password"
               required
             />
-            <button type="button" className="affix-toggle" onClick={() => setShow({ ...show, next: !show.next })} aria-label="显示/隐藏密码">
+            <button
+              type="button"
+              className="affix-toggle"
+              onClick={() => setShow({ ...show, next: !show.next })}
+              aria-label={show.next ? t("password.hide") : t("password.show")}
+            >
               {show.next ? <EyeOff size={16} /> : <Eye size={16} />}
             </button>
           </div>
         </label>
         <label>
-          <span>确认新密码</span>
+          <span>{t("password.confirm")}</span>
           <div className="input-affix">
             <Lock size={16} className="affix-icon" />
             <input
               type={show.next ? "text" : "password"}
               value={form.confirm_password}
               onChange={(event) => setForm({ ...form, confirm_password: event.target.value })}
-              placeholder="请再次输入新密码"
+              placeholder={t("password.confirmPlaceholder")}
               autoComplete="new-password"
               required
             />
           </div>
-          {form.confirm_password.length > 0 && !matched && <small className="field-hint danger">两次输入的密码不一致</small>}
+          {form.confirm_password.length > 0 && !matched && (
+            <small className="field-hint danger" role="alert">{t("password.mismatch")}</small>
+          )}
         </label>
         <ul className="password-rules">
           {rules.map((rule) => (
@@ -6601,11 +6619,11 @@ function PasswordModal({ onClose, runAction }) {
         </ul>
         <div className="modal-footer">
           <button className="ghost-button" type="button" onClick={onClose}>
-            取消
+            {t("common.cancel")}
           </button>
           <button className="primary-button compact" type="submit" disabled={!canSubmit}>
             {saving ? <Loader2 className="spin" size={18} /> : <Save size={18} />}
-            保存
+            {saving ? t("password.saving") : t("password.save")}
           </button>
         </div>
       </form>
@@ -6621,26 +6639,9 @@ function SettingsModal({ onClose, runAction }) {
   const [saving, setSaving] = useState(false);
   const [cleaning, setCleaning] = useState(false);
 
-  const settingsFallback = useMemo(
-    () => ({
-      step_timeout: 15,
-      decide_timeout: 15,
-      worker_unhealthy_retry_after_seconds: 5,
-      worker_rejected_retry_after_seconds: 5,
-      max_failed_login_attempts: 5,
-      rate_limit_window_minutes: 15,
-      session_duration_hours: 24,
-      log_retention_days: 30,
-      export_retention_days: 30,
-      notification_retention_days: 14,
-      project_idle_alert_hours: 12,
-    }),
-    [],
-  );
-
   useEffect(() => {
-    apiRequest("/settings").then(setSettings).catch(() => setSettings(settingsFallback));
-  }, [settingsFallback]);
+    apiRequest("/settings").then(setSettings).catch(() => setSettings(SETTINGS_FALLBACK));
+  }, []);
 
   const loadHealth = useCallback(async () => {
     setHealthLoading(true);
@@ -6661,7 +6662,8 @@ function SettingsModal({ onClose, runAction }) {
     event.preventDefault();
     setSaving(true);
     try {
-      await runAction("设置已保存", () => apiRequest("/settings", { method: "PUT", body: settings }));
+      const request = buildSettingsUpdateRequest(settings);
+      await runAction({ messageKey: "settings.saved" }, () => apiRequest(request.path, request.options));
       await loadHealth();
     } finally {
       setSaving(false);
@@ -6671,7 +6673,8 @@ function SettingsModal({ onClose, runAction }) {
   const runCleanup = async () => {
     setCleaning(true);
     try {
-      await runAction("系统清理已完成", () => apiRequest("/settings/cleanup", { method: "POST" }));
+      const request = buildSettingsCleanupRequest();
+      await runAction({ messageKey: "settings.cleanupCompleted" }, () => apiRequest(request.path, request.options));
       await loadHealth();
     } finally {
       setCleaning(false);
@@ -6682,18 +6685,23 @@ function SettingsModal({ onClose, runAction }) {
     setSettings((current) => ({ ...current, [key]: Number(value) }));
   };
 
-  const healthTone = (status) => (status === "error" ? "danger" : status === "warning" ? "high" : "success");
+  const healthTone = (status) => {
+    if (status === "error") return "danger";
+    if (status === "warning") return "high";
+    return status === "normal" || status === "ok" ? "success" : "muted";
+  };
   const healthLabel = (status) => localizedHealthLabel(t, status);
 
   return (
     <Modal
-      title="系统设置"
-      subtitle="统一管理调度、安全策略、历史保留周期和系统健康检查。"
+      title={t("settings.title")}
+      subtitle={t("settings.subtitle")}
       onClose={onClose}
       wide
+      className="settings-modal"
     >
       {!settings ? (
-        <EmptyState icon={Loader2} title="正在读取设置" />
+        <EmptyState icon={Loader2} title={t("settings.loading")} />
       ) : (
         <form className="stack-form modal-body settings-shell" onSubmit={submit}>
           <section className="settings-section">
@@ -6707,7 +6715,7 @@ function SettingsModal({ onClose, runAction }) {
                 <select value={locale} onChange={(event) => setLocale(event.target.value)}>
                   {SUPPORTED_LOCALES.map((value) => (
                     <option key={value} value={value}>
-                      {t(value === "ko-KR" ? "locale.koreanName" : "locale.englishName")}
+                      {value === "ko-KR" ? t("locale.koreanName") : t("locale.englishName")}
                     </option>
                   ))}
                 </select>
@@ -6718,43 +6726,43 @@ function SettingsModal({ onClose, runAction }) {
           <section className="settings-section">
             <div className="settings-section-head">
               <div>
-                <h3>运行控制</h3>
-                <p>只影响调度节奏与冷却策略，不改项目和 Worker 配置结构。</p>
+                <h3>{t("settings.runtimeTitle")}</h3>
+                <p>{t("settings.runtimeHelp")}</p>
               </div>
-              <Badge tone="info">调度</Badge>
+              <Badge tone="info">{t("settings.scheduling")}</Badge>
             </div>
             <div className="two-col">
               <label>
-                <span>Step 超时（秒）</span>
+                <span>{t("settings.stepTimeout")}</span>
                 <input type="number" min="5" value={settings.step_timeout} onChange={(event) => setNumber("step_timeout", event.target.value)} />
-                <small className="field-hint">Step 在被回收前允许等待的最长时间。</small>
+                <small className="field-hint">{t("settings.stepTimeoutHelp")}</small>
               </label>
               <label>
-                <span>Decide 超时（秒）</span>
+                <span>{t("settings.decideTimeout")}</span>
                 <input type="number" min="5" value={settings.decide_timeout} onChange={(event) => setNumber("decide_timeout", event.target.value)} />
-                <small className="field-hint">Decide 阶段在判定超时前的最长执行时间。</small>
+                <small className="field-hint">{t("settings.decideTimeoutHelp")}</small>
               </label>
             </div>
             <div className="two-col">
               <label>
-                <span>Worker 不健康冷却（秒）</span>
+                <span>{t("settings.workerUnhealthyCooldown")}</span>
                 <input
                   type="number"
                   min="1"
                   value={settings.worker_unhealthy_retry_after_seconds}
                   onChange={(event) => setNumber("worker_unhealthy_retry_after_seconds", event.target.value)}
                 />
-                <small className="field-hint">Worker 健康检查失败后，重新参与调度前的冷却时间。</small>
+                <small className="field-hint">{t("settings.workerUnhealthyCooldownHelp")}</small>
               </label>
               <label>
-                <span>拒绝任务重试间隔（秒）</span>
+                <span>{t("settings.workerRejectedRetry")}</span>
                 <input
                   type="number"
                   min="1"
                   value={settings.worker_rejected_retry_after_seconds}
                   onChange={(event) => setNumber("worker_rejected_retry_after_seconds", event.target.value)}
                 />
-                <small className="field-hint">同一 Worker 暂时拒绝任务后，再次尝试分配的等待时间。</small>
+                <small className="field-hint">{t("settings.workerRejectedRetryHelp")}</small>
               </label>
             </div>
           </section>
@@ -6762,41 +6770,41 @@ function SettingsModal({ onClose, runAction }) {
           <section className="settings-section">
             <div className="settings-section-head">
               <div>
-                <h3>认证与会话</h3>
-                <p>控制登录失败锁定、会话寿命和浏览器认证窗口。</p>
+                <h3>{t("settings.authTitle")}</h3>
+                <p>{t("settings.authHelp")}</p>
               </div>
-              <Badge tone="success">安全</Badge>
+              <Badge tone="success">{t("settings.security")}</Badge>
             </div>
             <div className="three-col">
               <label>
-                <span>失败锁定阈值</span>
+                <span>{t("settings.failedLoginLimit")}</span>
                 <input
                   type="number"
                   min="1"
                   value={settings.max_failed_login_attempts}
                   onChange={(event) => setNumber("max_failed_login_attempts", event.target.value)}
                 />
-                <small className="field-hint">同一账号在窗口期内允许的最大失败次数。</small>
+                <small className="field-hint">{t("settings.failedLoginLimitHelp")}</small>
               </label>
               <label>
-                <span>限流窗口（分钟）</span>
+                <span>{t("settings.rateLimitWindow")}</span>
                 <input
                   type="number"
                   min="1"
                   value={settings.rate_limit_window_minutes}
                   onChange={(event) => setNumber("rate_limit_window_minutes", event.target.value)}
                 />
-                <small className="field-hint">超过失败阈值后，窗口期内继续登录会被直接拦截。</small>
+                <small className="field-hint">{t("settings.rateLimitWindowHelp")}</small>
               </label>
               <label>
-                <span>Session 时长（小时）</span>
+                <span>{t("settings.sessionDuration")}</span>
                 <input
                   type="number"
                   min="1"
                   value={settings.session_duration_hours}
                   onChange={(event) => setNumber("session_duration_hours", event.target.value)}
                 />
-                <small className="field-hint">数据库有效期会滑动延长；浏览器 Cookie 仍受登录时固定时长限制。</small>
+                <small className="field-hint">{t("settings.sessionDurationHelp")}</small>
               </label>
             </div>
           </section>
@@ -6804,57 +6812,57 @@ function SettingsModal({ onClose, runAction }) {
           <section className="settings-section">
             <div className="settings-section-head">
               <div>
-                <h3>保留与清理</h3>
-                <p>只清理历史记录、导出记录和已读通知，不触碰项目事实、目标、步骤和发现数据。</p>
+                <h3>{t("settings.retentionTitle")}</h3>
+                <p>{t("settings.retentionHelp")}</p>
               </div>
-              <Badge tone="medium">维护</Badge>
+              <Badge tone="medium">{t("settings.maintenance")}</Badge>
             </div>
             <div className="three-col">
               <label>
-                <span>日志保留（天）</span>
+                <span>{t("settings.logRetention")}</span>
                 <input type="number" min="1" value={settings.log_retention_days} onChange={(event) => setNumber("log_retention_days", event.target.value)} />
-                <small className="field-hint">用于审计日志、Worker 历史和登录尝试记录。</small>
+                <small className="field-hint">{t("settings.logRetentionHelp")}</small>
               </label>
               <label>
-                <span>导出记录保留（天）</span>
+                <span>{t("settings.exportRetention")}</span>
                 <input
                   type="number"
                   min="1"
                   value={settings.export_retention_days}
                   onChange={(event) => setNumber("export_retention_days", event.target.value)}
                 />
-                <small className="field-hint">只清理导出历史记录，不影响实时导出功能。</small>
+                <small className="field-hint">{t("settings.exportRetentionHelp")}</small>
               </label>
               <label>
-                <span>通知保留（天）</span>
+                <span>{t("settings.notificationRetention")}</span>
                 <input
                   type="number"
                   min="1"
                   value={settings.notification_retention_days}
                   onChange={(event) => setNumber("notification_retention_days", event.target.value)}
                 />
-                <small className="field-hint">仅清理已读通知，未读通知会保留。</small>
+                <small className="field-hint">{t("settings.notificationRetentionHelp")}</small>
               </label>
             </div>
             <div className="two-col">
               <label>
-                <span>项目无进展告警（小时）</span>
+                <span>{t("settings.projectIdleAlert")}</span>
                 <input
                   type="number"
                   min="1"
                   value={settings.project_idle_alert_hours}
                   onChange={(event) => setNumber("project_idle_alert_hours", event.target.value)}
                 />
-                <small className="field-hint">活动项目最近无新增事实、提示、步骤或 Decide 心跳时触发告警。</small>
+                <small className="field-hint">{t("settings.projectIdleAlertHelp")}</small>
               </label>
               <div className="settings-action-card">
                 <div>
-                  <strong>立即清理历史数据</strong>
-                  <p>按当前保留策略删除过期日志、已读通知、导出记录和失效会话。</p>
+                  <strong>{t("settings.cleanupTitle")}</strong>
+                  <p>{t("settings.cleanupHelp")}</p>
                 </div>
                 <button className="ghost-button compact" type="button" onClick={runCleanup} disabled={cleaning}>
                   {cleaning ? <Loader2 className="spin" size={16} /> : <Trash2 size={16} />}
-                  立即清理
+                  {cleaning ? t("settings.cleaning") : t("settings.cleanup")}
                 </button>
               </div>
             </div>
@@ -6863,12 +6871,12 @@ function SettingsModal({ onClose, runAction }) {
           <section className="settings-section">
             <div className="settings-section-head">
               <div>
-                <h3>系统健康</h3>
-                <p>查看当前 API、数据库、调度器和 Worker 的整体状态。</p>
+                <h3>{t("settings.healthTitle")}</h3>
+                <p>{t("settings.healthHelp")}</p>
               </div>
               <button className="ghost-button compact" type="button" onClick={loadHealth} disabled={healthLoading}>
                 {healthLoading ? <Loader2 className="spin" size={16} /> : <RefreshCw size={16} />}
-                刷新状态
+                {healthLoading ? t("settings.refreshingHealth") : t("settings.refreshHealth")}
               </button>
             </div>
 
@@ -6876,24 +6884,24 @@ function SettingsModal({ onClose, runAction }) {
               <>
                 <div className="settings-health-grid">
                   <article className={cn("settings-health-card", health.summary.status)}>
-                    <span>系统状态</span>
+                    <span>{t("settings.systemStatus")}</span>
                     <strong>{healthLabel(health.summary.status)}</strong>
-                    <small>更新时间 {formatDateTime(health.generated_at)}</small>
+                    <small>{t("settings.updatedAt", { time: formatDateTime(health.generated_at) })}</small>
                   </article>
                   <article className="settings-health-card">
-                    <span>活动项目</span>
+                    <span>{t("settings.activeProjects")}</span>
                     <strong>{health.summary.active_projects}</strong>
-                    <small>项目总数 {health.stats.projects}</small>
+                    <small>{t("settings.totalProjects", { count: health.stats.projects })}</small>
                   </article>
                   <article className="settings-health-card">
-                    <span>在线 Worker</span>
+                    <span>{t("settings.onlineWorkers")}</span>
                     <strong>{health.summary.online_workers}</strong>
-                    <small>离线 {health.summary.offline_workers}</small>
+                    <small>{t("settings.offlineWorkers", { count: health.summary.offline_workers })}</small>
                   </article>
                   <article className="settings-health-card">
-                    <span>未读通知</span>
+                    <span>{t("settings.unreadNotifications")}</span>
                     <strong>{health.stats.notifications_unread}</strong>
-                    <small>审计日志 {health.stats.audit_entries}</small>
+                    <small>{t("settings.auditEntries", { count: health.stats.audit_entries })}</small>
                   </article>
                 </div>
 
@@ -6912,11 +6920,11 @@ function SettingsModal({ onClose, runAction }) {
 
                 <div className="settings-alert-block">
                   <div className="settings-alert-head">
-                    <strong>告警与提醒</strong>
-                    <span>{health.alerts.length} 条</span>
+                    <strong>{t("settings.alertsTitle")}</strong>
+                    <span>{t("settings.alertCount", { count: health.alerts.length })}</span>
                   </div>
                   {health.alerts.length === 0 ? (
-                    <div className="soft-box">当前没有需要处理的系统级告警。</div>
+                    <div className="soft-box">{t("settings.noAlerts")}</div>
                   ) : (
                     <div className="settings-alert-list">
                       {health.alerts.map((alert, index) => (
@@ -6933,17 +6941,19 @@ function SettingsModal({ onClose, runAction }) {
                 </div>
               </>
             ) : (
-              <div className="soft-box">系统健康状态暂不可用，可稍后刷新重试。</div>
+              <div className="soft-box" role="status">
+                {healthLoading ? t("settings.healthLoading") : t("settings.healthUnavailable")}
+              </div>
             )}
           </section>
 
           <div className="modal-footer">
             <button className="ghost-button" type="button" onClick={onClose}>
-              关闭
+              {t("common.close")}
             </button>
             <button className="primary-button compact" type="submit" disabled={saving}>
               {saving ? <Loader2 className="spin" size={18} /> : <Save size={18} />}
-              保存
+              {saving ? t("settings.saving") : t("settings.save")}
             </button>
           </div>
         </form>

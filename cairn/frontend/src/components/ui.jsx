@@ -75,11 +75,11 @@ export function Toast({ toast, onClose }) {
   );
 }
 
-export function Modal({ title, subtitle, children, onClose, wide = false }) {
+export function Modal({ title, subtitle, children, onClose, wide = false, className }) {
   const { t } = useI18n();
   return (
     <div className="modal-backdrop" role="presentation">
-      <section className={cn("modal-card", wide && "wide")} role="dialog" aria-modal="true">
+      <section className={cn("modal-card", wide && "wide", className)} role="dialog" aria-modal="true">
         <header className="modal-header">
           <div>
             <h2>{title}</h2>

@@ -1725,6 +1725,38 @@ input[aria-invalid="true"] {
   color: var(--text);
 }
 
+.password-modal,
+.settings-modal,
+.settings-section-head > *,
+.settings-check-head > *,
+.settings-alert-head > * {
+  min-width: 0;
+}
+
+.password-modal .modal-header,
+.password-modal .modal-body,
+.password-rules li,
+.settings-modal .modal-header,
+.settings-shell,
+.settings-shell label,
+.settings-section-head,
+.settings-action-card,
+.settings-health-card,
+.settings-check-item,
+.settings-alert-item,
+.settings-alert-head {
+  overflow-wrap: anywhere;
+}
+
+.settings-check-item strong,
+.settings-check-item p,
+.settings-check-item small,
+.settings-alert-title strong,
+.settings-alert-item p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .settings-section-head p,
 .settings-action-card p,
 .settings-check-item small,
@@ -8080,6 +8112,46 @@ strong {
 
   .workers-observability-stats,
   .workers-outcome-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .modal-backdrop {
+    padding: 12px;
+  }
+
+  .password-modal,
+  .settings-modal {
+    width: 100%;
+    max-height: calc(100vh - 24px);
+    border-radius: 16px;
+  }
+
+  .password-modal .modal-header,
+  .password-modal .modal-body,
+  .settings-modal .modal-header,
+  .settings-modal .modal-body {
+    padding: 14px;
+  }
+
+  .settings-section {
+    padding: 14px;
+  }
+
+  .settings-section-head {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .password-modal .modal-footer,
+  .settings-modal .modal-footer {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 340px) {
+  .password-rules {
     grid-template-columns: 1fr;
   }
 }
