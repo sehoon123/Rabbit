@@ -25,6 +25,8 @@ flowchart TD
     P --> M[模型 Provider]
     N --> M
     C --> T[项目测试目标]
+    E[独立本地 exact-evidence 评估进程] --> O[私有固定证据目录]
+    E --> X[descriptor-only canonical result]
     S --> R[报告 Agent 与报告编排]
     R --> M
 ```
@@ -36,6 +38,7 @@ flowchart TD
 | Dispatcher | 轮询项目、选择 Worker、获取租约、执行、取消、退避与清理 | `cairn/src/cairn/dispatcher/scheduler/loop.py` |
 | Worker Driver | 将任务转为 Agent CLI 调用，适配模型及会话，解析输出；现有 CLI 仍是运行 baseline | `cairn/src/cairn/dispatcher/workers/adapters/` |
 | Node SDK bridge | Explicit local Pi Execute 的 Pi 1.6.0 bounded JSONL、clean session/custom-tool contract；Python 保留调度、ToolDispatcher、恢复和 Server authority | `cairn/pi-sdk/`, `cairn/src/cairn/dispatcher/sessions/pi_sdk.py` |
+| Objective evaluator | 单一 `exact-evidence-v1` 本地边界：strict manifest、redacted managed-call trace、private fixed evidence、Artifact→Fact→finish→next Decision linkage、预算与 descriptor-only 独立进程结果；忽略 Rabbit completion/prose | `cairn/src/cairn/objective_evaluator.py` |
 | Runtime | 容器/本地进程、超时、心跳、进程管理 | `cairn/src/cairn/dispatcher/runtime/` |
 | 报告层 | Finding 投影、已有证据整理、标准导出、客户模板填充 | `cairn/src/cairn/server/report_*` |
 
@@ -112,7 +115,7 @@ Pi 的具体行为：
 
 因此，多个 Worker 的协作主要通过 Server 上的共享事实图实现，不依赖它们拥有同一个模型对话。
 
-新增的 `cairn/pi-sdk` 是自包含的 Node 边界而不是第二个调度器。它固定 Pi SDK 1.6.0，从 Python 生成的 registry boundary 校验恰好三个 tool schema/digest，以 byte/LF JSONL 传输 normalized lifecycle 和一一对应的 tool call/result。配置 contract 禁用模型目录/网络 refresh、持久 session/settings、built-in tools、MCP/codemode/extensions/skills/context files，并只从 `PI_API_KEY` 读取 credential。现有 CLI 仍是默认和对照基线；只有 local Pi Execute 明确选择 `pi_execute_backend: sdk` 时，Python bridge 才启动 sidecar。Python 持有 exact lifecycle-call gate、ToolDispatcher、stable recovery key、heartbeat/cancel/deadline 和 Server write authority；Node 不获得 DB、internal token 或 scheduler authority。Durable finish marker recovery只补记缺失的 `lost` runtime observation，不表示 runtime settled，也不生成 `cleanup_confirmed`。未观测/reap 的 synthetic return code 不作为 physical `sidecar_exit` 或 terminal/exit mismatch 证据。实际 provider、evaluator、cleanup 和 Windows 仍为 `not_run`；adapter exit、`agent_settled`、Server finish、runtime event 与 physical cleanup 是不同事实。
+新增的 `cairn/pi-sdk` 是自包含的 Node 边界而不是第二个调度器。它固定 Pi SDK 1.6.0，从 Python 生成的 registry boundary 校验恰好三个 tool schema/digest，以 byte/LF JSONL 传输 normalized lifecycle 和一一对应的 tool call/result。配置 contract 禁用模型目录/网络 refresh、持久 session/settings、built-in tools、MCP/codemode/extensions/skills/context files，并只从 `PI_API_KEY` 读取 credential。现有 CLI 仍是默认和对照基线；只有 local Pi Execute 明确选择 `pi_execute_backend: sdk` 时，Python bridge 才启动 sidecar。Python 持有 exact lifecycle-call gate、ToolDispatcher、stable recovery key、heartbeat/cancel/deadline 和 Server write authority；Node 不获得 DB、internal token 或 scheduler authority。Durable finish marker recovery只补记缺失的 `lost` runtime observation，不表示 runtime settled，也不生成 `cleanup_confirmed`。未观测/reap 的 synthetic return code 不作为 physical `sidecar_exit` 或 terminal/exit mismatch 证据。本地 `exact-evidence-v1` evaluator 已实现并用 real FastAPI/temp SQLite 的 Artifact→Fact→finish→immediately-next Decision 链、accepted/rejected false-completion 和 adversarial filesystem/parser/output fixture 离线验证。它只打开固定私有证据名，在无 provider credential 的独立 Python 进程中重算 hash，并经 inherited FD 产生 canonical result；expected bytes/hash 不进入 public manifest/trace/result。Rabbit Project/Goal status 和描述不参与 verdict。S0 的 test-local prose oracle 未迁移。实际 provider 及 provider-run evaluator、benchmark repetition/score/solve-rate、cleanup 和 Windows 仍为 `not_run`；adapter exit、`agent_settled`、Server finish、runtime event、objective verdict 与 physical cleanup 是不同事实。
 
 ## 7. 调度、超时和恢复
 
