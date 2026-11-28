@@ -1353,7 +1353,7 @@ def run_pi_sdk_execute(
         result = process.finish(timed_out=timed_out)
     if (
         protocol_error is None
-        and terminal_outcome in _SUCCESS_TERMINALS
+        and terminal_outcome == "domain_finished"
         and protocol_eof_clean
         and result.returncode == 0
         and result.reaped
