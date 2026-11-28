@@ -1,0 +1,67 @@
+# Rabbit Korean UX first slice — worker report
+
+Base: `f81703528bfb73875fdbba1913ec9dfa564e3769`
+
+## Implemented
+
+- Added a dependency-free React i18n provider with flat frozen `ko-KR` and `en` dictionaries.
+  - `ko-KR` is the validated default; `en` is the fallback.
+  - Locale selection persists under `rabbit-locale` and updates the root `lang` attribute.
+  - Named `{token}` text interpolation does not render HTML.
+  - Development missing-key warnings are deduplicated. The reviewed Korean fallback allowlist currently contains only `locale.englishName`.
+- Changed pre-hydration HTML language to `ko-KR` and wrapped `App` in the provider.
+- Translated the bounded shared surfaces: boot/session feedback, login/register, top navigation and vulnerability subnavigation, global search, common confirm/modal/toast defaults and accessibility names, and the notification panel.
+- Added an interface-language selector to the existing settings modal. Switching locale changes presentation only; IDs, evidence, task types, enum values, request payloads, and stored product data remain unchanged.
+- Added `Asia/Seoul` date-time, date, time-of-day, date-key, offset-date-key, and relative-time presentation helpers. Notification grouping, vulnerability date filtering/trend bucketing, dashboard/Worker refresh times, and existing shared date rendering now use the common presentation path without rewriting API timestamps.
+- Replaced module-time translated enum metadata with runtime label helpers for severity, project, goal, step, Worker, confidence, source, health, outcome, and notification level. Unknown values remain visible as the raw code and warn once in development.
+- Injected runtime translation into API fallback errors, Worker test messages, and graph labels. Graph projection still preserves source descriptions, IDs, statuses, and evidence.
+- Added translated close names to modal and toast icon buttons.
+- Guarded the clickable vulnerability-row Enter handler against both React/native IME composition while retaining ordinary Enter and Space activation.
+
+## Validation
+
+Commands run from `cairn/frontend` unless noted:
+
+- `npm ci --offline --ignore-scripts` — passed; 76 packages installed from the offline cache, 0 vulnerabilities reported.
+- `npm test` — passed; 41/41 Node tests.
+- `npm run build` — passed with Vite 6.4.3; 1,899 modules transformed. The existing large-chunk warning remains (`index` JS about 2.9 MB / 897 KB gzip).
+- `git diff --check` — passed.
+- Bounded source scan:
+  - shell/top-nav/global-search range: no Han literals;
+  - login range: only the documented `验证码` server-error compatibility recognizer remains;
+  - `api.js`, `utils.js`, `graphModel.js`, `workerPresets.js`, common UI, and notification component: no Han literals.
+- Vite regenerated tracked `cairn/src/cairn/server/static/index.html` during validation; it was restored from Git. No generated static output is included in this change.
+
+Tests added or updated cover:
+
+- Korean/English lookup, fallback, named interpolation, dictionary parity, and deduplicated missing warnings;
+- locale validation, storage persistence, and root `lang` application through DOM-free fakes;
+- Seoul date crossing UTC midnight, date keys, and relative seconds/minutes/hours/days;
+- runtime enum label switching, stable `decide`/`execute` values, and raw unknown fallback/warning;
+- notification grouping across Seoul midnight;
+- graph/API/Worker translator injection;
+- translated common close/clear accessibility names;
+- composed Enter ignored and ordinary Enter/Space accepted.
+
+## Remaining frontend inventory (deliberately outside this slice)
+
+`App.jsx` still has Chinese user-visible strings in these product-specific screens:
+
+- audit log and dashboard cards/actions;
+- project lists, project forms, workspace, inspector, timeline, campaign narrative headings, and project action dialogs;
+- most vulnerability report filters/actions/charts/drawer/report-composer/export-record UI (runtime severity labels and IME handling are already converted);
+- most Worker console labels/forms/errors (runtime statuses, outcomes, test-success messages, and Seoul refresh time are converted);
+- templates, password dialog, and the non-language portions of system settings/health.
+
+The remaining extraction should reuse the same dictionaries and runtime label/date helpers. Legacy Chinese recognizers for server errors/template category inference must remain explicit compatibility inputs rather than visible translations.
+
+## Deferred server/report blockers
+
+Per the bounded first-slice scope, no Python server report, repair-state, Markdown/CSV, DOCX, or PDF code was changed.
+
+- `report_template_service.py` still needs stable repair-status normalization while keeping review `confirmed` separate from repair `fixed` and accepting legacy Chinese values.
+- deterministic report fallback/model report-locale contracts and user-facing Markdown/DOCX output remain Chinese-dependent.
+- CSV/JSON/YAML compatibility must be decided explicitly rather than silently translating stable schemas.
+- Korean DOCX needs licensed East Asian font handling and style-preservation checks.
+- PDF still uses unembedded Chinese `STSong-Light` / GB1 configuration without a Korean-capable embedded font or `/ToUnicode`; Korean render/search/copy cannot be accepted yet.
+- No provider/model call, benchmark, push, server report generation, or document-generation test was run.

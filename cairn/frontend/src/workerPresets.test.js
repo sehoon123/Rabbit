@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createTranslator } from "./i18n/core.js";
 import {
   availableWorkerPresets,
   batchWorkerTestSuccessMessage,
@@ -37,12 +38,14 @@ test("switching Pi SDK on forces Execute-only and switching back preserves it", 
   assert.deepEqual(cli.task_types, ["execute"]);
 });
 
-test("SDK health success is described as local preflight, not connectivity", () => {
+test("SDK health messages use the injected translator", () => {
   const sdk = { type: "pi", pi_execute_backend: "sdk" };
   const cli = { type: "pi", pi_execute_backend: "cli" };
-  assert.equal(workerTestSuccessMessage(sdk, "sdk"), "sdk 本地 SDK 预检通过");
-  assert.equal(workerTestSuccessMessage(cli, "cli"), "cli 连通性正常");
-  assert.equal(batchWorkerTestSuccessMessage([sdk, cli], 2), "批量测试完成：2 个 Worker 检查通过");
-  assert.equal(batchWorkerTestSuccessMessage([sdk], 1), "批量测试完成：1 个 Worker 本地 SDK 预检通过");
-  assert.equal(batchWorkerTestSuccessMessage([cli], 1), "批量测试完成：1 个 Worker 连通性正常");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  assert.equal(workerTestSuccessMessage(ko, sdk, "sdk"), "sdk 로컬 SDK 사전 점검 통과");
+  assert.equal(workerTestSuccessMessage(en, cli, "cli"), "cli connectivity passed");
+  assert.equal(batchWorkerTestSuccessMessage(ko, [sdk, cli], 2), "일괄 테스트 완료: Worker 2개 점검 통과");
+  assert.equal(batchWorkerTestSuccessMessage(en, [sdk], 1), "Batch test complete: 1 Worker local SDK preflight checks passed");
+  assert.equal(batchWorkerTestSuccessMessage(ko, [cli], 1), "일괄 테스트 완료: Worker 1개 연결 확인");
 });

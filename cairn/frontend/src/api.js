@@ -1,3 +1,11 @@
+import { DEFAULT_LOCALE, createTranslator } from "./i18n/core.js";
+
+let translate = createTranslator(DEFAULT_LOCALE);
+
+export function configureApiTranslator(t) {
+  translate = typeof t === "function" ? t : createTranslator(DEFAULT_LOCALE);
+}
+
 export async function apiRequest(path, options = {}) {
   const { method = "GET", body, headers = {}, receiptBacked = false } = options;
   const response = await fetch(path, {
@@ -22,8 +30,8 @@ export async function apiRequest(path, options = {}) {
     } catch {
       if (response.ok) {
         const message = receiptBacked
-          ? "服务器响应不完整，请使用原提交重试"
-          : "服务器响应不完整，操作可能已生效；请刷新状态后再决定是否重试";
+          ? translate("api.incompleteReceipt")
+          : translate("api.incompleteUncertain");
         const error = new Error(message);
         error.status = response.status;
         error.uncertain = true;
@@ -54,7 +62,7 @@ export async function downloadFromApi(path, fallbackName = "rabbit-export.md") {
   const response = await fetch(path, { credentials: "same-origin" });
   if (!response.ok) {
     const text = await response.text().catch(() => "");
-    throw new Error(text || `下载失败：HTTP ${response.status}`);
+    throw new Error(text || translate("api.downloadFailed", { status: response.status }));
   }
   const blob = await response.blob();
   const disposition = response.headers.get("content-disposition") || "";

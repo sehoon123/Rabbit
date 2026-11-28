@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { apiRequest } from "../src/api.js";
+import { apiRequest, configureApiTranslator } from "../src/api.js";
+import { createTranslator } from "../src/i18n/core.js";
+
+configureApiTranslator(createTranslator("ko-KR"));
 
 
 function useMalformedSuccess(context) {
@@ -23,11 +26,23 @@ test("a malformed success from a non-receipted writer warns before retry", async
   await assert.rejects(
     apiRequest("/api/templates", { method: "POST", body: { title: "Template" } }),
     (error) => {
-      assert.match(error.message, /操作可能已生效/);
-      assert.doesNotMatch(error.message, /使用原提交重试/);
+      assert.match(error.message, /작업이 반영되었을 수 있으므로/);
+      assert.doesNotMatch(error.message, /원래 제출 내용/);
       assert.equal(error.uncertain, true);
       return true;
     },
+  );
+});
+
+
+test("API errors use the injected runtime translator", async (context) => {
+  useMalformedSuccess(context);
+  configureApiTranslator(createTranslator("en"));
+  context.after(() => configureApiTranslator(createTranslator("ko-KR")));
+
+  await assert.rejects(
+    apiRequest("/api/templates", { method: "POST", body: { title: "Template" } }),
+    /operation may have succeeded/,
   );
 });
 
@@ -42,7 +57,7 @@ test("a malformed success from a receipt-backed writer requests same-key retry",
       receiptBacked: true,
     }),
     (error) => {
-      assert.match(error.message, /使用原提交重试/);
+      assert.match(error.message, /원래 제출 내용으로 다시 시도/);
       assert.equal(error.uncertain, true);
       return true;
     },

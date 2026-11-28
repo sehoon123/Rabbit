@@ -14,15 +14,15 @@ export function workerDraftForPiBackend(draft, backend) {
   };
 }
 
-export function workerTestSuccessMessage(worker, workerName) {
+export function workerTestSuccessMessage(t, worker, workerName) {
   return worker.type === "pi" && worker.pi_execute_backend === "sdk"
-    ? `${workerName} 本地 SDK 预检通过`
-    : `${workerName} 连通性正常`;
+    ? t("worker.sdkPreflightPassed", { worker: workerName })
+    : t("worker.connectivityPassed", { worker: workerName });
 }
 
-export function batchWorkerTestSuccessMessage(workers, count) {
+export function batchWorkerTestSuccessMessage(t, workers, count) {
   const sdkCount = workers.filter((worker) => worker.type === "pi" && worker.pi_execute_backend === "sdk").length;
-  if (sdkCount === 0) return `批量测试完成：${count} 个 Worker 连通性正常`;
-  if (sdkCount === workers.length) return `批量测试完成：${count} 个 Worker 本地 SDK 预检通过`;
-  return `批量测试完成：${count} 个 Worker 检查通过`;
+  if (sdkCount === 0) return t("worker.batchConnectivityPassed", { count });
+  if (sdkCount === workers.length) return t("worker.batchSdkPassed", { count });
+  return t("worker.batchMixedPassed", { count });
 }

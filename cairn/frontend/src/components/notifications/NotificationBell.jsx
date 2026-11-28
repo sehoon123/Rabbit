@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bell, CheckCheck, Inbox, Loader2, Trash2 } from "lucide-react";
 
 import { apiRequest } from "../../api";
-import { clampText, cn, formatTime, go } from "../../utils";
+import { useI18n } from "../../i18n/index.jsx";
+import { clampText, cn, groupNotificationsByDate, go } from "../../utils";
 
 export default function NotificationBell({ setToast }) {
+  const { t, formatDateTime } = useI18n();
   const [count, setCount] = useState(0);
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState([]);
@@ -35,6 +37,10 @@ export default function NotificationBell({ setToast }) {
     return () => document.removeEventListener("mousedown", onClick);
   }, []);
 
+  const showError = useCallback((error, fallbackKey) => {
+    if (setToast) setToast({ type: "danger", message: error.message || t(fallbackKey) });
+  }, [setToast, t]);
+
   const loadList = useCallback(async () => {
     setLoading(true);
     try {
@@ -42,11 +48,11 @@ export default function NotificationBell({ setToast }) {
       setItems(Array.isArray(list) ? list : []);
       await loadCount();
     } catch (error) {
-      if (setToast) setToast({ type: "danger", message: error.message || "通知加载失败" });
+      showError(error, "notification.loadFailed");
     } finally {
       setLoading(false);
     }
-  }, [loadCount, setToast]);
+  }, [loadCount, showError]);
 
   const togglePanel = async () => {
     const next = !open;
@@ -60,7 +66,7 @@ export default function NotificationBell({ setToast }) {
       setCount(Number(res?.count) || 0);
       setItems((prev) => prev.map((item) => ({ ...item, read: true })));
     } catch (error) {
-      if (setToast) setToast({ type: "danger", message: error.message || "操作失败" });
+      showError(error, "common.operationFailed");
     }
   };
 
@@ -71,7 +77,7 @@ export default function NotificationBell({ setToast }) {
       setCount(Number(res?.count) || 0);
       setItems((prev) => prev.map((item) => (ids.includes(item.id) ? { ...item, read: true } : item)));
     } catch (error) {
-      if (setToast) setToast({ type: "danger", message: error.message || "操作失败" });
+      showError(error, "common.operationFailed");
     }
   };
 
@@ -81,14 +87,12 @@ export default function NotificationBell({ setToast }) {
       setItems([]);
       setCount(0);
     } catch (error) {
-      if (setToast) setToast({ type: "danger", message: error.message || "操作失败" });
+      showError(error, "common.operationFailed");
     }
   };
 
   const openNotification = async (item) => {
-    if (!item.read) {
-      await markRead([item.id]);
-    }
+    if (!item.read) await markRead([item.id]);
     if (item.link) {
       setOpen(false);
       go(item.link);
@@ -101,22 +105,13 @@ export default function NotificationBell({ setToast }) {
     return items;
   }, [filter, items]);
 
-  const groupedItems = useMemo(() => {
-    const groups = new Map();
-    filteredItems.forEach((item) => {
-      const date = String(item.created_at || "").slice(0, 10) || "未标记日期";
-      if (!groups.has(date)) groups.set(date, []);
-      groups.get(date).push(item);
-    });
-    return [...groups.entries()];
-  }, [filteredItems]);
-
+  const groupedItems = useMemo(() => groupNotificationsByDate(filteredItems), [filteredItems]);
   const unreadCount = useMemo(() => items.filter((item) => !item.read).length, [items]);
   const warningCount = useMemo(() => items.filter((item) => ["warning", "danger"].includes(item.level)).length, [items]);
   const filterTabs = [
-    { key: "all", label: "全部", count: items.length },
-    { key: "unread", label: "未读", count: unreadCount },
-    { key: "warning", label: "预警", count: warningCount },
+    { key: "all", label: t("notification.all"), count: items.length },
+    { key: "unread", label: t("notification.unread"), count: unreadCount },
+    { key: "warning", label: t("notification.warning"), count: warningCount },
   ];
 
   return (
@@ -125,8 +120,8 @@ export default function NotificationBell({ setToast }) {
         className="icon-button notification-button"
         type="button"
         onClick={togglePanel}
-        aria-label="通知"
-        title="通知"
+        aria-label={t("notification.title")}
+        title={t("notification.title")}
       >
         <Bell size={16} />
         {count > 0 && <span className="notification-dot">{count > 99 ? "99+" : count}</span>}
@@ -135,21 +130,21 @@ export default function NotificationBell({ setToast }) {
         <div className="notification-panel">
           <header className="notification-panel-head">
             <div className="notification-panel-title">
-              <strong>通知</strong>
-              <small>{unreadCount ? `${unreadCount} 条未读` : "全部已读"}</small>
+              <strong>{t("notification.title")}</strong>
+              <small>{unreadCount ? t("notification.unreadCount", { count: unreadCount }) : t("notification.allReadState")}</small>
             </div>
             <div className="notification-actions">
               <button type="button" onClick={markAllRead} disabled={!unreadCount}>
                 <CheckCheck size={14} />
-                全部已读
+                {t("notification.markAllRead")}
               </button>
               <button type="button" className="danger" onClick={clearAll} disabled={!items.length}>
                 <Trash2 size={14} />
-                清空
+                {t("notification.clear")}
               </button>
             </div>
           </header>
-          <div className="notification-filter-tabs" role="tablist" aria-label="通知筛选">
+          <div className="notification-filter-tabs" role="tablist" aria-label={t("notification.filter")}>
             {filterTabs.map((tab) => (
               <button
                 key={tab.key}
@@ -168,17 +163,17 @@ export default function NotificationBell({ setToast }) {
             {loading ? (
               <div className="search-empty">
                 <Loader2 className="spin" size={16} />
-                <span>加载中...</span>
+                <span>{t("common.loading")}</span>
               </div>
             ) : filteredItems.length === 0 ? (
               <div className="search-empty">
                 <Inbox size={18} />
-                <span>{filter === "all" ? "暂无通知" : "当前筛选下暂无通知"}</span>
+                <span>{filter === "all" ? t("notification.none") : t("notification.noneFiltered")}</span>
               </div>
             ) : (
               groupedItems.map(([date, entries]) => (
-                <section className="notification-group" key={date}>
-                  <div className="notification-group-label">{date}</div>
+                <section className="notification-group" key={date || "unknown"}>
+                  <div className="notification-group-label">{date || t("notification.unknownDate")}</div>
                   {entries.map((item) => (
                     <button
                       key={item.id}
@@ -190,7 +185,7 @@ export default function NotificationBell({ setToast }) {
                       <span className="notification-item-main">
                         <strong>{item.title}</strong>
                         {item.body && <p>{clampText(item.body, 90)}</p>}
-                        <small>{formatTime(item.created_at)}</small>
+                        <small>{formatDateTime(item.created_at)}</small>
                       </span>
                     </button>
                   ))}

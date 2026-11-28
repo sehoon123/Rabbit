@@ -60,7 +60,8 @@ import {
   User,
   X,
 } from "lucide-react";
-import { apiRequest, downloadFromApi } from "./api";
+import { apiRequest, configureApiTranslator, downloadFromApi } from "./api";
+import { SUPPORTED_LOCALES, useI18n } from "./i18n/index.jsx";
 import {
   createAuthGenerationController,
   createAuthProbeController,
@@ -90,14 +91,24 @@ import {
 } from "./components/ui";
 import {
   SEVERITY_META,
-  STATUS_META,
   TASK_TYPES,
   clampText,
   cn,
+  confidenceLabel,
   formatTime,
   go,
+  goalStatusLabel,
+  healthLabel as localizedHealthLabel,
+  offsetDateKey,
+  outcomeLabel,
   parseHash,
   parseHintLines,
+  projectStatusMeta,
+  severityLabel as localizedSeverityLabel,
+  severityMeta,
+  shouldOpenVulnerabilityFromKey,
+  sourceLabel,
+  workerStatusMeta,
   relativeHeartbeat,
 } from "./utils";
 
@@ -158,7 +169,7 @@ function useRoute() {
   return route;
 }
 
-function useAsyncAction(setToast, authController) {
+function useAsyncAction(setToast, authController, t) {
   return useCallback(
     async (label, action) => {
       const snapshot = authController.capture();
@@ -171,19 +182,20 @@ function useAsyncAction(setToast, authController) {
       } catch (error) {
         if (authController.isCurrent(snapshot)) {
           if (error?.status === 401) {
-            setToast({ type: "danger", message: "登录状态已失效，请重新登录" });
+            setToast({ type: "danger", message: t("shell.sessionExpired") });
           } else {
-            setToast({ type: "danger", message: error.message || "操作失败" });
+            setToast({ type: "danger", message: error.message || t("common.operationFailed") });
           }
         }
         throw error;
       }
     },
-    [authController, setToast],
+    [authController, setToast, t],
   );
 }
 
 export default function App() {
+  const { t } = useI18n();
   const route = useRoute();
   const [user, setUser] = useState(null);
   const [authChecked, setAuthChecked] = useState(false);
@@ -228,7 +240,9 @@ export default function App() {
   const statusRefreshRegistry = statusRefreshRegistryRef.current;
   const authController = authControllerRef.current;
   const authProbe = authProbeRef.current;
-  const runAction = useAsyncAction(setToast, authController);
+  const runAction = useAsyncAction(setToast, authController, t);
+
+  useEffect(() => configureApiTranslator(t), [t]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -300,7 +314,7 @@ export default function App() {
         return true;
       } catch (error) {
         authController.completeLogout(ticket, false);
-        setToast({ type: "danger", message: error.message || "退出登录失败" });
+        setToast({ type: "danger", message: error.message || t("shell.logoutFailed") });
         return false;
       } finally {
         logoutPromiseRef.current = null;
@@ -309,7 +323,7 @@ export default function App() {
     })();
     logoutPromiseRef.current = request;
     return request;
-  }, [authController]);
+  }, [authController, t]);
 
   const publishStatusRefresh = useCallback((snapshot, projectId) => {
     if (!authController.isCurrent(snapshot)) return;
@@ -332,7 +346,7 @@ export default function App() {
         apiRequest(request.path, request.options)
       );
       if (outcome.started && authController.isCurrent(snapshot)) {
-        setToast({ type: "success", message: "项目状态已更新" });
+        setToast({ type: "success", message: t("shell.projectStatusUpdated") });
         publishStatusRefresh(snapshot, command.projectId);
       }
       return outcome.started;
@@ -342,23 +356,23 @@ export default function App() {
         if (authController.expire(snapshot)) {
           setToast(null);
           setUser(null);
-          setToast({ type: "danger", message: "登录状态已失效，请重新登录" });
+          setToast({ type: "danger", message: t("shell.sessionExpired") });
         }
         return false;
       }
-      setToast({ type: "danger", message: error.message || "操作失败" });
+      setToast({ type: "danger", message: error.message || t("common.operationFailed") });
       if (isDefinitiveProjectStatusError(error)) {
         publishStatusRefresh(snapshot, command.projectId);
       }
       return false;
     }
-  }, [authController, publishStatusRefresh, statusController]);
+  }, [authController, publishStatusRefresh, statusController, t]);
 
   if (!authChecked || authTransitioning) {
     return (
       <div className="boot-screen">
         <Loader2 className="spin" size={28} />
-        <span>{authTransitioning ? "正在退出 Rabbit" : "正在载入 Rabbit"}</span>
+        <span>{authTransitioning ? t("shell.loggingOut") : t("shell.loadingRabbit")}</span>
       </div>
     );
   }
@@ -436,38 +450,39 @@ export default function App() {
 }
 
 function TopNav({ route, user, theme, onToggleTheme, onLogout, onPassword, onSettings, setToast }) {
+  const { t } = useI18n();
   const mainNav = [
-    ["projects", "项目", Folder],
-    ["vulnerabilities", "漏洞报告", AlertTriangle],
-    ["workers", "工作节点", Monitor],
-    ["templates", "模板", FileText],
+    ["projects", t("nav.projects"), Folder],
+    ["vulnerabilities", t("nav.vulnerabilityReports"), AlertTriangle],
+    ["workers", t("nav.workers"), Monitor],
+    ["templates", t("nav.templates"), FileText],
   ];
   const activeNav = mainNav.find(([key]) => route.page === key || (key === "projects" && route.page === "project"));
   const sectionLabel =
     route.page === "dashboard"
-      ? "仪表盘"
+      ? t("nav.dashboard")
       : route.page === "audit"
-        ? "审计日志"
+        ? t("nav.audit")
         : activeNav?.[1] || APP_NAME;
   const reportSubnav = [
-    { title: null, items: [["overview", "报告总览"]] },
+    { title: null, items: [["overview", t("nav.reportOverview")]] },
     {
-      title: "按严重程度",
+      title: t("nav.bySeverity"),
       items: [
-        ["critical", "严重漏洞"],
-        ["high", "高危漏洞"],
-        ["medium", "中危漏洞"],
-        ["low", "低危漏洞"],
+        ["critical", t("nav.criticalVulnerabilities")],
+        ["high", t("nav.highVulnerabilities")],
+        ["medium", t("nav.mediumVulnerabilities")],
+        ["low", t("nav.lowVulnerabilities")],
       ],
     },
     {
-      title: "按处理状态",
+      title: t("nav.byReviewStatus"),
       items: [
-        ["confirmed", "已确认漏洞"],
-        ["ignored", "已忽略漏洞"],
+        ["confirmed", t("nav.confirmedVulnerabilities")],
+        ["ignored", t("nav.ignoredVulnerabilities")],
       ],
     },
-    { title: null, items: [["export-records", "导出记录"]] },
+    { title: null, items: [["export-records", t("nav.exportRecords")]] },
   ];
   const vulnRouteActive = route.page === "vulnerabilities";
   const [reportExpanded, setReportExpanded] = useState(vulnRouteActive);
@@ -475,8 +490,8 @@ function TopNav({ route, user, theme, onToggleTheme, onLogout, onPassword, onSet
   const activeView = route.page === "vulnerabilities" ? route.view || "overview" : null;
   const searchPlaceholder =
     route.page === "projects" || route.page === "project"
-      ? "搜索项目名称、编号、负责人、标签..."
-      : "搜索漏洞标题、编号、项目、标签...";
+      ? t("search.projectsPlaceholder")
+      : t("search.vulnerabilitiesPlaceholder");
 
   useEffect(() => {
     if (vulnRouteActive) {
@@ -515,29 +530,29 @@ function TopNav({ route, user, theme, onToggleTheme, onLogout, onPassword, onSet
             className="icon-button"
             type="button"
             onClick={onToggleTheme}
-            aria-label={theme === "dark" ? "切换为浅色模式" : "切换为深色模式"}
-            title={theme === "dark" ? "浅色模式" : "深色模式"}
+            aria-label={theme === "dark" ? t("nav.switchToLight") : t("nav.switchToDark")}
+            title={theme === "dark" ? t("nav.lightMode") : t("nav.darkMode")}
           >
             {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
           </button>
-          <button className="user-chip" type="button" onClick={onPassword} title="修改密码">
+          <button className="user-chip" type="button" onClick={onPassword} title={t("nav.changePassword")}>
             <span className="user-avatar">{(user.username || "U").slice(0, 1).toUpperCase()}</span>
             <span className="user-name">{user.username}</span>
           </button>
-          <button className="icon-button" type="button" onClick={onLogout} aria-label="退出登录" title="退出登录">
+          <button className="icon-button" type="button" onClick={onLogout} aria-label={t("nav.logout")} title={t("nav.logout")}>
             <LogOut size={16} />
           </button>
         </div>
       </header>
       <aside className="top-nav">
-        <nav className="nav-tabs" aria-label="主导航">
+        <nav className="nav-tabs" aria-label={t("nav.main")}>
           <button
             className={cn("nav-tab", route.page === "dashboard" && "active")}
             type="button"
             onClick={() => go("#/dashboard")}
           >
             <Home size={17} />
-            首页
+            {t("nav.home")}
           </button>
           {mainNav.map(([key, label, Icon]) => {
             const active = route.page === key || (key === "projects" && route.page === "project");
@@ -583,23 +598,24 @@ function TopNav({ route, user, theme, onToggleTheme, onLogout, onPassword, onSet
             onClick={() => go("#/audit")}
           >
             <History size={17} />
-            审计日志
+            {t("nav.audit")}
           </button>
           <button className="nav-tab" type="button" onClick={onSettings}>
             <Settings size={17} />
-            系统设置
+            {t("nav.settings")}
           </button>
         </nav>
         <div className="sidebar-foot">
           <FileText size={15} />
-          <span>默认工作区</span>
+          <span>{t("nav.defaultWorkspace")}</span>
         </div>
       </aside>
     </>
   );
 }
 
-function GlobalSearch({ setToast, placeholder = "搜索漏洞标题、编号、项目、标签...", shortcutLabel = "" }) {
+function GlobalSearch({ setToast, placeholder, shortcutLabel = "" }) {
+  const { t } = useI18n();
   const [term, setTerm] = useState("");
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -654,7 +670,7 @@ function GlobalSearch({ setToast, placeholder = "搜索漏洞标题、编号、�
         setData({ vulnerabilities, projects });
         setOpen(true);
       } catch (error) {
-        if (!cancelled && setToast) setToast({ type: "danger", message: error.message || "搜索失败" });
+        if (!cancelled && setToast) setToast({ type: "danger", message: error.message || t("search.failed") });
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -663,7 +679,7 @@ function GlobalSearch({ setToast, placeholder = "搜索漏洞标题、编号、�
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [term, ensureData, setToast]);
+  }, [term, ensureData, setToast, t]);
 
   useEffect(() => {
     const onClick = (event) => {
@@ -696,8 +712,8 @@ function GlobalSearch({ setToast, placeholder = "搜索漏洞标题、编号、�
         <Search size={15} />
         <input
           value={term}
-          placeholder={placeholder}
-          aria-label="全局搜索"
+          placeholder={placeholder || t("search.vulnerabilitiesPlaceholder")}
+          aria-label={t("search.global")}
           onChange={(event) => setTerm(event.target.value)}
           onFocus={() => term.trim() && setOpen(true)}
           onKeyDown={(event) => {
@@ -706,7 +722,7 @@ function GlobalSearch({ setToast, placeholder = "搜索漏洞标题、编号、�
         />
         {!term && shortcutLabel && <span className="global-search-shortcut">{shortcutLabel}</span>}
         {term && (
-          <button type="button" className="global-search-clear" onClick={reset} aria-label="清空搜索">
+          <button type="button" className="global-search-clear" onClick={reset} aria-label={t("common.clearSearch")}>
             <X size={14} />
           </button>
         )}
@@ -716,20 +732,20 @@ function GlobalSearch({ setToast, placeholder = "搜索漏洞标题、编号、�
           {loading && !hasResults ? (
             <div className="search-empty">
               <Loader2 className="spin" size={16} />
-              <span>搜索中...</span>
+              <span>{t("search.searching")}</span>
             </div>
           ) : !hasResults ? (
             <div className="search-empty">
               <Search size={16} />
-              <span>未找到匹配结果</span>
+              <span>{t("search.noResults")}</span>
             </div>
           ) : (
             <>
               {data.vulnerabilities.length > 0 && (
                 <section className="search-section">
-                  <header>漏洞</header>
+                  <header>{t("search.vulnerabilities")}</header>
                   {data.vulnerabilities.map((vuln) => {
-                    const meta = SEVERITY_META[vuln.severity] || SEVERITY_META.low;
+                    const meta = severityMeta(t, vuln.severity);
                     return (
                       <button key={`v-${vuln.id}`} type="button" className="search-item" onClick={() => goVuln(vuln)}>
                         <span className={cn("search-dot", vuln.severity)} />
@@ -746,7 +762,7 @@ function GlobalSearch({ setToast, placeholder = "搜索漏洞标题、编号、�
               )}
               {data.projects.length > 0 && (
                 <section className="search-section">
-                  <header>项目</header>
+                  <header>{t("search.projects")}</header>
                   {data.projects.map((project) => (
                     <button key={`p-${project.id}`} type="button" className="search-item" onClick={() => goProject(project)}>
                       <span className="search-icon">
@@ -864,6 +880,7 @@ function AuditPage({ setToast }) {
 }
 
 function AuthPage({ onAuthed, setToast }) {
+  const { t } = useI18n();
   const [mode, setMode] = useState("login");
   const [form, setForm] = useState({ username: "", password: "", confirm_password: "", captcha_answer: "" });
   const [captcha, setCaptcha] = useState(null);
@@ -911,13 +928,13 @@ function AuthPage({ onAuthed, setToast }) {
   );
   const submitLabel = loading
     ? isRegister
-      ? "正在注册..."
-      : "正在登录..."
+      ? t("auth.registering")
+      : t("auth.loggingIn")
     : cooldownSeconds > 0
-      ? `${cooldownSeconds} 秒后重试`
+      ? t("common.retryAfterSeconds", { count: cooldownSeconds })
       : isRegister
-        ? "注册账号"
-        : "登录";
+        ? t("auth.register")
+        : t("auth.login");
 
   const updateField = (key, value) => {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -939,48 +956,41 @@ function AuthPage({ onAuthed, setToast }) {
   };
 
   const describeAuthError = (error) => {
+    // Compatibility recognizer: current server errors can still contain this legacy Chinese token.
     if (error?.status === 400 && String(error.message || "").includes("验证码")) {
-      return { type: "warning", title: "验证码无效", body: error.message };
+      return { type: "warning", title: t("auth.captchaInvalid"), body: error.message };
     }
     if (error?.status === 401) {
-      return {
-        type: "danger",
-        title: "账号或密码错误",
-        body: "请检查账号、密码和验证码。为安全起见，不区分账号是否存在。",
-      };
+      return { type: "danger", title: t("auth.credentialsInvalid"), body: t("auth.credentialsInvalidBody") };
     }
     if (error?.status === 409 && isRegister) {
-      return { type: "warning", title: "用户名不可用", body: "这个用户名已被占用，请换一个再试。" };
+      return { type: "warning", title: t("auth.usernameUnavailable"), body: t("auth.usernameUnavailableBody") };
     }
     if (error?.status === 422) {
       return {
         type: "warning",
-        title: "输入格式不符合要求",
-        body: isRegister ? "用户名需 3-32 个字符，密码长度至少 8 位。" : "请填写用户名、密码和验证码。",
+        title: t("auth.inputInvalid"),
+        body: isRegister ? t("auth.registerRequirements") : t("auth.loginRequirements"),
       };
     }
     if (error?.status === 429) {
-      return {
-        type: "danger",
-        title: "登录尝试过多",
-        body: "该账号短时间内失败次数过多，服务端已临时限制登录。请 15 分钟后再试。",
-      };
+      return { type: "danger", title: t("auth.tooManyAttempts"), body: t("auth.tooManyAttemptsBody") };
     }
-    return { type: "danger", title: "认证请求失败", body: "服务暂时没有返回有效结果，请检查网络或稍后重试。" };
+    return { type: "danger", title: t("auth.requestFailed"), body: t("auth.requestFailedBody") };
   };
 
   const submit = async (event) => {
     event.preventDefault();
     if (loading) return;
     if (!captcha?.captcha_id) {
-      setAuthMessage({ type: "warning", title: "验证码未就绪", body: "请先刷新验证码后再提交。" });
+      setAuthMessage({ type: "warning", title: t("auth.captchaNotReady"), body: t("auth.captchaNotReadyBody") });
       return;
     }
     if (passwordsMismatch) {
-      setAuthMessage({ type: "warning", title: "两次密码不一致", body: "请重新确认要设置的密码。" });
+      setAuthMessage({ type: "warning", title: t("auth.passwordMismatch"), body: t("auth.passwordMismatchBody") });
       return;
     }
-    setAuthMessage({ type: "info", title: isRegister ? "正在创建账户" : "正在验证身份", body: "请稍候，不要重复提交。" });
+    setAuthMessage({ type: "info", title: isRegister ? t("auth.creatingAccount") : t("auth.verifying"), body: t("auth.wait") });
     setLoading(true);
     try {
       await apiRequest(`/api/auth/${isRegister ? "register" : "login"}`, {
@@ -994,7 +1004,7 @@ function AuthPage({ onAuthed, setToast }) {
       });
       setFailedAttempts(0);
       setCooldownUntil(0);
-      setAuthMessage({ type: "success", title: "验证通过", body: "正在进入工作台。" });
+      setAuthMessage({ type: "success", title: t("auth.verified"), body: t("auth.enteringWorkspace") });
       await onAuthed();
     } catch (error) {
       const message = describeAuthError(error);
@@ -1038,24 +1048,24 @@ function AuthPage({ onAuthed, setToast }) {
           </div>
           <div className="auth-copy">
             <h2>
-              持续安全探索
+              {t("auth.heroLine1")}
               <br />
-              让攻击<span>无处遁形</span>
+              <span>{t("auth.heroLine2")}</span>
             </h2>
-            <p>Rabbit 帮助安全团队自动化资产发现、漏洞验证和攻击面管理，让安全探索更清晰。</p>
+            <p>{t("auth.heroBody")}</p>
           </div>
           <div className="auth-capabilities">
             <span>
               <ShieldAlert size={16} />
-              资产发现
+              {t("auth.assetDiscovery")}
             </span>
             <span>
               <CheckCircle2 size={16} />
-              漏洞验证
+              {t("auth.vulnerabilityValidation")}
             </span>
             <span>
               <Network size={16} />
-              攻击面管理
+              {t("auth.attackSurface")}
             </span>
           </div>
         </aside>
@@ -1064,29 +1074,29 @@ function AuthPage({ onAuthed, setToast }) {
           {mode === "register" && (
             <button className="auth-back" type="button" onClick={() => switchMode("login")} disabled={loading}>
               <ArrowLeft size={16} />
-              返回登录
+              {t("auth.backToLogin")}
             </button>
           )}
           <div className="auth-title align-left">
-            <h1>{isRegister ? "创建账户" : "欢迎回来"}</h1>
-            <p>{isRegister ? "加入 Rabbit 安全探索平台" : "登录以继续安全探索工作流"}</p>
+            <h1>{isRegister ? t("auth.createAccount") : t("auth.welcomeBack")}</h1>
+            <p>{isRegister ? t("auth.joinRabbit") : t("auth.continueWorkflow")}</p>
           </div>
           {mode === "login" && (
             <div className="segmented auth-login-tabs">
               <button className="active" type="button">
-                账号登录
+                {t("auth.accountLogin")}
               </button>
               <button
                 type="button"
-                onClick={() => setToast({ type: "info", message: "手机号验证码登录暂未接入，先使用账号登录。" })}
+                onClick={() => setToast({ type: "info", message: t("auth.phoneUnavailable") })}
               >
-                手机号登录
+                {t("auth.phoneLogin")}
               </button>
             </div>
           )}
           <div className="auth-security-note">
             <ShieldCheck size={16} />
-            <span>验证码校验、失败次数限制和安全 Session 已启用</span>
+            <span>{t("auth.securityEnabled")}</span>
           </div>
           {authMessage && (
             <div className={cn("auth-inline-alert", authMessage.type)} role="alert" aria-live="polite">
@@ -1095,25 +1105,25 @@ function AuthPage({ onAuthed, setToast }) {
                 <strong>{authMessage.title}</strong>
                 <p>{authMessage.body}</p>
                 {!isRegister && failedAttempts > 0 && authMessage.type === "danger" && (
-                  <small>当前浏览器已记录 {failedAttempts} 次失败；服务端会按账号执行 15 分钟窗口限流。</small>
+                  <small>{t("auth.failureCount", { count: failedAttempts })}</small>
                 )}
               </div>
             </div>
           )}
           <form className="stack-form auth-stack-form" onSubmit={submit}>
             <label>
-              <span>用户名</span>
+              <span>{t("auth.username")}</span>
               <input
                 autoComplete="username"
                 required
                 disabled={loading}
                 value={form.username}
                 onChange={(event) => updateField("username", event.target.value)}
-                placeholder="请输入用户名"
+                placeholder={t("auth.usernamePlaceholder")}
               />
             </label>
             <label>
-              <span>密码</span>
+              <span>{t("auth.password")}</span>
               <input
                 autoComplete={mode === "login" ? "current-password" : "new-password"}
                 type="password"
@@ -1121,12 +1131,12 @@ function AuthPage({ onAuthed, setToast }) {
                 disabled={loading}
                 value={form.password}
                 onChange={(event) => updateField("password", event.target.value)}
-                placeholder={mode === "login" ? "请输入密码" : "请设置密码"}
+                placeholder={mode === "login" ? t("auth.passwordPlaceholder") : t("auth.newPasswordPlaceholder")}
               />
             </label>
             {mode === "register" && (
               <label>
-                <span>确认密码</span>
+                <span>{t("auth.confirmPassword")}</span>
                 <input
                   autoComplete="new-password"
                   type="password"
@@ -1136,13 +1146,13 @@ function AuthPage({ onAuthed, setToast }) {
                   className={passwordsMismatch ? "input-invalid" : ""}
                   value={form.confirm_password}
                   onChange={(event) => updateField("confirm_password", event.target.value)}
-                  placeholder="请再次输入密码"
+                  placeholder={t("auth.confirmPasswordPlaceholder")}
                 />
-                {passwordsMismatch && <small className="field-hint danger">两次输入的密码不一致</small>}
+                {passwordsMismatch && <small className="field-hint danger">{t("auth.passwordsDiffer")}</small>}
               </label>
             )}
             <label>
-              <span>验证码</span>
+              <span>{t("auth.captcha")}</span>
               <div className="captcha-row">
                 <input
                   required
@@ -1150,10 +1160,10 @@ function AuthPage({ onAuthed, setToast }) {
                   inputMode="numeric"
                   value={form.captcha_answer}
                   onChange={(event) => updateField("captcha_answer", event.target.value)}
-                  placeholder="请输入计算结果"
+                  placeholder={t("auth.captchaPlaceholder")}
                 />
                 <button className="captcha-chip" type="button" onClick={loadCaptcha} disabled={loading || captchaLoading}>
-                  {captchaLoading ? "获取中" : captcha?.question || "刷新"}
+                  {captchaLoading ? t("auth.fetchingCaptcha") : captcha?.question || t("auth.refreshCaptcha")}
                   <RefreshCw className={captchaLoading ? "spin" : ""} size={15} />
                 </button>
               </div>
@@ -1164,9 +1174,9 @@ function AuthPage({ onAuthed, setToast }) {
             </button>
           </form>
           <p className="auth-switch">
-            {mode === "login" ? "还没有账号？" : "已有账号？"}
+            {mode === "login" ? t("auth.noAccount") : t("auth.haveAccount")}
             <button type="button" onClick={() => switchMode(mode === "login" ? "register" : "login")} disabled={loading}>
-              {mode === "login" ? "立即注册" : "返回登录"}
+              {mode === "login" ? t("auth.registerNow") : t("auth.backToLogin")}
             </button>
           </p>
         </main>
@@ -1176,6 +1186,7 @@ function AuthPage({ onAuthed, setToast }) {
 }
 
 function DashboardPage({ runAction, setToast }) {
+  const { t, formatTimeOfDay } = useI18n();
   const [vulnerabilities, setVulnerabilities] = useState([]);
   const [projects, setProjects] = useState([]);
   const [workers, setWorkers] = useState([]);
@@ -1275,13 +1286,6 @@ function DashboardPage({ runAction, setToast }) {
       .slice(0, 5);
   }, [workers]);
 
-  const projectStatusMeta =
-    {
-      active: { label: "运行中", tone: "success" },
-      completed: { label: "已完成", tone: "info" },
-      stopped: { label: "已停止", tone: "warning" },
-    };
-
   const quickActions = [
     { key: "new", label: "新建项目", desc: "定义起点、目标和提示", icon: Plus, onClick: () => setNewOpen(true) },
     { key: "vulns", label: "漏洞报告", desc: "查看与管理漏洞", icon: AlertTriangle, onClick: () => go("#/vulnerabilities") },
@@ -1300,7 +1304,7 @@ function DashboardPage({ runAction, setToast }) {
           <>
             <div className="status-pill">
               <span className="dot success" />
-              <span>{lastUpdated ? `更新于 ${lastUpdated.toLocaleTimeString("zh-CN")}` : "待更新"}</span>
+              <span>{lastUpdated ? formatTimeOfDay(lastUpdated) : "待更新"}</span>
             </div>
             <button className="ghost-button" type="button" onClick={() => load()}>
               <RefreshCw size={18} />
@@ -1371,7 +1375,7 @@ function DashboardPage({ runAction, setToast }) {
                 ) : (
                   <div className="dashboard-entity-list">
                     {recentProjects.map((project) => {
-                      const meta = projectStatusMeta[project.status] || projectStatusMeta.active;
+                      const meta = projectStatusMeta(t, project.status);
                       return (
                         <button
                           key={project.id}
@@ -1408,7 +1412,7 @@ function DashboardPage({ runAction, setToast }) {
                 ) : (
                   <div className="dashboard-entity-list">
                     {workerHighlights.map((worker) => {
-                      const meta = STATUS_META[worker.status] || STATUS_META.offline;
+                      const meta = workerStatusMeta(t, worker.status);
                       return (
                         <button
                           key={worker.name}
@@ -1443,7 +1447,7 @@ function DashboardPage({ runAction, setToast }) {
                 ) : (
                   <div className="dashboard-activity-list">
                     {recentActivity.map((item) => {
-                      const meta = SEVERITY_META[item.severity] || SEVERITY_META.low;
+                      const meta = severityMeta(t, item.severity);
                       return (
                         <button
                           key={`activity-${item.id}`}
@@ -1917,12 +1921,8 @@ function ProjectCard({
   onRetryStatus,
   onReopen,
 }) {
-  const statusMeta =
-    {
-      active: { label: "运行中", tone: "success" },
-      completed: { label: "已完成", tone: "info" },
-      stopped: { label: "已停止", tone: "warning" },
-    }[project.status] || STATUS_META.active;
+  const { t } = useI18n();
+  const statusMeta = projectStatusMeta(t, project.status);
   const updatedAt = formatTime(project.updated_at || project.created_at);
   return (
     <article className="project-card">
@@ -2071,6 +2071,7 @@ function ProjectCard({
 }
 
 function ProjectCampaignPreview({ campaign, loading }) {
+  const { t } = useI18n();
   if (loading) {
     return (
       <section className="project-briefing loading" aria-live="polite">
@@ -2098,7 +2099,7 @@ function ProjectCampaignPreview({ campaign, loading }) {
     );
   }
 
-  const goalMeta = campaignGoalMeta(campaign.goal_status);
+  const goalMeta = campaignGoalMeta(t, campaign.goal_status);
 
   return (
     <section className="project-briefing">
@@ -2221,6 +2222,7 @@ function ProjectWorkspace({
   setToast,
   confirmAction,
 }) {
+  const { t } = useI18n();
   const [detail, setDetail] = useState(null);
   const [campaign, setCampaign] = useState(null);
   const [timeline, setTimeline] = useState([]);
@@ -2386,7 +2388,7 @@ function ProjectWorkspace({
     );
   }
 
-  const status = STATUS_META[project.status] || STATUS_META.active;
+  const status = projectStatusMeta(t, project.status);
 
   return (
     <>
@@ -2611,10 +2613,11 @@ function ProjectWorkspace({
 }
 
 export function GraphCanvas({ detail, selected, onSelect, layout }) {
+  const { t } = useI18n();
   const containerRef = useRef(null);
   const cyRef = useRef(null);
 
-  const elements = useMemo(() => buildFactGraph(detail), [detail]);
+  const elements = useMemo(() => buildFactGraph(detail, t), [detail, t]);
 
   // Full re-layout, used when the user switches layout engine and when
   // updateGraph finds structural changes. Ported from Cairn core layoutOpts().
@@ -3464,6 +3467,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
 }
 
 function ProjectCampaignPanel({ campaign }) {
+  const { t } = useI18n();
   if (!campaign) {
     return (
       <div className="detail-card project-campaign-card project-campaign-empty">
@@ -3478,8 +3482,8 @@ function ProjectCampaignPanel({ campaign }) {
     );
   }
 
-  const goalMeta = campaignGoalMeta(campaign.goal_status);
-  const projectMeta = projectStatusBadgeMeta(campaign.project_status);
+  const goalMeta = campaignGoalMeta(t, campaign.goal_status);
+  const projectMeta = projectStatusBadgeMeta(t, campaign.project_status);
 
   return (
     <div className="detail-card project-campaign-card">
@@ -3508,13 +3512,13 @@ function ProjectCampaignPanel({ campaign }) {
               <div className="project-campaign-item-head">
                 <strong title={finding.title}>{finding.title}</strong>
                 <div className="project-campaign-inline">
-                  {finding.severity && <Badge tone={findingBadgeTone(finding.severity)}>{severityLabel(finding.severity)}</Badge>}
-                  <Badge tone={findingConfidenceTone(finding.confidence)}>{findingConfidenceLabel(finding.confidence)}</Badge>
+                  {finding.severity && <Badge tone={findingBadgeTone(finding.severity)}>{localizedSeverityLabel(t, finding.severity)}</Badge>}
+                  <Badge tone={findingConfidenceTone(finding.confidence)}>{confidenceLabel(t, finding.confidence)}</Badge>
                 </div>
               </div>
               <p title={finding.summary}>{finding.summary}</p>
               <small>
-                {finding.source_id} · {findingSourceLabel(finding.source_type)}
+                {finding.source_id} · {sourceLabel(t, finding.source_type)}
               </small>
             </article>
           ))}
@@ -3562,42 +3566,23 @@ function CampaignListBlock({ title, children }) {
   );
 }
 
-function campaignGoalMeta(status) {
-  if (status === "achieved") return { label: "目标已达成", tone: "success" };
-  if (status === "in_progress") return { label: "主线推进中", tone: "warning" };
-  return { label: "当前受阻", tone: "danger" };
+function campaignGoalMeta(t, status) {
+  const tones = { achieved: "success", in_progress: "warning", blocked: "danger" };
+  return { label: goalStatusLabel(t, status), tone: tones[status] || "muted" };
 }
 
-function projectStatusBadgeMeta(status) {
-  if (status === "completed") return { label: "项目已完成", tone: "info" };
-  if (status === "stopped") return { label: "项目已停止", tone: "warning" };
-  return { label: "项目运行中", tone: "success" };
+function projectStatusBadgeMeta(t, status) {
+  return projectStatusMeta(t, status);
 }
 
 function findingBadgeTone(severity) {
   return SEVERITY_META[severity]?.tone || "muted";
 }
 
-function severityLabel(severity) {
-  return SEVERITY_META[severity]?.label || severity || "-";
-}
-
 function findingConfidenceTone(confidence) {
   if (confidence === "confirmed") return "success";
   if (confidence === "supported") return "info";
   return "warning";
-}
-
-function findingConfidenceLabel(confidence) {
-  if (confidence === "confirmed") return "已确认";
-  if (confidence === "supported") return "有支撑";
-  return "待核实";
-}
-
-function findingSourceLabel(sourceType) {
-  if (sourceType === "vulnerability") return "漏洞";
-  if (sourceType === "fact") return "事实";
-  return "提示";
 }
 
 function IntentModal({ fromIds, facts, onClose, onSubmit }) {
@@ -3731,6 +3716,7 @@ function TextActionModal({
 }
 
 function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
+  const { t } = useI18n();
   const view = route?.view || "overview";
   const severityViews = { critical: "严重漏洞", high: "高危漏洞", medium: "中危漏洞", low: "低危漏洞" };
   const statusViews = { confirmed: "已确认漏洞", ignored: "已忽略漏洞" };
@@ -3915,7 +3901,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
           .some((value) => String(value).toLowerCase().includes(term));
         if (!matched) return false;
       }
-      const day = String(item.discovered_at || "").slice(0, 10);
+      const day = offsetDateKey(item.discovered_at, 0);
       if (from && day && day < from) return false;
       if (to && day && day > to) return false;
       return true;
@@ -3946,13 +3932,13 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
       chips.push({ key: "project_id", label: proj ? proj.title : filters.project_id });
     }
     const sev = viewSeverity || filters.severity;
-    if (sev) chips.push({ key: "severity", label: SEVERITY_META[sev]?.label || sev });
+    if (sev) chips.push({ key: "severity", label: localizedSeverityLabel(t, sev) });
     const st = viewStatus || filters.status;
     if (st) chips.push({ key: "status", label: st === "confirmed" ? "已确认" : "已忽略" });
     if (filters.date_from) chips.push({ key: "date_from", label: `起 ${filters.date_from}` });
     if (filters.date_to) chips.push({ key: "date_to", label: `止 ${filters.date_to}` });
     return chips;
-  }, [filters, projects, viewSeverity, viewStatus]);
+  }, [filters, projects, t, viewSeverity, viewStatus]);
 
   const clearFilter = (key) => setFilters((prev) => ({ ...prev, [key]: "" }));
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.includes(id));
@@ -4108,9 +4094,9 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
                 onChange={(event) => setFilters({ ...filters, severity: event.target.value })}
               >
                 <option value="">严重程度</option>
-                {Object.entries(SEVERITY_META).map(([key, meta]) => (
+                {Object.keys(SEVERITY_META).map((key) => (
                   <option key={key} value={key}>
-                    {meta.label}
+                    {localizedSeverityLabel(t, key)}
                   </option>
                 ))}
               </select>
@@ -4467,19 +4453,16 @@ function summarizeSeverity(items) {
   );
 }
 
-function buildVulnerabilityTrend(items) {
-  // Build a fixed 7-day calendar window ending today (local time), so the
-  // chart always shows 近 7 天 even on days with no findings.
+function buildVulnerabilityTrend(items, now = new Date()) {
+  // Build a fixed seven-day window from Seoul calendar keys.
   const dayKeys = [];
   const byKey = new Map();
-  const now = new Date();
   for (let offset = 6; offset >= 0; offset -= 1) {
-    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset);
-    const key = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
+    const key = offsetDateKey(now, -offset);
     dayKeys.push(key);
     byKey.set(key, {
       date: key,
-      label: `${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`,
+      label: key.slice(5),
       total: 0,
       critical: 0,
       high: 0,
@@ -4488,7 +4471,7 @@ function buildVulnerabilityTrend(items) {
     });
   }
   items.forEach((item) => {
-    const key = String(item.discovered_at || "").slice(0, 10);
+    const key = offsetDateKey(item.discovered_at, 0);
     const entry = byKey.get(key);
     if (!entry) return;
     entry.total += 1;
@@ -4610,6 +4593,7 @@ function VulnerabilityTrend({ data }) {
 }
 
 function SeverityTopList({ items, onSelect }) {
+  const { t } = useI18n();
   return (
     <section className="vuln-analysis-card severity-top-card">
       <header>
@@ -4621,7 +4605,7 @@ function SeverityTopList({ items, onSelect }) {
           <p className="analysis-empty">暂无漏洞</p>
         ) : (
           items.map((item, index) => {
-            const meta = SEVERITY_META[item.severity] || SEVERITY_META.low;
+            const meta = severityMeta(t, item.severity);
             return (
               <button
                 key={`top-${item.id}`}
@@ -4703,7 +4687,8 @@ function VulnerabilityStatusDistribution({ data }) {
 }
 
 function VulnerabilityItem({ vuln, selected, active, onSelect, onOpen, onExport, onStatusChange }) {
-  const meta = SEVERITY_META[vuln.severity] || SEVERITY_META.low;
+  const { t } = useI18n();
+  const meta = severityMeta(t, vuln.severity);
   const ignored = vuln.status === "ignored";
   return (
     <article className={cn("vuln-table-item", ignored && "ignored", active && "active")}>
@@ -4713,7 +4698,7 @@ function VulnerabilityItem({ vuln, selected, active, onSelect, onOpen, onExport,
         tabIndex={0}
         onClick={onOpen}
         onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
+          if (shouldOpenVulnerabilityFromKey(event)) {
             event.preventDefault();
             onOpen();
           }
@@ -4779,7 +4764,8 @@ function VulnerabilityItem({ vuln, selected, active, onSelect, onOpen, onExport,
 }
 
 function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
-  const meta = SEVERITY_META[vuln.severity] || SEVERITY_META.low;
+  const { t } = useI18n();
+  const meta = severityMeta(t, vuln.severity);
   const ignored = vuln.status === "ignored";
   const [reportDraft, setReportDraft] = useState(null);
   const [reportLoading, setReportLoading] = useState(true);
@@ -5311,6 +5297,7 @@ function InfoBox({ label, value }) {
 }
 
 function WorkersPage({ runAction, setToast, confirmAction }) {
+  const { t, formatTimeOfDay } = useI18n();
   const [workers, setWorkers] = useState([]);
   const [config, setConfig] = useState(null);
   const [observability, setObservability] = useState(null);
@@ -5379,7 +5366,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
     return visibleWorkers.map((worker) => {
       const live = statusByName.get(worker.name) || worker;
       const statusKey = live.status || (worker.enabled === false ? "disabled" : "offline");
-      const statusMeta = STATUS_META[statusKey] || STATUS_META.offline;
+      const statusMeta = workerStatusMeta(t, statusKey);
       const taskTypes = worker.task_types?.length ? worker.task_types : [...TASK_TYPES];
       return {
         worker,
@@ -5404,7 +5391,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
           .toLowerCase(),
       };
     });
-  }, [configuredNames, statusByName, visibleWorkers]);
+  }, [configuredNames, statusByName, t, visibleWorkers]);
   const workerCounts = useMemo(() => {
     const counts = { total: workerCards.length, online: 0, idle: 0, running: 0, offline: 0, disabled: 0, tasks: 0 };
     for (const card of workerCards) {
@@ -5466,7 +5453,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
     setToast({
       type: result.ok ? "success" : "danger",
       message: result.ok
-        ? workerTestSuccessMessage(source, result.worker_name)
+        ? workerTestSuccessMessage(t, source, result.worker_name)
         : `${result.worker_name} 测试失败：${result.preview || result.stderr_preview}`,
     });
   };
@@ -5538,7 +5525,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
         type: failed.length ? "warning" : "success",
         message: failed.length
           ? `批量测试完成：${ok} 个正常，${failed.length} 个失败`
-          : batchWorkerTestSuccessMessage(testedWorkers, ok),
+          : batchWorkerTestSuccessMessage(t, testedWorkers, ok),
       });
     } finally {
       setBatchTesting(false);
@@ -5690,7 +5677,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                         <article key={`${item.worker_name}-${item.started_at}-${index}`}>
                           <strong>{item.worker_name}</strong>
                           <span>{item.project_name} · {item.task_type}</span>
-                          <small>{item.outcome} · {formatTime(item.started_at)}</small>
+                          <small>{outcomeLabel(t, item.outcome)} · {formatTime(item.started_at)}</small>
                         </article>
                       ))}
                     </div>
@@ -5730,7 +5717,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                   </button>
                 </label>
                 <span className="workers-last-updated">
-                  {lastUpdated ? `更新于 ${lastUpdated.toLocaleTimeString("zh-CN")}` : "待更新"}
+                  {lastUpdated ? formatTimeOfDay(lastUpdated) : "待更新"}
                 </span>
                 <div className="workers-view-toggle" role="tablist" aria-label="工作节点布局">
                   <button
@@ -5856,7 +5843,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                                 <strong>{row.task_type}</strong>
                                 <span>{row.description}</span>
                                 <small>
-                                  {row.project_name} · {formatTime(row.started_at)} · {row.outcome}
+                                  {row.project_name} · {formatTime(row.started_at)} · {outcomeLabel(t, row.outcome)}
                                 </small>
                               </article>
                             ))
@@ -6565,6 +6552,7 @@ function PasswordModal({ onClose, runAction }) {
 }
 
 function SettingsModal({ onClose, runAction }) {
+  const { locale, setLocale, t } = useI18n();
   const [settings, setSettings] = useState(null);
   const [health, setHealth] = useState(null);
   const [healthLoading, setHealthLoading] = useState(true);
@@ -6633,7 +6621,7 @@ function SettingsModal({ onClose, runAction }) {
   };
 
   const healthTone = (status) => (status === "error" ? "danger" : status === "warning" ? "high" : "success");
-  const healthLabel = (status) => (status === "error" ? "异常" : status === "warning" ? "告警" : "正常");
+  const healthLabel = (status) => localizedHealthLabel(t, status);
 
   return (
     <Modal
@@ -6646,6 +6634,25 @@ function SettingsModal({ onClose, runAction }) {
         <EmptyState icon={Loader2} title="正在读取设置" />
       ) : (
         <form className="stack-form modal-body settings-shell" onSubmit={submit}>
+          <section className="settings-section">
+            <div className="settings-section-head">
+              <div>
+                <h3>{t("settings.languageTitle")}</h3>
+                <p>{t("settings.languageHelp")}</p>
+              </div>
+              <label>
+                <span>{t("locale.label")}</span>
+                <select value={locale} onChange={(event) => setLocale(event.target.value)}>
+                  {SUPPORTED_LOCALES.map((value) => (
+                    <option key={value} value={value}>
+                      {t(value === "ko-KR" ? "locale.koreanName" : "locale.englishName")}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          </section>
+
           <section className="settings-section">
             <div className="settings-section-head">
               <div>

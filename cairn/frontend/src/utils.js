@@ -1,21 +1,78 @@
-export const SEVERITY_META = {
-  critical: { label: "严重", tone: "critical" },
-  high: { label: "高危", tone: "high" },
-  medium: { label: "中危", tone: "medium" },
-  low: { label: "低危", tone: "low" },
-};
+import { formatDateKey, formatDateTime, formatRelative, offsetDateKey } from "./i18n/core.js";
 
-export const STATUS_META = {
-  active: { label: "运行中", tone: "success" },
-  stopped: { label: "已停止", tone: "warning" },
-  completed: { label: "已完成", tone: "muted" },
-  idle: { label: "空闲", tone: "info" },
-  busy: { label: "忙碌", tone: "success" },
-  offline: { label: "离线", tone: "danger" },
-  disabled: { label: "已关闭", tone: "muted" },
-};
+export { formatDateKey, offsetDateKey };
 
-export const TASK_TYPES = ["decide", "execute"];
+export const SEVERITY_META = Object.freeze({
+  critical: { tone: "critical" },
+  high: { tone: "high" },
+  medium: { tone: "medium" },
+  low: { tone: "low" },
+});
+
+export const STATUS_META = Object.freeze({
+  active: { tone: "success" },
+  stopped: { tone: "warning" },
+  completed: { tone: "muted" },
+  idle: { tone: "info" },
+  busy: { tone: "success" },
+  offline: { tone: "danger" },
+  disabled: { tone: "muted" },
+});
+
+export const TASK_TYPES = Object.freeze(["decide", "execute"]);
+
+const LABEL_KEYS = Object.freeze({
+  severity: { critical: "severity.critical", high: "severity.high", medium: "severity.medium", low: "severity.low" },
+  project: { active: "projectStatus.active", stopped: "projectStatus.stopped", completed: "projectStatus.completed" },
+  goal: { achieved: "goalStatus.achieved", in_progress: "goalStatus.in_progress", blocked: "goalStatus.blocked", completed: "goalStatus.completed", active: "goalStatus.active" },
+  step: { pending: "stepStatus.pending", in_progress: "stepStatus.in_progress", completed: "stepStatus.completed", abandoned: "stepStatus.abandoned", concluded: "stepStatus.concluded", unclaimed: "stepStatus.unclaimed" },
+  worker: { idle: "workerStatus.idle", busy: "workerStatus.busy", offline: "workerStatus.offline", disabled: "workerStatus.disabled" },
+  confidence: { confirmed: "confidence.confirmed", supported: "confidence.supported", unverified: "confidence.unverified" },
+  source: { vulnerability: "source.vulnerability", fact: "source.fact", hint: "source.hint" },
+  health: { error: "health.error", warning: "health.warning", normal: "health.normal" },
+  outcome: { success: "outcome.success", failed: "outcome.failed", rejected: "outcome.rejected", released: "outcome.released" },
+  notification: { info: "notification.info", success: "notification.success", warning: "notification.warning", danger: "notification.danger" },
+});
+
+const warnedUnknownLabels = new Set();
+
+function runtimeLabel(t, family, value, {
+  development = Boolean(import.meta.env?.DEV),
+  warn = console.warn,
+} = {}) {
+  if (!value) return "-";
+  const key = LABEL_KEYS[family]?.[value];
+  if (key) return t(key);
+  const warningKey = `${family}:${value}`;
+  if (development && !warnedUnknownLabels.has(warningKey)) {
+    warnedUnknownLabels.add(warningKey);
+    warn("[i18n] unknown enum:", family, value);
+  }
+  return String(value);
+}
+
+export const severityLabel = (t, value, options) => runtimeLabel(t, "severity", value, options);
+export const projectStatusLabel = (t, value, options) => runtimeLabel(t, "project", value, options);
+export const goalStatusLabel = (t, value, options) => runtimeLabel(t, "goal", value, options);
+export const stepStatusLabel = (t, value, options) => runtimeLabel(t, "step", value, options);
+export const workerStatusLabel = (t, value, options) => runtimeLabel(t, "worker", value, options);
+export const confidenceLabel = (t, value, options) => runtimeLabel(t, "confidence", value, options);
+export const sourceLabel = (t, value, options) => runtimeLabel(t, "source", value, options);
+export const healthLabel = (t, value, options) => runtimeLabel(t, "health", value, options);
+export const outcomeLabel = (t, value, options) => runtimeLabel(t, "outcome", value, options);
+export const notificationLevelLabel = (t, value, options) => runtimeLabel(t, "notification", value, options);
+
+export function severityMeta(t, value) {
+  return { ...(SEVERITY_META[value] || { tone: "muted" }), label: severityLabel(t, value) };
+}
+
+export function projectStatusMeta(t, value) {
+  return { ...(STATUS_META[value] || { tone: "muted" }), label: projectStatusLabel(t, value) };
+}
+
+export function workerStatusMeta(t, value) {
+  return { ...(STATUS_META[value] || { tone: "muted" }), label: workerStatusLabel(t, value) };
+}
 
 export function cn(...parts) {
   return parts.filter(Boolean).join(" ");
@@ -26,25 +83,30 @@ export function clampText(value, length = 120) {
   return text.length > length ? `${text.slice(0, length)}...` : text;
 }
 
-export function formatTime(value) {
-  if (!value) return "-";
-  const normalized = String(value).endsWith("Z") ? value : `${value}`;
-  const date = new Date(normalized);
-  if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat("zh-CN", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date);
+export const formatTime = formatDateTime;
+export const relativeHeartbeat = formatRelative;
+
+export function groupNotificationsByDate(items) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = formatDateKey(item.created_at);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  return [...groups.entries()];
 }
 
-export function relativeHeartbeat(seconds) {
-  if (seconds === null || seconds === undefined) return "-";
-  if (seconds < 60) return `${Math.round(seconds)} 秒前`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)} 分钟前`;
-  return `${Math.round(seconds / 3600)} 小时前`;
+export function shouldOpenVulnerabilityFromKey(event) {
+  if (event.key === " ") return true;
+  return event.key === "Enter" && !event.isComposing && !event.nativeEvent?.isComposing;
+}
+
+export function commonAriaLabels(t) {
+  return Object.freeze({
+    closeModal: t("common.closeModal"),
+    closeToast: t("common.closeToast"),
+    clearSearch: t("common.clearSearch"),
+  });
 }
 
 export function parseHash() {

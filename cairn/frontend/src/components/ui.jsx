@@ -1,16 +1,18 @@
 import { AlertCircle, AlertTriangle, Sparkles, X } from "lucide-react";
 
+import { useI18n } from "../i18n/index.jsx";
 import { cn } from "../utils";
 
 export function ConfirmModal({
-  title = "确认操作",
+  title,
   message,
   tone = "default",
-  confirmLabel = "确认",
-  cancelLabel = "取消",
+  confirmLabel,
+  cancelLabel,
   onConfirm,
   onCancel,
 }) {
+  const { t } = useI18n();
   return (
     <div className="modal-backdrop" role="presentation">
       <section className="modal-card confirm-card" role="dialog" aria-modal="true">
@@ -19,13 +21,13 @@ export function ConfirmModal({
             {tone === "danger" ? <AlertTriangle size={22} /> : <AlertCircle size={22} />}
           </span>
           <div className="confirm-text">
-            <h2>{title}</h2>
+            <h2>{title || t("common.confirmOperation")}</h2>
             {message && <p>{message}</p>}
           </div>
         </div>
         <div className="modal-footer">
           <button className="ghost-button" type="button" onClick={onCancel}>
-            {cancelLabel}
+            {cancelLabel || t("common.cancel")}
           </button>
           <button
             className={cn("primary-button compact", tone === "danger" && "danger")}
@@ -33,7 +35,7 @@ export function ConfirmModal({
             onClick={onConfirm}
             autoFocus
           >
-            {confirmLabel}
+            {confirmLabel || t("common.confirm")}
           </button>
         </div>
       </section>
@@ -61,10 +63,11 @@ export function PageHeader({ icon: Icon, title, subtitle, actions, compact = fal
 }
 
 export function Toast({ toast, onClose }) {
+  const { t } = useI18n();
   return (
     <div className={cn("toast", toast.type || "info")}>
       <span>{toast.message}</span>
-      <button type="button" onClick={onClose}>
+      <button type="button" onClick={onClose} aria-label={t("common.closeToast")}>
         <X size={16} />
       </button>
     </div>
@@ -72,6 +75,7 @@ export function Toast({ toast, onClose }) {
 }
 
 export function Modal({ title, subtitle, children, onClose, wide = false }) {
+  const { t } = useI18n();
   return (
     <div className="modal-backdrop" role="presentation">
       <section className={cn("modal-card", wide && "wide")} role="dialog" aria-modal="true">
@@ -80,7 +84,7 @@ export function Modal({ title, subtitle, children, onClose, wide = false }) {
             <h2>{title}</h2>
             {subtitle && <p>{subtitle}</p>}
           </div>
-          <button className="icon-button" type="button" onClick={onClose}>
+          <button className="icon-button" type="button" onClick={onClose} aria-label={t("common.closeModal")}>
             <X size={18} />
           </button>
         </header>

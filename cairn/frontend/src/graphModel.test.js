@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildFactGraph, fitFactGraph } from "./graphModel.js";
+import { createTranslator } from "./i18n/core.js";
 
 const fixture = () => ({
   facts: [{ id: "origin", description: "起点" }, { id: "f001", description: "s001 初始信息收集完成：目标与应用版本已经确认" }],
@@ -33,12 +34,21 @@ test("open steps remain selectable compact placeholders, not overflowing text bo
   }
 });
 
-test("Chinese labels use explicit short lines and keep goal completion status", () => {
+test("CJK labels use explicit short lines and keep goal completion status", () => {
   const elements = buildFactGraph(fixture());
   const fact = elements.find(el => el.data.id === "f001");
   assert.ok(fact.data.label.includes("\n"));
   assert.ok(fact.data.label.split("\n").every(line => Array.from(line).length <= 20));
   assert.equal(elements.find(el => el.data.id === "g001").data.status, "completed");
+});
+
+test("graph labels use the injected runtime translator", () => {
+  const ko = buildFactGraph(fixture(), createTranslator("ko-KR"));
+  const en = buildFactGraph(fixture(), createTranslator("en"));
+  assert.equal(ko.find(el => el.data.id === "origin").data.label, "시작점");
+  assert.equal(en.find(el => el.data.id === "origin").data.label, "Origin");
+  assert.equal(ko.find(el => el.data.id === "goal-origin:g001").data.label, "목표");
+  assert.equal(en.find(el => el.data.id === "goal-origin:g001").data.label, "Goal");
 });
 
 test("the projection never mutates facts, steps, goals or findings", () => {
