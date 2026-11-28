@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -77,8 +77,8 @@ function successFor(record) {
 function fakeSdk(sessionFactory, hooks = {}) {
   let options;
   const sdk = {
-    ModelRuntime: { async create() {
-      hooks.created?.();
+    ModelRuntime: { async create(value) {
+      hooks.created?.(value);
       return {
         async setRuntimeApiKey() { hooks.keySet?.(); },
         getModel(provider, id) { return { provider, id }; },
@@ -120,6 +120,19 @@ function waitForExit(child, timeoutMs = 10_000) {
     }),
     new Promise((_, reject) => setTimeout(() => reject(new Error("child did not exit")), timeoutMs).unref()),
   ]);
+}
+
+async function offlineAnthropicModel() {
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const privateDir = await mkdtemp(join(tmpdir(), "rabbit-pi-model-"));
+  try {
+    const runtime = await sdk.ModelRuntime.create({
+      authPath: join(privateDir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false,
+    });
+    return runtime.getModels("anthropic")[0];
+  } finally {
+    await rm(privateDir, { recursive: true, force: true });
+  }
 }
 
 test("decoder is byte/LF framed, line-at-a-time, and rejects duplicate members", () => {
@@ -614,10 +627,17 @@ test("ProtocolWriter bounds frames, global queue, backpressure, and closed outpu
   await assert.rejects(closedWriter.send({ ok: true }), (error) => ["output_closed", "output_error"].includes(error.code));
 
   const input = new PassThrough();
-  const adapterOutput = new PassThrough();
-  const completion = runAdapter({ input, output: adapterOutput, writerOptions: { maxFrameBytes: 10 } });
+  let adapterWrites = 0;
+  const adapterOutput = new Writable({
+    write(_chunk, _encoding, callback) { adapterWrites += 1; callback(); },
+    destroy(_error, callback) { callback(new Error("synchronous destroy failure")); },
+  });
+  const completion = runAdapter({ input, output: adapterOutput, writerOptions: { maxFrameBytes: 10 }, drainGraceMs: 20 });
   await assert.rejects(completion, (error) => error.code === "output_frame_too_large");
+  assert.equal(adapterWrites, 0);
   assert.equal(input.listenerCount("data"), 0);
+  assert.equal(adapterOutput.listenerCount("error"), 0);
+  assert.equal(adapterOutput.listenerCount("close"), 0);
 });
 
 test("cancel interrupts a blocked legal tool send, bounds drain, and starts no post-stop events", async () => {
@@ -692,6 +712,46 @@ test("asynchronous destroy errors stay handled until output close", async () => 
   assert.equal(output.destroyed, true);
   assert.equal(output.listenerCount("error"), 0);
   assert.equal(output.listenerCount("close"), 0);
+});
+
+test("output failure waits for responsive abort and session cleanup within teardown grace", async () => {
+  const input = new PassThrough();
+  let abortDone = false;
+  let sessionCleanupDone = false;
+  let sessionDir;
+  let releasePrompt;
+  const output = new Writable({
+    write(chunk, _encoding, callback) {
+      const record = JSON.parse(chunk.toString("utf8"));
+      if (record.type === "event" && record.event === "agent_end") callback(new Error("output failed"));
+      else callback();
+    },
+  });
+  let subscriber;
+  const sdk = fakeSdk(() => ({
+    subscribe(callback) { subscriber = callback; return () => {}; },
+    async prompt() {
+      subscriber({ type: "agent_end", willRetry: false });
+      await new Promise((resolve) => { releasePrompt = resolve; });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    },
+    async abort() {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      abortDone = true;
+      releasePrompt();
+    },
+    dispose() { sessionCleanupDone = true; },
+  }), { created: ({ authPath }) => { sessionDir = dirname(authPath); } });
+  const startedAt = Date.now();
+  const completion = runAdapter({
+    input, output, env: { PI_API_KEY: "secret" }, sdkLoader: async () => sdk, drainGraceMs: 100,
+  });
+  input.write(`${JSON.stringify(fixture)}\n`);
+  await assert.rejects(completion, (error) => error.code === "output_error");
+  assert.equal(abortDone, true);
+  assert.equal(sessionCleanupDone, true);
+  await assert.rejects(stat(sessionDir), (error) => error.code === "ENOENT");
+  assert.ok(Date.now() - startedAt >= 40);
 });
 
 test("terminal write failure rejects an otherwise successful adapter completion", async () => {
@@ -790,64 +850,72 @@ test("production executable exits with parent stdin open on malformed input", as
   assert.equal(Buffer.concat(stderr).length, 0);
 });
 
-test("successful subprocess exits with parent stdin open after flushing terminal output", async () => {
-  const child = spawn(process.execPath, [fileURLToPath(new URL("../test-support/success-child.mjs", import.meta.url))], {
-    cwd: new URL("..", import.meta.url), stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PI_API_KEY: "secret" },
+test("production executable completes an offline provider/tool flow with parent stdin open", async () => {
+  const model = await offlineAnthropicModel();
+  const preload = fileURLToPath(new URL("../offline-provider-preload.mjs", import.meta.url));
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../adapter.mjs", import.meta.url))], {
+    cwd: new URL("..", import.meta.url), stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, PI_API_KEY: "secret", NODE_OPTIONS: `--import=${preload}`, TEST_OFFLINE_PROVIDER_MODE: "success" },
   });
-  const stdout = [];
+  const records = collectJsonl(child.stdout);
   const stderr = [];
-  child.stdout.on("data", (chunk) => stdout.push(chunk));
   child.stderr.on("data", (chunk) => stderr.push(chunk));
-  child.stdin.write(`${JSON.stringify(fixture)}\n`);
+  child.stdout.on("data", () => {
+    const call = records.find((record) => record.type === "tool_call");
+    if (call && !records.resultSent) {
+      records.resultSent = true;
+      child.stdin.write(`${JSON.stringify(successFor(call))}\n`);
+    }
+  });
+  child.stdin.write(`${JSON.stringify({ ...fixture, model: model.id, budget_ms: 5_000 })}\n`);
   const exited = await waitForExit(child);
   assert.equal(exited.code, 0);
-  const records = Buffer.concat(stdout).toString().trim().split("\n").map(JSON.parse);
   assert.deepEqual(records.filter((record) => record.type === "event" && [
-    "provider_turn", "agent_end", "agent_settled",
-  ].includes(record.event)).map((record) => record.event), ["provider_turn", "agent_end", "agent_settled"]);
-  assert.deepEqual(records.find((record) => record.event === "provider_turn").usage,
-    { input: 4, output: 2, totalTokens: 6 });
-  assert.deepEqual(records.at(-1), { v: 1, type: "terminal", outcome: "session_ended", exit_code: 0 });
+    "provider_turn", "tool_execution_start", "tool_execution_end", "agent_end", "agent_settled",
+  ].includes(record.event)).map((record) => record.event), [
+    "provider_turn", "tool_execution_start", "tool_execution_end", "agent_end", "agent_settled",
+  ]);
+  const providerTurn = records.find((record) => record.event === "provider_turn");
+  assert.equal(providerTurn.usage.input, 4);
+  assert.equal(providerTurn.usage.output, 2);
+  assert.equal(providerTurn.usage.totalTokens, 6);
+  assert.ok(records.indexOf(providerTurn) < records.length - 1);
+  assert.deepEqual(records.at(-1), { v: 1, type: "terminal", outcome: "domain_finished", exit_code: 0 });
   assert.equal(Buffer.concat(stderr).length, 0);
 });
 
-test("executable exits nonzero when its terminal write fails", async () => {
-  const child = spawn(process.execPath, [fileURLToPath(new URL("../test-support/success-child.mjs", import.meta.url))], {
-    cwd: new URL("..", import.meta.url), stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PI_API_KEY: "secret" },
+test("production executable exits nonzero on a deterministic terminal EPIPE", async () => {
+  const model = await offlineAnthropicModel();
+  const preload = fileURLToPath(new URL("../offline-provider-preload.mjs", import.meta.url));
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../adapter.mjs", import.meta.url))], {
+    cwd: new URL("..", import.meta.url), stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      ...process.env, PI_API_KEY: "secret", NODE_OPTIONS: `--import=${preload}`,
+      TEST_OFFLINE_PROVIDER_MODE: "success", TEST_TERMINAL_WRITE_FAILURE: "1",
+    },
   });
+  const records = collectJsonl(child.stdout);
   const stderr = [];
-  let buffer = Buffer.alloc(0);
-  let outputClosed = false;
   child.stderr.on("data", (chunk) => stderr.push(chunk));
-  child.stdout.on("data", (chunk) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    for (;;) {
-      const lf = buffer.indexOf(0x0a);
-      if (lf < 0) break;
-      const record = JSON.parse(buffer.subarray(0, lf).toString("utf8"));
-      buffer = buffer.subarray(lf + 1);
-      if (!outputClosed && record.type === "event" && record.event === "agent_settled") {
-        outputClosed = true;
-        child.stdout.destroy();
-      }
+  child.stdout.on("data", () => {
+    const call = records.find((record) => record.type === "tool_call");
+    if (call && !records.resultSent) {
+      records.resultSent = true;
+      child.stdin.write(`${JSON.stringify(successFor(call))}\n`);
     }
   });
-  child.stdin.write(`${JSON.stringify(fixture)}\n`);
+  child.stdin.write(`${JSON.stringify({ ...fixture, model: model.id, budget_ms: 5_000 })}\n`);
   const exited = await waitForExit(child);
-  assert.equal(outputClosed, true);
   assert.equal(exited.code, 1);
   assert.equal(exited.signal, null);
+  assert.ok(records.some((record) => record.type === "hello"));
+  assert.ok(records.some((record) => record.event === "agent_settled"));
+  assert.equal(records.some((record) => record.type === "terminal"), false);
   assert.equal(Buffer.concat(stderr).length, 0);
 });
 
 test("production real SDK offline provider keeps stdout JSONL and leaks no console/provider sentinel", async () => {
-  const sdk = await import("@earendil-works/pi-coding-agent");
-  const privateDir = await mkdtemp(join(tmpdir(), "rabbit-pi-model-"));
-  let model;
-  try {
-    const runtime = await sdk.ModelRuntime.create({ authPath: join(privateDir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
-    model = runtime.getModels("anthropic")[0];
-  } finally { await rm(privateDir, { recursive: true, force: true }); }
+  const model = await offlineAnthropicModel();
   const sentinel = "SDK_CONSOLE_SENTINEL_PROVIDER_SECRET";
   const preload = fileURLToPath(new URL("../offline-provider-preload.mjs", import.meta.url));
   const child = spawn(process.execPath, [fileURLToPath(new URL("../adapter.mjs", import.meta.url))], {

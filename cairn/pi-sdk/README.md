@@ -12,7 +12,7 @@ npm test
 rm -rf node_modules
 ```
 
-The suite currently contains 30 Node tests, including production subprocess and real Pi-loop scripted-provider coverage. `adapter.mjs` accepts no argv values. It reads bounded UTF-8 JSONL on stdin and writes protocol JSONL only on stdout.
+The suite currently contains 31 Node tests, including production subprocess and real Pi-loop scripted-provider coverage. `adapter.mjs` accepts no argv values. It reads bounded UTF-8 JSONL on stdin and writes protocol JSONL only on stdout.
 
 A future Python launcher must construct the allowlisted child environment before spawning Node; in-process scrubbing is defense in depth and cannot undo bootstrap behavior such as `NODE_OPTIONS`. Before sending `start`, the launcher must verify the exact `hello` protocol version, Pi package/version, and registry digest expected by its own build. It must reject any mismatch rather than negotiate or continue.
 

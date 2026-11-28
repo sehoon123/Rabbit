@@ -647,8 +647,12 @@ export class ProtocolWriter {
     this.queuedBytes = 0;
     this.failure = null;
     this.tail = Promise.resolve();
+    this.closeObserved = false;
     this.onError = () => this.fail(new ProtocolError("output_error"));
-    this.onClose = () => this.fail(new ProtocolError("output_closed"));
+    this.onClose = () => {
+      this.closeObserved = true;
+      this.fail(new ProtocolError("output_closed"));
+    };
     output.on?.("error", this.onError);
     output.on?.("close", this.onClose);
   }
@@ -751,7 +755,7 @@ export class ProtocolWriter {
         this.output.off?.("close", finish);
         resolve();
       };
-      if (canObserveClose) this.output.once("close", finish);
+      if (canObserveClose && !this.closeObserved) this.output.once("close", finish);
       try {
         if (typeof this.output.destroy === "function") this.output.destroy();
         else this.output.end?.();
@@ -760,7 +764,7 @@ export class ProtocolWriter {
         finish();
         return;
       }
-      if (!canObserveClose || this.output.closed) finish();
+      if (!canObserveClose || this.closeObserved) finish();
       else timer = setTimeout(finish, graceMs);
     });
   }
@@ -823,8 +827,8 @@ export function runAdapter({
     try {
       const teardownDeadline = Date.now() + drainGraceMs;
       try {
-        await beforeDrainDeadline(Promise.all([
-          Promise.allSettled([sessionPromise, abortPromise].filter(Boolean)),
+        await beforeDrainDeadline(Promise.allSettled([
+          ...[sessionPromise, abortPromise].filter(Boolean),
           writer.flush(),
         ]), teardownDeadline, "teardown_timeout");
       } catch (error) {
