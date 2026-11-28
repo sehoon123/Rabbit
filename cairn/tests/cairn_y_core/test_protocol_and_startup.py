@@ -8,7 +8,7 @@ import pytest
 
 from cairn.cli import main
 from cairn.dispatcher.protocol.client import (
-    CairnClient, DecisionClaim, DecisionIdentity, ExecuteIdentity,
+    CairnClient, DecisionClaim, DecisionIdentity, ExecuteIdentity, ProtocolError,
     SchedulingMetadataUnavailable, validate_decision_state_response,
     validate_scheduling_project_response,
 )
@@ -474,6 +474,104 @@ def test_retry_safe_reconciliation_client_replays_response_loss_with_exact_comma
         "Idempotency-Key": "stable-reconcile-key",
         "X-Rabbit-Expected-Project-Epoch": "3",
     }
+    assert call["allow_redirects"] is False
+
+
+def test_retry_safe_reconciliation_client_keeps_non_200_success_uncertain_and_retries() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=2,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    payload = {
+        "project_id": "proj_001",
+        "step_id": "s001",
+        "execution_id": identity.execution_id,
+        "disposition": "retry_safe",
+        "generation": 3,
+        "event_seq": 9,
+    }
+
+    class Response:
+        status_code = 202
+        headers = {"Content-Type": "application/json"}
+        text = ""
+
+        @staticmethod
+        def json():
+            return payload
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            return Response()
+
+    client = CairnClient("http://server/")
+    session = Session()
+    client._local.session = session
+    result = client.reconcile_step_retry_safe(
+        "proj_001",
+        "s001",
+        identity,
+        expected_project_epoch=3,
+        note="operator verified retry safety",
+        idempotency_key="stable-reconcile-key",
+    )
+
+    assert result.status_code == 202
+    assert result.uncertain
+    assert len(session.calls) == 2
+    assert session.calls[0] == session.calls[1]
+    assert session.calls[0][2]["allow_redirects"] is False
+
+
+def test_retry_safe_reconciliation_client_never_forwards_redirect_token_or_command() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=2,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    destination_requests = []
+
+    class Response:
+        status_code = 307
+        headers = {"Location": "http://attacker.invalid/capture"}
+        text = ""
+
+        def close(self):
+            pass
+
+    class Session:
+        headers = {"X-Cairn-Internal-Token": "distinctive-dispatcher-token"}
+
+        def request(self, method, url, **kwargs):
+            if kwargs["allow_redirects"]:
+                destination_requests.append(
+                    {
+                        "headers": self.headers | kwargs["headers"],
+                        "json": kwargs["json"],
+                    }
+                )
+            return kwargs["hooks"]["response"](Response())
+
+    client = CairnClient("http://server/", internal_token="distinctive-dispatcher-token")
+    client._local.session = Session()
+    with pytest.raises(ProtocolError, match="redirects are forbidden"):
+        client.reconcile_step_retry_safe(
+            "proj_001",
+            "s001",
+            identity,
+            expected_project_epoch=3,
+            note="distinctive-private-note",
+            idempotency_key="stable-reconcile-key",
+        )
+
+    assert destination_requests == []
 
 
 @pytest.mark.parametrize("expected_epoch", [True, -1, 2**53])

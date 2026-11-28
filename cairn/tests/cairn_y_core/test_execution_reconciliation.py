@@ -564,3 +564,257 @@ def test_endpoint_rejects_coercion_extra_fields_and_non_dispatcher_actors(
                 json={"disposition": "retry_safe", "note": "verified"},
             )
         assert response.status_code == 403
+
+
+def test_reconciliation_boundary_is_bounded_duplicate_strict_and_secret_free(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "strict-wire-boundary")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    assert _cleanup(client, project_id, claim).status_code == 200
+    path = f"/projects/{project_id}/steps/{step_id}/reconcile"
+    headers = _reconcile_headers(claim, "strict-wire")
+    secret = "DISTINCTIVE-RECONCILIATION-SECRET-93f87"
+
+    invalid_requests = [
+        client.post(
+            path,
+            headers=headers,
+            content=(
+                '{"disposition":"retry_safe","note":"verified",'
+                f'"note":"{secret}"}}'
+            ),
+        ),
+        client.post(
+            path,
+            headers=headers | {"Idempotency-Key": "secret-body"},
+            json={"disposition": "retry_safe", "note": "verified", secret: secret},
+        ),
+        client.post(
+            path,
+            headers=headers | {
+                "Idempotency-Key": "secret-header",
+                "X-Rabbit-Project-Epoch": secret,
+            },
+            json={"disposition": "retry_safe", "note": "verified"},
+        ),
+        client.post(
+            path,
+            headers=headers | {"Idempotency-Key": "oversize"},
+            content=(
+                b'{"disposition":"retry_safe","note":"'
+                + secret.encode()
+                + b'x' * (64 * 1024)
+                + b'"}'
+            ),
+        ),
+    ]
+    assert [response.status_code for response in invalid_requests] == [422, 422, 422, 413]
+    assert all(secret not in response.text for response in invalid_requests)
+    assert all("input" not in response.text for response in invalid_requests)
+
+    duplicate_headers = list(headers.items()) + [
+        ("X-Rabbit-Generation", headers["X-Rabbit-Generation"])
+    ]
+    duplicate = client.post(
+        path,
+        headers=duplicate_headers,
+        json={"disposition": "retry_safe", "note": "verified"},
+    )
+    assert duplicate.status_code == 422
+    assert duplicate.json() == {"detail": "Step reconciliation request is invalid"}
+
+    noncanonical = [
+        {"X-Rabbit-Execution-Id": "{" + headers["X-Rabbit-Execution-Id"] + "}"},
+        {"X-Rabbit-Project-Epoch": "01"},
+        {"X-Rabbit-Generation": "+1"},
+        {"X-Rabbit-Expected-Project-Epoch": "1.0"},
+    ]
+    for index, replacement in enumerate(noncanonical):
+        response = client.post(
+            path,
+            headers=headers | {"Idempotency-Key": f"noncanonical-{index}"} | replacement,
+            json={"disposition": "retry_safe", "note": "verified"},
+        )
+        assert response.status_code == 422
+        assert response.json() == {"detail": "Step reconciliation request is invalid"}
+
+    escaped_note = "\\ud83d\\ude00" * 4096
+    accepted = client.post(
+        path,
+        headers=headers | {"Idempotency-Key": "maximum-escaped-note"},
+        content=(
+            '{"disposition":"retry_safe","note":"' + escaped_note + '"}'
+        ).encode(),
+    )
+    assert accepted.status_code == 200, accepted.text
+
+
+def test_reconciliation_authenticates_exact_actor_before_reading_secret_body(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "auth-before-body")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    secret = "DISTINCTIVE-UNAUTHORIZED-BODY-SECRET-51d2"
+
+    def session_actor(request: Request) -> None:
+        request.state.auth_kind = "session"
+        request.state.actor_id = "user:test"
+
+    isolated = FastAPI()
+    isolated.include_router(steps.router, dependencies=[Depends(session_actor)])
+    with TestClient(isolated) as actor_client:
+        response = actor_client.post(
+            f"/projects/{project_id}/steps/{step_id}/reconcile",
+            headers=_reconcile_headers(claim, "unauthorized-secret"),
+            content=(secret.encode() + b"x" * (64 * 1024)),
+        )
+
+    assert response.status_code == 403
+    assert secret not in response.text
+
+
+@pytest.mark.parametrize(
+    "column", ["knowledge_revision", "planning_revision", "event_seq"]
+)
+def test_fresh_reconciliation_rejects_fractional_project_counters(
+    client: TestClient, column: str
+) -> None:
+    project_id = _project(client, f"fractional-{column}")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    assert _cleanup(client, project_id, claim).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            f"UPDATE projects SET {column} = {column} + 0.5 WHERE id = ?",
+            (project_id,),
+        )
+
+    response = _reconcile(client, project_id, step_id, claim)
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Step reconciliation conflict"}
+    with db.get_conn() as conn:
+        step = conn.execute(
+            "SELECT generation, reconciliation_required FROM steps "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert tuple(step) == (2, 1)
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "event_duplicate",
+        "event_malformed",
+        "receipt_body_oversized_integer",
+        "receipt_body_recursive",
+        "receipt_meta_duplicate",
+        "receipt_meta_wrong_type",
+    ],
+)
+def test_reconciliation_replay_rejects_corrupt_json_without_fresh_write(
+    client: TestClient, corruption: str
+) -> None:
+    project_id = _project(client, f"corrupt-replay-{corruption}")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    assert _cleanup(client, project_id, claim).status_code == 200
+    first = _reconcile(client, project_id, step_id, claim)
+    assert first.status_code == 200
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+
+    with db.get_conn() as conn:
+        if corruption.startswith("event_"):
+            row = conn.execute(
+                "SELECT payload_json FROM events WHERE project_id = ? AND type = 'step.reconciled'",
+                (project_id,),
+            ).fetchone()
+            if corruption == "event_duplicate":
+                corrupt = '{"disposition":"other",' + row["payload_json"][1:]
+            else:
+                corrupt = row["payload_json"][:-1]
+            conn.execute(
+                "UPDATE events SET payload_json = ? "
+                "WHERE project_id = ? AND type = 'step.reconciled'",
+                (corrupt, project_id),
+            )
+        else:
+            receipt = conn.execute(
+                "SELECT response_body_json, response_meta_json FROM receipts "
+                "WHERE execution_id = ? AND submission_key = 'reconcile'",
+                (execution_id,),
+            ).fetchone()
+            if corruption == "receipt_body_oversized_integer":
+                body = json.loads(receipt["response_body_json"])
+                body["event_seq"] = 0
+                corrupt = json.dumps(body).replace('"event_seq": 0', '"event_seq": ' + "9" * 5000)
+                column = "response_body_json"
+            elif corruption == "receipt_body_recursive":
+                corrupt = receipt["response_body_json"][:-1] + ',"extra":' + "[" * 10000 + "0" + "]" * 10000 + "}"
+                column = "response_body_json"
+            elif corruption == "receipt_meta_duplicate":
+                corrupt = '{"event_seq":0,' + receipt["response_meta_json"][1:]
+                column = "response_meta_json"
+            else:
+                corrupt = "[]"
+                column = "response_meta_json"
+            conn.execute(
+                f"UPDATE receipts SET {column} = ? "
+                "WHERE execution_id = ? AND submission_key = 'reconcile'",
+                (corrupt, execution_id),
+            )
+        before = (
+            tuple(
+                conn.execute(
+                    "SELECT knowledge_revision, planning_revision, event_seq FROM projects "
+                    "WHERE id = ?",
+                    (project_id,),
+                ).fetchone()
+            ),
+            tuple(
+                conn.execute(
+                    "SELECT generation, reconciliation_required FROM steps "
+                    "WHERE project_id = ? AND id = ?",
+                    (project_id, step_id),
+                ).fetchone()
+            ),
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,)
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM receipts WHERE project_id = ?", (project_id,)
+            ).fetchone()[0],
+        )
+
+    replay = _reconcile(client, project_id, step_id, claim)
+
+    assert replay.status_code == 409
+    assert replay.json() == {"detail": "Step reconciliation conflict"}
+    with db.get_conn() as conn:
+        after = (
+            tuple(
+                conn.execute(
+                    "SELECT knowledge_revision, planning_revision, event_seq FROM projects "
+                    "WHERE id = ?",
+                    (project_id,),
+                ).fetchone()
+            ),
+            tuple(
+                conn.execute(
+                    "SELECT generation, reconciliation_required FROM steps "
+                    "WHERE project_id = ? AND id = ?",
+                    (project_id, step_id),
+                ).fetchone()
+            ),
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,)
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM receipts WHERE project_id = ?", (project_id,)
+            ).fetchone()[0],
+        )
+    assert after == before

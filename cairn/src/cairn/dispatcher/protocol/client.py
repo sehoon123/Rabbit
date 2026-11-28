@@ -1322,7 +1322,11 @@ class CairnClient:
         body = request.model_dump(mode="json")
 
         def send() -> ApiResult:
-            result = self._request_json("POST", path, json=body, headers=headers)
+            result = self._request_json(
+                "POST", path, json=body, headers=headers, allow_redirects=False
+            )
+            if 200 <= result.status_code < 300 and result.status_code != 200:
+                result.uncertain = True
             if result.ok:
                 try:
                     result.data = validate_reconcile_step_response(

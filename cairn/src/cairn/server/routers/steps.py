@@ -1,14 +1,18 @@
-from typing import Annotated
+import json
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
+from pydantic import ValidationError
 import rfc8785
+from starlette.concurrency import run_in_threadpool
 
 from cairn.server.commands import (
     IdempotencyConflict,
     canonical_request_hash,
     load_receipt,
     record_receipt,
+    strict_json_loads,
 )
 from cairn.server.db import get_conn
 from cairn.server.executions import (
@@ -52,6 +56,11 @@ from cairn.server.services import (
 )
 
 router = APIRouter(tags=["steps"])
+
+# A 4,096-character note can require two six-byte surrogate escapes per character.
+_MAX_RECONCILIATION_REQUEST_BYTES = 64 * 1024
+_RECONCILIATION_REQUEST_SCHEMA = ReconcileStepRequest.model_json_schema()
+_RECONCILIATION_INVALID = "Step reconciliation request is invalid"
 
 
 @router.post(
@@ -732,29 +741,95 @@ def _set_reconciliation_headers(
     response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
 
 
+def _reconciliation_header(request: Request, name: str) -> str:
+    values = [
+        value.decode("latin-1")
+        for key, value in request.scope["headers"]
+        if key.decode("latin-1").lower() == name.lower()
+    ]
+    if len(values) != 1:
+        raise HTTPException(422, _RECONCILIATION_INVALID)
+    return values[0]
+
+
+def _canonical_reconciliation_integer(value: str, *, minimum: int) -> int:
+    if not value or (value != "0" and (not value.isascii() or not value.isdecimal())):
+        raise HTTPException(422, _RECONCILIATION_INVALID)
+    if len(value) > 16 or (len(value) > 1 and value[0] == "0"):
+        raise HTTPException(422, _RECONCILIATION_INVALID)
+    parsed = int(value)
+    if not minimum <= parsed <= 2**53 - 1:
+        raise HTTPException(422, _RECONCILIATION_INVALID)
+    return parsed
+
+
+def _reconciliation_authority(
+    request: Request,
+) -> tuple[str, str, int, int, int]:
+    submission_key = _reconciliation_header(request, "Idempotency-Key")
+    execution_value = _reconciliation_header(request, "X-Rabbit-Execution-Id")
+    if not 1 <= len(submission_key) <= 128:
+        raise HTTPException(422, _RECONCILIATION_INVALID)
+    try:
+        execution_id = UUID(execution_value)
+    except ValueError as exc:
+        raise HTTPException(422, _RECONCILIATION_INVALID) from exc
+    if str(execution_id) != execution_value:
+        raise HTTPException(422, _RECONCILIATION_INVALID)
+    project_epoch = _canonical_reconciliation_integer(
+        _reconciliation_header(request, "X-Rabbit-Project-Epoch"), minimum=0
+    )
+    generation = _canonical_reconciliation_integer(
+        _reconciliation_header(request, "X-Rabbit-Generation"), minimum=1
+    )
+    expected_project_epoch = _canonical_reconciliation_integer(
+        _reconciliation_header(request, "X-Rabbit-Expected-Project-Epoch"), minimum=0
+    )
+    return submission_key, execution_value, project_epoch, generation, expected_project_epoch
+
+
+async def _read_reconciliation_request(request: Request) -> ReconcileStepRequest:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > _MAX_RECONCILIATION_REQUEST_BYTES:
+                raise HTTPException(413, "Step reconciliation request body exceeds the byte limit")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > _MAX_RECONCILIATION_REQUEST_BYTES:
+            raise HTTPException(413, "Step reconciliation request body exceeds the byte limit")
+        chunks.append(chunk)
+    try:
+        value: Any = strict_json_loads(b"".join(chunks))
+    except (json.JSONDecodeError, UnicodeError, ValueError, RecursionError, TypeError) as exc:
+        raise HTTPException(422, _RECONCILIATION_INVALID) from exc
+    if type(value) is not dict:
+        raise HTTPException(422, _RECONCILIATION_INVALID)
+    try:
+        return ReconcileStepRequest.model_validate(value, strict=True)
+    except (ValidationError, ValueError, RecursionError, TypeError) as exc:
+        raise HTTPException(422, _RECONCILIATION_INVALID) from exc
+
+
 @router.post(
     "/projects/{project_id}/steps/{step_id}/reconcile",
     response_model=ReconcileStepResponse,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": _RECONCILIATION_REQUEST_SCHEMA}},
+        }
+    },
 )
-def reconcile_step_retry_safe(
+async def reconcile_step_retry_safe(
     project_id: str,
     step_id: str,
-    body: ReconcileStepRequest,
     request: Request,
     response: Response,
-    submission_key: Annotated[
-        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
-    ],
-    execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
-    project_epoch: Annotated[
-        int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**53 - 1)
-    ],
-    generation: Annotated[
-        int, Header(alias="X-Rabbit-Generation", ge=1, le=2**53 - 1)
-    ],
-    expected_project_epoch: Annotated[
-        int, Header(alias="X-Rabbit-Expected-Project-Epoch", ge=0, le=2**53 - 1)
-    ],
 ):
     actor_id = getattr(request.state, "actor_id", None)
     if (
@@ -762,13 +837,22 @@ def reconcile_step_retry_safe(
         or actor_id != "service:dispatcher"
     ):
         raise HTTPException(403, "Step reconciliation requires dispatcher host authority")
-    result = reconcile_step_retry_safe_command(
+    (
+        submission_key,
+        execution_id,
+        project_epoch,
+        generation,
+        expected_project_epoch,
+    ) = _reconciliation_authority(request)
+    body = await _read_reconciliation_request(request)
+    result = await run_in_threadpool(
+        reconcile_step_retry_safe_command,
         project_id=project_id,
         step_id=step_id,
         body=body,
         actor_id=actor_id,
         submission_key=submission_key,
-        execution_id=str(execution_id),
+        execution_id=execution_id,
         historical_project_epoch=project_epoch,
         historical_generation=generation,
         expected_project_epoch=expected_project_epoch,

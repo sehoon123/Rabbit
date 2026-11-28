@@ -13,6 +13,19 @@ class IdempotencyConflict(ValueError):
     pass
 
 
+def _reject_duplicate_json_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, member in pairs:
+        if key in value:
+            raise ValueError("duplicate JSON member")
+        value[key] = member
+    return value
+
+
+def strict_json_loads(value: str | bytes) -> Any:
+    return json.loads(value, object_pairs_hook=_reject_duplicate_json_members)
+
+
 def canonical_json_bytes(value: Any) -> bytes:
     return rfc8785.dumps(value)
 
@@ -61,6 +74,7 @@ def load_receipt(
     actor_id: str,
     submission_key: str,
     request_hash: str,
+    reject_duplicate_members: bool = False,
 ) -> StoredReceipt | None:
     row = conn.execute(
         "SELECT * FROM receipts WHERE scope_key = ? AND actor_id = ? AND submission_key = ?",
@@ -70,6 +84,7 @@ def load_receipt(
         return None
     if row["request_hash"] != request_hash:
         raise IdempotencyConflict("submission key was already used for a different request")
+    loads = strict_json_loads if reject_duplicate_members else json.loads
     return StoredReceipt(
         scope_key=row["scope_key"],
         project_id=row["project_id"],
@@ -80,8 +95,8 @@ def load_receipt(
         path=row["path"],
         execution_id=row["execution_id"],
         status_code=row["status_code"],
-        response_body=json.loads(row["response_body_json"]),
-        response_meta=json.loads(row["response_meta_json"]),
+        response_body=loads(row["response_body_json"]),
+        response_meta=loads(row["response_meta_json"]),
         created_at=row["created_at"],
     )
 

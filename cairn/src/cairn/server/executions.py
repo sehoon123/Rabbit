@@ -18,6 +18,7 @@ from cairn.server.commands import (
     canonical_request_hash,
     load_receipt,
     record_receipt,
+    strict_json_loads,
 )
 from cairn.server.db import get_conn
 from cairn.server.finding_projection import sync_finding
@@ -1241,7 +1242,7 @@ def _validate_reconciliation_replay(
     try:
         result = ReconcileStepResponse.model_validate(receipt.response_body, strict=True)
         created_at = _parse_canonical_timestamp(receipt.created_at)
-    except (ValidationError, ValueError) as exc:
+    except (ValidationError, ValueError, RecursionError, TypeError) as exc:
         raise invalid from exc
     response_body = result.model_dump(mode="json")
     metadata = receipt.response_meta
@@ -1289,8 +1290,8 @@ def _validate_reconciliation_replay(
     if event is None:
         raise invalid
     try:
-        payload = json.loads(event["payload_json"])
-    except (TypeError, json.JSONDecodeError) as exc:
+        payload = strict_json_loads(event["payload_json"])
+    except (json.JSONDecodeError, ValueError, RecursionError, TypeError) as exc:
         raise invalid from exc
     expected_payload = {
         "disposition": "retry_safe",
@@ -1365,8 +1366,15 @@ def reconcile_step_retry_safe_command(
                 actor_id=actor_id,
                 submission_key=submission_key,
                 request_hash=request_hash,
+                reject_duplicate_members=True,
             )
-        except (IdempotencyConflict, json.JSONDecodeError, TypeError) as exc:
+        except (
+            IdempotencyConflict,
+            json.JSONDecodeError,
+            ValueError,
+            RecursionError,
+            TypeError,
+        ) as exc:
             raise HTTPException(409, _RECONCILIATION_CONFLICT) from exc
         if receipt is not None:
             return _validate_reconciliation_replay(
@@ -1408,6 +1416,10 @@ def reconcile_step_retry_safe_command(
         ).fetchone()
         if (
             project is None
+            or any(
+                type(project[key]) is not int
+                for key in ("knowledge_revision", "planning_revision", "event_seq")
+            )
             or execution["status"] not in {"cancelled", "expired"}
             or type(execution["cleanup_confirmed"]) is not int
             or execution["cleanup_confirmed"] != 1
