@@ -35,9 +35,9 @@ The first record is `start`; later records are `tool_result` or `cancel`. Every 
 
 Successful results are accepted only when they match Python `ToolResult` semantics:
 
-- `capture_local_observation`: a keyed Artifact with canonical ID plus exact returned bytes whose decoded length and SHA-256 match metadata, with no Fact, Step, or terminate flag.
+- `capture_local_observation`: a keyed Artifact with canonical ID plus exact returned bytes whose decoded length and SHA-256 match metadata, with no Fact or Step and `terminate: false`.
 - `publish_observation`: matching Artifact metadata (including Python-canonicalized media type and a non-null registration key) and a Fact, with no Step, bytes, or terminate flag.
-- `publish_artifact_observation`: only the linked Fact, with no Artifact, Step, bytes, or terminate flag.
+- `publish_artifact_observation`: only the linked Fact, with no Artifact, Step, or bytes and `terminate: false`.
 - `finish_step`: a Step whose outcome Fact matches the requested ID and `terminate: true`, with no unrelated fields.
 - `read_artifact`: the requested Artifact with a null registration key and canonical base64 whose decoded length and SHA-256 match metadata, including zero bytes.
 - refusals/uncertain results may carry only the partial Artifact metadata Python can produce for publish/read, never unrelated refs, bytes, or termination.
