@@ -755,18 +755,20 @@ def test_coherently_rebuilt_false_managed_chain_is_invalid(
         if mutation == "horizon":
             value["linkage"]["next_decision_event_seq"] += 1
         elif mutation == "post_finish":
+            artifact_bytes = value["linkage"]["artifact_byte_length"]
             value["managed_calls"].append({
                 "ordinal": 3,
                 "call_id": "pi1-" + "3" * 64,
                 "tool_name": "read_artifact",
                 "status": "success",
-                "charged_bytes": 0,
+                "charged_bytes": artifact_bytes,
                 "artifact_id": value["linkage"]["artifact_id"],
                 "fact_id": None,
                 "step_id": None,
                 "outcome_fact_id": None,
             })
             value["usage"]["tool_call_count"] = 3
+            value["usage"]["tool_bytes"] += artifact_bytes
         elif mutation == "selected_read_zero_charge":
             value["managed_calls"][1]["ordinal"] = 3
             value["managed_calls"].insert(1, {
@@ -811,6 +813,35 @@ def test_coherently_rebuilt_false_managed_chain_is_invalid(
     assert result.verdict == "invalid" and result.reason_code == "structural_linkage_invalid"
 
 
+def test_selected_artifact_read_refusal_with_zero_charge_remains_truthful(
+    server: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    source, _trace, _, _pins = _build_real_run(
+        server, monkeypatch, tmp_path / "source", expected=b"objective exact evidence\x00\xff"
+    )
+    run_dir = _clone_run(source, tmp_path / "refused-read")
+
+    def add_refused_read(value):
+        value["managed_calls"][1]["ordinal"] = 3
+        value["managed_calls"].insert(1, {
+            "ordinal": 2,
+            "call_id": "pi1-" + "6" * 64,
+            "tool_name": "read_artifact",
+            "status": "refusal",
+            "charged_bytes": 0,
+            "artifact_id": value["linkage"]["artifact_id"],
+            "fact_id": None,
+            "step_id": None,
+            "outcome_fact_id": None,
+        })
+        value["usage"]["tool_call_count"] = 3
+
+    _reseal_run(run_dir, mutate_trace=add_refused_read)
+
+    result = evaluate_run(run_dir)
+    assert result.verdict == "accepted" and result.reason_code == "evidence_match"
+
+
 def test_wall_cutoff_and_known_cache_input_lower_bound_are_censored(
     server: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
@@ -843,7 +874,10 @@ def test_subprocess_rejects_coherent_input_replacement_before_spawn(
     run_dir, _trace, _, pins = _build_real_run(
         server, monkeypatch, tmp_path, expected=b"objective exact evidence\x00\xff"
     )
-    _reseal_run(run_dir, mutate_trace=lambda value: value.update({"elapsed_ms": 13}))
+    def change_elapsed(value):
+        value["elapsed_ms"] += 1
+
+    _reseal_run(run_dir, mutate_trace=change_elapsed)
     monkeypatch.setattr(
         "cairn.objective_evaluator.subprocess.run",
         lambda *_args, **_kwargs: pytest.fail("child must not spawn after pin mismatch"),

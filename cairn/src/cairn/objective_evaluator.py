@@ -691,7 +691,9 @@ def _managed_linkage_valid(trace: RedactedObjectiveTrace) -> bool:
     ]
     selected_reads = [
         item for item in trace.managed_calls
-        if item.tool_name == "read_artifact" and item.artifact_id == link.artifact_id
+        if item.tool_name == "read_artifact"
+        and item.status == "success"
+        and item.artifact_id == link.artifact_id
     ]
     return (
         len(publishes) == len(matching_publishes) == 1
