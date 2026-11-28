@@ -137,10 +137,16 @@ class PiSdkRunResult:
                 "reason": self.host_error_code,
             }
         if not self.terminal_validated or self.terminal_outcome is None:
+            if exit_code is None:
+                return {
+                    "outcome": "lost",
+                    "exit_code": None,
+                    "reason": "process_exit_not_observed",
+                }
             return {
-                "outcome": "failed" if self.process.returncode != 0 else "lost",
+                "outcome": "failed" if exit_code != 0 else "lost",
                 "exit_code": exit_code,
-                "reason": "sidecar_exit" if self.process.returncode != 0 else "terminal_not_observed",
+                "reason": "sidecar_exit" if exit_code != 0 else "terminal_not_observed",
             }
         expected_exit = 0 if self.terminal_outcome in _SUCCESS_TERMINALS else 1
         if not self.protocol_eof_clean:
@@ -149,17 +155,23 @@ class PiSdkRunResult:
                 "exit_code": exit_code,
                 "reason": "protocol_eof_not_observed",
             }
-        if self.process.returncode != expected_exit:
-            return {
-                "outcome": "failed",
-                "exit_code": exit_code,
-                "reason": "terminal_exit_mismatch",
-            }
         if self.terminal_outcome not in _SUCCESS_TERMINALS:
             return {
                 "outcome": "failed",
                 "exit_code": exit_code,
                 "reason": self.terminal_outcome,
+            }
+        if exit_code is None:
+            return {
+                "outcome": "lost",
+                "exit_code": None,
+                "reason": "process_exit_not_observed",
+            }
+        if exit_code != expected_exit:
+            return {
+                "outcome": "failed",
+                "exit_code": exit_code,
+                "reason": "terminal_exit_mismatch",
             }
         return {"outcome": "settled", "exit_code": exit_code, "reason": None}
 

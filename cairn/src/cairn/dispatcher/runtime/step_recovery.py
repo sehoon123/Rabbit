@@ -22,6 +22,7 @@ from cairn.server.models import RuntimeLifecycleEventRequest
 
 
 _RUNTIME_EVENT_ADAPTER = TypeAdapter(RuntimeLifecycleEventRequest)
+_MAX_FACT_ID_LENGTH = 256
 
 
 class StepRecoveryStore:
@@ -55,6 +56,52 @@ class StepRecoveryStore:
                 raise ValueError('invalid runtime sequence')
             if type(value.get('runtime_terminal_recorded')) is not bool:
                 raise ValueError('invalid runtime terminal state')
+            marker_present = (
+                'sdk_domain_finished' in value or 'sdk_outcome_fact_id' in value
+            )
+            if marker_present:
+                fact_id = value.get('sdk_outcome_fact_id')
+                if (value.get('sdk_domain_finished') is not True
+                        or not isinstance(fact_id, str) or not fact_id
+                        or len(fact_id) > _MAX_FACT_ID_LENGTH
+                        or not isinstance(value.get('instance'), list)
+                        or len(value['instance']) != 2
+                        or not all(isinstance(item, str) and item for item in value['instance'])
+                        or not isinstance(value.get('worker'), str) or not value['worker']
+                        or not isinstance(value.get('worker_identity'), str)
+                        or not value['worker_identity']
+                        or not isinstance(value.get('lease_expires_at'), str)
+                        or not value['lease_expires_at']
+                        or not isinstance(value.get('execution_id'), str)
+                        or not value['execution_id']
+                        or type(value.get('project_epoch')) is not int
+                        or value['project_epoch'] < 0
+                        or type(value.get('generation')) is not int
+                        or value['generation'] < 1
+                        or value['status'] not in {
+                            'running', 'runtime_event_pending', 'needs_attention', 'done'
+                        }
+                        or (value['status'] == 'running'
+                            and (value['runtime_terminal_recorded']
+                                 or 'runtime_event' in value
+                                 or 'post_event_status' in value))
+                        or (value['status'] == 'runtime_event_pending'
+                            and value['runtime_terminal_recorded'])
+                        or (value['status'] == 'done'
+                            and (not value['runtime_terminal_recorded']
+                                 or runtime_seq < 1))
+                        or (value['status'] == 'needs_attention'
+                            and value['runtime_terminal_recorded'])):
+                    raise ValueError('invalid sdk finish marker')
+                try:
+                    ExecuteIdentity.from_headers({
+                        'X-Rabbit-Execution-Id': value['execution_id'],
+                        'X-Rabbit-Project-Epoch': str(value['project_epoch']),
+                        'X-Rabbit-Generation': str(value['generation']),
+                        'X-Rabbit-Lease-Expires-At': value['lease_expires_at'],
+                    })
+                except ValueError:
+                    raise ValueError('invalid sdk finish marker identity') from None
             runtime_terminal_key = value.get('runtime_terminal_key')
             if (not isinstance(runtime_terminal_key, str) or not runtime_terminal_key
                     or len(runtime_terminal_key) > 128):
@@ -135,6 +182,22 @@ class StepRecoveryStore:
                 os.unlink(tmp)
 
     @staticmethod
+    def sdk_finish_marker(record: dict | None) -> bool:
+        """Return only a validated, pre-runtime-event SDK finish marker."""
+        return bool(
+            record is not None
+            and record.get('status') == 'running'
+            and record.get('sdk_domain_finished') is True
+            and isinstance(record.get('sdk_outcome_fact_id'), str)
+            and 0 < len(record['sdk_outcome_fact_id']) <= _MAX_FACT_ID_LENGTH
+            and record.get('runtime_terminal_recorded') is False
+        )
+
+    @classmethod
+    def sdk_finish_marker_due(cls, record: dict | None) -> bool:
+        return cls.sdk_finish_marker(record) and record.get('retry_after', 0) <= time.time()
+
+    @staticmethod
     def eligible(record: dict | None) -> bool:
         if record is None:
             return True
@@ -158,7 +221,11 @@ class StepRecoveryStore:
             current_identity.execution_id,
             current_identity.project_epoch,
             current_identity.generation,
-        ) and (record.get('status') == 'running' or cls.eligible(record))
+        ) and (
+            (record.get('status') == 'running'
+             and not cls.sdk_finish_marker(record))
+            or cls.eligible(record)
+        )
 
 
 def worker_identity(worker) -> str:

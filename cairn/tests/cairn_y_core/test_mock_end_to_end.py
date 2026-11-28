@@ -1927,6 +1927,72 @@ def test_scheduler_recovers_concluded_inactive_runtime_event_without_worker(
         ).fetchone()[0] == 0
 
 
+@pytest.mark.parametrize(
+    ("worker_state", "expected_reason"),
+    [
+        ("removed", "sdk_finish_marker_worker_missing"),
+        ("changed", "sdk_finish_marker_worker_identity_changed"),
+    ],
+)
+def test_scheduler_sdk_finish_marker_preserves_worker_identity_before_event(
+    http_client: TestClient, tmp_path, worker_state: str, expected_reason: str,
+) -> None:
+    client = InProcessClient(http_client)
+    project_id, step_id = _seed_open_execute_step(client, http_client)
+    claim = client.claim_step(project_id, step_id, "mock-worker", "marker-claim")
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    assert client.conclude_step(
+        project_id, step_id, "mock-worker", "domain committed", identity,
+        "marker-conclude",
+    ).ok
+    loop = _prepare_execute_loop(client, tmp_path / "recovery")
+    project = client.get_project(project_id)
+    step = next(item for item in project.steps if item.id == step_id)
+    assert step.to is not None
+    loop.step_recovery.save(
+        {
+            "project_id": project_id,
+            "step_id": step_id,
+            "status": "running",
+            "instance": [project.project.created_at, step.created_at],
+            "execution_id": identity.execution_id,
+            "project_epoch": identity.project_epoch,
+            "generation": identity.generation,
+            "lease_expires_at": identity.lease_expires_at,
+            "worker": "mock-worker",
+            "worker_identity": worker_identity(loop.config.workers[0]),
+            "commit_key": "marker-commit-key",
+            "release_key": "marker-release-key",
+            "runtime_seq": 0,
+            "runtime_terminal_recorded": False,
+            "runtime_terminal_key": "marker-runtime-key",
+            "sdk_domain_finished": True,
+            "sdk_outcome_fact_id": step.to,
+            "summary_attempts": 0,
+            "commit_attempts": 0,
+            "created_at": 1.0,
+            "retry_after": 0,
+        }
+    )
+    if worker_state == "removed":
+        loop.config.workers.clear()
+    else:
+        loop.config.workers[0].env["PI_MODEL"] = "changed"
+    summary = next(item for item in client.list_projects() if item.id == project_id)
+
+    assert loop._try_dispatch_runtime_event(summary) is False
+
+    record = loop.step_recovery.load(project_id, step_id)
+    assert record is not None and record["status"] == "needs_attention"
+    assert record["reason"] == expected_reason
+    assert loop.executor.calls == []
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'runtime_terminal'",
+            (project_id,),
+        ).fetchone()[0] == 0
+
+
 def test_scheduler_commit_recovery_submits_stored_identity_without_replacement_claim(
     http_client: TestClient, tmp_path,
 ) -> None:

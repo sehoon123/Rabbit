@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import Future
 from contextlib import suppress
 import hashlib
 import json
@@ -21,7 +22,8 @@ from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIden
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.process import ProcessResult
-from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
+from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
+from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.sessions import pi_sdk
 from cairn.dispatcher.sessions.pi_sdk import (
     MAX_FRAME_BYTES,
@@ -182,7 +184,33 @@ def test_execute_sdk_branch_preserves_finish_and_null_unknown_exit(
     assert lease.started and lease.stopped
     assert client.concluded == [] and client.released == []
     assert client.runtime_events[0][4] == {
-        "outcome": "failed", "exit_code": None, "reason": "sidecar_exit",
+        "outcome": "lost", "exit_code": None,
+        "reason": "process_exit_not_observed",
+    }
+
+
+def test_runtime_payload_does_not_infer_physical_exit_from_synthetic_returncode() -> None:
+    successful_terminal = PiSdkRunResult(
+        agent_settled=True, aborted=False, domain_finished=True,
+        outcome_fact_id="f002", usage=None, usage_unavailable_reason=None,
+        process=ProcessResult(1, "", "", reaped=False),
+        terminal_outcome="domain_finished", terminal_validated=True,
+        protocol_eof_clean=True,
+    )
+    failure_terminal = PiSdkRunResult(
+        agent_settled=False, aborted=False, domain_finished=False,
+        outcome_fact_id=None, usage=None, usage_unavailable_reason=None,
+        process=ProcessResult(0, "", "", reaped=False),
+        terminal_outcome="model_not_found", terminal_validated=True,
+        protocol_eof_clean=True,
+    )
+
+    assert successful_terminal.runtime_terminal_payload == {
+        "outcome": "lost", "exit_code": None,
+        "reason": "process_exit_not_observed",
+    }
+    assert failure_terminal.runtime_terminal_payload == {
+        "outcome": "failed", "exit_code": None, "reason": "model_not_found",
     }
 
 
@@ -404,6 +432,14 @@ def test_real_api_unpaired_managed_call_has_no_effects(
     )
     identity = ExecuteIdentity.from_headers(claimed.headers)
     protocol = _protocol(server, monkeypatch)
+    managed_sends: list[str] = []
+    request = protocol._request_json
+
+    def observe_managed_send(method, path, json, headers, **kwargs):
+        managed_sends.append(path)
+        return request(method, path, json, headers, **kwargs)
+
+    monkeypatch.setattr(protocol, "_request_json", observe_managed_send)
     context = ExecutionToolContext(
         project_id=project_id, step_id=step_id, identity=identity,
         deadline_monotonic=time.monotonic() + 10, max_calls=8,
@@ -435,6 +471,7 @@ def test_real_api_unpaired_managed_call_has_no_effects(
         assert conn.execute(
             "SELECT to_fact_id FROM steps WHERE id = ?", (step_id,),
         ).fetchone()[0] is None
+    assert managed_sends == []
     protocol.close()
 
 
@@ -777,6 +814,7 @@ def test_uncertain_write_stops_before_new_pi_id(tmp_path) -> None:
 args = {{"description":"same","artifact":{{"content":"{encoded}","kind":"tool_output","media_type":"text/plain","redaction":"none"}}}}
 send({{"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":"pi_" + "4" * 64,"name":"publish_observation"}})
 send({{"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":"pi_" + "4" * 64,"name":"publish_observation","arguments":args}})
+send({{"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":"pi_" + "5" * 64,"name":"publish_observation"}})
 send({{"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":"pi_" + "5" * 64,"name":"publish_observation","arguments":args}})
 time.sleep(2)'''
 
@@ -852,6 +890,7 @@ def test_fact_commit_with_both_responses_lost_stops_new_pi_id_without_duplicate(
 args = {{"description":"single","artifact":{{"content":"{encoded}","kind":"tool_output","media_type":"text/plain","redaction":"none"}}}}
 send({{"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":"pi_" + "6" * 64,"name":"publish_observation"}})
 send({{"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":"pi_" + "6" * 64,"name":"publish_observation","arguments":args}})
+send({{"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":"pi_" + "7" * 64,"name":"publish_observation"}})
 send({{"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":"pi_" + "7" * 64,"name":"publish_observation","arguments":args}})
 time.sleep(2)'''
 
@@ -1079,6 +1118,175 @@ def test_real_execute_wrapper_checkpoints_finish_and_runtime_event(
     assert payload["reason"] == "frame_after_terminal"
     assert payload["exit_code"] is not None
     assert tuple(execution) == ("succeeded", 0)
+    protocol.close()
+
+
+@pytest.mark.parametrize("project_status", ["stopped", "completed"])
+def test_finish_marker_cut_recovers_only_one_lost_runtime_event(
+    server: TestClient, monkeypatch, tmp_path, project_status: str,
+) -> None:
+    created = server.post(
+        "/projects", headers={"Idempotency-Key": f"marker-cut-{project_status}"},
+        json={"title": "sdk", "origin": "origin", "goal": "finish"},
+    )
+    project_id = created.json()["project"]["id"]
+    step_id = server.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "inspect", "creator": "decider"},
+    ).json()["id"]
+    claimed = server.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": f"marker-cut-claim-{project_status}"},
+        json={"worker": "pi-sdk"},
+    )
+    identity = ExecuteIdentity.from_headers(claimed.headers)
+    protocol = _protocol(server, monkeypatch)
+    project = protocol.get_project(project_id)
+    step = next(item for item in project.steps if item.id == step_id)
+    payload = make_config().model_dump()
+    payload["runtime"].update({"execution": "local", "interval": 30})
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path / "workspaces")}
+    payload["workers"][0] = _worker().model_dump()
+    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    config = DispatchConfig.model_validate(payload)
+    recovery = StepRecoveryStore(tmp_path / "marker-recovery")
+    real_run = execute.run_pi_sdk_execute
+
+    class InjectedCut(BaseException):
+        pass
+
+    def finish_then_cut(**kwargs):
+        real_run(
+            **kwargs,
+            adapter_argv=_fake_sidecar(tmp_path / f"marker_{project_status}.py"),
+        )
+        raise InjectedCut("after durable finish marker")
+
+    monkeypatch.setattr(execute, "run_pi_sdk_execute", finish_then_cut)
+    with pytest.raises(InjectedCut):
+        execute.run_execute_task(
+            config, protocol, LocalBackend(config.local), project, "facts: []", step,
+            config.workers[0], identity, "marker-release", "unused-commit",
+            TaskCancellation(), recovery_store=recovery,
+            tool_recovery_store=ToolRecoveryStore(tmp_path / "marker-tools.sqlite"),
+        )
+
+    marker = recovery.load(project_id, step_id)
+    assert recovery.sdk_finish_marker(marker)
+    assert marker is not None
+    fact_id = marker["sdk_outcome_fact_id"]
+    with db.get_conn() as conn:
+        before = {
+            "artifacts": conn.execute(
+                "SELECT COUNT(*) FROM artifacts WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            "facts": conn.execute(
+                "SELECT COUNT(*) FROM facts WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            "finished": conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'step.finished'",
+                (project_id,),
+            ).fetchone()[0],
+        }
+        conn.execute(
+            "UPDATE projects SET status = ? WHERE id = ?", (project_status, project_id),
+        )
+
+    request = protocol._request_json
+    runtime_event_sends = 0
+    event_requests: list[tuple[dict, str]] = []
+    post_cut_mutations: list[str] = []
+
+    def commit_event_then_drop(method, path, json, headers, **kwargs):
+        nonlocal runtime_event_sends
+        result = request(method, path, json, headers, **kwargs)
+        if method != "GET":
+            post_cut_mutations.append(path)
+        if "/executions/" in path and path.endswith("/events"):
+            runtime_event_sends += 1
+            event_requests.append((json, headers["Idempotency-Key"]))
+            if runtime_event_sends <= 2:
+                return ApiResult(0, text="response lost", uncertain=True)
+        return result
+
+    monkeypatch.setattr(protocol, "_request_json", commit_event_then_drop)
+
+    class CaptureExecutor:
+        def __init__(self):
+            self.calls: list[tuple[tuple, dict]] = []
+
+        def submit(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            return Future()
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = config
+    loop.client = protocol
+    loop.step_recovery = recovery
+    loop.executor = CaptureExecutor()
+    loop.futures = {}
+    loop.runtime_project_ids = set()
+    loop._log_state = {}
+    loop._scheduling_views = {}
+    summary = next(item for item in protocol.list_projects() if item.id == project_id)
+
+    assert loop._try_dispatch_runtime_event(summary)
+    args, kwargs = loop.executor.calls[0]
+    assert args[0] is run_runtime_event_task
+    assert args[5].project.status == project_status
+    assert kwargs == {}
+    assert loop._try_dispatch_runtime_event(summary) is False
+    assert args[0](*args[1:]) == "pending"
+    pending = recovery.load(project_id, step_id)
+    assert pending is not None and pending["status"] == "runtime_event_pending"
+    assert pending["runtime_event"]["payload"] == {
+        "outcome": "lost",
+        "exit_code": None,
+        "reason": "runtime_observation_lost_after_confirmed_sdk_finish",
+    }
+    stable_key = pending["runtime_terminal_key"]
+    pending["retry_after"] = 0
+    recovery.save(pending)
+
+    assert run_runtime_event_task(protocol, project_id, step_id, recovery) == "delivered"
+    final = recovery.load(project_id, step_id)
+    assert final is not None and final["status"] == "done"
+    assert final["runtime_terminal_recorded"] is True
+    assert final["runtime_terminal_key"] == stable_key
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE project_id = ?", (project_id,),
+        ).fetchone()[0] == before["artifacts"] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE project_id = ?", (project_id,),
+        ).fetchone()[0] == before["facts"] == 2
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'step.finished'",
+            (project_id,),
+        ).fetchone()[0] == before["finished"] == 1
+        events = conn.execute(
+            "SELECT payload_json FROM events WHERE project_id = ? AND type = 'runtime_terminal'",
+            (project_id,),
+        ).fetchall()
+        step_row = conn.execute(
+            "SELECT to_fact_id FROM steps WHERE id = ?", (step_id,),
+        ).fetchone()
+        execution = conn.execute(
+            "SELECT status, cleanup_confirmed FROM executions WHERE execution_id = ?",
+            (identity.execution_id,),
+        ).fetchone()
+    assert len(events) == 1
+    assert json.loads(events[0]["payload_json"])["payload"] == pending["runtime_event"]["payload"]
+    assert step_row["to_fact_id"] == fact_id
+    assert tuple(execution) == ("succeeded", 0)
+    assert runtime_event_sends == 3
+    assert event_requests == [event_requests[0]] * 3
+    assert event_requests[0][0] == pending["runtime_event"]
+    assert event_requests[0][1] == stable_key
+    assert post_cut_mutations == [
+        f"/projects/{project_id}/executions/{identity.execution_id}/events",
+    ] * 3
     protocol.close()
 
 

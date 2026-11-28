@@ -10,6 +10,7 @@ from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.tasks import execute
 from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
+from cairn.server.models import Fact
 
 from conftest import (
     FakeClient,
@@ -529,6 +530,74 @@ def test_post_ack_checkpoint_failure_retains_pending_event_and_key(
     assert record["runtime_terminal_key"] == "stable-event-key"
     assert record["runtime_terminal_recorded"] is False
     assert client.runtime_events[0][5] == "stable-event-key"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_reason"),
+    [
+        ("step_to", "sdk_finish_marker_step_fact_mismatch"),
+        ("fact_missing", "sdk_finish_marker_fact_missing"),
+        ("producer", "sdk_finish_marker_execution_mismatch"),
+        ("instance", "sdk_finish_marker_instance_changed"),
+    ],
+)
+def test_sdk_finish_marker_project_mismatch_never_sends_event(
+    tmp_path, mutation: str, expected_reason: str,
+) -> None:
+    config = make_config()
+    identity = make_execute_identity()
+    step = make_step().model_copy(update={"to": "f-sdk"})
+    project = make_project(steps=[step])
+    project.facts.append(Fact(
+        id="f-sdk", description="finished", producer_step_id=step.id,
+        producer_execution_id=(
+            "00000000-0000-4000-8000-000000000099"
+            if mutation == "producer" else identity.execution_id
+        ),
+    ))
+    if mutation == "step_to":
+        project.steps[0] = step.model_copy(update={"to": "f-other"})
+    elif mutation == "fact_missing":
+        project.facts = [fact for fact in project.facts if fact.id != "f-sdk"]
+    store = StepRecoveryStore(tmp_path / "recovery")
+    store.save(
+        {
+            "project_id": project.project.id,
+            "step_id": step.id,
+            "status": "running",
+            "instance": [
+                "different" if mutation == "instance" else project.project.created_at,
+                step.created_at,
+            ],
+            "execution_id": identity.execution_id,
+            "project_epoch": identity.project_epoch,
+            "generation": identity.generation,
+            "lease_expires_at": identity.lease_expires_at,
+            "worker": config.workers[0].name,
+            "worker_identity": worker_identity(config.workers[0]),
+            "release_key": "release-key",
+            "commit_key": "commit-key",
+            "runtime_seq": 0,
+            "runtime_terminal_recorded": False,
+            "runtime_terminal_key": "stable-event-key",
+            "sdk_domain_finished": True,
+            "sdk_outcome_fact_id": "f-sdk",
+            "summary_attempts": 0,
+            "commit_attempts": 0,
+            "retry_after": 0,
+        }
+    )
+    client = FakeClient(project)
+
+    outcome = run_runtime_event_task(
+        client, project.project.id, step.id, store, project,
+    )
+
+    record = store.load(project.project.id, step.id)
+    assert outcome == "needs_attention"
+    assert record is not None and record["status"] == "needs_attention"
+    assert record["reason"] == expected_reason
+    assert client.runtime_events == []
 
 
 def test_runtime_event_task_rejects_unreadable_stored_identity_before_send(

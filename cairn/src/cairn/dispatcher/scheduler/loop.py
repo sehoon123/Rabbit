@@ -36,7 +36,10 @@ from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.dispatcher.tasks.decide import run_decide_task, run_decision_receipt_recovery
 from cairn.dispatcher.tasks.execute import run_execute_task
-from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
+from cairn.dispatcher.tasks.runtime_event import (
+    run_runtime_event_task,
+    sdk_finish_marker_project_reason,
+)
 from cairn.server.models import ProjectDetail, ProjectSummary, Step
 
 LOG = logging.getLogger(__name__)
@@ -490,21 +493,47 @@ class DispatcherLoop:
         project, _scheduling, _metadata_available = view
         running_step_ids = self._project_running_execute_steps(summary.id)
         store = self.step_recovery
-        pending_steps = [
-            step for step in project.steps
-            if step.id not in running_step_ids
-            and (record := store.for_step(project, step)) is not None
-            and record.get("status") == "runtime_event_pending"
-            and store.eligible(record)
-        ]
+        pending_steps: list[tuple[Step, bool]] = []
+        for step in project.steps:
+            if step.id in running_step_ids:
+                continue
+            record = store.for_step(project, step)
+            if record is None:
+                continue
+            if record.get("status") == "runtime_event_pending" and store.eligible(record):
+                pending_steps.append((step, False))
+                continue
+            if not store.sdk_finish_marker_due(record):
+                continue
+            reason = sdk_finish_marker_project_reason(project, step, record)
+            worker = next(
+                (candidate for candidate in self.config.workers
+                 if candidate.name == record.get("worker")),
+                None,
+            )
+            if reason is None and worker is None:
+                reason = "sdk_finish_marker_worker_missing"
+            if (reason is None
+                    and worker_identity(worker) != record.get("worker_identity")):
+                reason = "sdk_finish_marker_worker_identity_changed"
+            if reason is not None:
+                store.save({
+                    **record,
+                    "status": "needs_attention",
+                    "reason": reason,
+                    "retry_after": 0,
+                })
+                continue
+            pending_steps.append((step, True))
         if not pending_steps:
             return False
-        pending_steps.sort(key=lambda step: (-step.priority, step.created_at))
-        step = pending_steps[0]
+        pending_steps.sort(key=lambda item: (-item[0].priority, item[0].created_at))
+        step, marker = pending_steps[0]
         try:
-            future = self.executor.submit(
-                run_runtime_event_task, self.client, project.project.id, step.id, store,
-            )
+            args = (self.client, project.project.id, step.id, store)
+            if marker:
+                args += (project,)
+            future = self.executor.submit(run_runtime_event_task, *args)
         except Exception:
             LOG.exception(
                 "提交 runtime_terminal 恢复任务失败 项目=%s 步骤=%s",

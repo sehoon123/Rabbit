@@ -6,8 +6,26 @@ import time
 from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.runtime_terminal import report_runtime_terminal
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
+from cairn.server.models import ProjectDetail, Step
 
 LOG = logging.getLogger(__name__)
+
+
+def sdk_finish_marker_project_reason(
+    project: ProjectDetail, step: Step, record: dict,
+) -> str | None:
+    """Validate the Server domain commit named by an SDK finish marker."""
+    if record.get("instance") != [project.project.created_at, step.created_at]:
+        return "sdk_finish_marker_instance_changed"
+    fact_id = record["sdk_outcome_fact_id"]
+    if step.to != fact_id:
+        return "sdk_finish_marker_step_fact_mismatch"
+    facts = [fact for fact in project.facts if fact.id == fact_id]
+    if len(facts) != 1:
+        return "sdk_finish_marker_fact_missing"
+    if facts[0].producer_execution_id != record["execution_id"]:
+        return "sdk_finish_marker_execution_mismatch"
+    return None
 
 
 def run_runtime_event_task(
@@ -15,10 +33,14 @@ def run_runtime_event_task(
     project_id: str,
     step_id: str,
     recovery_store: StepRecoveryStore,
+    validated_project: ProjectDetail | None = None,
 ) -> str:
     """Deliver one durable terminal event without recovering worker execution."""
     record = recovery_store.load(project_id, step_id)
-    if record is None or record.get("status") != "runtime_event_pending":
+    marker = recovery_store.sdk_finish_marker(record)
+    if record is None or (
+        record.get("status") != "runtime_event_pending" and not marker
+    ):
         return "needs_attention" if record else "ineligible"
 
     def checkpoint(**updates) -> None:
@@ -38,6 +60,42 @@ def run_runtime_event_task(
     except (KeyError, TypeError, ValueError):
         checkpoint(status="needs_attention", reason="runtime_event_identity_unreadable")
         return "needs_attention"
+
+    if marker:
+        try:
+            project = validated_project or client.get_project(project_id)
+        except Exception:
+            LOG.exception(
+                "SDK finish marker validation failed project=%s step=%s",
+                project_id, step_id,
+            )
+            checkpoint(status="running", retry_after=time.time() + 5)
+            return "pending"
+        step = next((candidate for candidate in project.steps if candidate.id == step_id), None)
+        reason = (
+            "sdk_finish_marker_step_missing"
+            if step is None
+            else sdk_finish_marker_project_reason(project, step, record)
+        )
+        if reason is not None:
+            checkpoint(status="needs_attention", reason=reason, retry_after=0)
+            return "needs_attention"
+        checkpoint(
+            status="runtime_event_pending",
+            runtime_event={
+                "runtime_seq": record["runtime_seq"] + 1,
+                "type": "runtime_terminal",
+                "payload": {
+                    "outcome": "lost",
+                    "exit_code": None,
+                    "reason": "runtime_observation_lost_after_confirmed_sdk_finish",
+                },
+            },
+            post_event_status="done",
+            runtime_event_outcome="success",
+            last_outcome="success",
+            retry_after=0,
+        )
 
     try:
         result = report_runtime_terminal(
