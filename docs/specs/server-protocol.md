@@ -52,7 +52,9 @@ f003: /env 泄露数据库连接信息
 
 Fact 应该写结论，不应该直接塞大段原始日志。原始扫描结果可以用文件路径或摘要引用。
 
-Additive migration v2 已实现 canonical `fact_sources(project_id, fact_id, source_fact_id)` 存储基础：两端 Fact 必须属于同一 Project，禁止自引用，并支持按 source 反向查找。既有 Fact 的直接来源未知，因此不会从 Step source 推断或回填。该基础在文档化的 offline single-migrator 升级流程下为 GPT-6.2 `accepted_with_notes`；当前协议没有 live Fact endpoint，也没有新增 Dispatcher、tool、security 或 target 能力，且不作性能声明。S1 Unit C 仍是 WIP，已在本地修复 review findings。
+Additive migration v2 已实现 canonical `fact_sources(project_id, fact_id, source_fact_id)` 存储基础：两端 Fact 必须属于同一 Project，禁止自引用，并支持按 source 反向查找。既有 Fact 的直接来源未知，因此不会回填。该基础在文档化的 offline single-migrator 升级流程下为 GPT-6.2 `accepted_with_notes`。
+
+S2a Server/client foundation 已实现、review pending：internal host 可在 exact Execute identity 下调用 `POST /projects/{project_id}/steps/{step_id}/facts` 发布零个或多个 live Fact，再调用 `POST /projects/{project_id}/steps/{step_id}/finish` 以同一 execution 产生的既有 Fact 结束 Step。两个命令都要求 `Idempotency-Key` 与 execution/epoch/generation headers，并支持 terminal 后的原 receipt replay。publish 增加 K/E、不增加 P；finish 增加 P/E、不增加 K。Fact/ProjectDetail 按确定顺序公开 producer、kind、created time、source 和 artifact provenance。Worker 只能引用同 Project 且 `execution_id IS NULL` 或属于自身 execution 的 artifact，不能引用另一 execution 的 artifact。Compatibility conclude 仍是原子 final-Fact 路径，并把 Step source relations 复制为 final Fact 的 canonical `fact_sources`。ToolDispatcher、CLI bridge、SDK、context/resource/security/target 和 migration v3 均未实现，且不作性能声明。S1 Unit C 仍是 WIP，已在本地修复 review findings。
 
 ### Goal
 
@@ -190,7 +192,7 @@ Rabbit Server 提供以下接口分组：
 
 - Auth：注册、登录、退出、当前用户、修改密码。
 - Projects：项目创建、列表、详情、状态变更、完成和重开。
-- Facts / Steps / Goals / Findings / Hints：图数据写入和协作控制。
+- Facts / Steps / Goals / Findings / Hints：图数据写入和协作控制；S2a 包含 execution-fenced live Fact publish 与 existing-Fact finish。
 - Export：导出项目图快照，供 Worker Prompt 使用。
 - Vulnerabilities：漏洞提取、过滤、统计和导出。
 - Workers：Worker 状态和任务历史。

@@ -33,7 +33,7 @@ from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.server import app as server_app_module
 from cairn.server import db, report_agent_service
 from cairn.server.app import app
-from cairn.server.models import DecisionState, ProjectDetail, ProjectMeta, ProjectSummary, Settings
+from cairn.server.models import DecisionState, Fact, ProjectDetail, ProjectMeta, ProjectSummary, Settings, Step
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
 
@@ -122,6 +122,45 @@ class InProcessClient:
         )
 
     conclude = conclude_step
+
+    def publish_fact(
+        self, project_id: str, step_id: str, description: str, kind: str,
+        source_fact_ids: list[str], artifact_ids: list[str], identity: ExecuteIdentity,
+        idempotency_key: str,
+    ) -> ApiResult:
+        result = self._post(
+            f"/projects/{project_id}/steps/{step_id}/facts",
+            {
+                "description": description,
+                "kind": kind,
+                "source_fact_ids": source_fact_ids,
+                "artifact_ids": artifact_ids,
+            },
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
+        )
+        if result.ok:
+            fact = Fact.model_validate(result.data, strict=True)
+            assert fact.producer_step_id == step_id
+            assert fact.producer_execution_id == identity.execution_id
+            assert fact.source_fact_ids == sorted(source_fact_ids)
+            assert fact.artifact_ids == sorted(artifact_ids)
+            result.data = fact
+        return result
+
+    def finish_step(
+        self, project_id: str, step_id: str, outcome_fact_id: str,
+        identity: ExecuteIdentity, idempotency_key: str,
+    ) -> ApiResult:
+        result = self._post(
+            f"/projects/{project_id}/steps/{step_id}/finish",
+            {"outcome_fact_id": outcome_fact_id},
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
+        )
+        if result.ok:
+            step = Step.model_validate(result.data, strict=True)
+            assert step.id == step_id and step.to == outcome_fact_id
+            result.data = step
+        return result
 
     def record_runtime_event(
         self,

@@ -209,6 +209,31 @@ def validate_facts_exist(
             raise HTTPException(404, f"Fact {fid} not found")
 
 
+def fact_to_model(conn: sqlite3.Connection, row: sqlite3.Row) -> Fact:
+    project_id = row["project_id"]
+    fact_id = row["id"]
+    sources = conn.execute(
+        "SELECT source_fact_id FROM fact_sources WHERE project_id = ? AND fact_id = ? "
+        "ORDER BY source_fact_id",
+        (project_id, fact_id),
+    ).fetchall()
+    artifacts = conn.execute(
+        "SELECT artifact_id FROM fact_artifacts WHERE project_id = ? AND fact_id = ? "
+        "ORDER BY artifact_id",
+        (project_id, fact_id),
+    ).fetchall()
+    return Fact(
+        id=fact_id,
+        description=row["description"],
+        producer_step_id=row["producer_step_id"],
+        producer_execution_id=row["producer_execution_id"],
+        kind=row["kind"] or "observation",
+        created_at=row["created_at"],
+        source_fact_ids=[source["source_fact_id"] for source in sources],
+        artifact_ids=[artifact["artifact_id"] for artifact in artifacts],
+    )
+
+
 # ── Goal helpers ───────────────────────────────────────────────────────
 
 def validate_goal_exists(conn: sqlite3.Connection, project_id: str, goal_id: str) -> None:
@@ -481,7 +506,7 @@ def build_project_detail(
     ).fetchall()
     return ProjectDetail(
         project=project_meta_from_row(row),
-        facts=[Fact(**dict(fact)) for fact in facts],
+        facts=[fact_to_model(conn, fact) for fact in facts],
         steps=build_steps(conn, project_id),
         goals=build_goals(conn, project_id),
         findings=build_findings(conn, project_id),

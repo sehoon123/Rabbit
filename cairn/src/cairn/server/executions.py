@@ -2,20 +2,40 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import sqlite3
+from typing import Any, Generic, TypeVar
 import uuid
 
 from fastapi import HTTPException
+from pydantic import ValidationError
+import rfc8785
 
+from cairn.server.commands import (
+    IdempotencyConflict,
+    StoredReceipt,
+    canonical_request_hash,
+    load_receipt,
+    record_receipt,
+)
+from cairn.server.db import get_conn
 from cairn.server.finding_projection import sync_finding
-from cairn.server.models import CreateFindingRequest
+from cairn.server.models import (
+    CreateFindingRequest,
+    Fact,
+    FinishStepRequest,
+    PublishFactRequest,
+    Step,
+)
 from cairn.server.services import (
     check_project_active,
+    fact_to_model,
     get_step_or_404,
     get_step_timeout,
     next_fact_id,
     next_finding_id,
+    step_to_model,
 )
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -27,6 +47,16 @@ class ExecuteIdentity:
     project_epoch: int
     generation: int
     lease_expires_at: str
+
+
+_ResultModel = TypeVar("_ResultModel", Fact, Step)
+
+
+@dataclass(frozen=True, slots=True)
+class ExecuteCommandResult(Generic[_ResultModel]):
+    value: _ResultModel
+    metadata: dict[str, int | str]
+    replayed: bool
 
 
 def _now_and_expiry(timeout_seconds: int) -> tuple[str, str]:
@@ -365,6 +395,12 @@ def conclude_execute(
         "VALUES (?, ?, ?, ?, ?, 'observation', ?)",
         (fact_id, project_id, description, step_id, execution_id, now),
     )
+    conn.execute(
+        "INSERT INTO fact_sources (project_id, fact_id, source_fact_id) "
+        "SELECT project_id, ?, fact_id FROM step_sources "
+        "WHERE project_id = ? AND step_id = ? ORDER BY fact_id",
+        (fact_id, project_id, step_id),
+    )
     step_update = conn.execute(
         "UPDATE steps SET to_fact_id = ?, active_execution_id = NULL, worker = ?, "
         "last_heartbeat_at = ?, concluded_at = ? "
@@ -467,6 +503,638 @@ def conclude_execute(
         "event_seq": int(revisions["event_seq"]),
     }
     return fact_row, step_row, finding_row, metadata, now
+
+
+def _strict_equal(actual: Any, expected: Any) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return set(actual) == set(expected) and all(
+            _strict_equal(actual[key], value) for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _strict_equal(left, right) for left, right in zip(actual, expected, strict=True)
+        )
+    return actual == expected
+
+
+def _relation_metadata(ids: list[str]) -> dict[str, int | list[str] | str]:
+    ordered = sorted(ids)
+    return {
+        "total_count": len(ordered),
+        "sample": ordered[:8],
+        "sha256": hashlib.sha256(rfc8785.dumps(ordered)).hexdigest(),
+    }
+
+
+def _execute_binding(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+    owner_actor: str,
+) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT e.* FROM executions e "
+        "JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
+        "WHERE e.execution_id = ? AND e.project_id = ? AND e.step_id = ? "
+        "AND e.kind = 'execute' AND e.owner_actor = ? "
+        "AND e.project_epoch = ? AND e.generation = ?",
+        (execution_id, project_id, step_id, owner_actor, project_epoch, generation),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(409, "Execute identity is not current")
+    return row
+
+
+def _request_hash(
+    *, path: str, body: PublishFactRequest | FinishStepRequest, identity: dict[str, Any]
+) -> str:
+    try:
+        return canonical_request_hash(
+            method="POST",
+            path=path,
+            body=body.model_dump(mode="json"),
+            identity=identity,
+            expected_planning_revision=None,
+        )
+    except rfc8785.CanonicalizationError as exc:
+        raise HTTPException(422, "Request cannot be canonicalized") from exc
+
+
+def _load_command_receipt(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    actor_id: str,
+    submission_key: str,
+    request_hash: str,
+    command: str,
+) -> StoredReceipt | None:
+    try:
+        return load_receipt(
+            conn,
+            scope_key=f"project:{project_id}",
+            actor_id=actor_id,
+            submission_key=submission_key,
+            request_hash=request_hash,
+        )
+    except IdempotencyConflict as exc:
+        raise HTTPException(
+            409, {"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)}
+        ) from exc
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise HTTPException(409, f"Execute {command} receipt is invalid") from exc
+
+
+def _base_metadata(
+    execution: sqlite3.Row, revisions: sqlite3.Row
+) -> dict[str, int | str]:
+    return {
+        "execution_id": execution["execution_id"],
+        "project_epoch": int(execution["project_epoch"]),
+        "generation": int(execution["generation"]),
+        "lease_expires_at": execution["lease_expires_at"],
+        "knowledge_revision": int(revisions["knowledge_revision"]),
+        "planning_revision": int(revisions["planning_revision"]),
+        "event_seq": int(revisions["event_seq"]),
+    }
+
+
+def _validate_receipt_envelope(
+    receipt: StoredReceipt,
+    *,
+    project_id: str,
+    actor_id: str,
+    submission_key: str,
+    request_hash: str,
+    path: str,
+    execution_id: str,
+    command: str,
+) -> None:
+    if (
+        receipt.scope_key != f"project:{project_id}"
+        or receipt.project_id != project_id
+        or receipt.actor_id != actor_id
+        or receipt.submission_key != submission_key
+        or receipt.request_hash != request_hash
+        or receipt.method != "POST"
+        or receipt.path != path
+        or receipt.execution_id != execution_id
+        or type(receipt.status_code) is not int
+        or receipt.status_code != 200
+        or type(receipt.response_meta) is not dict
+    ):
+        raise HTTPException(409, f"Execute {command} receipt is invalid")
+
+
+def _validate_publish_replay(
+    conn: sqlite3.Connection,
+    *,
+    receipt: StoredReceipt,
+    execution: sqlite3.Row,
+    project_id: str,
+    step_id: str,
+    actor_id: str,
+    submission_key: str,
+    request_hash: str,
+    path: str,
+) -> ExecuteCommandResult[Fact]:
+    invalid = HTTPException(409, "Execute publish receipt is invalid")
+    _validate_receipt_envelope(
+        receipt,
+        project_id=project_id,
+        actor_id=actor_id,
+        submission_key=submission_key,
+        request_hash=request_hash,
+        path=path,
+        execution_id=execution["execution_id"],
+        command="publish",
+    )
+    try:
+        fact = Fact.model_validate(receipt.response_body, strict=True)
+        body = fact.model_dump(mode="json")
+    except ValidationError as exc:
+        raise invalid from exc
+    if not _strict_equal(receipt.response_body, body):
+        raise invalid
+    row = conn.execute(
+        "SELECT * FROM facts WHERE project_id = ? AND id = ?",
+        (project_id, fact.id),
+    ).fetchone()
+    if row is None:
+        raise invalid
+    persisted = fact_to_model(conn, row)
+    if not _strict_equal(body, persisted.model_dump(mode="json")) or (
+        persisted.producer_step_id != step_id
+        or persisted.producer_execution_id != execution["execution_id"]
+    ):
+        raise invalid
+    published_events = conn.execute(
+        "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
+        "AND type = 'fact.published' ORDER BY event_seq",
+        (project_id, execution["execution_id"]),
+    ).fetchall()
+    matching_events: list[tuple[sqlite3.Row, Any]] = []
+    for candidate in published_events:
+        try:
+            candidate_payload = json.loads(candidate["payload_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise invalid from exc
+        if isinstance(candidate_payload, dict) and candidate_payload.get("fact_id") == fact.id:
+            matching_events.append((candidate, candidate_payload))
+    if len(matching_events) != 1:
+        raise invalid
+    event, payload = matching_events[0]
+    metadata = receipt.response_meta
+    if (
+        set(metadata) != {
+            "execution_id", "project_epoch", "generation", "lease_expires_at",
+            "knowledge_revision", "planning_revision", "event_seq", "fact_id",
+        }
+        or any(type(metadata.get(key)) is not int for key in (
+            "project_epoch", "generation", "knowledge_revision", "planning_revision", "event_seq",
+        ))
+    ):
+        raise invalid
+    expected_metadata = {
+        "execution_id": execution["execution_id"],
+        "project_epoch": int(execution["project_epoch"]),
+        "generation": int(execution["generation"]),
+        "lease_expires_at": metadata["lease_expires_at"],
+        "knowledge_revision": metadata["knowledge_revision"],
+        "planning_revision": metadata["planning_revision"],
+        "event_seq": event["event_seq"],
+        "fact_id": fact.id,
+    }
+    expected_payload = {
+        "artifact_ids": _relation_metadata(persisted.artifact_ids),
+        "event_seq": event["event_seq"],
+        "execution_id": execution["execution_id"],
+        "fact_id": fact.id,
+        "kind": fact.kind,
+        "knowledge_revision": metadata["knowledge_revision"],
+        "lease_expires_at": metadata["lease_expires_at"],
+        "planning_revision": metadata["planning_revision"],
+        "request_hash": request_hash,
+        "source_fact_ids": _relation_metadata(persisted.source_fact_ids),
+        "step_id": step_id,
+        "submission_key_sha256": hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+    }
+    if (
+        type(metadata.get("lease_expires_at")) is not str
+        or event["actor_id"] != actor_id
+        or event["created_at"] != receipt.created_at
+        or not _strict_equal(payload, expected_payload)
+        or not _strict_equal(metadata, expected_metadata)
+        or metadata["event_seq"] != event["event_seq"]
+    ):
+        raise invalid
+    return ExecuteCommandResult(fact, expected_metadata, True)
+
+
+def publish_fact_command(
+    *,
+    project_id: str,
+    step_id: str,
+    body: PublishFactRequest,
+    actor_id: str,
+    submission_key: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+) -> ExecuteCommandResult[Fact]:
+    path = f"/projects/{project_id}/steps/{step_id}/facts"
+    identity = {
+        "execution_id": execution_id,
+        "project_epoch": project_epoch,
+        "generation": generation,
+    }
+    request_hash = _request_hash(path=path, body=body, identity=identity)
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        execution = _execute_binding(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            execution_id=execution_id,
+            project_epoch=project_epoch,
+            generation=generation,
+            owner_actor=actor_id,
+        )
+        receipt = _load_command_receipt(
+            conn,
+            project_id=project_id,
+            actor_id=actor_id,
+            submission_key=submission_key,
+            request_hash=request_hash,
+            command="publish",
+        )
+        if receipt is not None:
+            return _validate_publish_replay(
+                conn,
+                receipt=receipt,
+                execution=execution,
+                project_id=project_id,
+                step_id=step_id,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                path=path,
+            )
+
+        now = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
+        current = require_active_execute(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            execution_id=execution_id,
+            project_epoch=project_epoch,
+            generation=generation,
+            owner_actor=actor_id,
+            now=now,
+        )
+        for fact_id in body.source_fact_ids:
+            source = conn.execute(
+                "SELECT 1 FROM facts WHERE id = ? AND project_id = ?", (fact_id, project_id)
+            ).fetchone()
+            if source is None:
+                raise HTTPException(404, f"Fact {fact_id} not found")
+        for artifact_id in body.artifact_ids:
+            artifact = conn.execute(
+                "SELECT project_id, execution_id FROM artifacts WHERE artifact_id = ?",
+                (artifact_id,),
+            ).fetchone()
+            if artifact is None or artifact["project_id"] != project_id:
+                raise HTTPException(404, f"Artifact {artifact_id} not found")
+            if artifact["execution_id"] not in (None, execution_id):
+                raise HTTPException(409, f"Artifact {artifact_id} belongs to another execution")
+
+        fact_id = next_fact_id(conn, project_id)
+        conn.execute(
+            "INSERT INTO facts "
+            "(id, project_id, description, producer_step_id, producer_execution_id, kind, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (fact_id, project_id, body.description, step_id, execution_id, body.kind, now),
+        )
+        for source_id in body.source_fact_ids:
+            conn.execute(
+                "INSERT INTO fact_sources (project_id, fact_id, source_fact_id) VALUES (?, ?, ?)",
+                (project_id, fact_id, source_id),
+            )
+        for artifact_id in body.artifact_ids:
+            conn.execute(
+                "INSERT INTO fact_artifacts (project_id, fact_id, artifact_id) VALUES (?, ?, ?)",
+                (project_id, fact_id, artifact_id),
+            )
+        updated = conn.execute(
+            "UPDATE projects SET knowledge_revision = knowledge_revision + 1, "
+            "event_seq = event_seq + 1 WHERE id = ? AND protocol_mode = 'strict_v1' "
+            "AND status = 'active' AND project_epoch = ?",
+            (project_id, project_epoch),
+        )
+        if updated.rowcount != 1:
+            raise HTTPException(409, "Execute identity is not current")
+        revisions = conn.execute(
+            "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        payload = {
+            "artifact_ids": _relation_metadata(body.artifact_ids),
+            "event_seq": int(revisions["event_seq"]),
+            "execution_id": execution_id,
+            "fact_id": fact_id,
+            "kind": body.kind,
+            "knowledge_revision": int(revisions["knowledge_revision"]),
+            "lease_expires_at": current["lease_expires_at"],
+            "planning_revision": int(revisions["planning_revision"]),
+            "request_hash": request_hash,
+            "source_fact_ids": _relation_metadata(body.source_fact_ids),
+            "step_id": step_id,
+            "submission_key_sha256": hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+        }
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        if len(payload_json.encode("utf-8")) > 16 * 1024:
+            raise HTTPException(413, "Fact event payload exceeds 16 KiB")
+        conn.execute(
+            "INSERT INTO events "
+            "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+            "VALUES (?, ?, 'fact.published', ?, ?, ?, ?)",
+            (project_id, revisions["event_seq"], execution_id, actor_id, now, payload_json),
+        )
+        row = conn.execute(
+            "SELECT * FROM facts WHERE project_id = ? AND id = ?", (project_id, fact_id)
+        ).fetchone()
+        result = fact_to_model(conn, row)
+        metadata = _base_metadata(current, revisions) | {"fact_id": fact_id}
+        record_receipt(
+            conn,
+            scope_key=f"project:{project_id}",
+            project_id=project_id,
+            actor_id=actor_id,
+            submission_key=submission_key,
+            request_hash=request_hash,
+            method="POST",
+            path=path,
+            execution_id=execution_id,
+            status_code=200,
+            response_body=result.model_dump(mode="json"),
+            response_meta=metadata,
+            created_at=now,
+        )
+        return ExecuteCommandResult(result, metadata, False)
+
+
+def _validate_finish_replay(
+    conn: sqlite3.Connection,
+    *,
+    receipt: StoredReceipt,
+    execution: sqlite3.Row,
+    project_id: str,
+    step_id: str,
+    actor_id: str,
+    submission_key: str,
+    request_hash: str,
+    path: str,
+) -> ExecuteCommandResult[Step]:
+    invalid = HTTPException(409, "Execute finish receipt is invalid")
+    _validate_receipt_envelope(
+        receipt,
+        project_id=project_id,
+        actor_id=actor_id,
+        submission_key=submission_key,
+        request_hash=request_hash,
+        path=path,
+        execution_id=execution["execution_id"],
+        command="finish",
+    )
+    try:
+        step = Step.model_validate(receipt.response_body, strict=True)
+        body = step.model_dump(mode="json", by_alias=True)
+    except ValidationError as exc:
+        raise invalid from exc
+    row = conn.execute(
+        "SELECT * FROM steps WHERE project_id = ? AND id = ?", (project_id, step_id)
+    ).fetchone()
+    if row is None:
+        raise invalid
+    persisted = step_to_model(conn, row, project_id)
+    if (
+        not _strict_equal(receipt.response_body, body)
+        or not _strict_equal(body, persisted.model_dump(mode="json", by_alias=True))
+        or step.id != step_id
+        or step.to is None
+        or execution["status"] != "succeeded"
+        or execution["finished_at"] != receipt.created_at
+        or row["active_execution_id"] is not None
+    ):
+        raise invalid
+    fact = conn.execute(
+        "SELECT producer_step_id, producer_execution_id FROM facts "
+        "WHERE project_id = ? AND id = ?",
+        (project_id, step.to),
+    ).fetchone()
+    events = conn.execute(
+        "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
+        "AND type = 'step.finished' ORDER BY event_seq",
+        (project_id, execution["execution_id"]),
+    ).fetchall()
+    if fact is None or tuple(fact) != (step_id, execution["execution_id"]) or len(events) != 1:
+        raise invalid
+    event = events[0]
+    try:
+        payload = json.loads(event["payload_json"])
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise invalid from exc
+    metadata = receipt.response_meta
+    if (
+        set(metadata) != {
+            "execution_id", "project_epoch", "generation", "lease_expires_at",
+            "knowledge_revision", "planning_revision", "event_seq", "outcome_fact_id",
+        }
+        or any(type(metadata.get(key)) is not int for key in (
+            "project_epoch", "generation", "knowledge_revision", "planning_revision", "event_seq",
+        ))
+    ):
+        raise invalid
+    expected_metadata = {
+        "execution_id": execution["execution_id"],
+        "project_epoch": int(execution["project_epoch"]),
+        "generation": int(execution["generation"]),
+        "lease_expires_at": metadata["lease_expires_at"],
+        "knowledge_revision": metadata["knowledge_revision"],
+        "planning_revision": metadata["planning_revision"],
+        "event_seq": event["event_seq"],
+        "outcome_fact_id": step.to,
+    }
+    expected_payload = {
+        "event_seq": event["event_seq"],
+        "fact_id": step.to,
+        "knowledge_revision": metadata["knowledge_revision"],
+        "lease_expires_at": metadata["lease_expires_at"],
+        "planning_revision": metadata["planning_revision"],
+        "request_hash": request_hash,
+        "step_id": step_id,
+        "submission_key_sha256": hashlib.sha256(submission_key.encode("utf-8")).hexdigest(),
+    }
+    if (
+        type(metadata.get("lease_expires_at")) is not str
+        or not _strict_equal(payload, expected_payload)
+        or event["actor_id"] != actor_id
+        or event["created_at"] != receipt.created_at
+        or metadata["event_seq"] != event["event_seq"]
+        or not _strict_equal(metadata, expected_metadata)
+    ):
+        raise invalid
+    return ExecuteCommandResult(step, expected_metadata, True)
+
+
+def finish_step_command(
+    *,
+    project_id: str,
+    step_id: str,
+    body: FinishStepRequest,
+    actor_id: str,
+    submission_key: str,
+    execution_id: str,
+    project_epoch: int,
+    generation: int,
+) -> ExecuteCommandResult[Step]:
+    path = f"/projects/{project_id}/steps/{step_id}/finish"
+    identity = {
+        "execution_id": execution_id,
+        "project_epoch": project_epoch,
+        "generation": generation,
+    }
+    request_hash = _request_hash(path=path, body=body, identity=identity)
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        execution = _execute_binding(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            execution_id=execution_id,
+            project_epoch=project_epoch,
+            generation=generation,
+            owner_actor=actor_id,
+        )
+        receipt = _load_command_receipt(
+            conn,
+            project_id=project_id,
+            actor_id=actor_id,
+            submission_key=submission_key,
+            request_hash=request_hash,
+            command="finish",
+        )
+        if receipt is not None:
+            return _validate_finish_replay(
+                conn,
+                receipt=receipt,
+                execution=execution,
+                project_id=project_id,
+                step_id=step_id,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                path=path,
+            )
+
+        now = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
+        current = require_active_execute(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            execution_id=execution_id,
+            project_epoch=project_epoch,
+            generation=generation,
+            owner_actor=actor_id,
+            now=now,
+        )
+        fact = conn.execute(
+            "SELECT producer_step_id, producer_execution_id FROM facts "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, body.outcome_fact_id),
+        ).fetchone()
+        if fact is None:
+            raise HTTPException(404, f"Fact {body.outcome_fact_id} not found")
+        if fact["producer_step_id"] != step_id or fact["producer_execution_id"] != execution_id:
+            raise HTTPException(409, "Outcome Fact was not produced by this execution")
+        step_update = conn.execute(
+            "UPDATE steps SET to_fact_id = ?, active_execution_id = NULL, "
+            "last_heartbeat_at = ?, concluded_at = ? "
+            "WHERE id = ? AND project_id = ? AND generation = ? AND active_execution_id = ? "
+            "AND to_fact_id IS NULL AND concluded_at IS NULL AND abandoned = 0 "
+            "AND reconciliation_required = 0",
+            (body.outcome_fact_id, now, now, step_id, project_id, generation, execution_id),
+        )
+        execution_update = conn.execute(
+            "UPDATE executions SET status = 'succeeded', finished_at = ?, cleanup_confirmed = 0 "
+            "WHERE execution_id = ? AND project_id = ? AND step_id = ? AND kind = 'execute' "
+            "AND owner_actor = ? AND project_epoch = ? AND generation = ? "
+            "AND status IN ('claimed', 'running') AND revoked_at IS NULL AND lease_expires_at > ?",
+            (now, execution_id, project_id, step_id, actor_id, project_epoch, generation, now),
+        )
+        if step_update.rowcount != 1 or execution_update.rowcount != 1:
+            raise HTTPException(409, "Execute identity is not current")
+        updated = conn.execute(
+            "UPDATE projects SET planning_revision = planning_revision + 1, "
+            "event_seq = event_seq + 1 WHERE id = ? AND protocol_mode = 'strict_v1' "
+            "AND status = 'active' AND project_epoch = ?",
+            (project_id, project_epoch),
+        )
+        if updated.rowcount != 1:
+            raise HTTPException(409, "Execute identity is not current")
+        revisions = conn.execute(
+            "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        payload = json.dumps(
+            {
+                "event_seq": int(revisions["event_seq"]),
+                "fact_id": body.outcome_fact_id,
+                "knowledge_revision": int(revisions["knowledge_revision"]),
+                "lease_expires_at": current["lease_expires_at"],
+                "planning_revision": int(revisions["planning_revision"]),
+                "request_hash": request_hash,
+                "step_id": step_id,
+                "submission_key_sha256": hashlib.sha256(
+                    submission_key.encode("utf-8")
+                ).hexdigest(),
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        conn.execute(
+            "INSERT INTO events "
+            "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+            "VALUES (?, ?, 'step.finished', ?, ?, ?, ?)",
+            (project_id, revisions["event_seq"], execution_id, actor_id, now, payload),
+        )
+        row = conn.execute(
+            "SELECT * FROM steps WHERE project_id = ? AND id = ?", (project_id, step_id)
+        ).fetchone()
+        result = step_to_model(conn, row, project_id)
+        metadata = _base_metadata(current, revisions) | {"outcome_fact_id": body.outcome_fact_id}
+        record_receipt(
+            conn,
+            scope_key=f"project:{project_id}",
+            project_id=project_id,
+            actor_id=actor_id,
+            submission_key=submission_key,
+            request_hash=request_hash,
+            method="POST",
+            path=path,
+            execution_id=execution_id,
+            status_code=200,
+            response_body=result.model_dump(mode="json", by_alias=True),
+            response_meta=metadata,
+            created_at=now,
+        )
+        return ExecuteCommandResult(result, metadata, False)
 
 
 def require_current_claim_receipt(

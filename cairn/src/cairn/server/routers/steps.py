@@ -15,7 +15,9 @@ from cairn.server.executions import (
     check_execute_claim_target,
     claim_execute,
     conclude_execute,
+    finish_step_command,
     heartbeat_execute,
+    publish_fact_command,
     release_execute,
     require_active_execute,
     require_current_claim_receipt,
@@ -26,12 +28,15 @@ from cairn.server.models import (
     CreateStepRequest,
     ExecuteClaimRequest,
     Fact,
+    FinishStepRequest,
     HeartbeatRequest,
+    PublishFactRequest,
     Step,
     UpdateStepRequest,
 )
 from cairn.server.services import (
     check_project_active,
+    fact_to_model,
     finding_to_model,
     get_step_or_404,
     next_step_id,
@@ -655,7 +660,7 @@ def conclude_transition(
                 finding=body.finding,
             )
             result = ConcludeResponse(
-                fact=Fact(id=fact_row["id"], description=fact_row["description"]),
+                fact=fact_to_model(conn, fact_row),
                 step=step_to_model(conn, step_row, project_id),
                 finding=finding_to_model(finding_row) if finding_row is not None else None,
             )
@@ -684,6 +689,91 @@ def conclude_transition(
     response.headers["X-Rabbit-Event-Seq"] = str(metadata["event_seq"])
     response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
     return result
+
+
+def _require_execute_actor(request: Request) -> str:
+    actor_id = getattr(request.state, "actor_id", None)
+    if getattr(request.state, "auth_kind", None) != "internal" or not actor_id:
+        raise HTTPException(403, "Execute commands require authenticated host authority")
+    return actor_id
+
+
+def _set_execute_command_headers(
+    response: Response, metadata: dict[str, int | str], replayed: bool
+) -> None:
+    for header, key in (
+        ("X-Rabbit-Execution-Id", "execution_id"),
+        ("X-Rabbit-Project-Epoch", "project_epoch"),
+        ("X-Rabbit-Generation", "generation"),
+        ("X-Rabbit-Lease-Expires-At", "lease_expires_at"),
+        ("X-Rabbit-Knowledge-Revision", "knowledge_revision"),
+        ("X-Rabbit-Planning-Revision", "planning_revision"),
+        ("X-Rabbit-Event-Seq", "event_seq"),
+    ):
+        response.headers[header] = str(metadata[key])
+    response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
+
+
+@router.post(
+    "/projects/{project_id}/steps/{step_id}/facts",
+    response_model=Fact,
+)
+def publish_fact(
+    project_id: str,
+    step_id: str,
+    body: PublishFactRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**53 - 1)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**53 - 1)],
+):
+    result = publish_fact_command(
+        project_id=project_id,
+        step_id=step_id,
+        body=body,
+        actor_id=_require_execute_actor(request),
+        submission_key=submission_key,
+        execution_id=str(execution_id),
+        project_epoch=project_epoch,
+        generation=generation,
+    )
+    _set_execute_command_headers(response, result.metadata, result.replayed)
+    return result.value
+
+
+@router.post(
+    "/projects/{project_id}/steps/{step_id}/finish",
+    response_model=Step,
+)
+def finish_step(
+    project_id: str,
+    step_id: str,
+    body: FinishStepRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**53 - 1)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**53 - 1)],
+):
+    result = finish_step_command(
+        project_id=project_id,
+        step_id=step_id,
+        body=body,
+        actor_id=_require_execute_actor(request),
+        submission_key=submission_key,
+        execution_id=str(execution_id),
+        project_epoch=project_epoch,
+        generation=generation,
+    )
+    _set_execute_command_headers(response, result.metadata, result.replayed)
+    return result.value
 
 
 @router.post(

@@ -8,7 +8,7 @@ R0 branch: `dot/r0-v02` at `3a8cd27`
 
 Latest platform WIP implementation: bounded Project status receipt/CAS (`43e3b9d` + fourth-review cookie/auth/refresh/delete fencing follow-ups); fifth GPT-6.2 Sol re-review pending and deprioritized behind the current automation measurement work
 
-Current automation status: S1/PR-03 Unit C remains WIP; final convergence findings are fixed and locally verified, with no additional review or acceptance loop claimed. The S2 additive migration v2 foundation is GPT-6.2 accepted with notes for the documented offline single-migrator procedure, but no live Fact endpoint exists. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
+Current automation status: S1/PR-03 Unit C remains WIP; final convergence findings are fixed and locally verified, with no additional review or acceptance loop claimed. The S2 additive migration v2 foundation is GPT-6.2 accepted with notes, and the S2a live Fact plus existing-Fact finish Server/client foundation is implemented with review pending. ToolDispatcher, CLI bridge, SDK, context/resource/security/target work, and migration v3 remain absent. Unit A's final acceptance remains pending, Unit B is accepted with notes, and S0 remains WIP; no performance gain is established.
 
 이 문서는 현재 구현, 검증, 리뷰와 남은 작업의 기준이다. 이후 각 개발 단위는 코드·테스트와 함께 이 문서를 갱신한다. `implemented`는 코드가 있다는 뜻이며, `reviewed`와 `live_verified`를 대신하지 않는다.
 
@@ -33,7 +33,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | R1 / PR-04 | `not_started` | candidate migration 기반과 confirmed/verified 구분 fixture | verification endpoint, subject hash CAS, UI/export gate |
 | R1 / PR-05 | `in_progress` | Execute claim, heartbeat, release, conclude fence; durable claim/commit/runtime-terminal keys; stale-write fence; response-loss recovery; lease expiry; receipt-backed stop/resume project-epoch CAS; host-only receipt-backed lifecycle 수신; dispatcher `runtime_terminal` producer와 worker-independent event-only restart recovery | trusted reconciliation, automatic reclaim, Decide identity, late lifecycle reconciliation |
 | R2 / PR-06 | `in_progress` | POSIX LocalProcess의 communicate 단일 signalling/reap owner, 비동기 cancel/kill request, clean EOF 관측, bounded TERM→KILL, container exec/stream 보수적 관측; Execute control outcome의 `runtime_terminal` 제출 | root-exit child를 reuse-safe하게 소유하는 supervisor, Windows Job/process tree, container child certainty, `cleanup_confirmed` producer |
-| S2 migration v2 foundation | `implemented; accepted_with_notes` | ordered immutable migration registry와 canonical `fact_sources` same-project provenance storage | live Fact endpoint, Dispatcher/tools/security/target access |
+| S2a live Fact Server/client | `implemented; review_pending` | accepted v2 storage 위 execution-fenced live Fact publish, same-execution existing-Fact finish, canonical provenance projection, client retry/validation | ToolDispatcher, CLI bridge, SDK, context/resources/security/target, migration v3 |
 | R3 이후 | `not_started` | 기존 Pi CLI baseline 보존; S2 provenance storage foundation만 구현 | SDK sidecar, parity, live Fact endpoint, auth/evidence/Burp, 평가 |
 
 ### S1/PR-03 Unit A immutable Decision claim
@@ -135,7 +135,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 ## 다음 작업 순서
 
 1. Unit A final acceptance는 별도 pending으로 유지한다; Unit C에는 추가 review/acceptance loop를 기록하지 않는다.
-2. S2에서 SDK보다 먼저 controlled managed-CLI live Fact와 terminal Fact reference-or-create invariant를 구현한다. 이후 resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
+2. S2a Server/client foundation review 뒤 controlled managed-CLI/controller-tool 연결을 별도 단위로 구현한다. 이후 resource/dependency admission, context view/lookup telemetry, managed-CLI/SDK parity 순이며 parity digest가 맞지 않으면 B1은 `not_run`이다.
 3. bounded Project status receipt/CAS review, trusted reconciliation, reuse-safe supervisor와 automatic reclaim은 WIP/blocker 상태를 유지한다. Cleanup만으로 `reconciliation_required`를 지우거나 `cleanup_confirmed` producer를 추가하지 않는다.
 
 ## 최근 검증

@@ -30,8 +30,16 @@ class Settings(BaseModel):
 
 
 class Fact(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: str
     description: str
+    producer_step_id: str | None = None
+    producer_execution_id: str | None = None
+    kind: Literal["observation", "inference", "negative_result", "execution_error"] = "observation"
+    created_at: str | None = None
+    source_fact_ids: list[str] = Field(default_factory=list)
+    artifact_ids: list[str] = Field(default_factory=list)
 
 
 class Goal(BaseModel):
@@ -175,7 +183,11 @@ _MAX_PLAN_DESCRIPTION_BYTES = 16 * 1024
 def _validate_plan_description(value: str) -> str:
     if not value.strip():
         raise ValueError("must not be blank")
-    if len(value.encode("utf-8")) > _MAX_PLAN_DESCRIPTION_BYTES:
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("must be valid UTF-8") from exc
+    if len(encoded) > _MAX_PLAN_DESCRIPTION_BYTES:
         raise ValueError("must be at most 16 KiB in UTF-8")
     return value
 
@@ -587,6 +599,38 @@ class ConcludeRequest(BaseModel):
         if not text:
             raise ValueError("must not be empty")
         return text
+
+
+class PublishFactRequest(_StrictPlanModel):
+    description: str = Field(min_length=1, max_length=16 * 1024)
+    kind: Literal["observation", "inference", "negative_result", "execution_error"]
+    source_fact_ids: list[str] = Field(default_factory=list, max_length=64)
+    artifact_ids: list[str] = Field(default_factory=list, max_length=64)
+
+    @field_validator("description")
+    @classmethod
+    def validate_description(cls, value: str) -> str:
+        return _validate_plan_description(value)
+
+    @field_validator("source_fact_ids", "artifact_ids")
+    @classmethod
+    def validate_ids(cls, value: list[str]) -> list[str]:
+        if any(not identifier.strip() or len(identifier) > 256 for identifier in value):
+            raise ValueError("ids must be non-blank and at most 256 characters")
+        if len(value) != len(set(value)):
+            raise ValueError("ids must not contain duplicates")
+        return value
+
+
+class FinishStepRequest(_StrictPlanModel):
+    outcome_fact_id: str = Field(min_length=1, max_length=256)
+
+    @field_validator("outcome_fact_id")
+    @classmethod
+    def validate_outcome_fact_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
 
 
 class CompleteRequest(BaseModel):

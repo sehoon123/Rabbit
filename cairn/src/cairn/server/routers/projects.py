@@ -21,7 +21,6 @@ from cairn.server.models import (
     CompleteRequest,
     CreateProjectRequest,
     DecideClaimRequest,
-    Fact,
     Goal,
     Hint,
     HeartbeatRequest,
@@ -44,6 +43,7 @@ from cairn.server.services import (
     clear_project_decide,
     expire_decide_leases,
     expire_workers,
+    fact_to_model,
     get_project_or_404,
     goal_to_model,
     next_fact_id,
@@ -79,12 +79,12 @@ def list_projects():
                 (SELECT COUNT(*) FROM goals WHERE project_id = p.id) AS goal_count,
                 (SELECT COUNT(*) FROM findings WHERE project_id = p.id) AS finding_count,
                 (SELECT COUNT(*) FROM hints WHERE project_id = p.id) AS hint_count,
-                EXISTS(
+                (p.knowledge_revision > p.acknowledged_knowledge_revision OR EXISTS(
                     SELECT 1 FROM events e
                     WHERE e.project_id = p.id
                       AND e.event_seq > p.acknowledged_decision_event_seq
                       AND e.type IN ({relevant_placeholders})
-                ) AS decision_event_pending
+                )) AS decision_event_pending
             FROM projects p
             ORDER BY p.created_at
         """, RELEVANT_DECISION_EVENT_TYPES).fetchall()
@@ -210,7 +210,9 @@ def create_project(
                     created_at=now,
                     decide=None,
                 ),
-                facts=[Fact(id="origin", description=body.origin)],
+                facts=[fact_to_model(conn, conn.execute(
+                    "SELECT * FROM facts WHERE project_id = ? AND id = 'origin'", (pid,)
+                ).fetchone())],
                 steps=[],
                 goals=[
                     Goal(
@@ -764,8 +766,9 @@ def reopen_project(project_id: str, body: ReopenRequest, request: Request):
 
         # Create fact recording the reopen
         conn.execute(
-            "INSERT INTO facts (id, project_id, description) VALUES (?, ?, ?)",
-            (fact_id, project_id, body.description),
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES (?, ?, ?, 'observation', ?)",
+            (fact_id, project_id, body.description, now),
         )
         conn.execute(
             "INSERT INTO steps (id, project_id, to_fact_id, description, goal_id, priority, "
@@ -812,7 +815,9 @@ def reopen_project(project_id: str, body: ReopenRequest, request: Request):
         first_goal = completed_goals[0] if completed_goals else None
         return ReopenResponse(
             project=project_meta_from_row(updated_project),
-            fact=Fact(id=fact_id, description=body.description),
+            fact=fact_to_model(conn, conn.execute(
+                "SELECT * FROM facts WHERE project_id = ? AND id = ?", (project_id, fact_id)
+            ).fetchone()),
             step=step_to_model(conn, updated_step, project_id),
             goal=Goal(
                 id=first_goal["id"], description=first_goal["description"],

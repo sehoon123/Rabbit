@@ -348,7 +348,8 @@ def test_project_workflow_create_conclude_complete_and_reopen(client: TestClient
         json={"worker": "executor", "description": "new fact"},
     )
     assert response.status_code == 200
-    assert response.json()["fact"] == {"id": "f001", "description": "new fact"}
+    assert response.json()["fact"]["id"] == "f001"
+    assert response.json()["fact"]["description"] == "new fact"
 
     # Complete goal
     response = client.post(
@@ -370,7 +371,8 @@ def test_project_workflow_create_conclude_complete_and_reopen(client: TestClient
     assert response.status_code == 200
     payload = response.json()
     assert payload["project"]["status"] == "active"
-    assert payload["fact"] == {"id": "f002", "description": "human correction"}
+    assert payload["fact"]["id"] == "f002"
+    assert payload["fact"]["description"] == "human correction"
 
 
 def test_hint_creation_is_atomic_idempotent_and_advances_knowledge(client: TestClient) -> None:

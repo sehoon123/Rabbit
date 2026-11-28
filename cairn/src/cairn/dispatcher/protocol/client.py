@@ -19,14 +19,18 @@ from requests.structures import CaseInsensitiveDict
 from cairn.server.models import (
     ConcludeResponse,
     DecisionState,
+    Fact,
+    FinishStepRequest,
     PlanCommit,
     PlanDeltaRequest,
     ProjectDetail,
     ProjectMeta,
     ProjectSummary,
+    PublishFactRequest,
     RuntimeLifecycleEventRequest,
     RuntimeLifecycleEventResponse,
     Settings,
+    Step,
 )
 
 LOG = logging.getLogger(__name__)
@@ -274,6 +278,32 @@ class ExecuteIdentity:
         }
 
 
+def validate_execute_command_headers(
+    headers: Mapping[str, str], identity: ExecuteIdentity
+) -> tuple[int, int, int]:
+    values = CaseInsensitiveDict(headers)
+    returned = ExecuteIdentity.from_headers(values)
+    try:
+        revisions = tuple(
+            _parse_canonical_integer(values[name])
+            for name in (
+                "X-Rabbit-Knowledge-Revision",
+                "X-Rabbit-Planning-Revision",
+                "X-Rabbit-Event-Seq",
+            )
+        )
+        replayed = values["X-Rabbit-Receipt-Replayed"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("response has malformed Execute command headers") from exc
+    if (
+        returned != identity
+        or any(value < 0 or value > _IJSON_MAX_INTEGER for value in revisions)
+        or replayed not in {"true", "false"}
+    ):
+        raise ValueError("response has malformed Execute command headers")
+    return revisions
+
+
 @dataclass(slots=True)
 class ApiResult:
     status_code: int
@@ -307,6 +337,8 @@ class CairnClient:
         self._summary_adapter = TypeAdapter(list[ProjectSummary])
         self._runtime_event_adapter = TypeAdapter(RuntimeLifecycleEventRequest)
         self._plan_delta_adapter = TypeAdapter(PlanDeltaRequest)
+        self._publish_fact_adapter = TypeAdapter(PublishFactRequest)
+        self._finish_step_adapter = TypeAdapter(FinishStepRequest)
         self._local = threading.local()
         self._sessions: dict[int, requests.Session] = {}
         self._sessions_lock = threading.Lock()
@@ -654,6 +686,100 @@ class CairnClient:
             json={"worker": worker},
             headers=headers,
         )
+
+    def publish_fact(
+        self,
+        project_id: str,
+        step_id: str,
+        description: str,
+        kind: str,
+        source_fact_ids: list[str],
+        artifact_ids: list[str],
+        identity: ExecuteIdentity,
+        idempotency_key: str,
+    ) -> ApiResult:
+        draft = self._publish_fact_adapter.validate_python(
+            {
+                "description": description,
+                "kind": kind,
+                "source_fact_ids": source_fact_ids,
+                "artifact_ids": artifact_ids,
+            },
+            strict=True,
+        )
+        body = draft.model_dump(mode="json")
+        path = f"/projects/{project_id}/steps/{step_id}/facts"
+        headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
+
+        def request() -> ApiResult:
+            result = self._request_json("POST", path, json=body, headers=headers)
+            if result.ok:
+                try:
+                    if not isinstance(result.data, dict) or set(result.data) != set(Fact.model_fields):
+                        raise ValueError("Fact response fields are malformed")
+                    fact = Fact.model_validate(result.data, strict=True)
+                    validate_execute_command_headers(result.headers, identity)
+                    if (
+                        fact.producer_step_id != step_id
+                        or fact.producer_execution_id != identity.execution_id
+                        or fact.description != description
+                        or fact.kind != kind
+                        or fact.source_fact_ids != sorted(source_fact_ids)
+                        or fact.artifact_ids != sorted(artifact_ids)
+                        or fact.created_at is None
+                    ):
+                        raise ValueError("Fact response does not match publish request")
+                    result.data = fact
+                except ValueError:
+                    result.uncertain = True
+            return result
+
+        result = request()
+        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+            result = request()
+        return result
+
+    def finish_step(
+        self,
+        project_id: str,
+        step_id: str,
+        outcome_fact_id: str,
+        identity: ExecuteIdentity,
+        idempotency_key: str,
+    ) -> ApiResult:
+        finish = self._finish_step_adapter.validate_python(
+            {"outcome_fact_id": outcome_fact_id}, strict=True,
+        )
+        body = finish.model_dump(mode="json")
+        path = f"/projects/{project_id}/steps/{step_id}/finish"
+        headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
+
+        def request() -> ApiResult:
+            result = self._request_json("POST", path, json=body, headers=headers)
+            if result.ok:
+                try:
+                    if not isinstance(result.data, dict) or set(result.data) != {
+                        "id", "from", "to", "description", "goal_id", "priority", "creator",
+                        "worker", "last_heartbeat_at", "created_at", "concluded_at", "abandoned",
+                    }:
+                        raise ValueError("Step response fields are malformed")
+                    step = Step.model_validate(result.data, strict=True)
+                    validate_execute_command_headers(result.headers, identity)
+                    if (
+                        step.id != step_id
+                        or step.to != outcome_fact_id
+                        or step.concluded_at is None
+                    ):
+                        raise ValueError("Step response does not match finish request")
+                    result.data = step
+                except ValueError:
+                    result.uncertain = True
+            return result
+
+        result = request()
+        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+            result = request()
+        return result
 
     def conclude_step(
         self,
