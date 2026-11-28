@@ -204,7 +204,10 @@ class ToolDispatcher:
                         time.sleep(_LOCK_POLL_SECONDS)
         finally:
             if not acquired:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     @staticmethod
     def _release_execution_lock(fd: int) -> None:
@@ -234,12 +237,12 @@ class ToolDispatcher:
         try:
             arguments = spec.validate(call.arguments)
             artifact_bytes = self._cheap_artifact_length(arguments)
+            self._recovery.preflight_call(self.context, call.call_id, artifact_bytes)
             if self._stopped():
                 fingerprint = hashlib.sha256(
                     self._canonical_input(call.name, arguments)
                 ).hexdigest()
                 return self._stopped_replay(call, fingerprint)
-            self._recovery.preflight_call(self.context, call.call_id, artifact_bytes)
             canonical = self._canonical_input(call.name, arguments)
             fingerprint = hashlib.sha256(canonical).hexdigest()
             reservation = self._recovery.admit_call(
@@ -845,8 +848,17 @@ class ToolDispatcher:
             spec = DEFAULT_TOOL_REGISTRY.get(call.name)
             try:
                 assert spec is not None
-                spec.validate(call.arguments)
-            except (AssertionError, TypeError, ValueError):
+                arguments = spec.validate(call.arguments)
+                if type(arguments) is ObservationDraft:
+                    self._cheap_artifact_length(arguments)
+                    self._validate_observation(arguments)
+                elif type(arguments) is FinishStepDraft:
+                    FinishStepRequest.model_validate(
+                        {"outcome_fact_id": arguments.outcome_fact_id}, strict=True,
+                    )
+                else:
+                    raise ValueError("unsupported stopped write")
+            except (AssertionError, TypeError, ValueError, UnicodeError):
                 pass
             else:
                 return self._result(

@@ -900,6 +900,17 @@ class CairnClient:
         ):
             raise ProtocolError("Expected Artifact metadata does not match request", 0)
         transport: dict[str, Any] = {}
+        stop_latch = threading.Event()
+
+        def operation_active() -> bool:
+            return not stop_latch.is_set() and (active is None or active())
+
+        def latched_send_guard() -> float:
+            if not operation_active():
+                raise ProtocolError("Artifact content read stopped", 0)
+            if send_guard is not None:
+                return send_guard()
+            return self._timeout if timeout is None else timeout
 
         def operation() -> bytes:
             path = f"/projects/{project_id}/artifacts/{artifact_id}/content"
@@ -924,7 +935,7 @@ class CairnClient:
                         ),
                         allow_redirects=False,
                         stream=True,
-                        send_guard=send_guard,
+                        send_guard=latched_send_guard,
                     )
             except requests.RequestException as exc:
                 raise ProtocolError("Artifact content transport failed", 0, str(exc)) from exc
@@ -956,7 +967,7 @@ class CairnClient:
             digest = hashlib.sha256()
             try:
                 for chunk in response.iter_content(chunk_size=_ARTIFACT_STREAM_CHUNK_BYTES):
-                    if active is not None and not active():
+                    if not operation_active():
                         raise ValueError("Artifact content read stopped")
                     if not chunk:
                         continue
@@ -976,7 +987,7 @@ class CairnClient:
             if (
                 len(content) != length
                 or digest.hexdigest() != metadata.sha256
-                or (active is not None and not active())
+                or not operation_active()
             ):
                 raise ProtocolError("Artifact content response is malformed", response.status_code)
             return bytes(content)
@@ -999,6 +1010,8 @@ class CairnClient:
         threading.Thread(target=run, daemon=True).start()
         while not finished.wait(_STREAM_STOP_POLL_SECONDS):
             if not active():
+                stop_latch.set()
+
                 def close_transport() -> None:
                     response_close = getattr(transport.get("response"), "close", None)
                     session_close = getattr(transport.get("session"), "close", None)
@@ -1016,6 +1029,7 @@ class CairnClient:
                 threading.Thread(target=close_transport, daemon=True).start()
                 raise ProtocolError("Artifact content read stopped", 0)
         if not active():
+            stop_latch.set()
             raise ProtocolError("Artifact content read stopped", 0)
         if failure:
             raise failure[0]
