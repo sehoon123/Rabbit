@@ -16,6 +16,7 @@ export const MAX_TOTAL_INPUT_BYTES = 32 * 1024 * 1024;
 export const MAX_TOTAL_OUTPUT_BYTES = 64 * 1024 * 1024;
 export const MAX_OUTPUT_QUEUE_BYTES = 16 * 1024 * 1024;
 export const MAX_RUN_SECONDS = 60 * 60;
+export const DEFAULT_DRAIN_GRACE_MS = 1_000;
 export const EXECUTABLE_ENV_ALLOWLIST = Object.freeze([
   "PI_API_KEY", "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TZ",
   "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
@@ -143,9 +144,11 @@ export class JsonlDecoder {
 
   push(chunk, onFrame) {
     const bytes = Buffer.from(chunk);
-    this.totalBytes += bytes.length;
-    if (this.totalBytes > this.maxTotalBytes) fail("total_input_too_large");
-    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, bytes]) : bytes;
+    const remaining = Math.max(0, this.maxTotalBytes - this.totalBytes);
+    const accepted = bytes.subarray(0, remaining);
+    const overBudget = accepted.length < bytes.length;
+    this.totalBytes += accepted.length;
+    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, accepted]) : accepted;
     const frames = [];
     for (;;) {
       const lf = this.buffer.indexOf(0x0a);
@@ -173,6 +176,7 @@ export class JsonlDecoder {
       onFrame?.(parsed);
     }
     if (this.buffer.length > this.maxFrameBytes) fail("frame_too_large");
+    if (overBudget) fail("total_input_too_large");
     return frames;
   }
 
@@ -237,11 +241,57 @@ function decodeCanonicalBase64(value, code = "invalid_content_base64") {
   return decoded;
 }
 
+const MEDIA_TYPE_TOKEN = /^[A-Za-z0-9!#$&^_.+-]+$/;
+
+export function canonicalizeMediaType(value) {
+  if (typeof value !== "string" || value.length < 3 || Buffer.byteLength(value, "utf8") > 255
+    || !/^[\x20-\x7e]+$/.test(value)) fail("invalid_tool_arguments");
+  const parts = [];
+  let start = 0;
+  let quoted = false;
+  let escaped = false;
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index];
+    if (quoted && escaped) escaped = false;
+    else if (quoted && character === "\\") escaped = true;
+    else if (character === "\"") quoted = !quoted;
+    else if (character === ";" && !quoted) {
+      parts.push(value.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  if (quoted || escaped) fail("invalid_tool_arguments");
+  parts.push(value.slice(start).trim());
+  const mediaParts = parts[0]?.split("/") ?? [];
+  if (mediaParts.length !== 2 || mediaParts.some((part) => !MEDIA_TYPE_TOKEN.test(part))) fail("invalid_tool_arguments");
+  let normalized = mediaParts.map((part) => part.toLowerCase()).join("/");
+  for (const parameter of parts.slice(1)) {
+    const equals = parameter.indexOf("=");
+    if (equals < 0) fail("invalid_tool_arguments");
+    const name = parameter.slice(0, equals).trim();
+    const parameterValue = parameter.slice(equals + 1).trim();
+    if (!MEDIA_TYPE_TOKEN.test(name) || !parameterValue) fail("invalid_tool_arguments");
+    if (parameterValue.startsWith("\"")) {
+      if (!parameterValue.endsWith("\"") || parameterValue.length < 2) fail("invalid_tool_arguments");
+      let parameterEscaped = false;
+      for (const character of parameterValue.slice(1, -1)) {
+        if (parameterEscaped) parameterEscaped = false;
+        else if (character === "\\") parameterEscaped = true;
+        else if (character === "\"") fail("invalid_tool_arguments");
+      }
+      if (parameterEscaped) fail("invalid_tool_arguments");
+    } else if (!MEDIA_TYPE_TOKEN.test(parameterValue)) fail("invalid_tool_arguments");
+    normalized += `;${name.toLowerCase()}=${parameterValue}`;
+  }
+  if (normalized.length > 255) fail("invalid_tool_arguments");
+  return normalized;
+}
+
 function artifactMatchesPublish(artifact, args) {
   if (!isRecord(args.artifact)) fail("invalid_tool_arguments");
   const content = decodeCanonicalBase64(args.artifact.content, "invalid_tool_arguments");
   return artifact.kind === args.artifact.kind
-    && artifact.media_type === args.artifact.media_type
+    && artifact.media_type === canonicalizeMediaType(args.artifact.media_type)
     && artifact.byte_length === content.length
     && artifact.sha256 === createHash("sha256").update(content).digest("hex");
 }
@@ -276,6 +326,7 @@ export function validateToolResult(value, pending) {
     : pending;
   if (name === "publish_observation") {
     if (value.step !== null || content !== null || value.terminate) fail("invalid_publish_result");
+    if (value.artifact !== null && value.artifact.key === null) fail("invalid_publish_result");
     if (value.artifact !== null && !artifactMatchesPublish(value.artifact, argumentsValue)) fail("publish_artifact_mismatch");
     if (value.status === "success" && (value.artifact === null || value.fact === null)) fail("invalid_publish_result");
     if (value.status !== "success" && value.fact !== null) fail("invalid_publish_result");
@@ -288,6 +339,7 @@ export function validateToolResult(value, pending) {
     } else if (value.step !== null || value.terminate) fail("invalid_finish_result");
   } else if (name === "read_artifact") {
     if (value.fact !== null || value.step !== null || value.terminate) fail("invalid_read_result");
+    if (value.artifact !== null && value.artifact.key !== null) fail("invalid_read_result");
     if (value.artifact !== null && value.artifact.artifact_id !== argumentsValue.artifact_id) fail("read_artifact_mismatch");
     if (value.status === "success") {
       if (value.artifact === null || content === null) fail("invalid_read_result");
@@ -370,11 +422,17 @@ export class ToolBroker {
       listeners.push([signal, listener]);
     }
     this.pending.set(requestId, { name, argumentsValue: retainedArguments, ...settle, cleanup });
+    const sendPromise = Promise.resolve(this.send({
+      v: PROTOCOL_VERSION, type: "tool_call", request_id: requestId,
+      pi_tool_call_id: externalId, name, arguments: retainedArguments,
+    }, { signals }));
+    void sendPromise.catch(() => {});
     try {
-      await this.send({
-        v: PROTOCOL_VERSION, type: "tool_call", request_id: requestId,
-        pi_tool_call_id: externalId, name, arguments: retainedArguments,
-      });
+      const first = await Promise.race([
+        sendPromise.then(() => ({ sent: true })),
+        result.then((value) => ({ value })),
+      ]);
+      return "value" in first ? first.value : await result;
     } catch (error) {
       if (this.pending.delete(requestId)) {
         cleanup();
@@ -382,7 +440,6 @@ export class ToolBroker {
       }
       throw error;
     }
-    return result;
   }
 
   accept(value) {
@@ -512,6 +569,18 @@ export async function loadSdk() {
   return import(PI_PACKAGE);
 }
 
+export function installDomainFinishHook(session, broker) {
+  const previous = session.agent.finishTurn;
+  const finishTurn = async (turn, signal) => {
+    const previousDecision = await previous?.call(session.agent, turn, signal);
+    return broker.domainFinished ? { action: "end" } : previousDecision;
+  };
+  session.agent.finishTurn = finishTurn;
+  return () => {
+    if (session.agent.finishTurn === finishTurn) session.agent.finishTurn = previous;
+  };
+}
+
 export async function runSession(start, {
   sdk, apiKey, broker, send, sessionAbortController, onSession = () => {}, isStopped = () => false,
 }) {
@@ -523,6 +592,7 @@ export async function runSession(start, {
   const privateDir = await mkdtemp(join(tmpdir(), "rabbit-pi-sdk-"));
   let session;
   let unsubscribe = () => {};
+  let restoreFinishTurn = () => {};
   let providerFailed = false;
   try {
     throwIfStopped();
@@ -538,6 +608,7 @@ export async function runSession(start, {
     const options = createSessionOptions(start, sdk, broker, sessionAbortController.signal, modelRuntime, model, privateDir);
     const created = await sdk.createAgentSession(options);
     session = created.session;
+    restoreFinishTurn = installDomainFinishHook(session, broker);
     onSession(session);
     throwIfStopped();
     unsubscribe = session.subscribe((event) => {
@@ -554,6 +625,7 @@ export async function runSession(start, {
     return providerFailed ? "provider_error" : broker.domainFinished ? "domain_finished" : "session_ended";
   } finally {
     unsubscribe();
+    restoreFinishTurn();
     session?.dispose();
     await rm(privateDir, { recursive: true, force: true });
   }
@@ -587,8 +659,9 @@ export class ProtocolWriter {
     this.onFailure(this.failure);
   }
 
-  send(value) {
+  send(value, { signal } = {}) {
     if (this.failure) return Promise.reject(this.failure);
+    if (signal?.aborted) return Promise.reject(new ProtocolError("output_write_aborted"));
     const encoded = Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
     if (encoded.length > this.maxFrameBytes) {
       const error = new ProtocolError("output_frame_too_large");
@@ -602,44 +675,58 @@ export class ProtocolWriter {
       this.fail(error);
       return Promise.reject(error);
     }
-    const operation = this.tail.then(() => this.write(encoded));
+    const operation = this.tail.then(() => {
+      if (signal?.aborted) throw new ProtocolError("output_write_aborted");
+      return this.write(encoded, signal);
+    });
     this.tail = operation.catch(() => {});
     return operation.finally(() => { this.queuedBytes -= encoded.length; });
   }
 
-  write(encoded) {
+  write(encoded, signal) {
     if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) => {
+      let settled = false;
+      let writeReturned = false;
       let waitingDrain = false;
       let callbackDone = false;
       const cleanup = () => {
         this.output.off?.("drain", onDrain);
         this.output.off?.("error", onWriteError);
         this.output.off?.("close", onWriteClose);
+        signal?.removeEventListener("abort", onAbort);
       };
       const done = () => {
-        if (!callbackDone || waitingDrain) return;
+        if (settled || !writeReturned || !callbackDone || waitingDrain) return;
+        settled = true;
         cleanup();
         resolve();
       };
-      const rejectWith = (code) => {
+      const rejectWith = (code, fatal = true) => {
+        if (settled) return;
+        settled = true;
         cleanup();
         const error = new ProtocolError(code);
-        this.fail(error);
+        if (fatal) this.fail(error);
         reject(error);
       };
       const onDrain = () => { waitingDrain = false; done(); };
       const onWriteError = () => rejectWith("output_error");
       const onWriteClose = () => rejectWith("output_closed");
+      const onAbort = () => rejectWith("output_write_aborted", false);
       this.output.once?.("error", onWriteError);
       this.output.once?.("close", onWriteClose);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) { onAbort(); return; }
       try {
         waitingDrain = this.output.write(encoded, (error) => {
           if (error) { rejectWith("output_error"); return; }
           callbackDone = true;
           done();
         }) === false;
-        if (waitingDrain) this.output.once?.("drain", onDrain);
+        writeReturned = true;
+        if (waitingDrain && !settled) this.output.once?.("drain", onDrain);
+        else done();
       } catch {
         rejectWith("output_error");
       }
@@ -649,6 +736,12 @@ export class ProtocolWriter {
   async flush() {
     await this.tail;
     if (this.failure) throw this.failure;
+  }
+
+  destroy(error = new ProtocolError("output_drain_timeout")) {
+    this.fail(error);
+    if (typeof this.output.destroy === "function") this.output.destroy();
+    else this.output.end?.();
   }
 
   dispose() {
@@ -663,6 +756,7 @@ export function runAdapter({
   env = process.env,
   sdkLoader = loadSdk,
   writerOptions = {},
+  drainGraceMs = DEFAULT_DRAIN_GRACE_MS,
 } = {}) {
   const decoder = new JsonlDecoder();
   const sessionAbortController = new AbortController();
@@ -687,27 +781,47 @@ export function runAdapter({
     input.off("error", onInputError);
     input.pause?.();
   };
-  const settle = async () => {
-    try { await sessionPromise; } catch {}
-    try { await abortPromise; } catch {}
-    clearTimeout(deadlineTimer);
-    if (!writer.failure) {
-      try {
-        if (stopError instanceof ProtocolError && stopOutcome === "protocol_error") {
-          await writer.send({ v: PROTOCOL_VERSION, type: "error", code: stopError.code });
-        }
-        await writer.send({
-          v: PROTOCOL_VERSION, type: "terminal", outcome: stopOutcome,
-          exit_code: SUCCESS_OUTCOMES.has(stopOutcome) ? 0 : 1,
-        });
-        await writer.flush();
-      } catch {}
+  const beforeDrainDeadline = async (promise, deadline) => {
+    const remaining = Math.max(0, deadline - Date.now());
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new ProtocolError("output_drain_timeout")), remaining);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
-    writer.dispose();
+  };
+  const settle = async () => {
+    const drainDeadline = Date.now() + drainGraceMs;
+    let terminalDelivered = false;
+    let settlementError;
+    try {
+      await beforeDrainDeadline(Promise.allSettled([sessionPromise, abortPromise].filter(Boolean)), drainDeadline);
+      if (writer.failure) throw writer.failure;
+      if (stopError instanceof ProtocolError && stopOutcome === "protocol_error") {
+        await beforeDrainDeadline(writer.send({ v: PROTOCOL_VERSION, type: "error", code: stopError.code }), drainDeadline);
+      }
+      await beforeDrainDeadline(writer.send({
+        v: PROTOCOL_VERSION, type: "terminal", outcome: stopOutcome,
+        exit_code: SUCCESS_OUTCOMES.has(stopOutcome) ? 0 : 1,
+      }), drainDeadline);
+      await beforeDrainDeadline(writer.flush(), drainDeadline);
+      terminalDelivered = true;
+    } catch (error) {
+      settlementError = error instanceof ProtocolError ? error : new ProtocolError("output_error");
+      writer.destroy(settlementError);
+    } finally {
+      clearTimeout(deadlineTimer);
+      writer.dispose();
+    }
     if (settled) return;
     settled = true;
-    if (SUCCESS_OUTCOMES.has(stopOutcome)) resolveCompletion();
-    else rejectCompletion(stopError ?? new ProtocolError(stopOutcome));
+    if (SUCCESS_OUTCOMES.has(stopOutcome) && terminalDelivered) resolveCompletion();
+    else rejectCompletion(settlementError ?? stopError ?? new ProtocolError(stopOutcome));
   };
   const stop = (outcome, error = new ProtocolError(outcome)) => {
     if (stopped) return false;
@@ -725,7 +839,11 @@ export function runAdapter({
     return true;
   };
   writer = new ProtocolWriter(output, { ...writerOptions, onFailure: (error) => stop("output_error", error) });
-  const send = (value) => writer.send(value);
+  const send = (value, { signals = [] } = {}) => {
+    const activeSignals = [sessionAbortController.signal, ...signals].filter(Boolean);
+    const signal = activeSignals.length === 1 ? activeSignals[0] : AbortSignal.any(activeSignals);
+    return writer.send(value, { signal });
+  };
   broker = new ToolBroker(send);
 
   const handle = (value) => {
@@ -797,6 +915,7 @@ export function isolateExecutable({ env = process.env, stdout = process.stdout, 
   const protocolOutput = {
     write: rawStdoutWrite,
     on: stdout.on.bind(stdout), once: stdout.once.bind(stdout), off: stdout.off.bind(stdout),
+    ...(typeof stdout.destroy === "function" ? { destroy: stdout.destroy.bind(stdout) } : {}),
   };
   for (const key of Object.keys(env)) {
     if (!EXECUTABLE_ENV_ALLOWLIST.includes(key)) delete env[key];

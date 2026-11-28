@@ -9,6 +9,7 @@ const sdk = {
   SessionManager: { inMemory: () => ({}) },
   SettingsManager: { inMemory: () => ({}) },
   async createAgentSession() { return { session: {
+    agent: { finishTurn: undefined },
     subscribe() { return () => {}; },
     async prompt() {},
     async abort() {},

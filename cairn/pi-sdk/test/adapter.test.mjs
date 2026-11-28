@@ -16,9 +16,11 @@ import {
   ProtocolWriter,
   TOOL_NAMES,
   ToolBroker,
+  canonicalizeMediaType,
   createEmptyResourceLoader,
   createSessionOptions,
   createToolDefinitions,
+  installDomainFinishHook,
   isolateExecutable,
   normalizePiEvent,
   runAdapter,
@@ -67,7 +69,7 @@ function successFor(record) {
     status: "success", diagnostic: "published", artifact: artifact(), fact: { fact_id: "fact-1", key: "fact-key" },
   });
   return baseResult(record.request_id, {
-    status: "success", diagnostic: "read", artifact: artifact({ artifact_id: record.arguments.artifact_id }),
+    status: "success", diagnostic: "read", artifact: artifact({ artifact_id: record.arguments.artifact_id, key: null }),
     content_base64: CONTENT.toString("base64"),
   });
 }
@@ -85,7 +87,12 @@ function fakeSdk(sessionFactory, hooks = {}) {
     createExtensionRuntime: () => ({}),
     SessionManager: { inMemory: () => ({}) },
     SettingsManager: { inMemory: () => ({}) },
-    async createAgentSession(value) { options = value; return { session: sessionFactory(() => options) }; },
+    async createAgentSession(value) {
+      options = value;
+      const session = sessionFactory(() => options);
+      session.agent ??= { finishTurn: undefined };
+      return { session };
+    },
   };
   return sdk;
 }
@@ -134,9 +141,18 @@ test("decoder is byte/LF framed, line-at-a-time, and rejects duplicate members",
 
 test("decoder rejects input limits, malformed UTF-8, and partial EOF", () => {
   errorCode(() => new JsonlDecoder({ maxFrameBytes: 3 }).push(Buffer.from("1234")), "frame_too_large");
-  const total = new JsonlDecoder({ maxTotalBytes: 4 });
-  total.push(Buffer.from("{}\n"));
-  errorCode(() => total.push(Buffer.from("{}\n")), "total_input_too_large");
+  const handled = [];
+  for (const chunks of [[Buffer.from("{}\nxx")], [Buffer.from("{}\n"), Buffer.from("xx")]]) {
+    const total = new JsonlDecoder({ maxTotalBytes: 4 });
+    const seen = [];
+    for (const chunk of chunks) {
+      try { total.push(chunk, (value) => seen.push(value)); } catch (error) {
+        assert.equal(error.code, "total_input_too_large");
+      }
+    }
+    handled.push(seen);
+  }
+  assert.deepEqual(handled, [[{}], [{}]]);
   errorCode(() => new JsonlDecoder().push(Buffer.from([0xff, 0x0a])), "invalid_utf8");
   const partial = new JsonlDecoder();
   partial.push(Buffer.from("{}"));
@@ -156,11 +172,23 @@ test("generated fixture is the exact relative-budget registry boundary", () => {
   errorCode(() => validateStart(changed), "tool_schema_mismatch");
 });
 
-test("result matrix enforces publish, finish, read, partial, zero-byte, and integrity semantics", () => {
-  const publish = { name: "publish_observation", argumentsValue: publishArgs() };
-  validateToolResult(successFor({ request_id: 1, name: publish.name, arguments: publish.argumentsValue }), publish);
+test("result matrix matches Python normalization, registration keys, partials, and zero-byte reads", () => {
+  assert.equal(canonicalizeMediaType("Text/Plain; Charset=UTF-8"), "text/plain;charset=UTF-8");
+  assert.equal(canonicalizeMediaType('Application/JSON; Profile="A;B"'), 'application/json;profile="A;B"');
+  errorCode(() => canonicalizeMediaType("text/plain; charset=not valid"), "invalid_tool_arguments");
+  errorCode(() => canonicalizeMediaType('text/plain; charset="unterminated'), "invalid_tool_arguments");
+
+  const normalizedArgs = publishArgs();
+  normalizedArgs.artifact.media_type = "Text/Plain; Charset=UTF-8";
+  const publish = { name: "publish_observation", argumentsValue: normalizedArgs };
+  const normalizedArtifact = artifact({ media_type: "text/plain;charset=UTF-8" });
+  validateToolResult(baseResult(1, {
+    status: "success", artifact: normalizedArtifact, fact: { fact_id: "fact-1", key: "fact-key" },
+  }), publish);
+  validateToolResult(baseResult(1, { status: "uncertain", artifact: normalizedArtifact }), publish);
   errorCode(() => validateToolResult(baseResult(1, { status: "success" }), publish), "invalid_publish_result");
-  errorCode(() => validateToolResult(baseResult(1, { artifact: artifact({ byte_length: 99 }) }), publish), "publish_artifact_mismatch");
+  errorCode(() => validateToolResult(baseResult(1, { artifact: { ...normalizedArtifact, key: null } }), publish), "invalid_publish_result");
+  errorCode(() => validateToolResult(baseResult(1, { artifact: { ...normalizedArtifact, byte_length: 99 } }), publish), "publish_artifact_mismatch");
   errorCode(() => validateToolResult(baseResult(1, { fact: { fact_id: "f", key: "k" } }), publish), "invalid_publish_result");
 
   const finish = { name: "finish_step", argumentsValue: { outcome_fact_id: "fact-1" } };
@@ -172,12 +200,19 @@ test("result matrix enforces publish, finish, read, partial, zero-byte, and inte
 
   const read = { name: "read_artifact", argumentsValue: { artifact_id: ARTIFACT_ID } };
   validateToolResult(successFor({ request_id: 3, name: read.name, arguments: read.argumentsValue }), read);
-  validateToolResult(baseResult(3, { artifact: artifact() }), read);
-  errorCode(() => validateToolResult(baseResult(3, { status: "success", artifact: artifact(), content_base64: "" }), read), "read_content_mismatch");
+  validateToolResult(baseResult(3, { artifact: artifact({ key: null }) }), read);
+  errorCode(() => validateToolResult(baseResult(3, { artifact: artifact() }), read), "invalid_read_result");
+  errorCode(() => validateToolResult(baseResult(3, {
+    status: "success", artifact: artifact({ key: null }), content_base64: "",
+  }), read), "read_content_mismatch");
   const emptySha = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
-  validateToolResult(baseResult(3, { status: "success", artifact: artifact({ byte_length: 0, sha256: emptySha }), content_base64: "" }), read);
+  validateToolResult(baseResult(3, {
+    status: "success", artifact: artifact({ byte_length: 0, sha256: emptySha, key: null }), content_base64: "",
+  }), read);
   errorCode(() => validateToolResult(baseResult(3, { content_base64: CONTENT.toString("base64") }), read), "invalid_read_result");
-  errorCode(() => validateToolResult(baseResult(3, { artifact: artifact({ artifact_id: `art_${"1".repeat(32)}` }) }), read), "read_artifact_mismatch");
+  errorCode(() => validateToolResult(baseResult(3, {
+    artifact: artifact({ artifact_id: `art_${"1".repeat(32)}`, key: null }),
+  }), read), "read_artifact_mismatch");
 });
 
 test("broker hashes IDs, fences durable finish, discards known late cancellation, and rejects unsolicited IDs", async () => {
@@ -205,6 +240,20 @@ test("broker hashes IDs, fences durable finish, discards known late cancellation
   errorCode(() => cancelled.accept(baseResult(999)), "unknown_request_id");
 });
 
+test("domain finish hook chains Pi's prior hook and overrides its decision after durable finish", async () => {
+  let previousCalls = 0;
+  const previous = async () => { previousCalls += 1; return { action: "continue" }; };
+  const session = { agent: { finishTurn: previous } };
+  const broker = { domainFinished: false };
+  const restore = installDomainFinishHook(session, broker);
+  assert.deepEqual(await session.agent.finishTurn({}, new AbortController().signal), { action: "continue" });
+  broker.domainFinished = true;
+  assert.deepEqual(await session.agent.finishTurn({}, new AbortController().signal), { action: "end" });
+  assert.equal(previousCalls, 2);
+  restore();
+  assert.equal(session.agent.finishTurn, previous);
+});
+
 test("either AbortSignal cancels and an already-aborted secondary signal cleans earlier listeners", async () => {
   for (const abortedIndex of [0, 1]) {
     const controllers = [new AbortController(), new AbortController()];
@@ -224,6 +273,16 @@ test("either AbortSignal cancels and an already-aborted secondary signal cleans 
     (error) => error.code === "tool_call_aborted");
   first.abort();
   assert.equal(broker.pending.size, 0);
+
+  const blockedController = new AbortController();
+  const blockedBroker = new ToolBroker(async () => new Promise(() => {}));
+  const blockedCall = blockedBroker.call("blocked-send", "read_artifact", { artifact_id: ARTIFACT_ID }, [blockedController.signal]);
+  await new Promise(setImmediate);
+  blockedController.abort();
+  await assert.rejects(Promise.race([
+    blockedCall,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("blocked send did not cancel")), 100).unref()),
+  ]), (error) => error.code === "tool_call_aborted");
 });
 
 test("exact three tools are sequential and clean session options remain explicit", () => {
@@ -296,6 +355,7 @@ test("real Pi loop fences finish before or after a sequential sibling and makes 
       });
       const options = createSessionOptions({ ...fixture, model: model.id }, sdk, broker, new AbortController().signal, runtime, model, privateDir);
       ({ session } = await sdk.createAgentSession(options));
+      installDomainFinishHook(session, broker);
       await session.prompt("test finish fence");
       assert.equal(providerTurns, 1);
       assert.deepEqual(calls, order === "finish-first" ? ["finish_step"] : ["publish_observation", "finish_step"]);
@@ -303,6 +363,59 @@ test("real Pi loop fences finish before or after a sequential sibling and makes 
     } finally {
       session?.dispose();
       await rm(privateDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("real Pi finish hook ends turns with unknown or invalid-schema siblings in either order", { timeout: 10_000 }, async () => {
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const { AssistantMessageEventStream } = await import("@earendil-works/pi-ai");
+  for (const siblingKind of ["unknown", "invalid-schema"]) {
+    for (const order of ["before", "after"]) {
+      const privateDir = await mkdtemp(join(tmpdir(), "rabbit-pi-finish-hook-"));
+      let session;
+      let providerTurns = 0;
+      const hostCalls = [];
+      try {
+        const runtime = await sdk.ModelRuntime.create({
+          authPath: join(privateDir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false,
+        });
+        await runtime.setRuntimeApiKey("anthropic", "offline-placeholder");
+        const model = runtime.getModels("anthropic")[0];
+        runtime.streamSimple = () => {
+          providerTurns += 1;
+          const stream = new AssistantMessageEventStream();
+          const finishCall = {
+            type: "toolCall", id: `${siblingKind}-${order}-finish`, name: "finish_step", arguments: { outcome_fact_id: "fact-1" },
+          };
+          const sibling = siblingKind === "unknown"
+            ? { type: "toolCall", id: `${siblingKind}-${order}-sibling`, name: "not_a_tool", arguments: {} }
+            : { type: "toolCall", id: `${siblingKind}-${order}-sibling`, name: "read_artifact", arguments: {} };
+          const message = {
+            role: "assistant", content: order === "before" ? [sibling, finishCall] : [finishCall, sibling],
+            api: model.api, provider: model.provider, model: model.id, stopReason: "toolUse",
+            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: Date.now(),
+          };
+          queueMicrotask(() => { stream.push({ type: "done", reason: "toolUse", message }); stream.end(); });
+          return stream;
+        };
+        const broker = new ToolBroker(async (record) => {
+          hostCalls.push(record.name);
+          queueMicrotask(() => broker.accept(successFor(record)));
+        });
+        const options = createSessionOptions({ ...fixture, model: model.id }, sdk, broker,
+          new AbortController().signal, runtime, model, privateDir);
+        ({ session } = await sdk.createAgentSession(options));
+        installDomainFinishHook(session, broker);
+        await session.prompt("test durable finish hook");
+        assert.equal(providerTurns, 1, `${siblingKind} ${order}`);
+        assert.deepEqual(hostCalls, ["finish_step"], `${siblingKind} ${order}`);
+        assert.equal(broker.domainFinished, true);
+      } finally {
+        session?.dispose();
+        await rm(privateDir, { recursive: true, force: true });
+      }
     }
   }
 });
@@ -446,6 +559,122 @@ test("ProtocolWriter bounds frames, global queue, backpressure, and closed outpu
   const completion = runAdapter({ input, output: adapterOutput, writerOptions: { maxFrameBytes: 10 } });
   await assert.rejects(completion, (error) => error.code === "output_frame_too_large");
   assert.equal(input.listenerCount("data"), 0);
+});
+
+test("cancel interrupts a blocked legal tool send, bounds drain, and starts no post-stop events", async () => {
+  for (const readerResumes of [true, false]) {
+    const input = new PassThrough();
+    const startedRecords = [];
+    let blockedWrite;
+    const output = new Writable({
+      highWaterMark: 1,
+      write(chunk, _encoding, callback) {
+        const record = JSON.parse(chunk.toString("utf8"));
+        startedRecords.push(record);
+        if (record.type === "tool_call") {
+          blockedWrite = callback;
+          queueMicrotask(() => input.write(`${JSON.stringify({ v: 1, type: "cancel", reason: "operator" })}\n`));
+          if (readerResumes) setTimeout(() => callback(), 30);
+          return;
+        }
+        callback();
+      },
+    });
+    let subscriber;
+    const sdk = fakeSdk((getOptions) => ({
+      subscribe(callback) { subscriber = callback; return () => {}; },
+      async prompt() {
+        const args = publishArgs();
+        args.artifact.content = Buffer.alloc(256 * 1024).toString("base64");
+        await getOptions().customTools[1].execute(`blocked-${readerResumes}`, args);
+      },
+      async abort() {
+        subscriber({ type: "agent_settled", aborted: true });
+        if (!readerResumes) await new Promise(() => {});
+      },
+      dispose() {},
+    }));
+    const completion = runAdapter({
+      input, output, env: { PI_API_KEY: "secret" }, sdkLoader: async () => sdk, drainGraceMs: 100,
+    });
+    input.write(`${JSON.stringify(fixture)}\n`);
+    if (readerResumes) {
+      await assert.rejects(completion, (error) => error.code === "cancelled");
+      const toolIndex = startedRecords.findIndex((record) => record.type === "tool_call");
+      assert.ok(toolIndex >= 0);
+      assert.deepEqual(startedRecords.slice(toolIndex + 1).map((record) => record.type), ["terminal"]);
+      assert.equal(startedRecords.at(-1).outcome, "cancelled");
+    } else {
+      await assert.rejects(completion, (error) => error.code === "output_drain_timeout");
+      assert.equal(output.destroyed, true);
+      assert.ok(blockedWrite);
+      assert.deepEqual(startedRecords.filter((record) => record.type === "event" && record.event === "agent_settled"), []);
+    }
+  }
+});
+
+test("terminal write failure rejects an otherwise successful adapter completion", async () => {
+  const input = new PassThrough();
+  const accepted = [];
+  let terminalAttempts = 0;
+  const output = new Writable({
+    write(chunk, _encoding, callback) {
+      const record = JSON.parse(chunk.toString("utf8"));
+      if (record.type === "terminal") {
+        terminalAttempts += 1;
+        const error = new Error("terminal EPIPE");
+        error.code = "EPIPE";
+        callback(error);
+      } else {
+        accepted.push(record);
+        callback();
+      }
+    },
+  });
+  const sdk = fakeSdk(() => ({
+    subscribe() { return () => {}; }, async prompt() {}, async abort() {}, dispose() {},
+  }));
+  const completion = runAdapter({ input, output, env: { PI_API_KEY: "secret" }, sdkLoader: async () => sdk });
+  input.write(`${JSON.stringify(fixture)}\n`);
+  await assert.rejects(completion, (error) => error.code === "output_error");
+  assert.equal(terminalAttempts, 1);
+  assert.ok(accepted.some((record) => record.type === "hello"));
+  assert.ok(accepted.some((record) => record.type === "event"));
+});
+
+test("terminal output cap and terminal drain timeout reject successful outcomes", async () => {
+  const sdk = fakeSdk(() => ({
+    subscribe() { return () => {}; }, async prompt() {}, async abort() {}, dispose() {},
+  }));
+
+  const cappedInput = new PassThrough();
+  const cappedOutput = new PassThrough();
+  const cappedRecords = collectJsonl(cappedOutput);
+  const capped = runAdapter({
+    input: cappedInput, output: cappedOutput, env: { PI_API_KEY: "secret" }, sdkLoader: async () => sdk,
+    writerOptions: { maxTotalBytes: 225 },
+  });
+  cappedInput.write(`${JSON.stringify(fixture)}\n`);
+  await assert.rejects(capped, (error) => error.code === "total_output_too_large");
+  assert.deepEqual(cappedRecords.map((record) => record.type), ["hello", "event"]);
+
+  const timedInput = new PassThrough();
+  const timedRecords = [];
+  const timedOutput = new Writable({
+    highWaterMark: 1,
+    write(chunk, _encoding, callback) {
+      const record = JSON.parse(chunk.toString("utf8"));
+      timedRecords.push(record);
+      if (record.type !== "terminal") callback();
+    },
+  });
+  const timed = runAdapter({
+    input: timedInput, output: timedOutput, env: { PI_API_KEY: "secret" }, sdkLoader: async () => sdk, drainGraceMs: 30,
+  });
+  timedInput.write(`${JSON.stringify(fixture)}\n`);
+  await assert.rejects(timed, (error) => error.code === "output_drain_timeout");
+  assert.equal(timedRecords.filter((record) => record.type === "terminal").length, 1);
+  assert.equal(timedOutput.destroyed, true);
 });
 
 test("executable environment allowlist removes provider logs, headers, and ambient credentials", () => {

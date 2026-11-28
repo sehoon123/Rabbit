@@ -12,7 +12,9 @@ npm test
 rm -rf node_modules
 ```
 
-The suite currently contains 20 Node tests, including production subprocess and real Pi-loop scripted-provider coverage. `adapter.mjs` accepts no argv values. It reads bounded UTF-8 JSONL on stdin and writes protocol JSONL only on stdout.
+The suite currently contains 25 Node tests, including production subprocess and real Pi-loop scripted-provider coverage. `adapter.mjs` accepts no argv values. It reads bounded UTF-8 JSONL on stdin and writes protocol JSONL only on stdout.
+
+A future Python launcher must construct the allowlisted child environment before spawning Node; in-process scrubbing is defense in depth and cannot undo bootstrap behavior such as `NODE_OPTIONS`. Before sending `start`, the launcher must verify the exact `hello` protocol version, Pi package/version, and registry digest expected by its own build. It must reject any mismatch rather than negotiate or continue.
 
 Before the executable dynamically imports Pi, it captures a private protocol writer, disables ambient console/stdout/stderr writes, and replaces the process environment with this allowlist:
 
@@ -33,16 +35,20 @@ The first record is `start`; later records are `tool_result` or `cancel`. Every 
 
 Successful results are accepted only when they match Python `ToolResult` semantics:
 
-- `publish_observation`: matching Artifact metadata and a Fact, with no Step, bytes, or terminate flag.
+- `publish_observation`: matching Artifact metadata (including Python-canonicalized media type and a non-null registration key) and a Fact, with no Step, bytes, or terminate flag.
 - `finish_step`: a Step whose outcome Fact matches the requested ID and `terminate: true`, with no unrelated fields.
-- `read_artifact`: the requested Artifact and canonical base64 whose decoded length and SHA-256 match metadata, including zero bytes.
+- `read_artifact`: the requested Artifact with a null registration key and canonical base64 whose decoded length and SHA-256 match metadata, including zero bytes.
 - refusals/uncertain results may carry only the partial Artifact metadata Python can produce for publish/read, never unrelated refs, bytes, or termination.
 
 A validated finish is latched. Later managed calls are fenced locally with terminating results, earlier sequential sibling results are also marked terminating, and Pi ends the batch without another provider turn. This adapter terminal `domain_finished` is distinct from lifecycle `agent_settled`; neither is a substitute for the durable Python/domain decision.
 
-The adapter emits exactly one terminal record with an allowlisted outcome and `exit_code`. `domain_finished` and ordinary `session_ended` use zero; cancellation, deadline, provider error, protocol/input/output failure, and unexpected EOF use nonzero. Assistant `message_end` supplies authoritative usage and an allowlisted stop category; provider text is never forwarded.
+The adapter emits exactly one terminal record with an allowlisted outcome and `exit_code`. `domain_finished` and ordinary `session_ended` use zero; cancellation, deadline, provider error, protocol/input/output failure, and unexpected EOF use nonzero. A zero process exit requires the terminal record itself to be written and flushed. Assistant `message_end` supplies authoritative usage and an allowlisted stop category; provider text is never forwarded.
 
-Output is bounded per frame, globally, and while queued. Writes honor backpressure. Oversize output or a closed/broken pipe terminates the adapter rather than becoming a model-visible retry. Finalization pauses stdin, removes listeners, waits for session teardown, and flushes protocol output before executable exit, including when the parent keeps stdin open.
+Protocol stdout is sensitive: `tool_call.arguments` contains raw model-provided data and may contain evidence or secrets. Launchers must not log, mirror, or attach it to ordinary diagnostics without an explicit redaction boundary.
+
+Output is bounded per frame, globally, and while queued. Writes honor backpressure, queued ordinary frames are canceled on stop, and final drain has a finite configurable grace period. Oversize output, a closed/broken pipe, or drain timeout terminates the adapter rather than becoming a model-visible retry. Finalization pauses stdin, removes listeners, bounds session teardown, and flushes protocol output before executable exit, including when the parent keeps stdin open.
+
+Protocol v1 is an exact wire contract. Any incompatible change to framing, fields, validation, ordering, or terminal semantics requires a protocol version bump and corresponding launcher handshake update.
 
 ## Registry parity
 
