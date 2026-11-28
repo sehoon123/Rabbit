@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator
@@ -285,40 +286,98 @@ R1_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in R1_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
+V2_SCHEMA_VERSION = 2
+LATEST_SCHEMA_VERSION = V2_SCHEMA_VERSION
+# source_commit is the historical column name; v2 stores this deterministic migration source ID.
+V2_SOURCE_ID = "rabbit:s2:fact-sources:v2"
+V2_MIGRATION_STATEMENTS = (
+    """CREATE TABLE fact_sources (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        fact_id TEXT NOT NULL,
+        source_fact_id TEXT NOT NULL,
+        PRIMARY KEY(project_id, fact_id, source_fact_id),
+        FOREIGN KEY(fact_id, project_id) REFERENCES facts(id, project_id) ON DELETE CASCADE,
+        FOREIGN KEY(source_fact_id, project_id) REFERENCES facts(id, project_id) ON DELETE CASCADE,
+        CHECK(fact_id <> source_fact_id)
+    )""",
+    "CREATE INDEX fact_sources_by_source ON fact_sources(project_id, source_fact_id)",
+)
+V2_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V2_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    source_id: str
+    checksum: str
+    executor_name: str
+
+
+MIGRATIONS = (
+    Migration(R1_SCHEMA_VERSION, R1_SOURCE_COMMIT, R1_MIGRATION_CHECKSUM, "_execute_r1_migration"),
+    Migration(V2_SCHEMA_VERSION, V2_SOURCE_ID, V2_MIGRATION_CHECKSUM, "_execute_v2_migration"),
+)
+
 
 class SchemaMigrationError(RuntimeError):
     pass
 
 
-def _migration_row(conn: sqlite3.Connection) -> sqlite3.Row | None:
+def _migration_rows(conn: sqlite3.Connection) -> list[sqlite3.Row] | None:
     table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
     ).fetchone()
     if table is None:
         return None
-    rows = conn.execute(
+    return conn.execute(
         "SELECT version, applied_at, source_commit, migration_checksum FROM schema_migrations ORDER BY version"
     ).fetchall()
-    if len(rows) != 1:
-        raise SchemaMigrationError(
-            f"expected exactly migration version {R1_SCHEMA_VERSION}; found {len(rows)} rows"
-        )
-    return rows[0]
 
 
-def _verify_migration_row(row: sqlite3.Row | None) -> None:
-    if row is None:
+def _verify_migration_prefix(
+    rows: list[sqlite3.Row] | None, *, require_latest: bool
+) -> int:
+    if rows is None:
+        if require_latest:
+            raise SchemaMigrationError(
+                f"database migration {LATEST_SCHEMA_VERSION} is pending; run `cairn migrate --db-path ...`"
+            )
+        return 0
+    if not rows:
+        raise SchemaMigrationError("database migration history is missing version 1")
+    seen: set[int] = set()
+    for row in rows:
+        version = row["version"]
+        if version in seen:
+            raise SchemaMigrationError(f"database migration history contains duplicate version {version}")
+        seen.add(version)
+    if len(rows) > len(MIGRATIONS):
+        raise SchemaMigrationError("database migration history contains unknown versions")
+
+    for index, row in enumerate(rows):
+        version = row["version"]
+        expected = MIGRATIONS[index]
+        if version != expected.version:
+            raise SchemaMigrationError(
+                f"database migration history has a gap or unknown version: expected {expected.version}, found {version}"
+            )
+        if row["source_commit"] != expected.source_id:
+            raise SchemaMigrationError(
+                f"database migration {version} source identifier does not match this build"
+            )
+        if row["migration_checksum"] != expected.checksum:
+            raise SchemaMigrationError(
+                f"database migration {version} checksum does not match this build"
+            )
+
+    if require_latest and len(rows) != len(MIGRATIONS):
         raise SchemaMigrationError(
-            f"database migration {R1_SCHEMA_VERSION} is pending; run `cairn migrate --db-path ...`"
+            f"database migration {MIGRATIONS[len(rows)].version} is pending; "
+            "run `cairn migrate --db-path ...`"
         )
-    if row["version"] != R1_SCHEMA_VERSION:
-        raise SchemaMigrationError(
-            f"database version {row['version']} does not match expected version {R1_SCHEMA_VERSION}"
-        )
-    if row["source_commit"] != R1_SOURCE_COMMIT:
-        raise SchemaMigrationError("database migration source commit does not match this build")
-    if row["migration_checksum"] != R1_MIGRATION_CHECKSUM:
-        raise SchemaMigrationError("database migration checksum does not match this build")
+    return len(rows)
 
 
 def configure(path: Path) -> None:
@@ -333,7 +392,7 @@ def configure(path: Path) -> None:
     try:
         with sqlite3.connect(str(path)) as conn:
             conn.row_factory = sqlite3.Row
-            _verify_migration_row(_migration_row(conn))
+            _verify_migration_prefix(_migration_rows(conn), require_latest=True)
     except sqlite3.Error as exc:
         raise SchemaMigrationError(f"cannot verify database migration: {exc}") from exc
     _db_path = path
@@ -357,21 +416,33 @@ def _execute_r1_migration(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
-def _apply_r1_migration(path: Path) -> None:
+def _execute_v2_migration(conn: sqlite3.Connection) -> None:
+    for statement in V2_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _apply_migration(path: Path, migration: Migration) -> None:
     conn = sqlite3.connect(str(path), isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     try:
         conn.execute("BEGIN IMMEDIATE")
-        _execute_r1_migration(conn)
+        applied_count = _verify_migration_prefix(
+            _migration_rows(conn), require_latest=False
+        )
+        if applied_count != migration.version - 1:
+            raise SchemaMigrationError(
+                f"cannot apply migration {migration.version} after version {applied_count}"
+            )
+        globals()[migration.executor_name](conn)
         conn.execute(
             "INSERT INTO schema_migrations (version, applied_at, source_commit, migration_checksum) "
             "VALUES (?, ?, ?, ?)",
             (
-                R1_SCHEMA_VERSION,
+                migration.version,
                 datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                R1_SOURCE_COMMIT,
-                R1_MIGRATION_CHECKSUM,
+                migration.source_id,
+                migration.checksum,
             ),
         )
         conn.commit()
@@ -383,41 +454,38 @@ def _apply_r1_migration(path: Path) -> None:
 
 
 def migrate(path: Path) -> bool:
-    """Apply legacy bootstrap/conversion and the R1 migration explicitly.
-
-    Returns ``True`` when R1 was applied and ``False`` when the exact migration
-    was already present.
-    """
+    """Apply each pending migration explicitly and in version order."""
     global _db_path
     path = path.expanduser()
     if _db_path is not None and _db_path != path:
         raise SchemaMigrationError(f"database is already configured at {_db_path}")
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    applied_count = 0
     if path.exists():
         try:
             with sqlite3.connect(str(path)) as conn:
                 conn.row_factory = sqlite3.Row
-                row = _migration_row(conn)
-                if row is not None:
-                    _verify_migration_row(row)
-                    _db_path = path
-                    return False
+                applied_count = _verify_migration_prefix(
+                    _migration_rows(conn), require_latest=False
+                )
         except sqlite3.Error as exc:
             raise SchemaMigrationError(f"cannot inspect database migration: {exc}") from exc
 
     _db_path = path
     try:
-        _run_legacy_migrations()
-        from cairn.server import auth_db, product_db
+        if applied_count == 0:
+            _run_legacy_migrations()
+            from cairn.server import auth_db, product_db
 
-        auth_db.configure_auth_db()
-        product_db.configure_product_db()
-        _apply_r1_migration(path)
+            auth_db.configure_auth_db()
+            product_db.configure_product_db()
+        for migration in MIGRATIONS[applied_count:]:
+            _apply_migration(path, migration)
     except Exception:
         _db_path = None
         raise
-    return True
+    return applied_count < len(MIGRATIONS)
 
 
 def _ensure_settings_columns(conn: sqlite3.Connection) -> None:

@@ -4,14 +4,18 @@
 
 ## 명시적 migration과 startup
 
-- `cairn migrate --db-path <path>`가 legacy bootstrap/conversion, 기존 auth/product schema 준비, R1 migration을 실행하는 명시적 entry point다.
-- `cairn serve`는 `schema_migrations`의 예상 version/source/checksum을 읽어 검증할 뿐 schema를 변경하지 않는다. DB가 없거나 migration이 pending이거나 checksum이 다르면 startup은 fail closed 한다.
+- `cairn migrate --db-path <path>`가 legacy bootstrap/conversion, 기존 auth/product schema 준비와 ordered additive migration을 실행하는 명시적 entry point다. Legacy/bootstrap 경로는 v1이 없을 때만 실행한다.
+- `schema_migrations`는 version마다 immutable row 하나를 저장한다. Startup은 ordered registry의 모든 version/source/checksum을 읽어 검증할 뿐 schema를 변경하지 않는다. Exact v1은 `cairn migrate`의 valid prefix지만 startup에서는 v2 pending으로 fail closed 한다. Gap, unknown/duplicate version, source/checksum mismatch도 fail closed 한다.
 - `cairn serve --migrate`는 backup과 copy 검증을 끝낸 운영자가 명시적으로 선택하는 로컬 호환 경로다. Docker Compose의 기본 server command는 migration을 실행하지 않는다. 새 설치와 upgrade 모두 별도 `cairn migrate` 단계가 필요하다.
-- 같은 migration의 재실행은 no-op이다. R1 DDL, backfill, migration row는 하나의 짧은 SQLite transaction이며 model, HTTP, process 작업을 포함하지 않는다.
+- 각 missing migration은 row insert와 함께 독립 `BEGIN IMMEDIATE` transaction에서 적용된다. Fresh DB는 v1, v2 순서로 적용되고 재실행은 no-op이다. v2 실패는 committed v1을 보존하면서 v2 DDL/row만 rollback한다.
 
 ## baseline `source_commit`의 의미
 
-`schema_migrations.source_commit`의 `bbb66eb8197fb667089509463a3a523abc9b15aa`는 migration을 설계하고 검증한 pinned upstream Rabbit baseline을 뜻한다. 실행 중인 fork의 현재 HEAD나 migration을 적용한 운영자의 checkout SHA를 뜻하지 않는다. migration SQL의 결정적 SHA-256은 별도 `migration_checksum`에 저장한다.
+`schema_migrations.source_commit`의 v1 값 `bbb66eb8197fb667089509463a3a523abc9b15aa`는 migration을 설계하고 검증한 pinned upstream Rabbit baseline을 뜻한다. v2 값 `rabbit:s2:fact-sources:v2`는 historical column name에 저장하는 deterministic migration source ID이며 현재나 미래 구현 commit SHA를 가장하지 않는다. 두 migration SQL의 결정적 SHA-256은 별도 `migration_checksum`에 저장하고 기존 v1 row는 절대 다시 쓰지 않는다.
+
+## S2 migration v2 foundation
+
+V2는 `fact_sources(project_id, fact_id, source_fact_id)`와 reverse lookup index `(project_id, source_fact_id)`만 추가한다. 두 Fact foreign key는 같은 Project 범위이고 cascade하며 self-reference는 거부한다. Existing Fact는 direct provenance가 unknown이므로 Step source에서 추론하거나 backfill하지 않고 relation row 0개를 유지한다. 이 foundation은 `implemented; review_pending`이며 live Fact endpoint, Dispatcher, managed tools, security, target access를 구현하지 않고 성능 향상을 주장하지 않는다. S1 Unit C는 WIP이고 review findings는 locally fixed 상태다.
 
 ## PR-02 분할
 
@@ -128,4 +132,4 @@ Trusted reconciliation과 automatic reclaim, Decide execution identity, live Fac
 
 ## rollback 경계
 
-임의 down-migration은 제공하지 않는다. 새 writer를 중지하고 DB/artifact/checkpoint의 일치하는 backup과 호환 binary를 복원한다. migration 실패 시 R1 transaction은 R1 row와 R1 column/table을 함께 rollback하지만, 그 전에 실행된 legacy bootstrap/conversion은 기존 명시적 이행 동작으로 남을 수 있으므로 운영 migration 전 backup이 필요하다.
+임의 down-migration은 제공하지 않는다. 새 writer를 중지하고 DB/artifact/checkpoint의 일치하는 backup과 호환 binary를 복원한다. 각 migration 실패는 해당 version의 statement와 row를 함께 rollback한다. 따라서 v2 실패는 이미 committed된 v1을 보존한다. Fresh v1 실패 전 실행된 legacy bootstrap/conversion은 기존 명시적 이행 동작으로 남을 수 있으므로 운영 migration 전 backup이 필요하다.

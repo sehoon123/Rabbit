@@ -28,12 +28,17 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
     second = runner.invoke(main, ["migrate", "--db-path", str(path)])
 
     assert first.exit_code == 0, first.output
-    assert "migration 1 applied" in first.output
+    assert "migration 2 applied" in first.output
     assert second.exit_code == 0, second.output
     assert "already current" in second.output
     with db.get_conn() as conn:
-        row = conn.execute("SELECT version, source_commit, migration_checksum FROM schema_migrations").fetchone()
-    assert tuple(row) == (db.R1_SCHEMA_VERSION, db.R1_SOURCE_COMMIT, db.R1_MIGRATION_CHECKSUM)
+        rows = conn.execute(
+            "SELECT version, source_commit, migration_checksum FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        (db.R1_SCHEMA_VERSION, db.R1_SOURCE_COMMIT, db.R1_MIGRATION_CHECKSUM),
+        (db.LATEST_SCHEMA_VERSION, db.V2_SOURCE_ID, db.V2_MIGRATION_CHECKSUM),
+    ]
 
 
 def test_runtime_root_uses_persistent_override_or_config_directory(tmp_path, monkeypatch) -> None:

@@ -73,7 +73,7 @@ def migrate(db_path: str):
     except db.SchemaMigrationError as exc:
         raise click.ClickException(str(exc)) from exc
     state = "applied" if applied else "already current"
-    click.echo(f"Database migration {db.R1_SCHEMA_VERSION} {state}.")
+    click.echo(f"Database migration {db.LATEST_SCHEMA_VERSION} {state}.")
 
 
 @main.command()
