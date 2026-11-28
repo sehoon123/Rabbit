@@ -1284,13 +1284,16 @@ def _validate_reconciliation_replay(
     ):
         raise invalid
     event = conn.execute(
-        "SELECT * FROM events WHERE project_id = ? AND event_seq = ?",
+        "SELECT type, execution_id, actor_id, created_at, "
+        "typeof(payload_json) AS payload_type, "
+        "CAST(payload_json AS BLOB) AS payload_bytes "
+        "FROM events WHERE project_id = ? AND event_seq = ?",
         (project_id, result.event_seq),
     ).fetchone()
-    if event is None:
+    if event is None or event["payload_type"] != "text":
         raise invalid
     try:
-        payload = strict_json_loads(event["payload_json"])
+        payload = strict_json_loads(event["payload_bytes"].decode("utf-8"))
     except (json.JSONDecodeError, ValueError, RecursionError, TypeError) as exc:
         raise invalid from exc
     expected_payload = {
@@ -1366,7 +1369,7 @@ def reconcile_step_retry_safe_command(
                 actor_id=actor_id,
                 submission_key=submission_key,
                 request_hash=request_hash,
-                reject_duplicate_members=True,
+                strict_stored_json=True,
             )
         except (
             IdempotencyConflict,

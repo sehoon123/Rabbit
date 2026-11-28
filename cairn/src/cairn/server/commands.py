@@ -74,17 +74,39 @@ def load_receipt(
     actor_id: str,
     submission_key: str,
     request_hash: str,
-    reject_duplicate_members: bool = False,
+    strict_stored_json: bool = False,
 ) -> StoredReceipt | None:
-    row = conn.execute(
-        "SELECT * FROM receipts WHERE scope_key = ? AND actor_id = ? AND submission_key = ?",
-        (scope_key, actor_id, submission_key),
-    ).fetchone()
+    if strict_stored_json:
+        row = conn.execute(
+            "SELECT scope_key, project_id, actor_id, submission_key, request_hash, method, "
+            "path, execution_id, status_code, created_at, "
+            "typeof(response_body_json) AS response_body_type, "
+            "CAST(response_body_json AS BLOB) AS response_body_bytes, "
+            "typeof(response_meta_json) AS response_meta_type, "
+            "CAST(response_meta_json AS BLOB) AS response_meta_bytes "
+            "FROM receipts WHERE scope_key = ? AND actor_id = ? AND submission_key = ?",
+            (scope_key, actor_id, submission_key),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM receipts "
+            "WHERE scope_key = ? AND actor_id = ? AND submission_key = ?",
+            (scope_key, actor_id, submission_key),
+        ).fetchone()
     if row is None:
         return None
     if row["request_hash"] != request_hash:
         raise IdempotencyConflict("submission key was already used for a different request")
-    loads = strict_json_loads if reject_duplicate_members else json.loads
+    if strict_stored_json:
+        if row["response_body_type"] != "text" or row["response_meta_type"] != "text":
+            raise ValueError("receipt JSON must use SQLite TEXT storage")
+        response_body_json = row["response_body_bytes"].decode("utf-8")
+        response_meta_json = row["response_meta_bytes"].decode("utf-8")
+        loads = strict_json_loads
+    else:
+        response_body_json = row["response_body_json"]
+        response_meta_json = row["response_meta_json"]
+        loads = json.loads
     return StoredReceipt(
         scope_key=row["scope_key"],
         project_id=row["project_id"],
@@ -95,8 +117,8 @@ def load_receipt(
         path=row["path"],
         execution_id=row["execution_id"],
         status_code=row["status_code"],
-        response_body=loads(row["response_body_json"]),
-        response_meta=loads(row["response_meta_json"]),
+        response_body=loads(response_body_json),
+        response_meta=loads(response_meta_json),
         created_at=row["created_at"],
     )
 

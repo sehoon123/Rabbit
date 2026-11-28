@@ -495,7 +495,10 @@ def test_retry_safe_reconciliation_client_keeps_non_200_success_uncertain_and_re
 
     class Response:
         status_code = 202
-        headers = {"Content-Type": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Location": "http://attacker.invalid/not-a-redirect",
+        }
         text = ""
 
         @staticmethod
@@ -508,7 +511,7 @@ def test_retry_safe_reconciliation_client_keeps_non_200_success_uncertain_and_re
 
         def request(self, method, url, **kwargs):
             self.calls.append((method, url, kwargs))
-            return Response()
+            return kwargs["hooks"]["response"](Response())
 
     client = CairnClient("http://server/")
     session = Session()
@@ -527,6 +530,44 @@ def test_retry_safe_reconciliation_client_keeps_non_200_success_uncertain_and_re
     assert len(session.calls) == 2
     assert session.calls[0] == session.calls[1]
     assert session.calls[0][2]["allow_redirects"] is False
+
+
+def test_retry_safe_reconciliation_client_retries_recursive_json_response() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=2,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            response = requests.Response()
+            response.status_code = 200
+            response.headers["Content-Type"] = "application/json"
+            response._content = ("[" * 10_000 + "0" + "]" * 10_000).encode()
+            return kwargs["hooks"]["response"](response)
+
+    client = CairnClient("http://server/")
+    session = Session()
+    client._local.session = session
+    result = client.reconcile_step_retry_safe(
+        "proj_001",
+        "s001",
+        identity,
+        expected_project_epoch=3,
+        note="operator verified retry safety",
+        idempotency_key="stable-reconcile-key",
+    )
+
+    assert result.status_code == 200
+    assert result.uncertain
+    assert len(session.calls) == 2
+    assert session.calls[0] == session.calls[1]
 
 
 def test_retry_safe_reconciliation_client_never_forwards_redirect_token_or_command() -> None:

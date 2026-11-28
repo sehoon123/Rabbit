@@ -82,6 +82,15 @@ def _reject_artifact_content_redirect(
     return response
 
 
+def _reject_reconciliation_redirect(
+    response: requests.Response, **_kwargs: Any,
+) -> requests.Response:
+    if 300 <= response.status_code < 400:
+        response.close()
+        raise ProtocolError("Reconciliation redirects are forbidden", response.status_code)
+    return response
+
+
 def _parse_canonical_timestamp(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError("noncanonical timestamp")
@@ -1323,7 +1332,12 @@ class CairnClient:
 
         def send() -> ApiResult:
             result = self._request_json(
-                "POST", path, json=body, headers=headers, allow_redirects=False
+                "POST",
+                path,
+                json=body,
+                headers=headers,
+                allow_redirects=False,
+                reconciliation_redirect_policy=True,
             )
             if 200 <= result.status_code < 300 and result.status_code != 200:
                 result.uncertain = True
@@ -1567,9 +1581,15 @@ class CairnClient:
         timeout: float | None = None,
         allow_redirects: bool = True,
         send_guard: Callable[[], float] | None = None,
+        reconciliation_redirect_policy: bool = False,
     ) -> ApiResult:
         request_headers = dict(headers) if headers is not None else None
-        hooks = None if allow_redirects else {"response": _reject_artifact_content_redirect}
+        redirect_hook = (
+            _reject_reconciliation_redirect
+            if reconciliation_redirect_policy
+            else _reject_artifact_content_redirect
+        )
+        hooks = None if allow_redirects else {"response": redirect_hook}
         try:
             session = self._session()
             if send_guard is None:
@@ -1631,7 +1651,7 @@ class CairnClient:
         if response_headers.get("content-type", "").startswith("application/json"):
             try:
                 data = response.json()
-            except ValueError:
+            except (ValueError, RecursionError):
                 uncertain = 200 <= response.status_code < 300
         return ApiResult(
             status_code=response.status_code,

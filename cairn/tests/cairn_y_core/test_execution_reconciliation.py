@@ -106,6 +106,7 @@ def _cleanup(client: TestClient, project_id: str, claim, key: str = "cleanup"):
 def _reconcile_headers(claim, key: str, expected_epoch: int = 1) -> dict[str, str]:
     return _identity(claim, key) | {
         "X-Rabbit-Expected-Project-Epoch": str(expected_epoch),
+        "Content-Type": "application/json",
     }
 
 
@@ -159,6 +160,76 @@ def test_reconciliation_models_are_strict_exact_and_bounded() -> None:
     for body in invalid:
         with pytest.raises(ValidationError):
             ReconcileStepRequest.model_validate(body, strict=True)
+
+
+def test_reconciliation_openapi_declares_required_command_headers_and_json_body() -> None:
+    operation = app.openapi()["paths"][
+        "/projects/{project_id}/steps/{step_id}/reconcile"
+    ]["post"]
+    parameters = {
+        parameter["name"]: parameter
+        for parameter in operation["parameters"]
+        if parameter["in"] == "header"
+    }
+    expected = {
+        "Idempotency-Key",
+        "X-Rabbit-Execution-Id",
+        "X-Rabbit-Project-Epoch",
+        "X-Rabbit-Generation",
+        "X-Rabbit-Expected-Project-Epoch",
+    }
+    assert set(parameters) == expected
+    assert all(parameters[name]["required"] is True for name in expected)
+    assert operation["requestBody"]["required"] is True
+    assert set(operation["requestBody"]["content"]) == {"application/json"}
+
+
+def test_reconciliation_requires_json_content_type_and_utf8_wire_encoding(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "media-and-encoding")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    assert _cleanup(client, project_id, claim).status_code == 200
+    path = f"/projects/{project_id}/steps/{step_id}/reconcile"
+    headers = _reconcile_headers(claim, "encoding")
+    body = '{"disposition":"retry_safe","note":"verified 雪"}'.encode("utf-8")
+    invalid = [
+        ({key: value for key, value in headers.items() if key != "Content-Type"}, body),
+        (headers | {"Content-Type": "text/json"}, body),
+        (headers | {"Content-Type": "application/json; charset=iso-8859-1"}, body),
+        (headers, body.decode("utf-8").encode("utf-16")),
+        (headers, body.decode("utf-8").encode("utf-32")),
+        (headers, b"\xef\xbb\xbf" + body),
+    ]
+    for index, (case_headers, content) in enumerate(invalid):
+        response = client.post(
+            path,
+            headers=case_headers | {"Idempotency-Key": f"invalid-encoding-{index}"},
+            content=content,
+        )
+        assert response.status_code == 422
+        assert response.json() == {"detail": "Step reconciliation request is invalid"}
+
+    duplicate_content_type = client.post(
+        path,
+        headers=list(headers.items()) + [("Content-Type", "application/json")],
+        content=body,
+    )
+    assert duplicate_content_type.status_code == 422
+    assert duplicate_content_type.json() == {
+        "detail": "Step reconciliation request is invalid"
+    }
+
+    accepted = client.post(
+        path,
+        headers=headers | {"Content-Type": "application/json; charset=UTF-8"},
+        content=body,
+    )
+    assert accepted.status_code == 200, accepted.text
+    replay = client.post(path, headers=headers, content=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
 
 
 def test_retry_safe_reconciliation_is_e_only_and_replays_after_resume_and_claim(
@@ -710,10 +781,16 @@ def test_fresh_reconciliation_rejects_fractional_project_counters(
     [
         "event_duplicate",
         "event_malformed",
+        "event_invalid_utf8_text",
+        "event_matching_json_blob",
         "receipt_body_oversized_integer",
         "receipt_body_recursive",
+        "receipt_body_invalid_utf8_text",
+        "receipt_body_matching_json_blob",
         "receipt_meta_duplicate",
         "receipt_meta_wrong_type",
+        "receipt_meta_invalid_utf8_text",
+        "receipt_meta_matching_json_blob",
     ],
 )
 def test_reconciliation_replay_rejects_corrupt_json_without_fresh_write(
@@ -733,15 +810,29 @@ def test_reconciliation_replay_rejects_corrupt_json_without_fresh_write(
                 "SELECT payload_json FROM events WHERE project_id = ? AND type = 'step.reconciled'",
                 (project_id,),
             ).fetchone()
-            if corruption == "event_duplicate":
-                corrupt = '{"disposition":"other",' + row["payload_json"][1:]
+            if corruption == "event_invalid_utf8_text":
+                conn.execute(
+                    "UPDATE events SET payload_json = CAST(X'FF' AS TEXT) "
+                    "WHERE project_id = ? AND type = 'step.reconciled'",
+                    (project_id,),
+                )
+            elif corruption == "event_matching_json_blob":
+                conn.execute(
+                    "UPDATE events SET payload_json = CAST(payload_json AS BLOB) "
+                    "WHERE project_id = ? AND type = 'step.reconciled'",
+                    (project_id,),
+                )
             else:
-                corrupt = row["payload_json"][:-1]
-            conn.execute(
-                "UPDATE events SET payload_json = ? "
-                "WHERE project_id = ? AND type = 'step.reconciled'",
-                (corrupt, project_id),
-            )
+                corrupt = (
+                    '{"disposition":"other",' + row["payload_json"][1:]
+                    if corruption == "event_duplicate"
+                    else row["payload_json"][:-1]
+                )
+                conn.execute(
+                    "UPDATE events SET payload_json = ? "
+                    "WHERE project_id = ? AND type = 'step.reconciled'",
+                    (corrupt, project_id),
+                )
         else:
             receipt = conn.execute(
                 "SELECT response_body_json, response_meta_json FROM receipts "
@@ -759,14 +850,32 @@ def test_reconciliation_replay_rejects_corrupt_json_without_fresh_write(
             elif corruption == "receipt_meta_duplicate":
                 corrupt = '{"event_seq":0,' + receipt["response_meta_json"][1:]
                 column = "response_meta_json"
-            else:
+            elif corruption == "receipt_meta_wrong_type":
                 corrupt = "[]"
                 column = "response_meta_json"
-            conn.execute(
-                f"UPDATE receipts SET {column} = ? "
-                "WHERE execution_id = ? AND submission_key = 'reconcile'",
-                (corrupt, execution_id),
-            )
+            else:
+                column = (
+                    "response_body_json"
+                    if corruption.startswith("receipt_body_")
+                    else "response_meta_json"
+                )
+                expression = (
+                    "CAST(X'FF' AS TEXT)"
+                    if corruption.endswith("invalid_utf8_text")
+                    else f"CAST({column} AS BLOB)"
+                )
+                conn.execute(
+                    f"UPDATE receipts SET {column} = {expression} "
+                    "WHERE execution_id = ? AND submission_key = 'reconcile'",
+                    (execution_id,),
+                )
+                corrupt = None
+            if corrupt is not None:
+                conn.execute(
+                    f"UPDATE receipts SET {column} = ? "
+                    "WHERE execution_id = ? AND submission_key = 'reconcile'",
+                    (corrupt, execution_id),
+                )
         before = (
             tuple(
                 conn.execute(

@@ -61,6 +61,38 @@ router = APIRouter(tags=["steps"])
 _MAX_RECONCILIATION_REQUEST_BYTES = 64 * 1024
 _RECONCILIATION_REQUEST_SCHEMA = ReconcileStepRequest.model_json_schema()
 _RECONCILIATION_INVALID = "Step reconciliation request is invalid"
+_RECONCILIATION_HEADER_PARAMETERS = [
+    {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": True,
+        "schema": {"type": "string", "minLength": 1, "maxLength": 128},
+    },
+    {
+        "name": "X-Rabbit-Execution-Id",
+        "in": "header",
+        "required": True,
+        "schema": {"type": "string", "format": "uuid"},
+    },
+    {
+        "name": "X-Rabbit-Project-Epoch",
+        "in": "header",
+        "required": True,
+        "schema": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+    },
+    {
+        "name": "X-Rabbit-Generation",
+        "in": "header",
+        "required": True,
+        "schema": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+    },
+    {
+        "name": "X-Rabbit-Expected-Project-Epoch",
+        "in": "header",
+        "required": True,
+        "schema": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+    },
+]
 
 
 @router.post(
@@ -752,6 +784,27 @@ def _reconciliation_header(request: Request, name: str) -> str:
     return values[0]
 
 
+def _require_reconciliation_content_type(request: Request) -> None:
+    media_type, *parameters = _reconciliation_header(request, "Content-Type").split(";")
+    if media_type.strip().lower() != "application/json":
+        raise HTTPException(422, _RECONCILIATION_INVALID)
+    charsets: list[str] = []
+    for parameter in parameters:
+        if "=" not in parameter:
+            raise HTTPException(422, _RECONCILIATION_INVALID)
+        name, value = (part.strip() for part in parameter.split("=", 1))
+        if not name or not value:
+            raise HTTPException(422, _RECONCILIATION_INVALID)
+        if value.startswith('"') or value.endswith('"'):
+            if len(value) < 2 or not (value.startswith('"') and value.endswith('"')):
+                raise HTTPException(422, _RECONCILIATION_INVALID)
+            value = value[1:-1]
+        if name.lower() == "charset":
+            charsets.append(value.lower())
+    if len(charsets) > 1 or (charsets and charsets[0] != "utf-8"):
+        raise HTTPException(422, _RECONCILIATION_INVALID)
+
+
 def _canonical_reconciliation_integer(value: str, *, minimum: int) -> int:
     if not value or (value != "0" and (not value.isascii() or not value.isdecimal())):
         raise HTTPException(422, _RECONCILIATION_INVALID)
@@ -804,7 +857,10 @@ async def _read_reconciliation_request(request: Request) -> ReconcileStepRequest
             raise HTTPException(413, "Step reconciliation request body exceeds the byte limit")
         chunks.append(chunk)
     try:
-        value: Any = strict_json_loads(b"".join(chunks))
+        text = b"".join(chunks).decode("utf-8")
+        if text.startswith("\ufeff"):
+            raise UnicodeError("UTF-8 BOM is forbidden")
+        value: Any = strict_json_loads(text)
     except (json.JSONDecodeError, UnicodeError, ValueError, RecursionError, TypeError) as exc:
         raise HTTPException(422, _RECONCILIATION_INVALID) from exc
     if type(value) is not dict:
@@ -819,10 +875,11 @@ async def _read_reconciliation_request(request: Request) -> ReconcileStepRequest
     "/projects/{project_id}/steps/{step_id}/reconcile",
     response_model=ReconcileStepResponse,
     openapi_extra={
+        "parameters": _RECONCILIATION_HEADER_PARAMETERS,
         "requestBody": {
             "required": True,
             "content": {"application/json": {"schema": _RECONCILIATION_REQUEST_SCHEMA}},
-        }
+        },
     },
 )
 async def reconcile_step_retry_safe(
@@ -837,6 +894,7 @@ async def reconcile_step_retry_safe(
         or actor_id != "service:dispatcher"
     ):
         raise HTTPException(403, "Step reconciliation requires dispatcher host authority")
+    _require_reconciliation_content_type(request)
     (
         submission_key,
         execution_id,
