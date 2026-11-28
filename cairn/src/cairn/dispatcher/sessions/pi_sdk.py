@@ -123,44 +123,45 @@ class PiSdkRunResult:
 
     @property
     def runtime_terminal_payload(self) -> dict[str, object | None]:
+        exit_code = self.process.returncode if self.process.reaped else None
         if self.process.cancelled:
             return {
                 "outcome": "cancelled",
-                "exit_code": self.process.returncode,
+                "exit_code": exit_code,
                 "reason": self.process.cancel_reason or self.host_error_code or "sidecar_cancelled",
             }
         if self.host_error_code is not None:
             return {
                 "outcome": "failed",
-                "exit_code": self.process.returncode,
+                "exit_code": exit_code,
                 "reason": self.host_error_code,
             }
         if not self.terminal_validated or self.terminal_outcome is None:
             return {
                 "outcome": "failed" if self.process.returncode != 0 else "lost",
-                "exit_code": self.process.returncode,
+                "exit_code": exit_code,
                 "reason": "sidecar_exit" if self.process.returncode != 0 else "terminal_not_observed",
             }
         expected_exit = 0 if self.terminal_outcome in _SUCCESS_TERMINALS else 1
         if not self.protocol_eof_clean:
             return {
                 "outcome": "lost",
-                "exit_code": self.process.returncode,
+                "exit_code": exit_code,
                 "reason": "protocol_eof_not_observed",
             }
         if self.process.returncode != expected_exit:
             return {
                 "outcome": "failed",
-                "exit_code": self.process.returncode,
+                "exit_code": exit_code,
                 "reason": "terminal_exit_mismatch",
             }
         if self.terminal_outcome not in _SUCCESS_TERMINALS:
             return {
                 "outcome": "failed",
-                "exit_code": self.process.returncode,
+                "exit_code": exit_code,
                 "reason": self.terminal_outcome,
             }
-        return {"outcome": "settled", "exit_code": self.process.returncode, "reason": None}
+        return {"outcome": "settled", "exit_code": exit_code, "reason": None}
 
 
 def rabbit_call_id(execution_id: str, pi_tool_call_id: str) -> str:
@@ -601,9 +602,6 @@ class InteractiveJsonlProcess:
             except (ChildProcessError, OSError):
                 self._lose_root_ownership()
         self._writer_stop.set()
-        with suppress(Exception):
-            if process.stdin is not None:
-                process.stdin.close()
         for thread in (self._writer_thread, self._stdout_thread, self._stderr_thread):
             if thread is not None:
                 thread.join(timeout=1)
@@ -741,23 +739,27 @@ class InteractiveJsonlProcess:
     def _write_stdin(self) -> None:
         process = self._process
         assert process is not None and process.stdin is not None
-        while not self._writer_stop.is_set():
-            try:
-                request = self._writes.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            if request is _WRITE_STOP:
-                return
-            assert isinstance(request, _WriteRequest)
-            try:
-                process.stdin.write(request.encoded)
-                process.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError):
-                request.error = "sidecar_input_closed"
-            finally:
-                request.done.set()
-            if request.error is not None:
-                return
+        try:
+            while not self._writer_stop.is_set():
+                try:
+                    request = self._writes.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if request is _WRITE_STOP:
+                    return
+                assert isinstance(request, _WriteRequest)
+                try:
+                    process.stdin.write(request.encoded)
+                    process.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    request.error = "sidecar_input_closed"
+                finally:
+                    request.done.set()
+                if request.error is not None:
+                    return
+        finally:
+            with suppress(Exception):
+                process.stdin.close()
 
     def _offer(self, value: object) -> None:
         try:
@@ -1037,7 +1039,7 @@ def run_pi_sdk_execute(
     cancel_deadline: float | None = None
     seen_request_ids: set[int] = set()
     session_started = False
-    active_tool_events: dict[str, str] = {}
+    active_tool_events: dict[str, tuple[str, bool]] = {}
     admission_closed = False
 
     def write_stopped() -> bool:
@@ -1146,6 +1148,14 @@ def run_pi_sdk_execute(
                 if request_id in seen_request_ids:
                     raise PiSdkBridgeError("duplicate_request_id")
                 seen_request_ids.add(request_id)
+                active_event = active_tool_events.get(pi_id)
+                if active_event is None:
+                    raise PiSdkBridgeError("tool_call_without_start")
+                if active_event[0] != name:
+                    raise PiSdkBridgeError("tool_call_name_mismatch")
+                if active_event[1]:
+                    raise PiSdkBridgeError("duplicate_tool_request")
+                active_tool_events[pi_id] = (name, True)
                 call = decode_tool_call(
                     dispatcher.context.identity.execution_id, name, pi_id, arguments
                 )
@@ -1180,12 +1190,12 @@ def run_pi_sdk_execute(
                     pi_id = frame["pi_tool_call_id"]
                     if pi_id in active_tool_events:
                         raise PiSdkBridgeError("duplicate_tool_event_start")
-                    active_tool_events[pi_id] = frame["name"]
+                    active_tool_events[pi_id] = (frame["name"], False)
                 elif event == "tool_execution_end":
                     pi_id = frame["pi_tool_call_id"]
                     if pi_id not in active_tool_events:
                         raise PiSdkBridgeError("tool_event_end_without_start")
-                    if active_tool_events.pop(pi_id) != frame["name"]:
+                    if active_tool_events.pop(pi_id)[0] != frame["name"]:
                         raise PiSdkBridgeError("tool_event_name_mismatch")
                 if event == "agent_settled":
                     agent_settled = True
@@ -1217,7 +1227,10 @@ def run_pi_sdk_execute(
 
         if terminal_outcome == "domain_finished" and not domain_finished:
             raise PiSdkBridgeError("unconfirmed_domain_finish")
-        if domain_finished and terminal_outcome != "domain_finished":
+        if (
+            domain_finished and terminal_outcome in _SUCCESS_TERMINALS
+            and terminal_outcome != "domain_finished"
+        ):
             raise PiSdkBridgeError("inconsistent_terminal")
         drain_deadline = min(
             deadline_monotonic + _TERM_GRACE_SECONDS,

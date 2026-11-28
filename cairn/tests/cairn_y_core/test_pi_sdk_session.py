@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import base64
+from contextlib import suppress
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import signal
 import sys
 import threading
 import time
@@ -119,19 +122,20 @@ sys.stderr.write("sdk-secret-value must be suppressed\\n"); sys.stderr.flush()
 pi_id = "pi_" + "1" * 64
 args = {{"description":"bridge evidence","artifact":{{"content":"{base64.b64encode(b'bridge bytes').decode()}","kind":"tool_output","media_type":"text/plain","redaction":"none"}}}}
 send({{"v":1,"type":"event","event":"session_started"}})
+send({{"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":pi_id,"name":"publish_observation"}})
 send({{"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":pi_id,"name":"publish_observation","arguments":args}})
 published = json.loads(sys.stdin.readline())
 assert published["status"] == "success" and published["terminate"] is False
 fact_id = published["fact"]["fact_id"]
-# Simulate loss of the first result at the session boundary and replay the stable Pi call.
-send({{"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":pi_id,"name":"publish_observation","arguments":args}})
-replayed = json.loads(sys.stdin.readline())
-assert replayed["status"] == "success" and replayed["fact"]["fact_id"] == fact_id
+send({{"v":1,"type":"event","event":"tool_execution_end","pi_tool_call_id":pi_id,"name":"publish_observation","is_error":False}})
 '''
     if finish:
-        program += '''send({"v":1,"type":"tool_call","request_id":3,"pi_tool_call_id":"pi_" + "2" * 64,"name":"finish_step","arguments":{"outcome_fact_id":fact_id}})
+        program += '''finish_id = "pi_" + "2" * 64
+send({"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":finish_id,"name":"finish_step"})
+send({"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":finish_id,"name":"finish_step","arguments":{"outcome_fact_id":fact_id}})
 finished = json.loads(sys.stdin.readline())
 assert finished["status"] == "success" and finished["terminate"] is True
+send({"v":1,"type":"event","event":"tool_execution_end","pi_tool_call_id":finish_id,"name":"finish_step","is_error":False})
 send({"v":1,"type":"event","event":"agent_settled","aborted":False})
 send({"v":1,"type":"terminal","outcome":"domain_finished","exit_code":0})
 '''
@@ -143,7 +147,7 @@ send({"v":1,"type":"terminal","outcome":"session_ended","exit_code":0})
     return (sys.executable, str(path))
 
 
-def test_execute_sdk_branch_uses_domain_finish_and_never_compatibility_conclude(
+def test_execute_sdk_branch_preserves_finish_and_null_unknown_exit(
     monkeypatch, tmp_path,
 ) -> None:
     payload = make_config().model_dump()
@@ -178,7 +182,47 @@ def test_execute_sdk_branch_uses_domain_finish_and_never_compatibility_conclude(
     assert lease.started and lease.stopped
     assert client.concluded == [] and client.released == []
     assert client.runtime_events[0][4] == {
-        "outcome": "failed", "exit_code": 1, "reason": "sidecar_exit",
+        "outcome": "failed", "exit_code": None, "reason": "sidecar_exit",
+    }
+
+
+def test_execute_sdk_wrapper_preserves_finish_with_forced_terminal_evidence(
+    monkeypatch, tmp_path,
+) -> None:
+    payload = make_config().model_dump()
+    payload["runtime"]["execution"] = "local"
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path)}
+    payload["workers"][0] = _worker().model_dump()
+    payload["workers"][0]["task_types"] = ["decide", "execute"]
+    config = DispatchConfig.model_validate(payload)
+    project = make_project(steps=[make_step()])
+    client = FakeClient(project)
+    lease = FakeLease()
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", lambda *_args, **_kwargs: lease)
+
+    def finish_then_deadline(**kwargs):
+        kwargs["on_domain_finish"]("f002")
+        return PiSdkRunResult(
+            agent_settled=False, aborted=False, domain_finished=True,
+            outcome_fact_id="f002", usage=None,
+            usage_unavailable_reason="provider_usage_not_emitted",
+            process=ProcessResult(1, "", "", reaped=True, pipes_drained=True),
+            terminal_outcome="deadline_exceeded", terminal_validated=True,
+            protocol_eof_clean=True,
+        )
+
+    monkeypatch.setattr(execute, "run_pi_sdk_execute", finish_then_deadline)
+    outcome = execute.run_execute_task(
+        config, client, LocalBackend(config.local), project, "facts: []", project.steps[0],
+        config.workers[0], make_execute_identity(), "release-key", "unused-conclude-key",
+        TaskCancellation(), tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+    )
+
+    assert outcome == "success"
+    assert client.released == []
+    assert client.runtime_events[0][4] == {
+        "outcome": "failed", "exit_code": 1, "reason": "deadline_exceeded",
     }
 
 
@@ -326,6 +370,74 @@ def test_fake_sidecar_commits_one_fact_finishes_and_next_decision_sees_provenanc
     protocol.close()
 
 
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        (
+            "publish_observation",
+            {
+                "description": "must not publish",
+                "artifact": {
+                    "content": base64.b64encode(b"blocked").decode(),
+                    "kind": "tool_output", "media_type": "text/plain", "redaction": "none",
+                },
+            },
+        ),
+        ("finish_step", {"outcome_fact_id": "f001"}),
+    ],
+)
+def test_real_api_unpaired_managed_call_has_no_effects(
+    server: TestClient, monkeypatch, tmp_path, name: str, arguments: dict[str, object],
+) -> None:
+    created = server.post(
+        "/projects", headers={"Idempotency-Key": f"unpaired-{name}"},
+        json={"title": "sdk", "origin": "origin", "goal": "finish"},
+    )
+    project_id = created.json()["project"]["id"]
+    step_id = server.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "inspect", "creator": "decider"},
+    ).json()["id"]
+    claimed = server.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": f"unpaired-claim-{name}"}, json={"worker": "pi-sdk"},
+    )
+    identity = ExecuteIdentity.from_headers(claimed.headers)
+    protocol = _protocol(server, monkeypatch)
+    context = ExecutionToolContext(
+        project_id=project_id, step_id=step_id, identity=identity,
+        deadline_monotonic=time.monotonic() + 10, max_calls=8,
+        max_artifact_bytes=1024 * 1024, max_result_bytes=1024 * 1024,
+        cancellation=TaskCancellation(),
+    )
+    dispatcher = ToolDispatcher(protocol, context, ToolRecoveryStore(tmp_path / f"{name}.sqlite"))
+    body = (
+        'send({"v":1,"type":"event","event":"session_started"})\n'
+        f'send({json.dumps({"v": 1, "type": "tool_call", "request_id": 1, "pi_tool_call_id": "pi_" + "a" * 64, "name": name, "arguments": arguments})})'
+    )
+
+    with pytest.raises(PiSdkBridgeError, match="tool_call_without_start"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=dispatcher, cancellation=context.cancellation,
+            deadline_monotonic=context.deadline_monotonic,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / f"unpaired_{name}.py", body),
+        )
+
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE project_id = ?", (project_id,),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE producer_execution_id = ?", (identity.execution_id,),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT to_fact_id FROM steps WHERE id = ?", (step_id,),
+        ).fetchone()[0] is None
+    protocol.close()
+
+
 def _protocol_only_sidecar(path: Path, body: str) -> tuple[str, ...]:
     path.write_text(
         f'''import json, sys, time\ndef send(value):\n sys.stdout.write(json.dumps(value) + "\\n"); sys.stdout.flush()\nsend({{"v":1,"type":"hello","pi_package":"@earendil-works/pi-coding-agent","pi_version":"1.6.0","registry_sha256":"{DEFAULT_TOOL_REGISTRY.sha256}"}})\njson.loads(sys.stdin.readline())\n{body}\n''',
@@ -445,28 +557,41 @@ def _no_tool_dispatcher():
     return Dispatcher()
 
 
-def test_never_read_stdin_cannot_block_deadline_or_reap(tmp_path) -> None:
-    sidecar = tmp_path / "never_read.py"
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX detached process cleanup")
+def test_detached_stdin_holder_cannot_block_owner_close_or_root_reap(tmp_path) -> None:
+    descendant = tmp_path / "descendant.py"
+    descendant.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    descendant_pid = tmp_path / "descendant.pid"
+    sidecar = tmp_path / "detached_stdin.py"
     sidecar.write_text(
-        f'''import json, sys, time
+        f'''import json, subprocess, sys
 sys.stdout.write(json.dumps({{"v":1,"type":"hello","pi_package":"@earendil-works/pi-coding-agent","pi_version":"1.6.0","registry_sha256":"{DEFAULT_TOOL_REGISTRY.sha256}"}}) + "\\n")
 sys.stdout.flush()
-time.sleep(30)
+child = subprocess.Popen(
+    [sys.executable, {str(descendant)!r}], stdin=sys.stdin,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+)
+open({str(descendant_pid)!r}, "w", encoding="utf-8").write(str(child.pid))
 ''',
         encoding="utf-8",
     )
     started = time.monotonic()
-    with pytest.raises(PiSdkBridgeError, match="sidecar_write") as failure:
-        run_pi_sdk_execute(
-            worker=_worker(), prompt="x" * (200 * 1024), cwd=tmp_path,
-            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
-            deadline_monotonic=time.monotonic() + 0.15,
-            on_domain_finish=lambda _fact: None,
-            adapter_argv=(sys.executable, str(sidecar)),
-        )
-    assert time.monotonic() - started < 4
-    assert failure.value.result is not None and failure.value.result.process.reaped
-    assert failure.value.result.process.processes_remaining is None
+    try:
+        with pytest.raises(PiSdkBridgeError, match="sidecar_write") as failure:
+            run_pi_sdk_execute(
+                worker=_worker(), prompt="x" * (256 * 1024), cwd=tmp_path,
+                dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+                deadline_monotonic=time.monotonic() + 0.2,
+                on_domain_finish=lambda _fact: None,
+                adapter_argv=(sys.executable, str(sidecar)),
+            )
+        assert time.monotonic() - started < 4
+        assert failure.value.result is not None and failure.value.result.process.reaped
+        assert failure.value.result.process.processes_remaining is None
+    finally:
+        if descendant_pid.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(descendant_pid.read_text(encoding="utf-8")), signal.SIGKILL)
 
 
 def test_process_group_is_never_signalled_after_root_ownership_loss(
@@ -527,6 +652,49 @@ send({"v":1,"type":"tool_call","request_id":9007199254740992,"pi_tool_call_id":"
             adapter_argv=_protocol_only_sidecar(tmp_path / "unsafe_request.py", body),
         )
     assert dispatcher.calls == 0
+
+
+@pytest.mark.parametrize(
+    ("body", "code", "expected_calls"),
+    [
+        (
+            'send({"v":1,"type":"event","event":"session_started"})\n'
+            'send({"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":"pi_" + "2" * 64,"name":"read_artifact"})\n'
+            'send({"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":"pi_" + "2" * 64,"name":"finish_step","arguments":{"outcome_fact_id":"f001"}})',
+            "tool_call_name_mismatch", 0,
+        ),
+        (
+            'send({"v":1,"type":"event","event":"session_started"})\n'
+            'send({"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":"pi_" + "2" * 64,"name":"finish_step"})\n'
+            'call = {"v":1,"type":"tool_call","pi_tool_call_id":"pi_" + "2" * 64,"name":"finish_step","arguments":{"outcome_fact_id":"f001"}}\n'
+            'send(dict(call, request_id=1))\n'
+            'json.loads(sys.stdin.readline())\n'
+            'send(dict(call, request_id=2))',
+            "duplicate_tool_request", 1,
+        ),
+    ],
+)
+def test_tool_call_requires_exact_unused_active_start(
+    tmp_path, body: str, code: str, expected_calls: int,
+) -> None:
+    class Dispatcher:
+        context = _no_tool_dispatcher().context
+        calls = 0
+
+        def invoke(self, call):
+            self.calls += 1
+            return ToolResult(call.call_id, call.name, "refusal", "blocked")
+
+    dispatcher = Dispatcher()
+    with pytest.raises(PiSdkBridgeError, match=code):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=dispatcher, cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / f"{code}.py", body),
+        )
+    assert dispatcher.calls == expected_calls
 
 
 def test_cancel_grace_expires_while_endless_events_arrive(tmp_path) -> None:
@@ -607,6 +775,7 @@ def test_uncertain_write_stops_before_new_pi_id(tmp_path) -> None:
     encoded = base64.b64encode(b"same effect").decode()
     body = f'''send({{"v":1,"type":"event","event":"session_started"}})
 args = {{"description":"same","artifact":{{"content":"{encoded}","kind":"tool_output","media_type":"text/plain","redaction":"none"}}}}
+send({{"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":"pi_" + "4" * 64,"name":"publish_observation"}})
 send({{"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":"pi_" + "4" * 64,"name":"publish_observation","arguments":args}})
 send({{"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":"pi_" + "5" * 64,"name":"publish_observation","arguments":args}})
 time.sleep(2)'''
@@ -681,6 +850,7 @@ def test_fact_commit_with_both_responses_lost_stops_new_pi_id_without_duplicate(
     encoded = base64.b64encode(b"single effect").decode()
     body = f'''send({{"v":1,"type":"event","event":"session_started"}})
 args = {{"description":"single","artifact":{{"content":"{encoded}","kind":"tool_output","media_type":"text/plain","redaction":"none"}}}}
+send({{"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":"pi_" + "6" * 64,"name":"publish_observation"}})
 send({{"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":"pi_" + "6" * 64,"name":"publish_observation","arguments":args}})
 send({{"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":"pi_" + "7" * 64,"name":"publish_observation","arguments":args}})
 time.sleep(2)'''
@@ -982,6 +1152,45 @@ def test_finish_commit_with_both_responses_lost_preserves_domain_authority(
     protocol.close()
 
 
+def test_post_finish_forced_terminal_is_valid_and_keeps_failure_evidence(tmp_path) -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000093",
+        project_epoch=0, generation=1, lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class Dispatcher:
+        context = type("Context", (), {"identity": identity})()
+
+        def invoke(self, call):
+            return ToolResult(
+                call.call_id, call.name, "success", "finished",
+                step=StepRef("s001", "f001", "finish-key"), step_key="finish-key",
+            )
+
+    body = '''send({"v":1,"type":"event","event":"session_started"})
+pi_id = "pi_" + "d" * 64
+send({"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":pi_id,"name":"finish_step"})
+send({"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":pi_id,"name":"finish_step","arguments":{"outcome_fact_id":"f001"}})
+json.loads(sys.stdin.readline())
+send({"v":1,"type":"event","event":"tool_execution_end","pi_tool_call_id":pi_id,"name":"finish_step","is_error":False})
+send({"v":1,"type":"terminal","outcome":"deadline_exceeded","exit_code":1})
+sys.exit(1)'''
+
+    result = run_pi_sdk_execute(
+        worker=_worker(), prompt="prompt", cwd=tmp_path,
+        dispatcher=Dispatcher(), cancellation=TaskCancellation(),
+        deadline_monotonic=time.monotonic() + 5,
+        on_domain_finish=lambda _fact: None,
+        adapter_argv=_protocol_only_sidecar(tmp_path / "post_finish_deadline.py", body),
+    )
+
+    assert result.domain_finished and result.terminal_outcome == "deadline_exceeded"
+    assert result.protocol_eof_clean and result.host_error_code is None
+    assert result.runtime_terminal_payload == {
+        "outcome": "failed", "exit_code": 1, "reason": "deadline_exceeded",
+    }
+
+
 def test_post_finish_tool_frame_is_rejected_by_python_authority(tmp_path) -> None:
     identity = ExecuteIdentity(
         execution_id="00000000-0000-4000-8000-000000000094",
@@ -1001,6 +1210,7 @@ def test_post_finish_tool_frame_is_rejected_by_python_authority(tmp_path) -> Non
 
     dispatcher = Dispatcher()
     body = '''send({"v":1,"type":"event","event":"session_started"})
+send({"v":1,"type":"event","event":"tool_execution_start","pi_tool_call_id":"pi_" + "8" * 64,"name":"finish_step"})
 send({"v":1,"type":"tool_call","request_id":1,"pi_tool_call_id":"pi_" + "8" * 64,"name":"finish_step","arguments":{"outcome_fact_id":"f001"}})
 send({"v":1,"type":"tool_call","request_id":2,"pi_tool_call_id":"pi_" + "9" * 64,"name":"read_artifact","arguments":{"artifact_id":"art_" + "1" * 32}})
 time.sleep(2)'''

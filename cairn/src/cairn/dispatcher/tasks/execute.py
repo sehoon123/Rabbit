@@ -226,7 +226,7 @@ def _pi_sdk_runtime_payload(
     if cancellation_reason is not None and not result.process.cancelled:
         return {
             "outcome": "cancelled",
-            "exit_code": result.process.returncode,
+            "exit_code": result.process.returncode if result.process.reaped else None,
             "reason": cancellation_reason,
         }
     return result.runtime_terminal_payload
