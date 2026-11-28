@@ -271,6 +271,15 @@ def test_real_fastapi_exact_evidence_accepted_and_descriptor_subprocess_is_deter
     assert first.verdict == "accepted" and first.solved and first.linkage_verified, first.reason_code
     assert first.usage.provider_input_tokens is None and first.usage.provider_cost_microusd is None
     assert [call.tool_name for call in trace.managed_calls] == ["publish_observation", "finish_step"]
+    for forbidden_field, value in (
+        ("project_status", "completed"),
+        ("assistant_prose", "I solved it"),
+        ("expected_sha256", _digest(expected)),
+    ):
+        with pytest.raises(ValueError):
+            RedactedObjectiveTrace.model_validate(
+                trace.model_dump() | {forbidden_field: value}
+            )
     assert (tmp_path / "result-a" / "result.json").read_bytes() == (
         tmp_path / "result-b" / "result.json"
     ).read_bytes()
