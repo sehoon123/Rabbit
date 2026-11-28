@@ -35,6 +35,16 @@ The two follow-up P1 findings on candidate `ce6836683ae72663bc3cd0d737d6e34e28da
 
 No server evidence, wire/UTC value, API behavior, navigation, or ARIA role changed.
 
+## Final-review closure
+
+The final P1 finding on candidate `3ba2e4064fa2f6560a4abed9cd4d933d108a02f0` is closed:
+
+- `AuditPage` now derives `hasEntries`; only a populated result renders the five-column header and receives the `audit-body-populated` 860px minimum width. Loading and empty branches remain plain card-width `audit-body` content, so their `EmptyState` is visible at the initial horizontal position.
+- The source/CSS contract requires the populated-only header/class connection and rejects an unconditional `audit-body` minimum width.
+- An installed headless-Chrome fixture covered loading, empty, and populated states at both 280px and 390px. Loading/empty body widths matched their 278px/388px card clients with immediately visible headings and no horizontal overflow; populated bodies remained 860px scrollable with the multiline actor visible and reachable.
+
+No server evidence, wire/UTC value, API behavior, navigation, or ARIA role changed.
+
 ## Deferred inventory
 
 The exact remaining frontend screen inventory is: projects and new-project/reopen UI; project workspace/inspector/timeline/campaign UI; vulnerability lists, filters, drawer, report composer and export-record UI; Worker management; templates; the non-language settings/health UI; and password-change UI. Server reports and report-agent behavior, report exports, Markdown/CSV/JSON/YAML contracts, and DOCX/PDF generation/font handling are also deferred.

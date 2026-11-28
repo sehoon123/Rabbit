@@ -845,6 +845,7 @@ function AuditPage({ setToast }) {
     if (/update|status|reopen|edit|patch/i.test(value)) return "info";
     return "muted";
   };
+  const hasEntries = !loading && entries.length > 0;
 
   return (
     <>
@@ -871,14 +872,16 @@ function AuditPage({ setToast }) {
               <span>{t("audit.entryCount", { count: entries.length })}</span>
             </span>
           </header>
-          <div className="audit-head">
-            <span>{t("audit.time")}</span>
-            <span>{t("audit.action")}</span>
-            <span>{t("audit.summary")}</span>
-            <span>{t("audit.target")}</span>
-            <span>{t("audit.actor")}</span>
-          </div>
-          <div className="audit-body">
+          {hasEntries && (
+            <div className="audit-head">
+              <span>{t("audit.time")}</span>
+              <span>{t("audit.action")}</span>
+              <span>{t("audit.summary")}</span>
+              <span>{t("audit.target")}</span>
+              <span>{t("audit.actor")}</span>
+            </div>
+          )}
+          <div className={cn("audit-body", hasEntries && "audit-body-populated")}>
             {loading ? (
               <EmptyState icon={Loader2} title={t("audit.loading")} />
             ) : entries.length === 0 ? (

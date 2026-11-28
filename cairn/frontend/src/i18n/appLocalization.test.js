@@ -76,15 +76,19 @@ test("Audit evidence model preserves multiline and long raw fields with a wrappi
   assert.doesNotMatch(auditSource, /\bclampText\s*\(/);
   assert.equal(auditSource.match(/className="[^"]*audit-evidence-text[^"]*"/g)?.length, 4);
   assert.match(auditSource, /className="vuln-table-card audit-card" tabIndex=\{0\} aria-label=\{t\("audit\.recordsTitle"\)\}/);
+  assert.match(auditSource, /const hasEntries = !loading && entries\.length > 0;/);
+  assert.match(auditSource, /\{hasEntries && \(\s*<div className="audit-head">/);
+  assert.match(auditSource, /className=\{cn\("audit-body", hasEntries && "audit-body-populated"\)\}/);
   assert.match(
     styleSource,
     /\.audit-evidence-text\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;[^}]*\}/s,
   );
   assert.match(styleSource, /\.audit-card\s*\{[^}]*overflow-x:\s*auto;[^}]*\}/s);
   const gridMinWidth = Number(
-    styleSource.match(/\.audit-head,\s*\.audit-body\s*\{[^}]*min-width:\s*(\d+)px;/s)?.[1],
+    styleSource.match(/\.audit-head,\s*\.audit-body-populated\s*\{[^}]*min-width:\s*(\d+)px;/s)?.[1],
   );
-  assert.ok(gridMinWidth > 390, `audit grid must scroll at narrow content widths: ${gridMinWidth}`);
+  assert.ok(gridMinWidth > 390, `populated audit grid must scroll at narrow content widths: ${gridMinWidth}`);
+  assert.doesNotMatch(styleSource, /\.audit-head,\s*\.audit-body\s*\{[^}]*min-width:/s);
   assert.doesNotMatch(
     styleSource,
     /\.audit-head span:nth-child\(5\)[^{]*\{[^}]*display:\s*none|\.audit-row \.audit-actor[^{]*\{[^}]*display:\s*none/s,
