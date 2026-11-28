@@ -34,7 +34,7 @@ flowchart TD
 | Server | 持久化业务对象、协议校验、事务、身份认证、产品 API | `cairn/src/cairn/server/app.py` |
 | Dispatcher | 轮询项目、选择 Worker、获取租约、执行、取消、退避与清理 | `cairn/src/cairn/dispatcher/scheduler/loop.py` |
 | Worker Driver | 将任务转为 Agent CLI 调用，适配模型及会话，解析输出；现有 CLI 仍是运行 baseline | `cairn/src/cairn/dispatcher/workers/adapters/` |
-| Node SDK boundary | Pi 1.6.0 单 session 的 bounded JSONL、clean session/custom-tool contract；目前只有 offline tests，未接 Python Execute | `cairn/pi-sdk/` |
+| Node SDK boundary | Pi 1.6.0 单 session 的 bounded JSONL、clean session/custom-tool contract；GPT-6.2 Sol accepted，尚未接 Python Execute | `cairn/pi-sdk/` |
 | Runtime | 容器/本地进程、超时、心跳、进程管理 | `cairn/src/cairn/dispatcher/runtime/` |
 | 报告层 | Finding 投影、已有证据整理、标准导出、客户模板填充 | `cairn/src/cairn/server/report_*` |
 
