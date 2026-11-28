@@ -26,6 +26,15 @@ The two blocking P1 findings on candidate `2989791959b80a0bd3cd604f38c58956e668d
 
 No server evidence, wire/UTC value, API behavior, navigation, or role changed.
 
+## Exact-rereview remediation
+
+The two follow-up P1 findings on candidate `ce6836683ae72663bc3cd0d737d6e34e28dac5be` are closed in this second follow-up:
+
+- The audit card is now a keyboard-focusable, named horizontal scroll area. Its header/body keep the complete five-column 860px grid at narrow widths, and the old `<=1120px` actor `display: none` rule is removed. Summary/detail/target/actor wrapping remains intact, so a roughly 390px content viewport can scroll to every raw field rather than clipping it. An installed headless-Chrome fixture at 390px confirmed an 860px scroll width, visible multiline actor, `pre-wrap` target, and scroll reachability for both target and actor.
+- The page-connected test now requires the exact `setToast(pageLoadErrorDescriptor(error, "…loadFailed"))` source shape independently for Audit and Dashboard and rejects a translator call in the descriptor argument. Pretranslating either fallback therefore fails the test.
+
+No server evidence, wire/UTC value, API behavior, navigation, or ARIA role changed.
+
 ## Deferred inventory
 
 The exact remaining frontend screen inventory is: projects and new-project/reopen UI; project workspace/inspector/timeline/campaign UI; vulnerability lists, filters, drawer, report composer and export-record UI; Worker management; templates; the non-language settings/health UI; and password-change UI. Server reports and report-agent behavior, report exports, Markdown/CSV/JSON/YAML contracts, and DOCX/PDF generation/font handling are also deferred.

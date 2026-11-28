@@ -75,9 +75,19 @@ test("Audit evidence model preserves multiline and long raw fields with a wrappi
   assert.match(auditSource, /\bauditRowModel\(entry,/);
   assert.doesNotMatch(auditSource, /\bclampText\s*\(/);
   assert.equal(auditSource.match(/className="[^"]*audit-evidence-text[^"]*"/g)?.length, 4);
+  assert.match(auditSource, /className="vuln-table-card audit-card" tabIndex=\{0\} aria-label=\{t\("audit\.recordsTitle"\)\}/);
   assert.match(
     styleSource,
     /\.audit-evidence-text\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;[^}]*\}/s,
+  );
+  assert.match(styleSource, /\.audit-card\s*\{[^}]*overflow-x:\s*auto;[^}]*\}/s);
+  const gridMinWidth = Number(
+    styleSource.match(/\.audit-head,\s*\.audit-body\s*\{[^}]*min-width:\s*(\d+)px;/s)?.[1],
+  );
+  assert.ok(gridMinWidth > 390, `audit grid must scroll at narrow content widths: ${gridMinWidth}`);
+  assert.doesNotMatch(
+    styleSource,
+    /\.audit-head span:nth-child\(5\)[^{]*\{[^}]*display:\s*none|\.audit-row \.audit-actor[^{]*\{[^}]*display:\s*none/s,
   );
   for (const selector of [".audit-summary-cell strong", ".audit-summary-cell span", ".audit-row code"]) {
     const start = styleSource.indexOf(`${selector} {`);
@@ -88,7 +98,15 @@ test("Audit evidence model preserves multiline and long raw fields with a wrappi
 });
 
 test("page load descriptors resolve after a locale switch and preserve raw server uncertainty", () => {
-  assert.equal(`${auditSource}\n${dashboardSource}`.match(/\bpageLoadErrorDescriptor\(/g)?.length, 2);
+  assert.match(
+    auditSource,
+    /setToast\(\s*pageLoadErrorDescriptor\(\s*error,\s*"audit\.loadFailed"\s*\)\s*\)/,
+  );
+  assert.match(
+    dashboardSource,
+    /setToast\(\s*pageLoadErrorDescriptor\(\s*error,\s*"dashboard\.loadFailed"\s*\)\s*\)/,
+  );
+  assert.doesNotMatch(`${auditSource}\n${dashboardSource}`, /pageLoadErrorDescriptor\(\s*error,\s*t\(/);
   const auditFailure = pageLoadErrorDescriptor({}, "audit.loadFailed");
   let currentTranslator = createTranslator("ko-KR");
   assert.equal(resolveLocalizedMessage(auditFailure, currentTranslator), "감사 로그를 불러오지 못했습니다");

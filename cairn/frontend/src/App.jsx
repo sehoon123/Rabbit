@@ -860,7 +860,7 @@ function AuditPage({ setToast }) {
         }
       />
       <section className="content-wrap vulnerability-report-page">
-        <article className="vuln-table-card audit-card">
+        <article className="vuln-table-card audit-card" tabIndex={0} aria-label={t("audit.recordsTitle")}>
           <header className="vuln-table-title">
             <div>
               <h2>{t("audit.recordsTitle")}</h2>
