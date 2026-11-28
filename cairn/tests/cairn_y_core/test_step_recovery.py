@@ -213,6 +213,26 @@ def test_corrupt_or_impossible_sdk_finish_marker_fails_closed(
     assert not store.eligible(loaded)
 
 
+@pytest.mark.parametrize("reason", [[], {}])
+def test_non_string_sdk_finish_attention_reason_fails_closed(
+    tmp_path, reason: object,
+) -> None:
+    store = StepRecoveryStore(tmp_path / "recovery")
+    record = _set_sdk_marker_phase(store, _sdk_marker(store), "needs_attention")
+    record["reason"] = reason
+    store.save(record)
+
+    loaded = store.load(record["project_id"], record["step_id"])
+
+    assert loaded == {
+        "status": "needs_attention",
+        "reason": "checkpoint_unreadable",
+        "project_id": record["project_id"],
+        "step_id": record["step_id"],
+    }
+    assert not store.sdk_finish_record(loaded)
+
+
 @pytest.mark.parametrize(
     "phase",
     [

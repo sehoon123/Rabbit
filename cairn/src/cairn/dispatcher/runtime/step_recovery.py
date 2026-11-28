@@ -128,7 +128,8 @@ class StepRecoveryStore:
                         and (
                             (not event_present
                              and not post_fields_present
-                             and value.get('reason')
+                             and isinstance(value.get('reason'), str)
+                             and value['reason']
                              in _SDK_FINISH_PRE_EVENT_ATTENTION_REASONS)
                             or (marker_event_valid
                                 and value.get('reason') == 'runtime_event_rejected')
