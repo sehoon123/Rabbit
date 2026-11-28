@@ -139,7 +139,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 - 구현: `cairn.dispatcher.tools`는 execution/Step/identity/deadline/call·byte budget을 묶는 immutable context와 Artifact/Observation/Call/Result domain types를 노출한다. Registry 한 곳이 고정된 초기 세 tool의 spec, transport-neutral schema, short prompt summary와 argument type을 포함한 SHA-256을 만든다. Dispatcher-owned local SQLite recovery authority가 immutable execution scope/limits와 hashed call ID의 exact tool/input fingerprint를 effect 전에 동기식으로 저장하고 call/Artifact/result reservations를 process restart와 concurrent instance 사이에서 원자적으로 보존한다.
 - effect/replay: `publish_observation`은 host-owned bytes를 execution-scoped stable Artifact key로 등록한 뒤 반환 Artifact ID를 stable Fact key로 publish한다. Dispatcher가 최대 한 번의 same-key recovery retry, 각 request 전 cancellation/deadline check와 remaining/tool-timeout cap을 소유하며 prior uncertainty 뒤의 4xx를 definitive refusal로 낮추지 않는다. `finish_step`은 stable exact key로 existing Fact finish만 호출한다. `read_artifact`는 verified metadata를 content read에 전달해 중복 metadata fetch를 피하고 deadline/cancellation 동안 bytes를 withhold하며 truncation하지 않는다.
 - 경계: provenance는 의도적으로 항상 `None`이며 future tool-invocation authority와 분리한다. Corrupt/unavailable recovery는 effect 없이 fail closed하고, exact replay만 reservation을 재소비하지 않는다. Refusal envelope는 bounded validated call/tool identifiers와 bounded/redacted diagnostic만 반환한다. CLI/Pi driver/prompt, SDK/sidecar, shell, remote HTTP/MCP, target/security, Server schema migration은 변경하지 않았고 performance claim은 없다. GPT-6.2 Sol review findings는 fixed/local verified이며 rereview와 acceptance는 pending이다.
-- 검증: ToolDispatcher unit/in-process integration와 incremental Fact/Artifact/Execute/Decision focused network-denied `209 passed`, `0 failed`; full `cairn/tests`는 `762 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile과 `git diff --check` pass.
+- 검증: ToolDispatcher unit/in-process integration와 incremental Fact/Artifact/Execute/Decision focused network-denied `210 passed`, `0 failed`; full `cairn/tests`는 `763 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile과 `git diff --check` pass.
 
 ## 다음 작업 순서
 
@@ -149,8 +149,8 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 최근 검증
 
-- Controlled ToolDispatcher core + incremental Fact/Artifact/Execute/Decision focused, network denied: `209 passed`, `0 failed`, `0 skipped`
-- Controlled ToolDispatcher core network-denied full `cairn/tests`: `762 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
+- Controlled ToolDispatcher core + incremental Fact/Artifact/Execute/Decision focused, network denied: `210 passed`, `0 failed`, `0 skipped`
+- Controlled ToolDispatcher core network-denied full `cairn/tests`: `763 passed`, 보존된 parser/oracle known failure `1 failed`, `0 skipped`
 - Controlled ToolDispatcher changed Python/test compile과 `git diff --check`: pass
 - S2b final HTTP-boundary fixes: Artifact focused `43 passed`, `0 failed`; full `cairn/tests`: `742 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile과 `git diff --check` pass; findings fixed/local verified, no further review or acceptance loop claimed
 - S2a live Fact focused: `27 passed`, `0 failed`, `0 skipped`; full `cairn/tests`: `699 passed`와 보존된 parser/oracle known failure `1 failed`, `0 skipped`; changed Python compile과 `git diff --check` pass

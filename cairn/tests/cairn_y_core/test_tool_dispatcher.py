@@ -393,6 +393,31 @@ def test_restart_persists_call_artifact_and_result_budgets_without_recharging() 
     assert [item[0] for item in second_read_client.calls] == ["metadata"]
 
 
+def test_concurrent_store_instances_serialize_one_remaining_call() -> None:
+    path = Path(tempfile.mkdtemp()) / "tool-recovery.db"
+    ctx = context(max_calls=1)
+    clients = [FakeClient(), FakeClient()]
+    tools = [
+        dispatcher(client, ctx, ToolRecoveryStore(path))
+        for client in clients
+    ]
+    barrier = threading.Barrier(2)
+    results = []
+
+    def invoke(index: int) -> None:
+        barrier.wait()
+        results.append(tools[index].invoke(publish_call(f"call-{index}")))
+
+    threads = [threading.Thread(target=invoke, args=(index,)) for index in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(result.status for result in results) == ["refusal", "success"]
+    assert sum(len(client.calls) for client in clients) == 2
+
+
 def test_uncertain_reservation_stays_charged_and_later_4xx_does_not_hide_it() -> None:
     path = Path(tempfile.mkdtemp()) / "tool-recovery.db"
     ctx = context(max_calls=2, max_artifact_bytes=8)
