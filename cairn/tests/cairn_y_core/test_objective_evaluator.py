@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -30,8 +31,11 @@ from cairn.objective_evaluator import (
     RedactedObjectiveTrace,
     RunBudgets,
     UsageRecord,
+    canonical_bytes,
+    derive_source_state,
     evaluate_run,
     run_evaluator_subprocess,
+    session_bundle_sha256,
     strict_json_object,
     write_manifest,
     write_private_evidence,
@@ -42,8 +46,22 @@ from cairn.server.app import app
 from conftest import configure_authenticated_test_client
 
 
+SOURCE_ROOT = Path(__file__).resolve().parents[3]
+WORKLOAD = b'{"case":"offline-exact-evidence-smoke","version":1}'
+PROMPT = b"produce exact fixture evidence"
+PROMPT_BUNDLE = b'{"context":"full_graph","prompt":"produce exact fixture evidence","system":"offline fixture"}'
+
+
 def _digest(value: bytes) -> str:
     return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+def _run_pins(run_dir: Path) -> dict[str, str]:
+    return {
+        "expected_manifest_sha256": _digest((run_dir / "manifest.json").read_bytes()),
+        "expected_trace_sha256": _digest((run_dir / "trace.json").read_bytes()),
+        "expected_evidence_bundle_sha256": _digest((run_dir / "evidence" / "bundle.json").read_bytes()),
+    }
 
 
 @pytest.fixture
@@ -58,13 +76,19 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
         yield client
 
 
-def _protocol(server: TestClient, monkeypatch: pytest.MonkeyPatch) -> CairnClient:
+def _protocol(
+    server: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    command_headers: dict[str, str] | None = None,
+) -> CairnClient:
     protocol = CairnClient("http://in-process")
 
     def request(method, path, json, headers, **kwargs):
         if guard := kwargs.get("send_guard"):
             guard()
         response = server.request(method, path, json=json, headers=headers)
+        if command_headers is not None and path.endswith("/finish") and response.status_code < 300:
+            command_headers.update(response.headers)
         data = response.json() if response.headers.get("content-type", "").startswith("application/json") else None
         return ApiResult(response.status_code, data, response.text, response.headers)
 
@@ -83,32 +107,45 @@ def _protocol(server: TestClient, monkeypatch: pytest.MonkeyPatch) -> CairnClien
     return protocol
 
 
-def _manifest(run_id: str = "run-" + "1" * 32, *, wall_ms: int = 30_000) -> ObjectiveRunManifest:
+def _manifest(
+    run_id: str = "run-" + "1" * 32,
+    *,
+    wall_ms: int = 30_000,
+    max_tool_calls: int = 4,
+    max_tool_bytes: int = 4096,
+    max_input_tokens: int = 1000,
+) -> ObjectiveRunManifest:
+    revision, clean = derive_source_state(SOURCE_ROOT)
+    assert clean
+    budgets = RunBudgets(
+        wall_ms=wall_ms,
+        max_input_tokens=max_input_tokens,
+        max_output_tokens=1000,
+        max_tool_calls=max_tool_calls,
+        max_tool_bytes=max_tool_bytes,
+        max_cost_microusd=1000,
+        max_concurrency=1,
+    )
+    fields = {
+        "provider": "offline",
+        "model": "scripted",
+        "integration": "offline_scripted",
+        "prompt_sha256": _digest(PROMPT),
+        "prompt_bundle_sha256": _digest(PROMPT_BUNDLE),
+        "tool_registry_sha256": "sha256:" + DEFAULT_TOOL_REGISTRY.sha256,
+        "redaction_policy_sha256": _digest(b"structural-redaction-v1"),
+    }
     return ObjectiveRunManifest(
         schema_version="rabbit-objective-manifest/v1",
         run_id=run_id,
-        source_revision="9f29801ad5122452aa2ad34af8f993d1b6fe0d01",
-        source_tree_clean=True,
+        source_revision=revision,
+        source_tree_clean=clean,
         workload_id="offline-exact-evidence-smoke",
-        workload_sha256=_digest(b"public-workload-without-oracle"),
-        provider="offline",
-        model="scripted",
-        integration="offline_scripted",
-        prompt_sha256=_digest(b"resolved prompt"),
-        prompt_bundle_sha256=_digest(b"system\0resolved prompt\0context"),
-        tool_registry_sha256="sha256:" + DEFAULT_TOOL_REGISTRY.sha256,
-        session_bundle_sha256=_digest(b"offline session bundle"),
-        redaction_policy_sha256=_digest(b"structural-redaction-v1"),
+        workload_sha256=_digest(WORKLOAD),
+        **fields,
+        session_bundle_sha256=session_bundle_sha256(**fields, budgets=budgets),
         evaluator_contract="exact-evidence-v1",
-        budgets=RunBudgets(
-            wall_ms=wall_ms,
-            max_input_tokens=1000,
-            max_output_tokens=1000,
-            max_tool_calls=4,
-            max_tool_bytes=4096,
-            max_cost_microusd=1000,
-            max_concurrency=1,
-        ),
+        budgets=budgets,
     )
 
 
@@ -125,7 +162,9 @@ def _build_real_run(
     run_dir = root / "run"
     manifest = _manifest()
     forbidden = (b"SUPERSECRET-CANARY", expected)
-    manifest_digest = write_manifest(run_dir, manifest, forbidden_literals=forbidden)
+    manifest_digest = write_manifest(
+        run_dir, manifest, source_root=SOURCE_ROOT, forbidden_literals=forbidden,
+    )
     assert (run_dir / "manifest.json").exists()  # persisted before Project/execution creation
 
     created = server.post(
@@ -149,12 +188,13 @@ def _build_real_run(
     )
     assert claim.status_code == 200, claim.text
     identity = ExecuteIdentity.from_headers(claim.headers)
-    protocol = _protocol(server, monkeypatch)
+    finish_headers: dict[str, str] = {}
+    protocol = _protocol(server, monkeypatch, finish_headers)
     context = ExecutionToolContext(
         project_id=project_id,
         step_id=step_id,
         identity=identity,
-        deadline_monotonic=time.monotonic() + 60,
+        deadline_monotonic=time.monotonic() + manifest.budgets.wall_ms / 1000,
         max_calls=4,
         max_artifact_bytes=4096,
         max_result_bytes=4096,
@@ -184,13 +224,10 @@ def _build_real_run(
     )
     assert decision.status_code == 200, decision.text
     decision_identity = DecisionIdentity.from_headers(decision.headers)
-    snapshot_response = server.get(
-        f"/projects/{project_id}/decisions/{decision_identity.execution_id}/snapshot",
-        headers=decision_identity.request_headers(),
-    )
-    assert snapshot_response.status_code == 200, snapshot_response.text
-    snapshot = snapshot_response.content
+    snapshot = protocol.get_decision_snapshot(project_id, decision_identity)
     assert hashlib.sha256(snapshot).hexdigest() == decision_identity.snapshot_sha256
+    recorded_finish = requests.structures.CaseInsensitiveDict(finish_headers)
+    assert recorded_finish["X-Rabbit-Execution-Id"] == identity.execution_id
     artifact_response = server.get(
         f"/projects/{project_id}/artifacts/{published.artifact.artifact_id}/content"
     )
@@ -212,6 +249,10 @@ def _build_real_run(
             artifact_sha256=_digest(actual),
             fact_id=published.fact.fact_id,
             outcome_fact_id=published.fact.fact_id,
+            finish_project_epoch=int(recorded_finish["X-Rabbit-Project-Epoch"]),
+            finish_knowledge_revision=int(recorded_finish["X-Rabbit-Knowledge-Revision"]),
+            finish_planning_revision=int(recorded_finish["X-Rabbit-Planning-Revision"]),
+            finish_event_seq=int(recorded_finish["X-Rabbit-Event-Seq"]),
             next_decision_execution_id=decision_identity.execution_id,
             next_decision_project_epoch=decision_identity.project_epoch,
             next_decision_generation=decision_identity.generation,
@@ -226,6 +267,7 @@ def _build_real_run(
                 call_id=publish_id,
                 tool_name="publish_observation",
                 status="success",
+                charged_bytes=len(actual),
                 artifact_id=published.artifact.artifact_id,
                 fact_id=published.fact.fact_id,
             ),
@@ -234,6 +276,7 @@ def _build_real_run(
                 call_id=finish_id,
                 tool_name="finish_step",
                 status="success",
+                charged_bytes=0,
                 step_id=step_id,
                 outcome_fact_id=published.fact.fact_id,
             ),
@@ -265,8 +308,13 @@ def test_real_fastapi_exact_evidence_accepted_and_descriptor_subprocess_is_deter
     expected = b"objective exact evidence\x00\xff"
     run_dir, trace, _project_id = _build_real_run(server, monkeypatch, tmp_path, expected=expected)
 
-    first = run_evaluator_subprocess(run_dir.resolve(), (tmp_path / "result-a" / "result.json").resolve())
-    second = run_evaluator_subprocess(run_dir.resolve(), (tmp_path / "result-b" / "result.json").resolve())
+    pins = _run_pins(run_dir)
+    first = run_evaluator_subprocess(
+        run_dir.resolve(), (tmp_path / "result-a" / "result.json").resolve(), **pins,
+    )
+    second = run_evaluator_subprocess(
+        run_dir.resolve(), (tmp_path / "result-b" / "result.json").resolve(), **pins,
+    )
 
     assert first.verdict == "accepted" and first.solved and first.linkage_verified, first.reason_code
     assert first.usage.provider_input_tokens is None and first.usage.provider_cost_microusd is None
@@ -302,7 +350,8 @@ def test_false_rabbit_completion_cannot_override_rejected_oracle(
     assert server.get(f"/projects/{project_id}").json()["project"]["status"] == "completed"
 
     result = run_evaluator_subprocess(
-        run_dir.resolve(), (tmp_path / "rejected" / "result.json").resolve()
+        run_dir.resolve(), (tmp_path / "rejected" / "result.json").resolve(),
+        **_run_pins(run_dir),
     )
     assert result.verdict == "rejected" and not result.solved
     assert result.reason_code == "evidence_mismatch" and result.linkage_verified
@@ -418,10 +467,11 @@ def test_run_path_spoof_is_ignored_and_existing_output_is_fatal(
     )
     (run_dir / "result.json").write_bytes(b'{"spoof":true}')
     output = (tmp_path / "outside" / "result.json").resolve()
-    result = run_evaluator_subprocess(run_dir.resolve(), output)
+    pins = _run_pins(run_dir)
+    result = run_evaluator_subprocess(run_dir.resolve(), output, **pins)
     assert result.verdict == "accepted" and output.read_bytes() != (run_dir / "result.json").read_bytes()
     with pytest.raises(FileExistsError):
-        run_evaluator_subprocess(run_dir.resolve(), output)
+        run_evaluator_subprocess(run_dir.resolve(), output, **pins)
 
 
 def test_partial_child_output_is_never_promoted(
@@ -438,5 +488,5 @@ def test_partial_child_output_is_never_promoted(
     monkeypatch.setattr("cairn.objective_evaluator.subprocess.run", partial)
     output = (tmp_path / "partial" / "result.json").resolve()
     with pytest.raises(ValueError):
-        run_evaluator_subprocess(run_dir.resolve(), output)
+        run_evaluator_subprocess(run_dir.resolve(), output, **_run_pins(run_dir))
     assert not output.exists()
