@@ -23,6 +23,14 @@ from cairn.server.models import RuntimeLifecycleEventRequest
 
 _RUNTIME_EVENT_ADAPTER = TypeAdapter(RuntimeLifecycleEventRequest)
 _MAX_FACT_ID_LENGTH = 256
+_SDK_FINISH_PRE_EVENT_ATTENTION_REASONS = {
+    'sdk_finish_marker_execution_mismatch',
+    'sdk_finish_marker_fact_missing',
+    'sdk_finish_marker_instance_changed',
+    'sdk_finish_marker_project_missing',
+    'sdk_finish_marker_step_fact_mismatch',
+    'sdk_finish_marker_step_missing',
+}
 
 
 class StepRecoveryStore:
@@ -80,19 +88,55 @@ class StepRecoveryStore:
                         or value['generation'] < 1
                         or value['status'] not in {
                             'running', 'runtime_event_pending', 'needs_attention', 'done'
-                        }
-                        or (value['status'] == 'running'
-                            and (value['runtime_terminal_recorded']
-                                 or 'runtime_event' in value
-                                 or 'post_event_status' in value))
-                        or (value['status'] == 'runtime_event_pending'
-                            and value['runtime_terminal_recorded'])
-                        or (value['status'] == 'done'
-                            and (not value['runtime_terminal_recorded']
-                                 or runtime_seq < 1))
-                        or (value['status'] == 'needs_attention'
-                            and value['runtime_terminal_recorded'])):
+                        }):
                     raise ValueError('invalid sdk finish marker')
+                event_present = 'runtime_event' in value
+                post_fields_present = (
+                    'post_event_status' in value or 'runtime_event_outcome' in value
+                )
+                marker_event_valid = False
+                if event_present:
+                    event = _RUNTIME_EVENT_ADAPTER.validate_python(
+                        value['runtime_event'], strict=True,
+                    )
+                    marker_event_valid = (
+                        event.type == 'runtime_terminal'
+                        and event.runtime_seq == 1
+                        and value.get('post_event_status') == 'done'
+                        and value.get('runtime_event_outcome') == 'success'
+                    )
+                phase_valid = {
+                    'running': (
+                        runtime_seq == 0
+                        and not value['runtime_terminal_recorded']
+                        and not event_present
+                        and not post_fields_present
+                    ),
+                    'runtime_event_pending': (
+                        runtime_seq == 0
+                        and not value['runtime_terminal_recorded']
+                        and marker_event_valid
+                    ),
+                    'done': (
+                        runtime_seq == 1
+                        and value['runtime_terminal_recorded']
+                        and marker_event_valid
+                    ),
+                    'needs_attention': (
+                        runtime_seq == 0
+                        and not value['runtime_terminal_recorded']
+                        and (
+                            (not event_present
+                             and not post_fields_present
+                             and value.get('reason')
+                             in _SDK_FINISH_PRE_EVENT_ATTENTION_REASONS)
+                            or (marker_event_valid
+                                and value.get('reason') == 'runtime_event_rejected')
+                        )
+                    ),
+                }[value['status']]
+                if not phase_valid:
+                    raise ValueError('invalid sdk finish marker phase')
                 try:
                     ExecuteIdentity.from_headers({
                         'X-Rabbit-Execution-Id': value['execution_id'],
@@ -182,14 +226,24 @@ class StepRecoveryStore:
                 os.unlink(tmp)
 
     @staticmethod
-    def sdk_finish_marker(record: dict | None) -> bool:
-        """Return only a validated, pre-runtime-event SDK finish marker."""
+    def sdk_finish_record(record: dict | None) -> bool:
+        """Return whether a validated checkpoint contains SDK finish evidence."""
         return bool(
             record is not None
-            and record.get('status') == 'running'
             and record.get('sdk_domain_finished') is True
             and isinstance(record.get('sdk_outcome_fact_id'), str)
             and 0 < len(record['sdk_outcome_fact_id']) <= _MAX_FACT_ID_LENGTH
+            and record.get('status') in {
+                'running', 'runtime_event_pending', 'needs_attention', 'done'
+            }
+        )
+
+    @classmethod
+    def sdk_finish_marker(cls, record: dict | None) -> bool:
+        """Return only a validated, pre-runtime-event SDK finish marker."""
+        return bool(
+            cls.sdk_finish_record(record)
+            and record.get('status') == 'running'
             and record.get('runtime_terminal_recorded') is False
         )
 
@@ -213,6 +267,8 @@ class StepRecoveryStore:
     def ready(cls, record: dict | None, current_identity: ExecuteIdentity) -> bool:
         if record is None:
             return True
+        if cls.sdk_finish_record(record):
+            return False
         return (
             record.get('execution_id'),
             record.get('project_epoch'),
@@ -222,9 +278,7 @@ class StepRecoveryStore:
             current_identity.project_epoch,
             current_identity.generation,
         ) and (
-            (record.get('status') == 'running'
-             and not cls.sdk_finish_marker(record))
-            or cls.eligible(record)
+            record.get('status') == 'running' or cls.eligible(record)
         )
 
 

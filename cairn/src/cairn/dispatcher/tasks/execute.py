@@ -67,7 +67,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
     record = recovery_store.for_step(project, step)
     if record is not None and record.get("reason") == "checkpoint_unreadable":
         return "needs_attention"
-    if recovery_store.sdk_finish_marker(record):
+    if recovery_store.sdk_finish_record(record):
         # Confirmed domain authority may recover only through the event-only task.
         return "needs_attention"
 

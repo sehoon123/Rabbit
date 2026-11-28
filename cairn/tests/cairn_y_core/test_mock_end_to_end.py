@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 import pytest
 
-from cairn.dispatcher.config import DispatchConfig
+from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
     ApiResult, DecisionClaim, DecisionIdentity, ExecuteIdentity, SchedulingProjectDetail,
@@ -1927,25 +1927,39 @@ def test_scheduler_recovers_concluded_inactive_runtime_event_without_worker(
         ).fetchone()[0] == 0
 
 
-@pytest.mark.parametrize(
-    ("worker_state", "expected_reason"),
-    [
-        ("removed", "sdk_finish_marker_worker_missing"),
-        ("changed", "sdk_finish_marker_worker_identity_changed"),
-    ],
-)
-def test_scheduler_sdk_finish_marker_preserves_worker_identity_before_event(
-    http_client: TestClient, tmp_path, worker_state: str, expected_reason: str,
+@pytest.mark.parametrize("worker_state", ["removed", "model", "provider", "backend"])
+def test_scheduler_sdk_finish_marker_recovery_is_worker_independent(
+    http_client: TestClient, tmp_path, worker_state: str,
 ) -> None:
     client = InProcessClient(http_client)
     project_id, step_id = _seed_open_execute_step(client, http_client)
-    claim = client.claim_step(project_id, step_id, "mock-worker", "marker-claim")
+    original_worker = WorkerConfig.model_validate(
+        {
+            "name": "pi-original",
+            "type": "pi",
+            "enabled": True,
+            "task_types": ["decide", "execute"],
+            "max_running": 1,
+            "priority": 0,
+            "pi_execute_backend": "sdk",
+            "env": {
+                "PI_PROVIDER": "openai",
+                "PI_MODEL": "original-model",
+                "PI_API_KEY": "test-key",
+            },
+        }
+    )
+    claim = client.claim_step(
+        project_id, step_id, original_worker.name, "marker-claim",
+    )
     identity = ExecuteIdentity.from_headers(claim.headers)
     assert client.conclude_step(
-        project_id, step_id, "mock-worker", "domain committed", identity,
+        project_id, step_id, original_worker.name, "domain committed", identity,
         "marker-conclude",
     ).ok
     loop = _prepare_execute_loop(client, tmp_path / "recovery")
+    loop.config.runtime.execution = "local"
+    loop.config.workers = [original_worker]
     project = client.get_project(project_id)
     step = next(item for item in project.steps if item.id == step_id)
     assert step.to is not None
@@ -1959,8 +1973,8 @@ def test_scheduler_sdk_finish_marker_preserves_worker_identity_before_event(
             "project_epoch": identity.project_epoch,
             "generation": identity.generation,
             "lease_expires_at": identity.lease_expires_at,
-            "worker": "mock-worker",
-            "worker_identity": worker_identity(loop.config.workers[0]),
+            "worker": original_worker.name,
+            "worker_identity": worker_identity(original_worker),
             "commit_key": "marker-commit-key",
             "release_key": "marker-release-key",
             "runtime_seq": 0,
@@ -1975,22 +1989,79 @@ def test_scheduler_sdk_finish_marker_preserves_worker_identity_before_event(
         }
     )
     if worker_state == "removed":
-        loop.config.workers.clear()
+        loop.config.workers = [WorkerConfig.model_validate(
+            {
+                "name": "replacement",
+                "type": "mock",
+                "task_types": ["decide", "execute"],
+                "max_running": 1,
+                "priority": 0,
+            }
+        )]
     else:
-        loop.config.workers[0].env["PI_MODEL"] = "changed"
+        worker_payload = original_worker.model_dump()
+        if worker_state == "model":
+            worker_payload["env"]["PI_MODEL"] = "replacement-model"
+        elif worker_state == "provider":
+            worker_payload["env"]["PI_PROVIDER"] = "anthropic"
+        else:
+            worker_payload["pi_execute_backend"] = "cli"
+        loop.config.workers = [WorkerConfig.model_validate(worker_payload)]
+    DispatchConfig.model_validate(loop.config.model_dump())
     summary = next(item for item in client.list_projects() if item.id == project_id)
+    with db.get_conn() as conn:
+        before = tuple(conn.execute(
+            "SELECT "
+            "(SELECT COUNT(*) FROM executions WHERE project_id = ?), "
+            "(SELECT COUNT(*) FROM facts WHERE project_id = ?), "
+            "(SELECT COUNT(*) FROM artifacts WHERE project_id = ?), "
+            "(SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'step.finished')",
+            (project_id, project_id, project_id, project_id),
+        ).fetchone())
 
-    assert loop._try_dispatch_runtime_event(summary) is False
+    assert loop._try_dispatch_runtime_event(summary) is True
+    args, kwargs = loop.executor.calls[0]
+    assert args == (
+        run_runtime_event_task,
+        client,
+        project_id,
+        step_id,
+        loop.step_recovery,
+        project,
+    )
+    assert kwargs == {}
+
+    def refuse_action(*_args, **_kwargs):
+        raise AssertionError("marker recovery must not claim, conclude, or release")
+
+    client.claim_step = refuse_action  # type: ignore[method-assign]
+    client.conclude_step = refuse_action  # type: ignore[method-assign]
+    client.release_step = refuse_action  # type: ignore[method-assign]
+    assert args[0](*args[1:]) == "delivered"
 
     record = loop.step_recovery.load(project_id, step_id)
-    assert record is not None and record["status"] == "needs_attention"
-    assert record["reason"] == expected_reason
-    assert loop.executor.calls == []
+    assert record is not None and record["status"] == "done"
+    assert record["runtime_terminal_recorded"] is True
     with db.get_conn() as conn:
-        assert conn.execute(
+        after = tuple(conn.execute(
+            "SELECT "
+            "(SELECT COUNT(*) FROM executions WHERE project_id = ?), "
+            "(SELECT COUNT(*) FROM facts WHERE project_id = ?), "
+            "(SELECT COUNT(*) FROM artifacts WHERE project_id = ?), "
+            "(SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'step.finished')",
+            (project_id, project_id, project_id, project_id),
+        ).fetchone())
+        runtime_events = conn.execute(
             "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'runtime_terminal'",
             (project_id,),
-        ).fetchone()[0] == 0
+        ).fetchone()[0]
+        cleanup_events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'cleanup_confirmed'",
+            (project_id,),
+        ).fetchone()[0]
+    assert after == before
+    assert runtime_events == 1
+    assert cleanup_events == 0
 
 
 def test_scheduler_commit_recovery_submits_stored_identity_without_replacement_claim(

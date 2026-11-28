@@ -123,15 +123,60 @@ def _sdk_marker(store: StepRecoveryStore) -> dict:
     return record
 
 
-def test_sdk_finish_marker_has_dedicated_eligibility_and_never_execute_ready(tmp_path) -> None:
+def _set_sdk_marker_phase(store: StepRecoveryStore, record: dict, phase: str) -> dict:
+    record = {
+        key: value for key, value in record.items()
+        if key not in {"runtime_event", "post_event_status", "runtime_event_outcome"}
+    }
+    record.update(
+        status="needs_attention" if phase.startswith("needs_attention") else phase,
+        runtime_seq=0,
+        runtime_terminal_recorded=False,
+    )
+    if phase == "needs_attention":
+        record["reason"] = "sdk_finish_marker_fact_missing"
+    elif phase == "needs_attention_rejected":
+        record["reason"] = "runtime_event_rejected"
+    if phase in {"runtime_event_pending", "done", "needs_attention_rejected"}:
+        record.update(
+            runtime_event={
+                "runtime_seq": 1,
+                "type": "runtime_terminal",
+                "payload": {
+                    "outcome": "lost",
+                    "exit_code": None,
+                    "reason": "runtime_observation_lost_after_confirmed_sdk_finish",
+                },
+            },
+            post_event_status="done",
+            runtime_event_outcome="success",
+        )
+    if phase == "done":
+        record.update(runtime_seq=1, runtime_terminal_recorded=True)
+    store.save(record)
+    return record
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "running",
+        "runtime_event_pending",
+        "done",
+        "needs_attention",
+        "needs_attention_rejected",
+    ],
+)
+def test_sdk_finish_record_is_never_execute_ready(tmp_path, phase: str) -> None:
     store = StepRecoveryStore(tmp_path / "recovery")
-    record = _sdk_marker(store)
+    record = _set_sdk_marker_phase(store, _sdk_marker(store), phase)
     loaded = store.load(record["project_id"], record["step_id"])
 
-    assert store.sdk_finish_marker(loaded)
-    assert store.sdk_finish_marker_due(loaded)
-    assert not store.eligible(loaded)
+    assert store.sdk_finish_record(loaded)
+    assert store.sdk_finish_marker(loaded) is (phase == "running")
+    assert store.sdk_finish_marker_due(loaded) is (phase == "running")
     assert not store.ready(loaded, _identity(record["execution_id"], 1))
+    assert not store.ready(loaded, _identity(record["execution_id"], 2))
 
 
 @pytest.mark.parametrize(
@@ -142,6 +187,8 @@ def test_sdk_finish_marker_has_dedicated_eligibility_and_never_execute_ready(tmp
         ("sdk_outcome_fact_id", ""),
         ("sdk_outcome_fact_id", "f" * 257),
         ("runtime_terminal_recorded", True),
+        ("runtime_seq", 2**53 - 1),
+        ("post_event_status", "done"),
         ("project_epoch", False),
         ("generation", True),
         ("execution_id", "not-a-uuid"),
@@ -166,9 +213,22 @@ def test_corrupt_or_impossible_sdk_finish_marker_fails_closed(
     assert not store.eligible(loaded)
 
 
-def test_sdk_finish_marker_refuses_execute_entry_without_any_action(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "running",
+        "runtime_event_pending",
+        "done",
+        "needs_attention",
+        "needs_attention_rejected",
+    ],
+)
+@pytest.mark.parametrize("identity_matches", [True, False])
+def test_sdk_finish_record_refuses_execute_entry_without_any_action(
+    tmp_path, phase: str, identity_matches: bool,
+) -> None:
     store = StepRecoveryStore(tmp_path / "recovery")
-    record = _sdk_marker(store)
+    record = _set_sdk_marker_phase(store, _sdk_marker(store), phase)
     config = make_config()
     step = make_step().model_copy(update={"to": "f-sdk"})
     project = make_project(steps=[step])
@@ -176,6 +236,7 @@ def test_sdk_finish_marker_refuses_execute_entry_without_any_action(tmp_path) ->
         id="f-sdk", description="finished",
         producer_execution_id=record["execution_id"], producer_step_id=step.id,
     ))
+    before = store.load(project.project.id, step.id)
 
     class RefuseActions:
         def __getattr__(self, name):
@@ -183,12 +244,66 @@ def test_sdk_finish_marker_refuses_execute_entry_without_any_action(tmp_path) ->
 
     outcome = run_execute_task(
         config, RefuseActions(), object(), project, "graph", step,
-        config.workers[0], _identity(record["execution_id"], 1),
+        config.workers[0], _identity(record["execution_id"], 1 if identity_matches else 2),
         "release-key", "commit-key", TaskCancellation(), recovery_store=store,
     )
 
+    after = store.load(project.project.id, step.id)
     assert outcome == "needs_attention"
-    assert store.sdk_finish_marker(store.load(project.project.id, step.id))
+    assert after == before
+    assert store.sdk_finish_record(after)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "pending_base_sequence",
+        "pending_event_sequence",
+        "pending_post_target",
+        "pending_outcome",
+        "done_max_sequence",
+        "attention_post_target",
+    ],
+)
+def test_impossible_sdk_finish_event_phase_fails_before_send(
+    tmp_path, mutation: str,
+) -> None:
+    store = StepRecoveryStore(tmp_path / "recovery")
+    record = _set_sdk_marker_phase(
+        store,
+        _sdk_marker(store),
+        "done" if mutation == "done_max_sequence" else "runtime_event_pending",
+    )
+    if mutation == "pending_base_sequence":
+        record["runtime_seq"] = 1
+    elif mutation == "pending_event_sequence":
+        record["runtime_event"]["runtime_seq"] = 2
+    elif mutation == "pending_post_target":
+        record["post_event_status"] = "commit_pending"
+    elif mutation == "pending_outcome":
+        record["runtime_event_outcome"] = "needs_attention"
+    elif mutation == "done_max_sequence":
+        record["runtime_seq"] = 2**53 - 1
+    else:
+        record.update(
+            status="needs_attention",
+            reason="runtime_event_rejected",
+            post_event_status="needs_attention",
+        )
+    store.save(record)
+
+    class RefuseSend:
+        def __getattr__(self, name):
+            raise AssertionError(f"corrupt marker must not authorize {name}")
+
+    loaded = store.load(record["project_id"], record["step_id"])
+    outcome = run_runtime_event_task(
+        RefuseSend(), record["project_id"], record["step_id"], store,
+    )
+
+    assert loaded is not None and loaded["status"] == "needs_attention"
+    assert loaded["reason"] == "checkpoint_unreadable"
+    assert outcome == "needs_attention"
 
 
 def test_legacy_v1_journal_is_preserved_and_never_authorizes_replay(tmp_path) -> None:

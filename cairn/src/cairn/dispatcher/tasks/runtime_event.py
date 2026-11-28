@@ -11,6 +11,11 @@ from cairn.server.models import ProjectDetail, Step
 LOG = logging.getLogger(__name__)
 
 
+def _exception_status_code(exc: Exception) -> int | None:
+    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    return status_code if type(status_code) is int else None
+
+
 def sdk_finish_marker_project_reason(
     project: ProjectDetail, step: Step, record: dict,
 ) -> str | None:
@@ -64,7 +69,14 @@ def run_runtime_event_task(
     if marker:
         try:
             project = validated_project or client.get_project(project_id)
-        except Exception:
+        except Exception as exc:
+            if _exception_status_code(exc) == 404:
+                checkpoint(
+                    status="needs_attention",
+                    reason="sdk_finish_marker_project_missing",
+                    retry_after=0,
+                )
+                return "needs_attention"
             LOG.exception(
                 "SDK finish marker validation failed project=%s step=%s",
                 project_id, step_id,

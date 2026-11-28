@@ -506,16 +506,6 @@ class DispatcherLoop:
             if not store.sdk_finish_marker_due(record):
                 continue
             reason = sdk_finish_marker_project_reason(project, step, record)
-            worker = next(
-                (candidate for candidate in self.config.workers
-                 if candidate.name == record.get("worker")),
-                None,
-            )
-            if reason is None and worker is None:
-                reason = "sdk_finish_marker_worker_missing"
-            if (reason is None
-                    and worker_identity(worker) != record.get("worker_identity")):
-                reason = "sdk_finish_marker_worker_identity_changed"
             if reason is not None:
                 store.save({
                     **record,

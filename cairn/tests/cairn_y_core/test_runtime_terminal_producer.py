@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 
 import pytest
+import requests
 
 from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -392,6 +393,34 @@ def _save_running_record(
     )
 
 
+def _save_sdk_finish_marker(store, config, project, step) -> dict:
+    identity = make_execute_identity()
+    record = {
+        "project_id": project.project.id,
+        "step_id": step.id,
+        "status": "running",
+        "instance": [project.project.created_at, step.created_at],
+        "execution_id": identity.execution_id,
+        "project_epoch": identity.project_epoch,
+        "generation": identity.generation,
+        "lease_expires_at": identity.lease_expires_at,
+        "worker": config.workers[0].name,
+        "worker_identity": worker_identity(config.workers[0]),
+        "release_key": "release-key",
+        "commit_key": "commit-key",
+        "runtime_seq": 0,
+        "runtime_terminal_recorded": False,
+        "runtime_terminal_key": "stable-event-key",
+        "sdk_domain_finished": True,
+        "sdk_outcome_fact_id": "f-sdk",
+        "summary_attempts": 0,
+        "commit_attempts": 0,
+        "retry_after": 0,
+    }
+    store.save(record)
+    return record
+
+
 def test_preadvanced_runtime_sequence_emits_terminal_at_next_sequence(
     monkeypatch, tmp_path,
 ) -> None:
@@ -598,6 +627,50 @@ def test_sdk_finish_marker_project_mismatch_never_sends_event(
     assert record is not None and record["status"] == "needs_attention"
     assert record["reason"] == expected_reason
     assert client.runtime_events == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_outcome", "expected_status", "expected_reason"),
+    [
+        ("404", "needs_attention", "needs_attention", "sdk_finish_marker_project_missing"),
+        ("transient", "pending", "running", None),
+    ],
+)
+def test_sdk_finish_marker_fresh_project_get_disposition(
+    tmp_path, failure: str, expected_outcome: str,
+    expected_status: str, expected_reason: str | None,
+) -> None:
+    config = make_config()
+    step = make_step().model_copy(update={"to": "f-sdk"})
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / "recovery")
+    record = _save_sdk_finish_marker(store, config, project, step)
+
+    class FailingGetClient:
+        def get_project(self, _project_id):
+            if failure == "404":
+                response = requests.Response()
+                response.status_code = 404
+                raise requests.HTTPError("missing", response=response)
+            raise requests.ConnectionError("temporary transport failure")
+
+        def record_runtime_event(self, *_args, **_kwargs):
+            raise AssertionError("fresh GET failure must not POST an event")
+
+    outcome = run_runtime_event_task(
+        FailingGetClient(), project.project.id, step.id, store,
+    )
+
+    loaded = store.load(record["project_id"], record["step_id"])
+    assert outcome == expected_outcome
+    assert loaded is not None and loaded["status"] == expected_status
+    assert loaded.get("reason") == expected_reason
+    if failure == "transient":
+        assert loaded["retry_after"] > time.time()
+        assert store.sdk_finish_marker(loaded)
+    else:
+        assert store.sdk_finish_record(loaded)
+        assert not store.sdk_finish_marker(loaded)
 
 
 def test_runtime_event_task_rejects_unreadable_stored_identity_before_send(
