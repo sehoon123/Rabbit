@@ -1,5 +1,5 @@
 {
-  "sha256": "a30d304cef6bbc2c967cf0b4132dc7532c0f50e4decbc07f4fb73527de9a8590",
+  "sha256": "a5d321eea58841f6c787650b7b393fd4860682f3cc4faefc58d686a452e0bb5c",
   "tools": [
     {
       "description": "Capture one preloaded host observation resource by opaque ID.",
@@ -7,9 +7,7 @@
         "additionalProperties": false,
         "properties": {
           "resource_id": {
-            "maxLength": 128,
-            "minLength": 1,
-            "type": "string"
+            "const": "task-input"
           }
         },
         "required": [

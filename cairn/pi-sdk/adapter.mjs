@@ -229,7 +229,9 @@ export function validateCancel(value) {
 function validateArtifact(value) {
   if (value === null) return;
   exactKeys(value, ["artifact_id", "kind", "media_type", "byte_length", "sha256", "key"], "invalid_artifact");
-  boundedString(value.artifact_id, 1, 256, "invalid_artifact");
+  if (typeof value.artifact_id !== "string" || !/^art_[0-9a-f]{32}$/.test(value.artifact_id)) {
+    fail("invalid_artifact");
+  }
   if (!["tool_output", "http_request", "http_response", "screenshot", "diagnostic"].includes(value.kind)) fail("invalid_artifact");
   boundedString(value.media_type, 3, 255, "invalid_artifact");
   if (!Number.isSafeInteger(value.byte_length) || value.byte_length < 0) fail("invalid_artifact");
@@ -336,7 +338,8 @@ export function validateToolResult(value, pending) {
   } else if (name === "capture_local_observation") {
     if (value.fact !== null || value.step !== null || value.terminate) fail("invalid_capture_result");
     if (value.status === "success") {
-      if (value.artifact === null || value.artifact.key === null || content === null) fail("invalid_capture_result");
+      if (value.artifact === null || value.artifact.key === null || content === null
+        || content.length > 64 * 1024) fail("invalid_capture_result");
       if (content.length !== value.artifact.byte_length
         || createHash("sha256").update(content).digest("hex") !== value.artifact.sha256) fail("invalid_capture_result");
     } else if (value.artifact !== null || content !== null) fail("invalid_capture_result");
@@ -408,6 +411,10 @@ export class ToolBroker {
     const externalId = stablePiToolCallId(piToolCallId);
     if (!TOOL_NAMES.includes(name)) fail("unknown_tool");
     if (!isRecord(argumentsValue)) fail("invalid_tool_arguments");
+    if (name === "capture_local_observation") {
+      exactKeys(argumentsValue, ["resource_id"], "invalid_tool_arguments");
+      if (argumentsValue.resource_id !== "task-input") fail("invalid_tool_arguments");
+    }
     const retainedArguments = structuredClone(argumentsValue);
     if (this.seenPiToolCallIds.has(externalId)) fail("duplicate_pi_tool_call_id");
     this.seenPiToolCallIds.add(externalId);

@@ -143,8 +143,8 @@ class ToolDispatcher:
             if (
                 type(resource) is not HostObservationResource
                 or type(resource.resource_id) is not str
-                or not resource.resource_id.strip()
-                or resource_id_size > 128
+                or resource.resource_id != "task-input"
+                or resource_id_size != len("task-input")
                 or resource.resource_id in resource_ids
                 or type(resource.content) is not bytes
                 or type(resource.kind) is not str
@@ -293,7 +293,12 @@ class ToolDispatcher:
         try:
             arguments = spec.validate(call.arguments)
             artifact_bytes = self._cheap_artifact_length(arguments)
-            self._recovery.preflight_call(self.context, call.call_id, artifact_bytes)
+            result_bytes = (
+                artifact_bytes if type(arguments) is CaptureLocalObservationDraft else None
+            )
+            self._recovery.preflight_call(
+                self.context, call.call_id, artifact_bytes, result_bytes,
+            )
             if self._stopped():
                 fingerprint = hashlib.sha256(
                     self._canonical_input(call.name, arguments)
@@ -303,6 +308,7 @@ class ToolDispatcher:
             fingerprint = hashlib.sha256(canonical).hexdigest()
             reservation = self._recovery.admit_call(
                 self.context, call.call_id, call.name, fingerprint, artifact_bytes,
+                result_bytes,
             )
         except ToolRecoveryConflict:
             return self._bound_conflict(call)
@@ -375,18 +381,6 @@ class ToolDispatcher:
                 call, "refusal", "host observation resource is unavailable", artifact_key=artifact_key,
             )
         content = resource.content
-        try:
-            self._recovery.reserve_result(self.context, reservation.call_hash, len(content))
-        except ToolRecoveryLimitExceeded as exc:
-            return self._result(call, "refusal", str(exc), artifact_key=artifact_key)
-        except ToolRecoveryConflict:
-            return self._result(
-                call, "refusal", "call replay result metadata changed", artifact_key=artifact_key,
-            )
-        except ToolRecoveryUnavailable:
-            return self._result(
-                call, "uncertain", "durable tool recovery is unavailable", artifact_key=artifact_key,
-            )
         if self._stopped():
             return self._result(
                 call, "refusal", "execution tool context is no longer active", artifact_key=artifact_key,
@@ -447,8 +441,14 @@ class ToolDispatcher:
                 accepted, request, content,
             ):
                 self._recovery.confirm_stage(
-                    self.context, reservation.call_hash, "artifact",
+                    self.context, reservation.call_hash, "artifact", accepted.artifact_id,
                 )
+                if self._stopped():
+                    return self._result(
+                        call, "uncertain",
+                        "Artifact registration was confirmed but content was withheld after stop",
+                        artifact_key=artifact_key,
+                    )
                 return self._result(
                     call, "success", "host observation captured",
                     artifact=self._artifact_ref(accepted, artifact_key), content=content,
@@ -492,10 +492,33 @@ class ToolDispatcher:
             )
         if _ARTIFACT_ID.fullmatch(draft.artifact_id) is None:
             return self._result(call, "refusal", "Artifact ID is invalid", fact_key=fact_key)
+        fact_state = self._recovery.stage_state(self.context, reservation.call_hash, "fact")
+        if fact_state == "rejected":
+            return self._result(
+                call, "refusal", "Fact publication was definitively rejected", fact_key=fact_key,
+            )
+        prior_uncertain = fact_state in {"possibly_sent", "confirmed"}
+        if not self._recovery.has_confirmed_output(
+            self.context,
+            "capture_local_observation",
+            "artifact",
+            draft.artifact_id,
+        ):
+            return self._result(
+                call,
+                "uncertain" if prior_uncertain else "refusal",
+                "Fact publication outcome is uncertain" if prior_uncertain
+                else "Artifact is not a confirmed capture output in this execution",
+                fact_key=fact_key,
+            )
         timeout = self._next_timeout("publish_artifact_observation")
         if timeout is None:
             return self._result(
-                call, "refusal", "execution tool context is no longer active", fact_key=fact_key,
+                call,
+                "uncertain" if prior_uncertain else "refusal",
+                "Fact publication outcome is uncertain" if prior_uncertain
+                else "execution tool context is no longer active",
+                fact_key=fact_key,
             )
         try:
             metadata = self._client.get_artifact_metadata(
@@ -505,10 +528,27 @@ class ToolDispatcher:
             )
         except _SendStopped:
             return self._result(
-                call, "refusal", "execution tool context is no longer active", fact_key=fact_key,
+                call,
+                "uncertain" if prior_uncertain else "refusal",
+                "Fact publication outcome is uncertain" if prior_uncertain
+                else "execution tool context is no longer active",
+                fact_key=fact_key,
             )
         except ProtocolError as exc:
-            return self._read_failure(call, exc, "Artifact metadata read")
+            if prior_uncertain:
+                return self._result(
+                    call, "uncertain", "Fact publication outcome is uncertain", fact_key=fact_key,
+                )
+            if 400 <= exc.status_code < 500:
+                return self._result(
+                    call, "refusal",
+                    f"Artifact metadata read was definitively rejected ({exc.status_code})",
+                    fact_key=fact_key,
+                )
+            return self._result(
+                call, "uncertain", "Artifact metadata read outcome is uncertain",
+                fact_key=fact_key,
+            )
         except Exception:
             return self._result(
                 call, "uncertain", "Artifact metadata read raised an unexpected client failure",
@@ -524,14 +564,12 @@ class ToolDispatcher:
             )
         if metadata.execution_id != self.context.identity.execution_id:
             return self._result(
-                call, "refusal", "Artifact is not owned by this execution", fact_key=fact_key,
+                call,
+                "uncertain" if prior_uncertain else "refusal",
+                "Fact publication outcome is uncertain" if prior_uncertain
+                else "Artifact is not owned by this execution",
+                fact_key=fact_key,
             )
-        fact_state = self._recovery.stage_state(self.context, reservation.call_hash, "fact")
-        if fact_state == "rejected":
-            return self._result(
-                call, "refusal", "Fact publication was definitively rejected", fact_key=fact_key,
-            )
-        prior_uncertain = fact_state in {"possibly_sent", "confirmed"}
         for attempt in range(2):
             timeout = self._next_timeout("publish_artifact_observation")
             if timeout is None:
@@ -566,7 +604,9 @@ class ToolDispatcher:
             if accepted is not None and self._fact_matches_publication(
                 accepted, request, draft.artifact_id,
             ):
-                self._recovery.confirm_stage(self.context, reservation.call_hash, "fact")
+                self._recovery.confirm_stage(
+                    self.context, reservation.call_hash, "fact", accepted.id,
+                )
                 return self._result(
                     call, "success", "Artifact observation published",
                     fact=FactRef(accepted.id, fact_key), fact_key=fact_key,
@@ -786,6 +826,19 @@ class ToolDispatcher:
                 call, "refusal", "Step finish was definitively rejected", step_key=step_key,
             )
         prior_uncertain = finish_state in {"possibly_sent", "confirmed"}
+        if self.context.observation_resources and not self._recovery.has_confirmed_output(
+            self.context,
+            "publish_artifact_observation",
+            "fact",
+            finish.outcome_fact_id,
+        ):
+            return self._result(
+                call,
+                "uncertain" if prior_uncertain else "refusal",
+                "Step finish outcome is uncertain" if prior_uncertain
+                else "resource-backed finish requires its confirmed publication Fact",
+                step_key=step_key,
+            )
         for attempt in range(2):
             timeout = self._next_timeout("finish_step")
             if timeout is None:
@@ -991,7 +1044,8 @@ class ToolDispatcher:
         content: bytes,
     ) -> bool:
         return (
-            artifact.project_id == self.context.project_id
+            _ARTIFACT_ID.fullmatch(artifact.artifact_id) is not None
+            and artifact.project_id == self.context.project_id
             and artifact.execution_id == self.context.identity.execution_id
             and artifact.kind == request.kind
             and artifact.media_type == request.media_type
@@ -1189,7 +1243,14 @@ class ToolDispatcher:
                     )
                 else:
                     raise ValueError("unsupported stopped write")
-            except (AssertionError, TypeError, ValueError, UnicodeError):
+            except (
+                AssertionError,
+                TypeError,
+                ValueError,
+                UnicodeError,
+                _MissingResource,
+                ToolRecoveryLimitExceeded,
+            ):
                 pass
             else:
                 return self._result(

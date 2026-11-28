@@ -15,8 +15,34 @@ class HostObservationLoadError(RuntimeError):
     """A configured host observation exists but cannot be snapshotted safely."""
 
 
+def _supports_posix_snapshot() -> bool:
+    return (
+        os.name == "posix"
+        and hasattr(os, "getuid")
+        and os.open in getattr(os, "supports_dir_fd", ())
+        and os.stat in getattr(os, "supports_dir_fd", ())
+        and os.stat in getattr(os, "supports_follow_symlinks", ())
+    )
+
+
 def snapshot_task_input_resource(project_cwd: str | Path) -> tuple[HostObservationResource, ...]:
     """Safely preload the sole SDK host observation; absence is not an error."""
+
+    if not _supports_posix_snapshot():
+        candidate = Path(project_cwd).expanduser().absolute().joinpath(*_TASK_INPUT_PARTS)
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            return ()
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return ()
+            raise HostObservationLoadError(
+                "task input absence cannot be established safely on this platform"
+            ) from exc
+        raise HostObservationLoadError(
+            "present task input cannot be snapshotted safely on this platform"
+        )
 
     try:
         root = Path(project_cwd).expanduser().resolve(strict=True)
@@ -36,24 +62,27 @@ def snapshot_task_input_resource(project_cwd: str | Path) -> tuple[HostObservati
         for part in _TASK_INPUT_PARTS[:-1]:
             try:
                 before_path = os.stat(part, dir_fd=parent_fd, follow_symlinks=False)
-                if not stat.S_ISDIR(before_path.st_mode):
-                    raise HostObservationLoadError("task input path is unsafe")
-                next_fd = os.open(part, directory_flags, dir_fd=parent_fd)
-                opened.append(next_fd)
-                opened_path = os.fstat(next_fd)
-                if (before_path.st_dev, before_path.st_ino) != (
-                    opened_path.st_dev, opened_path.st_ino,
-                ):
-                    raise HostObservationLoadError("task input path changed while opening")
-                parent_fd = next_fd
             except FileNotFoundError:
                 return ()
-            except HostObservationLoadError:
-                raise
             except OSError as exc:
                 if exc.errno == errno.ENOENT:
                     return ()
                 raise HostObservationLoadError("task input path is unsafe") from exc
+            if not stat.S_ISDIR(before_path.st_mode):
+                raise HostObservationLoadError("task input path is unsafe")
+            try:
+                next_fd = os.open(part, directory_flags, dir_fd=parent_fd)
+            except OSError as exc:
+                raise HostObservationLoadError(
+                    "task input path disappeared or became unsafe while opening"
+                ) from exc
+            opened.append(next_fd)
+            opened_path = os.fstat(next_fd)
+            if (before_path.st_dev, before_path.st_ino) != (
+                opened_path.st_dev, opened_path.st_ino,
+            ):
+                raise HostObservationLoadError("task input path changed while opening")
+            parent_fd = next_fd
 
         try:
             path_stat = os.stat(
@@ -73,12 +102,10 @@ def snapshot_task_input_resource(project_cwd: str | Path) -> tuple[HostObservati
         )
         try:
             fd = os.open(_TASK_INPUT_PARTS[-1], file_flags, dir_fd=parent_fd)
-        except FileNotFoundError:
-            return ()
         except OSError as exc:
-            if exc.errno == errno.ENOENT:
-                return ()
-            raise HostObservationLoadError("task input file cannot be opened safely") from exc
+            raise HostObservationLoadError(
+                "task input file disappeared or became unsafe while opening"
+            ) from exc
         opened.append(fd)
 
         before = os.fstat(fd)

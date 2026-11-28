@@ -138,7 +138,7 @@ DEFAULT_TOOL_REGISTRY = ToolRegistry(
                 "additionalProperties": False,
                 "required": ["resource_id"],
                 "properties": {
-                    "resource_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "resource_id": {"const": "task-input"},
                 },
             },
             argument_type=CaptureLocalObservationDraft,

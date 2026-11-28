@@ -170,6 +170,23 @@ class FakeClient:
         return self.content
 
 
+def test_recovery_adds_output_binding_column_to_old_database(tmp_path) -> None:
+    path = tmp_path / "old-recovery.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE tool_stages ("
+            "execution_hash TEXT NOT NULL, call_hash TEXT NOT NULL, stage TEXT NOT NULL, "
+            "state TEXT NOT NULL, PRIMARY KEY (execution_hash, call_hash, stage))"
+        )
+    store = ToolRecoveryStore(path)
+    with sqlite3.connect(path) as conn:
+        assert "output_id" in {
+            row[1] for row in conn.execute("PRAGMA table_info(tool_stages)")
+        }
+    result = dispatcher(FakeClient(), store=store).invoke(publish_call())
+    assert result.status == "success"
+
+
 def test_tool_recovery_initialization_is_bounded_by_execution_deadline(tmp_path) -> None:
     path = tmp_path / "deadline-lock.db"
     ToolRecoveryStore(path)
@@ -304,7 +321,9 @@ def test_recovery_audit_rejects_real_call_charges_and_orphan_stage(tmp_path) -> 
     with sqlite3.connect(orphan_path) as conn:
         conn.execute("PRAGMA foreign_keys = OFF")
         conn.execute(
-            "INSERT INTO tool_stages VALUES (?, ?, 'finish', 'confirmed')",
+            "INSERT INTO tool_stages "
+            "(execution_hash, call_hash, stage, state, output_id) "
+            "VALUES (?, ?, 'finish', 'confirmed', NULL)",
             (orphan_store._execution_hash(ctx), "f" * 64),
         )
     with pytest.raises(ToolRecoveryUnavailable):

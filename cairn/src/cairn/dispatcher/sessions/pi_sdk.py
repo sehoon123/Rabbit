@@ -291,9 +291,9 @@ def decode_tool_call(
         )
     elif name == "capture_local_observation":
         value = _exact(arguments, {"resource_id"}, "invalid_tool_arguments")
-        draft = CaptureLocalObservationDraft(
-            _bounded_string(value["resource_id"], maximum=128, code="invalid_tool_arguments")
-        )
+        if value["resource_id"] != "task-input":
+            raise PiSdkBridgeError("invalid_tool_arguments")
+        draft = CaptureLocalObservationDraft("task-input")
     elif name == "publish_artifact_observation":
         value = _exact(
             arguments,
@@ -392,7 +392,9 @@ def encode_tool_result(result: ToolResult, request_id: int) -> dict[str, object]
                 result.artifact is not None
                 and result.artifact.key is not None
                 and result.artifact_key == result.artifact.key
+                and _ARTIFACT_ID.fullmatch(result.artifact.artifact_id) is not None
                 and result.content is not None
+                and len(result.content) <= 64 * 1024
                 and result.artifact.byte_length == len(result.content)
                 and result.artifact.sha256 == hashlib.sha256(result.content).hexdigest()
                 if result.status == "success"

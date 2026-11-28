@@ -221,6 +221,20 @@ test("result matrix matches Python normalization, registration keys, partials, a
   errorCode(() => validateToolResult(baseResult(2, {
     status: "success", artifact: artifact(), content_base64: "",
   }), capture), "invalid_capture_result");
+  errorCode(() => validateToolResult(baseResult(2, {
+    status: "success",
+    artifact: artifact({ artifact_id: `art_${"A".repeat(32)}` }),
+    content_base64: CONTENT.toString("base64"),
+  }), capture), "invalid_artifact");
+  const oversizedCapture = Buffer.alloc(64 * 1024 + 1);
+  errorCode(() => validateToolResult(baseResult(2, {
+    status: "success",
+    artifact: artifact({
+      byte_length: oversizedCapture.length,
+      sha256: createHash("sha256").update(oversizedCapture).digest("hex"),
+    }),
+    content_base64: oversizedCapture.toString("base64"),
+  }), capture), "invalid_capture_result");
 
   const publishExisting = {
     name: "publish_artifact_observation",
@@ -280,6 +294,14 @@ test("broker hashes IDs, fences durable finish, discards known late cancellation
   await assert.rejects(call, (error) => error.code === "tool_call_aborted");
   assert.equal(cancelled.accept(successFor(request)), false);
   errorCode(() => cancelled.accept(baseResult(999)), "unknown_request_id");
+
+  for (const resource_id of ["task‐input", "task_input", "TASK-INPUT"]) {
+    const invalid = new ToolBroker(async () => {});
+    await assert.rejects(
+      invalid.call(`invalid-${resource_id}`, "capture_local_observation", { resource_id }),
+      (error) => error.code === "invalid_tool_arguments",
+    );
+  }
 });
 
 test("synchronous broker send failure clears pending state and rejects later results", async () => {
