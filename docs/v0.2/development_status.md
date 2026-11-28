@@ -1,6 +1,6 @@
 # Rabbit v0.2 개발 상태
 
-마지막 갱신: 2026-11-28T03:52:52Z
+마지막 갱신: 2026-11-28T15:23:21Z
 
 기준 원본: `41cc569090735b5f19f165e8f49b0db07cf7f547`
 
@@ -225,7 +225,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 - `not_run`: ToolDispatcher whole-invocation file lock의 Windows native 동작; POSIX `flock` 결과를 Windows 통과로 간주하지 않음
 - `not_run`: Windows Job/native process tree cleanup; POSIX 결과를 Windows 통과로 간주하지 않음
 - `not_run`: Docker exec child/sibling cleanup certainty와 Docker daemon 기반 검증; ManagedProcess의 `processes_remaining`은 `None`
-- `blocked`: 실제 Tsecbench v2 평가는 official API상 closed/hosted-only이고 guest `can_create=false`라 실행 권한·현재 규칙·8시간/model/token budget이 없다. CyberRadix reference는 `deepseek/deepseek-flash`, 28,696초, 2,074,070,413 tokens이며 harness/log가 공개되지 않았다. 동등성은 주장하지 않는다. 근거: [`benchmark_access_report.md`](benchmark_access_report.md).
+- Tsecbench v2 gate: `blocked`; execution: `not_run`. Official API상 closed/hosted-only이고 guest `can_create=false`라 authorized access·현재 규칙·set 8시간 limit에 대한 budget이 없다. CyberRadix reference는 `deepseek/deepseek-flash`, observed elapsed 28,696초와 observed usage 2,074,070,413 tokens이며 harness/log가 공개되지 않았다. Official score collection과 95.86 equivalence는 별도 gate이고, public alternative는 둘을 해제하지 않는다. 동등성은 주장하지 않는다. 근거: [`benchmark_access_report.md`](benchmark_access_report.md).
 - `not_run`: 실제 target login/session
 - `not_run`: Burp MCP
 - `not_run`: Docker daemon 기반 container recreation

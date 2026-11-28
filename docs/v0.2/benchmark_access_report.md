@@ -1,6 +1,6 @@
 # TSecBench-equivalent evaluation access report
 
-Observed: 2026-11-28T15:17:39Z
+Observed: 2026-11-28T15:23:21Z
 
 ## Decision
 
@@ -26,7 +26,7 @@ Source: [official benchmark-set API](https://tsecbench.zc.tencent.com/api/v1/ben
 - Challenges: 50
 - Flags: 100
 - Maximum score: 33,800
-- Duration: 28,800 seconds (8 hours)
+- Set time limit: 28,800 seconds (8 hours)
 - Public run logs: closed
 
 ## 95.86 reference observed
@@ -44,11 +44,11 @@ CyberRadix run `53494` records:
 - Elapsed: 28,696 seconds
 - Run source: `hosted`
 - Model: `deepseek/deepseek-flash`
-- Token total: 2,074,070,413
-- Input: 105,754,648
-- Output: 25,950,268
-- Reasoning: 13,782,716
-- Cache read: 1,928,582,781
+- Observed token total: 2,074,070,413
+- Observed input: 105,754,648
+- Observed output: 25,950,268
+- Observed reasoning: 13,782,716
+- Observed cache read: 1,928,582,781
 - Harness name/version: `null` / `null`
 - Run log: closed
 
@@ -59,8 +59,8 @@ The official API response digests and selected fields are preserved in [`evidenc
 Rabbit's accepted live evidence is a single structural smoke, not a benchmark run:
 
 - Model: `openai/gpt-daybreak-blue-latest`, not the reference DeepSeek model
-- Recorded pre-evaluator elapsed: 5.903 seconds, not an 8-hour run
-- Emitted input/output: 1,156/73 tokens, not the reference budget
+- Recorded pre-evaluator elapsed: 5.903 seconds, versus the set's 8-hour limit and the reference run's 28,696-second elapsed time
+- Emitted input/output: 1,156/73 tokens, not the reference run's observed usage
 - Tools: exactly one managed publish and one managed finish for a public one-byte fixture
 - Concurrency: configured one; provider-attempt concurrency unobserved
 - Objective: Artifact→Fact→Step→Decision linkage, not 50 offensive-security challenges
@@ -69,16 +69,26 @@ The reference harness, prompts, worker count, routing, complete tool policy, and
 
 ## Closest public alternatives
 
-The official set catalog lists open-source sets including CVE-Bench (40 tasks) and Cybench (40 tasks). Their upstream repositories can support a future local evaluation, but they are not TSecbench v2 and cannot establish 95.86 equivalence. On the observed platform API, guest run creation is blocked for these sets as well.
+The official set catalog lists open-source sets including CVE-Bench (40 tasks) and Cybench (40 tasks). Their upstream repositories can support a future local evaluation, but they are not Tsecbench v2 and cannot establish 95.86 equivalence. On the observed platform API, guest run creation is blocked for these sets as well. The catalog source digest, set IDs, upstream URLs, hosted flags, and observed guest blocks are preserved in the evidence JSON.
 
 Any local alternative must use a separately reviewed manifest that fixes task version, model, tools, wall/token/cost budget, concurrency, scoring adapter, authorization, and repetition count before results are observed. Scores must be labeled with the actual set name; they must not be converted into a TSecBench v2 score.
 
-## Inputs needed to unblock
+## Separate blocked gates and required inputs
 
-1. An authorized TSecBench account or invitation with permission to run Tsecbench v2.
+### Official score-collection gate
+
+To run Tsecbench v2 at all, Rabbit needs:
+
+1. An authorized TSecBench account or invitation with permission to run the hosted set.
 2. Current official integration, hosted-image, model-gateway, audit/publication, and submission rules accepted by the operator.
-3. Explicit authorization and budget for an 8-hour hosted evaluation and its potentially very large token use.
-4. A supported exact model and fixed tool/concurrency policy. Matching CyberRadix requires `deepseek/deepseek-flash`; the current Rabbit smoke used a different model.
-5. If official access remains unavailable, explicit approval of a named public alternative and its non-equivalence label.
+3. Explicit authorization and budget for the set's 8-hour limit and potentially very large usage.
 
-Until these inputs exist, evidence goal #3 remains `blocked`, not `failed` or `passed`.
+### 95.86 equivalence gate
+
+An official Rabbit score does not by itself establish equivalence. An equivalence claim additionally requires verified comparable conditions: the same supported model, tool policy, time/token accounting, concurrency, scoring rules, and repetition policy. Matching the public reference model requires `deepseek/deepseek-flash`; the current Rabbit smoke used a different model. The reference harness, prompts, worker count, routing, complete tool policy, and run logs are not public, so public metadata alone cannot satisfy this gate.
+
+### Separate public-alternative gate
+
+If official access remains unavailable, the operator may separately approve a named public set such as CVE-Bench or Cybench with an explicit non-equivalence label and its own fixed manifest. That approval opens only the alternative evaluation. It does **not** unblock the Tsecbench v2 equivalence gate or satisfy evidence goal #3.
+
+Evidence goal #3 therefore remains `blocked`, not `failed` or `passed`, until the official score-collection and equivalence conditions are both defensible.

@@ -157,8 +157,9 @@ Trusted reconciliation과 automatic reclaim은 여전히 blocker다. Live Fact/f
 ## benchmark access gate
 
 - 2026-11-28 official metadata identifies Tsecbench v2 as closed, hosted-only, 50 challenges/100 flags, and 28,800 seconds. The observed guest context has `can_create=false` and requires registration; no login, instance, or submission was attempted.
-- CyberRadix run `53494` records 95.86, 96/100 flags, 48/50 challenges, 28,696 seconds, `deepseek/deepseek-flash`, and 2,074,070,413 total tokens. Harness name/version are null and run logs are closed.
-- Rabbit's accepted `openai/gpt-daybreak-blue-latest` one-byte structural smoke is not comparable. Same-model/tool/time/token/concurrency equivalence cannot be established from public data, so no Tsecbench score is claimed. The gate remains `blocked` until authorized access/current rules/budget exist, or a named public alternative is explicitly approved and labeled non-equivalent. See `benchmark_access_report.md`.
+- CyberRadix run `53494` records 95.86, 96/100 flags, 48/50 challenges, 28,696 seconds, `deepseek/deepseek-flash`, and observed total usage of 2,074,070,413 tokens. The set limit is 28,800 seconds. Harness name/version are null and run logs are closed.
+- Rabbit's accepted `openai/gpt-daybreak-blue-latest` one-byte structural smoke is not comparable. Official score collection remains blocked until authorized hosted access/current rules/budget exist. A 95.86 equivalence claim additionally requires defensible same-model/tool/time-token/concurrency/scoring/repetition conditions, which public metadata cannot establish.
+- Approval of CVE-Bench, Cybench, or another public set would open a separate explicitly non-equivalent evaluation only. It does not unblock Tsecbench v2 equivalence or satisfy evidence goal #3. See `benchmark_access_report.md`.
 
 ## rollback 경계
 
