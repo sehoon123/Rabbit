@@ -227,6 +227,20 @@ class ToolRecoveryStore:
                 )
                 for call_hash, tool_name, artifact_bytes, result_bytes in rows
             )
+            if any(value < 0 for value in limits) or any(
+                len(call.call_hash) != 64
+                or any(character not in "0123456789abcdef" for character in call.call_hash)
+                or call.tool_name not in {"publish_observation", "finish_step", "read_artifact"}
+                or (call.artifact_bytes is not None and call.artifact_bytes < 0)
+                or (call.result_bytes is not None and call.result_bytes < 0)
+                or any(
+                    stage not in self._STAGES
+                    or state not in {"possibly_sent", "confirmed", "rejected"}
+                    for stage, state in call.stages
+                )
+                for call in calls
+            ):
+                raise ToolRecoveryUnavailable("tool recovery audit is inconsistent")
             conn.commit()
             return ToolExecutionAudit(*limits, calls)
         except (ToolRecoveryConflict, ToolRecoveryUnavailable):

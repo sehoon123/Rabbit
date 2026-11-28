@@ -501,7 +501,6 @@ class InteractiveJsonlProcess:
         self.env = dict(env)
         self._process: subprocess.Popen[bytes] | None = None
         self._process_group: int | None = None
-        self._processes_remaining: int | None = None
         self._root_ownership = "owned"
         self._waitid_state = "unknown"
         self._frames: queue.Queue[object] = queue.Queue(maxsize=_QUEUE_SIZE)
@@ -651,7 +650,7 @@ class InteractiveJsonlProcess:
             cancel_reason=self.cancel_reason,
             reaped=process.returncode is not None,
             pipes_drained=pipes_drained,
-            processes_remaining=self._processes_remaining,
+            processes_remaining=None,
         )
 
     def _wait_root(self, timeout: float) -> bool:
@@ -709,9 +708,7 @@ class InteractiveJsonlProcess:
     def _final_group_probe_and_reap(self) -> None:
         process = self._process
         assert process is not None
-        # WNOWAIT retains the root PID as the ownership anchor through this final probe.
-        if self._group_exists() is False:
-            self._processes_remaining = 0
+        # WNOWAIT retains the root PID as the ownership anchor until this bounded reap.
         try:
             process.wait(timeout=0)
         except (subprocess.TimeoutExpired, ChildProcessError, OSError):
@@ -1354,6 +1351,15 @@ def run_pi_sdk_execute(
         if lease is not None:
             lease.attach_process(None)
         result = process.finish(timed_out=timed_out)
+    if (
+        protocol_error is None
+        and terminal_outcome in _SUCCESS_TERMINALS
+        and protocol_eof_clean
+        and result.returncode == 0
+        and result.reaped
+        and result.pipes_drained
+    ):
+        result.processes_remaining = 0
     usage = _materialize_usage(usage_totals, usage_integral)
     run_result = PiSdkRunResult(
         agent_settled=agent_settled,

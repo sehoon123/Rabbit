@@ -39,6 +39,7 @@ flowchart TD
 | Worker Driver | 将任务转为 Agent CLI 调用，适配模型及会话，解析输出；现有 CLI 仍是运行 baseline | `cairn/src/cairn/dispatcher/workers/adapters/` |
 | Node SDK bridge | Explicit local Pi Execute 的 Pi 1.6.0 bounded JSONL、clean session/custom-tool contract；Python 保留调度、ToolDispatcher、恢复和 Server authority | `cairn/pi-sdk/`, `cairn/src/cairn/dispatcher/sessions/pi_sdk.py` |
 | Objective evaluator | 单一 `exact-evidence-v1` 本地边界：strict manifest、redacted managed-call trace、private fixed evidence、Artifact→Fact→finish→next Decision linkage、预算与 descriptor-only 独立进程结果；忽略 Rabbit completion/prose | `cairn/src/cairn/objective_evaluator.py` |
+| Actual-provider smoke | 仅 module CLI opt-in 的固定一字节/两工具调用门：manifest 先于 credential，fresh private FastAPI/SQLite，Python bridge、recovery/Server reconciliation、pins/leak scan 和独立 evaluator；已 offline 测试，真实 provider/network 未运行 | `cairn/src/cairn/actual_provider_smoke.py` |
 | Runtime | 容器/本地进程、超时、心跳、进程管理 | `cairn/src/cairn/dispatcher/runtime/` |
 | 报告层 | Finding 投影、已有证据整理、标准导出、客户模板填充 | `cairn/src/cairn/server/report_*` |
 

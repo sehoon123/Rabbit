@@ -38,6 +38,7 @@ Promotion을 막는 현재 항목은 trusted reconciliation, automatic reclaim, 
 | Controlled ToolDispatcher core | `accepted_with_notes` | immutable execution/domain types, exact three-tool registry/hash/schema/summary, scope-validated local SQLite call/budget/stage recovery, process-safe whole-invocation serialization, final-guarded managed transport, stopped exact-write recovery, Artifact→Fact replay controller, exact finish, interruptible verified full read | already-started daemon transport may linger without returning bytes or retaining the invocation lock; Windows native not run; CLI/Pi prompt/SDK/shell/remote HTTP/MCP/context/resource/security/target/Server migration absent; no performance claim |
 | R3 Pi SDK bridge | `accepted_with_notes; finish_marker_recovery_accepted; offline_provider_only` | 기존 Pi CLI baseline 보존; exact Pi 1.6.0 Node boundary, strict Python JSONL/lifecycle gate, ToolDispatcher authority, execution-scoped recovery, confirmed-finish marker의 accepted event-only recovery, domain/runtime evidence separation | actual-provider trace/smoke, evaluator-on-provider, cleanup/Windows, 이후 evidence-driven context/resource work는 `not_run` |
 | Local objective evaluator | `accepted; offline_only` | strict canonical secret-free manifest/redacted managed-call trace/private fixed evidence index, Artifact→Fact→finish→next Decision structural validation, exact-byte verdict, budget censoring, descriptor-only isolated process and no-overwrite result promotion | actual provider, provider-run trace, repeated benchmark/solve-rate, cleanup and native Windows are `not_run`; S0 local oracle was not migrated |
+| Actual-provider structural smoke runner | `implemented; offline_tested; live_not_run` | opt-in fixed one-byte/two-call gate, private fresh FastAPI/SQLite, bounded OAuth helper, aggregate emitted-turn usage, read-only recovery/Server reconciliation, retained pins/leak scans and evaluator child | explicit provider/model and positive wall/input/output/cost decisions required; actual credential/provider/network and evaluator-on-provider are `not_run`; caps are observational and all-attempt usage remains false |
 
 ### S1/PR-03 Unit A immutable Decision claim
 
@@ -207,7 +208,7 @@ Assertion이나 parser를 통과 목적으로 약화하지 않았다.
 
 ## 실행하지 않은 검증
 
-- `not_run`: 실제 provider/model smoke와 그 trace/evaluator run, repeated benchmark/solve-rate, cleanup supervision, Windows native, CLI/SDK bundle comparison 및 performance comparison. 로컬 exact-evidence evaluator와 redacted structural trace 자체는 implemented/offline verified다.
+- `not_run`: 구현·offline-tested된 actual-provider structural smoke runner의 실제 credential/provider/model/network 호출과 provider trace/evaluator verdict, repeated benchmark/solve-rate, cleanup supervision, Windows native, CLI/SDK bundle comparison 및 performance comparison. 실행 전 explicit provider/model 및 positive wall/input/output/cost cap 결정이 필요하며 cap은 provider-side hard stop이 아니다.
 - `not_run`: S1/PR-03 Unit A 마지막 historical status/release-lease binding 보정 뒤 final acceptance review; findings fixed 상태는 accepted release가 아님
 - `not_run`: Unit C의 별도 live/provider/target acceptance; final convergence findings는 로컬 검증했지만 accepted release나 추가 review loop를 주장하지 않음
 - `not_run`: Unit A actual provider/network/target, live Fact, SDK, cleanup/migration 변경과 performance comparison; 성능 향상을 주장하지 않음

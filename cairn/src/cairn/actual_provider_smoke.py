@@ -429,9 +429,15 @@ def _protocol(server: TestClient, finish_headers: dict[str, str]) -> CairnClient
             return response
 
         def get(self, url, **kwargs):
-            return server.get(
+            response = server.get(
                 url.removeprefix("http://in-process"), headers=kwargs.get("headers"),
             )
+            response.iter_content = lambda chunk_size: (
+                response.content[index:index + chunk_size]
+                for index in range(0, len(response.content), chunk_size)
+            )
+            response.close = lambda: None
+            return response
 
     protocol._request_json = request  # type: ignore[method-assign]
     protocol._session = lambda: Session()  # type: ignore[method-assign]
