@@ -16,7 +16,7 @@ PR 번호와 선행 조건은 가이드 `06_IMPLEMENTATION_BACKLOG.md`와 `contr
 | PR-10 | R4 | 03, 05, 06, 09 | `not_started` | 병렬 자동 실행을 변경하거나 검증하지 않았다. |
 | PR-11 | R5 | 05, 08, 10 | `not_started` | 대상 로그인이나 계정 세션 연동 없음. |
 | PR-12 | R5 | 04, 05, 08 | `not_started` | Burp 연결이나 증거 가져오기 구현 없음. |
-| PR-13 | R6 | 01–12 | `not_started` | 라이브 평가, 동시 실행 확대, 배포 없음. |
+| PR-13 | R6 | 01–12 | `blocked_external_access; not_started` | Tsecbench v2는 official API상 closed/hosted-only이고 guest `can_create=false`다. CyberRadix 95.86 reference는 DeepSeek, 8시간, 약 20.74억 tokens이며 harness/log가 비공개다. Rabbit은 다른 model의 1회 structural smoke만 완료했으므로 동등 점수를 주장하지 않는다. Authorized account/rules/budget 또는 명시적으로 non-equivalent인 public alternative 승인이 필요하다. 근거: `docs/v0.2/benchmark_access_report.md`. |
 
 ## 현재 automation 우선순위와 다음 작업
 
