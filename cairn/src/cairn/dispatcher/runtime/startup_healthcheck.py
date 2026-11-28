@@ -91,19 +91,19 @@ def _check_pi_sdk_worker(worker: WorkerConfig) -> StartupHealthcheckResult:
         ok = False
         detail = f"Pi SDK preflight failed: {exc.code}"
     except Exception:
-        LOG.exception("Pi SDK preflight crashed worker=%s", worker.name)
+        LOG.warning("Pi SDK preflight failed worker=%s", worker.name)
         ok = False
         detail = "Pi SDK preflight failed"
     else:
         ok = True
-        detail = "Pi SDK local preflight passed"
+        detail = "Pi SDK local preflight passed (metadata only)"
     return StartupHealthcheckResult(
         worker_name=worker.name,
         ok=ok,
         status=None,
         duration_ms=int((time.perf_counter() - started) * 1000),
         detail=detail,
-        endpoint="local Pi SDK Node/package/registry preflight (no provider request)",
+        endpoint="local Pi SDK metadata preflight: Node/package/registry (no provider request)",
     )
 
 

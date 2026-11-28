@@ -331,24 +331,35 @@ def test_worker_config_proxy_round_trips_pi_execute_backend(client, monkeypatch)
     assert response.json()["workers"][0]["pi_execute_backend"] == "sdk"
 
 
-def test_public_worker_config_rejects_mixed_sdk_tasks(client, monkeypatch):
+@pytest.mark.parametrize(
+    ("method", "path", "wrapper"),
+    [
+        ("post", "/api/workers/config/test", "worker"),
+        ("put", "/api/workers/config", "workers"),
+    ],
+)
+def test_public_worker_config_rejects_mixed_sdk_tasks_without_echoing_secret(
+    client, monkeypatch, method, path, wrapper,
+):
     def must_not_proxy(*_args, **_kwargs):
         raise AssertionError("invalid public payload must not reach dispatcher")
 
     monkeypatch.setattr(workers.requests, "request", must_not_proxy)
-    response = client.post(
-        "/api/workers/config/test",
-        json={"worker": {
-            "name": "pi-sdk", "type": "pi", "enabled": True,
-            "pi_execute_backend": "sdk", "task_types": ["execute", "decide"],
-            "max_running": 1, "priority": 0,
-            "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "masked"},
-            "secret_env_keys": ["PI_API_KEY"],
-        }},
-    )
+    secret = "DISTINCTIVE-SDK-SECRET-MUST-NOT-ECHO"
+    worker = {
+        "name": "pi-sdk", "type": "pi", "enabled": True,
+        "pi_execute_backend": "sdk", "task_types": ["execute", "decide"],
+        "max_running": 1, "priority": 0,
+        "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": secret},
+        "secret_env_keys": ["PI_API_KEY"],
+    }
+    payload = {wrapper: [worker] if wrapper == "workers" else worker}
+
+    response = getattr(client, method)(path, json=payload)
 
     assert response.status_code == 422
     assert "supports only task_types: execute" in response.text
+    assert secret not in response.text
 
 
 def test_worker_config_update_proxies_payload(client, monkeypatch):

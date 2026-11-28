@@ -224,14 +224,22 @@ def _config_with_workers(loop: "DispatcherLoop", workers: list[WorkerConfig]) ->
     return DispatchConfig.model_validate(data)
 
 
-def _config_for_worker_test(loop: "DispatcherLoop", worker: WorkerConfig) -> DispatchConfig:
+def _config_for_worker_test(
+    loop: "DispatcherLoop", worker: WorkerConfig,
+) -> tuple[DispatchConfig, WorkerConfig]:
     lock = getattr(loop, "_config_lock", None)
     if lock is None:
         current = loop.config
     else:
         with lock:
             current = loop.config
-    return current.model_copy(update={"workers": [worker]})
+    data = current.model_dump(mode="json")
+    workers = [item for item in data["workers"] if item["name"] != worker.name]
+    workers.append(worker.model_dump(mode="json"))
+    data["workers"] = workers
+    config = DispatchConfig.model_validate(data)
+    validated_worker = next(item for item in config.workers if item.name == worker.name)
+    return config, validated_worker
 
 
 def _remask_secrets(obj: Any) -> None:
@@ -576,10 +584,11 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
         worker_payload = payload.get("worker") if isinstance(payload, dict) else None
         if not isinstance(worker_payload, dict):
             raise HTTPException(status_code=422, detail={"message": "worker must be an object"})
+        existing_workers = _existing_workers_by_name(loop)
         try:
-            worker_data = _preserve_masked_secrets([worker_payload], _existing_workers_by_name(loop))[0]
-            worker = WorkerConfig.model_validate(worker_data)
-            config = _config_for_worker_test(loop, worker)
+            worker_data = _preserve_masked_secrets([worker_payload], existing_workers)[0]
+            draft_worker = WorkerConfig.model_validate(worker_data)
+            config, worker = _config_for_worker_test(loop, draft_worker)
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
 
@@ -604,7 +613,8 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
                 "command": "-",
             }
         unhealthy_until = getattr(loop, "worker_unhealthy_until", None)
-        if isinstance(unhealthy_until, dict):
+        existing_worker = existing_workers.get(worker.name)
+        if isinstance(unhealthy_until, dict) and existing_worker == worker:
             if result.ok:
                 unhealthy_until.pop(worker.name, None)
             else:

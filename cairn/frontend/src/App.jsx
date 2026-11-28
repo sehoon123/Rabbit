@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { availableWorkerPresets, workerDraftForPiBackend } from "./workerPresets.js";
+import {
+  availableWorkerPresets,
+  batchWorkerTestSuccessMessage,
+  workerDraftForPiBackend,
+  workerTestSuccessMessage,
+} from "./workerPresets.js";
 import cytoscape from "cytoscape";
 import dagre from "cytoscape-dagre";
 import elk from "cytoscape-elk";
@@ -5460,7 +5465,9 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
     );
     setToast({
       type: result.ok ? "success" : "danger",
-      message: result.ok ? `${result.worker_name} 连通性正常` : `${result.worker_name} 测试失败：${result.preview || result.stderr_preview}`,
+      message: result.ok
+        ? workerTestSuccessMessage(source, result.worker_name)
+        : `${result.worker_name} 测试失败：${result.preview || result.stderr_preview}`,
     });
   };
 
@@ -5511,10 +5518,12 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
     setBatchTesting(true);
     let ok = 0;
     const failed = [];
+    const testedWorkers = [];
     try {
       for (const card of filteredWorkers) {
         try {
           const source = config?.workers?.find((item) => item.name === card.worker.name) || card.worker;
+          testedWorkers.push(source);
           const result = await apiRequest("/api/workers/config/test", {
             method: "POST",
             body: { worker: normalizeWorkerForSave(source) },
@@ -5529,7 +5538,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
         type: failed.length ? "warning" : "success",
         message: failed.length
           ? `批量测试完成：${ok} 个正常，${failed.length} 个失败`
-          : `批量测试完成：${ok} 个 Worker 连通性正常`,
+          : batchWorkerTestSuccessMessage(testedWorkers, ok),
       });
     } finally {
       setBatchTesting(false);

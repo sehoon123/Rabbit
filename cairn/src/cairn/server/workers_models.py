@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 # The current-task description shown for a busy worker is truncated to this many
 # characters so the dashboard card stays compact (requirement 10, design.md).
@@ -151,17 +151,17 @@ class WorkerConfigItem(BaseModel):
     name: str = Field(min_length=1)
     type: WorkerType
     enabled: bool = True
+    # None means an older client omitted the field; the dispatcher preserves it.
+    pi_execute_backend: PiExecuteBackend | None = None
     task_types: list[TaskType]
     max_running: int = Field(gt=0)
     priority: int = Field(ge=0)
     env: dict[str, str] = Field(default_factory=dict)
     secret_env_keys: list[str] = Field(default_factory=list)
-    # None means an older client omitted the field; the dispatcher preserves it.
-    pi_execute_backend: PiExecuteBackend | None = None
 
     @field_validator("task_types", mode="before")
     @classmethod
-    def validate_task_types(cls, value):
+    def validate_task_types(cls, value, info: ValidationInfo):
         if isinstance(value, list):
             migrated: list[str] = []
             mapping = {"reason": ("decide",), "explore": ("execute",), "bootstrap": ("decide", "execute")}
@@ -174,13 +174,13 @@ class WorkerConfigItem(BaseModel):
             raise ValueError("task_types must not be empty")
         if len(set(value)) != len(value):
             raise ValueError("task_types must be unique")
-        return value
-
-    @model_validator(mode="after")
-    def validate_pi_sdk_tasks(self) -> "WorkerConfigItem":
-        if self.type == "pi" and self.pi_execute_backend == "sdk" and self.task_types != ["execute"]:
+        if (
+            info.data.get("type") == "pi"
+            and info.data.get("pi_execute_backend") == "sdk"
+            and value != ["execute"]
+        ):
             raise ValueError("Pi SDK supports only task_types: execute")
-        return self
+        return value
 
 
 class WorkerConfigResponse(BaseModel):

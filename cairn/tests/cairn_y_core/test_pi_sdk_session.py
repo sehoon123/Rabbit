@@ -1159,8 +1159,8 @@ def test_default_node_argv_resolves_relative_path_before_workspace_launch(
     )
     (root / "registry.json").write_text(
         json.dumps({
-            "sha256": DEFAULT_TOOL_REGISTRY.sha256,
             "tools": list(DEFAULT_TOOL_REGISTRY.schemas()),
+            "sha256": DEFAULT_TOOL_REGISTRY.sha256,
         }),
         encoding="utf-8",
     )
@@ -1203,8 +1203,38 @@ def test_default_node_argv_rejects_stale_registry(tmp_path, monkeypatch) -> None
         pi_sdk.default_adapter_argv()
 
 
-def test_default_node_argv_rejects_tampered_registry_tools_with_valid_digest(
-    tmp_path, monkeypatch,
+@pytest.mark.parametrize(
+    ("package_json", "lock_json"),
+    [
+        ("[]", '{"packages":{}}'),
+        ('{"version":"1.6.0"}', '{"packages":{"node_modules/@earendil-works/pi-coding-agent":false}}'),
+    ],
+)
+def test_default_node_argv_maps_malformed_package_shapes_to_fixed_code(
+    tmp_path, monkeypatch, package_json: str, lock_json: str,
+) -> None:
+    node = tmp_path / "node"
+    node.write_text("", encoding="utf-8")
+    root = tmp_path / "pi-sdk"
+    package = root / "node_modules" / pi_sdk.PI_PACKAGE
+    package.mkdir(parents=True)
+    (package / "package.json").write_text(package_json, encoding="utf-8")
+    (root / "package-lock.json").write_text(lock_json, encoding="utf-8")
+    monkeypatch.setattr(pi_sdk.shutil, "which", lambda _name: str(node))
+    monkeypatch.setattr(pi_sdk, "_adapter_root", lambda: root)
+    monkeypatch.setattr(
+        pi_sdk.subprocess, "run",
+        lambda *_args, **_kwargs: type("Result", (), {"stdout": "v22.19.0\n"})(),
+    )
+
+    with pytest.raises(PiSdkBridgeError) as error:
+        pi_sdk.default_adapter_argv()
+    assert error.value.code == "pi_package_unavailable"
+
+
+@pytest.mark.parametrize("mutation", ["tools", "extra", "scalar_type"])
+def test_default_node_argv_rejects_noncanonical_registry_with_valid_digest(
+    tmp_path, monkeypatch, mutation: str,
 ) -> None:
     node = tmp_path / "node"
     node.write_text("", encoding="utf-8")
@@ -1216,10 +1246,17 @@ def test_default_node_argv_rejects_tampered_registry_tools_with_valid_digest(
         '{"packages":{"node_modules/@earendil-works/pi-coding-agent":{"version":"1.6.0"}}}',
         encoding="utf-8",
     )
-    (root / "registry.json").write_text(
-        json.dumps({"sha256": DEFAULT_TOOL_REGISTRY.sha256, "tools": []}),
-        encoding="utf-8",
-    )
+    registry = {
+        "sha256": DEFAULT_TOOL_REGISTRY.sha256,
+        "tools": json.loads(json.dumps(list(DEFAULT_TOOL_REGISTRY.schemas()))),
+    }
+    if mutation == "tools":
+        registry["tools"] = []
+    elif mutation == "extra":
+        registry["unexpected"] = True
+    else:
+        registry["tools"][0]["input_schema"]["additionalProperties"] = 0
+    (root / "registry.json").write_text(json.dumps(registry), encoding="utf-8")
     (root / "adapter.mjs").write_text("", encoding="utf-8")
     monkeypatch.setattr(pi_sdk.shutil, "which", lambda _name: str(node))
     monkeypatch.setattr(pi_sdk, "_adapter_root", lambda: root)

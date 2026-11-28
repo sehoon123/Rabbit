@@ -217,30 +217,36 @@ class DispatcherLoop:
 
     def _run_local_binary_check(self) -> None:
         binaries: dict[str, list[str]] = {}
+        sdk_workers: list[WorkerConfig] = []
         available: list[str] = []
         missing: list[str] = []
         for worker in self.config.workers:
+            if not worker.enabled:
+                continue
             if worker.type == "pi" and worker.pi_execute_backend == "sdk":
-                result = run_single_startup_healthcheck(self.config, None, worker)
-                if result.ok:
-                    available.append("pi-sdk")
-                    LOG.info("[+] %-8s %s (worker: %s)", "pi-sdk", result.detail, worker.name)
-                else:
-                    missing.append(f"pi-sdk:{worker.name}")
-                    LOG.error("[-] %-8s %s (worker: %s)", "pi-sdk", result.detail, worker.name)
+                sdk_workers.append(worker)
                 continue
             binary = get_driver(worker.type, "local").local_binary(worker)
             if binary is None:
                 continue
             binaries.setdefault(binary, []).append(worker.name)
-        if not binaries and not available and not missing:
+        if sdk_workers:
+            result = run_single_startup_healthcheck(self.config, None, sdk_workers[0])
+            workers = ", ".join(sorted(worker.name for worker in sdk_workers))
+            if result.ok:
+                available.append("pi-sdk")
+                LOG.info("[+] %-8s %s (workers: %s)", "pi-sdk", result.detail, workers)
+            else:
+                missing.append(f"pi-sdk: {result.detail}")
+                LOG.error("[-] %-8s %s (workers: %s)", "pi-sdk", result.detail, workers)
+        if not binaries and not sdk_workers:
             return
-        LOG.info("[*] 本地执行: 检查 %d 个工人 CLI/SDK", len(binaries) + len(available) + len(missing))
+        LOG.info("[*] 本地执行: 检查 %d 个 CLI/SDK 后端", len(binaries) + bool(sdk_workers))
         for binary in sorted(binaries):
             workers = ", ".join(sorted(binaries[binary]))
             path, runnable = self._probe_local_cli(binary)
             if path is None:
-                missing.append(binary)
+                missing.append(f"{binary}: not found")
                 LOG.error("[-] %-8s 未找到 (workers: %s)", binary, workers)
             elif runnable:
                 available.append(binary)
@@ -250,8 +256,8 @@ class DispatcherLoop:
                 LOG.warning("[!] %-8s %s 已找到但 `%s --help` 失败 (workers: %s)", binary, path, binary, workers)
         if not available:
             raise RuntimeError(
-                "local execution: none of the configured worker CLIs are installed on PATH ("
-                + ", ".join(sorted(binaries))
+                "local execution: none of the configured worker CLIs/SDK backends are available ("
+                + ", ".join(sorted(missing))
                 + "). Install them and make sure each runs directly from your shell, then retry."
             )
         if missing:

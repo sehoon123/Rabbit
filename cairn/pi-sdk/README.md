@@ -67,7 +67,7 @@ The adapter compares every received tool schema and the registry digest with tha
 
 Protocol v1 accepts only an exact provider/model pair present in Pi 1.6.0's built-in offline catalog. It does not accept a base URL, provider API override, models file, extension provider, or silent fallback/substitution. This intentionally does not claim parity with the current CLI's custom `PI_BASE_URL`/`PI_PROVIDER_API` path; custom SDK endpoint/profile support is deferred.
 
-Worker connectivity and local startup checks reuse the SDK launcher's bounded Node, pinned Pi package/version, and generated registry preflight. They make no provider request and do not claim provider/model compatibility beyond that local readiness check.
+Worker connectivity and local startup checks reuse the SDK launcher's bounded Node, pinned Pi package/version, and exact generated registry metadata preflight. They make no provider request and do not validate provider/model compatibility or start a session.
 
 ## Current Python boundary and deliberate limits
 

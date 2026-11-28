@@ -354,8 +354,33 @@ def test_local_sdk_startup_fails_when_adapter_preflight_is_unavailable(monkeypat
     monkeypatch.setattr(startup_healthcheck, "default_adapter_argv", unavailable)
     monkeypatch.setattr(loop_module.shutil, "which", lambda _binary: None)
 
-    with pytest.raises(RuntimeError, match="none of the configured worker CLIs"):
+    with pytest.raises(RuntimeError, match="node_unavailable"):
         _bare_loop(_local_sdk_config())._run_local_binary_check()
+
+
+def test_local_startup_deduplicates_sdk_preflight_and_skips_disabled(monkeypatch) -> None:
+    config = _local_sdk_config()
+    sdk = config.workers[1]
+    config.workers.extend([
+        sdk.model_copy(update={"name": "pi-sdk-2"}),
+        sdk.model_copy(update={"name": "pi-sdk-disabled", "enabled": False}),
+    ])
+    calls = {"sdk": 0, "cli": 0}
+
+    def adapter_argv():
+        calls["sdk"] += 1
+        return "/usr/bin/node", "/app/adapter.mjs"
+
+    def probe(_binary):
+        calls["cli"] += 1
+        return "/usr/bin/python3", True
+
+    monkeypatch.setattr(startup_healthcheck, "default_adapter_argv", adapter_argv)
+    monkeypatch.setattr(loop_module.DispatcherLoop, "_probe_local_cli", staticmethod(probe))
+
+    _bare_loop(config)._run_local_binary_check()
+
+    assert calls == {"sdk": 1, "cli": 1}
 
 
 # --------------------------------------------------------------------------- drivers
