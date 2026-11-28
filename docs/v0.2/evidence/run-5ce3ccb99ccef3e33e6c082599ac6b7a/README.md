@@ -40,7 +40,7 @@ The independent credential-free evaluator returned:
 - solved: `true` for this exact structural objective only
 - reason: `evidence_match`
 - linkage verified: `true`
-- elapsed: 5,903 ms
+- recorded pre-evaluator elapsed time: 5,903 ms
 
 Observed provider usage:
 
