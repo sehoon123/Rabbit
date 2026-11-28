@@ -18,6 +18,7 @@ CompletedAction = Literal["remove", "stop"]
 WorkerHealthcheckMode = Literal["startup_and_task", "startup_only", "disabled"]
 ExecutionMode = Literal["container", "local"]
 LocalCompletedAction = Literal["keep", "remove"]
+PiExecuteBackend = Literal["cli", "sdk"]
 
 WORKER_ENV_KEYS: dict[WorkerType, tuple[str, ...]] = {
     "claudecode": (
@@ -42,6 +43,7 @@ WORKER_ENV_KEYS: dict[WorkerType, tuple[str, ...]] = {
 DEFAULT_PROMPT_REQUIRED_TOKENS: dict[str, tuple[str, ...]] = {
     "decide.md": ("{graph_yaml}", "{fact_ids}", "{open_steps}", "{max_steps}"),
     "execute.md": ("{graph_yaml}", "{step_id}", "{step_description}"),
+    "execute_sdk.md": ("{graph_yaml}", "{step_id}", "{step_description}"),
     "execute_conclude.md": ("{graph_yaml}", "{step_id}", "{step_description}"),
 }
 
@@ -186,6 +188,7 @@ class WorkerConfig(BaseModel):
     max_running: int = Field(gt=0)
     priority: int = Field(ge=0)
     env: dict[str, str] = Field(default_factory=dict)
+    pi_execute_backend: PiExecuteBackend = "cli"
 
     @field_validator("task_types", mode="before")
     @classmethod
@@ -207,7 +210,18 @@ class WorkerConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_env(self) -> "WorkerConfig":
+        if self.type != "pi" and self.pi_execute_backend != "cli":
+            raise ValueError("pi_execute_backend is supported only for Pi workers")
         if self.type == "pi":
+            if self.pi_execute_backend == "sdk":
+                missing = [
+                    key for key in ("PI_PROVIDER", "PI_MODEL", "PI_API_KEY")
+                    if not self.env.get(key, "").strip()
+                ]
+                if missing:
+                    raise ValueError(
+                        f"worker {self.name} missing Pi SDK env names: {', '.join(missing)}"
+                    )
             provider_api = self.env.get("PI_PROVIDER_API")
             if provider_api in {"openai", "openai-chat-completions"}:
                 # Pi's custom-provider schema calls the Chat Completions
@@ -277,6 +291,14 @@ class DispatchConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_execution_mode(self) -> "DispatchConfig":
+        sdk_workers = [
+            worker for worker in self.workers
+            if worker.type == "pi" and worker.pi_execute_backend == "sdk"
+        ]
+        if sdk_workers and self.runtime.execution != "local":
+            raise ValueError(
+                f"worker {sdk_workers[0].name} Pi SDK Execute requires runtime.execution=local"
+            )
         if self.runtime.execution == "container":
             if self.container is None:
                 raise ValueError("container config is required when runtime.execution is container")
@@ -288,6 +310,16 @@ class DispatchConfig(BaseModel):
         else:  # local: workers reuse the host CLI config
             if self.local is None:
                 self.local = LocalConfig()
+        for worker in sdk_workers:
+            missing = [
+                key for key in ("PI_PROVIDER", "PI_MODEL", "PI_API_KEY")
+                if not worker.env.get(key, "").strip()
+                or _ENV_PLACEHOLDER_RE.fullmatch(worker.env[key].strip()) is not None
+            ]
+            if missing:
+                raise ValueError(
+                    f"worker {worker.name} missing Pi SDK env names: {', '.join(missing)}"
+                )
         return self
 
     @classmethod

@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig, validate_prompt_resources
+from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.workers.adapters.codex import CodexDriver
 from cairn.dispatcher.workers.adapters.pi import PiDriver
 
@@ -64,6 +65,41 @@ def test_pi_worker_rejects_invalid_context_window() -> None:
                 },
             }
         )
+
+
+def test_pi_sdk_backend_requires_local_pi_and_explicit_environment_names() -> None:
+    payload = make_config().model_dump()
+    payload["workers"][0].update({
+        "type": "pi", "pi_execute_backend": "sdk",
+        "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret"},
+    })
+    with pytest.raises(ValidationError, match="requires runtime.execution=local"):
+        DispatchConfig.model_validate(payload)
+
+    payload["runtime"]["execution"] = "local"
+    payload["container"] = None
+    payload["local"] = {}
+    payload["workers"][0]["env"] = {}
+    with pytest.raises(ValidationError, match="PI_PROVIDER, PI_MODEL, PI_API_KEY"):
+        DispatchConfig.model_validate(payload)
+
+    payload["workers"][0]["env"] = {
+        "PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret",
+    }
+    config = DispatchConfig.model_validate(payload)
+    assert config.workers[0].pi_execute_backend == "sdk"
+    sdk_identity = worker_identity(config.workers[0])
+    config.workers[0].pi_execute_backend = "cli"
+    assert worker_identity(config.workers[0]) != sdk_identity
+
+    payload["workers"][0].update({"type": "mock", "pi_execute_backend": "sdk", "env": {}})
+    with pytest.raises(ValidationError, match="only for Pi workers"):
+        DispatchConfig.model_validate(payload)
+
+
+def test_pi_execute_backend_defaults_to_cli() -> None:
+    worker = make_config().workers[0]
+    assert worker.pi_execute_backend == "cli"
 
 
 def test_mock_worker_rejects_unknown_phase_configuration() -> None:

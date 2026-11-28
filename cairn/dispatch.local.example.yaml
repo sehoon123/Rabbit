@@ -66,3 +66,17 @@ workers:
   #   task_types: [decide]
   #   max_running: 1
   #   priority: 2
+
+  # Execute-only Pi SDK adapter. It requires `npm ci --ignore-scripts --no-audit
+  # --no-fund` in cairn/pi-sdk and an exact built-in Pi 1.6.0 provider/model.
+  # Decide remains on the CLI when included in task_types.
+  # - name: "local-pi-sdk"
+  #   type: "pi"
+  #   pi_execute_backend: sdk
+  #   task_types: [execute]
+  #   max_running: 1
+  #   priority: 3
+  #   env:
+  #     PI_PROVIDER: "anthropic"
+  #     PI_MODEL: "explicit-built-in-model-id"
+  #     PI_API_KEY: "${PI_API_KEY}"

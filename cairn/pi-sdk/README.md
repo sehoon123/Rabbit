@@ -1,6 +1,6 @@
 # Rabbit Pi SDK adapter boundary
 
-This private Node package is the offline-tested Pi 1.6.0 sidecar boundary. It does not connect Rabbit's Python Execute path yet and it does not define domain success. The existing Pi CLI path remains the runtime baseline. Boundary fixes are implemented and **pending independent re-review**.
+This private Node package is the offline-tested Pi 1.6.0 sidecar boundary. Rabbit's local Python Execute path can launch it when a Pi worker explicitly selects `pi_execute_backend: sdk`; the existing Pi CLI path remains the default and Decide always remains on that CLI path. Only a successful Python `finish_step` result defines domain success.
 
 ## Install and test
 
@@ -14,7 +14,7 @@ rm -rf node_modules
 
 The suite currently contains 31 Node tests, including production subprocess and real Pi-loop scripted-provider coverage. `adapter.mjs` accepts no argv values. It reads bounded UTF-8 JSONL on stdin and writes protocol JSONL only on stdout.
 
-A future Python launcher must construct the allowlisted child environment before spawning Node; in-process scrubbing is defense in depth and cannot undo bootstrap behavior such as `NODE_OPTIONS`. Before sending `start`, the launcher must verify the exact `hello` protocol version, Pi package/version, and registry digest expected by its own build. It must reject any mismatch rather than negotiate or continue.
+The Python launcher constructs the allowlisted child environment before spawning Node; in-process scrubbing is defense in depth and cannot undo bootstrap behavior such as `NODE_OPTIONS`. Before sending `start`, the launcher verifies the exact `hello` protocol version, Pi package/version, and registry digest expected by its own build. It rejects any mismatch rather than negotiating or continuing.
 
 Before the executable dynamically imports Pi, it captures a private protocol writer, disables ambient console/stdout/stderr writes, and replaces the process environment with this allowlist:
 
@@ -67,6 +67,8 @@ The adapter compares every received tool schema and the registry digest with tha
 
 Protocol v1 accepts only an exact provider/model pair present in Pi 1.6.0's built-in offline catalog. It does not accept a base URL, provider API override, models file, extension provider, or silent fallback/substitution. This intentionally does not claim parity with the current CLI's custom `PI_BASE_URL`/`PI_PROVIDER_API` path.
 
-## Deliberate limits
+## Current Python boundary and deliberate limits
 
-This unit contains no Python process bridge, live provider smoke, evaluator, cleanup supervision, Windows integration, server/domain schema change, or performance claim. A clean adapter exit means only that the sidecar protocol/session ended; only a successful Python `finish_step` result can later establish Rabbit domain completion.
+The Python bridge owns strict JSONL decoding, stable Rabbit call IDs, the existing `ToolDispatcher`, a persistent dispatcher-owned recovery store, relative child budget, cancellation/deadline, and bounded TERM→KILL/reap. It passes no Cairn client, internal token, database path, or ambient credential environment to Node. Protocol stdout and raw stderr are not logged.
+
+Live provider smoke is `not_run`. This unit also does not implement an evaluator, `cleanup_confirmed`, cleanup lifecycle recovery, Windows Job Objects, SDK session restart, a trace manifest, Docker SDK execution, or a performance claim. `reaped` and drained-pipe observations may be recorded in the local `ProcessResult`, but `processes_remaining` stays unknown and no cleanup certainty is produced. A clean adapter exit means only that the sidecar protocol/session ended; only a successful Python `finish_step` result establishes Rabbit domain completion.

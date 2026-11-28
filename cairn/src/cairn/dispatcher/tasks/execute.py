@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 import time
 import uuid
 
@@ -15,6 +16,8 @@ from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.runtime.local_backend import LocalBackend
+from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError, run_pi_sdk_execute
+from cairn.dispatcher.tools import ExecutionToolContext, ToolDispatcher
 from cairn.dispatcher.runtime.runtime_terminal import (
     report_runtime_terminal,
     report_runtime_terminal_best_effort,
@@ -39,13 +42,14 @@ LOG = logging.getLogger(__name__)
 
 def run_execute_task(config, client, container_manager, project, export_yaml, step,
                      worker, identity: ExecuteIdentity, release_key: str, commit_key: str,
-                     cancellation, *, recovery_store=None) -> str:
+                     cancellation, *, recovery_store=None, tool_recovery_store=None) -> str:
     pid = project.project.id
     if recovery_store is None:
         runtime_terminal_key = uuid.uuid4().hex
         result = _run_execute_task_once(
             config, client, container_manager, project, export_yaml, step, worker,
             identity, release_key, commit_key, cancellation,
+            tool_recovery_store=tool_recovery_store,
         )
         report_runtime_terminal_best_effort(
             client,
@@ -130,6 +134,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
             cancellation,
             recovery=record,
             checkpoint=checkpoint,
+            tool_recovery_store=tool_recovery_store,
         )
     except Exception:
         LOG.exception("步骤检查点任务失败 项目=%s 步骤=%s", pid, step.id)
@@ -208,6 +213,120 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
     )
     return result
 
+
+def _run_pi_sdk_task(
+    config: DispatchConfig,
+    client: CairnClient,
+    container_manager: ContainerManager,
+    project: ProjectDetail,
+    export_yaml: str,
+    step: Step,
+    worker: WorkerConfig,
+    identity: ExecuteIdentity,
+    release_key: str,
+    cancellation: TaskCancellation,
+    *,
+    recovery: dict | None,
+    checkpoint,
+    tool_recovery_store,
+) -> str:
+    lease = HeartbeatLease.for_step(
+        client,
+        project.project.id,
+        step.id,
+        worker.name,
+        identity,
+        config.runtime.interval,
+    )
+    lease.start()
+    lease_stopped = False
+    try:
+        if tool_recovery_store is None:
+            raise PiSdkBridgeError("tool_recovery_unavailable")
+        cwd = Path(container_manager.ensure_running(project.project.id))
+        if cancellation.is_cancelled or project.project.status != "active":
+            best_effort_release(
+                client, project.project.id, step.id, worker.name, identity, release_key,
+            )
+            return "cancelled"
+        timeout = config.tasks.execute.timeout
+        deadline = time.monotonic() + timeout
+        prompt = operator_context(project) + render_prompt(
+            load_prompt(config.runtime.prompt_group, "execute_sdk.md"),
+            {
+                "graph_yaml": export_yaml.strip(),
+                "step_id": step.id,
+                "step_description": step.description,
+            },
+        )
+        dispatcher = ToolDispatcher(
+            client,
+            ExecutionToolContext(
+                project_id=project.project.id,
+                step_id=step.id,
+                identity=identity,
+                deadline_monotonic=deadline,
+                max_calls=8,
+                max_artifact_bytes=1024 * 1024,
+                max_result_bytes=1024 * 1024,
+                cancellation=cancellation,
+            ),
+            tool_recovery_store,
+        )
+
+        def finished(fact_id: str) -> None:
+            nonlocal lease_stopped
+            lease.stop()
+            lease_stopped = True
+            if checkpoint is not None:
+                checkpoint(sdk_domain_finished=True, sdk_outcome_fact_id=fact_id)
+
+        result = run_pi_sdk_execute(
+            worker=worker,
+            prompt=prompt,
+            cwd=cwd,
+            dispatcher=dispatcher,
+            cancellation=cancellation,
+            deadline_monotonic=deadline,
+            on_domain_finish=finished,
+            lease=lease,
+        )
+        if result.domain_finished:
+            return "success"
+        best_effort_release(
+            client, project.project.id, step.id, worker.name, identity, release_key,
+        )
+        return "cancelled" if cancellation.is_cancelled else "failed"
+    except PiSdkBridgeError as exc:
+        LOG.warning(
+            "Pi SDK Execute failed project=%s step=%s code=%s",
+            project.project.id,
+            step.id,
+            exc.code,
+        )
+        best_effort_release(
+            client, project.project.id, step.id, worker.name, identity, release_key,
+        )
+        if cancellation.is_cancelled:
+            return "cancelled"
+        if lease.failure is not None:
+            return lease_failure_outcome(lease)
+        return "failed"
+    except Exception:
+        LOG.exception(
+            "Pi SDK Execute bridge failure project=%s step=%s",
+            project.project.id,
+            step.id,
+        )
+        best_effort_release(
+            client, project.project.id, step.id, worker.name, identity, release_key,
+        )
+        return "cancelled" if cancellation.is_cancelled else "failed"
+    finally:
+        if not lease_stopped:
+            lease.stop()
+
+
 def _run_execute_task_once(
     config: DispatchConfig,
     client: CairnClient,
@@ -220,8 +339,16 @@ def _run_execute_task_once(
     release_key: str,
     commit_key: str,
     cancellation: TaskCancellation,
-    *, recovery=None, checkpoint=None,
+    *, recovery=None, checkpoint=None, tool_recovery_store=None,
 ) -> str:
+    if worker.type == "pi" and worker.pi_execute_backend == "sdk":
+        return _run_pi_sdk_task(
+            config, client, container_manager, project, export_yaml, step, worker,
+            identity, release_key, cancellation,
+            recovery=recovery, checkpoint=checkpoint,
+            tool_recovery_store=tool_recovery_store,
+        )
+
     if recovery and recovery.get("payload"):
         checkpoint(commit_attempts=recovery.get("commit_attempts", 0) + 1)
         _, data = validate_execute_payload({"accepted": True, "data": recovery["payload"]})
