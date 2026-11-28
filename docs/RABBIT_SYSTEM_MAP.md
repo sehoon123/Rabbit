@@ -21,8 +21,9 @@ flowchart TD
     CFG --> D
     D --> C[每项目 Docker 容器]
     C --> P[Pi CLI 与工具]
-    N[Node Pi SDK adapter boundary\noffline contract only] -. Python bridge not implemented .-> D
-    P --> M[DeepSeek 官方 API]
+    D --> N[Local Node Pi SDK adapter\nexplicit Execute-only backend]
+    P --> M[模型 Provider]
+    N --> M
     C --> T[项目测试目标]
     S --> R[报告 Agent 与报告编排]
     R --> M
@@ -34,7 +35,7 @@ flowchart TD
 | Server | 持久化业务对象、协议校验、事务、身份认证、产品 API | `cairn/src/cairn/server/app.py` |
 | Dispatcher | 轮询项目、选择 Worker、获取租约、执行、取消、退避与清理 | `cairn/src/cairn/dispatcher/scheduler/loop.py` |
 | Worker Driver | 将任务转为 Agent CLI 调用，适配模型及会话，解析输出；现有 CLI 仍是运行 baseline | `cairn/src/cairn/dispatcher/workers/adapters/` |
-| Node SDK boundary | Pi 1.6.0 单 session 的 bounded JSONL、clean session/custom-tool contract；GPT-6.2 Sol accepted，尚未接 Python Execute | `cairn/pi-sdk/` |
+| Node SDK bridge | Explicit local Pi Execute 的 Pi 1.6.0 bounded JSONL、clean session/custom-tool contract；Python 保留调度、ToolDispatcher、恢复和 Server authority | `cairn/pi-sdk/`, `cairn/src/cairn/dispatcher/sessions/pi_sdk.py` |
 | Runtime | 容器/本地进程、超时、心跳、进程管理 | `cairn/src/cairn/dispatcher/runtime/` |
 | 报告层 | Finding 投影、已有证据整理、标准导出、客户模板填充 | `cairn/src/cairn/server/report_*` |
 
@@ -111,7 +112,7 @@ Pi 的具体行为：
 
 因此，多个 Worker 的协作主要通过 Server 上的共享事实图实现，不依赖它们拥有同一个模型对话。
 
-新增的 `cairn/pi-sdk` 是自包含的 Node 边界而不是第二个调度器。它固定 Pi SDK 1.6.0，从 Python 生成的 registry boundary 校验恰好三个 tool schema/digest，以 byte/LF JSONL 传输 normalized lifecycle 和一一对应的 tool call/result。配置 contract 禁用模型目录/网络 refresh、持久 session/settings、built-in tools、MCP/codemode/extensions/skills/context files，并只从 `PI_API_KEY` 读取 credential。当前 Python Execute 尚未启动该 sidecar，provider/evaluator/cleanup/Windows 均 `not_run`；adapter 进程退出和 `agent_settled` 都不是 Rabbit domain success。
+新增的 `cairn/pi-sdk` 是自包含的 Node 边界而不是第二个调度器。它固定 Pi SDK 1.6.0，从 Python 生成的 registry boundary 校验恰好三个 tool schema/digest，以 byte/LF JSONL 传输 normalized lifecycle 和一一对应的 tool call/result。配置 contract 禁用模型目录/网络 refresh、持久 session/settings、built-in tools、MCP/codemode/extensions/skills/context files，并只从 `PI_API_KEY` 读取 credential。现有 CLI 仍是默认和对照基线；只有 local Pi Execute 明确选择 `pi_execute_backend: sdk` 时，Python bridge 才启动 sidecar。Python 持有 exact lifecycle-call gate、ToolDispatcher、stable recovery key、heartbeat/cancel/deadline 和 Server write authority；Node 不获得 DB、internal token 或 scheduler authority。实际 provider、evaluator、cleanup 和 Windows 仍为 `not_run`；adapter exit、`agent_settled`、Server finish 与 physical cleanup 是不同事实。
 
 ## 7. 调度、超时和恢复
 
