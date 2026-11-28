@@ -85,7 +85,7 @@ test("settings and password chrome switches locale while product names and raw h
   assert.equal(healthLabel(en, "future_health_code", { development: false }), "future_health_code");
   assert.equal(
     ko("settings.cleanupHelp"),
-    "보관 기간이 지난 로그, 읽은 알림, 내보내기 기록과 만료된 Session을 삭제합니다.",
+    "로그, 읽은 알림, 내보내기 기록은 각각 보관 기간이 지난 경우에만 삭제합니다. 만료된 Session도 삭제합니다.",
   );
 });
 
