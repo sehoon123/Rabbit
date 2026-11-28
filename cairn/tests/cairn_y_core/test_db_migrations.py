@@ -285,7 +285,7 @@ def _leave_exact_v1_database(path, monkeypatch) -> None:
         patch.setattr(db, "_execute_v2_migration", fail_v2)
         with pytest.raises(RuntimeError, match="injected V2 failure"):
             db.migrate(path)
-    monkeypatch.setattr(db, "_db_path", None)
+    assert db._db_path is None
 
 
 def test_v1_prefix_upgrade_applies_only_v2_and_preserves_data(tmp_path, monkeypatch) -> None:

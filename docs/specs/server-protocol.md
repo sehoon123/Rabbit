@@ -52,7 +52,7 @@ f003: /env 泄露数据库连接信息
 
 Fact 应该写结论，不应该直接塞大段原始日志。原始扫描结果可以用文件路径或摘要引用。
 
-Additive migration v2 已实现 canonical `fact_sources(project_id, fact_id, source_fact_id)` 存储基础：两端 Fact 必须属于同一 Project，禁止自引用，并支持按 source 反向查找。既有 Fact 的直接来源未知，因此不会从 Step source 推断或回填。该基础仍为 `review_pending`；当前协议没有 live Fact endpoint，也没有新增 Dispatcher、tool、security 或 target 能力，且不作性能声明。S1 Unit C 仍是 WIP，已在本地修复 review findings。
+Additive migration v2 已实现 canonical `fact_sources(project_id, fact_id, source_fact_id)` 存储基础：两端 Fact 必须属于同一 Project，禁止自引用，并支持按 source 反向查找。既有 Fact 的直接来源未知，因此不会从 Step source 推断或回填。该基础在文档化的 offline single-migrator 升级流程下为 GPT-6.2 `accepted_with_notes`；当前协议没有 live Fact endpoint，也没有新增 Dispatcher、tool、security 或 target 能力，且不作性能声明。S1 Unit C 仍是 WIP，已在本地修复 review findings。
 
 ### Goal
 

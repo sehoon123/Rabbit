@@ -354,7 +354,7 @@ Wire existing revision/execution snapshot/receipt foundations into one claim/app
 
 ### S2 — controlled CLI live Fact
 
-The additive migration v2 foundation is implemented and review is pending: the ordered migration registry adds only the canonical `fact_sources(project_id, fact_id, source_fact_id)` relation, same-project Fact foreign keys, self-reference rejection, and reverse-source index. Existing Facts receive no inferred provenance rows. No live Fact endpoint, Dispatcher/tool/security change, or target access is implemented by this foundation, and it establishes no performance gain.
+The additive migration v2 foundation is GPT-6.2 accepted with notes for the documented offline single-migrator procedure: the ordered migration registry adds only the canonical `fact_sources(project_id, fact_id, source_fact_id)` relation, same-project Fact foreign keys, self-reference rejection, and reverse-source index. Existing Facts receive no inferred provenance rows. No live Fact endpoint, Dispatcher/tool/security change, or target access is implemented by this foundation, and it establishes no performance gain.
 
 Next, add the managed CLI parity path, minimal controller tools, artifact links, terminal Fact invariant, and one execution-fenced live observation command. Prove a Fact is visible before execution finishes and schedules a later immutable Decide. Do not wait for or bundle a Node SDK.
 
@@ -419,4 +419,4 @@ Unit B does not implement Dispatcher scheduler eligibility or switching, live Fa
 
 ## Next implementation step
 
-Proceed only to the separately approved next slice. The S2 migration v2 foundation is implemented with review pending; the live Fact endpoint is still absent. Unit C remains WIP, its final convergence findings are fixed and locally verified, and this document does not claim an additional review loop or accepted release. Focused network-denied validation is `202 passed`; full validation is `666 passed` plus the preserved parser/oracle known failure. Unit A still has a separate final acceptance gate, trusted cleanup evidence remains a blocker, and no performance gain is claimed.
+Proceed only to the separately approved next slice. The S2 migration v2 foundation is accepted with notes; the live Fact endpoint is still absent. Unit C remains WIP, its final convergence findings are fixed and locally verified, and this document does not claim an additional review loop or accepted release. Focused network-denied validation is `202 passed`; full validation is `666 passed` plus the preserved parser/oracle known failure. Unit A still has a separate final acceptance gate, trusted cleanup evidence remains a blocker, and no performance gain is claimed.

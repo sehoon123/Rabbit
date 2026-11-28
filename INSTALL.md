@@ -55,7 +55,7 @@ docker compose ps
    docker compose stop pentest-dispatcher pentest-server
    ```
 
-2. 在所有写入进程停止后复制整个 `datas/cairn/` 目录。不要把 `.db`、`-wal` 和 `-shm` 文件拆开复制。同时保存同一时点的 `.rabbit/`、`datas/runtime/` claim/recovery journal、`rabbit-pentest-artifacts` volume、`.env` 和 `dispatch.local.yaml`。在副本上检查 `PRAGMA integrity_check`、`PRAGMA foreign_key_check`、Project/Fact/Goal/Step/Finding 数量和截图 hash，并实际验证恢复流程。
+2. 在所有写入进程停止后复制整个 `datas/cairn/` 目录。不要把 `.db`、`-wal` 和 `-shm` 文件拆开复制。同时保存同一时点的 `.rabbit/`、`datas/runtime/` claim/recovery journal、`rabbit-pentest-artifacts` volume、`.env` 和 `dispatch.local.yaml`。在副本上检查 `PRAGMA integrity_check`、`PRAGMA foreign_key_check`、Project/Fact/Goal/Step/Finding 数量和截图 hash，并实际验证恢复流程。每个数据库同一时刻只运行一个 migration 进程；并发 migrator 不属于支持的升级流程。
 3. 如果旧配置把模型密钥写入 `dispatch.yaml`，先移到 `dispatch.local.yaml`，并确认 Git 会忽略该文件。不要提交密钥，也不要在备份检查日志中输出密钥。
 4. 保存本地改动后 checkout 新代码并构建 Server 镜像。先把数据库副本放入容器可读的独立路径，并在副本上执行 migration。
 

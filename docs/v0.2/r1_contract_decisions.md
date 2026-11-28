@@ -15,7 +15,7 @@
 
 ## S2 migration v2 foundation
 
-V2는 `fact_sources(project_id, fact_id, source_fact_id)`와 reverse lookup index `(project_id, source_fact_id)`만 추가한다. 두 Fact foreign key는 같은 Project 범위이고 cascade하며 self-reference는 거부한다. Existing Fact는 direct provenance가 unknown이므로 Step source에서 추론하거나 backfill하지 않고 relation row 0개를 유지한다. 이 foundation은 `implemented; review_pending`이며 live Fact endpoint, Dispatcher, managed tools, security, target access를 구현하지 않고 성능 향상을 주장하지 않는다. S1 Unit C는 WIP이고 review findings는 locally fixed 상태다.
+V2는 `fact_sources(project_id, fact_id, source_fact_id)`와 reverse lookup index `(project_id, source_fact_id)`만 추가한다. 두 Fact foreign key는 같은 Project 범위이고 cascade하며 self-reference는 거부한다. Existing Fact는 direct provenance가 unknown이므로 Step source에서 추론하거나 backfill하지 않고 relation row 0개를 유지한다. 이 foundation은 offline single-migrator 절차에서 GPT-6.2 `accepted_with_notes`이며 live Fact endpoint, Dispatcher, managed tools, security, target access를 구현하지 않고 성능 향상을 주장하지 않는다. S1 Unit C는 WIP이고 review findings는 locally fixed 상태다.
 
 ## PR-02 분할
 
