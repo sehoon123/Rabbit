@@ -69,6 +69,25 @@ def create_hint(
             metadata = receipt.response_meta
             replayed = True
         else:
+            counters = conn.execute(
+                "SELECT typeof(knowledge_revision), knowledge_revision, "
+                "typeof(planning_revision), planning_revision, "
+                "typeof(event_seq), event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+            if (
+                counters is None
+                or counters[0] != "integer"
+                or counters[2] != "integer"
+                or counters[4] != "integer"
+                or not 0 <= counters[1] < 2**53 - 1
+                or not 0 <= counters[3] <= 2**53 - 1
+                or not 0 <= counters[5] < 2**53 - 1
+            ):
+                raise HTTPException(
+                    409,
+                    {"code": "PROJECT_REVISION_LIMIT", "message": "Project counters cannot be advanced safely"},
+                )
             now = utcnow()
             hint_id = next_hint_id(conn, project_id)
             conn.execute(
@@ -123,6 +142,16 @@ def create_hint(
                 response_body=result.model_dump(mode="json"),
                 response_meta=metadata,
                 created_at=now,
+            )
+
+        if any(
+            type(metadata.get(name)) is not int
+            or not 0 <= metadata[name] <= 2**53 - 1
+            for name in ("knowledge_revision", "planning_revision", "event_seq")
+        ):
+            raise HTTPException(
+                409,
+                {"code": "PROJECT_REVISION_LIMIT", "message": "Hint receipt counters are outside the protocol boundary"},
             )
 
     response.headers["X-Rabbit-Knowledge-Revision"] = str(metadata["knowledge_revision"])

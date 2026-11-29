@@ -9,7 +9,13 @@ from click.testing import CliRunner
 from pydantic import ValidationError
 
 import cairn.cli as cli_module
-from cairn.dispatcher.config import DispatchConfig, WorkerConfig, validate_prompt_resources
+from cairn.dispatcher.config import (
+    DEFAULT_PROMPT_REQUIRED_TOKENS,
+    PROMPT_REQUIRED_TOKENS_BY_GROUP,
+    DispatchConfig,
+    WorkerConfig,
+    validate_prompt_resources,
+)
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.workers.adapters.codex import CodexDriver
@@ -159,6 +165,12 @@ def test_mock_worker_rejects_unknown_phase_configuration() -> None:
 
 
 def test_bundled_prompt_groups_have_required_placeholders() -> None:
+    assert DEFAULT_PROMPT_REQUIRED_TOKENS["decide.md"] == (
+        "{decision_context_ref}", "{max_steps}",
+    )
+    assert PROMPT_REQUIRED_TOKENS_BY_GROUP["mock"]["decide.md"] == (
+        "{fact_ids}", "{active_goal_ids}", "{open_steps}", "{max_steps}",
+    )
     validate_prompt_resources("default")
     validate_prompt_resources("mock")
 

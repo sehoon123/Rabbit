@@ -14,6 +14,10 @@ class CodexDriver(RegexSessionDriver):
     def local_binary(self, worker: WorkerConfig | None = None) -> str | None:
         return "codex"
 
+    def candidate_model_id(self, worker: WorkerConfig) -> str | None:
+        # Local Codex intentionally relies on the host's native configuration.
+        return None if self.local else worker.env.get("CODEX_MODEL")
+
     def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
         env = worker.env
         return http_ping(

@@ -273,12 +273,14 @@ def create_project(
 
 
 @router.get("/projects/{project_id}", response_model=ProjectDetail)
-def get_project(project_id: str, response: Response):
+def get_project(project_id: str, response: Response, include_evidence: bool = True):
     with get_conn() as conn:
         expire_workers(conn, project_id)
         expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
-        detail = build_project_detail(conn, project_id)
+        detail = build_project_detail(
+            conn, project_id, include_evidence=include_evidence
+        )
         scheduling = conn.execute(f"""
             SELECT
                 COUNT(*) FILTER (

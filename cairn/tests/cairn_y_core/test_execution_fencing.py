@@ -185,7 +185,10 @@ def test_execute_claim_issues_identity_and_replays_original_claim(
     )
     assert execution["started_at"] is not None
     assert event["type"] == "execution.claimed"
-    assert json.loads(event["payload_json"]) == {"step_id": step_id, "worker": "executor"}
+    claim_payload = json.loads(event["payload_json"])
+    assert claim_payload["step_id"] == step_id
+    assert claim_payload["worker"] == "executor"
+    assert len(claim_payload["authority_sha256"]) == 64
     assert receipt["request_hash"] and receipt["execution_id"] == execution_id
 
 

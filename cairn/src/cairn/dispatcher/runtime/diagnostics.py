@@ -1,16 +1,17 @@
 """Payload-free model/CLI diagnostics. Counts are events, not independent failures."""
 from __future__ import annotations
 import json
+import re
 from collections import Counter
 
 
 def response_failure_reason(stdout: str) -> str:
     """Classify the final Pi response without persisting model text or secrets."""
     last = {}
-    for line in stdout.splitlines():
+    for line in re.split(r"\r\n|\n|\r", stdout):
         try:
             event = json.loads(line)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             continue
         if not isinstance(event, dict):
             continue
@@ -22,20 +23,23 @@ def response_failure_reason(stdout: str) -> str:
                 last = message
     if last.get('errorMessage'):
         return 'provider_error'
+    stop_reason = last.get('stopReason')
+    if not isinstance(stop_reason, str):
+        return 'invalid_response'
     return {
         'length': 'output_limit', 'error': 'provider_error',
         'aborted': 'response_aborted', 'toolUse': 'incomplete_response',
-    }.get(last.get('stopReason'), 'invalid_response')
+    }.get(stop_reason, 'invalid_response')
 
 
 def pi_run_metrics(stdout: str) -> dict:
     events = []
-    for line in stdout.splitlines():
+    for line in re.split(r"\r\n|\n|\r", stdout):
         try:
             value = json.loads(line)
             if isinstance(value, dict):
                 events.append(value)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             pass
     messages = [e.get('message', {}) for e in events if e.get('type') == 'message_end']
     if not messages:
@@ -49,7 +53,12 @@ def pi_run_metrics(stdout: str) -> dict:
         if m.get('role') == 'assistant':
             turns += 1
             reason = m.get('stopReason')
-            stops[reason if reason in {'stop', 'toolUse', 'error', 'aborted', 'length'} else 'other'] += 1
+            stops[
+                reason
+                if isinstance(reason, str)
+                and reason in {'stop', 'toolUse', 'error', 'aborted', 'length'}
+                else 'other'
+            ] += 1
             err = str(m.get('errorMessage') or '').lower()
             if err:
                 category = next((label for match, label in [
@@ -60,14 +69,19 @@ def pi_run_metrics(stdout: str) -> dict:
             usage_record = usage_record if isinstance(usage_record, dict) else {}
             for key in ('input', 'output', 'cacheRead', 'cacheWrite'):
                 val = usage_record.get(key)
-                if isinstance(val, (int, float)):
+                if type(val) in {int, float}:
                     usage[key] += val
             content = m.get('content')
             content = content if isinstance(content, list) else []
             for item in content:
                 if isinstance(item, dict) and item.get('type') == 'toolCall':
                     name = item.get('name')
-                    tools[name if name in {'read', 'write', 'edit', 'bash', 'grep', 'find', 'ls'} else 'other'] += 1
+                    tools[
+                        name
+                        if isinstance(name, str)
+                        and name in {'read', 'write', 'edit', 'bash', 'grep', 'find', 'ls'}
+                        else 'other'
+                    ] += 1
         elif m.get('role') == 'toolResult' and m.get('isError'):
             errors['tool_error'] += 1
     return {'assistant_turns': turns, 'tools': dict(tools), 'errors': dict(errors),

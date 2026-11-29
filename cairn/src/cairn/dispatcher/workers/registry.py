@@ -4,20 +4,21 @@ from cairn.dispatcher.workers.adapters import ClaudeCodeDriver, CodexDriver, Moc
 from cairn.dispatcher.workers.base import WorkerDriver
 
 
-_CLAUDE = ClaudeCodeDriver()
+_CONTAINER_CLAUDE = ClaudeCodeDriver()
+_LOCAL_CLAUDE = ClaudeCodeDriver(local=True)
 _MOCK = MockDriver()
 
 DRIVERS: dict[str, WorkerDriver] = {
-    "claudecode": _CLAUDE,
+    "claudecode": _CONTAINER_CLAUDE,
     "codex": CodexDriver(),
     "pi": PiDriver(),
     "mock": _MOCK,
 }
 
 # Local variants invoke the host CLIs in their native configuration (no cairn provider
-# injection). claudecode and mock build identical commands in both modes, so they are shared.
+# injection). Mock builds an identical command in both modes, so it is shared.
 LOCAL_DRIVERS: dict[str, WorkerDriver] = {
-    "claudecode": _CLAUDE,
+    "claudecode": _LOCAL_CLAUDE,
     "codex": CodexDriver(local=True),
     "pi": PiDriver(local=True),
     "mock": _MOCK,

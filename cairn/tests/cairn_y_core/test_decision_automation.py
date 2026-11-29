@@ -1,28 +1,53 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+import asyncio
 import hashlib
 import json
 import logging
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
+import httpx
 from pydantic import TypeAdapter
+import requests
 import pytest
 
+from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.protocol.client import (
     ApiResult,
+    CairnClient,
+    DecisionIdentity,
     SchedulingProjectDetail,
+    validate_plan_commit_response,
     validate_scheduling_project_response,
 )
+from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.tasks import decide
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
-from cairn.server import automation, db
+from cairn.server import automation, commands, db
 from cairn.server.app import app
 from cairn.server.automation import expire_decision_executions
-from cairn.server.models import ProjectDetail, ProjectSummary
+from cairn.server.commands import canonical_request_hash
+from cairn.server.evidence import command_evidence
+from cairn.server.models import (
+    BindConditionCommand,
+    ConflictCandidateCommand,
+    ConfirmConflictCommand,
+    FactEvidenceRef,
+    PlanDeltaRequest,
+    ProjectDetail,
+    ProjectSummary,
+    SupersedesCommand,
+)
 from cairn.server.routers import automation as automation_router
 from cairn.server.services import utcnow
-from conftest import configure_authenticated_test_client, make_config
+from conftest import (
+    TEST_INTERNAL_TOKEN,
+    configure_authenticated_test_client,
+    make_config,
+)
 
 
 @pytest.fixture
@@ -85,6 +110,39 @@ def _basis(claim) -> dict[str, object]:
         "knowledge_revision": int(claim.headers["X-Rabbit-Knowledge-Revision"]),
         "planning_revision": int(claim.headers["X-Rabbit-Planning-Revision"]),
         "event_seq": int(claim.headers["X-Rabbit-Event-Seq"]),
+    }
+
+
+def _stored_relation_payload(
+    project_id: str,
+    *,
+    event_seq: int,
+    reason: str,
+    replaced_fact_id: str = "origin",
+    replacement_fact_id: str = "replacement",
+) -> dict:
+    body = {
+        "command": "supersedes",
+        "expected_project_epoch": 0,
+        "reason": reason,
+        "replaced_fact_id": replaced_fact_id,
+        "replacement_fact_id": replacement_fact_id,
+        "evidence_ref": {"kind": "fact", "fact_id": replaced_fact_id},
+    }
+    return body | {
+        "authority": "operator_correction",
+        "request_hash": canonical_request_hash(
+            method="POST",
+            path=f"/projects/{project_id}/evidence/commands",
+            body=body,
+            identity=None,
+            expected_planning_revision=None,
+            expected_project_epoch=0,
+        ),
+        "submission_key_sha256": hashlib.sha256(b"restored-fork-key").hexdigest(),
+        "knowledge_revision": 1,
+        "planning_revision": 1,
+        "event_seq": event_seq,
     }
 
 
@@ -357,6 +415,352 @@ def test_claim_persists_exact_non_ascii_snapshot_hash_identity_and_claim_event(c
     assert json.loads(event["payload_json"])["input_event_seq"] == 1
 
 
+def test_relation_write_preserves_frozen_snapshot_fences_apply_and_enters_fresh_claim(client) -> None:
+    project_id = _create_project(client, title="relation decision fence")
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES ('replacement', ?, 'replacement', 'observation', ?)",
+            (project_id, utcnow()),
+        )
+    original = _claim(client, project_id, "relation-old-claim")
+    assert original.status_code == 200
+    frozen = _snapshot(client, project_id, original).content
+    assert b"rabbit:evidence-current-use:v2" not in frozen
+    result, metadata, replayed = command_evidence(
+        project_id=project_id,
+        command=SupersedesCommand(
+            command="supersedes",
+            expected_project_epoch=0,
+            reason="operator corrected the retained Fact",
+            replaced_fact_id="origin",
+            replacement_fact_id="replacement",
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key="relation-during-decision",
+    )
+    assert result.event_seq == metadata["event_seq"]
+    assert replayed is False
+    assert _snapshot(client, project_id, original).content == frozen
+    stale = _apply(
+        client,
+        project_id,
+        original,
+        {"no_op": {"kind": "terminal_limitation", "code": "stale", "description": "stale"}},
+        key="relation-stale-apply",
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "STALE_DECISION_FENCE"
+    released = client.post(
+        f"/projects/{project_id}/decisions/{original.headers['X-Rabbit-Execution-Id']}/release",
+        headers=_identity_headers(original, key="relation-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200
+    fresh = _claim(client, project_id, "relation-fresh-claim")
+    assert fresh.status_code == 200
+    fresh_snapshot = _snapshot(client, project_id, fresh)
+    fresh_body = json.loads(fresh_snapshot.content)
+    evidence = fresh_body["evidence"]
+    assert evidence["policy"] == "rabbit:evidence-current-use:v2"
+    assert len(evidence["relations"]) == 1
+    relation = evidence["relations"][0]
+    assert relation["command"] == "supersedes"
+    assert relation["replaced_fact_id"] == "origin"
+    assert relation["replacement_fact_id"] == "replacement"
+    assert relation["reason"] == "operator corrected the retained Fact"
+    assert relation["evidence_ref"] == {"kind": "fact", "fact_id": "origin"}
+    assessments = {row["fact_id"]: row for row in evidence["fact_assessments"]}
+    assert assessments["origin"]["status"] == "superseded"
+    assert assessments["origin"]["reason_codes"] == [
+        "superseded", "condition_never_bound"
+    ]
+    assert assessments["origin"]["review"]["reason_code"] == "superseded"
+    assert assessments["replacement"]["reason_codes"] == ["condition_never_bound"]
+
+
+def test_restored_relation_in_vacated_event_slot_fences_frozen_empty_snapshot(
+    client,
+) -> None:
+    project_id = _create_project(client, title="restored relation fence")
+    now = utcnow()
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES ('replacement', ?, 'replacement', 'observation', ?)",
+            (project_id, now),
+        )
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+            "VALUES (?, 1, 'fact.published', NULL, 'service:test', ?, '{}')",
+            (project_id, now),
+        )
+        conn.execute(
+            "UPDATE projects SET knowledge_revision = 1, planning_revision = 1, event_seq = 1 "
+            "WHERE id = ?",
+            (project_id,),
+        )
+    claim = _claim(client, project_id, "restored-relation-claim")
+    assert claim.status_code == 200, claim.text
+    frozen = _snapshot(client, project_id, claim).content
+    frozen_sha = claim.headers["X-Rabbit-Snapshot-SHA256"]
+    assert b"rabbit:evidence-current-use:v2" not in frozen
+
+    payload = _stored_relation_payload(
+        project_id, event_seq=1, reason="restored relation from a valid fork"
+    )
+    with db.get_conn() as conn:
+        conn.execute(
+            "DELETE FROM events WHERE project_id = ? AND event_seq = 1",
+            (project_id,),
+        )
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+            "VALUES (?, 1, 'evidence.relation.supersedes', NULL, 'user:test', ?, ?)",
+            (project_id, now, json.dumps(payload, separators=(",", ":"), sort_keys=True)),
+        )
+    detail = client.get(f"/projects/{project_id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["evidence"]["relations"][0]["reason"] == payload["reason"]
+
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        before = (
+            tuple(conn.execute(
+                "SELECT knowledge_revision, planning_revision, event_seq, "
+                "acknowledged_knowledge_revision, acknowledged_decision_event_seq, decide_worker "
+                "FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            tuple(conn.execute(
+                "SELECT status, input_snapshot_json, input_snapshot_sha256 FROM executions "
+                "WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()),
+            tuple(conn.execute(
+                "SELECT (SELECT COUNT(*) FROM events WHERE project_id = ?), "
+                "(SELECT COUNT(*) FROM receipts WHERE project_id = ?), "
+                "(SELECT COUNT(*) FROM steps WHERE project_id = ?), "
+                "(SELECT COUNT(*) FROM goals WHERE project_id = ?)",
+                (project_id, project_id, project_id, project_id),
+            ).fetchone()),
+        )
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        {"no_op": {"kind": "terminal_limitation", "code": "stale", "description": "stale"}},
+        "restored-relation-apply",
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"]["code"] == "INVALID_EVIDENCE_HISTORY"
+    with db.get_conn() as conn:
+        after = (
+            tuple(conn.execute(
+                "SELECT knowledge_revision, planning_revision, event_seq, "
+                "acknowledged_knowledge_revision, acknowledged_decision_event_seq, decide_worker "
+                "FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            tuple(conn.execute(
+                "SELECT status, input_snapshot_json, input_snapshot_sha256 FROM executions "
+                "WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()),
+            tuple(conn.execute(
+                "SELECT (SELECT COUNT(*) FROM events WHERE project_id = ?), "
+                "(SELECT COUNT(*) FROM receipts WHERE project_id = ?), "
+                "(SELECT COUNT(*) FROM steps WHERE project_id = ?), "
+                "(SELECT COUNT(*) FROM goals WHERE project_id = ?)",
+                (project_id, project_id, project_id, project_id),
+            ).fetchone()),
+        )
+    assert after == before
+    assert after[1][1].encode() == frozen
+    assert after[1][2] == frozen_sha == hashlib.sha256(frozen).hexdigest()
+
+
+def test_changed_relation_content_with_same_event_id_fences_frozen_v2_snapshot(
+    client,
+) -> None:
+    project_id = _create_project(client, title="relation content fence")
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES ('replacement', ?, 'replacement', 'observation', ?)",
+            (project_id, utcnow()),
+        )
+    command_evidence(
+        project_id=project_id,
+        command=SupersedesCommand(
+            command="supersedes",
+            expected_project_epoch=0,
+            reason="original relation content",
+            replaced_fact_id="origin",
+            replacement_fact_id="replacement",
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key="original-relation",
+    )
+    claim = _claim(client, project_id, "relation-content-claim")
+    assert claim.status_code == 200
+    frozen = _snapshot(client, project_id, claim).content
+    assert b"original relation content" in frozen
+
+    changed = _stored_relation_payload(
+        project_id, event_seq=1, reason="changed relation content"
+    )
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER evidence_events_update_guard")
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = 1",
+            (json.dumps(changed, separators=(",", ":"), sort_keys=True), project_id),
+        )
+    detail = client.get(f"/projects/{project_id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["evidence"]["relations"][0]["reason"] == "changed relation content"
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    before = _fresh_apply_state(project_id, execution_id)
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        {"no_op": {"kind": "terminal_limitation", "code": "stale", "description": "stale"}},
+        "changed-relation-apply",
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"] == {
+        "code": "INVALID_EVIDENCE_HISTORY",
+        "message": "Stored relation evidence differs within the frozen Decision basis",
+    }
+    assert "changed relation content" not in rejected.text
+    assert _fresh_apply_state(project_id, execution_id) == before
+    assert _snapshot(client, project_id, claim).content == frozen
+
+
+def test_unchanged_relations_allow_later_knowledge_and_apply_replay_ignores_live_change(
+    client,
+) -> None:
+    project_id = _create_project(client, title="relation apply positive controls")
+    now = utcnow()
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES ('replacement', ?, 'replacement', 'observation', ?)",
+            (project_id, now),
+        )
+    command_evidence(
+        project_id=project_id,
+        command=SupersedesCommand(
+            command="supersedes",
+            expected_project_epoch=0,
+            reason="stable relation content",
+            replaced_fact_id="origin",
+            replacement_fact_id="replacement",
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key="stable-relation",
+    )
+    claim = _claim(client, project_id, "relation-positive-claim")
+    assert claim.status_code == 200
+    later_hint = client.post(
+        f"/projects/{project_id}/hints",
+        headers={"Idempotency-Key": "relation-positive-later-hint"},
+        json={"content": "later non-planning knowledge", "creator": "operator"},
+    )
+    assert later_hint.status_code == 201, later_hint.text
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "knowledge_only",
+            "description": "later knowledge does not alter relations",
+        }
+    }
+    applied = _apply(client, project_id, claim, body, "relation-positive-apply")
+    assert applied.status_code == 200, applied.text
+
+    changed = _stored_relation_payload(
+        project_id, event_seq=1, reason="changed after committed apply"
+    )
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER evidence_events_update_guard")
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = 1",
+            (json.dumps(changed, separators=(",", ":"), sort_keys=True), project_id),
+        )
+    replay = _apply(client, project_id, claim, body, "relation-positive-apply")
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == applied.json()
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+
+def test_relation_outside_project_history_cannot_bypass_claimed_decision_fence(
+    client,
+) -> None:
+    project_id = _create_project(client, title="relation origin fence")
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES ('replacement', ?, 'replacement', 'observation', ?)",
+            (project_id, utcnow()),
+        )
+    claim = _claim(client, project_id, "relation-origin-claim")
+    assert claim.status_code == 200
+    result, _, replayed = command_evidence(
+        project_id=project_id,
+        command=SupersedesCommand(
+            command="supersedes",
+            expected_project_epoch=0,
+            reason="operator corrected the retained Fact",
+            replaced_fact_id="origin",
+            replacement_fact_id="replacement",
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key="relation-origin-outside-history",
+    )
+    assert result.event_seq == 2
+    assert replayed is False
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET planning_revision = 0 WHERE id = ?",
+            (project_id,),
+        )
+
+    detail = client.get(f"/projects/{project_id}")
+    assert detail.status_code == 409
+    assert detail.json()["detail"]["code"] == "INVALID_EVIDENCE_HISTORY"
+    stale = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "invalid_relation_history",
+                "description": "must not apply across impossible relation history",
+            }
+        },
+        key="relation-origin-stale-apply",
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "INVALID_EVIDENCE_HISTORY"
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()
+    assert tuple(project) == (1, 0, 2)
+    assert execution["status"] == "claimed"
+
+
 def test_snapshot_is_immutable_and_claim_replay_survives_graph_and_terminal_changes(client) -> None:
     project_id = _create_project(client, title="immutable")
     claim = _claim(client, project_id, "stable-claim")
@@ -542,6 +946,211 @@ def test_release_replay_terminalizes_and_records_event_once(client) -> None:
     assert project["decide_worker"] is None
     assert event_count == 1
     assert first.headers["X-Rabbit-Event-Seq"] == claim.headers["X-Rabbit-Event-Seq"]
+
+
+def test_release_records_maintenance_event_above_i_json_boundary(client) -> None:
+    maximum = 2**53 - 1
+    project_id = _create_project(client, title="release maintenance boundary")
+    claim = _claim(client, project_id, "release-boundary-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?",
+            (maximum, project_id),
+        )
+
+    path = f"/projects/{project_id}/decisions/{execution_id}/release"
+    headers = _identity_headers(claim, key="release-boundary-key")
+    released = client.post(path, headers=headers, json={"worker": "planner"})
+    replay = client.post(path, headers=headers, json={"worker": "planner"})
+
+    assert released.status_code == replay.status_code == 200, released.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == released.content
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT event_seq, decide_worker FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        event = conn.execute(
+            "SELECT event_seq FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'decision.released'",
+            (project_id, execution_id),
+        ).fetchone()
+    assert tuple(project) == (maximum + 1, None)
+    assert event["event_seq"] == maximum + 1
+
+
+def test_release_at_sqlite_event_limit_is_controlled_and_rolls_back(client) -> None:
+    project_id = _create_project(client, title="release SQLite boundary")
+    claim = _claim(client, project_id, "release-sqlite-boundary-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?",
+            (2**63 - 1, project_id),
+        )
+
+    released = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/release",
+        headers=_identity_headers(claim, key="release-sqlite-boundary-key"),
+        json={"worker": "planner"},
+    )
+
+    assert released.status_code == 409, released.text
+    assert released.json()["detail"] == "Project event sequence storage is exhausted"
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT event_seq, decide_worker FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?", (execution_id,)
+        ).fetchone()
+    assert tuple(project) == (2**63 - 1, "planner")
+    assert execution["status"] == "claimed"
+
+
+def test_explicit_expiry_records_maintenance_event_above_i_json_boundary(client) -> None:
+    maximum = 2**53 - 1
+    project_id = _create_project(client, title="explicit expiry maintenance boundary")
+    claim = _claim(client, project_id, "explicit-expiry-boundary-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?", (maximum, project_id)
+        )
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+            "WHERE execution_id = ?",
+            (execution_id,),
+        )
+        assert expire_decision_executions(conn, project_id) == 1
+
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT event_seq, decide_worker FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?", (execution_id,)
+        ).fetchone()
+    assert tuple(project) == (maximum + 1, None)
+    assert execution["status"] == "expired"
+
+
+def test_project_get_expiry_succeeds_above_i_json_boundary(client) -> None:
+    maximum = 2**53 - 1
+    project_id = _create_project(client, title="GET expiry maintenance boundary")
+    claim = _claim(client, project_id, "get-expiry-boundary-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?", (maximum, project_id)
+        )
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+            "WHERE execution_id = ?",
+            (execution_id,),
+        )
+
+    detail = client.get(f"/projects/{project_id}")
+
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["project"]["decide"] is None
+    with db.get_conn() as conn:
+        event_seq = conn.execute(
+            "SELECT event_seq FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()[0]
+        status = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?", (execution_id,)
+        ).fetchone()[0]
+    assert event_seq == maximum + 1
+    assert status == "expired"
+
+
+def _claim_with_relation_history(client, relation_origin: str, suffix: str):
+    project_id = _create_project(
+        client, title=f"{relation_origin} relation maintenance boundary {suffix}"
+    )
+    _install_candidate_fact(project_id)
+    if relation_origin == "operator":
+        _record_authoritative_candidate(project_id)
+    else:
+        model_claim = _claim(client, project_id, f"{suffix}-model-history-claim")
+        applied = _apply(
+            client,
+            project_id,
+            model_claim,
+            _candidate_apply_body(model_claim),
+            f"{suffix}-model-history-apply",
+        )
+        assert applied.status_code == 200, applied.text
+        assert applied.json()["conflict_candidate_results"][0]["status"] == "recorded"
+    claim = _claim(client, project_id, f"{suffix}-{relation_origin}-boundary-claim")
+    assert claim.status_code == 200, claim.text
+    return project_id, claim
+
+
+@pytest.mark.parametrize("relation_origin", ["operator", "model"])
+@pytest.mark.parametrize("maintenance", ["release", "expiry"])
+def test_relation_projection_survives_maintenance_event_above_i_json_boundary(
+    client, relation_origin: str, maintenance: str,
+) -> None:
+    maximum = 2**53 - 1
+    project_id, claim = _claim_with_relation_history(
+        client, relation_origin, maintenance
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?", (maximum, project_id)
+        )
+        if maintenance == "expiry":
+            conn.execute(
+                "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+                "WHERE execution_id = ?",
+                (execution_id,),
+            )
+
+    if maintenance == "release":
+        response = client.post(
+            f"/projects/{project_id}/decisions/{execution_id}/release",
+            headers=_identity_headers(claim, key=f"{relation_origin}-boundary-release"),
+            json={"worker": "planner"},
+        )
+        assert response.status_code == 200, response.text
+
+    detail = client.get(f"/projects/{project_id}")
+
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["project"]["decide"] is None
+    assert detail.json()["evidence"]["relations"]
+    with db.get_conn() as conn:
+        project_event_seq = conn.execute(
+            "SELECT event_seq FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()[0]
+        execution_status = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?", (execution_id,)
+        ).fetchone()[0]
+    assert project_event_seq == maximum + 1
+    assert execution_status == ("cancelled" if maintenance == "release" else "expired")
+
+
+@pytest.mark.parametrize("relation_origin", ["operator", "model"])
+def test_relation_projection_accepts_sqlite_max_internal_event_ceiling(
+    client, relation_origin: str,
+) -> None:
+    project_id, _claim_response = _claim_with_relation_history(
+        client, relation_origin, "sqlite-max"
+    )
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?",
+            (2**63 - 1, project_id),
+        )
+
+    detail = client.get(f"/projects/{project_id}")
+
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["evidence"]["relations"]
 
 
 def test_expiry_fences_execution_without_clearing_successor_display(client) -> None:
@@ -963,7 +1572,16 @@ def test_completion_terminalizes_decision_and_allows_immediate_reclaim_after_reo
         headers=_identity_headers(old_claim, key="old-release"),
         json={"worker": "planner"},
     )
+    old_apply = _apply(
+        client,
+        project_id,
+        old_claim,
+        {"no_op": {"kind": "terminal_limitation", "code": "late", "description": "late"}},
+        "old-apply-after-reopen",
+    )
     assert old_heartbeat.status_code == old_release.status_code == 409
+    assert old_apply.status_code == 409
+    assert old_apply.json()["detail"]["code"] == "STALE_DECISION_FENCE"
     assert _claim(client, project_id, "old-claim").status_code == 200
     assert _snapshot(client, project_id, old_claim).content == old_snapshot
     with db.get_conn() as conn:
@@ -977,6 +1595,53 @@ def test_completion_terminalizes_decision_and_allows_immediate_reclaim_after_reo
         ).fetchone()[0]
     assert tuple(execution) == ("cancelled", "project_completed")
     assert events == 1
+
+
+def test_released_decision_followed_by_compatibility_claim_is_stale_not_corrupt(client) -> None:
+    project_id = _create_project(client, title="released then compatibility")
+    claim = _claim(client, project_id, "released-compat-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    released = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/release",
+        headers=_identity_headers(claim, key="released-compat-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+    compatibility = client.post(
+        f"/projects/{project_id}/decide/claim",
+        json={"worker": "legacy-planner", "trigger": "compatibility"},
+    )
+    assert compatibility.status_code == 200, compatibility.text
+
+    stale = _apply(
+        client, project_id, claim,
+        {"no_op": {"kind": "terminal_limitation", "code": "late", "description": "late Apply"}},
+        "released-compat-apply",
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"]["code"] == "STALE_DECISION_FENCE"
+
+
+def test_shortened_heartbeat_lease_is_valid_when_exactly_committed(client) -> None:
+    project_id = _create_project(client, title="shortened heartbeat lease")
+    claim = _claim(client, project_id, "shortened-heartbeat-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute("UPDATE settings SET decide_timeout = 5 WHERE rowid = 1")
+    heartbeat = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/heartbeat",
+        headers=_identity_headers(claim, key="shortened-heartbeat"),
+        json={"worker": "planner"},
+    )
+    assert heartbeat.status_code == 200, heartbeat.text
+    assert heartbeat.headers["X-Rabbit-Lease-Expires-At"] < claim.headers["X-Rabbit-Lease-Expires-At"]
+
+    applied = _apply(
+        client, project_id, heartbeat,
+        {"no_op": {"kind": "terminal_limitation", "code": "bounded", "description": "valid shortened lease"}},
+        "shortened-heartbeat-apply",
+    )
+    assert applied.status_code == 200, applied.text
 
 
 def test_real_stop_stale_release_and_successor_claim_preserve_successor(client) -> None:
@@ -1145,10 +1810,11 @@ def test_apply_failure_after_counter_and_writes_rolls_back_everything(client, mo
         "_record_decision_event" if failure_point == "event" else "record_receipt",
         fail,
     )
-    with pytest.raises(RuntimeError, match=f"injected apply {failure_point} failure"):
-        _apply(client, project_id, claim, {
-            "steps": [{"client_key": "rolled-back", "from": ["origin"], "description": "rollback", "priority": 0}]
-        })
+    blocked = _apply(client, project_id, claim, {
+        "steps": [{"client_key": "rolled-back", "from": ["origin"], "description": "rollback", "priority": 0}]
+    })
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
 
     with db.get_conn() as conn:
         after_project = tuple(conn.execute(
@@ -1168,7 +1834,7 @@ def test_apply_failure_after_counter_and_writes_rolls_back_everything(client, mo
 
 
 @pytest.mark.parametrize("advance", ["knowledge", "event"])
-def test_apply_accepts_knowledge_or_event_advance_and_acknowledges_only_input(client, advance) -> None:
+def test_apply_requires_an_event_slot_for_knowledge_advance(client, advance) -> None:
     project_id = _create_project(client, title=f"advance-{advance}")
     step = client.post(
         f"/projects/{project_id}/steps",
@@ -1191,17 +1857,27 @@ def test_apply_accepts_knowledge_or_event_advance_and_acknowledges_only_input(cl
                 "INSERT INTO events (project_id, event_seq, type, actor_id, created_at, payload_json) VALUES (?, ?, 'step.finished', 'test', ?, '{}')",
                 (project_id, current_e, utcnow()),
             )
+    before = _fresh_apply_state(project_id, claim.headers["X-Rabbit-Execution-Id"])
     response = _apply(client, project_id, claim, {"step_updates": [{"id": step["id"], "priority": 1}]})
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["acknowledged_knowledge_revision"] == input_k
-    assert body["acknowledged_decision_event_seq"] == input_e
     if advance == "knowledge":
-        assert body["knowledge_revision"] == input_k + 1
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+        assert _fresh_apply_state(
+            project_id, claim.headers["X-Rabbit-Execution-Id"]
+        ) == before
+        with db.get_conn() as conn:
+            assert conn.execute(
+                "SELECT priority FROM steps WHERE project_id = ? AND id = ?",
+                (project_id, step["id"]),
+            ).fetchone()[0] == 0
     else:
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["acknowledged_knowledge_revision"] == input_k
+        assert body["acknowledged_decision_event_seq"] == input_e
         summary = client.get("/projects").json()[0]
         assert summary["decision_event_pending"] is True
-    assert client.get("/projects").json()[0]["event_seq"] == body["event_seq"]
+        assert summary["event_seq"] == body["event_seq"]
 
 
 def test_apply_rejects_later_snapshot_refs_and_stale_planning_or_epoch_without_partial_write(client) -> None:
@@ -1766,6 +2442,10 @@ def test_completion_is_snapshot_bound_exclusive_and_records_continue_required(cl
     assert goal == "active"
 
     final_project = _create_project(client, title="final-completion")
+    retained = client.post(
+        f"/projects/{final_project}/steps",
+        json={"from": ["origin"], "description": "inert after completion", "priority": 0, "creator": "operator"},
+    ).json()
     final_claim = _claim(client, final_project)
     final = _apply(client, final_project, final_claim, {
         "completion": {"goal_id": "g001", "from": ["origin"], "description": "all done"}
@@ -1773,6 +2453,8 @@ def test_completion_is_snapshot_bound_exclusive_and_records_continue_required(cl
     assert final.status_code == 200, final.text
     assert final.json()["project"]["status"] == "completed"
     assert final.json()["project"]["project_epoch"] == 1
+    retained_after = client.get(f"/projects/{final_project}").json()["steps"]
+    assert next(step for step in retained_after if step["id"] == retained["id"]) == retained
 
 
 def test_apply_changed_body_and_corrupt_receipt_or_event_are_rejected(client) -> None:
@@ -1843,6 +2525,7 @@ def test_apply_enforces_total_operation_and_canonical_body_bounds(client) -> Non
         ]
     }, "too-large")
     assert oversized.status_code == 413
+    assert oversized.json()["detail"]["code"] == "PLAN_DELTA_TOO_LARGE"
     with db.get_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM steps WHERE project_id = ?", (project_id,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM receipts WHERE project_id = ? AND path LIKE '%/apply'", (project_id,)).fetchone()[0] == 0
@@ -2047,7 +2730,173 @@ def test_apply_frontier_uses_live_execute_quarantine_state(client) -> None:
     assert accepted.status_code == 200, accepted.text
 
 
-def test_completion_ignores_quarantined_step_and_requests_continuation(client) -> None:
+def test_fresh_decision_can_replace_step_quarantined_before_snapshot(client) -> None:
+    project_id = _create_project(client, title="replace pre-snapshot quarantine")
+    lost = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "lost work", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, lost["id"], "pre-freeze-execute")
+    released = _release_execute(
+        client, project_id, lost["id"], execute, "pre-freeze-release"
+    )
+    assert released.status_code == 200, released.text
+
+    decision = _claim(client, project_id, "post-quarantine-decision")
+    applied = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement work",
+            "priority": 0,
+        }]},
+        "post-quarantine-replacement",
+    )
+
+    assert applied.status_code == 200, applied.text
+    assert set(applied.json()["created_steps"]) == {"replacement"}
+
+
+def test_apply_work_remains_rejects_deleted_sole_frozen_frontier(client) -> None:
+    project_id = _create_project(client, title="deleted sole frozen frontier")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "sole work", "priority": 0, "creator": "operator"},
+    ).json()
+    decision = _claim(client, project_id, "deleted-frontier-decision")
+    execution_id = decision.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute("DELETE FROM steps WHERE project_id = ? AND id = ?", (project_id, step["id"]))
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client, project_id, decision,
+        {"no_op": {"kind": "work_remains"}},
+        "deleted-frontier-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_apply_rejects_missing_frozen_new_step_goal_without_dangling_reference(client) -> None:
+    project_id = _create_project(client, title="missing frozen new-step goal")
+    root = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    child = client.post(
+        f"/projects/{project_id}/goals",
+        json={"description": "target", "parent_goal_id": root, "priority": 0, "creator": "operator"},
+    ).json()
+    decision = _claim(client, project_id, "missing-frozen-goal-decision")
+    execution_id = decision.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute("DELETE FROM goals WHERE project_id = ? AND id = ?", (project_id, child["id"]))
+    before = _fresh_apply_state(project_id, execution_id)
+    rejected = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "must-not-dangle",
+            "from": ["origin"],
+            "description": "must not reference a missing Goal",
+            "goal_id": child["id"],
+            "priority": 0,
+        }]},
+        "missing-frozen-goal-apply",
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM steps WHERE project_id = ? AND goal_id = ?",
+            (project_id, child["id"]),
+        ).fetchone() is None
+
+
+@pytest.mark.parametrize(
+    "step_update",
+    [{"priority": 9}, {"action": "abandon"}],
+)
+def test_apply_step_update_is_stale_after_legitimate_execute_claim(
+    client, step_update: dict[str, object],
+) -> None:
+    project_id = _create_project(client, title=f"execute overlap {step_update}")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "overlap", "priority": 0, "creator": "operator"},
+    ).json()
+    client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "backup frontier", "priority": 0, "creator": "operator"},
+    )
+    decision = _claim(client, project_id, f"overlap-{next(iter(step_update))}-decision")
+    _claim_execute(client, project_id, step["id"], f"overlap-{next(iter(step_update))}-execute")
+    before = _fresh_apply_state(project_id, decision.headers["X-Rabbit-Execution-Id"])
+    rejected = _apply(
+        client,
+        project_id,
+        decision,
+        {"step_updates": [{"id": step["id"]} | step_update]},
+        f"overlap-{next(iter(step_update))}-apply",
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "STALE_DECISION_FENCE"
+    assert _fresh_apply_state(project_id, decision.headers["X-Rabbit-Execution-Id"]) == before
+
+
+@pytest.mark.parametrize("corruption", ["worker_only", "pointer_only", "claim_event"])
+def test_apply_step_update_blocks_partial_execute_overlap(
+    client, corruption: str,
+) -> None:
+    project_id = _create_project(client, title=f"partial execute overlap {corruption}")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "overlap", "priority": 0, "creator": "operator"},
+    ).json()
+    client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "backup", "priority": 0, "creator": "operator"},
+    )
+    decision = _claim(client, project_id, f"partial-{corruption}-decision")
+    if corruption == "claim_event":
+        execute = _claim_execute(client, project_id, step["id"], f"partial-{corruption}-execute")
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE execution_id = ? "
+                "AND type = 'execution.claimed'",
+                (json.dumps({"step_id": step["id"], "worker": "other"}), execute.headers["X-Rabbit-Execution-Id"]),
+            )
+    else:
+        with db.get_conn() as conn:
+            if corruption == "worker_only":
+                conn.execute(
+                    "UPDATE steps SET worker = 'executor' WHERE project_id = ? AND id = ?",
+                    (project_id, step["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE steps SET worker = 'executor', active_execution_id = 'missing', "
+                    "generation = generation + 1 WHERE project_id = ? AND id = ?",
+                    (project_id, step["id"]),
+                )
+    execution_id = decision.headers["X-Rabbit-Execution-Id"]
+    before = _fresh_apply_state(project_id, execution_id)
+    rejected = _apply(
+        client, project_id, decision,
+        {"step_updates": [{"id": step["id"], "priority": 7}]},
+        f"partial-{corruption}-apply",
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_completion_treats_post_freeze_execute_release_as_inert_quarantine(client) -> None:
     project_id = _create_project(client, title="quarantined completion frontier")
     root = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
     client.post(
@@ -2060,6 +2909,13 @@ def test_completion_ignores_quarantined_step_and_requests_continuation(client) -
     ).json()
     decision = _claim(client, project_id, "completion-quarantine-decision")
     execute = _claim_execute(client, project_id, step["id"], "completion-quarantine-execute")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'execution.claimed'",
+            (json.dumps({"step_id": step["id"], "worker": "executor"}, separators=(",", ":")),
+             project_id, execute.headers["X-Rabbit-Execution-Id"]),
+        )
     assert _release_execute(
         client, project_id, step["id"], execute, "completion-quarantine-release"
     ).status_code == 200
@@ -2071,15 +2927,7 @@ def test_completion_ignores_quarantined_step_and_requests_continuation(client) -
         "completion-quarantine-apply",
     )
     assert completed.status_code == 200, completed.text
-    with db.get_conn() as conn:
-        event_types = [
-            row["type"]
-            for row in conn.execute(
-                "SELECT type FROM events WHERE execution_id = ? ORDER BY event_seq",
-                (decision.headers["X-Rabbit-Execution-Id"],),
-            ).fetchall()
-        ]
-    assert event_types[-2:] == ["decision.applied", "decision.continue_required"]
+    assert completed.json()["outcome"] == "planned"
 
 
 @pytest.mark.parametrize(
@@ -2196,8 +3044,9 @@ def test_plan_priority_uses_ijson_integer_range(client, priority, expected_statu
     assert response.status_code == expected_status, response.text
 
 
-def test_max_operations_with_escaped_client_keys_keep_event_under_budget(client) -> None:
-    project_id = _create_project(client, title="escaped event budget")
+def test_max_operations_with_escaped_client_keys_keep_event_and_receipt_replayable(client) -> None:
+    near_snapshot_title = "x" * (8 * 1024 * 1024 - 64 * 1024)
+    project_id = _create_project(client, title=near_snapshot_title)
     root = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
     claim = _claim(client, project_id)
 
@@ -2229,17 +3078,472 @@ def test_max_operations_with_escaped_client_keys_keep_event_under_budget(client)
     response = _apply(client, project_id, claim, body, "escaped-event-budget")
     assert response.status_code == 200, response.text
     assert len(response.json()["created_steps"]) == len(response.json()["created_goals"]) == 32
+    replay = _apply(client, project_id, claim, body, "escaped-event-budget")
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == response.content
     with db.get_conn() as conn:
         event = conn.execute(
             "SELECT payload_json FROM events WHERE execution_id = ? AND type = 'decision.applied'",
             (claim.headers["X-Rabbit-Execution-Id"],),
         ).fetchone()
+        receipt_sizes = conn.execute(
+            "SELECT length(CAST(response_body_json AS BLOB)), "
+            "length(CAST(response_meta_json AS BLOB)) FROM receipts "
+            "WHERE project_id = ? AND submission_key = 'escaped-event-budget'",
+            (project_id,),
+        ).fetchone()
+    assert max(receipt_sizes) > 8 * 1024 * 1024
+    assert max(receipt_sizes) <= commands._MAX_RECEIPT_JSON_BYTES
     payload = json.loads(event["payload_json"])
     assert len(event["payload_json"].encode("utf-8")) <= 16 * 1024
     assert payload["created_steps"]["total_count"] == 32
     assert payload["created_goals"]["total_count"] == 32
     assert all("client_key" not in sample for sample in payload["created_steps"]["sample"])
     assert "\\u0001" not in event["payload_json"]
+
+
+def _replace_archived_snapshot_at_size(
+    project_id: str, execution_id: str, target_bytes: int
+) -> str:
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT input_snapshot_json FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        snapshot = json.loads(row["input_snapshot_json"])
+        snapshot["project"]["title"] = ""
+        base = automation.canonical_json_bytes(snapshot)
+        assert len(base) <= target_bytes
+        snapshot["project"]["title"] = "x" * (target_bytes - len(base))
+        content = automation.canonical_json_bytes(snapshot)
+        assert len(content) == target_bytes
+        digest = hashlib.sha256(content).hexdigest()
+        conn.execute(
+            "UPDATE executions SET input_snapshot_json = ?, input_snapshot_sha256 = ? "
+            "WHERE execution_id = ?",
+            (content.decode("utf-8"), digest, execution_id),
+        )
+    return digest
+
+
+def _fresh_apply_state(project_id: str, execution_id: str) -> tuple:
+    with db.get_conn() as conn:
+        project = tuple(conn.execute(
+            "SELECT project_epoch, knowledge_revision, planning_revision, event_seq, "
+            "decide_generation, decide_worker FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone())
+        execution = tuple(conn.execute(
+            "SELECT status, outcome, reason, finished_at FROM executions "
+            "WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone())
+        counts = tuple(conn.execute(
+            "SELECT (SELECT count(*) FROM steps WHERE project_id = ?), "
+            "(SELECT count(*) FROM events WHERE project_id = ?), "
+            "(SELECT count(*) FROM receipts WHERE project_id = ?)",
+            (project_id, project_id, project_id),
+        ).fetchone())
+    return project, execution, counts
+
+
+@pytest.mark.parametrize("corruption", ["invalid_utf8", "oversized", "type_confused"])
+def test_fresh_apply_rejects_invalid_execution_metadata_without_effects(
+    client, corruption: str,
+) -> None:
+    project_id = _create_project(client, title=f"fresh execution metadata {corruption}")
+    claim = _claim(client, project_id, f"fresh-execution-{corruption}-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        if corruption == "invalid_utf8":
+            sql = "UPDATE executions SET worker = CAST(X'80' AS TEXT) WHERE execution_id = ?"
+        elif corruption == "oversized":
+            sql = (
+                "UPDATE executions SET worker = printf('%.*c', 16385, 'x') "
+                "WHERE execution_id = ?"
+            )
+        else:
+            conn.execute("PRAGMA ignore_check_constraints = ON")
+            sql = (
+                "UPDATE executions SET generation = CAST(generation AS BLOB) "
+                "WHERE execution_id = ?"
+            )
+        conn.execute(sql, (execution_id,))
+    before = _fresh_apply_state(project_id, execution_id)
+
+    response = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "invalid execution metadata",
+            }
+        },
+        f"fresh-execution-{corruption}-apply",
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "UNRESOLVED_DECISION_AUTHORITY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize(
+    "lease_expires_at",
+    ["é", "Z", "2026-02-30T00:00:00Z"],
+)
+def test_fresh_apply_rejects_noncanonical_execution_lease_before_staging(
+    client, lease_expires_at: str,
+) -> None:
+    project_id = _create_project(client, title=f"fresh malformed lease {lease_expires_at}")
+    claim = _claim(client, project_id, "fresh-malformed-lease-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = ? WHERE execution_id = ?",
+            (lease_expires_at, execution_id),
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    response = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "malformed lease cannot reach staging",
+            }
+        },
+        "fresh-malformed-lease-apply",
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "UNRESOLVED_DECISION_AUTHORITY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_apply_uses_active_fence_for_valid_expired_execution_lease(
+    client, monkeypatch,
+) -> None:
+    project_id = _create_project(client, title="fresh canonical expired lease")
+    claim = _claim(client, project_id, "fresh-expired-lease-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        issued_lease = conn.execute(
+            "SELECT lease_expires_at FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()["lease_expires_at"]
+    before = _fresh_apply_state(project_id, execution_id)
+    future = automation._parse_timestamp(issued_lease, "test")
+    monkeypatch.setattr(
+        automation,
+        "utcnow",
+        lambda: future.replace(year=future.year + 1).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+
+    response = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "expired lease reaches the active fence",
+            }
+        },
+        "fresh-expired-lease-apply",
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "STALE_DECISION_FENCE"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("corruption", ["oversized_canonical", "invalid_utf8"])
+def test_fresh_apply_rejects_invalid_archived_snapshot_without_effects(
+    client, corruption: str,
+) -> None:
+    project_id = _create_project(client, title=f"fresh archived {corruption}")
+    claim = _claim(client, project_id, f"fresh-archived-{corruption}-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    if corruption == "oversized_canonical":
+        digest = _replace_archived_snapshot_at_size(
+            project_id, execution_id, 8 * 1024 * 1024 + 1
+        )
+    else:
+        content = b"\x80"
+        digest = hashlib.sha256(content).hexdigest()
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE executions SET input_snapshot_json = CAST(X'80' AS TEXT), "
+                "input_snapshot_sha256 = ? WHERE execution_id = ?",
+                (digest, execution_id),
+            )
+    before = _fresh_apply_state(project_id, execution_id)
+    body = {
+        "basis": _basis(claim) | {"snapshot_sha256": digest},
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "invalid archived snapshot",
+        },
+    }
+    response = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/apply",
+        headers=_identity_headers(claim, key=f"fresh-archived-{corruption}-apply"),
+        json=body,
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "UNRESOLVED_DECISION_AUTHORITY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_apply_verifies_stored_snapshot_digest_before_submitted_basis(client) -> None:
+    project_id = _create_project(client, title="corrupt stored snapshot digest precedence")
+    claim = _claim(client, project_id, "corrupt-stored-digest-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET input_snapshot_sha256 = ? WHERE execution_id = ?",
+            ("f" * 64, execution_id),
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    response = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "digest_corrupt",
+                "description": "unchanged caller checkpoint",
+            }
+        },
+        "corrupt-stored-digest-apply",
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "UNRESOLVED_DECISION_AUTHORITY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("knowledge_revision", 0.5),
+        ("planning_revision", 0.5),
+        ("knowledge_revision", 2**53),
+        ("planning_revision", 2**53),
+        ("decide_generation", 2**53),
+        ("event_seq", 2**53),
+    ],
+)
+def test_claim_rejects_non_wire_typed_complete_project_fence(
+    client, field: str, value: int | float,
+) -> None:
+    project_id = _create_project(client, title=f"claim fence {field} {value}")
+    with db.get_conn() as conn:
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        conn.execute(f"UPDATE projects SET {field} = ? WHERE id = ?", (value, project_id))
+        before = tuple(conn.execute(
+            "SELECT (SELECT count(*) FROM executions WHERE project_id = ?), "
+            "(SELECT count(*) FROM events WHERE project_id = ?), "
+            "(SELECT count(*) FROM receipts WHERE project_id = ?)",
+            (project_id, project_id, project_id),
+        ).fetchone())
+    response = _claim(client, project_id, f"claim-fence-{field}-{value}")
+    assert response.status_code == 409, response.text
+    with db.get_conn() as conn:
+        after = tuple(conn.execute(
+            "SELECT (SELECT count(*) FROM executions WHERE project_id = ?), "
+            "(SELECT count(*) FROM events WHERE project_id = ?), "
+            "(SELECT count(*) FROM receipts WHERE project_id = ?)",
+            (project_id, project_id, project_id),
+        ).fetchone())
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_code"),
+    [
+        ("execution_generation", "UNRESOLVED_DECISION_AUTHORITY"),
+        ("execution_epoch", "UNRESOLVED_DECISION_AUTHORITY"),
+        ("execution_owner", "UNRESOLVED_DECISION_AUTHORITY"),
+        ("execution_project", "UNRESOLVED_DECISION_AUTHORITY"),
+        ("claim_event_type_confusion", "UNRESOLVED_DECISION_AUTHORITY"),
+        ("claim_receipt_status", "UNRESOLVED_DECISION_AUTHORITY"),
+        ("claim_receipt_scope", "UNRESOLVED_DECISION_AUTHORITY"),
+        ("claim_receipt_body", "UNRESOLVED_DECISION_AUTHORITY"),
+        ("project_partial_display", "INVALID_PROJECT_HISTORY"),
+        ("project_stopped_only", "INVALID_PROJECT_HISTORY"),
+        ("project_legacy_only", "INVALID_PROJECT_HISTORY"),
+        ("execution_lease_rollback", "INVALID_PROJECT_HISTORY"),
+        ("project_generation_rollback", "INVALID_PROJECT_HISTORY"),
+        ("caller_generation", "STALE_DECISION_FENCE"),
+    ],
+)
+def test_apply_authority_corruption_matrix(
+    client, scenario: str, expected_code: str,
+) -> None:
+    project_id = _create_project(client, title=f"authority matrix {scenario}")
+    other_project_id = (
+        _create_project(client, title="authority matrix alternate project")
+        if scenario == "execution_project" else None
+    )
+    claim_key = f"authority-{scenario}-claim"
+    claim = _claim(client, project_id, claim_key)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    headers = _identity_headers(claim, key=f"authority-{scenario}-apply")
+    with db.get_conn() as conn:
+        if scenario == "execution_generation":
+            conn.execute("UPDATE executions SET generation = generation + 1 WHERE execution_id = ?", (execution_id,))
+        elif scenario == "execution_epoch":
+            conn.execute("UPDATE executions SET project_epoch = project_epoch + 1 WHERE execution_id = ?", (execution_id,))
+        elif scenario == "execution_owner":
+            conn.execute("UPDATE executions SET owner_actor = 'dispatcher:other' WHERE execution_id = ?", (execution_id,))
+        elif scenario == "execution_project":
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("UPDATE executions SET project_id = ? WHERE execution_id = ?", (other_project_id, execution_id))
+        elif scenario == "claim_event_type_confusion":
+            row = conn.execute(
+                "SELECT payload_json FROM events WHERE execution_id = ? AND type = 'decision.claimed'",
+                (execution_id,),
+            ).fetchone()
+            payload = json.loads(row["payload_json"])
+            payload["input_planning_revision"] = False
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE execution_id = ? AND type = 'decision.claimed'",
+                (json.dumps(payload, separators=(",", ":")), execution_id),
+            )
+        elif scenario == "claim_receipt_status":
+            conn.execute("UPDATE receipts SET status_code = 201 WHERE submission_key = ?", (claim_key,))
+        elif scenario == "claim_receipt_scope":
+            conn.execute("UPDATE receipts SET scope_key = 'project:other' WHERE submission_key = ?", (claim_key,))
+        elif scenario == "claim_receipt_body":
+            row = conn.execute(
+                "SELECT response_body_json FROM receipts WHERE submission_key = ?", (claim_key,)
+            ).fetchone()
+            body = json.loads(row["response_body_json"])
+            body["title"] = "different but well typed"
+            conn.execute(
+                "UPDATE receipts SET response_body_json = ? WHERE submission_key = ?",
+                (json.dumps(body, separators=(",", ":")), claim_key),
+            )
+        elif scenario == "project_partial_display":
+            conn.execute("UPDATE projects SET decide_worker = NULL WHERE id = ?", (project_id,))
+        elif scenario == "project_stopped_only":
+            conn.execute("UPDATE projects SET status = 'stopped' WHERE id = ?", (project_id,))
+        elif scenario == "project_legacy_only":
+            conn.execute("UPDATE projects SET protocol_mode = 'legacy' WHERE id = ?", (project_id,))
+        elif scenario == "execution_lease_rollback":
+            conn.execute(
+                "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+                "WHERE execution_id = ?", (execution_id,),
+            )
+        elif scenario == "project_generation_rollback":
+            conn.execute("UPDATE projects SET decide_generation = decide_generation - 1 WHERE id = ?", (project_id,))
+        elif scenario == "caller_generation":
+            headers["X-Rabbit-Generation"] = str(int(headers["X-Rabbit-Generation"]) + 1)
+    before = _fresh_apply_state(project_id, execution_id)
+    response = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/apply",
+        headers=headers,
+        json={
+            "basis": _basis(claim),
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "authority matrix preserves the exact plan",
+            },
+        },
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == expected_code
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_exact_maximum_archived_snapshot_applies_and_replays(client) -> None:
+    project_id = _create_project(client, title="exact archived snapshot boundary")
+    claim = _claim(client, project_id, "exact-archived-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    digest = _replace_archived_snapshot_at_size(
+        project_id, execution_id, 8 * 1024 * 1024
+    )
+    body = {
+        "basis": _basis(claim) | {"snapshot_sha256": digest},
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "exact snapshot boundary",
+        },
+    }
+    path = f"/projects/{project_id}/decisions/{execution_id}/apply"
+    headers = _identity_headers(claim, key="exact-archived-apply")
+
+    first = client.post(path, headers=headers, json=body)
+    replay = client.post(path, headers=headers, json=body)
+
+    assert first.status_code == replay.status_code == 409
+    assert first.json()["detail"]["code"] == "UNRESOLVED_DECISION_AUTHORITY"
+    assert replay.content == first.content
+
+
+def test_apply_receipt_size_failure_rolls_back_all_staged_state(
+    client, monkeypatch,
+) -> None:
+    project_id = _create_project(client, title="controlled receipt overflow")
+    claim = _claim(client, project_id, "receipt-overflow-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+
+    def staged_state() -> tuple:
+        with db.get_conn() as conn:
+            project = tuple(conn.execute(
+                "SELECT planning_revision, event_seq, decide_worker FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone())
+            execution = tuple(conn.execute(
+                "SELECT status, outcome, reason, finished_at FROM executions "
+                "WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone())
+            counts = tuple(conn.execute(
+                "SELECT "
+                "(SELECT count(*) FROM steps WHERE project_id = ?), "
+                "(SELECT count(*) FROM goals WHERE project_id = ?), "
+                "(SELECT count(*) FROM events WHERE project_id = ?), "
+                "(SELECT count(*) FROM receipts WHERE project_id = ?)",
+                (project_id, project_id, project_id, project_id),
+            ).fetchone())
+        return project, execution, counts
+
+    before = staged_state()
+    monkeypatch.setattr(
+        automation, "APPLY_RECEIPT_JSON_CODEC", commands.ReceiptJsonCodec(1)
+    )
+    response = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "steps": [{
+                "client_key": "must-roll-back",
+                "from": ["origin"],
+                "description": "staged graph mutation",
+                "priority": 0,
+            }]
+        },
+        "receipt-overflow-apply",
+    )
+    assert response.status_code == 413, response.text
+    assert response.json()["detail"]["code"] == "APPLY_RECEIPT_TOO_LARGE"
+    assert staged_state() == before
 
 
 def test_plan_basis_and_result_revisions_use_ijson_integer_range() -> None:
@@ -2292,3 +3596,4173 @@ def test_plan_basis_and_result_revisions_use_ijson_integer_range() -> None:
         invalid = commit_value | {field: maximum + 1}
         with pytest.raises(ValidationError):
             PlanCommit.model_validate(invalid, strict=True)
+
+
+def _install_candidate_fact(project_id: str, fact_id: str = "candidate-peer") -> None:
+    with db.get_conn() as conn:
+        created_at = conn.execute(
+            "SELECT created_at FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()["created_at"]
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES (?, ?, 'independent frozen observation', 'observation', ?)",
+            (fact_id, project_id, created_at),
+        )
+
+
+def _candidate_apply_body(claim, *, fact_id: str = "candidate-peer") -> dict:
+    return {
+        "basis": _basis(claim),
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "frozen_conflict_requires_review",
+            "description": "No useful frontier exists beyond operator review",
+        },
+        "conflict_candidates": [{
+            "fact_ids": [fact_id, "origin"],
+            "evidence_ref": {"kind": "fact", "fact_id": "origin"},
+            "reason": "the two frozen observations disagree",
+        }],
+        "candidate_model": {"driver": "mock", "configured_model_id": None},
+    }
+
+
+@pytest.mark.parametrize(
+    "synthetic_key",
+    [
+        "sk-" + "A" * 48,
+        "sk-or-v1-" + "a1" * 32,
+        "openrouter/sk-or-v1-" + "a1" * 32,
+    ],
+)
+def test_apply_rejects_synthetic_credential_shaped_candidate_model_id(
+    client, synthetic_key: str,
+) -> None:
+    project_id = _create_project(client, title="credential-shaped candidate model")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "credential-shaped-model-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    body = _candidate_apply_body(claim)
+    body["candidate_model"] = {
+        "driver": "codex",
+        "configured_model_id": synthetic_key,
+    }
+    before = _fresh_apply_state(project_id, execution_id)
+
+    response = _apply(
+        client, project_id, claim, body, "credential-shaped-model-apply"
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": {"code": "INVALID_PLAN_DELTA", "message": "Invalid PlanDelta request"}
+    }
+    assert synthetic_key not in response.text
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def _record_authoritative_candidate(project_id: str, fact_id: str = "candidate-peer") -> None:
+    command_evidence(
+        project_id=project_id,
+        command=ConflictCandidateCommand(
+            command="conflict_candidate",
+            expected_project_epoch=0,
+            reason="authoritative candidate",
+            fact_ids=["origin", fact_id],
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key=f"authoritative-{fact_id}",
+    )
+
+
+def _record_condition_only_anchor(
+    _client: TestClient, project_id: str, key: str,
+) -> dict:
+    result, _, _ = command_evidence(
+        project_id=project_id,
+        command=BindConditionCommand(
+            command="bind",
+            expected_project_epoch=0,
+            reason="record the condition-only revision anchor",
+            fact_id="origin",
+            expected_assertion_event_seq=None,
+            new_scope_label="condition-only scope",
+            condition_ref=None,
+        ),
+        actor_id="user:test",
+        submission_key=key,
+    )
+    return result.model_dump(mode="json")
+
+
+@pytest.mark.parametrize("scenario", ["candidate_free", "redundant", "mixed"])
+@pytest.mark.parametrize("scalar_payload", ["null", "[]", '"scalar"'])
+def test_replay_rejects_scalar_terminal_payload_for_every_candidate_path(
+    client, scenario: str, scalar_payload: str,
+) -> None:
+    project_id = _create_project(client, title=f"scalar terminal {scenario} {scalar_payload}")
+    if scenario != "candidate_free":
+        _install_candidate_fact(project_id)
+        _record_authoritative_candidate(project_id)
+    if scenario == "mixed":
+        _install_candidate_fact(project_id, "candidate-new")
+    claim = _claim(client, project_id, f"scalar-{scenario}-claim")
+    if scenario == "candidate_free":
+        body = {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "candidate-free scalar replay",
+            }
+        }
+    else:
+        body = _candidate_apply_body(claim)
+        if scenario == "mixed":
+            body["conflict_candidates"].append({
+                "fact_ids": ["candidate-new", "origin"],
+                "evidence_ref": {"kind": "fact", "fact_id": "origin"},
+                "reason": "new frozen conflict",
+            })
+    key = f"scalar-{scenario}-apply"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER IF EXISTS evidence_events_update_guard")
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND execution_id = ? "
+            "AND type IN ('decision.applied', 'decision.incomplete')",
+            (scalar_payload, project_id, claim.headers["X-Rabbit-Execution-Id"]),
+        )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+@pytest.mark.parametrize("scalar_payload", ["null", "[]", '"scalar"'])
+def test_replay_rejects_scalar_continuation_payload(client, scalar_payload: str) -> None:
+    project_id = _create_project(client, title=f"scalar continuation {scalar_payload}")
+    root = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    created = client.post(
+        f"/projects/{project_id}/goals",
+        json={
+            "description": "still active",
+            "parent_goal_id": root,
+            "priority": 0,
+            "creator": "operator",
+        },
+    )
+    assert created.status_code == 201, created.text
+    claim = _claim(client, project_id, "scalar-continuation-claim")
+    body = {
+        "completion": {
+            "goal_id": root,
+            "from": ["origin"],
+            "description": "root complete",
+        }
+    }
+    key = "scalar-continuation-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'decision.continue_required'",
+            (scalar_payload, project_id, claim.headers["X-Rabbit-Execution-Id"]),
+        )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+@pytest.mark.parametrize("corruption", ["owner", "snapshot_digest"])
+def test_receipt_found_execution_corruption_is_invalid_apply_receipt(
+    client, corruption: str,
+) -> None:
+    project_id = _create_project(client, title=f"receipt execution {corruption}")
+    claim = _claim(client, project_id, f"receipt-execution-{corruption}-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "stored execution corruption",
+        }
+    }
+    key = f"receipt-execution-{corruption}-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    with db.get_conn() as conn:
+        if corruption == "owner":
+            conn.execute(
+                "UPDATE executions SET owner_actor = 'service:other' WHERE execution_id = ?",
+                (claim.headers["X-Rabbit-Execution-Id"],),
+            )
+        else:
+            conn.execute(
+                "UPDATE executions SET input_snapshot_sha256 = ? WHERE execution_id = ?",
+                ("0" * 64, claim.headers["X-Rabbit-Execution-Id"]),
+            )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+@pytest.mark.parametrize("changed_request", [False, True])
+def test_malformed_receipt_digest_is_invalid_before_idempotency_classification(
+    client, changed_request: bool,
+) -> None:
+    project_id = _create_project(client, title=f"malformed receipt digest {changed_request}")
+    claim = _claim(client, project_id, "malformed-digest-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "original",
+        }
+    }
+    key = "malformed-digest-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE receipts SET request_hash = upper(request_hash) "
+            "WHERE project_id = ? AND submission_key = ?",
+            (project_id, key),
+        )
+    replay_body = body
+    if changed_request:
+        replay_body = {
+            "no_op": body["no_op"] | {"description": "different request"}
+        }
+    replay = _apply(client, project_id, claim, replay_body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+@pytest.mark.parametrize(
+    ("location", "corruption"),
+    [
+        ("execution", "invalid_utf8"),
+        ("execution", "oversized"),
+        ("execution", "type_confused"),
+        ("snapshot", "invalid_utf8"),
+        ("snapshot", "oversized"),
+        ("snapshot", "type_confused"),
+        ("terminal", "invalid_utf8"),
+        ("terminal", "oversized"),
+        ("terminal", "type_confused"),
+        ("receipt", "invalid_utf8"),
+        ("receipt", "oversized"),
+        ("receipt", "type_confused"),
+    ],
+)
+def test_receipt_replay_rejects_bounded_typed_storage_corruption(
+    client, location: str, corruption: str,
+) -> None:
+    project_id = _create_project(client, title=f"{location} {corruption} replay storage")
+    claim = _claim(client, project_id, f"{location}-{corruption}-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "storage corruption",
+        }
+    }
+    key = f"{location}-{corruption}-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        if corruption == "type_confused":
+            conn.execute("PRAGMA ignore_check_constraints = ON")
+        if location == "execution":
+            if corruption == "invalid_utf8":
+                sql = "UPDATE executions SET worker = CAST(X'80' AS TEXT) WHERE execution_id = ?"
+            elif corruption == "oversized":
+                sql = "UPDATE executions SET worker = printf('%.*c', 16385, 'x') WHERE execution_id = ?"
+            else:
+                sql = "UPDATE executions SET generation = CAST(generation AS BLOB) WHERE execution_id = ?"
+            conn.execute(sql, (execution_id,))
+        elif location == "snapshot":
+            if corruption == "invalid_utf8":
+                sql = "UPDATE executions SET input_snapshot_json = CAST(X'80' AS TEXT) WHERE execution_id = ?"
+            elif corruption == "oversized":
+                sql = (
+                    "UPDATE executions SET input_snapshot_json = printf('%.*c', 8388609, 'x') "
+                    "WHERE execution_id = ?"
+                )
+            else:
+                sql = (
+                    "UPDATE executions SET input_snapshot_json = CAST(input_snapshot_json AS BLOB) "
+                    "WHERE execution_id = ?"
+                )
+            conn.execute(sql, (execution_id,))
+        elif location == "terminal":
+            if corruption == "invalid_utf8":
+                value = "CAST(X'80' AS TEXT)"
+            elif corruption == "oversized":
+                value = "printf('%.*c', 16385, 'x')"
+            else:
+                value = "CAST(payload_json AS BLOB)"
+            conn.execute(
+                f"UPDATE events SET payload_json = {value} WHERE execution_id = ? "
+                "AND type IN ('decision.applied', 'decision.incomplete')",
+                (execution_id,),
+            )
+        else:
+            if corruption == "invalid_utf8":
+                value = "CAST(X'80' AS TEXT)"
+            elif corruption == "oversized":
+                value = "printf('%.*c', 8388609, 'x')"
+            else:
+                value = "CAST(response_body_json AS BLOB)"
+            conn.execute(
+                f"UPDATE receipts SET response_body_json = {value} "
+                "WHERE project_id = ? AND submission_key = ?",
+                (project_id, key),
+            )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+@pytest.mark.parametrize(
+    ("storage", "revoked_sql"),
+    [
+        ("text", "'2026-01-01T00:00:00Z'"),
+        ("blob_alias", "CAST('2026-01-01T00:00:00Z' AS BLOB)"),
+        ("oversized_text", "CAST(zeroblob(21) AS TEXT)"),
+        ("integer_alias", "1"),
+    ],
+)
+def test_replay_rejects_non_null_revoked_execution_storage(
+    client, storage: str, revoked_sql: str,
+) -> None:
+    project_id = _create_project(client, title=f"revoked replay {storage}")
+    claim = _claim(client, project_id, f"revoked-replay-{storage}-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "replay must reject a revoked execution",
+        }
+    }
+    key = f"revoked-replay-{storage}-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            f"UPDATE executions SET revoked_at = {revoked_sql} WHERE execution_id = ?",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        )
+        if storage == "oversized_text":
+            stored = conn.execute(
+                f"SELECT {automation._APPLY_REPLAY_EXECUTION_COLUMNS} "
+                "FROM executions WHERE execution_id = ?",
+                (claim.headers["X-Rabbit-Execution-Id"],),
+            ).fetchone()
+            assert stored["revoked_at_type"] == "text"
+            assert stored["revoked_at_bytes"] == 0
+
+    replay = _apply(client, project_id, claim, body, key)
+
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+@pytest.mark.parametrize(
+    "lease_expires_at",
+    ["é", "Z", "2026-02-30T00:00:00Z"],
+)
+def test_replay_rejects_noncanonical_execution_lease(
+    client, lease_expires_at: str,
+) -> None:
+    project_id = _create_project(client, title=f"replay malformed lease {lease_expires_at}")
+    claim = _claim(client, project_id, "replay-malformed-lease-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "replay validates the archived lease",
+        }
+    }
+    key = "replay-malformed-lease-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = ? WHERE execution_id = ?",
+            (lease_expires_at, claim.headers["X-Rabbit-Execution-Id"]),
+        )
+
+    replay = _apply(client, project_id, claim, body, key)
+
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_archived_replay_accepts_exact_canonical_expired_lease(client) -> None:
+    project_id = _create_project(client, title="archived canonical expired lease")
+    claim = _claim(client, project_id, "archived-expired-lease-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "archived replay does not apply the active lease fence",
+        }
+    }
+    key = "archived-expired-lease-apply"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    expired = "2000-01-01T00:00:00Z"
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = ? WHERE execution_id = ?",
+            (expired, claim.headers["X-Rabbit-Execution-Id"]),
+        )
+        receipt = conn.execute(
+            "SELECT response_meta_json FROM receipts WHERE project_id = ? "
+            "AND submission_key = ?",
+            (project_id, key),
+        ).fetchone()
+        metadata = json.loads(receipt["response_meta_json"])
+        metadata["lease_expires_at"] = expired
+        conn.execute(
+            "UPDATE receipts SET response_meta_json = ? WHERE project_id = ? "
+            "AND submission_key = ?",
+            (json.dumps(metadata, separators=(",", ":")), project_id, key),
+        )
+
+    replay = _apply(client, project_id, claim, body, key)
+
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == first.content
+
+
+@pytest.mark.parametrize("worker", ["w" * 257, "w" * (15 * 1024)])
+def test_valid_large_worker_claim_applies_and_replays(client, worker: str) -> None:
+    project_id = _create_project(client, title=f"large worker {len(worker)}")
+    claim = _claim(client, project_id, "large-worker-claim", worker=worker)
+    assert claim.status_code == 200, claim.text
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "large worker remains replayable",
+        }
+    }
+    key = "large-worker-apply"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == first.content
+
+
+@pytest.mark.parametrize(
+    ("identity_storage", "expected_code"),
+    [
+        ("valid_text", "IDEMPOTENCY_CONFLICT"),
+        ("scope_key_blob", "INVALID_APPLY_RECEIPT"),
+        ("actor_id_blob", "INVALID_APPLY_RECEIPT"),
+        ("submission_key_blob", "INVALID_APPLY_RECEIPT"),
+        ("duplicate_blob_lookalike", "INVALID_APPLY_RECEIPT"),
+    ],
+)
+def test_receipt_identity_storage_is_checked_before_successor_key_reuse(
+    client, identity_storage: str, expected_code: str,
+) -> None:
+    project_id = _create_project(client, title=f"receipt identity {identity_storage}")
+    claim = _claim(client, project_id, f"identity-{identity_storage}-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "receipt identity storage",
+        }
+    }
+    key = f"identity-{identity_storage}-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    with db.get_conn() as conn:
+        if identity_storage.endswith("_blob"):
+            column = identity_storage.removesuffix("_blob")
+            conn.execute(
+                f"UPDATE receipts SET {column} = CAST({column} AS BLOB) "
+                "WHERE project_id = ? AND submission_key = ?",
+                (project_id, key),
+            )
+        elif identity_storage == "duplicate_blob_lookalike":
+            conn.execute(
+                "INSERT INTO receipts "
+                "(scope_key, project_id, actor_id, submission_key, request_hash, method, path, "
+                "execution_id, status_code, response_body_json, response_meta_json, created_at) "
+                "SELECT CAST(scope_key AS BLOB), project_id, CAST(actor_id AS BLOB), "
+                "CAST(submission_key AS BLOB), request_hash, method, path, execution_id, "
+                "status_code, response_body_json, response_meta_json, created_at "
+                "FROM receipts WHERE project_id = ? AND submission_key = ?",
+                (project_id, key),
+            )
+    successor = _claim(client, project_id, f"identity-{identity_storage}-successor")
+    assert successor.status_code == 200, successor.text
+    reuse = _apply(client, project_id, successor, body, key)
+    assert reuse.status_code == 409
+    assert reuse.json()["detail"]["code"] == expected_code
+
+
+@pytest.mark.parametrize("corruption", ["invalid_utf8", "oversized", "type_confused"])
+def test_missing_receipt_rejects_malformed_exact_execution_terminal(
+    client, corruption: str,
+) -> None:
+    project_id = _create_project(client, title=f"missing receipt terminal {corruption}")
+    claim = _claim(client, project_id, f"missing-receipt-{corruption}-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "missing receipt terminal corruption",
+        }
+    }
+    key = f"missing-receipt-{corruption}-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "DELETE FROM receipts WHERE project_id = ? AND submission_key = ?",
+            (project_id, key),
+        )
+        if corruption == "invalid_utf8":
+            value = "CAST(X'80' AS TEXT)"
+        elif corruption == "oversized":
+            value = "printf('%.*c', 16385, 'x')"
+        else:
+            value = "CAST(payload_json AS BLOB)"
+        conn.execute(
+            f"UPDATE events SET payload_json = {value} WHERE project_id = ? "
+            "AND execution_id = ? AND type IN ('decision.applied', 'decision.incomplete')",
+            (project_id, execution_id),
+        )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+@pytest.mark.parametrize("terminal_corruption", ["empty_object", "different_key", "malformed_row"])
+def test_missing_receipt_rejects_any_exact_execution_terminal_without_appending(
+    client, terminal_corruption: str,
+) -> None:
+    project_id = _create_project(client, title=f"orphan terminal {terminal_corruption}")
+    _install_candidate_fact(project_id)
+    _record_authoritative_candidate(project_id)
+    claim = _claim(client, project_id, f"orphan-terminal-{terminal_corruption}-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    body = _candidate_apply_body(claim)
+    basis_event_seq = int(claim.headers["X-Rabbit-Event-Seq"])
+    payload = "{}"
+    actor_sql = "?"
+    actor_value: object = "service:dispatcher"
+    if terminal_corruption == "different_key":
+        payload = json.dumps(
+            {"submission_key_sha256": hashlib.sha256(b"other-key").hexdigest()},
+            separators=(",", ":"),
+        )
+    elif terminal_corruption == "malformed_row":
+        actor_sql = "CAST(X'80' AS TEXT)"
+        actor_value = None
+    with db.get_conn() as conn:
+        conn.execute(
+            f"INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            f"created_at, payload_json) VALUES (?, ?, 'decision.incomplete', ?, "
+            f"{actor_sql}, '2026-01-01T00:00:00Z', ?)",
+            (
+                (project_id, basis_event_seq + 1, execution_id, payload)
+                if actor_value is None
+                else (project_id, basis_event_seq + 1, execution_id, actor_value, payload)
+            ),
+        )
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?",
+            (basis_event_seq + 1, project_id),
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client, project_id, claim, body, f"orphan-terminal-{terminal_corruption}-apply"
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+    assert _fresh_apply_state(project_id, execution_id) == before
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type IN ('decision.applied', 'decision.incomplete')",
+            (project_id, execution_id),
+        ).fetchone()[0] == 1
+
+
+_EVENT_STORAGE_ALIAS_COMBINATIONS = (
+    (True, False, False),
+    (False, True, False),
+    (False, False, True),
+    (True, True, False),
+    (True, False, True),
+    (False, True, True),
+    (True, True, True),
+)
+
+
+def _event_storage_value(value: str, as_blob: bool) -> str | bytes:
+    return value.encode("utf-8") if as_blob else value
+
+
+def _insert_exact_execution_event_with_storage(
+    *,
+    project_id: str,
+    execution_id: str,
+    event_type: str,
+    storage: tuple[bool, bool, bool],
+) -> None:
+    project_blob, execution_blob, type_blob = storage
+    with db.get_conn() as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        event_seq = conn.execute(
+            "SELECT event_seq + 1 FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES (?, ?, ?, ?, 'service:dispatcher', "
+            "'2026-01-01T00:00:00Z', '{}')",
+            (
+                _event_storage_value(project_id, project_blob),
+                event_seq,
+                _event_storage_value(event_type, type_blob),
+                _event_storage_value(execution_id, execution_blob),
+            ),
+        )
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?", (event_seq, project_id)
+        )
+
+
+@pytest.mark.parametrize("receipt_missing", [False, True])
+@pytest.mark.parametrize("event_type", ["decision.applied", "decision.incomplete"])
+@pytest.mark.parametrize("storage", _EVENT_STORAGE_ALIAS_COMBINATIONS)
+def test_exact_execution_terminal_storage_alias_invalidates_replay_and_receipt_miss(
+    client, receipt_missing: bool, event_type: str, storage: tuple[bool, bool, bool],
+) -> None:
+    project_id = _create_project(client, title="terminal storage alias")
+    claim = _claim(client, project_id, "terminal-alias-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "valid terminal beside storage alias",
+        }
+    }
+    key = "terminal-alias-apply"
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    if not receipt_missing:
+        first = _apply(client, project_id, claim, body, key)
+        assert first.status_code == 200, first.text
+    _insert_exact_execution_event_with_storage(
+        project_id=project_id,
+        execution_id=execution_id,
+        event_type=event_type,
+        storage=storage,
+    )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(client, project_id, claim, body, key)
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def _project_apply_storage_state() -> dict[str, list[tuple]]:
+    tables = (
+        "projects",
+        "facts",
+        "goals",
+        "goal_sources",
+        "steps",
+        "step_sources",
+        "fact_sources",
+        "executions",
+        "events",
+        "receipts",
+        "scoped_counters",
+    )
+    with db.get_conn() as conn:
+        return {
+            table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+            for table in tables
+        }
+
+
+@pytest.mark.parametrize(
+    "storage", ((False, False, False),) + _EVENT_STORAGE_ALIAS_COMBINATIONS,
+)
+def test_orphan_continuation_blocks_proposal_apply_before_graph_staging(
+    client, storage: tuple[bool, bool, bool],
+) -> None:
+    project_id = _create_project(client, title="orphan continuation proposal")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "orphan-continuation-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    body = _candidate_apply_body(claim)
+    body.pop("no_op")
+    body["steps"] = [{
+        "client_key": "must-not-stage",
+        "from": ["origin"],
+        "description": "proposal-bearing graph mutation",
+        "priority": 0,
+    }]
+    _insert_exact_execution_event_with_storage(
+        project_id=project_id,
+        execution_id=execution_id,
+        event_type="decision.continue_required",
+        storage=storage,
+    )
+    before = _project_apply_storage_state()
+
+    rejected = _apply(
+        client, project_id, claim, body, "orphan-continuation-proposal-apply"
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+    assert _project_apply_storage_state() == before
+
+
+def test_orphan_continuation_for_unrelated_execution_does_not_block_apply(client) -> None:
+    project_id = _create_project(client, title="unrelated orphan continuation")
+    unrelated = _claim(client, project_id, "unrelated-continuation-source")
+    unrelated_execution_id = unrelated.headers["X-Rabbit-Execution-Id"]
+    released = client.post(
+        f"/projects/{project_id}/decisions/{unrelated_execution_id}/release",
+        headers=_identity_headers(unrelated, key="unrelated-continuation-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+    claim = _claim(client, project_id, "unrelated-continuation-current")
+    _insert_exact_execution_event_with_storage(
+        project_id=project_id,
+        execution_id=unrelated_execution_id,
+        event_type="decision.continue_required",
+        storage=(True, False, True),
+    )
+
+    applied = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "different execution continuation is unrelated",
+            }
+        },
+        "unrelated-continuation-apply",
+    )
+
+    assert applied.status_code == 200, applied.text
+
+
+def test_missing_receipt_ignores_terminal_for_unrelated_execution(client) -> None:
+    project_id = _create_project(client, title="unrelated orphan terminal")
+    unrelated = _claim(client, project_id, "unrelated-orphan-source-claim")
+    released = client.post(
+        f"/projects/{project_id}/decisions/"
+        f"{unrelated.headers['X-Rabbit-Execution-Id']}/release",
+        headers=_identity_headers(unrelated, key="unrelated-orphan-source-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+    claim = _claim(client, project_id, "unrelated-orphan-terminal-claim")
+    basis_event_seq = int(claim.headers["X-Rabbit-Event-Seq"])
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES (?, ?, 'decision.incomplete', ?, "
+            "'service:other', '2026-01-01T00:00:00Z', '{')",
+            (
+                project_id,
+                basis_event_seq + 1,
+                unrelated.headers["X-Rabbit-Execution-Id"],
+            ),
+        )
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?",
+            (basis_event_seq + 1, project_id),
+        )
+
+    applied = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "unrelated terminal is outside exact execution",
+            }
+        },
+        "unrelated-orphan-terminal-apply",
+    )
+
+    assert applied.status_code == 200, applied.text
+
+
+def test_missing_receipt_and_terminal_uses_fresh_apply_path(client) -> None:
+    project_id = _create_project(client, title="fresh apply without terminal")
+    claim = _claim(client, project_id, "fresh-no-terminal-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "fresh apply path",
+        }
+    }
+    first = _apply(client, project_id, claim, body, "fresh-no-terminal-apply")
+    assert first.status_code == 200, first.text
+    assert first.headers["X-Rabbit-Receipt-Replayed"] == "false"
+
+
+def test_replay_rejects_parent_moved_before_its_frozen_claim(client) -> None:
+    project_id = _create_project(client, title="parent moved before claim")
+    _install_candidate_fact(project_id)
+    _record_authoritative_candidate(project_id)
+    old_claim = _claim(client, project_id, "moved-parent-old-claim")
+    old_execution_id = old_claim.headers["X-Rabbit-Execution-Id"]
+    released = client.post(
+        f"/projects/{project_id}/decisions/{old_execution_id}/release",
+        headers=_identity_headers(old_claim, key="moved-parent-old-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+
+    claim = _claim(client, project_id, "moved-parent-claim")
+    body = _candidate_apply_body(claim)
+    key = "moved-parent-apply"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    assert first.json()["conflict_candidate_results"][0]["status"] == "already_recorded"
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    basis_event_seq = int(claim.headers["X-Rabbit-Event-Seq"])
+
+    with db.get_conn() as conn:
+        old_release = conn.execute(
+            "SELECT event_seq FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'decision.released'",
+            (project_id, old_execution_id),
+        ).fetchone()
+        parent = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+            "AND execution_id = ? AND type IN ('decision.applied', 'decision.incomplete')",
+            (project_id, execution_id),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT response_body_json, response_meta_json FROM receipts "
+            "WHERE project_id = ? AND submission_key = ?",
+            (project_id, key),
+        ).fetchone()
+        moved_event_seq = old_release["event_seq"]
+        assert moved_event_seq < basis_event_seq < parent["event_seq"]
+
+        response_body = json.loads(receipt["response_body_json"])
+        metadata = json.loads(receipt["response_meta_json"])
+        response_body["event_seq"] = moved_event_seq
+        response_sha256 = hashlib.sha256(
+            automation.canonical_json_bytes(response_body)
+        ).hexdigest()
+        metadata["applied_event_seq"] = moved_event_seq
+        metadata["result_event_seq"] = moved_event_seq
+        metadata["response_sha256"] = response_sha256
+        parent_payload = json.loads(parent["payload_json"])
+        parent_payload["response_sha256"] = response_sha256
+
+        conn.execute("DROP TRIGGER IF EXISTS evidence_events_update_guard")
+        conn.execute(
+            "DELETE FROM events WHERE project_id = ? AND event_seq = ?",
+            (project_id, moved_event_seq),
+        )
+        conn.execute(
+            "UPDATE events SET event_seq = ?, payload_json = ? "
+            "WHERE project_id = ? AND event_seq = ?",
+            (
+                moved_event_seq,
+                json.dumps(parent_payload, separators=(",", ":")),
+                project_id,
+                parent["event_seq"],
+            ),
+        )
+        conn.execute(
+            "UPDATE receipts SET response_body_json = ?, response_meta_json = ? "
+            "WHERE project_id = ? AND submission_key = ?",
+            (
+                json.dumps(response_body, separators=(",", ":")),
+                json.dumps(metadata, separators=(",", ":")),
+                project_id,
+                key,
+            ),
+        )
+
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_replay_rejects_coherently_replaced_archived_basis(client) -> None:
+    project_id = _create_project(client, title="coherent archived basis replacement")
+    claim = _claim(client, project_id, "archived-basis-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "archived basis replacement",
+        }
+    }
+    key = "archived-basis-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT input_snapshot_json FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        archived = json.loads(execution["input_snapshot_json"])
+        archived["project"]["title"] = "coherently replaced archive"
+        archived_bytes = automation.canonical_json_bytes(archived)
+        replacement_digest = hashlib.sha256(archived_bytes).hexdigest()
+        conn.execute(
+            "UPDATE executions SET input_snapshot_json = ?, input_snapshot_sha256 = ? "
+            "WHERE execution_id = ?",
+            (archived_bytes.decode(), replacement_digest, execution_id),
+        )
+        receipt = conn.execute(
+            "SELECT response_meta_json FROM receipts WHERE project_id = ? "
+            "AND submission_key = ?",
+            (project_id, key),
+        ).fetchone()
+        metadata = json.loads(receipt["response_meta_json"])
+        metadata["snapshot_sha256"] = replacement_digest
+        metadata["input_basis"]["snapshot_sha256"] = replacement_digest
+        conn.execute(
+            "UPDATE receipts SET response_meta_json = ? WHERE project_id = ? "
+            "AND submission_key = ?",
+            (json.dumps(metadata, separators=(",", ":")), project_id, key),
+        )
+        terminal = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE execution_id = ? "
+            "AND type IN ('decision.applied', 'decision.incomplete')",
+            (execution_id,),
+        ).fetchone()
+        payload = json.loads(terminal["payload_json"])
+        payload["input_basis"]["snapshot_sha256"] = replacement_digest
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (json.dumps(payload, separators=(",", ":")), project_id, terminal["event_seq"]),
+        )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_replay_derives_completed_goal_id_instead_of_trusting_metadata(client) -> None:
+    project_id = _create_project(client, title="derived completion metadata")
+    claim = _claim(client, project_id, "derived-completion-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "no completion",
+        }
+    }
+    key = "derived-completion-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT response_meta_json FROM receipts WHERE project_id = ? "
+            "AND submission_key = ?",
+            (project_id, key),
+        ).fetchone()
+        metadata = json.loads(row["response_meta_json"])
+        metadata["completed_goal_id"] = "g001"
+        conn.execute(
+            "UPDATE receipts SET response_meta_json = ? WHERE project_id = ? "
+            "AND submission_key = ?",
+            (json.dumps(metadata, separators=(",", ":")), project_id, key),
+        )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_atomic_model_candidate_apply_records_child_and_replays_exactly(client) -> None:
+    project_id = _create_project(client, title="atomic model conflict candidate")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "candidate-claim")
+    assert claim.status_code == 200
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    body = _candidate_apply_body(claim)
+    headers = _identity_headers(claim, key="candidate-apply")
+
+    applied = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/apply",
+        headers=headers,
+        json=body,
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.headers["X-Rabbit-Receipt-Replayed"] == "false"
+    result = applied.json()
+    [candidate_result] = result["conflict_candidate_results"]
+    assert candidate_result == {
+        "fact_ids": ["candidate-peer", "origin"],
+        "status": "recorded",
+        "event_seq": result["event_seq"],
+    }
+    assert result["acknowledged_decision_event_seq"] == int(
+        claim.headers["X-Rabbit-Event-Seq"]
+    )
+
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT event_seq, type, payload_json FROM events "
+            "WHERE project_id = ? AND execution_id = ? ORDER BY event_seq",
+            (project_id, execution_id),
+        ).fetchall()
+        terminal = [
+            row for row in rows
+            if row["type"] in {"decision.applied", "decision.incomplete"}
+        ]
+        children = [
+            row for row in rows
+            if row["type"] == "evidence.relation.model_conflict_candidate"
+        ]
+    assert len(terminal) == len(children) == 1
+    assert children[0]["event_seq"] == terminal[0]["event_seq"] + 1
+    assert "model_conflict_batch" in json.loads(terminal[0]["payload_json"])
+
+    replay = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/apply",
+        headers=headers,
+        json=body,
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == applied.content
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM events WHERE project_id = ? "
+            "AND type = 'evidence.relation.model_conflict_candidate'",
+            (project_id,),
+        ).fetchone()[0] == 1
+    scheduler = _SchedulerHttpClient(client)
+    summary = next(item for item in scheduler.list_projects() if item.id == project_id)
+    assert summary.decision_event_pending is False
+    assert scheduler.get_project_for_scheduling(project_id).decision_trigger is None
+
+
+def test_model_candidate_request_omission_persists_null_and_stored_omission_is_rejected(
+    client,
+) -> None:
+    project_id = _create_project(client, title="canonical stored model source")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "canonical-model-source-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    body = _candidate_apply_body(claim)
+    body["candidate_model"].pop("configured_model_id")
+    key = "canonical-model-source-apply"
+
+    applied = _apply(client, project_id, claim, body, key)
+
+    assert applied.status_code == 200, applied.text
+    with db.get_conn() as conn:
+        child = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+            "AND execution_id = ? "
+            "AND type = 'evidence.relation.model_conflict_candidate'",
+            (project_id, execution_id),
+        ).fetchone()
+        payload = json.loads(child["payload_json"])
+        assert payload["model_source"] == {
+            "driver": "mock",
+            "configured_model_id": None,
+        }
+
+    before_corruption = client.get(
+        f"/projects/{project_id}/evidence/events/{child['event_seq']}"
+    )
+    assert before_corruption.status_code == 200, before_corruption.text
+
+    payload["model_source"].pop("configured_model_id")
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER evidence_events_update_guard")
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(payload, separators=(",", ":")),
+                project_id,
+                child["event_seq"],
+            ),
+        )
+
+    evidence_get = client.get(
+        f"/projects/{project_id}/evidence/events/{child['event_seq']}"
+    )
+    assert evidence_get.status_code == 409, evidence_get.text
+    assert evidence_get.json()["detail"]["code"] == "INVALID_EVIDENCE_HISTORY"
+
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409, replay.text
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_candidate_replay_rejects_parent_at_max_ijson_event_sequence(client) -> None:
+    project_id = _create_project(client, title="max I-JSON model batch parent")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "max-ijson-parent-claim")
+    body = _candidate_apply_body(claim)
+    key = "max-ijson-parent-apply"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    assert first.json()["conflict_candidate_results"][0]["status"] == "recorded"
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    max_ijson_event_seq = 2**53 - 1
+
+    with db.get_conn() as conn:
+        parent = conn.execute(
+            "SELECT event_seq FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type IN ('decision.applied', 'decision.incomplete')",
+            (project_id, execution_id),
+        ).fetchone()
+        child = conn.execute(
+            "SELECT event_seq FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'evidence.relation.model_conflict_candidate'",
+            (project_id, execution_id),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT response_meta_json FROM receipts WHERE project_id = ? "
+            "AND submission_key = ?",
+            (project_id, key),
+        ).fetchone()
+        metadata = json.loads(receipt["response_meta_json"])
+        metadata["applied_event_seq"] = max_ijson_event_seq
+
+        conn.execute("DROP TRIGGER IF EXISTS evidence_events_update_guard")
+        conn.execute(
+            "UPDATE events SET event_seq = ? WHERE project_id = ? AND event_seq = ?",
+            (max_ijson_event_seq, project_id, parent["event_seq"]),
+        )
+        conn.execute(
+            "UPDATE events SET event_seq = ? WHERE project_id = ? AND event_seq = ?",
+            (max_ijson_event_seq + 1, project_id, child["event_seq"]),
+        )
+        conn.execute(
+            "UPDATE receipts SET response_meta_json = ? WHERE project_id = ? "
+            "AND submission_key = ?",
+            (
+                json.dumps(metadata, separators=(",", ":")),
+                project_id,
+                key,
+            ),
+        )
+
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409, replay.text
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_missing_model_apply_receipt_blocks_successor_commitment_takeover(client) -> None:
+    project_id = _create_project(client, title="missing model receipt key takeover")
+    _install_candidate_fact(project_id)
+    original_claim = _claim(client, project_id, "missing-model-receipt-original-claim")
+    original_body = _candidate_apply_body(original_claim)
+    key = "missing-model-receipt-apply"
+    original = _apply(client, project_id, original_claim, original_body, key)
+    assert original.status_code == 200, original.text
+    assert original.json()["conflict_candidate_results"][0]["status"] == "recorded"
+
+    with db.get_conn() as conn:
+        deleted = conn.execute(
+            "DELETE FROM receipts WHERE project_id = ? AND actor_id = ? "
+            "AND submission_key = ?",
+            (project_id, "service:dispatcher", key),
+        )
+        assert deleted.rowcount == 1
+
+    successor_claim = _claim(client, project_id, "missing-model-receipt-successor-claim")
+    successor_body = _candidate_apply_body(successor_claim)
+    before = _project_apply_storage_state()
+
+    takeover = _apply(client, project_id, successor_claim, successor_body, key)
+
+    assert takeover.status_code == 409, takeover.text
+    assert takeover.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+    assert _project_apply_storage_state() == before
+
+    original_retry = _apply(client, project_id, original_claim, original_body, key)
+    assert original_retry.status_code == 409, original_retry.text
+    assert original_retry.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+    assert _project_apply_storage_state() == before
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM receipts WHERE project_id = ? AND actor_id = ? "
+            "AND submission_key = ?",
+            (project_id, "service:dispatcher", key),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT count(*) FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type IN ('decision.applied', 'decision.incomplete')",
+            (project_id, successor_claim.headers["X-Rabbit-Execution-Id"]),
+        ).fetchone()[0] == 0
+
+
+def test_candidate_free_apply_checks_condition_commitment_and_preserves_other_keys(
+    client,
+) -> None:
+    project_id = _create_project(client, title="candidate-free condition commitment")
+    committed_key = "condition-commitment-shared-key"
+    result, _, _ = command_evidence(
+        project_id=project_id,
+        command=BindConditionCommand(
+            command="bind",
+            expected_project_epoch=0,
+            reason="commit an operator condition key",
+            fact_id="origin",
+            expected_assertion_event_seq=None,
+            new_scope_label="condition commitment scope",
+            condition_ref=None,
+        ),
+        actor_id="user:test",
+        submission_key=committed_key,
+    )
+    assert result.event_seq > 0
+
+    def operator_host(request: Request) -> None:
+        request.state.auth_kind = "internal"
+        request.state.actor_id = "user:test"
+
+    actor_app = FastAPI()
+    actor_app.include_router(
+        automation_router.router, dependencies=[Depends(operator_host)]
+    )
+    operator_client = TestClient(actor_app)
+    claim = _claim(operator_client, project_id, "candidate-free-condition-claim")
+    assert claim.status_code == 200, claim.text
+    with db.get_conn() as conn:
+        deleted = conn.execute(
+            "DELETE FROM receipts WHERE project_id = ? AND actor_id = ? "
+            "AND submission_key = ?",
+            (project_id, "user:test", committed_key),
+        )
+        assert deleted.rowcount == 1
+
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "candidate-free apply checks the full commitment prefix",
+        }
+    }
+    before = _project_apply_storage_state()
+
+    rejected = _apply(operator_client, project_id, claim, body, committed_key)
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+    assert _project_apply_storage_state() == before
+
+    unrelated_key = "candidate-free-unrelated-apply"
+    applied = _apply(operator_client, project_id, claim, body, unrelated_key)
+    replay = _apply(operator_client, project_id, claim, body, unrelated_key)
+    assert applied.status_code == replay.status_code == 200
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == applied.content
+
+
+def test_candidate_free_replay_rejects_same_execution_child_but_ignores_unrelated_child(
+    client,
+) -> None:
+    project_id = _create_project(client, title="candidate-free exact child set")
+    claim = _claim(client, project_id, "candidate-free-child-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "candidate-free replay",
+        }
+    }
+    key = "candidate-free-child-apply"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    unrelated = _claim(client, project_id, "candidate-free-unrelated-claim")
+    with db.get_conn() as conn:
+        next_seq = conn.execute(
+            "SELECT max(event_seq) + 1 FROM events WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES (?, ?, "
+            "'evidence.relation.model_conflict_candidate', ?, "
+            "'service:other', '2026-01-01T00:00:00Z', '{')",
+            (project_id, next_seq, unrelated.headers["X-Rabbit-Execution-Id"]),
+        )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 200, replay.text
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER evidence_events_update_guard")
+        conn.execute(
+            "UPDATE events SET execution_id = ? WHERE project_id = ? AND event_seq = ?",
+            (claim.headers["X-Rabbit-Execution-Id"], project_id, next_seq),
+        )
+    rejected = _apply(client, project_id, claim, body, key)
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_candidate_replay_rejects_extra_child_for_exact_execution(client) -> None:
+    project_id = _create_project(client, title="extra model child replay")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "extra-child-claim")
+    body = _candidate_apply_body(claim)
+    key = "extra-child-apply"
+    first = _apply(client, project_id, claim, body | {}, key)
+    assert first.status_code == 200, first.text
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        child = conn.execute(
+            "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'evidence.relation.model_conflict_candidate'",
+            (project_id, execution_id),
+        ).fetchone()
+        extra_seq = child["event_seq"] + 1
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                project_id,
+                extra_seq,
+                child["type"],
+                execution_id,
+                child["actor_id"],
+                child["created_at"],
+                child["payload_json"],
+            ),
+        )
+    replay = _apply(client, project_id, claim, body | {}, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+@pytest.mark.parametrize(
+    "storage", ((False, False, False),) + _EVENT_STORAGE_ALIAS_COMBINATIONS,
+)
+def test_receipt_miss_rejects_exact_execution_model_child_before_staging(
+    client, storage: tuple[bool, bool, bool],
+) -> None:
+    project_id = _create_project(client, title="orphan model child")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "orphan-model-child-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    body = _candidate_apply_body(claim)
+    body.pop("no_op")
+    body["steps"] = [{
+        "client_key": "must-not-stage",
+        "from": ["origin"],
+        "description": "must not stage beside an orphan model child",
+        "priority": 0,
+    }]
+    _insert_exact_execution_event_with_storage(
+        project_id=project_id,
+        execution_id=execution_id,
+        event_type="evidence.relation.model_conflict_candidate",
+        storage=storage,
+    )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client, project_id, claim, body, "orphan-model-child-apply"
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("storage", _EVENT_STORAGE_ALIAS_COMBINATIONS)
+def test_candidate_batch_replay_rejects_extra_model_child_storage_alias(
+    client, storage: tuple[bool, bool, bool],
+) -> None:
+    project_id = _create_project(client, title="model child storage alias replay")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "model-child-alias-claim")
+    body = _candidate_apply_body(claim)
+    key = "model-child-alias-apply"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    _insert_exact_execution_event_with_storage(
+        project_id=project_id,
+        execution_id=execution_id,
+        event_type="evidence.relation.model_conflict_candidate",
+        storage=storage,
+    )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(client, project_id, claim, body, key)
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_apply_ignores_model_child_alias_for_unrelated_execution(client) -> None:
+    project_id = _create_project(client, title="unrelated model child storage alias")
+    unrelated = _claim(client, project_id, "unrelated-model-child-source")
+    unrelated_execution_id = unrelated.headers["X-Rabbit-Execution-Id"]
+    released = client.post(
+        f"/projects/{project_id}/decisions/{unrelated_execution_id}/release",
+        headers=_identity_headers(unrelated, key="unrelated-model-child-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+    claim = _claim(client, project_id, "unrelated-model-child-current")
+    _insert_exact_execution_event_with_storage(
+        project_id=project_id,
+        execution_id=unrelated_execution_id,
+        event_type="evidence.relation.model_conflict_candidate",
+        storage=(True, False, True),
+    )
+
+    applied = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "unrelated model child alias is outside this execution",
+            }
+        },
+        "unrelated-model-child-apply",
+    )
+
+    assert applied.status_code == 200, applied.text
+
+
+def test_redundant_candidate_replay_rejects_copied_child_despite_zero_manifest(client) -> None:
+    project_id = _create_project(client, title="zero manifest copied child")
+    _install_candidate_fact(project_id)
+    first_claim = _claim(client, project_id, "zero-manifest-source-claim")
+    first_body = _candidate_apply_body(first_claim)
+    source = _apply(
+        client, project_id, first_claim, first_body | {}, "zero-manifest-source-apply"
+    )
+    assert source.status_code == 200, source.text
+    with db.get_conn() as conn:
+        source_child = conn.execute(
+            "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'evidence.relation.model_conflict_candidate'",
+            (project_id, first_claim.headers["X-Rabbit-Execution-Id"]),
+        ).fetchone()
+
+    replay_claim = _claim(client, project_id, "zero-manifest-replay-claim")
+    replay_body = _candidate_apply_body(replay_claim)
+    replay_key = "zero-manifest-apply"
+    first_redundant = _apply(client, project_id, replay_claim, replay_body | {}, replay_key)
+    assert first_redundant.status_code == 200, first_redundant.text
+    assert first_redundant.json()["conflict_candidate_results"][0]["status"] == "already_recorded"
+    with db.get_conn() as conn:
+        next_seq = conn.execute(
+            "SELECT max(event_seq) + 1 FROM events WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                project_id,
+                next_seq,
+                source_child["type"],
+                replay_claim.headers["X-Rabbit-Execution-Id"],
+                source_child["actor_id"],
+                source_child["created_at"],
+                source_child["payload_json"],
+            ),
+        )
+    replay = _apply(client, project_id, replay_claim, replay_body | {}, replay_key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_candidate_replay_rejects_coherently_changed_batch_apply_key_commitment(
+    client,
+) -> None:
+    from cairn.server.evidence import model_candidate_envelope_sha256
+    from cairn.server.models import ModelConflictCandidateEventPayload
+
+    project_id = _create_project(client, title="changed model batch apply key")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "changed-batch-key-claim")
+    body = _candidate_apply_body(claim)
+    key = "changed-batch-key-apply"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    replacement_key_digest = "1" * 64
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER evidence_events_update_guard")
+        parent = conn.execute(
+            "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type IN ('decision.applied', 'decision.incomplete')",
+            (project_id, execution_id),
+        ).fetchone()
+        child = conn.execute(
+            "SELECT * FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'evidence.relation.model_conflict_candidate'",
+            (project_id, execution_id),
+        ).fetchone()
+        child_value = json.loads(child["payload_json"])
+        child_value["apply_key_sha256"] = replacement_key_digest
+        child_payload = ModelConflictCandidateEventPayload.model_validate(
+            child_value, strict=True
+        )
+        envelope = model_candidate_envelope_sha256(
+            project_id=project_id,
+            execution_id=execution_id,
+            event_seq=child["event_seq"],
+            actor_id=child["actor_id"],
+            created_at=child["created_at"],
+            payload=child_payload,
+        )
+        parent_value = json.loads(parent["payload_json"])
+        parent_value["submission_key_sha256"] = replacement_key_digest
+        parent_value["model_conflict_batch"]["children"][0]["envelope_sha256"] = envelope
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(child_value, separators=(",", ":")),
+                project_id,
+                child["event_seq"],
+            ),
+        )
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(parent_value, separators=(",", ":")),
+                project_id,
+                parent["event_seq"],
+            ),
+        )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_candidate_replay_ignores_later_corruption_from_unrelated_execution(client) -> None:
+    project_id = _create_project(client, title="isolated later model corruption")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "isolated-child-claim")
+    body = _candidate_apply_body(claim)
+    key = "isolated-child-apply"
+    first = _apply(client, project_id, claim, body | {}, key)
+    assert first.status_code == 200, first.text
+    successor = _claim(client, project_id, "unrelated-successor-claim")
+    assert successor.status_code == 200, successor.text
+    with db.get_conn() as conn:
+        next_seq = conn.execute(
+            "SELECT max(event_seq) + 1 FROM events WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES (?, ?, "
+            "'evidence.relation.model_conflict_candidate', ?, "
+            "'service:other', '2026-01-01T00:00:00Z', '{')",
+            (project_id, next_seq, successor.headers["X-Rabbit-Execution-Id"]),
+        )
+    replay = _apply(client, project_id, claim, body | {}, key)
+    assert replay.status_code == 200, replay.text
+    assert replay.content == first.content
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [None, "knowledge_revision", "planning_revision", "request_hash", "commitment"],
+)
+def test_candidate_replay_validates_pre_parent_revision_anchor_and_commitments(
+    client, corruption: str | None,
+) -> None:
+    project_id = _create_project(client, title=f"historical anchor {corruption}")
+    _install_candidate_fact(project_id)
+    for index in range(2):
+        old_claim = _claim(client, project_id, f"anchor-gap-claim-{index}")
+        released = client.post(
+            f"/projects/{project_id}/decisions/"
+            f"{old_claim.headers['X-Rabbit-Execution-Id']}/release",
+            headers=_identity_headers(old_claim, key=f"anchor-gap-release-{index}"),
+            json={"worker": "planner"},
+        )
+        assert released.status_code == 200, released.text
+    candidate, _, _ = command_evidence(
+        project_id=project_id,
+        command=ConflictCandidateCommand(
+            command="conflict_candidate",
+            expected_project_epoch=0,
+            reason="operator candidate after non-revision event gaps",
+            fact_ids=["origin", "candidate-peer"],
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key="anchor-gap-operator",
+    )
+    claim = _claim(client, project_id, "anchor-gap-final-claim")
+    body = _candidate_apply_body(claim)
+    key = f"anchor-gap-apply-{corruption}"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    assert first.json()["conflict_candidate_results"][0]["status"] == "already_recorded"
+    if corruption is not None:
+        with db.get_conn() as conn:
+            conn.execute("DROP TRIGGER evidence_events_update_guard")
+            row = conn.execute(
+                "SELECT payload_json FROM events WHERE project_id = ? AND event_seq = ?",
+                (project_id, candidate.event_seq),
+            ).fetchone()
+            payload = json.loads(row["payload_json"])
+            if corruption in {"knowledge_revision", "planning_revision"}:
+                payload[corruption] = 2
+            elif corruption == "request_hash":
+                payload["request_hash"] = "0" * 64
+            else:
+                payload["submission_key_sha256"] = "A" * 64
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+                (
+                    json.dumps(payload, separators=(",", ":")),
+                    project_id,
+                    candidate.event_seq,
+                ),
+            )
+    replay = _apply(client, project_id, claim, body, key)
+    if corruption is None:
+        assert replay.status_code == 200, replay.text
+        assert replay.content == first.content
+    else:
+        assert replay.status_code == 409
+        assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_candidate_replay_rejects_missing_redundant_operator_authority(client) -> None:
+    project_id = _create_project(client, title="missing redundant authority")
+    _install_candidate_fact(project_id)
+    candidate, _, _ = command_evidence(
+        project_id=project_id,
+        command=ConflictCandidateCommand(
+            command="conflict_candidate",
+            expected_project_epoch=0,
+            reason="operator authority",
+            fact_ids=["origin", "candidate-peer"],
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key="missing-authority-operator",
+    )
+    claim = _claim(client, project_id, "missing-authority-claim")
+    body = _candidate_apply_body(claim)
+    key = "missing-authority-apply"
+    first = _apply(client, project_id, claim, body | {}, key)
+    assert first.status_code == 200, first.text
+    with db.get_conn() as conn:
+        for trigger in (
+            "evidence_events_update_guard",
+            "evidence_events_delete_guard",
+        ):
+            conn.execute(f"DROP TRIGGER {trigger}")
+        conn.execute(
+            "DELETE FROM events WHERE project_id = ? AND event_seq = ?",
+            (project_id, candidate.event_seq),
+        )
+    replay = _apply(client, project_id, claim, body | {}, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_mixed_candidate_completion_records_child_then_continuation_and_replays(client) -> None:
+    project_id = _create_project(client, title="mixed candidate completion")
+    _install_candidate_fact(project_id)
+    _install_candidate_fact(project_id, "candidate-new")
+    command_evidence(
+        project_id=project_id,
+        command=ConflictCandidateCommand(
+            command="conflict_candidate",
+            expected_project_epoch=0,
+            reason="already authoritative",
+            fact_ids=["origin", "candidate-peer"],
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key="mixed-completion-operator",
+    )
+    root = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    client.post(
+        f"/projects/{project_id}/goals",
+        json={
+            "description": "still active",
+            "parent_goal_id": root,
+            "priority": 0,
+            "creator": "operator",
+        },
+    )
+    claim = _claim(client, project_id, "mixed-completion-claim")
+    body = {
+        "basis": _basis(claim),
+        "completion": {
+            "goal_id": root,
+            "from": ["origin"],
+            "description": "root complete",
+        },
+        "conflict_candidates": [
+            {
+                "fact_ids": ["origin", "candidate-peer"],
+                "evidence_ref": {"kind": "fact", "fact_id": "origin"},
+                "reason": "already present",
+            },
+            {
+                "fact_ids": ["origin", "candidate-new"],
+                "evidence_ref": {"kind": "fact", "fact_id": "origin"},
+                "reason": "new conflict",
+            },
+        ],
+        "candidate_model": {"driver": "mock", "configured_model_id": None},
+    }
+    headers = _identity_headers(claim, key="mixed-completion-apply")
+    path = f"/projects/{project_id}/decisions/{claim.headers['X-Rabbit-Execution-Id']}/apply"
+    first = client.post(path, headers=headers, json=body)
+    assert first.status_code == 200, first.text
+    assert [item["status"] for item in first.json()["conflict_candidate_results"]] == [
+        "recorded",
+        "already_recorded",
+    ]
+    with db.get_conn() as conn:
+        types = [row[0] for row in conn.execute(
+            "SELECT type FROM events WHERE execution_id = ? ORDER BY event_seq",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        )]
+    assert types[-3:] == [
+        "decision.applied",
+        "evidence.relation.model_conflict_candidate",
+        "decision.continue_required",
+    ]
+    replay = client.post(path, headers=headers, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.content == first.content
+
+
+@pytest.mark.parametrize("corruption", ["invalid_utf8", "oversized", "type_confused"])
+def test_replay_rejects_continuation_storage_corruption(client, corruption: str) -> None:
+    project_id = _create_project(client, title=f"continuation storage {corruption}")
+    root = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    created = client.post(
+        f"/projects/{project_id}/goals",
+        json={
+            "description": "still active",
+            "parent_goal_id": root,
+            "priority": 0,
+            "creator": "operator",
+        },
+    )
+    assert created.status_code == 201, created.text
+    claim = _claim(client, project_id, f"continuation-{corruption}-claim")
+    body = {
+        "completion": {
+            "goal_id": root,
+            "from": ["origin"],
+            "description": "root complete",
+        }
+    }
+    key = f"continuation-{corruption}-apply"
+    assert _apply(client, project_id, claim, body, key).status_code == 200
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        if corruption == "invalid_utf8":
+            value = "CAST(X'80' AS TEXT)"
+        elif corruption == "oversized":
+            value = "printf('%.*c', 16385, 'x')"
+        else:
+            conn.execute("PRAGMA ignore_check_constraints = ON")
+            value = "CAST(payload_json AS BLOB)"
+        conn.execute(
+            f"UPDATE events SET payload_json = {value} WHERE execution_id = ? "
+            "AND type = 'decision.continue_required'",
+            (execution_id,),
+        )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_completed_project_replay_rejects_coherent_continuation(client) -> None:
+    project_id = _create_project(client, title="completed continuation replay")
+    root = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    claim = _claim(client, project_id, "completed-continuation-claim")
+    body = {
+        "completion": {
+            "goal_id": root,
+            "from": ["origin"],
+            "description": "project complete",
+        }
+    }
+    key = "completed-continuation-apply"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    assert first.json()["project"]["status"] == "completed"
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        receipt = conn.execute(
+            "SELECT response_body_json, response_meta_json, created_at FROM receipts "
+            "WHERE project_id = ? AND submission_key = ?",
+            (project_id, key),
+        ).fetchone()
+        response_body = json.loads(receipt["response_body_json"])
+        metadata = json.loads(receipt["response_meta_json"])
+        continuation_seq = metadata["applied_event_seq"] + 1
+        response_body["event_seq"] = continuation_seq
+        response_sha = hashlib.sha256(
+            automation.canonical_json_bytes(response_body)
+        ).hexdigest()
+        metadata["continue_event_seq"] = continuation_seq
+        metadata["result_event_seq"] = continuation_seq
+        metadata["response_sha256"] = response_sha
+        terminal = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE execution_id = ? "
+            "AND type = 'decision.applied'",
+            (execution_id,),
+        ).fetchone()
+        terminal_payload = json.loads(terminal["payload_json"])
+        terminal_payload["response_sha256"] = response_sha
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(terminal_payload, separators=(",", ":")),
+                project_id,
+                terminal["event_seq"],
+            ),
+        )
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES (?, ?, 'decision.continue_required', ?, "
+            "'service:dispatcher', ?, ?)",
+            (
+                project_id,
+                continuation_seq,
+                execution_id,
+                receipt["created_at"],
+                json.dumps({
+                    "reason": "active_goals_without_frontier",
+                    "completed_goal_id": root,
+                }, separators=(",", ":")),
+            ),
+        )
+        conn.execute(
+            "UPDATE receipts SET response_body_json = ?, response_meta_json = ? "
+            "WHERE project_id = ? AND submission_key = ?",
+            (
+                json.dumps(response_body, separators=(",", ":")),
+                json.dumps(metadata, separators=(",", ":")),
+                project_id,
+                key,
+            ),
+        )
+    replay = _apply(client, project_id, claim, body, key)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def _proposal_anchor_fixture(client, scenario: str):
+    project_id = _create_project(client, title=f"fresh proposal anchor {scenario}")
+    _install_candidate_fact(project_id)
+    _install_candidate_fact(project_id, "candidate-new")
+    gap_claim = _claim(client, project_id, f"anchor-{scenario}-gap-claim")
+    released = client.post(
+        f"/projects/{project_id}/decisions/"
+        f"{gap_claim.headers['X-Rabbit-Execution-Id']}/release",
+        headers=_identity_headers(gap_claim, key=f"anchor-{scenario}-gap-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+    _record_authoritative_candidate(project_id)
+    claim = _claim(client, project_id, f"anchor-{scenario}-claim")
+    body = _candidate_apply_body(claim)
+    if scenario == "new":
+        body["conflict_candidates"] = [{
+            "fact_ids": ["candidate-new", "origin"],
+            "evidence_ref": {"kind": "fact", "fact_id": "origin"},
+            "reason": "new frozen conflict",
+        }]
+    elif scenario == "mixed":
+        body["conflict_candidates"].append({
+            "fact_ids": ["candidate-new", "origin"],
+            "evidence_ref": {"kind": "fact", "fact_id": "origin"},
+            "reason": "new frozen conflict",
+        })
+    return project_id, claim, body
+
+
+def _fresh_cas_scenario(client, scenario: str):
+    if scenario == "candidate_free":
+        project_id = _create_project(client, title="fresh CAS candidate-free")
+        _record_condition_only_anchor(client, project_id, "fresh-cas-condition")
+        claim = _claim(client, project_id, "fresh-cas-candidate-free-claim")
+        body = {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "candidate-free fresh CAS",
+            }
+        }
+        return project_id, claim, body
+    fixture_scenario = "new" if scenario == "all_new" else "redundant"
+    return _proposal_anchor_fixture(client, fixture_scenario)
+
+
+def _advance_live_knowledge_and_optionally_corrupt_relation_anchor(
+    project_id: str, *, corrupt_anchor: bool
+) -> None:
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT knowledge_revision FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        next_knowledge_revision = project["knowledge_revision"] + 1
+        conn.execute(
+            "UPDATE projects SET knowledge_revision = ?, event_seq = event_seq + 1 "
+            "WHERE id = ?",
+            (next_knowledge_revision, project_id),
+        )
+        if corrupt_anchor:
+            conn.execute("DROP TRIGGER evidence_events_update_guard")
+            row = conn.execute(
+                "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+                "AND type = 'evidence.relation.conflict_candidate'",
+                (project_id,),
+            ).fetchone()
+            payload = json.loads(row["payload_json"])
+            payload["knowledge_revision"] = next_knowledge_revision
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+                (
+                    json.dumps(payload, separators=(",", ":")),
+                    project_id,
+                    row["event_seq"],
+                ),
+            )
+
+
+@pytest.mark.parametrize("scenario", ["candidate_free", "all_new", "all_redundant"])
+@pytest.mark.parametrize("rolled_back_revision", ["knowledge_revision", "event_seq"])
+def test_fresh_apply_cas_rejects_live_revision_below_frozen_basis_without_effects(
+    client, scenario: str, rolled_back_revision: str,
+) -> None:
+    project_id, claim, body = _fresh_cas_scenario(client, scenario)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    basis_value = int(
+        claim.headers[
+            "X-Rabbit-Knowledge-Revision"
+            if rolled_back_revision == "knowledge_revision"
+            else "X-Rabbit-Event-Seq"
+        ]
+    )
+    assert basis_value > 0
+    with db.get_conn() as conn:
+        conn.execute(
+            f"UPDATE projects SET {rolled_back_revision} = ? WHERE id = ?",
+            (basis_value - 1, project_id),
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        body,
+        f"fresh-cas-{scenario}-{rolled_back_revision}-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize(
+    ("column", "stored_expression"),
+    [
+        ("knowledge_revision", "knowledge_revision + 0.5"),
+        ("planning_revision", "planning_revision + 0.5"),
+        ("event_seq", "event_seq + 0.5"),
+        ("event_seq", "CAST(event_seq AS BLOB)"),
+        ("project_epoch", "CAST(project_epoch AS BLOB)"),
+        ("decide_generation", "decide_generation || 'x'"),
+    ],
+)
+def test_fresh_apply_rejects_non_integer_project_fence_storage_and_rolls_back(
+    client, column: str, stored_expression: str,
+) -> None:
+    project_id = _create_project(client, title=f"fresh malformed {column}")
+    claim = _claim(client, project_id, f"fresh-malformed-{column}-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            f"UPDATE projects SET {column} = {stored_expression} WHERE id = ?",
+            (project_id,),
+        )
+        assert conn.execute(
+            f"SELECT typeof({column}) FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()[0] != "integer"
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "malformed Project fence storage must not be coerced",
+            }
+        },
+        f"fresh-malformed-{column}-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_apply_accepts_last_i_json_event_boundary(client) -> None:
+    maximum = 2**53 - 1
+    project_id = _create_project(client, title="fresh valid I-JSON boundary")
+    claim = _claim(client, project_id, "fresh-valid-boundary-claim")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?",
+            (maximum - 1, project_id),
+        )
+
+    applied = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "the final I-JSON event sequence remains valid",
+            }
+        },
+        "fresh-valid-boundary-apply",
+    )
+
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["knowledge_revision"] == int(
+        claim.headers["X-Rabbit-Knowledge-Revision"]
+    )
+    assert applied.json()["event_seq"] == maximum
+
+
+def test_fresh_apply_blocks_three_hints_past_i_json_tip_before_staging(client) -> None:
+    maximum = 2**53 - 1
+    project_id = _create_project(client, title="three hints exhaust decision capacity")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET knowledge_revision = ?, event_seq = ? WHERE id = ?",
+            (maximum - 2, maximum - 2, project_id),
+        )
+    claim = _claim(client, project_id, "three-hints-capacity-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    # Public commands must never emit out-of-I-JSON counters. Diagnose the
+    # wider SQLite forensic state through a direct offline storage fixture.
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET knowledge_revision = ?, event_seq = ? WHERE id = ?",
+            (maximum, maximum + 1, project_id),
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "capacity",
+                "description": "must retain the exact capacity-blocked result",
+            }
+        },
+        "three-hints-capacity-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "EVENT_SEQUENCE_LIMIT"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("candidate_bearing", [False, True])
+def test_fresh_apply_rejects_already_over_i_json_event_tip_before_staging(
+    client, candidate_bearing: bool,
+) -> None:
+    live_tip = 2**53
+    project_id = _create_project(
+        client, title=f"fresh exhausted I-JSON boundary {candidate_bearing}"
+    )
+    if candidate_bearing:
+        _install_candidate_fact(project_id)
+    claim = _claim(
+        client, project_id, f"fresh-exhausted-boundary-{candidate_bearing}-claim"
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    body = (
+        _candidate_apply_body(claim)
+        if candidate_bearing
+        else {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "the serialized result has no remaining event slot",
+            }
+        }
+    )
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?", (live_tip, project_id)
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        body,
+        f"fresh-exhausted-boundary-{candidate_bearing}-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"] == {
+        "code": "EVENT_SEQUENCE_LIMIT",
+        "message": "Decision result event sequence exceeds the storage boundary",
+    }
+    assert len(rejected.content) < 256
+    assert "serialized result has no remaining event slot" not in rejected.text
+    assert "the two frozen observations disagree" not in rejected.text
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_apply_preflights_planning_revision_increment(client) -> None:
+    maximum = 2**53 - 1
+    project_id = _create_project(client, title="planning revision capacity")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET planning_revision = ? WHERE id = ?",
+            (maximum, project_id),
+        )
+    claim = _claim(client, project_id, "planning-capacity-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "steps": [{
+                "client_key": "planning-capacity-step",
+                "from": ["origin"],
+                "description": "must not be staged",
+                "priority": 0,
+            }]
+        },
+        "planning-capacity-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "PROJECT_REVISION_LIMIT"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_apply_preflights_final_project_epoch_increment(client) -> None:
+    maximum = 2**53 - 1
+    project_id = _create_project(client, title="final project epoch capacity")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET project_epoch = ? WHERE id = ?",
+            (maximum, project_id),
+        )
+    claim = _claim(client, project_id, "epoch-capacity-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    goal_id = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "completion": {
+                "goal_id": goal_id,
+                "from": ["origin"],
+                "description": "final goal cannot overflow the epoch",
+            }
+        },
+        "epoch-capacity-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "PROJECT_EPOCH_LIMIT"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("slot_kind", ["child", "continuation"])
+def test_fresh_apply_preflights_all_required_result_event_slots(
+    client, slot_kind: str,
+) -> None:
+    maximum = 2**53 - 1
+    project_id = _create_project(client, title=f"preflight {slot_kind} event slot")
+    if slot_kind == "child":
+        _install_candidate_fact(project_id)
+        claim = _claim(client, project_id, "preflight-child-slot-claim")
+        body = _candidate_apply_body(claim)
+    else:
+        root_goal = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+        child_goal = client.post(
+            f"/projects/{project_id}/goals",
+            json={
+                "description": "still active after root completion",
+                "parent_goal_id": root_goal,
+                "priority": 0,
+                "creator": "operator",
+            },
+        )
+        assert child_goal.status_code == 201, child_goal.text
+        claim = _claim(client, project_id, "preflight-continuation-slot-claim")
+        body = {
+            "completion": {
+                "goal_id": root_goal,
+                "from": ["origin"],
+                "description": "root complete but child remains active",
+            }
+        }
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?",
+            (maximum - 1, project_id),
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client, project_id, claim, body, f"preflight-{slot_kind}-slot-apply"
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "EVENT_SEQUENCE_LIMIT"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("scenario", ["candidate_free", "all_new", "all_redundant"])
+def test_fresh_apply_blocks_knowledge_increase_without_event_gap_and_rolls_back(
+    client, scenario: str,
+) -> None:
+    project_id, claim, body = _fresh_cas_scenario(client, scenario)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET knowledge_revision = knowledge_revision + 1 WHERE id = ?",
+            (project_id,),
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        body,
+        f"fresh-cas-{scenario}-knowledge-without-event",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("corruption", ["fractional_storage", "knowledge_only_advance"])
+def test_dispatcher_retains_exact_plan_for_invalid_project_history(
+    client, tmp_path, corruption: str,
+) -> None:
+    project_id = _create_project(client, title=f"dispatcher invalid history {corruption}")
+    claim = _claim(client, project_id, f"dispatcher-invalid-{corruption}-claim")
+    identity = DecisionIdentity(
+        execution_id=claim.headers["X-Rabbit-Execution-Id"],
+        project_epoch=int(claim.headers["X-Rabbit-Project-Epoch"]),
+        generation=int(claim.headers["X-Rabbit-Generation"]),
+        lease_expires_at=claim.headers["X-Rabbit-Lease-Expires-At"],
+        knowledge_revision=int(claim.headers["X-Rabbit-Knowledge-Revision"]),
+        planning_revision=int(claim.headers["X-Rabbit-Planning-Revision"]),
+        event_seq=int(claim.headers["X-Rabbit-Event-Seq"]),
+        snapshot_sha256=claim.headers["X-Rabbit-Snapshot-SHA256"],
+    )
+    frozen_snapshot = _snapshot(client, project_id, claim).content
+    project = ProjectDetail.model_validate(client.get(f"/projects/{project_id}").json())
+    with db.get_conn() as conn:
+        if corruption == "fractional_storage":
+            conn.execute(
+                "UPDATE projects SET knowledge_revision = knowledge_revision + 0.5 "
+                "WHERE id = ?",
+                (project_id,),
+            )
+        else:
+            conn.execute(
+                "UPDATE projects SET knowledge_revision = knowledge_revision + 1 "
+                "WHERE id = ?",
+                (project_id,),
+            )
+
+    exact_delta = PlanDeltaRequest.model_validate({
+        "basis": identity.basis(),
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "invalid_project_history",
+            "description": "retain this exact blocked plan",
+        },
+    }, strict=True).model_dump(mode="json", by_alias=True)
+    exact_key = f"dispatcher-invalid-{corruption}-apply"
+    store = DecisionRecoveryStore(tmp_path / f"dispatcher-invalid-{corruption}")
+    record = store.new_record(
+        project.project, make_config().workers[0], "graph_changed", "worker-identity"
+    )
+    record.update(
+        version=1,
+        status="commit_pending",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=frozen_snapshot.decode(),
+        commit_key=exact_key,
+        plan_delta=exact_delta,
+    )
+    store.save(record)
+    releases: list[str] = []
+
+    class RecoveryClient:
+        def apply_plan(self, target_project_id, target_identity, delta, key):
+            response = client.post(
+                f"/projects/{target_project_id}/decisions/"
+                f"{target_identity.execution_id}/apply",
+                headers=target_identity.request_headers() | {"Idempotency-Key": key},
+                json=delta.model_dump(mode="json", by_alias=True),
+            )
+            return ApiResult(
+                response.status_code,
+                response.json() if response.content else None,
+                response.text,
+                response.headers,
+            )
+
+        def release_decision(self, *_args, **_kwargs):
+            releases.append("release")
+            raise AssertionError("invalid Project history must not release the Decision")
+
+    before = _fresh_apply_state(project_id, identity.execution_id)
+    outcome = decide.run_decision_receipt_recovery(
+        RecoveryClient(), store, store.load(project_id)
+    )
+
+    assert outcome == "needs_attention"
+    saved = store.load(project_id)
+    assert saved["reason"] == "apply_blocked:INVALID_PROJECT_HISTORY"
+    assert saved["plan_delta"] == exact_delta
+    assert saved["commit_key"] == exact_key
+    assert releases == []
+    assert _fresh_apply_state(project_id, identity.execution_id) == before
+
+
+def test_fresh_apply_rejects_acknowledgement_trigger_revision_changes_and_rolls_back(
+    client,
+) -> None:
+    project_id = _create_project(client, title="fresh CAS acknowledgement trigger")
+    claim = _claim(client, project_id, "fresh-cas-ack-trigger-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER distort_acknowledgement_fence "
+            "AFTER UPDATE OF acknowledged_knowledge_revision, "
+            "acknowledged_decision_event_seq ON projects BEGIN "
+            "UPDATE projects SET knowledge_revision = knowledge_revision + 1, "
+            "event_seq = event_seq + 1 WHERE id = NEW.id; END"
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "acknowledgement trigger revisions must roll back",
+            }
+        },
+        "fresh-cas-ack-trigger-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_apply_rejects_inexact_staged_planning_effect_and_rolls_back(client) -> None:
+    project_id = _create_project(client, title="fresh staged planning effect")
+    claim = _claim(client, project_id, "fresh-staged-planning-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER distort_staged_planning_revision "
+            "AFTER INSERT ON steps BEGIN "
+            "UPDATE projects SET planning_revision = planning_revision + 1 "
+            "WHERE id = NEW.project_id; END"
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "steps": [{
+                "client_key": "distorted-planning-effect",
+                "from": ["origin"],
+                "description": "must roll back with its staged graph mutation",
+                "priority": 0,
+            }]
+        },
+        "fresh-staged-planning-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_apply_rejects_step_trigger_epoch_change_and_rolls_back(client) -> None:
+    project_id = _create_project(client, title="fresh staged epoch fence")
+    claim = _claim(client, project_id, "fresh-staged-epoch-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER distort_staged_project_epoch AFTER INSERT ON steps BEGIN "
+            "UPDATE projects SET project_epoch = project_epoch + 1 "
+            "WHERE id = NEW.project_id; END"
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(client, project_id, claim, {
+        "steps": [{
+            "client_key": "distorted-epoch-effect",
+            "from": ["origin"],
+            "description": "epoch trigger must roll back",
+            "priority": 0,
+        }]
+    }, "fresh-staged-epoch-apply")
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_apply_rejects_display_trigger_blob_generation_and_rolls_back(client) -> None:
+    project_id = _create_project(client, title="fresh staged generation fence")
+    claim = _claim(client, project_id, "fresh-staged-generation-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER distort_cleared_decide_generation "
+            "AFTER UPDATE OF decide_worker ON projects "
+            "WHEN OLD.decide_worker IS NOT NULL AND NEW.decide_worker IS NULL BEGIN "
+            "UPDATE projects SET decide_generation = CAST(decide_generation AS BLOB) "
+            "WHERE id = NEW.id; END"
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(client, project_id, claim, {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "generation storage trigger must roll back",
+        }
+    }, "fresh-staged-generation-apply")
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize(
+    "mutation_stage",
+    ["event", "receipt_fence", "receipt_status", "receipt_body", "receipt_meta", "ack"],
+)
+def test_fresh_apply_rechecks_fence_after_persistence_triggers_and_rolls_back(
+    client, mutation_stage: str,
+) -> None:
+    project_id = _create_project(client, title=f"fresh {mutation_stage} fence")
+    claim = _claim(client, project_id, f"fresh-{mutation_stage}-fence-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        if mutation_stage == "event":
+            statement = (
+                "UPDATE projects SET knowledge_revision = knowledge_revision + 1 "
+                "WHERE id = NEW.project_id;"
+            )
+        elif mutation_stage == "receipt_fence":
+            statement = (
+                "UPDATE projects SET planning_revision = planning_revision + 1 "
+                "WHERE id = NEW.project_id;"
+            )
+        elif mutation_stage == "receipt_status":
+            statement = "UPDATE receipts SET status_code = 201 WHERE rowid = NEW.rowid;"
+        elif mutation_stage == "receipt_body":
+            statement = "UPDATE receipts SET response_body_json = '{}' WHERE rowid = NEW.rowid;"
+        elif mutation_stage == "receipt_meta":
+            statement = "UPDATE receipts SET response_meta_json = '{}' WHERE rowid = NEW.rowid;"
+        else:
+            statement = (
+                "UPDATE projects SET acknowledged_knowledge_revision = "
+                "acknowledged_knowledge_revision + 1 WHERE id = NEW.project_id;"
+            )
+        conn.execute(
+            "CREATE TRIGGER distort_apply_persistence AFTER INSERT ON receipts "
+            "WHEN NEW.path LIKE '%/apply' BEGIN " + statement + " END"
+            if mutation_stage != "event"
+            else "CREATE TRIGGER distort_apply_persistence AFTER INSERT ON events "
+            "WHEN NEW.type IN ('decision.applied', 'decision.incomplete') BEGIN "
+            + statement + " END"
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(client, project_id, claim, {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "persistence trigger must roll back",
+        }
+    }, f"fresh-{mutation_stage}-fence-apply")
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("scenario", ["candidate_free", "all_new", "all_redundant"])
+def test_fresh_apply_cas_allows_forward_knowledge_and_event_gaps(
+    client, scenario: str,
+) -> None:
+    project_id, claim, body = _fresh_cas_scenario(client, scenario)
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET knowledge_revision = knowledge_revision + 1, "
+            "event_seq = event_seq + 1 WHERE id = ?",
+            (project_id,),
+        )
+
+    first = _apply(client, project_id, claim, body, f"fresh-cas-{scenario}-forward")
+    replay = _apply(client, project_id, claim, body, f"fresh-cas-{scenario}-forward")
+
+    assert first.status_code == replay.status_code == 200
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == first.content
+
+
+@pytest.mark.parametrize("scenario", ["new", "mixed", "redundant"])
+def test_fresh_proposals_reject_relation_anchor_above_frozen_basis(
+    client, scenario: str,
+) -> None:
+    project_id, claim, body = _proposal_anchor_fixture(client, scenario)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    _advance_live_knowledge_and_optionally_corrupt_relation_anchor(
+        project_id, corrupt_anchor=True
+    )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    response = _apply(
+        client, project_id, claim, body, f"anchor-{scenario}-corrupt-apply"
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "INVALID_EVIDENCE_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_candidate_free_apply_blocks_corrupt_frozen_relation_anchor(client) -> None:
+    project_id, claim, _candidate_body = _proposal_anchor_fixture(client, "redundant")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    _advance_live_knowledge_and_optionally_corrupt_relation_anchor(
+        project_id, corrupt_anchor=True,
+    )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    response = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "corrupt_frozen_anchor",
+                "description": "must remain blocked without new candidates",
+            }
+        },
+        "candidate-free-corrupt-anchor-apply",
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "INVALID_EVIDENCE_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_corrupt_frozen_anchor_precedes_post_basis_relation_at_dispatcher_boundary(
+    client, tmp_path,
+) -> None:
+    project_id = _create_project(client, title="corrupt anchor plus post-basis relation")
+    condition = _record_condition_only_anchor(
+        client, project_id, "combined-anchor-condition"
+    )
+    claim = _claim(client, project_id, "combined-anchor-claim")
+    identity = DecisionIdentity(
+        execution_id=claim.headers["X-Rabbit-Execution-Id"],
+        project_epoch=int(claim.headers["X-Rabbit-Project-Epoch"]),
+        generation=int(claim.headers["X-Rabbit-Generation"]),
+        lease_expires_at=claim.headers["X-Rabbit-Lease-Expires-At"],
+        knowledge_revision=int(claim.headers["X-Rabbit-Knowledge-Revision"]),
+        planning_revision=int(claim.headers["X-Rabbit-Planning-Revision"]),
+        event_seq=int(claim.headers["X-Rabbit-Event-Seq"]),
+        snapshot_sha256=claim.headers["X-Rabbit-Snapshot-SHA256"],
+    )
+    frozen_snapshot = _snapshot(client, project_id, claim).content
+    project = ProjectDetail.model_validate(client.get(f"/projects/{project_id}").json())
+
+    hint = client.post(
+        f"/projects/{project_id}/hints",
+        headers={"Idempotency-Key": "combined-anchor-hint"},
+        json={"content": "legitimate post-basis hint", "creator": "operator"},
+    )
+    assert hint.status_code == 201, hint.text
+    _install_candidate_fact(project_id, "replacement")
+    relation, _, _ = command_evidence(
+        project_id=project_id,
+        command=SupersedesCommand(
+            command="supersedes",
+            expected_project_epoch=0,
+            reason="legitimate post-basis relation",
+            replaced_fact_id="origin",
+            replacement_fact_id="replacement",
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key="combined-anchor-relation",
+    )
+    assert condition["event_seq"] < identity.event_seq < relation.event_seq
+
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER evidence_events_update_guard")
+        stored = conn.execute(
+            "SELECT payload_json FROM events WHERE project_id = ? AND event_seq = ?",
+            (project_id, condition["event_seq"]),
+        ).fetchone()
+        payload = json.loads(stored["payload_json"])
+        payload["knowledge_revision"] = identity.knowledge_revision + 1
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(payload, separators=(",", ":")),
+                project_id,
+                condition["event_seq"],
+            ),
+        )
+
+    exact_delta = PlanDeltaRequest.model_validate({
+        "basis": identity.basis(),
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "combined_corruption",
+            "description": "retain this exact blocked plan",
+        },
+    }, strict=True).model_dump(mode="json", by_alias=True)
+    exact_key = "combined-anchor-apply"
+    store = DecisionRecoveryStore(tmp_path / "combined-anchor-recovery")
+    record = store.new_record(
+        project.project, make_config().workers[0], "graph_changed", "worker-identity"
+    )
+    record.update(
+        version=1,
+        status="commit_pending",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=frozen_snapshot.decode(),
+        commit_key=exact_key,
+        plan_delta=exact_delta,
+    )
+    store.save(record)
+    releases: list[str] = []
+
+    class RecoveryClient:
+        def apply_plan(self, target_project_id, target_identity, delta, key):
+            response = client.post(
+                f"/projects/{target_project_id}/decisions/"
+                f"{target_identity.execution_id}/apply",
+                headers=target_identity.request_headers() | {"Idempotency-Key": key},
+                json=delta.model_dump(mode="json", by_alias=True),
+            )
+            return ApiResult(
+                response.status_code,
+                response.json() if response.content else None,
+                response.text,
+                response.headers,
+            )
+
+        def release_decision(self, *_args, **_kwargs):
+            releases.append("release")
+            raise AssertionError("blocked invalid history must not release the Decision")
+
+    before = _fresh_apply_state(project_id, identity.execution_id)
+    outcome = decide.run_decision_receipt_recovery(
+        RecoveryClient(), store, store.load(project_id)
+    )
+
+    assert outcome == "needs_attention"
+    saved = store.load(project_id)
+    assert saved["status"] == "needs_attention"
+    assert saved["reason"] == "apply_blocked:INVALID_EVIDENCE_HISTORY"
+    assert saved["plan_delta"] == exact_delta
+    assert saved["commit_key"] == exact_key
+    assert releases == []
+    assert _fresh_apply_state(project_id, identity.execution_id) == before
+
+
+def test_corrupt_condition_materialization_precedes_post_basis_relation_stale(client) -> None:
+    project_id = _create_project(client, title="corrupt condition plus post-basis relation")
+    condition = _record_condition_only_anchor(
+        client, project_id, "combined-material-condition"
+    )
+    claim = _claim(client, project_id, "combined-material-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    _install_candidate_fact(project_id, "material-replacement")
+    relation, _, _ = command_evidence(
+        project_id=project_id,
+        command=SupersedesCommand(
+            command="supersedes",
+            expected_project_epoch=0,
+            reason="legitimate post-basis relation",
+            replaced_fact_id="origin",
+            replacement_fact_id="material-replacement",
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key="combined-material-relation",
+    )
+    assert condition["event_seq"] < int(claim.headers["X-Rabbit-Event-Seq"]) < relation.event_seq
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER evidence_condition_versions_immutable")
+        conn.execute(
+            "UPDATE evidence_condition_versions SET scope_label = ? "
+            "WHERE project_id = ? AND event_seq = ?",
+            ("corrupt materialized label", project_id, condition["event_seq"]),
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    rejected = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "combined_material_corruption",
+                "description": "material corruption must remain blocked",
+            }
+        },
+        "combined-material-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_EVIDENCE_HISTORY", rejected.text
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_proposal_allows_valid_knowledge_and_event_gap_and_replays(client) -> None:
+    project_id, claim, body = _proposal_anchor_fixture(client, "redundant-valid-gap")
+    _advance_live_knowledge_and_optionally_corrupt_relation_anchor(
+        project_id, corrupt_anchor=False
+    )
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ?",
+            (project_id,),
+        )
+
+    first = _apply(client, project_id, claim, body, "anchor-valid-gap-apply")
+    replay = _apply(client, project_id, claim, body, "anchor-valid-gap-apply")
+
+    assert first.status_code == replay.status_code == 200
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == first.content
+
+
+def test_all_redundant_replay_rejects_impossible_knowledge_revision(client) -> None:
+    project_id, claim, body = _proposal_anchor_fixture(client, "redundant")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    key = "redundant-impossible-revision-apply"
+    first = _apply(client, project_id, claim, body, key)
+    assert first.status_code == 200, first.text
+    assert first.json()["conflict_candidate_results"][0]["status"] == "already_recorded"
+
+    with db.get_conn() as conn:
+        receipt = conn.execute(
+            "SELECT response_body_json, response_meta_json FROM receipts "
+            "WHERE project_id = ? AND submission_key = ?",
+            (project_id, key),
+        ).fetchone()
+        response_body = json.loads(receipt["response_body_json"])
+        metadata = json.loads(receipt["response_meta_json"])
+        basis = metadata["input_basis"]
+        impossible_knowledge_revision = (
+            basis["knowledge_revision"]
+            + metadata["applied_event_seq"]
+            - basis["event_seq"]
+        )
+        response_body["knowledge_revision"] = impossible_knowledge_revision
+        metadata["result_knowledge_revision"] = impossible_knowledge_revision
+        response_sha256 = hashlib.sha256(
+            automation.canonical_json_bytes(response_body)
+        ).hexdigest()
+        metadata["response_sha256"] = response_sha256
+        terminal = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+            "AND execution_id = ? AND type IN ('decision.applied', 'decision.incomplete')",
+            (project_id, execution_id),
+        ).fetchone()
+        terminal_payload = json.loads(terminal["payload_json"])
+        assert "model_conflict_batch" not in terminal_payload
+        terminal_payload["response_sha256"] = response_sha256
+        conn.execute("DROP TRIGGER IF EXISTS evidence_events_update_guard")
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(terminal_payload, separators=(",", ":")),
+                project_id,
+                terminal["event_seq"],
+            ),
+        )
+        conn.execute(
+            "UPDATE receipts SET response_body_json = ?, response_meta_json = ? "
+            "WHERE project_id = ? AND submission_key = ?",
+            (
+                json.dumps(response_body, separators=(",", ":")),
+                json.dumps(metadata, separators=(",", ":")),
+                project_id,
+                key,
+            ),
+        )
+
+    replay = _apply(client, project_id, claim, body, key)
+
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "INVALID_APPLY_RECEIPT"
+
+
+def test_candidate_free_apply_blocks_invalid_frozen_anchor_after_live_change(client) -> None:
+    project_id, claim, _ = _proposal_anchor_fixture(client, "candidate-free")
+    _advance_live_knowledge_and_optionally_corrupt_relation_anchor(
+        project_id, corrupt_anchor=True
+    )
+    with db.get_conn() as conn:
+        next_event_seq = conn.execute(
+            "SELECT event_seq + 1 FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE projects SET event_seq = ? WHERE id = ?",
+            (next_event_seq, project_id),
+        )
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, actor_id, created_at, "
+            "payload_json) VALUES (?, ?, 'step.finished', 'test', ?, '{}')",
+            (project_id, next_event_seq, utcnow()),
+        )
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "candidate-free apply does not consume proposal authority",
+        }
+    }
+
+    response = _apply(client, project_id, claim, body, "candidate-free-anchor-apply")
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "INVALID_EVIDENCE_HISTORY"
+
+
+def _condition_only_candidate_fixture(client, suffix: str):
+    project_id = _create_project(client, title=f"condition-only candidate {suffix}")
+    condition = _record_condition_only_anchor(
+        client, project_id, f"condition-only-anchor-{suffix}"
+    )
+    for fact_id in ("candidate-a", "candidate-b"):
+        _install_candidate_fact(project_id, fact_id)
+    claim = _claim(client, project_id, f"condition-only-{suffix}-claim")
+    body = {
+        "no_op": {
+            "kind": "terminal_limitation",
+            "code": "blocked",
+            "description": "condition-only anchor candidate batch",
+        },
+        "conflict_candidates": [
+            {
+                "fact_ids": [fact_id, "origin"],
+                "evidence_ref": {"kind": "fact", "fact_id": "origin"},
+                "reason": f"all-new conflict {fact_id}",
+            }
+            for fact_id in ("candidate-a", "candidate-b")
+        ],
+        "candidate_model": {"driver": "mock", "configured_model_id": None},
+    }
+    return project_id, condition, claim, body
+
+
+def test_fresh_all_new_candidates_reject_corrupt_condition_only_revision_anchor(
+    client,
+) -> None:
+    project_id, condition, claim, body = _condition_only_candidate_fixture(
+        client, "corrupt"
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    above_basis = int(claim.headers["X-Rabbit-Knowledge-Revision"]) + 1
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER evidence_events_update_guard")
+        row = conn.execute(
+            "SELECT payload_json FROM events WHERE project_id = ? AND event_seq = ?",
+            (project_id, condition["event_seq"]),
+        ).fetchone()
+        payload = json.loads(row["payload_json"])
+        payload["knowledge_revision"] = above_basis
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(payload, separators=(",", ":")),
+                project_id,
+                condition["event_seq"],
+            ),
+        )
+        conn.execute(
+            "UPDATE projects SET knowledge_revision = ?, event_seq = event_seq + 1 "
+            "WHERE id = ?",
+            (above_basis, project_id),
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+
+    response = _apply(
+        client, project_id, claim, body, "condition-only-corrupt-anchor-apply"
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "INVALID_EVIDENCE_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_fresh_all_new_candidates_accept_valid_condition_only_revision_anchor(
+    client,
+) -> None:
+    project_id, _condition, claim, body = _condition_only_candidate_fixture(
+        client, "valid"
+    )
+
+    response = _apply(
+        client, project_id, claim, body, "condition-only-valid-anchor-apply"
+    )
+
+    assert response.status_code == 200, response.text
+    assert [
+        result["status"] for result in response.json()["conflict_candidate_results"]
+    ] == ["recorded", "recorded"]
+
+
+def test_candidate_graph_and_child_staging_roll_back_when_receipt_fails(
+    client, monkeypatch,
+) -> None:
+    project_id = _create_project(client, title="candidate staged rollback")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "candidate-rollback-claim")
+    body = _candidate_apply_body(claim)
+    body.pop("no_op")
+    body["steps"] = [{
+        "client_key": "rolled-back",
+        "from": ["origin"],
+        "description": "must roll back",
+        "priority": 0,
+    }]
+
+    def fail_receipt(*_args, **_kwargs):
+        raise RuntimeError("injected candidate receipt failure")
+
+    monkeypatch.setattr(automation, "record_receipt", fail_receipt)
+    blocked = _apply(client, project_id, claim, body, "candidate-rollback-apply")
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM steps WHERE project_id = ?", (project_id,)
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT 1 FROM events WHERE project_id = ? AND "
+            "type = 'evidence.relation.model_conflict_candidate'",
+            (project_id,),
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()[0] == "claimed"
+
+
+def test_candidate_relation_capacity_returns_stable_blocked_code_and_rolls_back(
+    client, monkeypatch,
+) -> None:
+    project_id = _create_project(client, title="candidate relation capacity")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "candidate-capacity-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    before = _fresh_apply_state(project_id, execution_id)
+    monkeypatch.setattr(automation, "MAX_EVIDENCE_RELATION_EVENTS", 0)
+
+    response = _apply(
+        client, project_id, claim, _candidate_apply_body(claim),
+        "candidate-capacity-apply",
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": {
+            "code": "EVIDENCE_RELATION_LIMIT",
+            "message": "Evidence relation history exceeds its limit",
+        }
+    }
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_invalid_relation_history_returns_stable_blocked_code_without_internal_text(
+    client, monkeypatch,
+) -> None:
+    from cairn.server import evidence as evidence_service
+
+    project_id = _create_project(client, title="invalid relation history apply")
+    claim = _claim(client, project_id, "invalid-history-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    before = _fresh_apply_state(project_id, execution_id)
+
+    def fail_history(*_args, **_kwargs):
+        raise ValueError("SECRET-INTERNAL-EVIDENCE-TEXT")
+
+    monkeypatch.setattr(evidence_service, "_load_relation_history", fail_history)
+    response = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "no_op": {
+                "kind": "terminal_limitation",
+                "code": "blocked",
+                "description": "preserve exact apply",
+            }
+        },
+        "invalid-history-apply",
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "code": "INVALID_EVIDENCE_HISTORY",
+        "message": "Stored evidence history cannot be projected safely",
+    }
+    assert "SECRET-INTERNAL-EVIDENCE-TEXT" not in response.text
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize(
+    ("failure", "status_code", "expected_code"),
+    [
+        (
+            {"code": "INVALID_EVIDENCE_HISTORY", "message": "internal model text"},
+            409,
+            "INVALID_EVIDENCE_HISTORY",
+        ),
+        (
+            {"code": "EVIDENCE_PROJECTION_TOO_LARGE", "message": "internal model text"},
+            413,
+            "EVIDENCE_PROJECTION_TOO_LARGE",
+        ),
+        ("Project snapshot exceeds 8 MiB", 413, "DECISION_SNAPSHOT_TOO_LARGE"),
+        ("Project snapshot cannot be canonicalized", 422, "INVALID_PROSPECTIVE_PROJECTION"),
+    ],
+)
+def test_prospective_projection_failure_returns_stable_code_and_rolls_back(
+    client, monkeypatch, failure, status_code, expected_code,
+) -> None:
+    from fastapi import HTTPException
+
+    project_id = _create_project(client, title=f"prospective blocked {expected_code}")
+    claim = _claim(client, project_id, f"prospective-{expected_code}-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    before = _fresh_apply_state(project_id, execution_id)
+
+    def fail_projection(*_args, **_kwargs):
+        raise HTTPException(status_code, failure)
+
+    monkeypatch.setattr(automation, "build_decision_snapshot", fail_projection)
+    response = _apply(
+        client,
+        project_id,
+        claim,
+        {
+            "steps": [{
+                "client_key": "rolled-back-projection-step",
+                "from": ["origin"],
+                "description": "must roll back",
+                "priority": 0,
+            }]
+        },
+        f"prospective-{expected_code}-apply",
+    )
+
+    assert response.status_code == status_code
+    assert response.json()["detail"]["code"] == expected_code
+    assert "internal model text" not in response.text
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_real_response_loss_recovery_replays_exact_candidate_apply_and_next_snapshot(
+    client, monkeypatch, tmp_path,
+) -> None:
+    project_id = _create_project(client, title="real candidate response loss recovery")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "real-loss-claim")
+    assert claim.status_code == 200, claim.text
+    identity = DecisionIdentity.from_headers(claim.headers)
+    snapshot_response = _snapshot(client, project_id, claim)
+    snapshot = ProjectDetail.model_validate_json(snapshot_response.content, strict=True)
+    delta = PlanDeltaRequest.model_validate(_candidate_apply_body(claim), strict=True)
+    config = make_config()
+    store = DecisionRecoveryStore(tmp_path / "real-response-loss")
+    record = store.new_record(
+        snapshot.project, config.workers[0], "initial", "worker-identity",
+    )
+    record.update(
+        version=2,
+        status="commit_pending",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=snapshot_response.content.decode("utf-8"),
+        context_policy="rabbit:decision-context:full-v1",
+        context_sha256="b" * 64,
+        plan_delta=delta.model_dump(mode="json", by_alias=True),
+    )
+    store.save(record)
+    outbound: list[tuple[bytes, str]] = []
+
+    class InProcessSession:
+        def request(self, method, url, *, data, headers, **_kwargs):
+            prepared = requests.Request(method, url, data=data, headers=headers).prepare()
+            body = prepared.body
+            assert isinstance(body, bytes)
+            outbound.append((body, prepared.headers["Idempotency-Key"]))
+            forwarded = client.request(
+                method,
+                urlsplit(url).path,
+                headers=dict(prepared.headers),
+                content=body,
+            )
+            if len(outbound) == 1:
+                # Commit reached the real route; only its response was lost.
+                raise requests.ConnectionError("injected response loss")
+            assert forwarded.headers["X-Rabbit-Receipt-Replayed"] == "true"
+            response = requests.Response()
+            response.status_code = forwarded.status_code
+            response.headers = requests.structures.CaseInsensitiveDict(forwarded.headers)
+            response._content = forwarded.content
+            response.url = url
+            response.request = prepared
+            return response
+
+        def close(self):
+            return None
+
+    recovery_client = CairnClient("http://in-process.invalid", internal_token=TEST_INTERNAL_TOKEN)
+    recovery_client._local.session = InProcessSession()
+    monkeypatch.setattr(
+        decide,
+        "get_driver",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("worker reran")),
+    )
+
+    outcome = decide.run_decision_receipt_recovery(
+        recovery_client, store, store.load(project_id),
+    )
+
+    expected_body = json.dumps(
+        delta.model_dump(mode="json", by_alias=True),
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    assert outcome == "success"
+    assert outbound == [
+        (expected_body, record["commit_key"]),
+        (expected_body, record["commit_key"]),
+    ]
+    assert store.load(project_id)["status"] == "done"
+
+    # A separate graph mutation legitimately triggers a later frozen Decision.
+    created_step = client.post(
+        f"/projects/{project_id}/steps",
+        json={
+            "from": ["origin"],
+            "description": "independently trigger review snapshot",
+            "creator": "operator",
+        },
+    )
+    assert created_step.status_code == 201, created_step.text
+    next_claim = _claim(
+        client, project_id, "post-candidate-review-claim", trigger="graph_changed",
+    )
+    assert next_claim.status_code == 200, next_claim.text
+    next_snapshot_response = _snapshot(client, project_id, next_claim)
+    next_identity_headers = dict(next_claim.headers)
+    next_identity_headers.update(next_snapshot_response.headers)
+    next_identity = DecisionIdentity.from_headers(next_identity_headers)
+    next_pin = derive_decision_context_pin(
+        next_snapshot_response.content,
+        next_identity,
+        project_id=project_id,
+        project_created_at=snapshot.project.created_at,
+    )
+    assert next_pin.context.evidence is not None
+    model_relation = next_pin.context.evidence.relations[-1]
+    assert model_relation.fact_ids == ["candidate-peer", "origin"]
+    assert model_relation.audit.actor_kind == "model"
+    assessments = {
+        assessment.fact_id: assessment
+        for assessment in next_pin.context.evidence.fact_assessments
+    }
+    assert assessments["candidate-peer"].status == "needs_review"
+    assert "conflict_candidate" in assessments["candidate-peer"].reason_codes
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        b"application/octet-stream",
+        b"application/x y+json",
+        b"application/+json",
+        b"application/vnd.rabbit+json; charset",
+        b"application/json; charset = utf-8",
+        b'application/json; profile="unterminated',
+        b'application/json; profile="caf\x01"',
+        b'application/json; profile="caf\\\x01"',
+        b"application/json; profile=\xe9",
+        b"application/vnd.rabbit+json; charset=utf-8\x01",
+    ],
+)
+def test_apply_route_never_consumes_unsupported_media_stream(
+    content_type: bytes,
+) -> None:
+    route = next(
+        candidate
+        for candidate in automation_router.router.routes
+        if candidate.path.endswith("/apply") and "POST" in candidate.methods
+    )
+    consumed = False
+
+    async def receive():
+        nonlocal consumed
+        consumed = True
+        raise AssertionError("non-JSON apply stream must not be consumed")
+
+    async def invoke():
+        request = Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/projects/p/decisions/e/apply",
+                "raw_path": b"/projects/p/decisions/e/apply",
+                "query_string": b"",
+                "headers": [
+                    (b"content-type", content_type),
+                    (b"content-length", str(1024 * 1024 + 1).encode("ascii")),
+                ],
+                "client": ("test", 1),
+                "server": ("testserver", 80),
+            },
+            receive,
+        )
+        return await route.get_route_handler()(request)
+
+    response = asyncio.run(invoke())
+    assert response.status_code == 415
+    assert consumed is False
+
+
+def test_apply_media_parser_rejects_many_empty_slots_linearly_before_receive() -> None:
+    content_type = b"application/json" + b"; " * 100_000 + b"broken"
+    parser = automation_router._MediaTypeParser(content_type)
+
+    assert parser.uses_json_body() is False
+    assert parser.character_inspections <= 4 * len(content_type) + 32
+
+    route = next(
+        candidate
+        for candidate in automation_router.router.routes
+        if candidate.path.endswith("/apply") and "POST" in candidate.methods
+    )
+    consumed = False
+
+    async def receive():
+        nonlocal consumed
+        consumed = True
+        raise AssertionError("malformed media stream must not be consumed")
+
+    async def invoke():
+        request = Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/projects/p/decisions/e/apply",
+                "raw_path": b"/projects/p/decisions/e/apply",
+                "query_string": b"",
+                "headers": [(b"content-type", content_type)],
+                "client": ("test", 1),
+                "server": ("testserver", 80),
+            },
+            receive,
+        )
+        return await route.get_route_handler()(request)
+
+    response = asyncio.run(invoke())
+    assert response.status_code == 415
+    assert consumed is False
+
+
+def test_apply_content_type_normalization_refreshes_cached_headers() -> None:
+    request = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/projects/p/decisions/e/apply",
+        "headers": [(b"Content-Type", b"application/json")],
+    })
+    _ = request.headers
+
+    content_type = automation_router._normalize_apply_content_type(request)
+
+    assert content_type == b"application/json"
+    assert request.scope["headers"] == [(b"content-type", b"application/json")]
+    assert request.headers["content-type"] == "application/json"
+
+
+def test_apply_route_never_consumes_multiple_content_type_fields() -> None:
+    route = next(
+        candidate
+        for candidate in automation_router.router.routes
+        if candidate.path.endswith("/apply") and "POST" in candidate.methods
+    )
+    consumed = False
+
+    async def receive():
+        nonlocal consumed
+        consumed = True
+        raise AssertionError("ambiguous apply stream must not be consumed")
+
+    async def invoke():
+        request = Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/projects/p/decisions/e/apply",
+                "raw_path": b"/projects/p/decisions/e/apply",
+                "query_string": b"",
+                "headers": [
+                    (b"Content-Type", b"application/json"),
+                    (b"content-TYPE", b"application/x y+json"),
+                ],
+                "client": ("test", 1),
+                "server": ("testserver", 80),
+            },
+            receive,
+        )
+        return await route.get_route_handler()(request)
+
+    response = asyncio.run(invoke())
+    assert response.status_code == 415
+    assert consumed is False
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/octet-stream",
+        "application/x y+json",
+        "application/+json",
+        "application/vnd.rabbit+json; charset",
+        "application/json; charset = utf-8",
+        'application/vnd.rabbit+json; charset="unterminated',
+        "text/vnd.rabbit+json",
+    ],
+)
+def test_apply_rejects_invalid_json_media_type_before_typed_parsing(
+    client, content_type: str,
+) -> None:
+    project_id = _create_project(client, title="non-json apply boundary")
+    claim = _claim(client, project_id, "non-json-claim")
+    response = client.post(
+        f"/projects/{project_id}/decisions/{claim.headers['X-Rabbit-Execution-Id']}/apply",
+        headers=_identity_headers(claim, key="non-json-apply") | {
+            "Content-Type": content_type
+        },
+        content=b"x" * (1024 * 1024 + 1),
+    )
+    assert response.status_code == 415
+    assert response.json() == {
+        "detail": {
+            "code": "INVALID_PLAN_DELTA",
+            "message": "PlanDelta request requires a JSON media type",
+        }
+    }
+
+
+def test_apply_accepts_json_body_without_content_type(client) -> None:
+    project_id = _create_project(client, title="missing apply media type")
+    claim = _claim(client, project_id, "missing-media-type-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    raw = json.dumps(
+        {
+            "basis": _basis(claim),
+            "steps": [{
+                "client_key": "missing-media-type-step",
+                "from": ["origin"],
+                "description": "Run without an explicit media type",
+                "priority": 0,
+            }],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    response = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/apply",
+        headers=_identity_headers(claim, key="missing-media-type-apply"),
+        content=raw,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["outcome"] == "planned"
+    assert "missing-media-type-step" in response.json()["created_steps"]
+
+
+@pytest.mark.parametrize(
+    ("raw_name", "content_type", "suffix"),
+    [
+        (b"Content-Type", b"application/json", "mixed-case-name"),
+        (
+            b"content-type",
+            b'application/json; profile="caf\xe9"',
+            "obs-text-quoted-string",
+        ),
+        (
+            b"content-type",
+            b'application/json; profile="caf\\\xe9"',
+            "obs-text-quoted-pair",
+        ),
+    ],
+)
+def test_apply_accepts_raw_content_type_name_and_obs_text_parameter(
+    client: TestClient,
+    raw_name: bytes,
+    content_type: bytes,
+    suffix: str,
+) -> None:
+    project_id = _create_project(client, title=f"raw media type {suffix}")
+    claim = _claim(client, project_id, f"{suffix}-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    body = json.dumps(
+        {
+            "basis": _basis(claim),
+            "steps": [{
+                "client_key": f"{suffix}-step",
+                "from": ["origin"],
+                "description": "Accept the raw media type field",
+                "priority": 0,
+            }],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    async def raw_header_app(scope, receive, send):
+        if scope["type"] == "http":
+            scope = dict(scope)
+            scope["headers"] = [
+                (raw_name if name.lower() == b"content-type" else name, value)
+                for name, value in scope["headers"]
+            ]
+        await app(scope, receive, send)
+
+    async def send_apply() -> httpx.Response:
+        raw_headers = [
+            (name.encode("ascii"), value.encode("ascii"))
+            for name, value in _identity_headers(
+                claim, key=f"{suffix}-apply"
+            ).items()
+        ] + [
+            (b"content-type", content_type),
+            (b"x-cairn-internal-token", TEST_INTERNAL_TOKEN.encode("ascii")),
+        ]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=raw_header_app),
+            base_url="http://testserver",
+        ) as raw_client:
+            return await raw_client.post(
+                f"/projects/{project_id}/decisions/{execution_id}/apply",
+                headers=raw_headers,
+                content=body,
+            )
+
+    response = asyncio.run(send_apply())
+
+    assert response.status_code == 200, response.text
+    assert response.json()["outcome"] == "planned"
+    assert f"{suffix}-step" in response.json()["created_steps"]
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/json;",
+        "application/json; ; charset=utf-8;;",
+        "application/json; charset=utf-8",
+        'Application/Vnd.Rabbit+JSON; charset="utf-8"; version=1',
+    ],
+)
+def test_apply_accepts_valid_json_media_type_parameters(
+    client, content_type: str,
+) -> None:
+    project_id = _create_project(client, title="parameterized apply media type")
+    claim = _claim(client, project_id, "parameterized-media-type-claim")
+    body = {
+        "basis": _basis(claim),
+        "steps": [{
+            "client_key": "parameterized-media-type-step",
+            "from": ["origin"],
+            "description": "Run with valid media type parameters",
+            "priority": 0,
+        }],
+    }
+
+    response = client.post(
+        f"/projects/{project_id}/decisions/"
+        f"{claim.headers['X-Rabbit-Execution-Id']}/apply",
+        headers=_identity_headers(claim, key="parameterized-media-type-apply") | {
+            "Content-Type": content_type
+        },
+        content=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["outcome"] == "planned"
+
+
+def test_apply_rejects_recursive_duplicate_json_members_without_echo(client) -> None:
+    project_id = _create_project(client, title="duplicate candidate JSON")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "duplicate-json-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    basis = json.dumps(_basis(claim), separators=(",", ":"))
+    raw = (
+        '{"basis":' + basis
+        + ',"no_op":{"kind":"work_remains"},'
+        '"conflict_candidates":[{"fact_ids":["origin","candidate-peer"],'
+        '"evidence_ref":{"kind":"fact","fact_id":"origin","fact_id":"secret"},'
+        '"reason":"safe"}],'
+        '"candidate_model":{"driver":"mock","configured_model_id":null}}'
+    )
+    response = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/apply",
+        headers=_identity_headers(claim, key="duplicate-json-apply") | {
+            "Content-Type": "application/json"
+        },
+        content=raw,
+    )
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": {"code": "INVALID_PLAN_DELTA", "message": "Invalid PlanDelta request"}
+    }
+    assert "secret" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("confirmed", "expected_status"),
+    [(False, "already_recorded"), (True, "already_confirmed")],
+)
+def test_redundant_model_candidate_returns_authoritative_operator_event_without_marker(
+    client, confirmed: bool, expected_status: str,
+) -> None:
+    project_id = _create_project(client, title=f"redundant candidate {confirmed}")
+    _install_candidate_fact(project_id)
+    candidate, _, _ = command_evidence(
+        project_id=project_id,
+        command=ConflictCandidateCommand(
+            command="conflict_candidate",
+            expected_project_epoch=0,
+            reason="operator observed a possible conflict",
+            fact_ids=["origin", "candidate-peer"],
+            evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+        ),
+        actor_id="user:test",
+        submission_key=f"operator-candidate-{confirmed}",
+    )
+    authoritative_event_seq = candidate.event_seq
+    if confirmed:
+        confirmation, _, _ = command_evidence(
+            project_id=project_id,
+            command=ConfirmConflictCommand(
+                command="confirm_conflict",
+                expected_project_epoch=0,
+                reason="operator confirmed the conflict",
+                fact_ids=["candidate-peer", "origin"],
+                candidate_event_seq=authoritative_event_seq,
+                evidence_ref=FactEvidenceRef(kind="fact", fact_id="origin"),
+            ),
+            actor_id="user:test",
+            submission_key="operator-confirmation",
+        )
+        authoritative_event_seq = confirmation.event_seq
+
+    claim = _claim(client, project_id, f"redundant-claim-{confirmed}")
+    applied = client.post(
+        f"/projects/{project_id}/decisions/{claim.headers['X-Rabbit-Execution-Id']}/apply",
+        headers=_identity_headers(claim, key=f"redundant-apply-{confirmed}"),
+        json=_candidate_apply_body(claim),
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["conflict_candidate_results"] == [{
+        "fact_ids": ["candidate-peer", "origin"],
+        "status": expected_status,
+        "event_seq": authoritative_event_seq,
+    }]
+    with db.get_conn() as conn:
+        terminal = conn.execute(
+            "SELECT payload_json FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type IN ('decision.applied', 'decision.incomplete')",
+            (project_id, claim.headers["X-Rabbit-Execution-Id"]),
+        ).fetchone()
+        model_count = conn.execute(
+            "SELECT count(*) FROM events WHERE project_id = ? "
+            "AND type = 'evidence.relation.model_conflict_candidate'",
+            (project_id,),
+        ).fetchone()[0]
+    assert "model_conflict_batch" not in json.loads(terminal["payload_json"])
+    assert model_count == 0
+
+
+def test_model_candidate_rejects_post_claim_endpoint_even_when_current_project_has_it(client) -> None:
+    project_id = _create_project(client, title="post claim candidate endpoint")
+    _install_candidate_fact(project_id)
+    claim = _claim(client, project_id, "post-claim-candidate-claim")
+    _install_candidate_fact(project_id, "post-claim")
+    body = _candidate_apply_body(claim, fact_id="post-claim")
+    response = client.post(
+        f"/projects/{project_id}/decisions/{claim.headers['X-Rabbit-Execution-Id']}/apply",
+        headers=_identity_headers(claim, key="post-claim-candidate-apply"),
+        json=body,
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "INVALID_PLAN_DELTA"
+
+
+@pytest.mark.parametrize("mutation", ["rewrite_priority", "delete_goal", "abort"])
+def test_apply_graph_triggers_cannot_change_or_abort_requested_mutations(
+    client, mutation: str,
+) -> None:
+    project_id = _create_project(client, title=f"graph trigger {mutation}")
+    root = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    target = client.post(
+        f"/projects/{project_id}/goals",
+        json={"description": "target", "parent_goal_id": root, "priority": 0, "creator": "operator"},
+    ).json()
+    claim = _claim(client, project_id, f"graph-trigger-{mutation}-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        if mutation == "rewrite_priority":
+            body = "UPDATE steps SET priority = 99 WHERE rowid = NEW.rowid;"
+        elif mutation == "delete_goal":
+            body = f"DELETE FROM goals WHERE id = '{target['id']}';"
+        else:
+            body = "SELECT RAISE(ABORT, 'blocked by test trigger');"
+        conn.execute(
+            "CREATE TRIGGER mutate_requested_step AFTER INSERT ON steps BEGIN "
+            + body + " END"
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+    rejected = _apply(
+        client, project_id, claim,
+        {"steps": [{
+            "client_key": "triggered-step", "from": ["origin"],
+            "description": "must survive exactly", "goal_id": target["id"], "priority": 3,
+        }]},
+        f"graph-trigger-{mutation}-apply",
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "GRAPH_WRITE_BLOCKED"
+    assert _fresh_apply_state(project_id, execution_id) == before
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM steps WHERE project_id = ? AND description = 'must survive exactly'",
+            (project_id,),
+        ).fetchone() is None
+
+
+@pytest.mark.parametrize("mutation", ["partial_display", "cleanup_attestation"])
+def test_apply_receipt_trigger_cannot_mutate_raw_authority_storage(
+    client, mutation: str,
+) -> None:
+    project_id = _create_project(client, title=f"receipt authority {mutation}")
+    claim = _claim(client, project_id, f"receipt-authority-{mutation}-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    statement = (
+        "UPDATE projects SET decide_trigger = 'forged' WHERE id = NEW.project_id;"
+        if mutation == "partial_display"
+        else "UPDATE executions SET cleanup_confirmed = 1 WHERE execution_id = NEW.execution_id;"
+    )
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER mutate_apply_authority AFTER INSERT ON receipts "
+            "WHEN NEW.path LIKE '%/apply' BEGIN " + statement + " END"
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+    rejected = _apply(
+        client, project_id, claim,
+        {"no_op": {"kind": "terminal_limitation", "code": "bounded", "description": "raw authority check"}},
+        f"receipt-authority-{mutation}-apply",
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("corruption", ["bool_knowledge", "bool_planning", "title"])
+def test_claim_replay_uses_exact_claim_commitment(client, corruption: str) -> None:
+    project_id = _create_project(client, title=f"claim replay exact {corruption}")
+    key = f"claim-replay-exact-{corruption}"
+    claim = _claim(client, project_id, key)
+    assert claim.status_code == 200
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT response_body_json, response_meta_json FROM receipts "
+            "WHERE project_id = ? AND submission_key = ?",
+            (project_id, key),
+        ).fetchone()
+        body = json.loads(row["response_body_json"])
+        meta = json.loads(row["response_meta_json"])
+        if corruption == "bool_knowledge":
+            meta["knowledge_revision"] = False
+        elif corruption == "bool_planning":
+            meta["planning_revision"] = False
+        else:
+            body["title"] = "modified title"
+        conn.execute(
+            "UPDATE receipts SET response_body_json = ?, response_meta_json = ? "
+            "WHERE project_id = ? AND submission_key = ?",
+            (json.dumps(body), json.dumps(meta), project_id, key),
+        )
+    replay = _claim(client, project_id, key)
+    assert replay.status_code == 409, replay.text
+
+
+@pytest.mark.parametrize("mutation", ["status", "body", "meta"])
+def test_fresh_claim_revalidates_trigger_mutated_receipt_and_rolls_back(
+    client, mutation: str,
+) -> None:
+    project_id = _create_project(client, title=f"fresh claim receipt {mutation}")
+    if mutation == "status":
+        statement = "UPDATE receipts SET status_code = 201 WHERE rowid = NEW.rowid;"
+    elif mutation == "body":
+        statement = (
+            "UPDATE receipts SET response_body_json = "
+            "json_set(response_body_json, '$.title', 'trigger title') WHERE rowid = NEW.rowid;"
+        )
+    else:
+        statement = "UPDATE receipts SET response_meta_json = '{}' WHERE rowid = NEW.rowid;"
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER mutate_claim_receipt AFTER INSERT ON receipts "
+            "WHEN NEW.path LIKE '%/decisions/claim' BEGIN " + statement + " END"
+        )
+    rejected = _claim(client, project_id, f"fresh-claim-trigger-{mutation}")
+    assert rejected.status_code == 409, rejected.text
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM executions WHERE project_id = ?", (project_id,)
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT 1 FROM receipts WHERE project_id = ? AND path LIKE '%/decisions/claim'",
+            (project_id,),
+        ).fetchone() is None
+
+
+def test_claim_first_lookup_bounds_overlong_json_integer(client) -> None:
+    project_id = _create_project(client, title="claim overlong integer")
+    key = "claim-overlong-integer"
+    assert _claim(client, project_id, key).status_code == 200
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT response_meta_json FROM receipts WHERE project_id = ? AND submission_key = ?",
+            (project_id, key),
+        ).fetchone()
+        meta = json.loads(row["response_meta_json"])
+        encoded = json.dumps(meta, separators=(",", ":"))
+        encoded = encoded.replace(
+            f'"knowledge_revision":{meta["knowledge_revision"]}',
+            '"knowledge_revision":' + "9" * 5000,
+        )
+        conn.execute(
+            "UPDATE receipts SET response_meta_json = ? WHERE project_id = ? AND submission_key = ?",
+            (encoded, project_id, key),
+        )
+    replay = _claim(client, project_id, key)
+    assert replay.status_code == 409, replay.text
+
+
+def test_fresh_claim_partial_display_trigger_rolls_back(client) -> None:
+    project_id = _create_project(client, title="claim partial display")
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER partial_claim_display AFTER INSERT ON receipts "
+            "WHEN NEW.path LIKE '%/decisions/claim' BEGIN "
+            "UPDATE projects SET decide_worker = NULL WHERE id = NEW.project_id; END"
+        )
+    rejected = _claim(client, project_id, "claim-partial-display")
+    assert rejected.status_code == 409, rejected.text
+    with db.get_conn() as conn:
+        project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        assert project["decide_worker"] is None and project["decide_trigger"] is None
+        assert conn.execute(
+            "SELECT 1 FROM executions WHERE project_id = ?", (project_id,)
+        ).fetchone() is None
+
+
+def test_fresh_heartbeat_revalidates_status_and_raw_state(client) -> None:
+    project_id = _create_project(client, title="heartbeat final commitment")
+    claim = _claim(client, project_id, "heartbeat-final-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    before = _fresh_apply_state(project_id, execution_id)
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER mutate_heartbeat_receipt AFTER INSERT ON receipts "
+            "WHEN NEW.path LIKE '%/heartbeat' BEGIN "
+            "UPDATE receipts SET status_code = 201 WHERE rowid = NEW.rowid; "
+            "UPDATE projects SET decide_trigger = 'forged' WHERE id = NEW.project_id; END"
+        )
+    response = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/heartbeat",
+        headers=_identity_headers(claim, key="heartbeat-final-key"),
+        json={"worker": "planner"},
+    )
+    assert response.status_code == 409, response.text
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("field", ["knowledge_revision", "planning_revision"])
+def test_heartbeat_replay_rejects_boolean_integer_metadata(client, field: str) -> None:
+    project_id = _create_project(client, title=f"heartbeat bool {field}")
+    claim = _claim(client, project_id, f"heartbeat-bool-{field}-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    key = f"heartbeat-bool-{field}"
+    first = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/heartbeat",
+        headers=_identity_headers(claim, key=key), json={"worker": "planner"},
+    )
+    assert first.status_code == 200, first.text
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT response_meta_json FROM receipts WHERE submission_key = ?", (key,),
+        ).fetchone()
+        meta = json.loads(row["response_meta_json"])
+        meta[field] = False
+        conn.execute(
+            "UPDATE receipts SET response_meta_json = ? WHERE submission_key = ?",
+            (json.dumps(meta, separators=(",", ":")), key),
+        )
+    replay = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/heartbeat",
+        headers=_identity_headers(claim, key=key), json={"worker": "planner"},
+    )
+    assert replay.status_code == 409, replay.text
+
+
+def test_historical_heartbeat_replays_after_newer_heartbeat(client) -> None:
+    project_id = _create_project(client, title="historical heartbeat replay")
+    claim = _claim(client, project_id, "historical-heartbeat-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    path = f"/projects/{project_id}/decisions/{execution_id}/heartbeat"
+    first = client.post(
+        path, headers=_identity_headers(claim, key="historical-heartbeat-1"),
+        json={"worker": "planner"},
+    )
+    assert first.status_code == 200, first.text
+    second = client.post(
+        path, headers=_identity_headers(claim, key="historical-heartbeat-2"),
+        json={"worker": "planner"},
+    )
+    assert second.status_code == 200, second.text
+    replay = client.post(
+        path, headers=_identity_headers(claim, key="historical-heartbeat-1"),
+        json={"worker": "planner"},
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+
+def test_terminal_decision_accepts_same_second_identical_compatibility_display(client) -> None:
+    project_id = _create_project(client, title="identical compatibility display")
+    claim = _claim(client, project_id, "identical-display-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    released = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/release",
+        headers=_identity_headers(claim, key="identical-display-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+    with db.get_conn() as conn:
+        claimed = conn.execute(
+            "SELECT created_at, payload_json FROM events WHERE execution_id = ? "
+            "AND type = 'decision.claimed'", (execution_id,),
+        ).fetchone()
+        trigger = json.loads(claimed["payload_json"])["trigger"]
+        conn.execute(
+            "UPDATE projects SET decide_worker = 'planner', decide_trigger = ?, "
+            "decide_started_at = ?, decide_last_heartbeat_at = ? WHERE id = ?",
+            (trigger, claimed["created_at"], claimed["created_at"], project_id),
+        )
+    response = _apply(
+        client, project_id, claim,
+        {"no_op": {"kind": "terminal_limitation", "code": "late", "description": "late result"}},
+        "identical-display-apply",
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "STALE_DECISION_FENCE"
+
+
+def test_terminal_decision_rejects_stopped_status_without_epoch_transition(client) -> None:
+    project_id = _create_project(client, title="stopped without epoch")
+    claim = _claim(client, project_id, "stopped-no-epoch-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    released = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/release",
+        headers=_identity_headers(claim, key="stopped-no-epoch-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+    with db.get_conn() as conn:
+        conn.execute("UPDATE projects SET status = 'stopped' WHERE id = ?", (project_id,))
+    response = _apply(
+        client, project_id, claim,
+        {"no_op": {"kind": "terminal_limitation", "code": "late", "description": "late result"}},
+        "stopped-no-epoch-apply",
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+
+
+@pytest.mark.parametrize("terminal", ["release", "expiry"])
+def test_step_update_is_stale_after_committed_execute_lifecycle(
+    client, monkeypatch, terminal: str,
+) -> None:
+    project_id = _create_project(client, title=f"execute lifecycle {terminal}")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "target", "priority": 0, "creator": "operator"},
+    ).json()
+    client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "backup", "priority": 0, "creator": "operator"},
+    )
+    decision = _claim(client, project_id, f"lifecycle-{terminal}-decision")
+    execute = _claim_execute(client, project_id, step["id"], f"lifecycle-{terminal}-execute")
+    if terminal == "release":
+        assert _release_execute(
+            client, project_id, step["id"], execute, f"lifecycle-{terminal}-terminal"
+        ).status_code == 200
+    else:
+        monkeypatch.setattr("cairn.server.services.utcnow", lambda: "2099-01-01T00:00:00Z")
+        with db.get_conn() as conn:
+            from cairn.server.services import expire_workers
+            expire_workers(conn, project_id)
+    rejected = _apply(
+        client, project_id, decision,
+        {"step_updates": [{"id": step["id"], "priority": 4}]},
+        f"lifecycle-{terminal}-apply",
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "STALE_DECISION_FENCE"
+
+
+def test_apply_rejects_terminal_decision_reason_swapped_from_release(client) -> None:
+    project_id = _create_project(client, title="terminal reason commitment")
+    claim = _claim(client, project_id, "terminal-reason-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    released = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/release",
+        headers=_identity_headers(claim, key="terminal-reason-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET reason = 'project_stopped' WHERE execution_id = ?",
+            (execution_id,),
+        )
+    rejected = _apply(client, project_id, claim, {
+        "no_op": {
+            "kind": "terminal_limitation", "code": "blocked",
+            "description": "must not treat a reason swap as stale",
+        }
+    }, "terminal-reason-apply")
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+
+
+def test_decision_heartbeat_rejects_uncommitted_extended_lease(client) -> None:
+    project_id = _create_project(client, title="forged heartbeat bootstrap")
+    claim = _claim(client, project_id, "forged-heartbeat-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2099-12-31T23:59:59Z' "
+            "WHERE execution_id = ?", (execution_id,),
+        )
+    response = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/heartbeat",
+        headers=_identity_headers(claim, key="forged-heartbeat-key"),
+        json={"worker": "planner"},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "Decision heartbeat receipt is invalid"
+
+
+def test_decision_multi_heartbeat_chain_preserves_historical_replay(client) -> None:
+    project_id = _create_project(client, title="heartbeat lease chain")
+    claim = _claim(client, project_id, "heartbeat-chain-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    path = f"/projects/{project_id}/decisions/{execution_id}/heartbeat"
+    first_headers = _identity_headers(claim, key="heartbeat-chain-first")
+    first = client.post(path, headers=first_headers, json={"worker": "planner"})
+    assert first.status_code == 200, first.text
+    second = client.post(
+        path,
+        headers=_identity_headers(first, key="heartbeat-chain-second"),
+        json={"worker": "planner"},
+    )
+    assert second.status_code == 200, second.text
+    replay = client.post(path, headers=first_headers, json={"worker": "planner"})
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+
+def test_release_verifies_just_written_receipt_status(client) -> None:
+    project_id = _create_project(client, title="release receipt status")
+    claim = _claim(client, project_id, "release-status-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER mutate_release_receipt AFTER INSERT ON receipts "
+            "WHEN NEW.path LIKE '%/release' BEGIN "
+            "UPDATE receipts SET status_code = 201 WHERE rowid = NEW.rowid; END"
+        )
+    response = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/release",
+        headers=_identity_headers(claim, key="release-status-key"),
+        json={"worker": "planner"},
+    )
+    assert response.status_code == 409, response.text
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?", (execution_id,)
+        ).fetchone()["status"] == "claimed"
+
+
+def test_fresh_apply_rejects_phantom_event_above_project_tip(client) -> None:
+    project_id = _create_project(client, title="phantom apply event")
+    claim = _claim(client, project_id, "phantom-event-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER add_phantom_goal_event AFTER INSERT ON events "
+            "WHEN NEW.type = 'decision.incomplete' BEGIN "
+            "INSERT INTO events(project_id,event_seq,type,execution_id,actor_id,created_at,payload_json) "
+            "VALUES(NEW.project_id,NEW.event_seq + 1,'goal.created',NEW.execution_id,NEW.actor_id,NEW.created_at,'{}'); END"
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+    response = _apply(client, project_id, claim, {
+        "no_op": {
+            "kind": "terminal_limitation", "code": "blocked",
+            "description": "phantom scheduling event must roll back",
+        }
+    }, "phantom-event-apply")
+    assert response.status_code == 409, response.text
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
+def test_apply_rolls_back_step_generation_trigger(client) -> None:
+    project_id = _create_project(client, title="generation trigger")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "reprioritize", "creator": "operator"},
+    ).json()
+    claim = _claim(client, project_id, "generation-trigger-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER mutate_step_generation AFTER UPDATE OF priority ON steps BEGIN "
+            "UPDATE steps SET generation = generation + 1 WHERE project_id = NEW.project_id AND id = NEW.id; END"
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+    response = _apply(
+        client, project_id, claim,
+        {"step_updates": [{"id": step["id"], "priority": 9}]},
+        "generation-trigger-apply",
+    )
+    assert response.status_code == 409, response.text
+    assert _fresh_apply_state(project_id, execution_id) == before

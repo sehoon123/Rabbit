@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import importlib.util
 import logging
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from cairn.dispatcher.config import LocalConfig
@@ -36,6 +39,10 @@ class LocalBackend:
         self._config = config
         root = config.workspace_root
         self._root = Path(root).expanduser() if root else Path.cwd()
+
+    @property
+    def workspace_root(self) -> Path:
+        return self._root
 
     def close(self) -> None:
         return None
@@ -72,6 +79,28 @@ class LocalBackend:
             raise ValueError(f"local file path must be absolute: {path}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+
+    @contextmanager
+    def stage_decision_context(self, content: str) -> Iterator[str]:
+        """Stage one private local Decide context for exactly one task attempt."""
+        directory = Path(tempfile.mkdtemp(prefix="cairn-decide-context-"))
+        target = directory / "decision-context.yaml"
+        try:
+            directory.chmod(0o700)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(target, flags, 0o600)
+            try:
+                os.fchmod(descriptor, 0o600)
+                with os.fdopen(descriptor, "w", encoding="utf-8", closefd=False) as handle:
+                    handle.write(content)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            finally:
+                os.close(descriptor)
+            yield str(target)
+        finally:
+            if directory.exists():
+                shutil.rmtree(directory)
 
     def needs_completed_cleanup(self, project_id: str) -> bool:
         return self._config.completed_action == "remove" and self._project_dir(project_id).exists()

@@ -306,7 +306,6 @@ V2_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 V3_SCHEMA_VERSION = 3
-LATEST_SCHEMA_VERSION = V3_SCHEMA_VERSION
 V3_SOURCE_ID = "rabbit:evidence-conditions:v3"
 V3_MIGRATION_STATEMENTS = (
     """CREATE TABLE evidence_condition_versions (
@@ -489,6 +488,258 @@ V3_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V3_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
+V4_SCHEMA_VERSION = 4
+V4_SOURCE_ID = "rabbit:evidence-relations:v4"
+V4_MIGRATION_STATEMENTS = (
+    "CREATE TEMP TABLE v4_relation_event_preflight "
+    "(accepted INTEGER NOT NULL CHECK (accepted = 0))",
+    """INSERT INTO v4_relation_event_preflight (accepted)
+        SELECT 1 FROM events
+        WHERE type IN ('evidence.relation.conflict_candidate',
+                       'evidence.relation.conflict_confirmed',
+                       'evidence.relation.supersedes')
+        LIMIT 1""",
+    "DROP TABLE v4_relation_event_preflight",
+    "DROP TRIGGER evidence_events_insert_guard",
+    "DROP TRIGGER evidence_events_negative_one_guard",
+    "DROP TRIGGER evidence_events_update_guard",
+    "DROP TRIGGER evidence_events_delete_guard",
+    """CREATE TRIGGER evidence_events_insert_guard
+        BEFORE INSERT ON events
+        WHEN EXISTS (
+                 SELECT 1 FROM events
+                 WHERE project_id = NEW.project_id AND event_seq = NEW.event_seq
+                   AND (type IN ('evidence.condition.bound',
+                                 'evidence.condition.advanced',
+                                 'evidence.condition.retracted',
+                                 'evidence.relation.conflict_candidate',
+                                 'evidence.relation.conflict_confirmed',
+                                 'evidence.relation.supersedes')
+                        OR NEW.type IN ('evidence.condition.bound',
+                                        'evidence.condition.advanced',
+                                        'evidence.condition.retracted',
+                                        'evidence.relation.conflict_candidate',
+                                        'evidence.relation.conflict_confirmed',
+                                        'evidence.relation.supersedes'))
+             )
+             OR (NEW.rowid != -1 AND EXISTS (
+                 SELECT 1 FROM events
+                 WHERE rowid = NEW.rowid
+                   AND (type IN ('evidence.condition.bound',
+                                 'evidence.condition.advanced',
+                                 'evidence.condition.retracted',
+                                 'evidence.relation.conflict_candidate',
+                                 'evidence.relation.conflict_confirmed',
+                                 'evidence.relation.supersedes')
+                        OR NEW.type IN ('evidence.condition.bound',
+                                        'evidence.condition.advanced',
+                                        'evidence.condition.retracted',
+                                        'evidence.relation.conflict_candidate',
+                                        'evidence.relation.conflict_confirmed',
+                                        'evidence.relation.supersedes'))
+             ))
+        BEGIN SELECT RAISE(ABORT, 'evidence events are immutable'); END""",
+    """CREATE TRIGGER evidence_events_negative_one_guard
+        AFTER INSERT ON events
+        WHEN NEW.rowid = -1
+             AND NEW.type IN ('evidence.condition.bound',
+                              'evidence.condition.advanced',
+                              'evidence.condition.retracted',
+                              'evidence.relation.conflict_candidate',
+                              'evidence.relation.conflict_confirmed',
+                              'evidence.relation.supersedes')
+        BEGIN SELECT RAISE(ABORT, 'evidence events cannot use rowid -1'); END""",
+    """CREATE TRIGGER evidence_events_update_guard
+        BEFORE UPDATE ON events
+        WHEN OLD.type IN ('evidence.condition.bound',
+                          'evidence.condition.advanced',
+                          'evidence.condition.retracted',
+                          'evidence.relation.conflict_candidate',
+                          'evidence.relation.conflict_confirmed',
+                          'evidence.relation.supersedes')
+             OR NEW.type IN ('evidence.condition.bound',
+                             'evidence.condition.advanced',
+                             'evidence.condition.retracted',
+                             'evidence.relation.conflict_candidate',
+                             'evidence.relation.conflict_confirmed',
+                             'evidence.relation.supersedes')
+             OR EXISTS (
+                 SELECT 1 FROM events
+                 WHERE rowid != OLD.rowid
+                   AND type IN ('evidence.condition.bound',
+                                'evidence.condition.advanced',
+                                'evidence.condition.retracted',
+                                'evidence.relation.conflict_candidate',
+                                'evidence.relation.conflict_confirmed',
+                                'evidence.relation.supersedes')
+                   AND ((project_id = NEW.project_id AND event_seq = NEW.event_seq)
+                        OR rowid = NEW.rowid)
+             )
+        BEGIN SELECT RAISE(ABORT, 'evidence events are immutable'); END""",
+    """CREATE TRIGGER evidence_events_delete_guard
+        BEFORE DELETE ON events
+        WHEN OLD.type IN ('evidence.condition.bound',
+                          'evidence.condition.advanced',
+                          'evidence.condition.retracted',
+                          'evidence.relation.conflict_candidate',
+                          'evidence.relation.conflict_confirmed',
+                          'evidence.relation.supersedes')
+             AND EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+        BEGIN SELECT RAISE(ABORT, 'evidence events are append-only'); END""",
+    """CREATE INDEX evidence_relation_events_by_project
+        ON events(project_id, event_seq)
+        WHERE type IN ('evidence.relation.conflict_candidate',
+                       'evidence.relation.conflict_confirmed',
+                       'evidence.relation.supersedes')""",
+)
+V4_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V4_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+V5_SCHEMA_VERSION = 5
+V5_SOURCE_ID = "rabbit:model-conflict-candidate-storage-guard:v5"
+_V5_MODEL_CONFLICT_EVENT_TYPE = "evidence.relation.model_conflict_candidate"
+_V5_MARKED_PARENT_EVENT_TYPES = ("decision.applied", "decision.incomplete")
+_V5_PROTECTED_EVENT_TYPES = (
+    "evidence.condition.bound",
+    "evidence.condition.advanced",
+    "evidence.condition.retracted",
+    "evidence.relation.conflict_candidate",
+    "evidence.relation.conflict_confirmed",
+    "evidence.relation.supersedes",
+    _V5_MODEL_CONFLICT_EVENT_TYPE,
+)
+
+
+def _v5_sql_literals(values: tuple[str, ...]) -> str:
+    return ", ".join(f"'{value}'" for value in values)
+
+
+def _v5_marker_predicate(row: str) -> str:
+    return (
+        f"{row}.type IN ({_v5_sql_literals(_V5_MARKED_PARENT_EVENT_TYPES)}) "
+        f"AND CASE WHEN json_valid({row}.payload_json) "
+        f"THEN json_type({row}.payload_json, '$.model_conflict_batch') = 'object' "
+        "ELSE 0 END"
+    )
+
+
+V5_MARKED_PARENT_EVENTS_PREDICATE = _v5_marker_predicate("events")
+
+
+def _v5_protected_row_predicate(row: str) -> str:
+    marker_predicate = (
+        V5_MARKED_PARENT_EVENTS_PREDICATE
+        if row == "events"
+        else _v5_marker_predicate(row)
+    )
+    return (
+        f"({row}.type IN ({_v5_sql_literals(_V5_PROTECTED_EVENT_TYPES)}) "
+        f"OR ({marker_predicate}))"
+    )
+
+
+V5_MIGRATION_STATEMENTS = (
+    "CREATE TEMP TABLE v5_model_conflict_event_preflight "
+    "(accepted INTEGER NOT NULL CHECK (accepted = 0))",
+    f"""INSERT INTO v5_model_conflict_event_preflight (accepted)
+        SELECT 1 FROM events
+        WHERE events.type = '{_V5_MODEL_CONFLICT_EVENT_TYPE}'
+           OR ({V5_MARKED_PARENT_EVENTS_PREDICATE})
+        LIMIT 1""",
+    "DROP TABLE v5_model_conflict_event_preflight",
+    "DROP TRIGGER evidence_events_insert_guard",
+    "DROP TRIGGER evidence_events_negative_one_guard",
+    "DROP TRIGGER evidence_events_update_guard",
+    "DROP TRIGGER evidence_events_delete_guard",
+    f"""CREATE TRIGGER evidence_events_insert_guard
+        BEFORE INSERT ON events
+        WHEN EXISTS (
+                 SELECT 1 FROM events
+                 WHERE events.project_id = NEW.project_id
+                   AND events.event_seq = NEW.event_seq
+                   AND ({_v5_protected_row_predicate("events")}
+                        OR {_v5_protected_row_predicate("NEW")})
+             )
+             OR (NEW.rowid != -1 AND EXISTS (
+                 SELECT 1 FROM events
+                 WHERE events.rowid = NEW.rowid
+                   AND ({_v5_protected_row_predicate("events")}
+                        OR {_v5_protected_row_predicate("NEW")})
+             ))
+        BEGIN SELECT RAISE(ABORT, 'evidence events are immutable'); END""",
+    f"""CREATE TRIGGER evidence_events_negative_one_guard
+        AFTER INSERT ON events
+        WHEN NEW.rowid = -1
+             AND {_v5_protected_row_predicate("NEW")}
+        BEGIN SELECT RAISE(ABORT, 'evidence events cannot use rowid -1'); END""",
+    f"""CREATE TRIGGER evidence_events_update_guard
+        BEFORE UPDATE ON events
+        WHEN {_v5_protected_row_predicate("OLD")}
+             OR {_v5_protected_row_predicate("NEW")}
+             OR EXISTS (
+                 SELECT 1 FROM events
+                 WHERE events.rowid != OLD.rowid
+                   AND {_v5_protected_row_predicate("events")}
+                   AND ((events.project_id = NEW.project_id
+                         AND events.event_seq = NEW.event_seq)
+                        OR events.rowid = NEW.rowid)
+             )
+        BEGIN SELECT RAISE(ABORT, 'evidence events are immutable'); END""",
+    f"""CREATE TRIGGER evidence_events_delete_guard
+        BEFORE DELETE ON events
+        WHEN {_v5_protected_row_predicate("OLD")}
+             AND EXISTS (
+                 SELECT 1 FROM projects WHERE projects.id = OLD.project_id
+             )
+        BEGIN SELECT RAISE(ABORT, 'evidence events are append-only'); END""",
+    f"""CREATE INDEX model_conflict_candidate_events_by_project
+        ON events(project_id, event_seq)
+        WHERE events.type = '{_V5_MODEL_CONFLICT_EVENT_TYPE}'""",
+    f"""CREATE INDEX model_conflict_parent_events_by_project
+        ON events(project_id, event_seq)
+        WHERE {V5_MARKED_PARENT_EVENTS_PREDICATE}""",
+)
+V5_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V5_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+V6_SCHEMA_VERSION = 6
+V6_SOURCE_ID = "rabbit:model-terminal-events-by-execution:v6"
+V6_MIGRATION_STATEMENTS = (
+    """CREATE INDEX model_terminal_events_by_execution
+        ON events(project_id, execution_id, event_seq)
+        WHERE execution_id IS NOT NULL
+          AND type IN ('decision.applied', 'decision.incomplete')""",
+)
+V6_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V6_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+V7_SCHEMA_VERSION = 7
+V7_SOURCE_ID = "rabbit:model-conflict-children-by-execution:v7"
+V7_MIGRATION_STATEMENTS = (
+    """CREATE INDEX model_conflict_children_by_execution
+        ON events(project_id, execution_id, event_seq)
+        WHERE execution_id IS NOT NULL
+          AND type = 'evidence.relation.model_conflict_candidate'""",
+)
+V7_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V7_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+V8_SCHEMA_VERSION = 8
+LATEST_SCHEMA_VERSION = V8_SCHEMA_VERSION
+V8_SOURCE_ID = "rabbit:events-by-execution:v8"
+V8_MIGRATION_STATEMENTS = (
+    """CREATE INDEX events_by_execution
+        ON events(project_id, execution_id, event_seq)
+        WHERE execution_id IS NOT NULL""",
+)
+V8_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V8_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
 
 @dataclass(frozen=True)
 class Migration:
@@ -502,6 +753,11 @@ MIGRATIONS = (
     Migration(R1_SCHEMA_VERSION, R1_SOURCE_COMMIT, R1_MIGRATION_CHECKSUM, "_execute_r1_migration"),
     Migration(V2_SCHEMA_VERSION, V2_SOURCE_ID, V2_MIGRATION_CHECKSUM, "_execute_v2_migration"),
     Migration(V3_SCHEMA_VERSION, V3_SOURCE_ID, V3_MIGRATION_CHECKSUM, "_execute_v3_migration"),
+    Migration(V4_SCHEMA_VERSION, V4_SOURCE_ID, V4_MIGRATION_CHECKSUM, "_execute_v4_migration"),
+    Migration(V5_SCHEMA_VERSION, V5_SOURCE_ID, V5_MIGRATION_CHECKSUM, "_execute_v5_migration"),
+    Migration(V6_SCHEMA_VERSION, V6_SOURCE_ID, V6_MIGRATION_CHECKSUM, "_execute_v6_migration"),
+    Migration(V7_SCHEMA_VERSION, V7_SOURCE_ID, V7_MIGRATION_CHECKSUM, "_execute_v7_migration"),
+    Migration(V8_SCHEMA_VERSION, V8_SOURCE_ID, V8_MIGRATION_CHECKSUM, "_execute_v8_migration"),
 )
 
 
@@ -607,6 +863,31 @@ def _execute_v2_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v3_migration(conn: sqlite3.Connection) -> None:
     for statement in V3_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v4_migration(conn: sqlite3.Connection) -> None:
+    for statement in V4_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v5_migration(conn: sqlite3.Connection) -> None:
+    for statement in V5_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v6_migration(conn: sqlite3.Connection) -> None:
+    for statement in V6_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v7_migration(conn: sqlite3.Connection) -> None:
+    for statement in V7_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v8_migration(conn: sqlite3.Connection) -> None:
+    for statement in V8_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 

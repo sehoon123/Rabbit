@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.workers.base import DriverResult, SeedSessionDriver
 from cairn.dispatcher.workers.health import HealthResult, http_ping, proxies_from_env
@@ -11,8 +13,16 @@ ANTHROPIC_VERSION = "2023-06-01"
 class ClaudeCodeDriver(SeedSessionDriver):
     type_name = "claudecode"
 
+    def __init__(self, local: bool = False):
+        self.local = local
+
     def local_binary(self, worker: WorkerConfig | None = None) -> str | None:
         return "claude"
+
+    def candidate_model_id(self, worker: WorkerConfig) -> str | None:
+        if self.local:
+            return ({**os.environ, **worker.env}).get("ANTHROPIC_MODEL")
+        return worker.env.get("ANTHROPIC_MODEL")
 
     def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
         env = worker.env

@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 
 from fastapi import HTTPException, Request
+
+if TYPE_CHECKING:
+    from cairn.server.evidence import _EvidenceCommitmentPrefix
 
 from cairn.server.models import (
     Fact,
@@ -71,11 +74,24 @@ def record_planning_change(
     knowledge_update = "knowledge_revision = knowledge_revision + 1, " if increment_knowledge else ""
     updated = conn.execute(
         f"UPDATE projects SET {knowledge_update}planning_revision = planning_revision + 1, "
-        "event_seq = event_seq + 1 WHERE id = ?",
-        (project_id,),
+        "event_seq = event_seq + 1 WHERE id = ? "
+        "AND typeof(knowledge_revision) = 'integer' "
+        "AND typeof(planning_revision) = 'integer' "
+        "AND typeof(event_seq) = 'integer' "
+        "AND knowledge_revision >= 0 AND knowledge_revision "
+        + ("< ? " if increment_knowledge else "<= ? ")
+        + "AND planning_revision >= 0 AND planning_revision < ? "
+        "AND event_seq >= 0 AND event_seq < ?",
+        (project_id, 2**53 - 1, 2**53 - 1, 2**53 - 1),
     )
     if updated.rowcount != 1:
-        raise HTTPException(404, "Project not found")
+        exists = conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if exists is None:
+            raise HTTPException(404, "Project not found")
+        raise HTTPException(
+            409,
+            {"code": "PROJECT_REVISION_LIMIT", "message": "Project counters cannot be advanced safely"},
+        )
     row = conn.execute(
         "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
         (project_id,),
@@ -126,16 +142,26 @@ def _next_scoped_id(
         "INSERT OR IGNORE INTO scoped_counters (project_id, kind, value) VALUES (?, ?, 0)",
         (project_id, kind),
     )
-    conn.execute(
-        "UPDATE scoped_counters SET value = value + 1 WHERE project_id = ? AND kind = ?",
-        (project_id, kind),
+    updated = conn.execute(
+        "UPDATE scoped_counters SET value = value + 1 WHERE project_id = ? AND kind = ? "
+        "AND typeof(value) = 'integer' AND value >= 0 AND value < ?",
+        (project_id, kind, 2**53 - 1),
     )
+    if updated.rowcount != 1:
+        raise ValueError("scoped counter storage is invalid or exhausted")
     row = conn.execute(
-        "SELECT value FROM scoped_counters WHERE project_id = ? AND kind = ?",
+        "SELECT typeof(value) AS storage_type, value FROM scoped_counters "
+        "WHERE project_id = ? AND kind = ? LIMIT 2",
         (project_id, kind),
-    ).fetchone()
-    assert row is not None
-    return f"{prefix}{row['value']:03d}"
+    ).fetchall()
+    if (
+        len(row) != 1
+        or row[0]["storage_type"] != "integer"
+        or type(row[0]["value"]) is not int
+        or not 1 <= row[0]["value"] <= 2**53 - 1
+    ):
+        raise ValueError("scoped counter storage is invalid")
+    return f"{prefix}{row[0]['value']:03d}"
 
 
 def next_fact_id(conn: sqlite3.Connection, project_id: str) -> str:
@@ -495,6 +521,8 @@ def build_project_detail(
     project_id: str,
     *,
     project_row: sqlite3.Row | None = None,
+    include_evidence: bool = True,
+    evidence_commitment_prefix: _EvidenceCommitmentPrefix | None = None,
 ) -> ProjectDetail:
     """Build the canonical live graph projection without mutating lease state."""
     row = project_row if project_row is not None else get_project_or_404(conn, project_id)
@@ -506,13 +534,29 @@ def build_project_detail(
     hints = conn.execute(
         "SELECT * FROM hints WHERE project_id = ? ORDER BY created_at, id", (project_id,)
     ).fetchall()
+    fact_models = [fact_to_model(conn, fact) for fact in facts]
+    step_models = build_steps(conn, project_id)
+    evidence = None
+    if include_evidence:
+        # Local import avoids the evidence command service's dependency on revision helpers.
+        from cairn.server.evidence import build_evidence_view
+
+        evidence = build_evidence_view(
+            conn,
+            project_id,
+            facts=fact_models,
+            steps=step_models,
+            commitment_prefix=evidence_commitment_prefix,
+        )
+
     return ProjectDetail(
         project=project_meta_from_row(row),
-        facts=[fact_to_model(conn, fact) for fact in facts],
-        steps=build_steps(conn, project_id),
+        facts=fact_models,
+        steps=step_models,
         goals=build_goals(conn, project_id),
         findings=build_findings(conn, project_id),
         hints=[Hint(**dict(hint)) for hint in hints],
+        evidence=evidence,
     )
 
 

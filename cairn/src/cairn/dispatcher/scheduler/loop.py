@@ -16,6 +16,7 @@ from pathlib import Path
 import requests
 
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
+from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
     ApiResult,
@@ -23,9 +24,11 @@ from cairn.dispatcher.protocol.client import (
     DecisionClaim,
     DecisionIdentity,
     ExecuteIdentity,
+    ProjectEvidenceProjectionUnavailable,
     ProtocolError,
     SchedulingMetadataUnavailable,
     SchedulingProjectDetail,
+    _project_evidence_projection_unavailable,
 )
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
@@ -59,6 +62,22 @@ UNHEALTHY_RETRY_AFTER_SECONDS = 5
 REJECTED_RETRY_AFTER_SECONDS = 5
 FAILED_RETRY_BASE_SECONDS = 5
 FAILED_RETRY_MAX_SECONDS = 300
+
+
+def _quarantine_decision_context(
+    store: DecisionRecoveryStore,
+    record: dict,
+    *,
+    reason: str,
+) -> None:
+    record.update(status="needs_attention", reason=reason, retry_after=0)
+    try:
+        store.save(record)
+    except Exception:
+        LOG.exception(
+            "保存 scheduler DecisionContext quarantine 失败 项目=%s 原因=%s",
+            record.get("project_id"), reason,
+        )
 
 
 @dataclass(slots=True)
@@ -347,6 +366,7 @@ class DispatcherLoop:
             for summary in summaries
             for suffix in (
                 "needs_reconciliation",
+                "evidence_projection_unavailable",
                 "scheduling_metadata_unavailable",
                 "scheduling_metadata_invalid",
             )
@@ -354,6 +374,7 @@ class DispatcherLoop:
         for scope in list(self._log_state):
             if scope.startswith("project:") and scope.endswith((
                 ":needs_reconciliation",
+                ":evidence_projection_unavailable",
                 ":scheduling_metadata_unavailable",
                 ":scheduling_metadata_invalid",
             )) and scope not in current_scopes:
@@ -480,6 +501,16 @@ class DispatcherLoop:
         else:
             try:
                 scheduling = self.client.get_project_for_scheduling(summary.id)
+            except ProjectEvidenceProjectionUnavailable as exc:
+                self._log_changed(
+                    f"project:{summary.id}:evidence_projection_unavailable",
+                    logging.ERROR,
+                    "evidence projection unavailable; Project unavailable for this tick "
+                    "项目=%s code=%s",
+                    summary.id,
+                    exc.code,
+                )
+                view = None
             except SchedulingMetadataUnavailable as exc:
                 self._log_changed(
                     f"project:{summary.id}:scheduling_metadata_unavailable",
@@ -497,6 +528,7 @@ class DispatcherLoop:
                 )
                 view = None
             else:
+                self._clear_log_state(f"project:{summary.id}:evidence_projection_unavailable")
                 self._clear_log_state(f"project:{summary.id}:scheduling_metadata_unavailable")
                 self._clear_log_state(f"project:{summary.id}:scheduling_metadata_invalid")
                 self._update_project_reconciliation_attention(summary, scheduling)
@@ -749,7 +781,18 @@ class DispatcherLoop:
                 record["claim_key"],
             )
             if not claim.ok:
-                if claim.status_code == 0 or claim.uncertain or claim.status_code >= 500:
+                projection_error = _project_evidence_projection_unavailable(
+                    claim.status_code, claim.data, project.project.id
+                )
+                if projection_error is not None:
+                    record.update(
+                        status="claim_pending",
+                        reason=f"claim_projection_unavailable:{projection_error.code}",
+                        retry_after=time.time() + min(
+                            60, 2 ** min(record["claim_attempts"], 5)
+                        ),
+                    )
+                elif claim.status_code == 0 or claim.uncertain or claim.status_code >= 500:
                     record.update(
                         status="claim_pending",
                         reason="claim_outcome_uncertain",
@@ -797,7 +840,46 @@ class DispatcherLoop:
             store.save(record)
             status = "snapshot_pending"
 
+        # A present legacy snapshot is a checkpoint, not an optional cache.  Validate
+        # it before renewing authority so malformed evidence cannot keep a claim alive
+        # or reach the v2 upgrade's encode step.
+        if status == "snapshot_pending" and record.get("version") == 1:
+            try:
+                store.validate_legacy_snapshot_pending(record)
+            except Exception:
+                LOG.exception(
+                    "旧版 Decision snapshot checkpoint 无效 项目=%s",
+                    project.project.id,
+                )
+                return False
+
         identity = store.identity(record)
+        if status == "running" and record.get("version") == 2:
+            snapshot_bytes = record["snapshot_json"].encode("utf-8")
+            try:
+                context_pin = derive_decision_context_pin(
+                    snapshot_bytes,
+                    identity,
+                    project_id=project.project.id,
+                    project_created_at=record["project_instance"][0],
+                )
+            except Exception as exc:
+                _quarantine_decision_context(
+                    store,
+                    record,
+                    reason=f"context_rebuild_failed:{type(exc).__name__}",
+                )
+                return False
+            if not context_pin.matches(
+                record.get("context_policy"), record.get("context_sha256")
+            ):
+                _quarantine_decision_context(
+                    store,
+                    record,
+                    reason="decision_context_pin_mismatch",
+                )
+                return False
+
         if status in {"snapshot_pending", "running"}:
             state_result = self.client.get_decision_state(project.project.id, identity)
             if not state_result.ok:
@@ -841,7 +923,6 @@ class DispatcherLoop:
                     )
                 store.save(record)
                 return False
-            record.pop("authority_attempts", None)
             heartbeat = self.client.heartbeat_decision(
                 project.project.id, worker.name, identity,
             )
@@ -867,45 +948,105 @@ class DispatcherLoop:
             identity = refreshed
             record.update(lease_expires_at=identity.lease_expires_at, retry_after=0)
             store.save(record)
-        if status == "snapshot_pending":
-            try:
-                snapshot_bytes = self.client.get_decision_snapshot(
-                    project.project.id, identity,
-                )
-            except ProtocolError as exc:
-                if exc.status_code == 0 or exc.status_code >= 500:
-                    record.update(
-                        status="snapshot_pending",
-                        reason="snapshot_outcome_uncertain",
-                        retry_after=time.time() + 2,
-                    )
-                else:
-                    record.update(
-                        status="release_pending",
-                        release_outcome="snapshot_rejected",
-                        reason=f"snapshot_rejected:{exc.status_code}",
-                        retry_after=0,
-                    )
-                store.save(record)
-                if record["status"] != "release_pending":
-                    return False
-                snapshot = project
-                snapshot_bytes = b""
-            else:
-                snapshot = ProjectDetail.model_validate_json(snapshot_bytes, strict=True)
+
+            if record.get("version") == 1 and record["status"] == "running":
                 record.update(
-                    status="running",
+                    status="release_pending",
+                    release_outcome="snapshot_rejected",
+                    reason="legacy_context_unpinned",
+                    retry_after=0,
+                )
+                store.save(record)
+                return False
+
+        status = record["status"]
+        if status == "snapshot_pending":
+            if "snapshot_json" in record:
+                snapshot_bytes = record["snapshot_json"].encode("utf-8")
+                if record.get("version") == 1:
+                    record.update(version=2, reason="", retry_after=0)
+                    try:
+                        store.save(record)
+                    except Exception:
+                        LOG.exception(
+                            "升级 Decision snapshot checkpoint 失败 项目=%s",
+                            project.project.id,
+                        )
+                        return False
+            else:
+                try:
+                    snapshot_bytes = self.client.get_decision_snapshot(
+                        project.project.id, identity,
+                    )
+                except ProtocolError as exc:
+                    if exc.status_code == 0 or exc.status_code >= 500:
+                        record.update(
+                            status="snapshot_pending",
+                            reason="snapshot_outcome_uncertain",
+                            retry_after=time.time() + 2,
+                        )
+                    else:
+                        record.update(
+                            status="release_pending",
+                            release_outcome="snapshot_rejected",
+                            reason=f"snapshot_rejected:{exc.status_code}",
+                            retry_after=0,
+                        )
+                    store.save(record)
+                    return False
+
+                record.update(
+                    version=2,
+                    status="snapshot_pending",
                     snapshot_json=snapshot_bytes.decode("utf-8"),
                     reason="",
                     retry_after=0,
                 )
+                try:
+                    store.save(record)
+                except Exception:
+                    LOG.exception(
+                        "保存 Decision snapshot checkpoint 失败 项目=%s",
+                        project.project.id,
+                    )
+                    return False
+
+            try:
+                context_pin = derive_decision_context_pin(
+                    snapshot_bytes,
+                    identity,
+                    project_id=project.project.id,
+                    project_created_at=record["project_instance"][0],
+                )
+            except Exception as exc:
+                record.update(
+                    version=2,
+                    status="release_pending",
+                    release_outcome="snapshot_rejected",
+                    reason=f"snapshot_rejected:{type(exc).__name__}",
+                    retry_after=0,
+                )
                 store.save(record)
-        elif status in {"running", "commit_pending"}:
-            snapshot_bytes = record["snapshot_json"].encode("utf-8")
-            snapshot = ProjectDetail.model_validate_json(snapshot_bytes, strict=True)
-        elif status == "release_pending":
-            snapshot = project
-            snapshot_bytes = b""
+                return False
+
+            record.update(
+                version=2,
+                status="running",
+                context_policy=context_pin.policy,
+                context_sha256=context_pin.sha256,
+                reason="",
+                retry_after=0,
+            )
+            try:
+                store.save(record)
+            except Exception:
+                LOG.exception(
+                    "保存 DecisionContext pin 失败 项目=%s", project.project.id,
+                )
+                return False
+        elif status == "running":
+            if record.get("version") != 2:
+                return False
         else:
             return False
 
@@ -915,8 +1056,7 @@ class DispatcherLoop:
                 self.config,
                 self.client,
                 self.container_manager,
-                snapshot,
-                snapshot_bytes,
+                project.project.id,
                 worker,
                 identity,
                 record["release_key"],

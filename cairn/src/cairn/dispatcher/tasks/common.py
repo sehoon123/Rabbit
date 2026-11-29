@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import logging
 import uuid
 import time
@@ -11,6 +13,7 @@ from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIden
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
+from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.process import ProcessResult
 
 PROCESS_COMMUNICATE_GRACE_SECONDS = 15
@@ -23,6 +26,10 @@ LOG = logging.getLogger(__name__)
 class ConcludeWriteResult:
     status: str
     fact_id: str | None = None
+
+
+class WorkerProcessAdmissionError(RuntimeError):
+    """Raised when a final admission check vetoes process start."""
 
 
 def preview(text: str, limit: int = LOG_PREVIEW_LIMIT) -> str:
@@ -60,6 +67,19 @@ def task_healthcheck_enabled(config: DispatchConfig) -> bool:
     return config.runtime.worker_healthcheck == "startup_and_task"
 
 
+def _stage_snapshot_reference(
+    container_manager: ContainerManager,
+    container_name: str,
+    content: str,
+    *,
+    phase: str,
+    filename: str,
+) -> str:
+    path = f"{GRAPH_SNAPSHOT_ROOT}/{phase}-{uuid.uuid4().hex[:12]}/{filename}"
+    container_manager.write_text_file(container_name, path, content)
+    return path
+
+
 def write_graph_snapshot_reference(
     container_manager: ContainerManager,
     container_name: str,
@@ -67,14 +87,50 @@ def write_graph_snapshot_reference(
     *,
     phase: str,
 ) -> str:
-    path = f"{GRAPH_SNAPSHOT_ROOT}/{phase}-{uuid.uuid4().hex[:12]}/graph.yaml"
-    container_manager.write_text_file(container_name, path, graph_yaml)
+    path = _stage_snapshot_reference(
+        container_manager,
+        container_name,
+        graph_yaml,
+        phase=phase,
+        filename="graph.yaml",
+    )
     return (
         "The graph YAML snapshot is stored in this file inside the current container:\n\n"
         f"{path}\n\n"
         "Before using the graph, read the entire file and treat its contents as the YAML snapshot "
         "for this Graph section."
     )
+
+
+def _decision_context_reference(path: str, *, local: bool) -> str:
+    location = "on the local host" if local else "inside the current container"
+    return (
+        "The DecisionContext YAML snapshot for the Context section is stored in this file "
+        f"{location}:\n\n"
+        f"{path}\n\n"
+        "Before using it, read the entire file and treat its contents as the DecisionContext "
+        "YAML snapshot for the Context section."
+    )
+
+
+@contextmanager
+def write_decision_context_reference(
+    container_manager: ContainerManager,
+    container_name: str,
+    context_yaml: str,
+) -> Iterator[str]:
+    if isinstance(container_manager, LocalBackend):
+        with container_manager.stage_decision_context(context_yaml) as path:
+            yield _decision_context_reference(path, local=True)
+        return
+    path = _stage_snapshot_reference(
+        container_manager,
+        container_name,
+        context_yaml,
+        phase="decide",
+        filename="decision-context.yaml",
+    )
+    yield _decision_context_reference(path, local=False)
 
 
 def run_worker_process(
@@ -87,6 +143,7 @@ def run_worker_process(
     timeout_seconds: int,
     lease: HeartbeatLease | None = None,
     cancellation: TaskCancellation | None = None,
+    pre_start_admission: Callable[[], bool] | None = None,
 ) -> ProcessResult:
     LOG.info(
         "开始执行 容器=%s 工人=%s 阶段=%s 超时=%s秒",
@@ -95,6 +152,8 @@ def run_worker_process(
     process = container_manager.build_exec_process(
         container_name, dict(worker.env), argv, timeout_seconds=timeout_seconds,
     )
+    if pre_start_admission is not None and not pre_start_admission():
+        raise WorkerProcessAdmissionError("worker process admission rejected")
     started = time.perf_counter()
     process.start()
     if lease is not None:
@@ -103,10 +162,15 @@ def run_worker_process(
         cancellation.attach_process(process)
     try:
         result = process.communicate(timeout=communicate_timeout(timeout_seconds))
+        metrics: dict = {}
+        if worker.type == "pi":
+            try:
+                metrics = pi_run_metrics(result.stdout)
+            except Exception:  # diagnostics must never alter worker output handling
+                LOG.info("Pi 诊断不可用 类型=%s", type(result.stdout).__name__)
         LOG.info("进程阶段指标 容器=%s 工人=%s 阶段=%s 耗时=%sms 超时=%s 取消=%s 返回码=%s 指标=%s",
                  container_name, worker.name, phase, int((time.perf_counter()-started)*1000),
-                 result.timed_out, result.cancelled, result.returncode,
-                 pi_run_metrics(result.stdout) if worker.type == "pi" else {})
+                 result.timed_out, result.cancelled, result.returncode, metrics)
         return result
     finally:
         if lease is not None:
@@ -119,7 +183,7 @@ def project_allows_conclude_fallback(
     client: CairnClient, project_id: str, *, worker_name: str, step_id: str | None = None, intent_id: str | None = None,
 ) -> bool:
     sid = step_id or intent_id
-    project = client.get_project(project_id)
+    project = client.get_project_without_evidence(project_id)
     if project.project.status == "active":
         return True
     LOG.info(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,12 @@ class PiDriver(WorkerDriver):
     def _has_custom_provider(self, worker: WorkerConfig) -> bool:
         env = worker.env
         return all(k in env for k in ("PI_MODEL", "PI_BASE_URL", "PI_API_KEY", "PI_PROVIDER_API"))
+
+    def candidate_model_id(self, worker: WorkerConfig) -> str | None:
+        # The label is authoritative only on paths that pass --model PI_MODEL.
+        if self.local and not self._has_custom_provider(worker):
+            return None
+        return worker.env.get("PI_MODEL")
 
     def build_execute(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
         if self.local and self._has_custom_provider(worker):
@@ -170,11 +177,11 @@ class PiDriver(WorkerDriver):
         assistant_message: dict[str, Any] | None = None
         for event in self._iter_events(stdout):
             event_type = event.get("type")
-            if event_type in {"message", "message_end", "turn_end"}:
+            if isinstance(event_type, str) and event_type in {"message", "message_end", "turn_end"}:
                 message = event.get("message")
                 if isinstance(message, dict) and message.get("role") == "assistant":
                     assistant_message = message
-            elif event_type == "agent_end":
+            elif isinstance(event_type, str) and event_type == "agent_end":
                 messages = event.get("messages")
                 if isinstance(messages, list):
                     for message in reversed(messages):
@@ -182,22 +189,37 @@ class PiDriver(WorkerDriver):
                             assistant_message = message
                             break
         if assistant_message is None:
-            detail = stderr.strip()
-            suffix = f": {detail[:500]}" if detail else ""
-            raise ValueError(f"Pi returned no assistant message{suffix}")
+            category = " with stderr" if stderr.strip() else ""
+            raise ValueError(f"Pi returned no assistant message{category}")
 
+        stop_reason_present = "stopReason" in assistant_message
         stop_reason = assistant_message.get("stopReason")
         error_message = assistant_message.get("errorMessage")
         if stop_reason == "error" or error_message:
-            detail = str(error_message or "unknown provider error").strip()
-            raise RuntimeError(f"Pi assistant error: {detail}")
+            raise RuntimeError("Pi assistant reported a provider error")
 
-        if stop_reason in {"length", "toolUse", "aborted"}:
-            raise ValueError(f"Pi response is not a completed answer (stopReason={stop_reason})")
+        completed_stop_reasons = {"stop"}
+        known_stop_reasons = completed_stop_reasons | {
+            "length", "toolUse", "aborted", "error",
+        }
+        safe_stop_category = (
+            stop_reason
+            if isinstance(stop_reason, str) and stop_reason in known_stop_reasons
+            else "unknown"
+        )
+        if stop_reason_present and (
+            not isinstance(stop_reason, str)
+            or stop_reason not in completed_stop_reasons
+        ):
+            raise ValueError(
+                f"Pi response is not a completed answer (stopReason={safe_stop_category})"
+            )
 
         content = assistant_message.get("content")
         if not isinstance(content, list):
-            raise ValueError(f"Pi returned invalid assistant content (stopReason={stop_reason or 'unknown'})")
+            raise ValueError(
+                f"Pi returned invalid assistant content (stopReason={safe_stop_category})"
+            )
         parts: list[str] = []
         for item in content:
             if not isinstance(item, dict):
@@ -209,7 +231,9 @@ class PiDriver(WorkerDriver):
                 parts.append(text)
         response = "\n".join(parts).strip()
         if not response:
-            raise ValueError(f"Pi returned no assistant text (stopReason={stop_reason or 'unknown'})")
+            raise ValueError(
+                f"Pi returned no assistant text (stopReason={safe_stop_category})"
+            )
         return response
 
     def _wrap_with_models(self, worker: WorkerConfig, pi_argv: list[str], *, tools: str) -> list[str]:
@@ -252,14 +276,24 @@ class PiDriver(WorkerDriver):
 
     @staticmethod
     def _iter_events(stdout: str) -> list[dict[str, Any]]:
+        def reject_duplicate_members(
+            pairs: list[tuple[str, Any]],
+        ) -> dict[str, Any]:
+            value: dict[str, Any] = {}
+            for key, member in pairs:
+                if key in value:
+                    raise ValueError("duplicate JSON member")
+                value[key] = member
+            return value
+
         events: list[dict[str, Any]] = []
-        for line in stdout.splitlines():
+        for line in re.split(r"\r\n|\n|\r", stdout):
             line = line.strip()
             if not line:
                 continue
             try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
+                payload = json.loads(line, object_pairs_hook=reject_duplicate_members)
+            except (ValueError, RecursionError, TypeError):
                 continue
             if isinstance(payload, dict):
                 events.append(payload)

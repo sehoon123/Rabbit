@@ -1,16 +1,31 @@
 from __future__ import annotations
 
-import hashlib
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 import logging
+import os
+from pathlib import Path
+import shutil
+import tempfile
 import time
+from collections.abc import Iterator
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
-from cairn.dispatcher.contracts import parse_json_output, validate_decide_payload
+from cairn.dispatcher.decision_context import (
+    DecisionContext,
+    derive_decision_context_pin,
+    format_decision_context_yaml,
+)
+from cairn.dispatcher.contracts import (
+    parse_json_output,
+    validate_decide_payload,
+    validate_frozen_candidate_authority,
+)
 from cairn.dispatcher.prompting import (
     format_fact_ids,
     format_open_steps,
-    format_project_detail_yaml,
     load_prompt,
+    operator_context,
     render_prompt,
 )
 from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity
@@ -18,23 +33,56 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
+from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.tasks.common import (
     cancel_reason,
     did_timeout,
     run_worker_process,
     task_healthcheck_enabled,
-    write_graph_snapshot_reference,
+    WorkerProcessAdmissionError,
+    write_decision_context_reference,
 )
+from cairn.dispatcher.workers.base import WorkerDriver
 from cairn.dispatcher.workers.registry import get_driver
-from cairn.server.models import PlanDeltaRequest, ProjectDetail
+from cairn.server.models import (
+    CandidateModelSource,
+    ModelConflictCandidate,
+    PlanCommit,
+    PlanDeltaRequest,
+    ProjectDetail,
+)
 
 LOG = logging.getLogger(__name__)
+
+
+def derive_candidate_model_source(
+    worker: WorkerConfig,
+    driver: WorkerDriver,
+) -> CandidateModelSource:
+    """Derive bounded provenance from the adapter path selected for this run."""
+    configured_model_id = driver.candidate_model_id(worker)
+    try:
+        return CandidateModelSource.model_validate(
+            {
+                "driver": driver.type_name,
+                "configured_model_id": configured_model_id or None,
+            },
+            strict=True,
+        )
+    except ValueError:
+        return CandidateModelSource.model_validate(
+            {"driver": driver.type_name, "configured_model_id": None},
+            strict=True,
+        )
 
 
 def normalize_plan_delta(
     kind: str,
     data: dict | None,
     identity: DecisionIdentity,
+    *,
+    conflict_candidates: tuple[ModelConflictCandidate, ...] = (),
+    candidate_model: CandidateModelSource | None = None,
 ) -> PlanDeltaRequest:
     value: dict[str, object] = {"basis": identity.basis()}
     if kind == "complete":
@@ -55,6 +103,9 @@ def normalize_plan_delta(
              if change.get("action") == "create" else change)
             for index, change in enumerate(mutations.get("sub_goals", []))
         ]
+    if conflict_candidates:
+        value["conflict_candidates"] = list(conflict_candidates)
+        value["candidate_model"] = candidate_model
     return PlanDeltaRequest.model_validate(value, strict=True)
 
 
@@ -83,6 +134,20 @@ _FAILURE_RELEASE_OUTCOMES = {
     "invalid_plan", "heartbeat_failed", "provider_failed", "parse_failed",
     "runtime_exception", "snapshot_rejected", "executor_submit_failed",
 }
+_BLOCKED_APPLY_CODES = {
+    "APPLY_RECEIPT_TOO_LARGE",
+    "DECISION_SNAPSHOT_TOO_LARGE",
+    "EVIDENCE_PROJECTION_TOO_LARGE",
+    "EVIDENCE_RELATION_LIMIT",
+    "EVENT_SEQUENCE_LIMIT",
+    "GRAPH_WRITE_BLOCKED",
+    "INVALID_EVIDENCE_HISTORY",
+    "INVALID_PROJECT_HISTORY",
+    "INVALID_PROSPECTIVE_PROJECTION",
+    "PLAN_DELTA_TOO_LARGE",
+    "PROJECT_EPOCH_LIMIT",
+    "PROJECT_REVISION_LIMIT",
+}
 
 
 def _release_result(record: dict, *, terminal: bool, account_failure: bool = False) -> str:
@@ -106,7 +171,7 @@ def _authority_pending(
     record: dict,
     identity: DecisionIdentity,
 ) -> str:
-    """Recheck exact state only; never replay a command or worker process."""
+    """Recheck exact authority without renewing or releasing it."""
     state_result = client.get_decision_state(record["project_id"], identity)
     attempts = record.get("authority_attempts", 0) + 1
     state = state_result.data if state_result.ok else None
@@ -223,6 +288,44 @@ def _release_pending(
     )
 
 
+def _validate_candidate_commit_against_frozen_relations(
+    record: dict,
+    delta: PlanDeltaRequest,
+    commit: PlanCommit,
+) -> None:
+    """Bind each candidate result to the exact relation visible to the model."""
+    if not delta.conflict_candidates:
+        return
+    snapshot = ProjectDetail.model_validate_json(record["snapshot_json"], strict=True)
+    relations = (
+        snapshot.evidence.relations
+        if snapshot.evidence is not None
+        and snapshot.evidence.policy == "rabbit:evidence-current-use:v2"
+        else []
+    )
+    candidates: dict[tuple[str, str], int] = {}
+    confirmations: dict[tuple[str, str], int] = {}
+    for relation in relations:
+        if relation.command == "conflict_candidate":
+            candidates[tuple(relation.fact_ids)] = relation.audit.event_seq
+        elif relation.command == "confirm_conflict":
+            confirmations[tuple(relation.fact_ids)] = relation.audit.event_seq
+
+    results = commit.conflict_candidate_results
+    if results is None or len(results) != len(delta.conflict_candidates):
+        raise ValueError("candidate result coverage differs from frozen request")
+    for proposal, result in zip(delta.conflict_candidates, results, strict=True):
+        pair = tuple(proposal.fact_ids)
+        if pair in confirmations:
+            expected = ("already_confirmed", confirmations[pair])
+        elif pair in candidates:
+            expected = ("already_recorded", candidates[pair])
+        else:
+            expected = ("recorded", result.event_seq)
+        if (result.status, result.event_seq) != expected:
+            raise ValueError("candidate result differs from frozen relation authority")
+
+
 def _apply_pending(
     client: CairnClient,
     store: DecisionRecoveryStore,
@@ -238,7 +341,22 @@ def _apply_pending(
     response = client.apply_plan(
         record["project_id"], identity, delta, record["commit_key"],
     )
-    if response.ok:
+    if response.ok and not response.uncertain:
+        try:
+            # CairnClient turns every non-uncertain wire success into PlanCommit.
+            # Lightweight in-process test clients may return no modeled body.
+            if delta.conflict_candidates and isinstance(response.data, PlanCommit):
+                _validate_candidate_commit_against_frozen_relations(
+                    record, delta, response.data,
+                )
+        except (KeyError, TypeError, ValueError):
+            record.update(
+                status="needs_attention",
+                reason="apply_unresolved:candidate_relation_mismatch",
+                retry_after=0,
+            )
+            store.save(record)
+            return "needs_attention"
         completed = {**record, "status": "done", "reason": "plan_committed", "retry_after": 0}
         completed.pop("plan_delta", None)
         store.save(completed)
@@ -260,6 +378,16 @@ def _apply_pending(
         record.update(
             status="needs_attention",
             reason=f"apply_unresolved:{code or 'malformed_success'}",
+            retry_after=0,
+        )
+        store.save(record)
+        return "needs_attention"
+    if code in _BLOCKED_APPLY_CODES:
+        # These failures describe Server history/capacity, not a model plan that
+        # can safely be replaced.  Preserve the exact body/key for intervention.
+        record.update(
+            status="needs_attention",
+            reason=f"apply_blocked:{code}",
             retry_after=0,
         )
         store.save(record)
@@ -295,12 +423,195 @@ def run_decision_receipt_recovery(
     return "needs_attention"
 
 
+def _write_private_file(path: Path, content: bytes) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb", closefd=False) as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _private_decision_package(
+    snapshot_bytes: bytes,
+    context_bytes: bytes,
+    *,
+    excluded_roots: tuple[Path, ...] = (),
+) -> Iterator[None]:
+    directory = Path(tempfile.mkdtemp(prefix="rabbit-decision-package-"))
+    try:
+        resolved_directory = directory.resolve()
+        if any(
+            resolved_directory == root.resolve()
+            or resolved_directory.is_relative_to(root.resolve())
+            for root in excluded_roots
+        ):
+            raise OSError("private Decision package overlaps a runtime root")
+        directory.chmod(0o700)
+        _write_private_file(directory / "snapshot.json", snapshot_bytes)
+        _write_private_file(directory / "decision-context.json", context_bytes)
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        yield
+    finally:
+        if directory.exists():
+            shutil.rmtree(directory)
+
+
+def _quarantine_context_failure(
+    store: DecisionRecoveryStore,
+    record: dict,
+    *,
+    reason: str,
+) -> str:
+    """Persist a context quarantine when possible, but never convert it to release."""
+    record.update(status="needs_attention", reason=reason, retry_after=0)
+    try:
+        store.save(record)
+    except Exception:
+        # save() may fail before replacement or after replacement while syncing the
+        # directory.  Either state must remain retryable/quarantined, never released.
+        LOG.exception(
+            "保存 DecisionContext quarantine 失败 项目=%s 原因=%s",
+            record.get("project_id"), reason,
+        )
+    return "needs_attention"
+
+
+def _canonical_lease_expiry_utc(value: str) -> datetime:
+    parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc,
+    )
+    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
+        raise ValueError("noncanonical lease expiry")
+    return parsed
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _persist_admission_recovery(
+    store: DecisionRecoveryStore,
+    record: dict,
+    *,
+    reason: str,
+) -> None:
+    attempts = record.get("authority_attempts", 0) + 1
+    quarantine = attempts >= 3
+    record.update(
+        status="needs_attention" if quarantine else "running",
+        authority_attempts=attempts,
+        reason=reason,
+        retry_after=0 if quarantine else time.time() + min(60, 2 ** min(attempts, 6)),
+    )
+    try:
+        store.save(record)
+    except Exception:
+        LOG.exception(
+            "保存 Decision admission recovery 状态失败 项目=%s",
+            record["project_id"],
+        )
+
+
+def _admit_running_decision(
+    client: CairnClient,
+    store: DecisionRecoveryStore,
+    record: dict,
+    identity: DecisionIdentity,
+) -> DecisionIdentity | None:
+    """Synchronously renew and durably bind fresh authority before worker setup."""
+    try:
+        heartbeat = client.heartbeat_decision(
+            record["project_id"], record["worker"], identity,
+        )
+    except Exception as exc:
+        LOG.exception("Decision admission heartbeat 异常 项目=%s", record["project_id"])
+        heartbeat = None
+        failure_reason = f"admission_heartbeat_exception:{type(exc).__name__}"
+    else:
+        failure_reason = f"admission_heartbeat_unresolved:{heartbeat.status_code}"
+
+    if heartbeat is None or not heartbeat.ok:
+        _persist_admission_recovery(store, record, reason=failure_reason)
+        return None
+
+    try:
+        refreshed = DecisionIdentity.from_headers(heartbeat.headers)
+    except ValueError:
+        reason = "admission_heartbeat_malformed"
+    else:
+        if refreshed.same_fence(identity):
+            lease_expiry = _canonical_lease_expiry_utc(refreshed.lease_expires_at)
+            if lease_expiry <= _utc_now():
+                _persist_admission_recovery(
+                    store, record, reason="admission_heartbeat_expired",
+                )
+                return None
+            record.update(
+                lease_expires_at=refreshed.lease_expires_at,
+                reason="",
+                retry_after=0,
+            )
+            try:
+                store.save(record)
+            except Exception:
+                LOG.exception(
+                    "保存 Decision admission lease 失败 项目=%s",
+                    record["project_id"],
+                )
+                return None
+            if lease_expiry <= _utc_now():
+                _persist_admission_recovery(
+                    store, record, reason="admission_lease_expired_after_save",
+                )
+                return None
+            return refreshed
+        reason = "admission_heartbeat_fence_changed"
+
+    record.update(status="needs_attention", reason=reason, retry_after=0)
+    try:
+        store.save(record)
+    except Exception:
+        LOG.exception(
+            "保存 Decision admission quarantine 失败 项目=%s",
+            record["project_id"],
+        )
+    return None
+
+
+def _open_step_records(context: DecisionContext) -> list[dict[str, object]]:
+    open_ids = {
+        step_id
+        for group in context.focus.open_steps_by_goal
+        for step_id in group.step_ids
+    }
+    return [
+        {
+            "id": step.id,
+            "from": step.from_,
+            "description": step.description,
+            "goal_id": step.goal_id,
+            "priority": step.priority,
+            "worker": step.worker,
+        }
+        for step in context.graph.steps
+        if step.id in open_ids
+    ]
+
+
 def run_decide_task(
     config: DispatchConfig,
     client: CairnClient,
     container_manager: ContainerManager,
-    snapshot: ProjectDetail,
-    snapshot_bytes: bytes,
+    project_id: str,
     worker: WorkerConfig,
     identity: DecisionIdentity,
     release_key: str,
@@ -308,7 +619,6 @@ def run_decide_task(
     cancellation: TaskCancellation,
     recovery_store: DecisionRecoveryStore,
 ) -> str:
-    project_id = snapshot.project.id
     record = recovery_store.load(project_id)
     if record is None or not _same_identity(record, identity):
         return "needs_attention"
@@ -321,94 +631,289 @@ def run_decide_task(
             client, recovery_store, record, identity, record["release_outcome"],
         )
 
-    lease = HeartbeatLease.for_decision(
-        client, project_id, worker.name, identity, config.runtime.interval,
-    )
+    lease: HeartbeatLease | None = None
     lease_started = False
     try:
-        lease.start()
-        lease_started = True
+        # Receipt recovery is authoritative and must not rebuild context or start a
+        # heartbeat worker.  It remains ahead of fresh running-task admission.
         if record["status"] == "commit_pending":
             return _apply_pending(client, recovery_store, record, identity)
         if record["status"] != "running":
             record.update(status="needs_attention", reason="invalid_task_recovery_state")
             recovery_store.save(record)
             return "needs_attention"
-        if hashlib.sha256(snapshot_bytes).hexdigest() != identity.snapshot_sha256:
-            record.update(status="needs_attention", reason="snapshot_digest_changed")
+        if record.get("version") != 2:
+            record.update(status="needs_attention", reason="legacy_context_unpinned")
             recovery_store.save(record)
             return "needs_attention"
+
+        snapshot_bytes = record["snapshot_json"].encode("utf-8")
+        try:
+            context_pin = derive_decision_context_pin(
+                snapshot_bytes,
+                identity,
+                project_id=project_id,
+                project_created_at=record["project_instance"][0],
+            )
+        except Exception as exc:
+            return _quarantine_context_failure(
+                recovery_store,
+                record,
+                reason=f"context_rebuild_failed:{type(exc).__name__}",
+            )
+        if not context_pin.matches(
+            record.get("context_policy"), record.get("context_sha256")
+        ):
+            return _quarantine_context_failure(
+                recovery_store,
+                record,
+                reason="decision_context_pin_mismatch",
+            )
+
+        refreshed_identity = _admit_running_decision(
+            client, recovery_store, record, identity,
+        )
+        if refreshed_identity is None:
+            return (
+                "needs_attention"
+                if record.get("status") == "needs_attention"
+                else "heartbeat_pending"
+            )
+        identity = refreshed_identity
+        lease = HeartbeatLease.for_decision(
+            client, project_id, worker.name, identity, config.runtime.interval,
+        )
+        lease.start()
+        lease_started = True
+
+        def stop_setup_if_unavailable() -> str | None:
+            if cancellation.is_cancelled:
+                return _release_pending(
+                    client, recovery_store, record, identity, "cancelled",
+                )
+            if lease.failure is not None:
+                return _release_pending(
+                    client, recovery_store, record, identity, "heartbeat_failed",
+                )
+            if _canonical_lease_expiry_utc(identity.lease_expires_at) <= _utc_now():
+                _persist_admission_recovery(
+                    recovery_store,
+                    record,
+                    reason="admission_lease_expired_during_setup",
+                )
+                return (
+                    "needs_attention"
+                    if record.get("status") == "needs_attention"
+                    else "heartbeat_pending"
+                )
+            return None
+
+        stopped = stop_setup_if_unavailable()
+        if stopped is not None:
+            return stopped
 
         driver = get_driver(worker.type, config.runtime.execution)
         task_started = time.perf_counter()
         container_name = container_manager.ensure_running(project_id)
-        if task_healthcheck_enabled(config):
-            health = driver.check_health(worker, timeout=config.runtime.healthcheck_timeout)
-            if cancellation.is_cancelled:
-                return _release_pending(client, recovery_store, record, identity, "cancelled")
-            if lease.failure is not None:
-                return _release_pending(client, recovery_store, record, identity, "heartbeat_failed")
-            if not health.ok:
-                return _release_pending(client, recovery_store, record, identity, "unhealthy")
+        stopped = stop_setup_if_unavailable()
+        if stopped is not None:
+            return stopped
+        health = (
+            driver.check_health(worker, timeout=config.runtime.healthcheck_timeout)
+            if task_healthcheck_enabled(config)
+            else None
+        )
+        stopped = stop_setup_if_unavailable()
+        if stopped is not None:
+            return stopped
+        if health is not None and not health.ok:
+            return _release_pending(
+                client, recovery_store, record, identity, "unhealthy",
+            )
 
-        open_steps = [
-            {
-                "id": step.id,
-                "from": step.from_,
-                "description": step.description,
-                "goal_id": step.goal_id,
-                "priority": step.priority,
-                "worker": step.worker,
-            }
-            for step in snapshot.steps
-            if step.to is None and not step.abandoned
-        ]
+        context = context_pin.context
+        open_steps = _open_step_records(context)
         max_steps = config.tasks.decide.max_steps if config.tasks.decide else 3
-        graph_yaml = format_project_detail_yaml(snapshot).strip()
-        prompt = render_prompt(
-            load_prompt(config.runtime.prompt_group, "decide.md"),
-            {
-                "graph_yaml": write_graph_snapshot_reference(
-                    container_manager, container_name, graph_yaml, phase="decide",
-                ),
-                "fact_ids": format_fact_ids([fact.id for fact in snapshot.facts]),
-                "open_steps": format_open_steps(open_steps),
-                "max_steps": str(max_steps),
-            },
-        )
-        session = driver.prepare_session()
-        command = driver.build_decide(worker, prompt, session)
-        result = run_worker_process(
-            container_manager,
-            container_name,
-            worker,
-            command.argv,
-            phase="decide",
-            timeout_seconds=config.tasks.decide.timeout if config.tasks.decide else 300,
-            lease=lease,
-            cancellation=cancellation,
-        )
+        template = load_prompt(config.runtime.prompt_group, "decide.md")
+        stopped = stop_setup_if_unavailable()
+        if stopped is not None:
+            return stopped
+
+        excluded_package_roots = [recovery_store.root]
+        if isinstance(container_manager, LocalBackend):
+            excluded_package_roots.append(container_manager.workspace_root)
+        with _private_decision_package(
+            snapshot_bytes,
+            context_pin.canonical_bytes,
+            excluded_roots=tuple(excluded_package_roots),
+        ):
+            stopped = stop_setup_if_unavailable()
+            if stopped is not None:
+                return stopped
+
+            if config.runtime.prompt_group == "mock":
+                context_reference_scope = nullcontext(None)
+            else:
+                context_yaml = format_decision_context_yaml(context).strip()
+                stopped = stop_setup_if_unavailable()
+                if stopped is not None:
+                    return stopped
+                context_reference_scope = write_decision_context_reference(
+                    container_manager,
+                    container_name,
+                    context_yaml,
+                )
+            with context_reference_scope as context_reference:
+                stopped = stop_setup_if_unavailable()
+                if stopped is not None:
+                    return stopped
+                if config.runtime.prompt_group == "mock":
+                    prompt = render_prompt(
+                        template,
+                        {
+                            "fact_ids": format_fact_ids(
+                                [fact.id for fact in context.graph.facts]
+                            ),
+                            "active_goal_ids": format_fact_ids(
+                                [goal.goal_id for goal in context.focus.active_goals]
+                            ),
+                            "open_steps": format_open_steps(open_steps),
+                            "max_steps": str(max_steps),
+                        },
+                    )
+                else:
+                    stopped = stop_setup_if_unavailable()
+                    if stopped is not None:
+                        return stopped
+                    prompt = operator_context(context) + render_prompt(
+                        template,
+                        {
+                            "decision_context_ref": context_reference,
+                            "max_steps": str(max_steps),
+                        },
+                    )
+
+                stopped = stop_setup_if_unavailable()
+                if stopped is not None:
+                    return stopped
+                session = driver.prepare_session()
+                stopped = stop_setup_if_unavailable()
+                if stopped is not None:
+                    return stopped
+                command = driver.build_decide(worker, prompt, session)
+                stopped = stop_setup_if_unavailable()
+                if stopped is not None:
+                    return stopped
+
+                pre_start_outcome: str | None = None
+
+                def admit_process_start() -> bool:
+                    nonlocal identity, pre_start_outcome
+                    if cancellation.is_cancelled:
+                        pre_start_outcome = _release_pending(
+                            client, recovery_store, record, identity, "cancelled",
+                        )
+                        return False
+                    if lease.failure is not None:
+                        pre_start_outcome = _release_pending(
+                            client, recovery_store, record, identity, "heartbeat_failed",
+                        )
+                        return False
+                    final_identity = _admit_running_decision(
+                        client, recovery_store, record, identity,
+                    )
+                    if final_identity is None:
+                        pre_start_outcome = (
+                            "needs_attention"
+                            if record.get("status") == "needs_attention"
+                            else "heartbeat_pending"
+                        )
+                        return False
+                    identity = final_identity
+                    if cancellation.is_cancelled:
+                        pre_start_outcome = _release_pending(
+                            client, recovery_store, record, identity, "cancelled",
+                        )
+                        return False
+                    if lease.failure is not None:
+                        pre_start_outcome = _release_pending(
+                            client, recovery_store, record, identity, "heartbeat_failed",
+                        )
+                        return False
+                    return True
+
+                try:
+                    result = run_worker_process(
+                        container_manager,
+                        container_name,
+                        worker,
+                        command.argv,
+                        phase="decide",
+                        timeout_seconds=(
+                            config.tasks.decide.timeout if config.tasks.decide else 300
+                        ),
+                        lease=lease,
+                        cancellation=cancellation,
+                        pre_start_admission=admit_process_start,
+                    )
+                except WorkerProcessAdmissionError:
+                    return pre_start_outcome or "heartbeat_pending"
+
         cancelled = cancel_reason(result, cancellation)
         if cancelled is not None:
-            return _release_pending(client, recovery_store, record, identity, "cancelled")
+            return _release_pending(
+                client, recovery_store, record, identity, "cancelled",
+            )
         if lease.failure is not None:
-            return _release_pending(client, recovery_store, record, identity, "heartbeat_failed")
+            return _release_pending(
+                client, recovery_store, record, identity, "heartbeat_failed",
+            )
         if did_timeout(result) or result.returncode != 0:
-            return _release_pending(client, recovery_store, record, identity, "provider_failed")
+            return _release_pending(
+                client, recovery_store, record, identity, "provider_failed",
+            )
 
+        parse_failed = False
         try:
             payload = parse_json_output(
                 driver.extract_response_text(result.stdout, result.stderr)
             )
-            kind, data = validate_decide_payload(
+            parsed = validate_decide_payload(
                 payload, open_steps_empty=not open_steps, max_steps=max_steps,
             )
+            kind, data = parsed
             if kind == "rejected":
-                return _release_pending(client, recovery_store, record, identity, "rejected")
-            delta = normalize_plan_delta(kind, data, identity)
+                return _release_pending(
+                    client, recovery_store, record, identity, "rejected",
+                )
+            validate_frozen_candidate_authority(
+                context, parsed.conflict_candidates,
+            )
+            candidate_model = (
+                derive_candidate_model_source(worker, driver)
+                if parsed.conflict_candidates
+                else None
+            )
+            delta = normalize_plan_delta(
+                kind,
+                data,
+                identity,
+                conflict_candidates=parsed.conflict_candidates,
+                candidate_model=candidate_model,
+            )
         except Exception as exc:
-            LOG.warning("决策解析失败 项目=%s 错误=%s", project_id, exc)
-            return _release_pending(client, recovery_store, record, identity, "parse_failed")
+            parse_failed = True
+            LOG.warning(
+                "决策解析失败 项目=%s 错误类型=%s",
+                project_id,
+                type(exc).__name__,
+            )
+        if parse_failed:
+            # Leave the parse exception handler before release.  A later durable
+            # checkpoint failure must not chain candidate/provider payload data.
+            return _release_pending(
+                client, recovery_store, record, identity, "parse_failed",
+            )
 
         # This exact body/key pair is now the only permitted write recovery.
         record.update(
@@ -418,10 +923,24 @@ def run_decide_task(
             retry_after=0,
             model_duration_ms=int((time.perf_counter() - task_started) * 1000),
         )
+        # The first durable commit checkpoint retains the admission-attempt count.
+        # Cleanup is safe only after that complete checkpoint is confirmed.
         recovery_store.save(record)
+        prior_authority_attempts = record.pop("authority_attempts", None)
+        if prior_authority_attempts is not None:
+            try:
+                recovery_store.save(record)
+            except Exception:
+                record["authority_attempts"] = prior_authority_attempts
+                LOG.exception(
+                    "清理 Decision admission attempts 失败 项目=%s",
+                    record["project_id"],
+                )
         return _apply_pending(client, recovery_store, record, identity)
     except Exception as exc:
-        LOG.exception("决策任务阶段失败 项目=%s 状态=%s", project_id, record.get("status"))
+        LOG.exception(
+            "决策任务阶段失败 项目=%s 状态=%s", project_id, record.get("status")
+        )
         if record.get("status") == "commit_pending" or "plan_delta" in record:
             record.update(
                 status="needs_attention",
@@ -431,7 +950,10 @@ def run_decide_task(
             recovery_store.save(record)
             return "needs_attention"
         if record.get("status") == "release_pending":
-            record.update(reason=f"release_exception:{type(exc).__name__}", retry_after=time.time() + 2)
+            record.update(
+                reason=f"release_exception:{type(exc).__name__}",
+                retry_after=time.time() + 2,
+            )
             recovery_store.save(record)
             return "release_pending"
         record["reason"] = f"runtime_exception:{type(exc).__name__}"
@@ -439,5 +961,5 @@ def run_decide_task(
             client, recovery_store, record, identity, "runtime_exception",
         )
     finally:
-        if lease_started:
+        if lease_started and lease is not None:
             lease.stop()

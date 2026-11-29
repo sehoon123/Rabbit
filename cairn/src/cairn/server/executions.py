@@ -157,7 +157,11 @@ def claim_execute(
             execution_id,
             owner_actor,
             now,
-            json.dumps({"step_id": step_id, "worker": worker}, separators=(",", ":")),
+            json.dumps(
+                {"step_id": step_id, "worker": worker},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
         ),
     )
     current = conn.execute(
@@ -279,10 +283,11 @@ def heartbeat_execute(
         "execution_id": execution_id,
         "project_epoch": project_epoch,
         "generation": generation,
+        "previous_lease_expires_at": current["lease_expires_at"],
         "lease_expires_at": lease_expires_at,
-        "knowledge_revision": int(current["knowledge_revision"]),
-        "planning_revision": int(current["planning_revision"]),
-        "event_seq": int(current["event_seq"]),
+        "knowledge_revision": current["knowledge_revision"],
+        "planning_revision": current["planning_revision"],
+        "event_seq": current["event_seq"],
     }
     return updated, metadata, now
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 import hashlib
 import logging
 from concurrent.futures import Future
@@ -8,8 +9,14 @@ from unittest.mock import patch
 
 import pytest
 
+from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.protocol.client import (
-    ApiResult, SchedulingProjectDetail, validate_scheduling_project_response,
+    ApiResult,
+    DecisionClaim,
+    ProjectEvidenceHistoryInvalid,
+    ProjectEvidenceProjectionTooLarge,
+    SchedulingProjectDetail,
+    validate_scheduling_project_response,
 )
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.step_recovery import worker_identity
@@ -672,6 +679,670 @@ def test_project_decision_receipt_or_authority_recovery_is_admitted_without_work
     assert next(iter(loop.futures.values())).worker_name == worker.name
 
 
+def _decision_headers(identity) -> dict[str, str]:
+    return {
+        **identity.request_headers(),
+        "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,
+        "X-Rabbit-Knowledge-Revision": str(identity.knowledge_revision),
+        "X-Rabbit-Planning-Revision": str(identity.planning_revision),
+        "X-Rabbit-Event-Seq": str(identity.event_seq),
+        "X-Rabbit-Snapshot-SHA256": identity.snapshot_sha256,
+    }
+
+
+def _decision_dispatch_loop(tmp_path, project, identity):
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop.runtime_project_ids = set()
+    loop._log_state = {}
+    loop.container_manager = object()
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    loop.decision_recovery = store
+    worker = loop.config.workers[0]
+    loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
+        worker=worker, blocked_busy=[], blocked_unhealthy=[], blocked_rejected=[],
+        blocked_failed=[], blocked_task_type=[],
+    )
+    state = DecisionState(
+        project_id=project.project.id,
+        execution_id=identity.execution_id,
+        owner_actor="service:dispatcher",
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        status="running",
+        reason=None,
+        lease_expires_at=identity.lease_expires_at,
+        current=True,
+        project_status="active",
+    )
+    return loop, store, worker, state
+
+
+def test_snapshot_checkpoint_survives_pin_save_cut_without_second_get(
+    tmp_path,
+) -> None:
+    project = make_project()
+    snapshot_bytes = project.model_dump_json(by_alias=True).encode()
+    base = make_decision_identity()
+    identity = replace(
+        base,
+        project_epoch=project.project.project_epoch,
+        snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
+    )
+    loop, store, worker, state = _decision_dispatch_loop(tmp_path, project, identity)
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        status="snapshot_pending",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+    )
+    store.save(record)
+    snapshot_gets = 0
+
+    class Client:
+        def get_decision_state(self, *_args):
+            return ApiResult(200, state)
+
+        def heartbeat_decision(self, *_args):
+            return ApiResult(200, {}, headers=_decision_headers(identity))
+
+        def get_decision_snapshot(self, *_args):
+            nonlocal snapshot_gets
+            snapshot_gets += 1
+            return snapshot_bytes
+
+    loop.client = Client()
+    expected_pin = derive_decision_context_pin(
+        snapshot_bytes,
+        identity,
+        project_id=project.project.id,
+        project_created_at=project.project.created_at,
+    )
+    submissions = 0
+
+    class JournalCheckingExecutor:
+        def submit(self, *_args):
+            nonlocal submissions
+            submissions += 1
+            durable = store.load(project.project.id)
+            assert durable["status"] == "running"
+            assert durable["context_policy"] == expected_pin.policy
+            assert durable["context_sha256"] == expected_pin.sha256
+            return Future()
+
+    loop.executor = JournalCheckingExecutor()
+    original_save = store.save
+    cut_once = True
+
+    def save_then_cut(value):
+        nonlocal cut_once
+        original_save(value)
+        if (
+            cut_once
+            and value.get("status") == "snapshot_pending"
+            and "snapshot_json" in value
+        ):
+            cut_once = False
+            raise OSError("cut after durable snapshot checkpoint")
+
+    store.save = save_then_cut  # type: ignore[method-assign]
+    assert loop._dispatch_decision(
+        project, _summary(decision_event_pending=True), "event", record=record,
+    ) is False
+    checkpoint = store.load(project.project.id)
+    assert checkpoint["status"] == "snapshot_pending"
+    assert checkpoint["snapshot_json"].encode() == snapshot_bytes
+    assert "context_policy" not in checkpoint
+    assert submissions == 0
+
+    store.save = original_save  # type: ignore[method-assign]
+    assert loop._dispatch_decision(
+        project,
+        _summary(decision_event_pending=True),
+        "event",
+        record=checkpoint,
+    ) is True
+    pinned = store.load(project.project.id)
+    assert snapshot_gets == 1
+    assert pinned["status"] == "running"
+    assert pinned["context_policy"] == expected_pin.policy
+    assert pinned["context_sha256"] == expected_pin.sha256
+    assert submissions == 1
+
+
+def test_task_admission_rejects_lease_expired_during_pin_persistence(
+    tmp_path,
+) -> None:
+    project = make_project()
+    snapshot_bytes = project.model_dump_json(by_alias=True).encode()
+    identity = replace(
+        make_decision_identity(),
+        project_epoch=project.project.project_epoch,
+        snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
+    )
+    loop, store, worker, state = _decision_dispatch_loop(tmp_path, project, identity)
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        status="snapshot_pending",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=snapshot_bytes.decode(),
+    )
+    store.save(record)
+    pin_persisted = False
+    heartbeat_calls = 0
+
+    class Client:
+        def get_decision_state(self, *_args):
+            return ApiResult(200, state)
+
+        def heartbeat_decision(self, *_args):
+            nonlocal heartbeat_calls
+            heartbeat_calls += 1
+            if pin_persisted:
+                return ApiResult(409, text="lease expired")
+            return ApiResult(200, {}, headers=_decision_headers(identity))
+
+    loop.client = Client()
+    original_save = store.save
+
+    def expire_after_pin(value):
+        nonlocal pin_persisted
+        original_save(value)
+        if value.get("status") == "running" and "context_policy" in value:
+            pin_persisted = True
+
+    store.save = expire_after_pin  # type: ignore[method-assign]
+    outcomes = []
+
+    class InlineExecutor:
+        def submit(self, function, *args):
+            future = Future()
+            future.set_result(function(*args))
+            outcomes.append(future.result())
+            return future
+
+    loop.executor = InlineExecutor()
+
+    assert loop._dispatch_decision(
+        project, _summary(decision_event_pending=True), "event", record=record,
+    ) is True
+    assert heartbeat_calls == 2
+    assert outcomes == ["heartbeat_pending"]
+    saved = store.load(project.project.id)
+    assert saved["status"] == "running"
+    assert saved["reason"] == "admission_heartbeat_unresolved:409"
+    assert saved["authority_attempts"] == 1
+
+
+def test_scheduler_preserves_admission_failures_across_three_ticks(tmp_path) -> None:
+    project = make_project()
+    snapshot_bytes = project.model_dump_json(by_alias=True).encode()
+    identity = replace(
+        make_decision_identity(),
+        project_epoch=project.project.project_epoch,
+        snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
+    )
+    loop, store, worker, state = _decision_dispatch_loop(tmp_path, project, identity)
+    context_pin = derive_decision_context_pin(
+        snapshot_bytes,
+        identity,
+        project_id=project.project.id,
+        project_created_at=project.project.created_at,
+    )
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        status="running",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=snapshot_bytes.decode(),
+        context_policy=context_pin.policy,
+        context_sha256=context_pin.sha256,
+    )
+    store.save(record)
+    heartbeat_calls = 0
+
+    class Client:
+        def get_decision_state(self, *_args):
+            return ApiResult(200, state)
+
+        def heartbeat_decision(self, *_args):
+            nonlocal heartbeat_calls
+            heartbeat_calls += 1
+            if heartbeat_calls % 2 == 0:
+                return ApiResult(409, text="admission rejected")
+            return ApiResult(200, {}, headers=_decision_headers(identity))
+
+    loop.client = Client()
+    outcomes: list[str] = []
+
+    class InlineExecutor:
+        def submit(self, function, *args):
+            future = Future()
+            future.set_result(function(*args))
+            outcomes.append(future.result())
+            return future
+
+    loop.executor = InlineExecutor()
+
+    for expected_attempts in (1, 2, 3):
+        current = store.load(project.project.id)
+        assert current is not None
+        assert loop._dispatch_decision(
+            project,
+            _summary(decision_event_pending=True),
+            "event",
+            record=current,
+        ) is True
+        saved = store.load(project.project.id)
+        assert saved is not None
+        assert saved["authority_attempts"] == expected_attempts
+        assert saved["status"] == (
+            "needs_attention" if expected_attempts == 3 else "running"
+        )
+        loop.futures.clear()
+        loop.runtime_project_ids.clear()
+
+    assert heartbeat_calls == 6
+    assert outcomes == ["heartbeat_pending", "heartbeat_pending", "needs_attention"]
+    assert store.load(project.project.id)["reason"] == "admission_heartbeat_unresolved:409"
+
+
+def test_legacy_snapshot_pending_upgrades_without_refetch(tmp_path) -> None:
+    project = make_project()
+    snapshot_bytes = project.model_dump_json(by_alias=True).encode()
+    identity = replace(
+        make_decision_identity(),
+        snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
+    )
+    loop, store, worker, state = _decision_dispatch_loop(tmp_path, project, identity)
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        version=1,
+        status="snapshot_pending",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=snapshot_bytes.decode(),
+    )
+    store.save(record)
+    loop.client = type(
+        "Client", (), {
+            "get_decision_state": lambda _self, *_args: ApiResult(200, state),
+            "heartbeat_decision": lambda _self, *_args: ApiResult(
+                200, {}, headers=_decision_headers(identity)
+            ),
+            "get_decision_snapshot": lambda *_args: (_ for _ in ()).throw(
+                AssertionError("checkpointed legacy snapshot must not be fetched")
+            ),
+        },
+    )()
+    submitted = []
+    loop.executor = type(
+        "Executor", (), {
+            "submit": lambda _self, *args: submitted.append(args) or Future(),
+        },
+    )()
+
+    assert loop._dispatch_decision(
+        project, _summary(decision_event_pending=True), "event", record=record,
+    ) is True
+    saved = store.load(project.project.id)
+    assert saved["version"] == 2
+    assert saved["snapshot_json"].encode() == snapshot_bytes
+    assert saved["status"] == "running"
+    assert saved["context_policy"] == "rabbit:decision-context:full-v1"
+    assert submitted
+
+
+@pytest.mark.parametrize("failure", ["null", "digest", "instance"])
+def test_scheduler_rejects_invalid_in_memory_legacy_snapshot_before_heartbeat(
+    tmp_path, failure,
+) -> None:
+    project = make_project()
+    snapshot_bytes = project.model_dump_json(by_alias=True).encode()
+    identity = replace(
+        make_decision_identity(),
+        snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
+    )
+    loop, store, worker, _state = _decision_dispatch_loop(tmp_path, project, identity)
+    valid = store.new_record(project.project, worker, "event", worker_identity(worker))
+    valid.update(
+        version=1,
+        status="snapshot_pending",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=snapshot_bytes.decode(),
+    )
+    store.save(valid)
+    before = store._path(project.project.id).read_bytes()
+    invalid = dict(valid)
+    if failure == "null":
+        invalid["snapshot_json"] = None
+    elif failure == "digest":
+        invalid["snapshot_json"] += " "
+    else:
+        invalid["project_instance"] = ["2027-01-01T00:00:00Z"]
+    loop.client = type(
+        "Client", (), {
+            "get_decision_state": lambda *_args: (_ for _ in ()).throw(
+                AssertionError("invalid legacy checkpoint must not check/renew authority")
+            ),
+            "heartbeat_decision": lambda *_args: (_ for _ in ()).throw(
+                AssertionError("invalid legacy checkpoint must not heartbeat")
+            ),
+        },
+    )()
+    loop.executor = type(
+        "Executor", (), {"submit": lambda *_args: (_ for _ in ()).throw(
+            AssertionError("invalid legacy checkpoint must not submit")
+        )},
+    )()
+
+    assert loop._dispatch_decision(
+        project, _summary(decision_event_pending=True), "event", record=invalid,
+    ) is False
+    assert store._path(project.project.id).read_bytes() == before
+    assert store.load(project.project.id) == valid
+
+
+def test_legacy_snapshot_upgrade_io_failure_is_not_invalid_data(
+    tmp_path,
+) -> None:
+    project = make_project()
+    snapshot_bytes = project.model_dump_json(by_alias=True).encode()
+    identity = replace(
+        make_decision_identity(),
+        snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
+    )
+    loop, store, worker, state = _decision_dispatch_loop(tmp_path, project, identity)
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        version=1,
+        status="snapshot_pending",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=snapshot_bytes.decode(),
+    )
+    store.save(record)
+    authority_calls = []
+    loop.client = type(
+        "Client", (), {
+            "get_decision_state": lambda _self, *_args: authority_calls.append("state") or ApiResult(200, state),
+            "heartbeat_decision": lambda _self, *_args: authority_calls.append("heartbeat") or ApiResult(
+                200, {}, headers=_decision_headers(identity)
+            ),
+            "get_decision_snapshot": lambda *_args: (_ for _ in ()).throw(
+                AssertionError("valid checkpoint must not refetch")
+            ),
+        },
+    )()
+    loop.executor = type(
+        "Executor", (), {"submit": lambda *_args: (_ for _ in ()).throw(
+            AssertionError("failed upgrade must not submit")
+        )},
+    )()
+    original_save = store.save
+
+    def fail_upgrade(value):
+        if value.get("version") == 2:
+            raise OSError("upgrade fsync failed")
+        original_save(value)
+
+    store.save = fail_upgrade  # type: ignore[method-assign]
+
+    assert loop._dispatch_decision(
+        project, _summary(decision_event_pending=True), "event", record=record,
+    ) is False
+    assert authority_calls == ["state", "heartbeat"]
+    durable = store.load(project.project.id)
+    assert durable["version"] == 1
+    assert durable["status"] == "snapshot_pending"
+    assert durable["snapshot_json"].encode() == snapshot_bytes
+
+
+def test_running_v2_pin_quarantine_precedes_terminal_authority_after_save_cut(
+    tmp_path,
+) -> None:
+    project = make_project()
+    snapshot_bytes = project.model_dump_json(by_alias=True).encode()
+    identity = replace(
+        make_decision_identity(),
+        project_epoch=project.project.project_epoch,
+        snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
+    )
+    loop, store, worker, _state = _decision_dispatch_loop(tmp_path, project, identity)
+    expected_pin = derive_decision_context_pin(
+        snapshot_bytes,
+        identity,
+        project_id=project.project.id,
+        project_created_at=project.project.created_at,
+    )
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        status="running",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=snapshot_bytes.decode(),
+        context_policy=expected_pin.policy,
+        context_sha256="0" * 64,
+    )
+    store.save(record)
+    terminal = DecisionState(
+        project_id=project.project.id,
+        execution_id=identity.execution_id,
+        owner_actor="service:dispatcher",
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        status="expired",
+        reason="lease_expired",
+        lease_expires_at=identity.lease_expires_at,
+        current=False,
+        project_status="active",
+    )
+    authority_calls: list[str] = []
+    loop.client = type(
+        "Client", (), {
+            "get_decision_state": lambda _self, *_args: authority_calls.append("state") or ApiResult(200, terminal),
+            "heartbeat_decision": lambda _self, *_args: authority_calls.append("heartbeat") or ApiResult(409),
+            "claim_decision": lambda _self, *_args: (_ for _ in ()).throw(
+                AssertionError("mismatched running record must not make a new claim")
+            ),
+        },
+    )()
+    loop.executor = type(
+        "Executor", (), {"submit": lambda *_args: (_ for _ in ()).throw(
+            AssertionError("mismatched running record must not submit")
+        )},
+    )()
+    original_save = store.save
+
+    def fail_quarantine_before_replace(value):
+        if value.get("status") == "needs_attention":
+            raise OSError("cut before os.replace")
+        original_save(value)
+
+    store.save = fail_quarantine_before_replace  # type: ignore[method-assign]
+    assert loop._dispatch_decision(
+        project, _summary(decision_event_pending=True), "event", record=store.load(project.project.id),
+    ) is False
+    durable_after_cut = store.load(project.project.id)
+    assert durable_after_cut["status"] == "running"
+    assert durable_after_cut["snapshot_json"].encode() == snapshot_bytes
+    assert durable_after_cut["context_policy"] == expected_pin.policy
+    assert durable_after_cut["context_sha256"] == "0" * 64
+    assert authority_calls == []
+
+    store.save = original_save  # type: ignore[method-assign]
+    assert loop._dispatch_decision(
+        project, _summary(decision_event_pending=True), "event", record=store.load(project.project.id),
+    ) is False
+    quarantined = store.load(project.project.id)
+    assert quarantined["status"] == "needs_attention"
+    assert quarantined["reason"] == "decision_context_pin_mismatch"
+    assert quarantined["snapshot_json"].encode() == snapshot_bytes
+    assert quarantined["context_policy"] == expected_pin.policy
+    assert quarantined["context_sha256"] == "0" * 64
+    assert authority_calls == []
+
+
+@pytest.mark.parametrize("worker_state", ["removed", "identity_changed"])
+def test_legacy_running_requires_journaled_worker_before_authority_heartbeat(
+    tmp_path, worker_state,
+) -> None:
+    project = make_project()
+    snapshot_bytes = project.model_dump_json(by_alias=True).encode()
+    identity = replace(
+        make_decision_identity(),
+        snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
+    )
+    loop, store, worker, _state = _decision_dispatch_loop(tmp_path, project, identity)
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        version=1,
+        status="running",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=snapshot_bytes.decode(),
+    )
+    if worker_state == "identity_changed":
+        record["worker_identity"] = "stale-worker-identity"
+    store.save(record)
+    if worker_state == "removed":
+        loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
+            worker=None,
+            blocked_busy=[],
+            blocked_unhealthy=[],
+            blocked_rejected=[],
+            blocked_failed=[],
+            blocked_task_type=[],
+        )
+    authority_calls: list[str] = []
+    loop.client = type(
+        "Client", (), {
+            "get_decision_state": lambda _self, *_args: authority_calls.append("state"),
+            "heartbeat_decision": lambda _self, *_args: authority_calls.append("heartbeat"),
+        },
+    )()
+    loop.executor = type(
+        "Executor", (), {"submit": lambda *_args: (_ for _ in ()).throw(
+            AssertionError("invalid worker recovery must not submit")
+        )},
+    )()
+
+    assert loop._dispatch_decision(
+        project, _summary(decision_event_pending=True), "event", record=record,
+    ) is False
+    assert authority_calls == []
+    saved = store.load(project.project.id)
+    if worker_state == "removed":
+        assert saved == record
+    else:
+        assert saved["status"] == "needs_attention"
+        assert saved["reason"] == "worker_identity_changed"
+
+
+def test_legacy_running_current_authority_releases_without_submit(tmp_path) -> None:
+    project = make_project()
+    snapshot_bytes = project.model_dump_json(by_alias=True).encode()
+    identity = replace(
+        make_decision_identity(),
+        snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
+    )
+    loop, store, worker, state = _decision_dispatch_loop(tmp_path, project, identity)
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        version=1,
+        status="running",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=snapshot_bytes.decode(),
+    )
+    store.save(record)
+    loop.client = type(
+        "Client", (), {
+            "get_decision_state": lambda _self, *_args: ApiResult(200, state),
+            "heartbeat_decision": lambda _self, *_args: ApiResult(
+                200, {}, headers=_decision_headers(identity)
+            ),
+        },
+    )()
+    loop.executor = type(
+        "Executor", (), {
+            "submit": lambda *_args: (_ for _ in ()).throw(
+                AssertionError("legacy running Decision must not submit")
+            ),
+        },
+    )()
+
+    assert loop._dispatch_decision(
+        project, _summary(decision_event_pending=True), "event", record=record,
+    ) is False
+    saved = store.load(project.project.id)
+    assert saved["version"] == 1
+    assert saved["status"] == "release_pending"
+    assert saved["release_outcome"] == "snapshot_rejected"
+    assert saved["reason"] == "legacy_context_unpinned"
+    assert saved["claim_key"] == record["claim_key"]
+    assert saved["commit_key"] == record["commit_key"]
+    assert saved["release_key"] == record["release_key"]
+    assert "context_policy" not in saved
+
+
 def test_terminal_authority_after_downtime_retires_running_journal_without_rerun(tmp_path) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
@@ -687,6 +1358,7 @@ def test_terminal_authority_after_downtime_retires_running_journal_without_rerun
     worker = loop.config.workers[0]
     record = store.new_record(project.project, worker, "event", worker_identity(worker))
     record.update(
+        version=1,
         status="running",
         execution_id=identity.execution_id,
         project_epoch=identity.project_epoch,
@@ -975,3 +1647,197 @@ def test_runtime_event_reap_does_not_change_worker_or_project_accounting() -> No
     assert loop.worker_failed_until == {("p", "execute", "worker-a"): 13.0}
     assert loop.worker_failure_counts == {("p", "execute", "worker-a"): 2}
     assert list(loop.task_history) == []
+
+
+@pytest.mark.parametrize(
+    "projection_error",
+    [ProjectEvidenceHistoryInvalid, ProjectEvidenceProjectionTooLarge],
+)
+def test_projection_failure_is_project_local_across_prepass_and_admission(
+    caplog, projection_error,
+) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.decision_recovery = None
+    loop.runtime_project_ids = set()
+    loop.project_cursor = 0
+    healthy = make_project(steps=[make_step()])
+    healthy.project.id = "proj_002"
+    healthy.steps[0].worker = None
+    calls: list[str] = []
+
+    class Client:
+        @staticmethod
+        def get_project_for_scheduling(project_id: str) -> SchedulingProjectDetail:
+            calls.append(project_id)
+            if project_id == "proj_001":
+                raise projection_error(project_id)
+            return SchedulingProjectDetail(healthy, 1, 0, (), None)
+
+        @staticmethod
+        def export_project(_project_id: str) -> str:
+            return "graph"
+
+    loop.client = Client()
+    loop.step_recovery = type(
+        "Store", (), {
+            "for_step": lambda *_args: None,
+            "eligible": staticmethod(lambda _record: True),
+        },
+    )()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    dispatched: list[str] = []
+
+    def dispatch_once(project, *_args) -> bool:
+        if project.project.id in dispatched:
+            return False
+        dispatched.append(project.project.id)
+        return True
+
+    loop._dispatch_execute = dispatch_once
+
+    with caplog.at_level(logging.ERROR):
+        loop._dispatch_available([
+            _summary(step_count=1, unclaimed_step_count=1, reconciliation_required_count=0),
+            _summary(
+                id="proj_002", step_count=1, unclaimed_step_count=1,
+                reconciliation_required_count=0,
+            ),
+        ])
+
+    assert calls.count("proj_001") == 1
+    assert calls.count("proj_002") >= 2  # runtime-event prepass and fresh admission
+    assert dispatched == ["proj_002"]
+    scope = "project:proj_001:evidence_projection_unavailable"
+    assert scope in loop._log_state
+    loop._update_reconciliation_attention([])
+    assert scope not in loop._log_state
+
+
+@pytest.mark.parametrize(
+    ("status_code", "code"),
+    [
+        (409, "INVALID_EVIDENCE_HISTORY"),
+        (413, "EVIDENCE_PROJECTION_TOO_LARGE"),
+    ],
+)
+def test_decision_claim_projection_failure_retries_same_key_then_succeeds(
+    tmp_path, monkeypatch, status_code, code,
+) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    worker = loop.config.workers[0]
+    project = make_project()
+    store = DecisionRecoveryStore(tmp_path / "decision-recovery")
+    loop.decision_recovery = store
+    loop.futures = {}
+    loop.runtime_project_ids = set()
+    loop._log_state = {}
+    loop._select_worker = lambda *_args, **_kwargs: type(
+        "Selection", (), {"worker": worker}
+    )()
+    snapshot = project.model_dump_json(by_alias=True).encode()
+    identity = replace(
+        make_decision_identity(),
+        snapshot_sha256=hashlib.sha256(snapshot).hexdigest(),
+    )
+    claim_keys: list[str] = []
+    attempts = 0
+
+    class Client:
+        scheduling_reads = 0
+
+        @classmethod
+        def get_project_for_scheduling(cls, _project_id):
+            cls.scheduling_reads += 1
+            return SchedulingProjectDetail(project, 0, 0, (), "knowledge")
+
+        @staticmethod
+        def claim_decision(project_id, worker_name, trigger, key):
+            nonlocal attempts
+            attempts += 1
+            claim_keys.append(key)
+            if attempts == 1:
+                return ApiResult(
+                    status_code,
+                    {"detail": {"code": code, "message": "projection unavailable"}},
+                )
+            return ApiResult(200, DecisionClaim(project=project, identity=identity))
+
+        @staticmethod
+        def get_decision_state(_project_id, _identity):
+            return ApiResult(
+                200,
+                DecisionState(
+                    project_id=project.project.id,
+                    execution_id=identity.execution_id,
+                    owner_actor="service:dispatcher",
+                    project_epoch=identity.project_epoch,
+                    generation=identity.generation,
+                    status="claimed",
+                    reason=None,
+                    lease_expires_at=identity.lease_expires_at,
+                    current=True,
+                    project_status="active",
+                ),
+            )
+
+        @staticmethod
+        def heartbeat_decision(_project_id, _worker, _identity):
+            return ApiResult(
+                200,
+                headers={
+                    "X-Rabbit-Execution-Id": identity.execution_id,
+                    "X-Rabbit-Project-Epoch": str(identity.project_epoch),
+                    "X-Rabbit-Generation": str(identity.generation),
+                    "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,
+                    "X-Rabbit-Knowledge-Revision": str(identity.knowledge_revision),
+                    "X-Rabbit-Planning-Revision": str(identity.planning_revision),
+                    "X-Rabbit-Event-Seq": str(identity.event_seq),
+                    "X-Rabbit-Snapshot-SHA256": identity.snapshot_sha256,
+                },
+            )
+
+        @staticmethod
+        def get_decision_snapshot(_project_id, _identity):
+            return snapshot
+
+    loop.client = Client()
+
+    class Executor:
+        @staticmethod
+        def submit(*_args, **_kwargs):
+            return Future()
+
+    loop.executor = Executor()
+    loop.container_manager = object()
+    summary = _summary(reconciliation_required_count=0)
+    loop._scheduling_views = {}
+    healthy_view = loop._project_scheduling_view(summary)
+    assert healthy_view is not None and healthy_view[0] == project
+    assert Client.scheduling_reads == 1
+    monotonic_now = 1000.0
+    monkeypatch.setattr("cairn.dispatcher.scheduler.loop.time.time", lambda: monotonic_now)
+
+    assert loop._dispatch_decision(project, summary, "knowledge") is False
+    record = store.for_project(project)
+    assert record["status"] == "claim_pending"
+    assert record["reason"] == f"claim_projection_unavailable:{code}"
+    assert monotonic_now < record["retry_after"] <= monotonic_now + 60
+    stable_key = record["claim_key"]
+    record["retry_after"] = 0
+    store.save(record)
+
+    assert loop._dispatch_decision(
+        project, summary, "knowledge", record=record
+    ) is True
+    saved = store.for_project(project)
+    assert saved["status"] == "running"
+    assert saved["claim_key"] == stable_key
+    assert not saved.get("reason")
+    assert claim_keys == [stable_key, stable_key]

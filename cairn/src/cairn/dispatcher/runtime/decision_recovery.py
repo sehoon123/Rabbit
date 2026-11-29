@@ -35,6 +35,7 @@ _RELEASE_OUTCOMES = {
 }
 _AUTHORITY_CONTEXTS = {"snapshot_pending", "running", "release_pending"}
 _MAX_REASON = 512
+_CONTEXT_POLICY = "rabbit:decision-context:full-v1"
 _ALLOWED_FIELDS = {
     "version", "project_id", "project_instance", "status", "worker",
     "worker_identity", "trigger", "claim_key", "commit_key", "release_key",
@@ -43,7 +44,8 @@ _ALLOWED_FIELDS = {
     "lease_expires_at", "knowledge_revision", "planning_revision", "event_seq",
     "snapshot_sha256", "snapshot_json", "plan_delta", "model_duration_ms",
     "authority_attempts", "authority_mode", "authority_context",
-    "release_outcome", "failure_accounted",
+    "release_outcome", "failure_accounted", "context_policy",
+    "context_sha256",
 }
 
 
@@ -63,11 +65,12 @@ class DecisionRecoveryStore:
             return None
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
-            self._validate(value, project_id)
+            version = self._raw_checkpoint_version(value)
+            self._validate(value, project_id, version=version)
             return value
         except (
             OSError, ValueError, ValidationError, UnicodeError,
-            KeyError, TypeError, OverflowError,
+            KeyError, TypeError, OverflowError, RecursionError,
         ):
             # Preserve corrupt evidence in place. The caller may not create a new
             # Decision until an operator resolves or archives it.
@@ -93,11 +96,16 @@ class DecisionRecoveryStore:
         return record
 
     def save(self, value: dict) -> None:
-        persisted = {**value, "version": 1}
+        raw_version = self._raw_checkpoint_version(value)
+        self._validate_v2_plain_json_tree(value, raw_version)
+        persisted = dict(dict.items(value))
+        version = self._raw_checkpoint_version(persisted)
+        if version != raw_version:
+            raise ValueError("invalid Decision checkpoint")
         reason = persisted.get("reason")
         if isinstance(reason, str):
             persisted["reason"] = reason[:_MAX_REASON]
-        self._validate(persisted, persisted.get("project_id"))
+        self._validate(persisted, persisted.get("project_id"), version=version)
         path = self._path(persisted["project_id"])
         fd, temporary = tempfile.mkstemp(prefix=".decision-", dir=self.root)
         try:
@@ -113,7 +121,7 @@ class DecisionRecoveryStore:
 
     def new_record(self, project: ProjectMeta, worker, trigger: str, worker_identity: str) -> dict:
         return {
-            "version": 1,
+            "version": 2,
             "project_id": project.id,
             "project_instance": [project.created_at],
             "status": "claim_pending",
@@ -156,14 +164,19 @@ class DecisionRecoveryStore:
             snapshot_sha256=record["snapshot_sha256"],
         )
 
-    def _validate(self, value: object, project_id: object) -> None:
-        if not isinstance(value, dict) or set(value) - _ALLOWED_FIELDS:
+    def _validate(
+        self,
+        value: object,
+        project_id: object,
+        *,
+        version: int,
+    ) -> None:
+        self._validate_v2_plain_json_tree(value, version)
+        if not issubclass(type(value), dict) or set(value) - _ALLOWED_FIELDS:
             raise ValueError("invalid Decision checkpoint")
         status = value.get("status")
         if (
-            type(value.get("version")) is not int
-            or value["version"] != 1
-            or not isinstance(project_id, str)
+            not isinstance(project_id, str)
             or not project_id
             or value.get("project_id") != project_id
             or not isinstance(status, str)
@@ -214,12 +227,41 @@ class DecisionRecoveryStore:
         ):
             raise ValueError("invalid model duration")
 
-        pre_identity = status == "claim_pending" or (
-            status == "needs_attention" and value.get("execution_id") is None
-        )
+        if version == 2:
+            for field in ("snapshot_json", "context_policy", "context_sha256"):
+                if field in value and type(value[field]) is not str:
+                    raise ValueError(f"invalid {field}")
+
+        has_context_policy = "context_policy" in value
+        has_context_sha256 = "context_sha256" in value
+        if version == 1:
+            if has_context_policy or has_context_sha256:
+                raise ValueError("Decision context fields require checkpoint version 2")
+        elif has_context_policy != has_context_sha256:
+            raise ValueError("Decision context fields must be an atomic pair")
+        elif has_context_policy:
+            context_sha256 = value["context_sha256"]
+            if value["context_policy"] != _CONTEXT_POLICY:
+                raise ValueError("invalid Decision context policy")
+            if (
+                not isinstance(context_sha256, str)
+                or len(context_sha256) != 64
+                or any(character not in "0123456789abcdef" for character in context_sha256)
+            ):
+                raise ValueError("invalid Decision context SHA-256")
+
+        has_snapshot = "snapshot_json" in value
+        pre_identity = (
+            status == "claim_pending"
+            or status == "needs_attention" and value.get("execution_id") is None
+        ) and not (version == 2 and has_snapshot)
         if not pre_identity:
             for field in ("execution_id", "lease_expires_at", "snapshot_sha256"):
-                if not isinstance(value.get(field), str):
+                if version == 2:
+                    valid_string = type(value.get(field)) is str
+                else:
+                    valid_string = isinstance(value.get(field), str)
+                if not valid_string:
                     raise ValueError(f"invalid {field}")
             for field in (
                 "project_epoch", "generation", "knowledge_revision",
@@ -236,26 +278,118 @@ class DecisionRecoveryStore:
                 "X-Rabbit-Event-Seq": str(identity.event_seq),
                 "X-Rabbit-Snapshot-SHA256": identity.snapshot_sha256,
             })
-        if status in {"running", "commit_pending"} or (
+        has_plan_delta = "plan_delta" in value
+        needs_attention_with_plan_delta = status == "needs_attention" and has_plan_delta
+        snapshot_required = status in {"running", "commit_pending"} or (
             status == "authority_pending" and authority_context == "running"
-        ) or (
-            status == "needs_attention" and "plan_delta" in value
-        ):
-            snapshot_json = value.get("snapshot_json")
-            if not isinstance(snapshot_json, str):
-                raise ValueError("missing Decision snapshot")
-            content = snapshot_json.encode("utf-8")
-            if hashlib.sha256(content).hexdigest() != value["snapshot_sha256"]:
-                raise ValueError("Decision snapshot digest mismatch")
-            ProjectDetail.model_validate_json(content, strict=True)
-        if status == "commit_pending" or (
-            status == "needs_attention" and "plan_delta" in value
-        ):
+        ) or needs_attention_with_plan_delta
+        if version == 1:
+            legacy_snapshot_pending = status == "snapshot_pending" or (
+                status == "authority_pending"
+                and authority_context == "snapshot_pending"
+            )
+            if snapshot_required:
+                self._validate_snapshot(value, match_identity=False)
+            elif legacy_snapshot_pending and has_snapshot:
+                self._validate_snapshot(value, match_identity=True)
+        else:
+            snapshot_pending = status == "snapshot_pending" or (
+                status == "authority_pending" and authority_context == "snapshot_pending"
+            )
+            if status == "claim_pending":
+                if has_snapshot or has_context_policy:
+                    raise ValueError("claim_pending cannot retain Decision context")
+            elif snapshot_pending:
+                if has_context_policy:
+                    raise ValueError("snapshot_pending cannot retain Decision context pair")
+            else:
+                if snapshot_required and not has_context_policy:
+                    raise ValueError("missing Decision context pair")
+                if has_context_policy and not has_snapshot:
+                    raise ValueError("Decision context pair requires snapshot")
+            if has_snapshot:
+                self._validate_snapshot(value, match_identity=True)
+        plan_delta_required = status == "commit_pending" or needs_attention_with_plan_delta
+        if plan_delta_required:
             delta = PlanDeltaRequest.model_validate(value.get("plan_delta"), strict=True)
+            if version == 1 and delta.conflict_candidates:
+                raise ValueError("candidate PlanDelta requires checkpoint version 2")
             if delta.basis.model_dump(mode="json") != self.identity(value).basis():
                 raise ValueError("PlanDelta basis does not match Decision identity")
-        elif "plan_delta" in value:
+        elif has_plan_delta:
             raise ValueError("PlanDelta is permitted only at commit_pending or needs_attention")
+
+    @staticmethod
+    def _raw_checkpoint_version(value: object) -> int:
+        if not issubclass(type(value), dict):
+            raise ValueError("invalid Decision checkpoint")
+        version: object = None
+        for key, item in dict.items(value):
+            if type(key) is str:
+                if key == "version":
+                    version = item
+            elif issubclass(type(key), str) and str.__eq__(key, "version"):
+                raise ValueError("invalid Decision checkpoint")
+        if type(version) is not int or version not in {1, 2}:
+            raise ValueError("invalid Decision checkpoint")
+        return version
+
+    @staticmethod
+    def _validate_v2_plain_json_tree(value: object, version: int) -> None:
+        if version != 2:
+            return
+
+        def validate(node: object) -> None:
+            node_type = type(node)
+            if node_type is dict:
+                for key, item in node.items():
+                    if type(key) is not str:
+                        raise ValueError("invalid Decision checkpoint JSON tree")
+                    validate(item)
+                return
+            if node_type is list:
+                for item in node:
+                    validate(item)
+                return
+            if node_type is float:
+                if not math.isfinite(node):
+                    raise ValueError("invalid Decision checkpoint JSON tree")
+                return
+            if (
+                node is None
+                or node_type is str
+                or node_type is int
+                or node_type is bool
+            ):
+                return
+            raise ValueError("invalid Decision checkpoint JSON tree")
+
+        validate(value)
+
+    def validate_legacy_snapshot_pending(self, value: dict) -> None:
+        """Validate an in-memory v1 snapshot checkpoint before any lease renewal."""
+        if (
+            value.get("version") != 1
+            or value.get("status") != "snapshot_pending"
+            or "snapshot_json" not in value
+        ):
+            return
+        self._validate_snapshot(value, match_identity=True)
+
+    def _validate_snapshot(self, value: dict, *, match_identity: bool) -> None:
+        snapshot_json = value.get("snapshot_json")
+        if not isinstance(snapshot_json, str):
+            raise ValueError("missing Decision snapshot")
+        content = snapshot_json.encode("utf-8")
+        if hashlib.sha256(content).hexdigest() != value.get("snapshot_sha256"):
+            raise ValueError("Decision snapshot digest mismatch")
+        snapshot = ProjectDetail.model_validate_json(content, strict=True)
+        if match_identity and (
+            snapshot.project.id != value["project_id"]
+            or snapshot.project.created_at != value["project_instance"][0]
+            or snapshot.project.project_epoch != value.get("project_epoch")
+        ):
+            raise ValueError("Decision snapshot identity mismatch")
 
     def _fsync_directory(self) -> None:
         directory = os.open(self.root, os.O_RDONLY)

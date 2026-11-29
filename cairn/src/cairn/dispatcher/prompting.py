@@ -18,19 +18,18 @@ def render_prompt(template: str, replacements: dict[str, str]) -> str:
 
 
 def format_project_detail_yaml(project) -> str:
-    """Deterministically render one immutable ProjectDetail as the full graph."""
+    """Deterministically render the established evidence-free graph view."""
     data = project.model_dump(by_alias=True, mode="json")
     data["project"] = {
         "id": project.project.id, "title": project.project.title,
         "origin": next((f.description for f in project.facts if f.id == "origin"), ""),
     }
     # Do not inherit ProjectDetail's storage-field order: operator hints must
-    # not disappear behind hundreds of lines of accumulated evidence.
-    ordered = {key: data[key] for key in ("project", "hints", "goals", "facts", "steps", "findings")}
-    return yaml.safe_dump(ordered, allow_unicode=True, sort_keys=False)
+    # not disappear behind hundreds of lines of accumulated graph data.
+    keys = ["project", "hints", "goals", "facts", "steps", "findings"]
+    return yaml.safe_dump({key: data[key] for key in keys}, allow_unicode=True, sort_keys=False)
 
 
-# Execute and external callers retain the established name.
 serialize_graph = format_project_detail_yaml
 
 

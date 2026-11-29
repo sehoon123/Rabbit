@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+import hashlib
 import json
 from typing import Annotated, Any
 from uuid import UUID
@@ -9,12 +11,20 @@ from starlette.concurrency import run_in_threadpool
 
 from cairn.server.commands import (
     IdempotencyConflict,
+    canonical_json_bytes,
     canonical_request_hash,
     load_receipt,
+    receipt_authority_digest,
     record_receipt,
     strict_json_loads,
 )
 from cairn.server.db import get_conn
+from cairn.server.heartbeat_authority import (
+    HeartbeatChainTip,
+    decode_execution_heartbeat_storage,
+    encode_execution_heartbeat_storage,
+    heartbeat_member_digest,
+)
 from cairn.server.executions import (
     check_execute_claim_target,
     claim_execute,
@@ -61,6 +71,263 @@ router = APIRouter(tags=["steps"])
 _MAX_RECONCILIATION_REQUEST_BYTES = 64 * 1024
 _RECONCILIATION_REQUEST_SCHEMA = ReconcileStepRequest.model_json_schema()
 _RECONCILIATION_INVALID = "Step reconciliation request is invalid"
+_EXECUTE_RECEIPT_BOUNDS = {
+    "scope_key": 512, "project_id": 256, "actor_id": 256,
+    "submission_key": 512, "request_hash": 64, "method": 16,
+    "path": 4096, "execution_id": 256, "status_code": 3,
+    "response_body_json": 9_502_720, "response_meta_json": 9_502_720,
+    "created_at": 20,
+}
+
+
+def _bounded_receipt_projection() -> str:
+    return ", ".join(
+        f"typeof({name}) AS {name}_type, "
+        f"CASE WHEN length(CAST({name} AS BLOB)) <= {maximum} "
+        f"THEN CAST({name} AS BLOB) ELSE NULL END AS {name}_bytes"
+        for name, maximum in _EXECUTE_RECEIPT_BOUNDS.items()
+    )
+
+
+def _decode_bounded_receipt(row: Any) -> dict[str, Any]:
+    decoded: dict[str, Any] = {}
+    for name in _EXECUTE_RECEIPT_BOUNDS:
+        raw = row[f"{name}_bytes"]
+        storage_type = row[f"{name}_type"]
+        if name == "status_code":
+            if storage_type != "integer" or type(raw) is not bytes:
+                raise ValueError("receipt status storage is invalid")
+            text = raw.decode("ascii")
+            value = int(text)
+            if str(value) != text or not 100 <= value <= 599:
+                raise ValueError("receipt status storage is invalid")
+            decoded[name] = value
+        else:
+            if storage_type != "text" or type(raw) is not bytes:
+                raise ValueError(f"receipt {name} storage is invalid")
+            decoded[name] = raw.decode("utf-8")
+    return decoded
+
+
+def _execute_chain_member(
+    *,
+    receipt_digest: str,
+    submission_key: str,
+    request_hash: str,
+    path: str,
+    created_at: str,
+    previous_lease_expires_at: str,
+    lease_expires_at: str,
+    response_sha256: str,
+    prior_chain_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "version": 1,
+        "receipt_sha256": receipt_digest,
+        "submission_key": submission_key,
+        "request_hash": request_hash,
+        "path": path,
+        "created_at": created_at,
+        "previous_lease_expires_at": previous_lease_expires_at,
+        "lease_expires_at": lease_expires_at,
+        "response_sha256": response_sha256,
+        "prior_chain_sha256": prior_chain_sha256,
+    }
+
+
+def _execute_chain_tip(
+    conn: Any, *, project_id: str, execution_id: str, claim_root: str,
+    claim_lease_expires_at: str, worker: str, project_epoch: int,
+    generation: int, execution_storage: Any,
+) -> tuple[str, str, str | None, list[dict[str, Any]]]:
+    """Validate the unique linear receipt chain held by the execution row."""
+    prior = claim_root
+    issued_lease = claim_lease_expires_at
+    latest_at: str | None = None
+    paths = (
+        f"/projects/{project_id}/steps/", f"/projects/{project_id}/intents/",
+    )
+    stored_rows = conn.execute(
+        f"SELECT rowid AS receipt_rowid, {_bounded_receipt_projection()} "
+        "FROM receipts WHERE execution_id = ? "
+        "AND (path LIKE ? OR path LIKE ?) ORDER BY created_at, rowid",
+        (execution_id, paths[0] + "%/heartbeat", paths[1] + "%/heartbeat"),
+    ).fetchall()
+    try:
+        rows = [_decode_bounded_receipt(row) for row in stored_rows]
+    except (TypeError, UnicodeError, ValueError) as exc:
+        raise HTTPException(409, "Execute heartbeat authority chain is invalid") from exc
+    validated: list[dict[str, Any]] = []
+    for stored in rows:
+        try:
+            response_body = strict_json_loads(stored["response_body_json"])
+            response_meta = strict_json_loads(stored["response_meta_json"])
+            step = Step.model_validate(response_body, strict=True)
+            if type(response_meta) is not dict:
+                raise ValueError("heartbeat receipt metadata has the wrong shape")
+            expected_paths = {
+                f"/projects/{project_id}/steps/{step.id}/heartbeat",
+                f"/projects/{project_id}/intents/{step.id}/heartbeat",
+            }
+            expected_hash = canonical_request_hash(
+                method="POST", path=stored["path"], body={"worker": worker},
+                identity={"execution_id": execution_id, "project_epoch": project_epoch,
+                          "generation": generation},
+                expected_planning_revision=None,
+            )
+            receipt_digest = receipt_authority_digest(
+                scope_key=stored["scope_key"], project_id=stored["project_id"],
+                actor_id=stored["actor_id"], submission_key=stored["submission_key"],
+                request_hash=stored["request_hash"], method=stored["method"],
+                path=stored["path"], execution_id=stored["execution_id"],
+                status_code=stored["status_code"], response_body=response_body,
+                response_meta=response_meta, created_at=stored["created_at"],
+            )
+            member = _execute_chain_member(
+                receipt_digest=receipt_digest, submission_key=stored["submission_key"],
+                request_hash=stored["request_hash"], path=stored["path"],
+                created_at=stored["created_at"], previous_lease_expires_at=issued_lease,
+                lease_expires_at=response_meta["lease_expires_at"],
+                response_sha256=hashlib.sha256(canonical_json_bytes(response_body)).hexdigest(),
+                prior_chain_sha256=prior,
+            )
+            chain_digest = heartbeat_member_digest(member)
+            committed_at = datetime.strptime(
+                stored["created_at"], "%Y-%m-%dT%H:%M:%SZ",
+            ).replace(tzinfo=timezone.utc)
+            prior_expiry = datetime.strptime(
+                issued_lease, "%Y-%m-%dT%H:%M:%SZ",
+            ).replace(tzinfo=timezone.utc)
+            issued_expiry = datetime.strptime(
+                response_meta["lease_expires_at"], "%Y-%m-%dT%H:%M:%SZ",
+            ).replace(tzinfo=timezone.utc)
+            if (
+                stored["scope_key"] != f"project:{project_id}"
+                or stored["project_id"] != project_id
+                or stored["execution_id"] != execution_id
+                or stored["method"] != "POST" or stored["status_code"] != 200
+                or stored["path"] not in expected_paths
+                or stored["request_hash"] != expected_hash
+                or step.worker != worker or step.last_heartbeat_at != stored["created_at"]
+                or set(response_meta) != {
+                    "execution_id", "project_epoch", "generation",
+                    "previous_lease_expires_at", "lease_expires_at",
+                    "knowledge_revision", "planning_revision", "event_seq",
+                }
+                or response_meta["execution_id"] != execution_id
+                or response_meta["project_epoch"] != project_epoch
+                or response_meta["generation"] != generation
+                or response_meta["previous_lease_expires_at"] != issued_lease
+                or prior_expiry <= committed_at or issued_expiry <= committed_at
+                or (latest_at is not None and stored["created_at"] < latest_at)
+                or any(type(response_meta[name]) is not int or not 0 <= response_meta[name] <= 2**53 - 1
+                       for name in ("knowledge_revision", "planning_revision", "event_seq"))
+            ):
+                raise ValueError("heartbeat receipt differs from its authority member")
+        except (KeyError, RecursionError, TypeError, UnicodeError, ValueError, ValidationError) as exc:
+            raise HTTPException(409, "Execute heartbeat authority chain is invalid") from exc
+        validated.append({
+            "actor_id": stored["actor_id"], "submission_key": stored["submission_key"],
+            "request_hash": stored["request_hash"], "created_at": stored["created_at"],
+            "response_body": response_body, "response_meta": response_meta,
+            "chain_sha256": chain_digest,
+        })
+        prior = chain_digest
+        issued_lease = response_meta["lease_expires_at"]
+        latest_at = stored["created_at"]
+    try:
+        snapshot, stored_tip = decode_execution_heartbeat_storage(
+            execution_storage, allow_legacy_snapshot=False,
+        )
+    except (RecursionError, TypeError, UnicodeError, ValueError) as exc:
+        raise HTTPException(409, "Execute heartbeat authority chain is invalid") from exc
+    if snapshot is not None:
+        raise HTTPException(409, "Execute heartbeat authority chain is invalid")
+    if rows:
+        if stored_tip != HeartbeatChainTip(prior, latest_at, issued_lease):
+            raise HTTPException(409, "Execute heartbeat authority chain is invalid")
+    elif stored_tip is not None:
+        raise HTTPException(409, "Execute heartbeat authority chain is invalid")
+    return prior, issued_lease, latest_at, validated
+
+
+def _require_execute_committed_authority(
+    conn: Any, *, project_id: str, step_id: str, execution_id: str,
+    worker: str, project_epoch: int, generation: int,
+) -> tuple[Any, str, str]:
+    execution = conn.execute(
+        "SELECT * FROM executions WHERE execution_id = ? AND project_id = ? "
+        "AND step_id = ? AND kind = 'execute' LIMIT 2",
+        (execution_id, project_id, step_id),
+    ).fetchall()
+    stored_claims = conn.execute(
+        f"SELECT {_bounded_receipt_projection()} FROM receipts "
+        "WHERE execution_id = ? AND path IN (?, ?) ORDER BY rowid LIMIT 2",
+        (execution_id, f"/projects/{project_id}/steps/{step_id}/claim",
+         f"/projects/{project_id}/intents/{step_id}/claim"),
+    ).fetchall()
+    try:
+        claims = [_decode_bounded_receipt(row) for row in stored_claims]
+    except (TypeError, UnicodeError, ValueError) as exc:
+        raise HTTPException(409, "Execute authority chain is invalid") from exc
+    events = conn.execute(
+        "SELECT event_seq, actor_id, created_at, payload_json FROM events "
+        "WHERE project_id = ? AND execution_id = ? AND type = 'execution.claimed' "
+        "ORDER BY event_seq LIMIT 2",
+        (project_id, execution_id),
+    ).fetchall()
+    try:
+        if len(execution) != 1 or len(claims) != 1 or len(events) != 1:
+            raise ValueError("claim authority is missing")
+        current = execution[0]
+        stored = claims[0]
+        event = events[0]
+        body = strict_json_loads(stored["response_body_json"])
+        meta = strict_json_loads(stored["response_meta_json"])
+        claim_digest = receipt_authority_digest(
+            scope_key=stored["scope_key"], project_id=stored["project_id"],
+            actor_id=stored["actor_id"], submission_key=stored["submission_key"],
+            request_hash=stored["request_hash"], method=stored["method"],
+            path=stored["path"], execution_id=stored["execution_id"],
+            status_code=stored["status_code"], response_body=body,
+            response_meta=meta, created_at=stored["created_at"],
+        )
+        payload = strict_json_loads(event["payload_json"])
+        legacy = {"step_id": step_id, "worker": worker}
+        if payload not in (legacy, {**legacy, "authority_sha256": claim_digest}):
+            raise ValueError("claim event differs from receipt")
+        if (
+            current["worker"] != worker or current["project_epoch"] != project_epoch
+            or current["generation"] != generation
+            or stored["actor_id"] != current["owner_actor"]
+            or stored["created_at"] != event["created_at"]
+            or meta.get("execution_id") != execution_id
+            or meta.get("project_epoch") != project_epoch
+            or meta.get("generation") != generation
+        ):
+            raise ValueError("claim authority differs from execution")
+        root = heartbeat_member_digest({
+            "version": 1,
+            "claim_event_sha256": hashlib.sha256(canonical_json_bytes({
+                "event_seq": event["event_seq"], "actor_id": event["actor_id"],
+                "created_at": event["created_at"], "payload": payload,
+            })).hexdigest(),
+            "claim_receipt_sha256": claim_digest,
+        })
+        _tip, lease, latest_at, _members = _execute_chain_tip(
+            conn, project_id=project_id, execution_id=execution_id,
+            claim_root=root, claim_lease_expires_at=meta["lease_expires_at"],
+            worker=worker, project_epoch=project_epoch, generation=generation,
+            execution_storage=current["input_snapshot_json"],
+        )
+        heartbeat_at = latest_at or event["created_at"]
+        if current["lease_expires_at"] != lease:
+            raise ValueError("execution lease differs from committed authority")
+        return current, lease, heartbeat_at
+    except (KeyError, RecursionError, TypeError, UnicodeError, ValueError) as exc:
+        raise HTTPException(409, "Execute authority chain is invalid") from exc
+
+
 _RECONCILIATION_HEADER_PARAMETERS = [
     {
         "name": "Idempotency-Key",
@@ -306,6 +573,28 @@ def claim(
                 "generation": identity.generation,
                 "lease_expires_at": identity.lease_expires_at,
             }
+            response_body = result.model_dump(mode="json", by_alias=True)
+            claim_digest = receipt_authority_digest(
+                scope_key=f"project:{project_id}", project_id=project_id,
+                actor_id=actor_id, submission_key=submission_key,
+                request_hash=request_hash, method="POST", path=path,
+                execution_id=identity.execution_id, status_code=200,
+                response_body=response_body, response_meta=metadata, created_at=now,
+            )
+            anchored = conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? "
+                "AND execution_id = ? AND type = 'execution.claimed' AND event_seq = ?",
+                (
+                    json.dumps(
+                        {"step_id": step_id, "worker": body.worker,
+                         "authority_sha256": claim_digest},
+                        ensure_ascii=False, separators=(",", ":"),
+                    ),
+                    project_id, identity.execution_id, revisions["event_seq"],
+                ),
+            )
+            if anchored.rowcount != 1:
+                raise HTTPException(409, "Execute claim authority could not be anchored")
             record_receipt(
                 conn,
                 scope_key=f"project:{project_id}",
@@ -317,7 +606,7 @@ def claim(
                 path=path,
                 execution_id=identity.execution_id,
                 status_code=200,
-                response_body=result.model_dump(mode="json", by_alias=True),
+                response_body=response_body,
                 response_meta=metadata,
                 created_at=now,
             )
@@ -368,7 +657,7 @@ def heartbeat_transition(
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         now = utcnow()
-        require_active_execute(
+        active_execution = require_active_execute(
             conn,
             project_id=project_id,
             step_id=step_id,
@@ -378,6 +667,63 @@ def heartbeat_transition(
             owner_actor=actor_id,
             now=now,
         )
+        claim_rows = conn.execute(
+            "SELECT * FROM receipts WHERE execution_id = ? "
+            "AND path IN (?, ?) ORDER BY rowid LIMIT 2",
+            (
+                str(execution_id),
+                f"/projects/{project_id}/steps/{step_id}/claim",
+                f"/projects/{project_id}/intents/{step_id}/claim",
+            ),
+        ).fetchall()
+        claim_events = conn.execute(
+            "SELECT event_seq, actor_id, created_at, payload_json FROM events "
+            "WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'execution.claimed' ORDER BY event_seq LIMIT 2",
+            (project_id, str(execution_id)),
+        ).fetchall()
+        try:
+            if len(claim_rows) != 1 or len(claim_events) != 1:
+                raise ValueError("claim authority is missing")
+            claim_receipt = claim_rows[0]
+            claim_body = strict_json_loads(claim_receipt["response_body_json"])
+            claim_meta = strict_json_loads(claim_receipt["response_meta_json"])
+            claim_digest = receipt_authority_digest(
+                scope_key=claim_receipt["scope_key"], project_id=claim_receipt["project_id"],
+                actor_id=claim_receipt["actor_id"], submission_key=claim_receipt["submission_key"],
+                request_hash=claim_receipt["request_hash"], method=claim_receipt["method"],
+                path=claim_receipt["path"], execution_id=claim_receipt["execution_id"],
+                status_code=claim_receipt["status_code"], response_body=claim_body,
+                response_meta=claim_meta, created_at=claim_receipt["created_at"],
+            )
+            claim_event = claim_events[0]
+            claim_payload = strict_json_loads(claim_event["payload_json"])
+            legacy_payload = {"step_id": step_id, "worker": body.worker}
+            anchored_payload = {**legacy_payload, "authority_sha256": claim_digest}
+            if claim_payload not in (legacy_payload, anchored_payload):
+                raise ValueError("claim event differs from receipt")
+            claim_root = heartbeat_member_digest({
+                "version": 1,
+                "claim_event_sha256": hashlib.sha256(canonical_json_bytes({
+                    "event_seq": claim_event["event_seq"],
+                    "actor_id": claim_event["actor_id"],
+                    "created_at": claim_event["created_at"],
+                    "payload": claim_payload,
+                })).hexdigest(),
+                "claim_receipt_sha256": claim_digest,
+            })
+            prior_chain_digest, committed_lease, _latest_at, chain = _execute_chain_tip(
+                conn, project_id=project_id, execution_id=str(execution_id),
+                claim_root=claim_root,
+                claim_lease_expires_at=claim_meta["lease_expires_at"],
+                worker=body.worker, project_epoch=project_epoch,
+                generation=generation,
+                execution_storage=active_execution["input_snapshot_json"],
+            )
+            if committed_lease != active_execution["lease_expires_at"]:
+                raise ValueError("execution lease differs from committed heartbeat chain")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(409, "Execute heartbeat authority chain is invalid") from exc
         try:
             receipt = load_receipt(
                 conn,
@@ -392,12 +738,45 @@ def heartbeat_transition(
                 {"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
             ) from exc
         if receipt is not None:
-            if receipt.execution_id != str(execution_id):
-                raise HTTPException(409, "Execute identity is not current")
-            result = Step.model_validate(receipt.response_body)
+            matching = [
+                member for member in chain
+                if member["actor_id"] == actor_id
+                and member["submission_key"] == submission_key
+                and member["request_hash"] == request_hash
+            ]
+            if (
+                receipt.execution_id != str(execution_id)
+                or len(matching) != 1
+                or matching[0]["created_at"] != receipt.created_at
+                or matching[0]["response_body"] != receipt.response_body
+                or matching[0]["response_meta"] != receipt.response_meta
+            ):
+                raise HTTPException(409, "Execute heartbeat authority chain is invalid")
+            result = Step.model_validate(receipt.response_body, strict=True)
             metadata = receipt.response_meta
             replayed = True
         else:
+            pre_project = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,),
+            ).fetchone()
+            pre_execution = conn.execute(
+                "SELECT * FROM executions WHERE execution_id = ?", (str(execution_id),),
+            ).fetchone()
+            pre_step = conn.execute(
+                "SELECT * FROM steps WHERE project_id = ? AND id = ?", (project_id, step_id),
+            ).fetchone()
+            pre_events = conn.execute(
+                "SELECT COUNT(*) AS count, MAX(event_seq) AS tip FROM events WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            if pre_project is None or pre_execution is None or pre_step is None:
+                raise HTTPException(409, "Execute heartbeat authority chain is invalid")
+            for name in ("project_epoch", "knowledge_revision", "planning_revision", "event_seq"):
+                if type(pre_project[name]) is not int or not 0 <= pre_project[name] <= 2**53 - 1:
+                    raise HTTPException(409, "Execute heartbeat Project fence is invalid")
+            expected_project = dict(pre_project)
+            expected_execution = dict(pre_execution)
+            expected_step = dict(pre_step)
             row, metadata, accepted_at = heartbeat_execute(
                 conn,
                 project_id=project_id,
@@ -408,6 +787,38 @@ def heartbeat_transition(
                 owner_actor=actor_id,
             )
             result = step_to_model(conn, row, project_id)
+            response_body = result.model_dump(mode="json", by_alias=True)
+            receipt_digest = receipt_authority_digest(
+                scope_key=f"project:{project_id}", project_id=project_id,
+                actor_id=actor_id, submission_key=submission_key,
+                request_hash=request_hash, method="POST", path=path,
+                execution_id=str(execution_id), status_code=200,
+                response_body=response_body, response_meta=metadata,
+                created_at=accepted_at,
+            )
+            member = _execute_chain_member(
+                receipt_digest=receipt_digest, submission_key=submission_key,
+                request_hash=request_hash, path=path, created_at=accepted_at,
+                previous_lease_expires_at=str(metadata["previous_lease_expires_at"]),
+                lease_expires_at=str(metadata["lease_expires_at"]),
+                response_sha256=hashlib.sha256(canonical_json_bytes(response_body)).hexdigest(),
+                prior_chain_sha256=prior_chain_digest,
+            )
+            chain_digest = heartbeat_member_digest(member)
+            heartbeat_storage = encode_execution_heartbeat_storage(
+                snapshot_bytes=None,
+                tip=HeartbeatChainTip(
+                    chain_sha256=chain_digest, created_at=accepted_at,
+                    lease_expires_at=str(metadata["lease_expires_at"]),
+                ),
+            )
+            stored_tip = conn.execute(
+                "UPDATE executions SET input_snapshot_json = ? WHERE execution_id = ? "
+                "AND input_snapshot_json IS ?",
+                (heartbeat_storage, str(execution_id), active_execution["input_snapshot_json"]),
+            )
+            if stored_tip.rowcount != 1:
+                raise HTTPException(409, "Execute heartbeat authority chain is invalid")
             record_receipt(
                 conn,
                 scope_key=f"project:{project_id}",
@@ -419,10 +830,46 @@ def heartbeat_transition(
                 path=path,
                 execution_id=str(execution_id),
                 status_code=200,
-                response_body=result.model_dump(mode="json", by_alias=True),
+                response_body=response_body,
                 response_meta=metadata,
                 created_at=accepted_at,
             )
+            tip_digest, tip_lease, _tip_at, _members = _execute_chain_tip(
+                conn, project_id=project_id, execution_id=str(execution_id),
+                claim_root=claim_root,
+                claim_lease_expires_at=claim_meta["lease_expires_at"],
+                worker=body.worker, project_epoch=project_epoch,
+                generation=generation, execution_storage=heartbeat_storage,
+            )
+            if tip_digest != chain_digest or tip_lease != metadata["lease_expires_at"]:
+                raise HTTPException(409, "Execute heartbeat authority chain is invalid")
+            expected_execution.update({
+                "status": "running", "started_at": pre_execution["started_at"] or accepted_at,
+                "lease_expires_at": metadata["lease_expires_at"],
+                "input_snapshot_json": heartbeat_storage,
+            })
+            expected_step["last_heartbeat_at"] = accepted_at
+            final_project = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,),
+            ).fetchone()
+            final_execution = conn.execute(
+                "SELECT * FROM executions WHERE execution_id = ?", (str(execution_id),),
+            ).fetchone()
+            final_step = conn.execute(
+                "SELECT * FROM steps WHERE project_id = ? AND id = ?", (project_id, step_id),
+            ).fetchone()
+            final_events = conn.execute(
+                "SELECT COUNT(*) AS count, MAX(event_seq) AS tip FROM events WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            if (
+                final_project is None or final_execution is None or final_step is None
+                or dict(final_project) != expected_project
+                or dict(final_execution) != expected_execution
+                or dict(final_step) != expected_step
+                or tuple(final_events) != tuple(pre_events)
+            ):
+                raise HTTPException(409, "Execute heartbeat authority chain is invalid")
 
     response.headers["X-Rabbit-Execution-Id"] = str(metadata["execution_id"])
     response.headers["X-Rabbit-Project-Epoch"] = str(metadata["project_epoch"])
@@ -505,8 +952,15 @@ def release_transition(
             "AND project_epoch = ? AND generation = ?",
             (str(execution_id), project_id, step_id, actor_id, project_epoch, generation),
         ).fetchone()
-        if owned is None:
+        if owned is None or owned["status"] not in {"claimed", "running", "cancelled"}:
             raise HTTPException(409, "Execute identity is not current")
+        committed_execution, committed_lease, committed_heartbeat = (
+            _require_execute_committed_authority(
+                conn, project_id=project_id, step_id=step_id,
+                execution_id=str(execution_id), worker=body.worker,
+                project_epoch=project_epoch, generation=generation,
+            )
+        )
         try:
             receipt = load_receipt(
                 conn,
@@ -521,12 +975,65 @@ def release_transition(
                 {"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
             ) from exc
         if receipt is not None:
-            if receipt.execution_id != str(execution_id) or owned["status"] != "cancelled":
-                raise HTTPException(409, "Execute identity is not current")
-            result = Step.model_validate(receipt.response_body)
+            terminal_events = conn.execute(
+                "SELECT event_seq, actor_id, created_at, payload_json FROM events "
+                "WHERE project_id = ? AND execution_id = ? AND type = 'execution.cancelled' "
+                "ORDER BY event_seq LIMIT 2",
+                (project_id, str(execution_id)),
+            ).fetchall()
             metadata = receipt.response_meta
+            try:
+                result = Step.model_validate(receipt.response_body, strict=True)
+                terminal_payload = strict_json_loads(terminal_events[0]["payload_json"])
+                if (
+                    receipt.execution_id != str(execution_id)
+                    or receipt.path != path or receipt.method != "POST"
+                    or receipt.status_code != 200 or receipt.actor_id != actor_id
+                    or owned["status"] != "cancelled" or len(terminal_events) != 1
+                    or terminal_events[0]["actor_id"] != actor_id
+                    or terminal_events[0]["created_at"] != receipt.created_at
+                    or terminal_events[0]["event_seq"] <= metadata["event_seq"] - 1
+                    or terminal_events[0]["created_at"] < committed_heartbeat
+                    or terminal_payload != {"step_id": step_id, "reason": "dispatcher_release"}
+                    or metadata.get("execution_id") != str(execution_id)
+                    or metadata.get("project_epoch") != project_epoch
+                    or metadata.get("generation") != generation
+                    or metadata.get("lease_expires_at") != committed_lease
+                    or metadata.get("event_seq") != terminal_events[0]["event_seq"]
+                    or result.id != step_id or result.worker is not None
+                    or result.last_heartbeat_at is not None
+                ):
+                    raise ValueError("release evidence differs from receipt")
+            except (IndexError, KeyError, RecursionError, TypeError, ValueError, ValidationError) as exc:
+                raise HTTPException(409, "Execute release receipt is invalid") from exc
             replayed = True
         else:
+            live_step = conn.execute(
+                "SELECT * FROM steps WHERE project_id = ? AND id = ? LIMIT 2",
+                (project_id, step_id),
+            ).fetchall()
+            if (
+                owned["status"] not in {"claimed", "running"}
+                or committed_execution["lease_expires_at"] != committed_lease
+                or len(live_step) != 1
+                or live_step[0]["active_execution_id"] != str(execution_id)
+                or live_step[0]["worker"] != body.worker
+                or live_step[0]["last_heartbeat_at"] != committed_heartbeat
+            ):
+                raise HTTPException(409, "Execute identity is not current")
+            pre_project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            pre_execution = conn.execute(
+                "SELECT * FROM executions WHERE execution_id = ?", (str(execution_id),),
+            ).fetchone()
+            pre_step = live_step[0]
+            if (
+                pre_project is None or pre_execution is None
+                or type(pre_project["event_seq"]) is not int
+                or not 0 <= pre_project["event_seq"] < 2**53 - 1
+            ):
+                raise HTTPException(409, "Execute release Project fence is invalid")
+            expected_project = dict(pre_project)
+            expected_project["event_seq"] += 1
             row, metadata, accepted_at = release_execute(
                 conn,
                 project_id=project_id,
@@ -552,6 +1059,48 @@ def release_transition(
                 response_meta=metadata,
                 created_at=accepted_at,
             )
+            expected_execution = dict(pre_execution)
+            expected_execution.update({
+                "status": "cancelled", "finished_at": accepted_at,
+                "revoked_at": accepted_at, "reason": "dispatcher_release",
+            })
+            expected_step = dict(pre_step)
+            expected_step.update({
+                "generation": generation + 1, "active_execution_id": None,
+                "worker": None, "last_heartbeat_at": None,
+                "reconciliation_required": 1,
+            })
+            final_project = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,),
+            ).fetchone()
+            final_execution = conn.execute(
+                "SELECT * FROM executions WHERE execution_id = ?", (str(execution_id),),
+            ).fetchone()
+            final_step = conn.execute(
+                "SELECT * FROM steps WHERE project_id = ? AND id = ?", (project_id, step_id),
+            ).fetchone()
+            new_events = conn.execute(
+                "SELECT event_seq, type, execution_id, actor_id, created_at, payload_json "
+                "FROM events WHERE project_id = ? AND event_seq > ? ORDER BY event_seq",
+                (project_id, pre_project["event_seq"]),
+            ).fetchall()
+            if (
+                final_project is None or final_execution is None or final_step is None
+                or dict(final_project) != expected_project
+                or dict(final_execution) != expected_execution
+                or dict(final_step) != expected_step
+                or len(new_events) != 1
+                or tuple(new_events[0]) != (
+                    pre_project["event_seq"] + 1, "execution.cancelled",
+                    str(execution_id), actor_id, accepted_at,
+                    json.dumps(
+                        {"step_id": step_id, "reason": "dispatcher_release"},
+                        separators=(",", ":"),
+                    ),
+                )
+            ):
+                raise HTTPException(409, "Execute release transition is invalid")
+
 
     response.headers["X-Rabbit-Execution-Id"] = str(metadata["execution_id"])
     response.headers["X-Rabbit-Project-Epoch"] = str(metadata["project_epoch"])

@@ -4,8 +4,6 @@ import json
 import re
 from typing import Any
 
-FENCED_BLOCK_RE = re.compile(r"^[ \t]*```(?:json)?[ \t]*\n(.*?)\n[ \t]*```[ \t]*$", re.IGNORECASE | re.DOTALL | re.MULTILINE)
-
 
 def _unique_object(pairs):
     result = {}
@@ -20,6 +18,35 @@ def _reject_constant(_value):
     raise ValueError("non-finite numbers are not valid JSON")
 
 
+def _quotes_balanced(text: str) -> bool:
+    quoted = escaped = False
+    for char in text:
+        if escaped:
+            escaped = False
+        elif quoted and char == "\\":
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+    return not quoted and not escaped
+
+
+def _first_json_start(text: str) -> int | None:
+    """Find an envelope start without treating braces in quoted prose as JSON."""
+    quoted = escaped = False
+    for index, char in enumerate(text):
+        if escaped:
+            escaped = False
+        elif quoted and char == "\\":
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+        elif not quoted and char in "{[":
+            return index
+    if quoted or escaped:
+        raise ValueError("unterminated quoted text before JSON response")
+    return None
+
+
 def extract_json_object(text: str) -> dict[str, Any]:
     """Read one complete object, never salvage children of a damaged envelope.
 
@@ -30,24 +57,49 @@ def extract_json_object(text: str) -> dict[str, Any]:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("no JSON object found in output")
     segment = text.strip()
-    fences = list(FENCED_BLOCK_RE.finditer(segment))
-    if segment.startswith(("{", "[")):
-        fences = []  # Backticks inside a JSON string are just data.
-    elif fences:
-        if len(fences) != 1:
-            raise ValueError("expected exactly one JSON response")
-        match = fences[0]
-        outside = segment[:match.start()] + segment[match.end():]
-        if any(c in outside for c in "{[}"):
-            raise ValueError("ambiguous JSON outside response fence")
-        segment = match.group(1).strip()
-    elif segment.startswith("```"):
-        raise ValueError("unclosed JSON response fence")
-    elif not segment.startswith(("{", "[")):
-        start = segment.find("{")
-        if start < 0:
-            raise ValueError("no JSON object found in output")
-        segment = segment[start:]
+    fenced = False
+    if not segment.startswith(("{", "[")):
+        # JSON permits U+2028/U+2029 inside strings.  They are not transport
+        # record delimiters and must survive fence extraction byte-for-byte.
+        lines = re.split(r"\r\n|\n|\r", segment)
+        delimiter_indexes = [
+            index for index, line in enumerate(lines) if line.strip().startswith("```")
+        ]
+        if delimiter_indexes:
+            if len(delimiter_indexes) != 2:
+                raise ValueError("malformed JSON response fence")
+            opening_index, closing_index = delimiter_indexes
+            opening = lines[opening_index].strip().lower()
+            closing = lines[closing_index].strip()
+            if (
+                opening not in {"```", "```json"}
+                or closing != "```"
+                or closing_index <= opening_index + 1
+            ):
+                raise ValueError("malformed JSON response fence")
+            preamble = "\n".join(lines[:opening_index])
+            postamble = "\n".join(lines[closing_index + 1:])
+            for outside in (preamble, postamble):
+                if (
+                    "```" in outside
+                    or any(c in outside for c in "{[}]")
+                    or not _quotes_balanced(outside)
+                ):
+                    raise ValueError("ambiguous JSON outside response fence")
+            segment = "\n".join(lines[opening_index + 1:closing_index]).strip()
+            fenced = True
+        else:
+            start = _first_json_start(segment)
+            if start is None:
+                raise ValueError("no JSON object found in output")
+            preamble = segment[:start]
+            if "```" in preamble:
+                raise ValueError("malformed JSON response fence")
+            if any(c in preamble for c in "}]"):
+                raise ValueError("unexpected closing delimiter in content before JSON response")
+            if not _quotes_balanced(preamble):
+                raise ValueError("malformed quoted content before JSON response")
+            segment = segment[start:]
 
     decoder = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     try:
@@ -55,7 +107,11 @@ def extract_json_object(text: str) -> dict[str, Any]:
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid JSON response at line {exc.lineno}, column {exc.colno}") from exc
     remainder = segment[end:].strip()
-    if remainder and (fences or any(c in remainder for c in '{}[]`')):
+    if remainder and (
+        fenced
+        or any(c in remainder for c in '{}[]`')
+        or not _quotes_balanced(remainder)
+    ):
         raise ValueError("unexpected content after JSON response")
     if not isinstance(parsed, dict):
         raise ValueError("JSON response must be an object")

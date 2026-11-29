@@ -173,6 +173,9 @@ class FakeClient:
     def get_project(self, _project_id: str) -> ProjectDetail:
         return self.project
 
+    def get_project_without_evidence(self, _project_id: str) -> ProjectDetail:
+        return self.project.model_copy(update={"evidence": None})
+
     def conclude_step(
         self, project_id: str, step_id: str, worker: str, description: str,
         _identity: ExecuteIdentity, _idempotency_key: str, finding=None,
@@ -248,10 +251,17 @@ class FakeClient:
         return ApiResult(200, self.project.project.model_dump(mode="json"))
 
     def heartbeat_decision(
-        self, _project_id: str, _worker: str, _identity: DecisionIdentity,
+        self, _project_id: str, _worker: str, identity: DecisionIdentity,
         idempotency_key: str | None = None,
     ) -> ApiResult:
-        return ApiResult(200, self.project.project.model_dump(mode="json"))
+        return ApiResult(200, self.project.project.model_dump(mode="json"), headers={
+            **identity.request_headers(),
+            "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,
+            "X-Rabbit-Knowledge-Revision": str(identity.knowledge_revision),
+            "X-Rabbit-Planning-Revision": str(identity.planning_revision),
+            "X-Rabbit-Event-Seq": str(identity.event_seq),
+            "X-Rabbit-Snapshot-SHA256": identity.snapshot_sha256,
+        })
 
     def apply_plan(
         self, project_id: str, identity: DecisionIdentity, delta, idempotency_key: str,
@@ -309,6 +319,8 @@ class FakeClient:
 
 
 class FakeDriver:
+    type_name = "mock"
+
     def __init__(self) -> None:
         self.execute_prompts: list[str] = []
         self.conclude_prompts: list[str] = []
@@ -319,6 +331,9 @@ class FakeDriver:
 
     def prepare_session(self) -> str:
         return "session-001"
+
+    def candidate_model_id(self, _worker) -> None:
+        return None
 
     def check_health(self, _worker, *, timeout: float) -> HealthResult:
         return self.health

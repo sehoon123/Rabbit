@@ -23,16 +23,17 @@ time.sleep(random.uniform(delay["min"],delay["max"]))
 
 weights=dict(phase_cfg["outcomes"])
 if phase=="decide":
-    if not prompt.get("open_steps"):
-        weights.pop("noop",None)
+    # DecisionContext does not expose authoritative reconciliation eligibility.
+    # Structural open Steps may all be quarantined, so usefulness is unknown and
+    # noop must fail closed rather than relying on open_steps.
+    weights.pop("noop",None)
     if not prompt.get("fact_ids"):
         weights.pop("complete",None)
         weights.pop("steps",None)
-choices=[(name,weight) for name,weight in weights.items() if weight>0]
-if not choices:
-    print(f"mock {phase} has no legal outcomes for prompt context", file=sys.stderr)
-    raise SystemExit(2)
-
+    if not prompt.get("active_goal_ids"):
+        weights.pop("complete",None)
+    if len(prompt.get("fact_ids") or []) < 2:
+        weights.pop("conflict_candidate",None)
 def _rule_matches(rule, prompt):
     fact_ids = prompt.get("fact_ids") or []
     open_steps = prompt.get("open_steps") or []
@@ -52,8 +53,25 @@ for rule in rules:
         break
 
 if forced is not None:
+    if phase=="decide" and forced not in {"command_fail","invalid_json","rejected"}:
+        fact_ids = prompt.get("fact_ids") or []
+        open_steps = prompt.get("open_steps") or []
+        active_goal_ids = prompt.get("active_goal_ids") or []
+        legal = not (
+            (forced=="noop")
+            or (forced=="complete" and (not fact_ids or not active_goal_ids))
+            or (forced=="steps" and not fact_ids)
+            or (forced=="conflict_candidate" and len(fact_ids) < 2)
+        )
+        if not legal:
+            print(f"mock decide forced outcome is illegal for prompt context: {forced}", file=sys.stderr)
+            raise SystemExit(2)
     outcome = forced
 else:
+    choices=[(name,weight) for name,weight in weights.items() if weight>0]
+    if not choices:
+        print(f"mock {phase} has no legal outcomes for prompt context", file=sys.stderr)
+        raise SystemExit(2)
     pick=random.uniform(0,sum(weight for _,weight in choices))
     total=0
     outcome=choices[-1][0]
@@ -71,17 +89,22 @@ if outcome=="command_fail":
 if outcome=="invalid_json":
     print("{invalid json")
     raise SystemExit(0)
+if outcome=="invalid_payload":
+    # Valid JSON with an envelope that is invalid for every task phase.
+    print(json.dumps({"accepted":"not-a-boolean"}, ensure_ascii=False))
+    raise SystemExit(0)
 
 # ── Decide phase ───────────────────────────────────────────────────────
 if phase=="decide":
     fact_ids=prompt.get("fact_ids") or []
+    active_goal_ids=sorted(prompt.get("active_goal_ids") or [])
     max_s=prompt.get("max_steps",3)
     # Keep the mock replay deterministic and use the newest graph evidence.
     # This makes the canonical Decide -> Step -> Execute -> Fact -> Goal chain
     # explicit instead of occasionally completing from the original seed Fact.
     from_ids=[fact_ids[-1]] if fact_ids else []
     if outcome=="complete":
-        print(json.dumps({"accepted":True,"data":{"complete":{"goal_id":"g001","from":from_ids,"description":f"mock complete from {from_ids[0] if from_ids else 'none'}"}}}, ensure_ascii=False))
+        print(json.dumps({"accepted":True,"data":{"complete":{"goal_id":active_goal_ids[0],"from":from_ids,"description":f"mock complete from {from_ids[0] if from_ids else 'none'}"}}}, ensure_ascii=False))
     elif outcome=="steps":
         count=random.randint(1,max(1,max_s))
         steps=[]
@@ -91,10 +114,17 @@ if phase=="decide":
         print(json.dumps({"accepted":True,"data":{"steps":steps}}, ensure_ascii=False))
     elif outcome=="noop":
         print(json.dumps({"accepted":True,"data":{}}, ensure_ascii=False))
+    elif outcome=="conflict_candidate":
+        pair=sorted(fact_ids)[:2]
+        candidate={"fact_ids":pair,"evidence_ref":{"kind":"fact","fact_id":pair[0]},"reason":"mock frozen facts may conflict"}
+        data={"conflict_candidates":[candidate]}
+        data["steps"]=[{"from":[fact_ids[-1]],"description":f"mock step 1 from {fact_ids[-1]}"}]
+        print(json.dumps({"accepted":True,"data":data}, ensure_ascii=False))
     elif outcome=="rejected":
         print(json.dumps({"accepted":False,"reason":"mock_rejected"}, ensure_ascii=False))
     else:
-        print(json.dumps({"accepted":True,"data":{}}, ensure_ascii=False))
+        print(f"mock decide has unsupported outcome: {outcome}", file=sys.stderr)
+        raise SystemExit(2)
     raise SystemExit(0)
 
 # ── Execute / Execute Conclude ───────────────────────────────────────

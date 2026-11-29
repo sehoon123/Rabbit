@@ -31,6 +31,10 @@ class WorkerDriver(abc.ABC):
     def prepare_session(self) -> str | None:
         return None
 
+    def candidate_model_id(self, worker: WorkerConfig) -> str | None:
+        """Return only the model label this adapter actually passes for this run."""
+        return None
+
     @abc.abstractmethod
     def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
         """Verify this worker's LLM config is usable, in-process (no container, no curl)."""

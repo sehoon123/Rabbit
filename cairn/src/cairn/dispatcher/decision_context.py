@@ -1,0 +1,449 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+import hashlib
+import uuid
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+import rfc8785
+import yaml
+
+from cairn.dispatcher.protocol.client import DecisionIdentity
+from cairn.server.models import (
+    ArtifactEvidenceRef,
+    ConditionReasonCode,
+    EvidenceConditionHead,
+    EvidenceFactAssessment,
+    EvidenceFactAssessmentV2,
+    EvidenceRelationView,
+    EvidenceStepReviewV2,
+    EvidenceView,
+    EvidenceViewV2,
+    Fact,
+    Finding,
+    Goal,
+    Hint,
+    ProjectDetail,
+    ProjectMeta,
+    Step,
+)
+
+
+DECISION_CONTEXT_POLICY = "rabbit:decision-context:full-v1"
+_IJSON_MAX_INTEGER = 2**53 - 1
+_YAML_ESCAPED_BREAKS = frozenset(("\u0085", "\u2028", "\u2029"))
+FailureConditionReason = ConditionReasonCode | Literal["condition_unrecorded"]
+EvidenceAssessment = EvidenceFactAssessment | EvidenceFactAssessmentV2
+
+
+class _StrictContextModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class SnapshotRef(_StrictContextModel):
+    project_id: str
+    project_created_at: str
+    execution_id: str
+    project_epoch: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    generation: int = Field(ge=1, le=_IJSON_MAX_INTEGER)
+    knowledge_revision: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    planning_revision: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    event_seq: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    snapshot_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("execution_id")
+    @classmethod
+    def validate_execution_id(cls, value: str) -> str:
+        try:
+            parsed = uuid.UUID(value)
+        except (AttributeError, ValueError) as exc:
+            raise ValueError("execution_id must be a canonical UUID") from exc
+        if str(parsed) != value:
+            raise ValueError("execution_id must be a canonical UUID")
+        return value
+
+
+class Graph(_StrictContextModel):
+    project: ProjectMeta
+    goals: list[Goal]
+    facts: list[Fact]
+    steps: list[Step]
+    findings: list[Finding]
+
+
+class ActiveGoalRef(_StrictContextModel):
+    goal_id: str
+    parent_goal_id: str | None
+    source_fact_ids: list[str]
+
+
+class OpenStepGroup(_StrictContextModel):
+    goal_id: str | None
+    step_ids: list[str]
+
+
+class FailureRef(_StrictContextModel):
+    fact_id: str
+    condition_reason: FailureConditionReason
+
+
+class Focus(_StrictContextModel):
+    active_goals: list[ActiveGoalRef]
+    open_steps_by_goal: list[OpenStepGroup]
+    failures: list[FailureRef]
+
+
+class Inventory(_StrictContextModel):
+    goals: list[str]
+    facts: list[str]
+    steps: list[str]
+    findings: list[str]
+    hints: list[str]
+
+
+class FactSourceIndexEntry(_StrictContextModel):
+    fact_id: str
+    source_fact_ids: list[str]
+
+
+class ArtifactIndexEntry(_StrictContextModel):
+    artifact_id: str
+    fact_ids: list[str]
+    relation_event_seqs: list[int]
+
+
+class ContextIndex(_StrictContextModel):
+    included: Inventory
+    excluded: Inventory
+    fact_sources: list[FactSourceIndexEntry]
+    artifacts: list[ArtifactIndexEntry]
+
+
+class DecisionEvidenceV2(_StrictContextModel):
+    policy: Literal["rabbit:evidence-current-use:v2"]
+    condition_heads: list[EvidenceConditionHead]
+    fact_assessments: list[EvidenceFactAssessmentV2]
+    step_reviews: list[EvidenceStepReviewV2]
+    relations: list[EvidenceRelationView]
+
+
+DecisionEvidence = Annotated[
+    EvidenceView | DecisionEvidenceV2,
+    Field(discriminator="policy"),
+]
+
+
+class DecisionContext(_StrictContextModel):
+    policy: Literal["rabbit:decision-context:full-v1"]
+    snapshot: SnapshotRef
+    hints: list[Hint]
+    focus: Focus
+    evidence: DecisionEvidence | None
+    graph: Graph
+    index: ContextIndex
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionContextPin:
+    context: DecisionContext
+    canonical_bytes: bytes
+    policy: Literal["rabbit:decision-context:full-v1"]
+    sha256: str
+
+    def matches(self, policy: object, sha256: object) -> bool:
+        return policy == self.policy and sha256 == self.sha256
+
+
+def _require_unique_ids(rows: list[Any], collection: str) -> None:
+    identifiers = [row.id for row in rows]
+    if len(identifiers) != len(set(identifiers)):
+        raise ValueError(f"duplicate {collection} IDs in Decision snapshot")
+
+
+def _condition_reason(
+    assessment: EvidenceAssessment | None,
+) -> FailureConditionReason:
+    if assessment is None:
+        return "condition_unrecorded"
+    if isinstance(assessment, EvidenceFactAssessment):
+        return assessment.reason_codes[0]
+    return assessment.reason_codes[-1]
+
+
+def _normalize_finding_data_numbers(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _normalize_finding_data_numbers(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_normalize_finding_data_numbers(item) for item in value]
+    if type(value) is not int or -_IJSON_MAX_INTEGER <= value <= _IJSON_MAX_INTEGER:
+        return value
+    try:
+        binary64_value = float(value)
+        binary64_token = rfc8785.dumps(binary64_value)
+    except (OverflowError, rfc8785.CanonicalizationError):
+        return value
+    if binary64_token == str(value).encode("ascii"):
+        return binary64_value
+    return value
+
+
+def _copy_finding(finding: Finding) -> Finding:
+    copied = finding.model_copy(deep=True)
+    copied.data = _normalize_finding_data_numbers(copied.data)
+    return copied
+
+
+def _copy_evidence(
+    evidence: EvidenceView | EvidenceViewV2 | None,
+) -> EvidenceView | DecisionEvidenceV2 | None:
+    if evidence is None:
+        return None
+    if isinstance(evidence, EvidenceView):
+        return evidence.model_copy(deep=True)
+    return DecisionEvidenceV2(
+        policy=evidence.policy,
+        condition_heads=[row.model_copy(deep=True) for row in evidence.condition_heads],
+        fact_assessments=[
+            row.model_copy(deep=True) for row in evidence.fact_assessments
+        ],
+        step_reviews=[row.model_copy(deep=True) for row in evidence.step_reviews],
+        relations=[row.model_copy(deep=True) for row in evidence.relations],
+    )
+
+
+def build_decision_context(
+    snapshot_bytes: bytes,
+    identity: DecisionIdentity,
+    *,
+    project_id: str,
+    project_created_at: str,
+) -> DecisionContext:
+    if not isinstance(snapshot_bytes, bytes):
+        raise TypeError("snapshot_bytes must be bytes")
+    snapshot_sha256 = hashlib.sha256(snapshot_bytes).hexdigest()
+    if snapshot_sha256 != identity.snapshot_sha256:
+        raise ValueError("Decision snapshot SHA-256 does not match identity")
+
+    snapshot = ProjectDetail.model_validate_json(snapshot_bytes, strict=True)
+    if snapshot.project.id != project_id:
+        raise ValueError("Decision snapshot project ID does not match")
+    if snapshot.project.created_at != project_created_at:
+        raise ValueError("Decision snapshot project creation time does not match")
+    if snapshot.project.project_epoch != identity.project_epoch:
+        raise ValueError("Decision snapshot project epoch does not match identity")
+
+    collections = (
+        (snapshot.goals, "Goal"),
+        (snapshot.facts, "Fact"),
+        (snapshot.steps, "Step"),
+        (snapshot.findings, "Finding"),
+        (snapshot.hints, "Hint"),
+    )
+    for rows, name in collections:
+        _require_unique_ids(rows, name)
+
+    goals = sorted(
+        (row.model_copy(deep=True) for row in snapshot.goals),
+        key=lambda row: row.id,
+    )
+    facts = sorted(
+        (row.model_copy(deep=True) for row in snapshot.facts),
+        key=lambda row: (row.id != "origin", row.id),
+    )
+    steps = sorted(
+        (row.model_copy(deep=True) for row in snapshot.steps),
+        key=lambda row: row.id,
+    )
+    findings = sorted(
+        (_copy_finding(row) for row in snapshot.findings),
+        key=lambda row: row.id,
+    )
+    hints = sorted(
+        (row.model_copy(deep=True) for row in snapshot.hints),
+        key=lambda row: (row.created_at, row.id),
+    )
+
+    active_goals = [
+        ActiveGoalRef(
+            goal_id=goal.id,
+            parent_goal_id=goal.parent_goal_id,
+            source_fact_ids=list(goal.from_),
+        )
+        for goal in goals
+        if goal.status == "active"
+    ]
+
+    open_step_ids: dict[str | None, list[str]] = defaultdict(list)
+    for step in steps:
+        if step.to is None and step.concluded_at is None and not step.abandoned:
+            open_step_ids[step.goal_id].append(step.id)
+    open_steps_by_goal = [
+        OpenStepGroup(goal_id=goal_id, step_ids=sorted(open_step_ids[goal_id]))
+        for goal_id in sorted(
+            open_step_ids,
+            key=lambda value: (value is not None, value or ""),
+        )
+    ]
+
+    assessments = (
+        {}
+        if snapshot.evidence is None
+        else {row.fact_id: row for row in snapshot.evidence.fact_assessments}
+    )
+    failures = [
+        FailureRef(
+            fact_id=fact.id,
+            condition_reason=_condition_reason(assessments.get(fact.id)),
+        )
+        for fact in facts
+        if fact.kind in {"negative_result", "execution_error"}
+    ]
+    failures.sort(key=lambda row: row.fact_id)
+
+    included = Inventory(
+        goals=sorted(goal.id for goal in goals),
+        facts=sorted(fact.id for fact in facts),
+        steps=sorted(step.id for step in steps),
+        findings=sorted(finding.id for finding in findings),
+        hints=sorted(hint.id for hint in hints),
+    )
+    fact_sources = [
+        FactSourceIndexEntry(
+            fact_id=fact.id,
+            source_fact_ids=sorted(fact.source_fact_ids),
+        )
+        for fact in sorted(facts, key=lambda row: row.id)
+    ]
+
+    artifact_fact_ids: dict[str, set[str]] = defaultdict(set)
+    artifact_relation_event_seqs: dict[str, set[int]] = defaultdict(set)
+    for fact in facts:
+        for artifact_id in fact.artifact_ids:
+            artifact_fact_ids[artifact_id].add(fact.id)
+    if isinstance(snapshot.evidence, EvidenceViewV2):
+        for relation in snapshot.evidence.relations:
+            if isinstance(relation.evidence_ref, ArtifactEvidenceRef):
+                artifact_relation_event_seqs[relation.evidence_ref.artifact_id].add(
+                    relation.audit.event_seq
+                )
+    artifact_ids = sorted(
+        artifact_fact_ids.keys() | artifact_relation_event_seqs.keys()
+    )
+    artifacts = [
+        ArtifactIndexEntry(
+            artifact_id=artifact_id,
+            fact_ids=sorted(artifact_fact_ids[artifact_id]),
+            relation_event_seqs=sorted(
+                artifact_relation_event_seqs[artifact_id]
+            ),
+        )
+        for artifact_id in artifact_ids
+    ]
+
+    return DecisionContext(
+        policy=DECISION_CONTEXT_POLICY,
+        snapshot=SnapshotRef(
+            project_id=project_id,
+            project_created_at=project_created_at,
+            execution_id=identity.execution_id,
+            project_epoch=identity.project_epoch,
+            generation=identity.generation,
+            knowledge_revision=identity.knowledge_revision,
+            planning_revision=identity.planning_revision,
+            event_seq=identity.event_seq,
+            snapshot_sha256=snapshot_sha256,
+        ),
+        hints=hints,
+        focus=Focus(
+            active_goals=active_goals,
+            open_steps_by_goal=open_steps_by_goal,
+            failures=failures,
+        ),
+        evidence=_copy_evidence(snapshot.evidence),
+        graph=Graph(
+            project=snapshot.project.model_copy(deep=True),
+            goals=goals,
+            facts=facts,
+            steps=steps,
+            findings=findings,
+        ),
+        index=ContextIndex(
+            included=included,
+            excluded=Inventory(goals=[], facts=[], steps=[], findings=[], hints=[]),
+            fact_sources=fact_sources,
+            artifacts=artifacts,
+        ),
+    )
+
+
+def canonical_decision_context_bytes(context: DecisionContext) -> bytes:
+    return rfc8785.dumps(context.model_dump(mode="json", by_alias=True))
+
+
+def derive_decision_context_pin(
+    snapshot_bytes: bytes,
+    identity: DecisionIdentity,
+    *,
+    project_id: str,
+    project_created_at: str,
+) -> DecisionContextPin:
+    context = build_decision_context(
+        snapshot_bytes,
+        identity,
+        project_id=project_id,
+        project_created_at=project_created_at,
+    )
+    canonical_bytes = canonical_decision_context_bytes(context)
+    return DecisionContextPin(
+        context=context,
+        canonical_bytes=canonical_bytes,
+        policy=context.policy,
+        sha256=hashlib.sha256(canonical_bytes).hexdigest(),
+    )
+
+
+def _canonical_key_order(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _canonical_key_order(value[key])
+            for key in sorted(value, key=lambda item: item.encode("utf-16be"))
+        }
+    if isinstance(value, list):
+        return [_canonical_key_order(item) for item in value]
+    return value
+
+
+class _DecisionContextSafeDumper(yaml.SafeDumper):
+    pass
+
+
+def _represent_yaml_string(
+    dumper: _DecisionContextSafeDumper,
+    value: str,
+) -> yaml.nodes.ScalarNode:
+    style = '"' if any(character in value for character in _YAML_ESCAPED_BREAKS) else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", value, style=style)
+
+
+_DecisionContextSafeDumper.add_representer(str, _represent_yaml_string)
+
+
+def format_decision_context_yaml(context: DecisionContext) -> str:
+    data = context.model_dump(mode="json", by_alias=True)
+    presentation = {
+        key: _canonical_key_order(data[key])
+        for key in ("policy", "snapshot", "focus", "evidence", "graph", "index")
+    }
+    return yaml.dump(
+        presentation,
+        Dumper=_DecisionContextSafeDumper,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+        line_break="\n",
+    )

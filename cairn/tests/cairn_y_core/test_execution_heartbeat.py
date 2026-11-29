@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 import pytest
@@ -173,8 +175,34 @@ def test_heartbeat_starts_once_extends_once_and_replays_stored_receipt(client) -
     assert first_execution["status"] == "running"
     assert first_execution["started_at"] is not None
     assert first.headers["X-Rabbit-Lease-Expires-At"] == first_execution["lease_expires_at"]
+    # Heartbeat authority is a receipt chain held by the execution; it does not
+    # consume Project event capacity, and replay appends no receipt member.
     assert tuple(revisions) == tuple(replay_revisions) == (0, 0, 1)
     assert body_conflict.status_code == wrong_tuple.status_code == 409
+
+
+def test_pre_anchor_execute_claim_can_upgrade_on_first_heartbeat(client) -> None:
+    project_id, step_id, claim = _seed_and_claim(client, key="pre-anchor-active")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? "
+            "AND execution_id = ? AND type = 'execution.claimed'",
+            (json.dumps({"step_id": step_id, "worker": "executor"}, separators=(",", ":")),
+             project_id, execution_id),
+        )
+    renewed = client.post(
+        f"/projects/{project_id}/steps/{step_id}/heartbeat",
+        headers=_headers(claim, "pre-anchor-upgrade"),
+        json={"worker": "executor"},
+    )
+    assert renewed.status_code == 200, renewed.text
+    with db.get_conn() as conn:
+        storage = conn.execute(
+            "SELECT input_snapshot_json FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()[0]
+    assert '"heartbeat_chain"' in storage
 
 
 def test_heartbeat_receipt_failure_rolls_back_domain_transition(client, monkeypatch) -> None:
@@ -219,6 +247,48 @@ def test_heartbeat_receipt_failure_rolls_back_domain_transition(client, monkeypa
     assert tuple(after_execution) == tuple(before_execution)
     assert tuple(after_step) == tuple(before_step)
     assert heartbeat_receipts == 0
+
+
+def test_heartbeat_receipt_trigger_cannot_mutate_state_or_add_phantom_event(client) -> None:
+    project_id, step_id, claim = _seed_and_claim(client, key="heartbeat-trigger")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        before_project = tuple(conn.execute(
+            "SELECT * FROM projects WHERE id = ?", (project_id,),
+        ).fetchone())
+        before_execution = tuple(conn.execute(
+            "SELECT * FROM executions WHERE execution_id = ?", (execution_id,),
+        ).fetchone())
+        before_step = tuple(conn.execute(
+            "SELECT * FROM steps WHERE project_id = ? AND id = ?", (project_id, step_id),
+        ).fetchone())
+        before_events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+        ).fetchone()[0]
+        conn.execute(
+            "CREATE TRIGGER distort_execute_heartbeat AFTER INSERT ON receipts "
+            "WHEN NEW.path LIKE '%/heartbeat' BEGIN "
+            "UPDATE executions SET lease_expires_at = '2099-01-01T00:00:00Z' "
+            "WHERE execution_id = NEW.execution_id; "
+            "UPDATE projects SET event_seq = event_seq + 1 WHERE id = NEW.project_id; "
+            "INSERT INTO events(project_id,event_seq,type,execution_id,actor_id,created_at,payload_json) "
+            "VALUES(NEW.project_id,(SELECT event_seq FROM projects WHERE id=NEW.project_id),"
+            "'goal.created',NULL,'trigger',NEW.created_at,'{}'); END"
+        )
+    rejected = client.post(
+        f"/projects/{project_id}/steps/{step_id}/heartbeat",
+        headers=_headers(claim, "heartbeat-trigger-member"),
+        json={"worker": "executor"},
+    )
+    assert rejected.status_code == 409, rejected.text
+    with db.get_conn() as conn:
+        assert tuple(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()) == before_project
+        assert tuple(conn.execute("SELECT * FROM executions WHERE execution_id = ?", (execution_id,)).fetchone()) == before_execution
+        assert tuple(conn.execute("SELECT * FROM steps WHERE project_id = ? AND id = ?", (project_id, step_id)).fetchone()) == before_step
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,)).fetchone()[0] == before_events
+        assert conn.execute(
+            "SELECT 1 FROM receipts WHERE submission_key = 'heartbeat-trigger-member'"
+        ).fetchone() is None
 
 
 def test_stale_and_expired_heartbeat_conflicts_do_not_disclose_or_change_successor(client) -> None:

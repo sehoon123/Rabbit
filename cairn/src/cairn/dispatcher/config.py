@@ -41,7 +41,7 @@ WORKER_ENV_KEYS: dict[WorkerType, tuple[str, ...]] = {
 }
 
 DEFAULT_PROMPT_REQUIRED_TOKENS: dict[str, tuple[str, ...]] = {
-    "decide.md": ("{graph_yaml}", "{fact_ids}", "{open_steps}", "{max_steps}"),
+    "decide.md": ("{decision_context_ref}", "{max_steps}"),
     "execute.md": ("{graph_yaml}", "{step_id}", "{step_description}"),
     "execute_sdk.md": ("{graph_yaml}", "{step_id}", "{step_description}"),
     "execute_conclude.md": ("{graph_yaml}", "{step_id}", "{step_description}"),
@@ -49,7 +49,7 @@ DEFAULT_PROMPT_REQUIRED_TOKENS: dict[str, tuple[str, ...]] = {
 
 PROMPT_REQUIRED_TOKENS_BY_GROUP: dict[str, dict[str, tuple[str, ...]]] = {
     "mock": {
-        "decide.md": ("{fact_ids}", "{open_steps}", "{max_steps}"),
+        "decide.md": ("{fact_ids}", "{active_goal_ids}", "{open_steps}", "{max_steps}"),
         "execute.md": ("{step_id}",),
         "execute_conclude.md": ("{step_id}",),
     }
@@ -57,7 +57,7 @@ PROMPT_REQUIRED_TOKENS_BY_GROUP: dict[str, dict[str, tuple[str, ...]]] = {
 
 MOCK_ALLOWED_OUTCOMES: dict[str, frozenset[str]] = {
     "healthcheck": frozenset({"ok", "fail"}),
-    "decide": frozenset({"complete", "steps", "noop", "rejected", "invalid_json", "invalid_payload", "command_fail"}),
+    "decide": frozenset({"complete", "steps", "noop", "conflict_candidate", "rejected", "invalid_json", "invalid_payload", "command_fail"}),
     "execute": frozenset({"fact", "fact_with_finding", "rejected", "invalid_json", "invalid_payload", "command_fail"}),
     "execute_conclude": frozenset({"fact", "rejected", "invalid_json", "invalid_payload", "command_fail"}),
 }
@@ -73,6 +73,7 @@ MOCK_DEFAULT_BEHAVIOR: dict[str, dict[str, Any]] = {
             "complete": "0.0",
             "steps": "1.0",
             "noop": "0.0",
+            "conflict_candidate": "0.0",
             "rejected": "0.0",
             "invalid_json": "0.0",
             "invalid_payload": "0.0",

@@ -530,15 +530,18 @@ def _run_execute_task_once(
             best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
             return lease_failure_outcome(lease)
         if not did_timeout(first) and first.returncode == 0:
+            parse_error_type = None
             try:
                 model_output = driver.extract_response_text(first.stdout, first.stderr)
                 payload = parse_json_output(model_output)
                 kind, data = validate_execute_payload(payload)
             except Exception as exc:
+                parse_error_type = type(exc).__name__
+            if parse_error_type is not None:
                 reason = response_failure_reason(first.stdout) if worker.type == "pi" else "invalid_response"
                 LOG.warning(
-                    "执行解析失败 项目=%s 步骤=%s 错误=%s",
-                    project.project.id, step.id, exc,
+                    "执行解析失败 项目=%s 步骤=%s 错误类型=%s",
+                    project.project.id, step.id, parse_error_type,
                 )
                 return _try_conclude_fallback(
                     config, client, container_manager, container_name, worker, identity,
@@ -615,7 +618,7 @@ def _try_conclude_fallback(
     container_name = container_manager.ensure_running(project_id)
     # Summary is read-only, so it can safely use the newest guidance/evidence
     # without replaying any action from the persisted original graph.
-    latest_project = client.get_project(project_id)
+    latest_project = client.get_project_without_evidence(project_id)
     if latest_project.project.status != "active":
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "cancelled"
@@ -665,37 +668,48 @@ def _try_conclude_fallback(
                         result.returncode, int((time.perf_counter() - conclude_started) * 1000))
             best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
             return "failed"
+        response_read_error_type = None
         try:
             model_output = driver.extract_response_text(result.stdout, result.stderr)
         except Exception as exc:
-            LOG.warning("收尾响应读取失败 项目=%s 步骤=%s 错误=%s", project_id, step.id, exc)
+            response_read_error_type = type(exc).__name__
+        if response_read_error_type is not None:
+            LOG.warning(
+                "收尾响应读取失败 项目=%s 步骤=%s 错误类型=%s",
+                project_id, step.id, response_read_error_type,
+            )
             best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
             return "failed"
+        parse_error_type = None
         try:
             payload = parse_json_output(model_output)
             kind, data = validate_execute_payload(payload)
+        except (TypeError, ValueError) as exc:
+            parse_error_type = type(exc).__name__
+        if parse_error_type is None:
             break
-        except ValueError as exc:
-            remaining = int(conclude_timeout - (time.perf_counter() - conclude_started))
-            LOG.warning("收尾解析失败 项目=%s 步骤=%s 错误=%s 修复次数=%s 剩余=%ss",
-                        project_id, step.id, exc, attempt, remaining)
-            if attempt >= format_retries or remaining < 1:
-                best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
-                return "failed"
-            repair = (
-                "Your summary failed JSON/schema validation. Return one COMPLETE raw JSON "
-                "object: accepted=true, data containing description and an optional finding. "
-                "Preserve confirmed evidence and all fields of any existing Finding; do not "
-                "invent results or run new commands. Only repair serialization, close all "
-                "brackets and escape string quotes. No prose or Markdown fences. "
-                + serialization_diagnostic(model_output)
-            )
-            result = _run_process(
-                container_manager, container_name, worker,
-                driver.build_conclude(worker, repair, session),
-                phase="execute_conclude_format", timeout=remaining,
-                lease=lease, cancellation=cancellation,
-            )
+        remaining = int(conclude_timeout - (time.perf_counter() - conclude_started))
+        LOG.warning(
+            "收尾解析失败 项目=%s 步骤=%s 错误类型=%s 修复次数=%s 剩余=%ss",
+            project_id, step.id, parse_error_type, attempt, remaining,
+        )
+        if attempt >= format_retries or remaining < 1:
+            best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
+            return "failed"
+        repair = (
+            "Your summary failed JSON/schema validation. Return one COMPLETE raw JSON "
+            "object: accepted=true, data containing description and an optional finding. "
+            "Preserve confirmed evidence and all fields of any existing Finding; do not "
+            "invent results or run new commands. Only repair serialization, close all "
+            "brackets and escape string quotes. No prose or Markdown fences. "
+            + serialization_diagnostic(model_output)
+        )
+        result = _run_process(
+            container_manager, container_name, worker,
+            driver.build_conclude(worker, repair, session),
+            phase="execute_conclude_format", timeout=remaining,
+            lease=lease, cancellation=cancellation,
+        )
     if kind == "rejected":
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "rejected"

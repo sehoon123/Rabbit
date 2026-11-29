@@ -247,6 +247,83 @@ def validate_decision_state_response(
     return state
 
 
+def _validate_candidate_commit_results(
+    raw: Any,
+    commit: PlanCommit,
+    identity: DecisionIdentity,
+    delta: PlanDeltaRequest,
+) -> None:
+    has_results_field = isinstance(raw, dict) and "conflict_candidate_results" in raw
+    # Every successful Apply consumes a terminal parent event.  This capacity
+    # invariant applies even when the optional candidate-results field is
+    # omitted because no candidates were submitted.
+    knowledge_increase = commit.knowledge_revision - identity.knowledge_revision
+    if knowledge_increase > commit.event_seq - identity.event_seq - 1:
+        raise ValueError("PlanCommit knowledge increase leaves no pre-parent event slots")
+    if not delta.conflict_candidates:
+        if has_results_field or commit.conflict_candidate_results is not None:
+            raise ValueError("PlanCommit returned unexpected conflict candidate results")
+        return
+    if not has_results_field or commit.conflict_candidate_results is None:
+        raise ValueError("PlanCommit omitted conflict candidate results")
+
+    results = commit.conflict_candidate_results
+    submitted_pairs = [candidate.fact_ids for candidate in delta.conflict_candidates]
+    if [result.fact_ids for result in results] != submitted_pairs:
+        raise ValueError("PlanCommit conflict candidate coverage does not match request")
+
+    result_event_seqs = [result.event_seq for result in results]
+    if len(result_event_seqs) != len(set(result_event_seqs)):
+        raise ValueError("conflict candidate results reuse an event sequence")
+
+    recorded_event_seqs: list[int] = []
+    historical_event_seqs: list[int] = []
+    confirmed_event_seqs: list[int] = []
+    for result in results:
+        if result.status == "recorded":
+            # The Server records the terminal Decision parent first.  Even when the
+            # live event tip advanced after the frozen input, a child can therefore
+            # never occupy either the input slot or its immediate successor.
+            if result.event_seq < identity.event_seq + 2:
+                raise ValueError("recorded conflict candidate event leaves no parent slot")
+            recorded_event_seqs.append(result.event_seq)
+        elif not 1 <= result.event_seq < identity.event_seq:
+            raise ValueError("existing conflict candidate event is outside the frozen basis")
+        else:
+            historical_event_seqs.append(result.event_seq)
+            if result.status == "already_confirmed":
+                confirmed_event_seqs.append(result.event_seq)
+
+    # Only historical confirmations consume knowledge and planning revisions.
+    # Redundant model-candidate children advance E but legitimately leave K/P
+    # unchanged, so already_recorded results are not bounded by those counters.
+    confirmation_count = len(set(confirmed_event_seqs))
+    if (
+        confirmation_count > identity.knowledge_revision
+        or confirmation_count > identity.planning_revision
+    ):
+        raise ValueError("historical conflict confirmations exceed the frozen basis")
+
+    if recorded_event_seqs:
+        if knowledge_increase > recorded_event_seqs[0] - identity.event_seq - 2:
+            raise ValueError("PlanCommit knowledge increase leaves no pre-parent event slots")
+        if recorded_event_seqs != list(range(
+            recorded_event_seqs[0],
+            recorded_event_seqs[0] + len(recorded_event_seqs),
+        )):
+            raise ValueError("recorded conflict candidate events are not consecutive")
+        last_child_event_seq = recorded_event_seqs[-1]
+        if commit.event_seq == last_child_event_seq:
+            return
+        if (
+            commit.event_seq == last_child_event_seq + 1
+            and delta.completion is not None
+            and commit.project.status == "active"
+        ):
+            return
+        raise ValueError("PlanCommit final event does not exactly cover candidate children")
+
+
 def validate_plan_commit_response(
     data: Any,
     headers: Mapping[str, str],
@@ -283,6 +360,7 @@ def validate_plan_commit_response(
             raise ValueError("completed Project epoch does not match Decision")
     elif commit.project.status != "active" or commit.project.project_epoch != identity.project_epoch:
         raise ValueError("PlanCommit Project does not match Decision")
+    _validate_candidate_commit_results(data, commit, identity, delta)
     return commit, returned
 
 
@@ -487,6 +565,32 @@ class SchedulingMetadataUnavailable(ValueError):
         self.project = project
 
 
+class ProjectEvidenceProjectionUnavailable(ValueError):
+    def __init__(self, project_id: str, *, status_code: int, code: str):
+        super().__init__("project evidence projection is unavailable")
+        self.project_id = project_id
+        self.status_code = status_code
+        self.code = code
+
+
+class ProjectEvidenceHistoryInvalid(ProjectEvidenceProjectionUnavailable):
+    def __init__(self, project_id: str):
+        super().__init__(
+            project_id,
+            status_code=409,
+            code="INVALID_EVIDENCE_HISTORY",
+        )
+
+
+class ProjectEvidenceProjectionTooLarge(ProjectEvidenceProjectionUnavailable):
+    def __init__(self, project_id: str):
+        super().__init__(
+            project_id,
+            status_code=413,
+            code="EVIDENCE_PROJECTION_TOO_LARGE",
+        )
+
+
 def validate_scheduling_project_response(
     data: Any,
     headers: Mapping[str, str],
@@ -623,6 +727,23 @@ class ApiResult:
         return 200 <= self.status_code < 300 and not self.uncertain
 
 
+def _project_evidence_projection_unavailable(
+    status_code: int,
+    data: Any,
+    project_id: str,
+) -> ProjectEvidenceProjectionUnavailable | None:
+    code = (
+        data["detail"].get("code")
+        if isinstance(data, dict) and isinstance(data.get("detail"), dict)
+        else None
+    )
+    if status_code == 409 and code == "INVALID_EVIDENCE_HISTORY":
+        return ProjectEvidenceHistoryInvalid(project_id)
+    if status_code == 413 and code == "EVIDENCE_PROJECTION_TOO_LARGE":
+        return ProjectEvidenceProjectionTooLarge(project_id)
+    return None
+
+
 def _retry_command(
     first: ApiResult,
     send: Callable[[], ApiResult],
@@ -683,8 +804,30 @@ class CairnClient:
         response.raise_for_status()
         return ProjectDetail.model_validate(response.json())
 
+    def get_project_without_evidence(self, project_id: str) -> ProjectDetail:
+        response = self._session().get(
+            self._url(f"/projects/{project_id}"),
+            params={"include_evidence": "false"},
+            timeout=self._timeout,
+        )
+        response.raise_for_status()
+        project = ProjectDetail.model_validate(response.json(), strict=True)
+        if project.evidence is not None:
+            raise ValueError("evidence-free ProjectDetail unexpectedly included evidence")
+        return project
+
     def get_project_for_scheduling(self, project_id: str) -> SchedulingProjectDetail:
         response = self._session().get(self._url(f"/projects/{project_id}"), timeout=self._timeout)
+        if response.status_code in {409, 413}:
+            try:
+                body = response.json()
+            except (TypeError, ValueError, RecursionError):
+                body = None
+            projection_error = _project_evidence_projection_unavailable(
+                response.status_code, body, project_id
+            )
+            if projection_error is not None:
+                raise projection_error
         response.raise_for_status()
         return validate_scheduling_project_response(
             response.json(), response.headers, project_id=project_id,
@@ -860,11 +1003,33 @@ class CairnClient:
         body = validated.model_dump(mode="json", by_alias=True)
         if body["basis"] != identity.basis():
             raise ValueError("PlanDelta basis does not match Decision identity")
+        serialized_body = json.dumps(
+            body,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
         path = f"/projects/{project_id}/decisions/{identity.execution_id}/apply"
-        headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
+        headers = identity.request_headers() | {
+            "Idempotency-Key": idempotency_key,
+            "Content-Type": "application/json",
+        }
 
         def request() -> ApiResult:
-            result = self._request_json("POST", path, json=body, headers=headers)
+            try:
+                response = self._session().request(
+                    "POST",
+                    self._url(path),
+                    data=serialized_body,
+                    headers=headers,
+                    timeout=self._timeout,
+                )
+            except requests.RequestException as exc:
+                LOG.warning("请求失败 method=POST path=%s 错误=%s", path, exc)
+                result = ApiResult(status_code=0, text=str(exc))
+            else:
+                result = self._response_json(response)
             if result.ok:
                 try:
                     commit, _returned = validate_plan_commit_response(
@@ -1657,8 +1822,30 @@ class CairnClient:
         response_headers = CaseInsensitiveDict(response.headers)
         if response_headers.get("content-type", "").startswith("application/json"):
             try:
-                data = response.json()
-            except (ValueError, RecursionError):
+                def reject_duplicate_members(pairs):
+                    value = {}
+                    for key, member in pairs:
+                        if key in value:
+                            raise ValueError("duplicate JSON response member")
+                        value[key] = member
+                    return value
+
+                # requests.Response always exposes the original bytes.  Decode
+                # those bytes strictly so its convenience .json() method cannot
+                # collapse duplicate protocol members.  Lightweight offline test
+                # doubles without raw content retain the compatibility fallback.
+                if hasattr(response, "content"):
+                    raw_json = response.content
+                    data = json.loads(
+                        raw_json,
+                        object_pairs_hook=reject_duplicate_members,
+                        parse_constant=lambda _value: (_ for _ in ()).throw(
+                            ValueError("non-finite JSON response number")
+                        ),
+                    )
+                else:
+                    data = response.json()
+            except (TypeError, ValueError, RecursionError):
                 uncertain = 200 <= response.status_code < 300
         return ApiResult(
             status_code=response.status_code,

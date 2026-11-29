@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 import pytest
 import yaml
 
-from cairn.server import db
+from cairn.server import commands, db
 from cairn.server.app import app
 from conftest import TEST_INTERNAL_TOKEN, configure_authenticated_test_client
 
@@ -126,6 +126,29 @@ def test_project_creation_replays_original_committed_response(client: TestClient
     assert (receipt["scope_key"], receipt["actor_id"], receipt["project_id"]) == (
         "project-create", "service:dispatcher", first.json()["project"]["id"]
     )
+
+
+def test_project_creation_receipt_remains_unbounded_by_apply_codec(
+    client: TestClient,
+) -> None:
+    title = "x" * (commands.APPLY_RECEIPT_JSON_CODEC.maximum_bytes + 1)
+    payload = {"title": title, "origin": "start", "goal": "finish"}
+    headers = {"Idempotency-Key": "project-create-over-apply-receipt-cap"}
+
+    first = client.post("/projects", headers=headers, json=payload)
+    replay = client.post("/projects", headers=headers, json=payload)
+
+    assert first.status_code == replay.status_code == 201
+    assert first.headers["X-Rabbit-Receipt-Replayed"] == "false"
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == first.content
+    with db.get_conn() as conn:
+        receipt_size = conn.execute(
+            "SELECT length(CAST(response_body_json AS BLOB)) FROM receipts "
+            "WHERE submission_key = ?",
+            (headers["Idempotency-Key"],),
+        ).fetchone()[0]
+    assert receipt_size > commands.APPLY_RECEIPT_JSON_CODEC.maximum_bytes
 
 
 def test_project_creation_rejects_key_reuse_with_different_body(client: TestClient) -> None:

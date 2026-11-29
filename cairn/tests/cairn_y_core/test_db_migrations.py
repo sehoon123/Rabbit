@@ -6,7 +6,7 @@ import sqlite3
 
 import pytest
 
-from cairn.server import db
+from cairn.server import automation, db
 from cairn.server.finding_projection import sync_project_findings
 
 
@@ -226,8 +226,8 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_v2_v3_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
-    assert db.V3_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 3
+def test_fresh_migration_records_ordered_v1_through_v8_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+    assert db.V8_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 8
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -239,7 +239,31 @@ def test_fresh_migration_records_ordered_v1_v2_v3_and_reapply_is_noop(tmp_path, 
     assert db.V3_MIGRATION_CHECKSUM == (
         "44174f187cb122016ca4c7859ab02c69ec8deee844e4fe36f1392454594cc599"
     )
-    path = tmp_path / "v3.db"
+    assert db.V4_SOURCE_ID == "rabbit:evidence-relations:v4"
+    assert db.V4_MIGRATION_CHECKSUM == (
+        "9653a6af3dda4384d96360db0f27894fa68f76937cc4dcb86f339afcc395822e"
+    )
+    assert db.V5_SOURCE_ID == "rabbit:model-conflict-candidate-storage-guard:v5"
+    assert len(db.V5_MIGRATION_STATEMENTS) == 13
+    assert db.V5_MIGRATION_CHECKSUM == (
+        "d3ff9f1cd56a637ad84ddbd0cbaaba18940dea766ecfd0c312726ff0f507598f"
+    )
+    assert db.V6_SOURCE_ID == "rabbit:model-terminal-events-by-execution:v6"
+    assert len(db.V6_MIGRATION_STATEMENTS) == 1
+    assert db.V6_MIGRATION_CHECKSUM == (
+        "8f079824501c2436bc6e9740a08db0caa35f5dcd3b50798bc0b157bb3d9b978a"
+    )
+    assert db.V7_SOURCE_ID == "rabbit:model-conflict-children-by-execution:v7"
+    assert len(db.V7_MIGRATION_STATEMENTS) == 1
+    assert db.V7_MIGRATION_CHECKSUM == (
+        "5e03cb5a7a5a62d2d3012ec1a0004057b8b798cedc76cd19222799d07f122835"
+    )
+    assert db.V8_SOURCE_ID == "rabbit:events-by-execution:v8"
+    assert len(db.V8_MIGRATION_STATEMENTS) == 1
+    assert db.V8_MIGRATION_CHECKSUM == (
+        "bc652afee206a98f7392dc9b8ba90b472ac58e7aeb4b4b6fc220c2eba252a5e3"
+    )
+    path = tmp_path / "v8.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -269,6 +293,11 @@ def test_fresh_migration_records_ordered_v1_v2_v3_and_reapply_is_noop(tmp_path, 
         (db.R1_SCHEMA_VERSION, db.R1_SOURCE_COMMIT, db.R1_MIGRATION_CHECKSUM),
         (db.V2_SCHEMA_VERSION, db.V2_SOURCE_ID, db.V2_MIGRATION_CHECKSUM),
         (db.V3_SCHEMA_VERSION, db.V3_SOURCE_ID, db.V3_MIGRATION_CHECKSUM),
+        (db.V4_SCHEMA_VERSION, db.V4_SOURCE_ID, db.V4_MIGRATION_CHECKSUM),
+        (db.V5_SCHEMA_VERSION, db.V5_SOURCE_ID, db.V5_MIGRATION_CHECKSUM),
+        (db.V6_SCHEMA_VERSION, db.V6_SOURCE_ID, db.V6_MIGRATION_CHECKSUM),
+        (db.V7_SCHEMA_VERSION, db.V7_SOURCE_ID, db.V7_MIGRATION_CHECKSUM),
+        (db.V8_SCHEMA_VERSION, db.V8_SOURCE_ID, db.V8_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -297,7 +326,7 @@ def _leave_exact_v1_database(path, monkeypatch) -> None:
     assert db._db_path is None
 
 
-def test_v1_prefix_upgrade_applies_v2_v3_and_preserves_data(tmp_path, monkeypatch) -> None:
+def test_v1_prefix_upgrade_applies_v2_through_v8_and_preserves_data(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v1-upgrade.db"
     _leave_exact_v1_database(path, monkeypatch)
     with sqlite3.connect(path) as conn:
@@ -334,7 +363,7 @@ def test_v1_prefix_upgrade_applies_v2_v3_and_preserves_data(tmp_path, monkeypatc
         sources = conn.execute("SELECT * FROM fact_sources").fetchall()
 
     assert v1_after == v1_before
-    assert versions == [(1,), (2,), (3,)]
+    assert versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)]
     assert project == ("proj_old", "preserved")
     assert facts == [("f001", "old fact"), ("origin", "old origin")]
     assert sources == []
@@ -404,7 +433,7 @@ def _leave_exact_v2_database(path, monkeypatch) -> None:
     assert db._db_path is None
 
 
-def test_v2_prefix_upgrade_applies_only_v3_and_preserves_prefix(tmp_path, monkeypatch) -> None:
+def test_v2_prefix_upgrade_applies_v3_through_v8_and_preserves_prefix(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v2-prefix.db"
     _leave_exact_v2_database(path, monkeypatch)
     with sqlite3.connect(path) as conn:
@@ -442,7 +471,7 @@ def test_v2_prefix_upgrade_applies_only_v3_and_preserves_prefix(tmp_path, monkey
             "SELECT COUNT(*) FROM events WHERE project_id = 'preserved'"
         ).fetchone()[0]
     assert prefix_after == prefix_before
-    assert versions == [(1,), (2,), (3,)]
+    assert versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)]
     assert fact == ("unchanged",)
     assert project_after == project_before
     assert events_after == events_before == 0
@@ -490,6 +519,907 @@ def test_v3_failure_rolls_back_schema_and_version_but_preserves_v2(tmp_path, mon
     assert "evidence_condition_versions" not in objects
     assert "fact_condition_assertions" not in objects
     assert db.migrate(path) is True
+
+
+def _leave_exact_v3_database(path, monkeypatch) -> None:
+    def fail_v4(conn: sqlite3.Connection) -> None:
+        for statement in db.V4_MIGRATION_STATEMENTS[:11]:
+            conn.execute(statement)
+        raise RuntimeError("injected V4 failure")
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v4_migration", fail_v4)
+        with pytest.raises(RuntimeError, match="injected V4 failure"):
+            db.migrate(path)
+    assert db._db_path is None
+
+
+def test_v4_failure_rolls_back_guard_replacement_and_v3_prefix(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "v4-rollback.db"
+    _leave_exact_v3_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        prefix = conn.execute(
+            "SELECT version, source_commit, migration_checksum "
+            "FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        guards = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND name IN ('evidence_events_insert_guard', "
+            "'evidence_events_negative_one_guard', 'evidence_events_update_guard', "
+            "'evidence_events_delete_guard') ORDER BY name"
+        ).fetchall()
+        relation_index = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'evidence_relation_events_by_project'"
+        ).fetchone()
+        preflight = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'v4_relation_event_preflight'"
+        ).fetchone()
+        temp_preflight = conn.execute(
+            "SELECT 1 FROM sqlite_temp_master WHERE type = 'table' "
+            "AND name = 'v4_relation_event_preflight'"
+        ).fetchone()
+    expected_guards = sorted(
+        (statement.split()[2], statement)
+        for statement in db.V3_MIGRATION_STATEMENTS
+        if statement.startswith("CREATE TRIGGER evidence_events_")
+    )
+    assert prefix == [
+        (db.R1_SCHEMA_VERSION, db.R1_SOURCE_COMMIT, db.R1_MIGRATION_CHECKSUM),
+        (db.V2_SCHEMA_VERSION, db.V2_SOURCE_ID, db.V2_MIGRATION_CHECKSUM),
+        (db.V3_SCHEMA_VERSION, db.V3_SOURCE_ID, db.V3_MIGRATION_CHECKSUM),
+    ]
+    assert guards == expected_guards
+    assert relation_index is None
+    assert preflight is temp_preflight is None
+    assert db.migrate(path) is True
+
+
+def test_v4_rejects_preexisting_relation_tag_at_negative_rowid_transactionally(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v4-relation-preflight.db"
+    _leave_exact_v3_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) "
+            "VALUES ('p1', 'v3', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO events(rowid, project_id, event_seq, type, actor_id, created_at, "
+            "payload_json) VALUES (-1, 'p1', 1, 'evidence.relation.supersedes', "
+            "'user:test', '2026-01-01T00:00:00Z', '{}')"
+        )
+        prefix_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        guards_before = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND name LIKE 'evidence_events_%' ORDER BY name"
+        ).fetchall()
+
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+        db.migrate(path)
+    assert db._db_path is None
+
+    with sqlite3.connect(path) as conn:
+        prefix_after = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        guards_after = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND name LIKE 'evidence_events_%' ORDER BY name"
+        ).fetchall()
+        inherited = conn.execute(
+            "SELECT rowid, type FROM events WHERE project_id = 'p1' AND event_seq = 1"
+        ).fetchone()
+        relation_index = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'evidence_relation_events_by_project'"
+        ).fetchone()
+    assert prefix_after == prefix_before
+    assert guards_after == guards_before
+    assert inherited == (-1, "evidence.relation.supersedes")
+    assert relation_index is None
+
+
+def test_v4_relation_guards_index_and_project_cascade(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "v4-guards.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(path)
+    with db.get_conn() as conn:
+        conn.execute("PRAGMA recursive_triggers=OFF")
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) VALUES "
+            "('p1', 'one', '2026-01-01T00:00:00Z')"
+        )
+        conn.executemany(
+            "INSERT INTO events (project_id, event_seq, type, actor_id, created_at, payload_json) "
+            "VALUES ('p1', ?, ?, 'user:test', '2026-01-01T00:00:00Z', '{}')",
+            [(1, "evidence.relation.conflict_candidate"), (2, "test")],
+        )
+        relation_rowid = conn.execute(
+            "SELECT rowid FROM events WHERE project_id = 'p1' AND event_seq = 1"
+        ).fetchone()[0]
+        for statement in (
+            "UPDATE events SET payload_json = '{\"changed\":true}' "
+            "WHERE project_id = 'p1' AND event_seq = 1",
+            "DELETE FROM events WHERE project_id = 'p1' AND event_seq = 1",
+            "REPLACE INTO events VALUES ('p1', 1, 'test', NULL, 'user:test', "
+            "'2026-01-01T00:00:00Z', '{}')",
+            f"INSERT OR REPLACE INTO events(rowid, project_id, event_seq, type, execution_id, "
+            f"actor_id, created_at, payload_json) VALUES ({relation_rowid}, 'p1', 3, 'test', "
+            "NULL, 'user:test', '2026-01-01T00:00:00Z', '{}')",
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="evidence event"):
+                conn.execute(statement)
+        with pytest.raises(sqlite3.IntegrityError, match="rowid -1"):
+            conn.execute(
+                "INSERT INTO events(rowid, project_id, event_seq, type, actor_id, created_at, "
+                "payload_json) VALUES (-1, 'p1', 3, 'evidence.relation.supersedes', "
+                "'user:test', '2026-01-01T00:00:00Z', '{}')"
+            )
+        index_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'evidence_relation_events_by_project'"
+        ).fetchone()[0]
+        conn.execute("DELETE FROM projects WHERE id = 'p1'")
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = 'p1'"
+        ).fetchone()[0]
+    assert "evidence.relation.supersedes" in index_sql
+    assert remaining == 0
+
+
+def _leave_exact_v4_database(path, monkeypatch) -> None:
+    def fail_v5(_conn: sqlite3.Connection) -> None:
+        raise RuntimeError("injected V5 failure")
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v5_migration", fail_v5)
+        with pytest.raises(RuntimeError, match="injected V5 failure"):
+            db.migrate(path)
+    assert db._db_path is None
+
+
+def test_v4_prefix_upgrade_applies_v5_without_data_or_revision_changes(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v4-prefix.db"
+    _leave_exact_v4_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) "
+            "VALUES ('p1', 'preserved', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, actor_id, created_at, payload_json) "
+            "VALUES ('p1', 1, 'test.unrelated', 'test', '2026-01-01T00:00:00Z', '{}')"
+        )
+        prefix_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        project_before = conn.execute(
+            "SELECT * FROM projects WHERE id = 'p1'"
+        ).fetchone()
+        event_before = conn.execute(
+            "SELECT * FROM events WHERE project_id = 'p1'"
+        ).fetchone()
+        relation_index_before = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'evidence_relation_events_by_project'"
+        ).fetchone()[0]
+
+    assert db.migrate(path) is True
+    with sqlite3.connect(path) as conn:
+        prefix_after = conn.execute(
+            "SELECT * FROM schema_migrations WHERE version <= 4 ORDER BY version"
+        ).fetchall()
+        v5 = conn.execute(
+            "SELECT version, source_commit, migration_checksum FROM schema_migrations "
+            "WHERE version = 5"
+        ).fetchone()
+        project_after = conn.execute(
+            "SELECT * FROM projects WHERE id = 'p1'"
+        ).fetchone()
+        event_after = conn.execute(
+            "SELECT * FROM events WHERE project_id = 'p1'"
+        ).fetchone()
+        relation_index_after = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'evidence_relation_events_by_project'"
+        ).fetchone()[0]
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
+
+    assert prefix_after == prefix_before
+    assert v5 == (5, db.V5_SOURCE_ID, db.V5_MIGRATION_CHECKSUM)
+    assert project_after == project_before
+    assert event_after == event_before
+    assert relation_index_after == relation_index_before
+    assert integrity == "ok"
+    assert foreign_keys == []
+
+
+def test_startup_rejects_v4_prefix_as_v5_pending_without_mutation(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v4-pending.db"
+    _leave_exact_v4_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        before = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+        migrations_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+
+    with pytest.raises(db.SchemaMigrationError, match="migration 5 is pending"):
+        db.configure(path)
+
+    with sqlite3.connect(path) as conn:
+        after = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+        migrations_after = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    assert after == before
+    assert migrations_after == migrations_before
+
+
+def test_v5_failure_after_complete_executor_rolls_back_exact_v4_schema(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v5-rollback.db"
+    _leave_exact_v4_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        prefix_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        schema_before = conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "ORDER BY type, name"
+        ).fetchall()
+
+    real_executor = db._execute_v5_migration
+
+    def fail_after_complete_executor(conn: sqlite3.Connection) -> None:
+        real_executor(conn)
+        raise RuntimeError("injected failure after complete V5 executor")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v5_migration", fail_after_complete_executor)
+        with pytest.raises(RuntimeError, match="after complete V5 executor"):
+            db.migrate(path)
+    assert db._db_path is None
+
+    with sqlite3.connect(path) as conn:
+        prefix_after = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        schema_after = conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "ORDER BY type, name"
+        ).fetchall()
+        v5_indexes = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN "
+            "('model_conflict_candidate_events_by_project', "
+            "'model_conflict_parent_events_by_project')"
+        ).fetchall()
+    assert prefix_after == prefix_before
+    assert schema_after == schema_before
+    assert v5_indexes == []
+    assert db.migrate(path) is True
+
+
+def _leave_exact_v5_database(path, monkeypatch) -> None:
+    def fail_v6(_conn: sqlite3.Connection) -> None:
+        raise RuntimeError("injected V6 failure")
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v6_migration", fail_v6)
+        with pytest.raises(RuntimeError, match="injected V6 failure"):
+            db.migrate(path)
+    assert db._db_path is None
+
+
+def test_v5_prefix_upgrade_applies_additive_v6_without_data_or_revision_changes(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v5-to-v6.db"
+    _leave_exact_v5_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO projects (id, title, status, bootstrap_enabled, created_at, protocol_mode, "
+            "project_epoch, decide_generation, knowledge_revision, planning_revision, "
+            "acknowledged_knowledge_revision, event_seq, acknowledged_decision_event_seq) "
+            "VALUES ('p1', 'preserved', 'active', 1, '2026-01-01T00:00:00Z', 'strict_v1', "
+            "2, 3, 4, 5, 4, 2, 1)"
+        )
+        conn.execute(
+            "INSERT INTO executions (execution_id, project_id, kind, worker, owner_actor, "
+            "project_epoch, generation, status, cleanup_confirmed) "
+            "VALUES ('e1', 'p1', 'decide', 'worker', 'service:dispatcher', 2, 3, 'succeeded', 0)"
+        )
+        conn.executemany(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
+            "VALUES ('p1', ?, ?, 'e1', 'service:dispatcher', '2026-01-01T00:00:00Z', '{}')",
+            [(1, "decision.applied"), (2, "decision.incomplete")],
+        )
+        prefix_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        project_before = conn.execute("SELECT * FROM projects WHERE id = 'p1'").fetchone()
+        events_before = conn.execute(
+            "SELECT * FROM events WHERE project_id = 'p1' ORDER BY event_seq"
+        ).fetchall()
+
+    def stop_after_v6(_conn: sqlite3.Connection) -> None:
+        raise RuntimeError("inspect exact V6 prefix")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v7_migration", stop_after_v6)
+        with pytest.raises(RuntimeError, match="inspect exact V6 prefix"):
+            db.migrate(path)
+    assert db._db_path is None
+    with sqlite3.connect(path) as conn:
+        prefix_after = conn.execute(
+            "SELECT * FROM schema_migrations WHERE version <= 5 ORDER BY version"
+        ).fetchall()
+        v6 = conn.execute(
+            "SELECT version, source_commit, migration_checksum FROM schema_migrations WHERE version = 6"
+        ).fetchone()
+        project_after = conn.execute("SELECT * FROM projects WHERE id = 'p1'").fetchone()
+        events_after = conn.execute(
+            "SELECT * FROM events WHERE project_id = 'p1' ORDER BY event_seq"
+        ).fetchall()
+        index_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'model_terminal_events_by_execution'"
+        ).fetchone()[0]
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN " + automation._APPLY_REPLAY_TERMINAL_EVENTS_QUERY,
+            ("p1", "e1"),
+        ).fetchall()
+
+    assert prefix_after == prefix_before
+    assert v6 == (6, db.V6_SOURCE_ID, db.V6_MIGRATION_CHECKSUM)
+    assert project_after == project_before
+    assert events_after == events_before
+    assert "project_id, execution_id, event_seq" in index_sql
+    assert "execution_id IS NOT NULL" in index_sql
+    assert "type IN ('decision.applied', 'decision.incomplete')" in index_sql
+    assert any("model_terminal_events_by_execution" in row[3] for row in plan), plan
+    assert db.migrate(path) is True
+    assert db.migrate(path) is False
+
+
+def test_startup_rejects_v5_prefix_as_v6_pending_without_mutation(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v6-pending.db"
+    _leave_exact_v5_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        before = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+        migrations_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+
+    with pytest.raises(db.SchemaMigrationError, match="migration 6 is pending"):
+        db.configure(path)
+
+    with sqlite3.connect(path) as conn:
+        after = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+        migrations_after = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    assert after == before
+    assert migrations_after == migrations_before
+
+
+def test_v6_failure_after_complete_executor_rolls_back_and_rerun_succeeds(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v6-rollback.db"
+    _leave_exact_v5_database(path, monkeypatch)
+    real_executor = db._execute_v6_migration
+
+    def fail_after_complete_executor(conn: sqlite3.Connection) -> None:
+        real_executor(conn)
+        raise RuntimeError("injected failure after complete V6 executor")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v6_migration", fail_after_complete_executor)
+        with pytest.raises(RuntimeError, match="after complete V6 executor"):
+            db.migrate(path)
+    assert db._db_path is None
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,)]
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'model_terminal_events_by_execution'"
+        ).fetchone() is None
+
+    assert db.migrate(path) is True
+
+
+def _leave_exact_v6_database(path, monkeypatch) -> None:
+    def fail_v7(_conn: sqlite3.Connection) -> None:
+        raise RuntimeError("injected V7 failure")
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v7_migration", fail_v7)
+        with pytest.raises(RuntimeError, match="injected V7 failure"):
+            db.migrate(path)
+    assert db._db_path is None
+
+
+def test_v6_prefix_upgrade_adds_exact_v7_lookup_index_and_preserves_rows(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v6-to-v7.db"
+    _leave_exact_v6_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) "
+            "VALUES ('p1', 'preserved', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES ('p1', 1, "
+            "'evidence.relation.model_conflict_candidate', 'e1', 'service:test', "
+            "'2026-01-01T00:00:00Z', '{}')"
+        )
+        prefix_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        rows_before = conn.execute("SELECT * FROM events").fetchall()
+
+    assert db.migrate(path) is True
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT * FROM schema_migrations WHERE version <= 6 ORDER BY version"
+        ).fetchall() == prefix_before
+        assert conn.execute("SELECT * FROM events").fetchall() == rows_before
+        assert conn.execute(
+            "SELECT version, source_commit, migration_checksum FROM schema_migrations "
+            "WHERE version = 7"
+        ).fetchone() == (7, db.V7_SOURCE_ID, db.V7_MIGRATION_CHECKSUM)
+        index_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'model_conflict_children_by_execution'"
+        ).fetchone()[0]
+        assert "INDEXED BY" not in automation._MODEL_CHILD_EVENT_SEQS_QUERY
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN " + automation._MODEL_CHILD_EVENT_SEQS_QUERY,
+            ("p1", "e1"),
+        ).fetchall()
+    assert "project_id, execution_id, event_seq" in index_sql
+    assert "execution_id IS NOT NULL" in index_sql
+    assert "type = 'evidence.relation.model_conflict_candidate'" in index_sql
+    assert any("model_conflict_children_by_execution" in row[3] for row in plan), plan
+    assert db.migrate(path) is False
+
+
+def test_startup_rejects_v6_prefix_as_v7_pending_without_mutation(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v7-pending.db"
+    _leave_exact_v6_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        before = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+        migrations_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    with pytest.raises(db.SchemaMigrationError, match="migration 7 is pending"):
+        db.configure(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall() == before
+        assert conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall() == migrations_before
+
+
+def test_v7_failure_rolls_back_index_and_rerun_succeeds(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "v7-rollback.db"
+    _leave_exact_v6_database(path, monkeypatch)
+    real_executor = db._execute_v7_migration
+
+    def fail_after_complete_executor(conn: sqlite3.Connection) -> None:
+        real_executor(conn)
+        raise RuntimeError("injected failure after complete V7 executor")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v7_migration", fail_after_complete_executor)
+        with pytest.raises(RuntimeError, match="after complete V7 executor"):
+            db.migrate(path)
+    assert db._db_path is None
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,)]
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'model_conflict_children_by_execution'"
+        ).fetchone() is None
+    assert db.migrate(path) is True
+
+
+def _leave_exact_v7_database(path, monkeypatch) -> None:
+    def fail_v8(_conn: sqlite3.Connection) -> None:
+        raise RuntimeError("injected V8 failure")
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v8_migration", fail_v8)
+        with pytest.raises(RuntimeError, match="injected V8 failure"):
+            db.migrate(path)
+    assert db._db_path is None
+
+
+def test_v7_prefix_upgrade_adds_general_v8_execution_lookup_and_preserves_rows(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v7-to-v8.db"
+    _leave_exact_v7_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) "
+            "VALUES ('p1', 'preserved', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO executions (execution_id, project_id, kind, worker, owner_actor, "
+            "project_epoch, generation, status, cleanup_confirmed) "
+            "VALUES ('e1', 'p1', 'decide', 'worker', 'service:test', 0, 0, 'succeeded', 0)"
+        )
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES "
+            "('p1', 1, 'decision.continue_required', 'e1', 'service:test', "
+            "'2026-01-01T00:00:00Z', '{}')"
+        )
+        prefix_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        rows_before = conn.execute("SELECT * FROM events").fetchall()
+
+    assert db.migrate(path) is True
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT * FROM schema_migrations WHERE version <= 7 ORDER BY version"
+        ).fetchall() == prefix_before
+        assert conn.execute("SELECT * FROM events").fetchall() == rows_before
+        assert conn.execute(
+            "SELECT version, source_commit, migration_checksum FROM schema_migrations "
+            "WHERE version = 8"
+        ).fetchone() == (8, db.V8_SOURCE_ID, db.V8_MIGRATION_CHECKSUM)
+        index_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'events_by_execution'"
+        ).fetchone()[0]
+        assert "INDEXED BY" not in automation._APPLY_REPLAY_CONTINUATION_EVENTS_QUERY
+        assert "INDEXED BY" not in automation._APPLY_EVENT_STORAGE_ALIAS_PROBE_QUERY
+        assert "CAST(" not in automation._APPLY_EVENT_STORAGE_ALIAS_PROBE_QUERY
+        terminal_plan = conn.execute(
+            "EXPLAIN QUERY PLAN " + automation._APPLY_REPLAY_TERMINAL_EVENTS_QUERY,
+            ("p1", "e1"),
+        ).fetchall()
+        continuation_plan = conn.execute(
+            "EXPLAIN QUERY PLAN " + automation._APPLY_REPLAY_CONTINUATION_EVENTS_QUERY,
+            ("p1", "e1"),
+        ).fetchall()
+        alias_plan = conn.execute(
+            "EXPLAIN QUERY PLAN " + automation._APPLY_EVENT_STORAGE_ALIAS_PROBE_QUERY,
+            (b"p1", "e1", "decision.applied"),
+        ).fetchall()
+    assert "project_id, execution_id, event_seq" in index_sql
+    assert "execution_id IS NOT NULL" in index_sql
+    assert " type " not in index_sql
+    assert "type IN ('decision.applied', 'decision.incomplete')" in (
+        automation._APPLY_REPLAY_TERMINAL_EVENTS_QUERY
+    )
+    assert any(
+        index in row[3]
+        for row in terminal_plan
+        for index in ("model_terminal_events_by_execution", "events_by_execution")
+    ), terminal_plan
+    assert any("events_by_execution" in row[3] for row in continuation_plan), continuation_plan
+    assert any("events_by_execution" in row[3] for row in alias_plan), alias_plan
+    assert db.migrate(path) is False
+
+
+def test_startup_rejects_v7_prefix_as_v8_pending_without_mutation(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v8-pending.db"
+    _leave_exact_v7_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        before = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+        migrations_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    with pytest.raises(db.SchemaMigrationError, match="migration 8 is pending"):
+        db.configure(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall() == before
+        assert conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall() == migrations_before
+
+
+def test_v8_failure_rolls_back_index_and_rerun_succeeds(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "v8-rollback.db"
+    _leave_exact_v7_database(path, monkeypatch)
+    real_executor = db._execute_v8_migration
+
+    def fail_after_complete_executor(conn: sqlite3.Connection) -> None:
+        real_executor(conn)
+        raise RuntimeError("injected failure after complete V8 executor")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v8_migration", fail_after_complete_executor)
+        with pytest.raises(RuntimeError, match="after complete V8 executor"):
+            db.migrate(path)
+    assert db._db_path is None
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'events_by_execution'"
+        ).fetchone() is None
+    assert db.migrate(path) is True
+    assert db.migrate(path) is False
+
+
+@pytest.mark.parametrize(
+    ("event_type", "payload"),
+    [
+        ("evidence.relation.model_conflict_candidate", "{}"),
+        ("decision.applied", '{"model_conflict_batch":{}}'),
+        ("decision.incomplete", '{"model_conflict_batch":{"version":1}}'),
+    ],
+)
+def test_v5_preflight_rejects_reserved_rows_including_rowid_negative_one(
+    tmp_path, monkeypatch, event_type: str, payload: str,
+) -> None:
+    path = tmp_path / (event_type.replace(".", "-") + ".db")
+    _leave_exact_v4_database(path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) "
+            "VALUES ('p1', 'preflight', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO events (rowid, project_id, event_seq, type, actor_id, created_at, "
+            "payload_json) VALUES (-1, 'p1', 1, ?, 'test', '2026-01-01T00:00:00Z', ?)",
+            (event_type, payload),
+        )
+        prefix_before = conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        guards_before = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND name LIKE 'evidence_events_%' ORDER BY name"
+        ).fetchall()
+
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+        db.migrate(path)
+    assert db._db_path is None
+
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT * FROM schema_migrations ORDER BY version"
+        ).fetchall() == prefix_before
+        assert conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND name LIKE 'evidence_events_%' ORDER BY name"
+        ).fetchall() == guards_before
+        assert conn.execute(
+            "SELECT rowid, type, payload_json FROM events WHERE project_id = 'p1'"
+        ).fetchone() == (-1, event_type, payload)
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE name = 'model_conflict_parent_events_by_project'"
+        ).fetchone() is None
+
+
+def test_v5_guards_model_rows_marked_parents_indexes_and_project_cascade(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v5-guards.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(path)
+    marked = '{"model_conflict_batch":{}}'
+    with db.get_conn() as conn:
+        conn.execute("PRAGMA recursive_triggers=OFF")
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) "
+            "VALUES ('p1', 'guarded', '2026-01-01T00:00:00Z')"
+        )
+        conn.executemany(
+            "INSERT INTO events (project_id, event_seq, type, actor_id, created_at, payload_json) "
+            "VALUES ('p1', ?, ?, 'test', '2026-01-01T00:00:00Z', ?)",
+            [
+                (1, "evidence.relation.model_conflict_candidate", "{}"),
+                (2, "decision.applied", marked),
+                (3, "decision.incomplete", "{}"),
+                (4, "decision.applied", '{"model_conflict_batch":[]}'),
+                (5, "decision.applied", "{"),
+                (6, "test.unrelated", "{}"),
+            ],
+        )
+        model_rowid = conn.execute(
+            "SELECT rowid FROM events WHERE project_id = 'p1' AND event_seq = 1"
+        ).fetchone()[0]
+        parent_rowid = conn.execute(
+            "SELECT rowid FROM events WHERE project_id = 'p1' AND event_seq = 2"
+        ).fetchone()[0]
+
+        blocked = (
+            "UPDATE events SET payload_json = '{\"changed\":true}' "
+            "WHERE project_id = 'p1' AND event_seq = 1",
+            "UPDATE events SET type = 'test' WHERE project_id = 'p1' AND event_seq = 1",
+            "UPDATE events SET payload_json = '{}' WHERE project_id = 'p1' AND event_seq = 2",
+            "UPDATE events SET type = 'test' WHERE project_id = 'p1' AND event_seq = 2",
+            "DELETE FROM events WHERE project_id = 'p1' AND event_seq = 1",
+            "DELETE FROM events WHERE project_id = 'p1' AND event_seq = 2",
+            "REPLACE INTO events VALUES ('p1', 1, 'test', NULL, 'test', "
+            "'2026-01-01T00:00:00Z', '{}')",
+            "REPLACE INTO events VALUES ('p1', 2, 'test', NULL, 'test', "
+            "'2026-01-01T00:00:00Z', '{}')",
+            f"INSERT OR REPLACE INTO events(rowid, project_id, event_seq, type, execution_id, "
+            f"actor_id, created_at, payload_json) VALUES ({model_rowid}, 'p1', 20, 'test', "
+            "NULL, 'test', '2026-01-01T00:00:00Z', '{}')",
+            f"INSERT OR REPLACE INTO events(rowid, project_id, event_seq, type, execution_id, "
+            f"actor_id, created_at, payload_json) VALUES ({parent_rowid}, 'p1', 21, 'test', "
+            "NULL, 'test', '2026-01-01T00:00:00Z', '{}')",
+            "UPDATE OR REPLACE events SET event_seq = 1 "
+            "WHERE project_id = 'p1' AND event_seq = 6",
+            "UPDATE OR REPLACE events SET event_seq = 2 "
+            "WHERE project_id = 'p1' AND event_seq = 6",
+            "UPDATE events SET rowid = -1, event_seq = 22 "
+            "WHERE project_id = 'p1' AND event_seq = 1",
+            "UPDATE events SET rowid = -1, event_seq = 23 "
+            "WHERE project_id = 'p1' AND event_seq = 2",
+            "UPDATE events SET type = 'evidence.relation.model_conflict_candidate' "
+            "WHERE project_id = 'p1' AND event_seq = 6",
+            "UPDATE events SET type = 'decision.incomplete', "
+            f"payload_json = '{marked}' WHERE project_id = 'p1' AND event_seq = 6",
+        )
+        for statement in blocked:
+            with pytest.raises(sqlite3.IntegrityError, match="evidence event"):
+                conn.execute(statement)
+
+        for event_type, payload in (
+            ("evidence.relation.model_conflict_candidate", "{}"),
+            ("decision.applied", marked),
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="rowid -1"):
+                conn.execute(
+                    "INSERT INTO events(rowid, project_id, event_seq, type, actor_id, created_at, "
+                    "payload_json) VALUES (-1, 'p1', 30, ?, 'test', "
+                    "'2026-01-01T00:00:00Z', ?)",
+                    (event_type, payload),
+                )
+
+        conn.execute(
+            "UPDATE events SET actor_id = 'changed' "
+            "WHERE project_id = 'p1' AND event_seq IN (3, 4, 5, 6)"
+        )
+        conn.execute(
+            "REPLACE INTO events VALUES ('p1', 3, 'decision.incomplete', NULL, 'changed', "
+            "'2026-01-01T00:00:00Z', '{}')"
+        )
+
+        relation_index_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'evidence_relation_events_by_project'"
+        ).fetchone()[0]
+        model_index_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'model_conflict_candidate_events_by_project'"
+        ).fetchone()[0]
+        parent_index_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'model_conflict_parent_events_by_project'"
+        ).fetchone()[0]
+        relation_history_plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT typeof(event_seq) AS event_seq_type, "
+            "CAST(event_seq AS BLOB) AS event_seq_bytes FROM events "
+            "WHERE project_id = ? AND type IN "
+            "('evidence.relation.conflict_candidate', "
+            "'evidence.relation.conflict_confirmed', 'evidence.relation.supersedes') "
+            "ORDER BY event_seq LIMIT ?",
+            ("p1", 1025),
+        ).fetchall()
+        relation_probe_plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM events WHERE project_id = ? AND type IN "
+            "('evidence.relation.conflict_candidate', "
+            "'evidence.relation.conflict_confirmed', 'evidence.relation.supersedes') "
+            "LIMIT 1",
+            ("p1",),
+        ).fetchall()
+        model_plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT event_seq FROM events "
+            "WHERE project_id = ? "
+            "AND type = 'evidence.relation.model_conflict_candidate' "
+            "ORDER BY event_seq",
+            ("p1",),
+        ).fetchall()
+        parent_plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT "
+            "typeof(project_id) AS project_id_type, CAST(project_id AS BLOB) AS project_id_bytes, "
+            "typeof(event_seq) AS event_seq_type, CAST(event_seq AS BLOB) AS event_seq_bytes, "
+            "typeof(type) AS type_type, CAST(type AS BLOB) AS type_bytes, "
+            "typeof(execution_id) AS execution_id_type, CAST(execution_id AS BLOB) AS execution_id_bytes, "
+            "typeof(actor_id) AS actor_id_type, CAST(actor_id AS BLOB) AS actor_id_bytes, "
+            "typeof(created_at) AS created_at_type, CAST(created_at AS BLOB) AS created_at_bytes, "
+            "typeof(payload_json) AS payload_json_type, CAST(payload_json AS BLOB) AS payload_json_bytes "
+            "FROM events WHERE events.project_id = ? AND "
+            f"{db.V5_MARKED_PARENT_EVENTS_PREDICATE} "
+            "ORDER BY events.event_seq LIMIT ?",
+            ("p1", 1025),
+        ).fetchall()
+        parent_probe_plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM events WHERE events.project_id = ? AND "
+            f"{db.V5_MARKED_PARENT_EVENTS_PREDICATE} LIMIT 1",
+            ("p1",),
+        ).fetchall()
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        conn.execute("DELETE FROM projects WHERE id = 'p1'")
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = 'p1'"
+        ).fetchone()[0]
+
+    assert "evidence.relation.model_conflict_candidate" not in relation_index_sql
+    assert relation_index_sql.count("evidence.relation.") == 3
+    assert "evidence.relation.model_conflict_candidate" in model_index_sql
+    assert "json_valid" in parent_index_sql
+    assert "json_type" in parent_index_sql
+    assert any(
+        "evidence_relation_events_by_project" in row["detail"]
+        for row in relation_history_plan
+    )
+    assert any(
+        "evidence_relation_events_by_project" in row["detail"]
+        for row in relation_probe_plan
+    )
+    assert any(
+        "model_conflict_candidate_events_by_project" in row["detail"]
+        for row in model_plan
+    )
+    assert any(
+        "model_conflict_parent_events_by_project" in row["detail"]
+        for row in parent_plan
+    )
+    assert any(
+        "model_conflict_parent_events_by_project" in row["detail"]
+        for row in parent_probe_plan
+    )
+    assert remaining == 0
 
 
 def test_v3_append_only_generation_event_guards_and_project_cascade(tmp_path, monkeypatch) -> None:
@@ -788,6 +1718,16 @@ def test_migration_history_corruption_fails_closed(tmp_path, monkeypatch) -> Non
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 2", "wrong-v2", "source identifier"),
         ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 3", "2" * 64, "checksum"),
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 3", "wrong-v3", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 4", "3" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 4", "wrong-v4", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 5", "4" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 5", "wrong-v5", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 6", "5" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 6", "wrong-v6", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 7", "6" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 7", "wrong-v7", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 8", "7" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 8", "wrong-v8", "source identifier"),
     ]
     for statement, value, message in corruptions:
         copy = tmp_path / f"corrupt-{value[:8]}-{message.replace(' ', '-')}.db"
@@ -814,7 +1754,7 @@ def test_migration_history_gap_unknown_and_duplicate_fail_closed(tmp_path, monke
     with sqlite3.connect(gap) as conn:
         conn.execute("DELETE FROM schema_migrations WHERE version = 1")
     with sqlite3.connect(unknown) as conn:
-        conn.execute("UPDATE schema_migrations SET version = 4 WHERE version = 3")
+        conn.execute("UPDATE schema_migrations SET version = 9 WHERE version = 8")
     with sqlite3.connect(duplicate) as conn:
         rows = conn.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
         conn.execute("DROP TABLE schema_migrations")

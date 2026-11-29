@@ -8,8 +8,12 @@ import pytest
 
 from cairn.cli import main
 from cairn.dispatcher.protocol.client import (
-    CairnClient, DecisionClaim, DecisionIdentity, ExecuteIdentity, ProtocolError,
-    SchedulingMetadataUnavailable, validate_decision_state_response,
+    CairnClient, DecisionClaim, DecisionIdentity, ExecuteIdentity,
+    ProjectEvidenceHistoryInvalid,
+    ProjectEvidenceProjectionTooLarge,
+    ProtocolError,
+    SchedulingMetadataUnavailable,
+    validate_decision_state_response,
     validate_scheduling_project_response,
 )
 from cairn.dispatcher.scheduler.loop import resolve_runtime_root
@@ -30,7 +34,7 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
     second = runner.invoke(main, ["migrate", "--db-path", str(path)])
 
     assert first.exit_code == 0, first.output
-    assert "migration 3 applied" in first.output
+    assert "migration 8 applied" in first.output
     assert second.exit_code == 0, second.output
     assert "already current" in second.output
     with db.get_conn() as conn:
@@ -41,6 +45,11 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
         (db.R1_SCHEMA_VERSION, db.R1_SOURCE_COMMIT, db.R1_MIGRATION_CHECKSUM),
         (db.V2_SCHEMA_VERSION, db.V2_SOURCE_ID, db.V2_MIGRATION_CHECKSUM),
         (db.V3_SCHEMA_VERSION, db.V3_SOURCE_ID, db.V3_MIGRATION_CHECKSUM),
+        (db.V4_SCHEMA_VERSION, db.V4_SOURCE_ID, db.V4_MIGRATION_CHECKSUM),
+        (db.V5_SCHEMA_VERSION, db.V5_SOURCE_ID, db.V5_MIGRATION_CHECKSUM),
+        (db.V6_SCHEMA_VERSION, db.V6_SOURCE_ID, db.V6_MIGRATION_CHECKSUM),
+        (db.V7_SCHEMA_VERSION, db.V7_SOURCE_ID, db.V7_MIGRATION_CHECKSUM),
+        (db.V8_SCHEMA_VERSION, db.V8_SOURCE_ID, db.V8_MIGRATION_CHECKSUM),
     ]
 
 
@@ -1042,8 +1051,54 @@ def test_apply_plan_retries_uncertain_success_with_identical_body_and_key() -> N
     client._local.session = session
     result = client.apply_plan("proj_001", identity, delta, "stable-apply")
     assert result.ok and len(session.calls) == 2
-    assert session.calls[0][2]["json"] == session.calls[1][2]["json"]
+    assert session.calls[0][2]["data"] == session.calls[1][2]["data"]
+    assert isinstance(session.calls[0][2]["data"], bytes)
     assert {call[2]["headers"]["Idempotency-Key"] for call in session.calls} == {"stable-apply"}
+
+
+def test_apply_plan_sends_one_compact_utf8_body_on_every_attempt() -> None:
+    identity = DecisionIdentity.from_headers(_decision_headers())
+    description = "한" + "😀" * 4095
+    delta = PlanDeltaRequest.model_validate({
+        "basis": identity.basis(),
+        "steps": [
+            {
+                "client_key": f"unicode-{index}",
+                "from": ["origin"],
+                "description": description,
+                "priority": index,
+            }
+            for index in range(24)
+        ],
+    }, strict=True)
+    body = delta.model_dump(mode="json", by_alias=True)
+    escaped = requests.Request("POST", "http://server/apply", json=body).prepare().body
+    assert isinstance(escaped, bytes) and len(escaped) > 1024 * 1024
+
+    class Response:
+        status_code = 503
+        headers = {"Content-Type": "application/json"}
+        text = '{"detail":"retry"}'
+        @staticmethod
+        def json(): return {"detail": "retry"}
+
+    class Session:
+        def __init__(self): self.calls = []
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            return Response()
+
+    client = CairnClient("http://server")
+    session = Session()
+    client._local.session = session
+    result = client.apply_plan("proj_001", identity, delta, "unicode-apply")
+    assert result.status_code == 503 and len(session.calls) == 2
+    first, second = (call[2] for call in session.calls)
+    assert first["data"] is second["data"]
+    assert len(first["data"]) < 1024 * 1024
+    assert "한😀".encode("utf-8") in first["data"]
+    assert first["headers"]["Content-Type"] == "application/json"
+    assert first["headers"]["Idempotency-Key"] == second["headers"]["Idempotency-Key"] == "unicode-apply"
 
 
 def test_heartbeat_extended_lease_apply_and_same_key_replay_use_immutable_fence() -> None:
@@ -1101,7 +1156,7 @@ def test_heartbeat_extended_lease_apply_and_same_key_replay_use_immutable_fence(
     assert client.apply_plan("proj_001", identity, delta, "stable-apply").ok
     apply_calls = session.calls[1:]
     assert {call[2]["headers"]["Idempotency-Key"] for call in apply_calls} == {"stable-apply"}
-    assert apply_calls[0][2]["json"] == apply_calls[1][2]["json"]
+    assert apply_calls[0][2]["data"] == apply_calls[1][2]["data"]
 
 
 @pytest.mark.parametrize("command", ["heartbeat", "release"])
@@ -1188,3 +1243,110 @@ def test_apply_plan_does_not_retry_definitive_4xx() -> None:
     result = client.apply_plan("proj_001", identity, delta, "stable-apply")
     assert result.status_code == 409
     assert session.calls == 1
+
+
+def test_scheduling_client_only_types_exact_invalid_evidence_history_409() -> None:
+    class Session:
+        response = None
+
+        def get(self, *_args, **_kwargs):
+            return self.response
+
+    session = Session()
+    client = CairnClient("http://server")
+    client._local.session = session
+
+    def response(status: int, payload: object) -> requests.Response:
+        value = requests.Response()
+        value.status_code = status
+        value._content = json.dumps(payload).encode()
+        value.headers["Content-Type"] = "application/json"
+        value.request = requests.Request("GET", "http://server/projects/proj_001").prepare()
+        return value
+
+    for status, code, exception_type in (
+        (409, "INVALID_EVIDENCE_HISTORY", ProjectEvidenceHistoryInvalid),
+        (413, "EVIDENCE_PROJECTION_TOO_LARGE", ProjectEvidenceProjectionTooLarge),
+    ):
+        session.response = response(
+            status, {"detail": {"code": code, "message": "unavailable"}}
+        )
+        with pytest.raises(exception_type) as caught:
+            client.get_project_for_scheduling("proj_001")
+        assert caught.value.project_id == "proj_001"
+        assert caught.value.status_code == status
+        assert caught.value.code == code
+
+    for status, payload in (
+        (409, {"detail": {"code": "OTHER_CONFLICT"}}),
+        (413, {"detail": {"code": "OTHER_TOO_LARGE"}}),
+        (400, {"detail": {"code": "INVALID_EVIDENCE_HISTORY"}}),
+        (409, {"detail": {"code": "EVIDENCE_PROJECTION_TOO_LARGE"}}),
+        (413, {"detail": {"code": "INVALID_EVIDENCE_HISTORY"}}),
+        (409, {"detail": "INVALID_EVIDENCE_HISTORY"}),
+        (413, {"detail": "EVIDENCE_PROJECTION_TOO_LARGE"}),
+    ):
+        session.response = response(status, payload)
+        with pytest.raises(requests.HTTPError):
+            client.get_project_for_scheduling("proj_001")
+
+    for status in (409, 413):
+        session.response = response(status, {})
+        session.response._content = ("[" * 10_000 + "0" + "]" * 10_000).encode()
+        with pytest.raises(requests.HTTPError):
+            client.get_project_for_scheduling("proj_001")
+
+
+def test_scheduling_protocol_rejects_present_evidence_without_policy() -> None:
+    project = make_project()
+    payload = project.model_dump(mode="json", by_alias=True)
+    payload["evidence"] = {
+        "condition_heads": [],
+        "fact_assessments": [],
+        "step_reviews": [],
+    }
+    with pytest.raises(ValueError):
+        validate_scheduling_project_response(
+            payload,
+            {
+                "X-Rabbit-Scheduling-Unclaimed-Step-Count": "0",
+                "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+                "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+                "X-Rabbit-Scheduling-Decision-Trigger": "none",
+            },
+            project_id=project.project.id,
+        )
+
+
+def test_evidence_free_project_client_uses_explicit_query_path() -> None:
+    project = make_project()
+
+    class Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return project.model_dump(mode="json", by_alias=True)
+
+        @staticmethod
+        def raise_for_status():
+            return None
+
+    class Session:
+        calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return Response()
+
+    client = CairnClient("http://server")
+    session = Session()
+    client._local.session = session
+    returned = client.get_project_without_evidence("proj_001")
+    assert returned.evidence is None
+    assert session.calls == [
+        (
+            "http://server/projects/proj_001",
+            {"params": {"include_evidence": "false"}, "timeout": 10.0},
+        )
+    ]

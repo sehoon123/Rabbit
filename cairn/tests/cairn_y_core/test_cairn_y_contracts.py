@@ -37,6 +37,24 @@ def test_decide_rejects_ambiguous_or_malformed_payloads(payload: dict) -> None:
         validate_decide_payload(payload, open_steps_empty=False, max_steps=3)
 
 
+@pytest.mark.parametrize("ordinary_key", ["complete", "terminal_limitation"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_decide_rejects_explicit_null_ordinary_variants(
+    ordinary_key: str, wrapped: bool,
+) -> None:
+    data = {
+        ordinary_key: None,
+        "conflict_candidates": [{
+            "fact_ids": ["f001", "f002"],
+            "evidence_ref": {"kind": "fact", "fact_id": "f001"},
+            "reason": "sidecar must not hide malformed ordinary output",
+        }],
+    }
+    payload = {"accepted": True, "data": data} if wrapped else data
+    with pytest.raises(ValueError):
+        validate_decide_payload(payload, open_steps_empty=False, max_steps=3)
+
+
 def test_decide_requires_fact_producing_work_when_no_step_is_open() -> None:
     with pytest.raises(ValueError, match="step is required"):
         validate_decide_payload(

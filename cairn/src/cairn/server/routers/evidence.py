@@ -11,7 +11,7 @@ from starlette.requests import ClientDisconnect
 from cairn.server.commands import strict_json_loads
 from cairn.server.db import get_conn
 from cairn.server.evidence import command_evidence, read_evidence_event
-from cairn.server.models import EvidenceCommand, EvidenceCommandResult, EvidenceEvent
+from cairn.server.models import EvidenceCommand, EvidenceCommandResult, EvidenceEventEnvelope
 from cairn.server.services import require_authenticated_actor
 
 _COMMAND_ADAPTER = TypeAdapter(EvidenceCommand)
@@ -109,7 +109,7 @@ def submit_evidence_command(
 
 @router.get(
     "/projects/{project_id}/evidence/events/{event_seq}",
-    response_model=EvidenceEvent,
+    response_model=EvidenceEventEnvelope,
 )
 def get_evidence_event(
     project_id: str,
@@ -118,4 +118,5 @@ def get_evidence_event(
 ):
     require_authenticated_actor(request)
     with get_conn() as conn:
+        conn.execute("BEGIN")
         return read_evidence_event(conn, project_id, event_seq)
