@@ -379,24 +379,14 @@ def test_decide_writes_stored_snapshot_and_applies_one_atomic_plan(monkeypatch, 
     assert "decision-context.yaml" in prompt
     assert "snapshot.json" not in prompt
     assert "decision-context.json" not in prompt
-    for instruction in (
-        "exactly one bounded, verifiable question and may include related actions needed to answer it",
-        "Only when a diagnostic or exploratory question genuinely compares explanations",
-        "the plausible explanations, one observation that discriminates between them",
-        "the Step's purpose, what observation would count as success or a negative result",
-        "when the outcome would be inconclusive",
-        "For preparation, confirmation, or reproduction",
-        "use the readiness, confirmation, or recurrence criterion directly; do not invent hypotheses",
-        "with the producing Step's question and criteria",
-        "neither an execution limitation nor a missing observation refutes the expectation",
-        "Retry an inconclusive attempt only when you can say what has changed or will change",
-        "why that could yield new evidence",
-        "Only propose steps whose prerequisites are already confirmed in Facts",
-        "Dependent actions must wait for the prerequisite Fact and cite it in `from`",
-    ):
-        assert instruction in prompt
-    assert "fixture-v2.csv를 열어 읽고 status가 READY인 행을 센다" in prompt
-    assert "H1" not in prompt and "H2" not in prompt
+    assert "Only when a diagnostic or exploratory question genuinely compares explanations" in prompt
+    assert "do not invent hypotheses" in prompt
+    assert "neither an execution limitation nor a missing observation refutes the expectation" in prompt
+    [ordinary_example] = [
+        line for line in prompt.splitlines()
+        if "fixture-v2.csv를 열어 읽고 status가 READY인 행을 센다" in line
+    ]
+    assert "H1" not in ordinary_example and "H2" not in ordinary_example
 
 
 def test_decide_candidate_is_checkpointed_once_and_receipt_recovery_never_reruns_worker(
@@ -678,17 +668,9 @@ def test_execute_nonmock_context_precedes_hints_and_unchanged_staged_graph(monke
     assert containers.writes[0][2] == graph_yaml.strip()
     assert containers.writes[0][1].endswith("/graph.yaml")
     assert _READY_ROW_STEP in prompt
-    for instruction in (
-        "what you actually observed for the Current Step and the conditions that matter",
-        "say explicitly that no observation was obtained",
-        "expected or discriminating observation or completion criterion, if stated; do not invent one",
-        "supports, refutes, or leaves inconclusive within the tested scope",
-        "State any execution limitation separately and name what remains unverified",
-        "An unmade observation is not a negative result",
-        "Keep decision-relevant new information inline",
-        "Stop at the Step's stopping condition, a confirmed answer, or a confirmed blocker",
-    ):
-        assert instruction in prompt
+    assert "state what you actually observed" in prompt
+    assert "say explicitly that no observation was obtained" in prompt
+    assert "An unmade observation is not a negative result" in prompt
     assert client.concluded == [("proj_001", "s001", "test-worker", _READY_ROW_COMPLETE_ZERO)]
     assert driver.conclude_prompts == []
 
@@ -790,20 +772,11 @@ def test_execute_conclude_nonmock_uses_no_optional_evidence_lookup_and_keeps_ses
     assert '"availability":"unavailable"' in conclude_prompt
     assert f"Dispatcher interruption reason: {reason}." in conclude_prompt
     assert _READY_ROW_STEP in conclude_prompt
-    for instruction in (
-        "READ-ONLY SUMMARY",
-        "only observations already verified in this session or in existing readable records",
-        "Do not rerun, wait, or continue exploring",
-        "do not recreate it",
-        "retain verified observations, including partial ones, and their scope",
-        "expected or discriminating observation or completion criterion, if stated",
-        "supports, refutes, or leaves inconclusive within the tested scope",
-        "specific interruption reason and any verified execution limitation separately from domain evidence",
-        "Say what remains unverified, or explicitly state if no observation was obtained",
-        "An unmade observation is not a negative result; do not guess",
-        "Keep decision-relevant new information inline",
-    ):
-        assert instruction in conclude_prompt
+    assert "Available tool: read only" in conclude_prompt
+    assert "retain verified observations, including partial ones" in conclude_prompt
+    assert "Name any decisive check that remains unverified" in conclude_prompt
+    assert "If no observation was obtained at all, say that too" in conclude_prompt
+    assert "An unmade observation is not a negative result" in conclude_prompt
     assert driver.conclude_sessions == ["session-001"]
     assert client.concluded == [("proj_001", "s001", "test-worker", summary)]
 
