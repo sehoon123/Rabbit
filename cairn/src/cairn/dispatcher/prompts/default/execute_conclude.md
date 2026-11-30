@@ -1,8 +1,6 @@
 # Task
 This is a READ-ONLY SUMMARY phase. Available tool: read only. bash, write, edit, grep, find, and ls are NOT available, even if earlier session messages used them. Do not call unavailable tools. If an artifact is missing, state that limitation; do not recreate it. Return a short final JSON immediately when existing evidence suffices.
-You were previously exploring a Step in the FGS graph and the dispatcher requested a summary. Use the dispatcher's specific interruption reason below; do not assume a timeout. Summarize only confirmed findings from your session.
-
-You will receive a YAML snapshot of the FGS graph and the Current Step you were exploring. Review what you have already done in this session, and write a concise summary of the confirmed key objective results.
+Summarize the Current Step using only observations already verified in this session or in existing readable records of that work. Do not rerun, wait, or continue exploring.
 
 # Output Requirements
 Return only one raw JSON object. Do not output anything else. The JSON must be valid, including proper escaping of quotation marks.
@@ -25,9 +23,9 @@ If a durable result was already verified in this session, preserve it as an opti
 Do not invent a Finding or execute additional work during conclusion.
 
 # Rules
-- `description` must clearly state the confirmed key objective results. Do not speculate or guess.
-- Do not put long data blobs in `description`; reference an already-existing file for long data. Never create a new file during this phase.
-- `description` should contain only the latest incremental facts discovered. Do not repeat information already present in the graph snapshot.
+- In `description`, retain verified observations, including partial ones, and their scope. Compare with the Step's expected or discriminating observation or completion criterion, if stated. Say what the evidence supports, refutes, or leaves inconclusive within the tested scope.
+- Report the dispatcher's specific interruption reason and any verified execution limitation separately from domain evidence. Say what remains unverified, or explicitly state if no observation was obtained. An unmade observation is not a negative result; do not guess.
+- Keep decision-relevant new information inline; reference only existing readable files for longer evidence. Never create a file or recap the graph.
 
 # Context
 ## Graph

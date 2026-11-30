@@ -6,7 +6,8 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 import pytest
 
-from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
+from cairn.dispatcher.decision_context import build_decision_context
+from cairn.dispatcher.protocol.client import ApiResult, CairnClient, DecisionIdentity, ExecuteIdentity
 from cairn.server import db
 from cairn.server.app import app
 from cairn.server.services import next_step_id, utcnow
@@ -25,7 +26,9 @@ def client(tmp_path, monkeypatch) -> TestClient:
         yield test_client
 
 
-def _seed_and_claim(client: TestClient, *, key: str = "conclude-claim"):
+def _seed_and_claim(
+    client: TestClient, *, key: str = "conclude-claim", step_description: str = "inspect",
+):
     project = client.post(
         "/projects",
         headers={"Idempotency-Key": f"{key}-project"},
@@ -37,8 +40,8 @@ def _seed_and_claim(client: TestClient, *, key: str = "conclude-claim"):
         step_id = next_step_id(conn, project_id)
         conn.execute(
             "INSERT INTO steps (id, project_id, description, creator, created_at) "
-            "VALUES (?, ?, 'inspect', 'decider', ?)",
-            (step_id, project_id, utcnow()),
+            "VALUES (?, ?, ?, 'decider', ?)",
+            (step_id, project_id, step_description, utcnow()),
         )
         conn.execute(
             "INSERT INTO step_sources (step_id, project_id, fact_id) VALUES (?, ?, 'origin')",
@@ -154,17 +157,30 @@ def test_conclude_commits_provenance_revisions_event_projection_and_receipt(clie
 
 
 def test_same_key_replays_original_and_changed_body_or_new_key_conflicts(client) -> None:
-    project_id, step_id, claim = _seed_and_claim(client, key="replay-claim")
+    step_description = (
+        "fixture-v2.csv를 열어 읽고 status가 READY인 행을 센다. "
+        "한 개 이상이면 기대를 확인하고, 전체를 읽어 0개면 이 버전에 한해 반박한다. "
+        "끝까지 읽지 못하면 미결정이다. 개수나 읽기를 막는 문제가 확인되면 중단한다."
+    )
+    result_description = (
+        "fixture-v2.csv의 헤더에서 status 열을 확인했다. "
+        "execution_timeout으로 데이터 행을 끝까지 읽지 못했다. "
+        "기대한 READY 행의 개수는 미검증이고, 이 버전에 READY 행이 있는지는 미결정이다."
+    )
+    project_id, step_id, claim = _seed_and_claim(
+        client, key="replay-claim", step_description=step_description,
+    )
     path = f"/projects/{project_id}/steps/{step_id}/conclude"
     headers = _headers(claim, "stable-commit-key")
+    body = _body(result_description)
 
-    first = client.post(path, headers=headers, json=_body())
-    replay = client.post(path, headers=headers, json=_body())
+    first = client.post(path, headers=headers, json=body)
+    replay = client.post(path, headers=headers, json=body)
     changed = client.post(path, headers=headers, json=_body("changed"))
     new_key = client.post(
         path,
         headers=headers | {"Idempotency-Key": "replacement-key"},
-        json=_body(),
+        json=body,
     )
 
     assert first.status_code == replay.status_code == 200
@@ -187,6 +203,31 @@ def test_same_key_replays_original_and_changed_body_or_new_key_conflicts(client)
             "SELECT COUNT(*) FROM facts WHERE project_id = ? AND producer_step_id = ?",
             (project_id, step_id),
         ).fetchone()[0] == 1
+
+    decision = client.post(
+        f"/projects/{project_id}/decisions/claim",
+        headers={"Idempotency-Key": "decide-after-replayed-conclude"},
+        json={"worker": "decider", "trigger": "graph_changed"},
+    )
+    assert decision.status_code == 200, decision.text
+    identity = DecisionIdentity.from_headers(decision.headers)
+    snapshot = client.get(
+        f"/projects/{project_id}/decisions/{identity.execution_id}/snapshot",
+        headers=identity.request_headers(),
+    )
+    assert snapshot.status_code == 200, snapshot.text
+    context = build_decision_context(
+        snapshot.content, identity, project_id=project_id,
+        project_created_at=decision.json()["created_at"],
+    )
+    fact_id = first.json()["fact"]["id"]
+    fact = next(fact for fact in context.graph.facts if fact.id == fact_id)
+    step = next(step for step in context.graph.steps if step.id == step_id)
+    assert fact.description == result_description
+    assert fact.producer_step_id == step_id
+    assert step.description == step_description
+    assert step.to == fact_id
+    assert all(step_id not in group.step_ids for group in context.focus.open_steps_by_goal)
 
 
 def test_client_malformed_success_recovers_once_with_same_commit_key(client, monkeypatch) -> None:

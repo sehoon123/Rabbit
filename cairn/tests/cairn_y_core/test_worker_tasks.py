@@ -371,14 +371,32 @@ def test_decide_writes_stored_snapshot_and_applies_one_atomic_plan(monkeypatch, 
     assert "rabbit:evidence-current-use:v1" in content
     assert "use the clue" not in content
     assert "h001" in content
-    assert len(driver.execute_prompts) == 1
-    assert driver.execute_prompts[0].startswith("# Project hints\n")
-    assert driver.execute_prompts[0].count("use the clue") == 1
-    assert "live hint mutation" not in driver.execute_prompts[0]
+    [prompt] = driver.execute_prompts
+    assert prompt.startswith("# Project hints\n")
+    assert prompt.count("use the clue") == 1
+    assert "live hint mutation" not in prompt
     assert "live fact mutation" not in content
-    assert "decision-context.yaml" in driver.execute_prompts[0]
-    assert "snapshot.json" not in driver.execute_prompts[0]
-    assert "decision-context.json" not in driver.execute_prompts[0]
+    assert "decision-context.yaml" in prompt
+    assert "snapshot.json" not in prompt
+    assert "decision-context.json" not in prompt
+    for instruction in (
+        "exactly one bounded, verifiable question and may include related actions needed to answer it",
+        "Only when a diagnostic or exploratory question genuinely compares explanations",
+        "the plausible explanations, one observation that discriminates between them",
+        "the Step's purpose, what observation would count as success or a negative result",
+        "when the outcome would be inconclusive",
+        "For preparation, confirmation, or reproduction",
+        "use the readiness, confirmation, or recurrence criterion directly; do not invent hypotheses",
+        "with the producing Step's question and criteria",
+        "neither an execution limitation nor a missing observation refutes the expectation",
+        "Retry an inconclusive attempt only when you can say what has changed or will change",
+        "why that could yield new evidence",
+        "Only propose steps whose prerequisites are already confirmed in Facts",
+        "Dependent actions must wait for the prerequisite Fact and cite it in `from`",
+    ):
+        assert instruction in prompt
+    assert "fixture-v2.csv를 열어 읽고 status가 READY인 행을 센다" in prompt
+    assert "H1" not in prompt and "H2" not in prompt
 
 
 def test_decide_candidate_is_checkpointed_once_and_receipt_recovery_never_reruns_worker(
@@ -613,10 +631,22 @@ def test_execute_and_conclude_mock_prompts_remain_single_raw_json_documents(monk
     assert "Execute working context" not in driver.conclude_prompts[0]
 
 
+_READY_ROW_STEP = (
+    "fixture-v2.csv를 열어 읽고 status가 READY인 행을 센다. "
+    "한 개 이상이면 기대를 확인하고, 전체를 읽어 0개면 이 버전에 한해 반박한다. "
+    "끝까지 읽지 못하면 미결정이다. 개수나 읽기를 막는 문제가 확인되면 중단한다."
+)
+_READY_ROW_COMPLETE_ZERO = (
+    "fixture-v2.csv의 데이터 행 24개를 모두 읽었고 READY는 0개였다. "
+    "기대한 1개 이상과 달라 이 파일 버전에 한해 기대를 반박한다. "
+    "읽기 제한은 없었다. 이 버전은 READY 행이 필요한 작업의 전제 조건을 충족하지 않는다."
+)
+
+
 def test_execute_nonmock_context_precedes_hints_and_unchanged_staged_graph(monkeypatch) -> None:
     config = make_config()
     worker = config.workers[0].model_copy(update={"type": "pi"})
-    step = make_step().model_copy(update={"goal_id": "g001"})
+    step = make_step().model_copy(update={"goal_id": "g001", "description": _READY_ROW_STEP})
     project = make_project(steps=[step])
     client = FakeClient(project)
     containers = FakeContainerManager()
@@ -630,7 +660,7 @@ def test_execute_nonmock_context_precedes_hints_and_unchanged_staged_graph(monke
         execute,
         "_run_process",
         lambda *_args, **_kwargs: ProcessResult(
-            0, '{"accepted":true,"data":{"description":"verified"}}', "",
+            0, json.dumps({"accepted": True, "data": {"description": _READY_ROW_COMPLETE_ZERO}}), "",
         ),
     )
 
@@ -647,6 +677,20 @@ def test_execute_nonmock_context_precedes_hints_and_unchanged_staged_graph(monke
     assert prompt.count("immutable graph bytes") == 0
     assert containers.writes[0][2] == graph_yaml.strip()
     assert containers.writes[0][1].endswith("/graph.yaml")
+    assert _READY_ROW_STEP in prompt
+    for instruction in (
+        "what you actually observed for the Current Step and the conditions that matter",
+        "say explicitly that no observation was obtained",
+        "expected or discriminating observation or completion criterion, if stated; do not invent one",
+        "supports, refutes, or leaves inconclusive within the tested scope",
+        "State any execution limitation separately and name what remains unverified",
+        "An unmade observation is not a negative result",
+        "Keep decision-relevant new information inline",
+        "Stop at the Step's stopping condition, a confirmed answer, or a confirmed blocker",
+    ):
+        assert instruction in prompt
+    assert client.concluded == [("proj_001", "s001", "test-worker", _READY_ROW_COMPLETE_ZERO)]
+    assert driver.conclude_prompts == []
 
 
 def test_execute_compatibility_near_arg_limit_sheds_only_context(monkeypatch) -> None:
@@ -685,15 +729,34 @@ def test_execute_compatibility_near_arg_limit_sheds_only_context(monkeypatch) ->
     assert "Do not relabel these as timeouts" in conclude_prompt
 
 
+@pytest.mark.parametrize(
+    ("interrupted_process", "reason", "summary"),
+    [
+        pytest.param(
+            ProcessResult(0, "not-json", ""),
+            "invalid_response",
+            _READY_ROW_COMPLETE_ZERO + " 최종 응답은 invalid_response로 거부됐다.",
+            id="invalid_response",
+        ),
+        pytest.param(
+            ProcessResult(-1, "", "", timed_out=True),
+            "execution_timeout",
+            "fixture-v2.csv의 헤더에서 status 열을 확인했다. "
+            "execution_timeout으로 데이터 행을 끝까지 읽지 못했다. "
+            "기대한 READY 행의 개수는 미검증이고, 이 버전에 READY 행이 있는지는 미결정이다.",
+            id="execution_timeout",
+        ),
+    ],
+)
 def test_execute_conclude_nonmock_uses_no_optional_evidence_lookup_and_keeps_session(
-    monkeypatch,
+    monkeypatch, interrupted_process: ProcessResult, reason: str, summary: str,
 ) -> None:
     config = make_config()
     worker = config.workers[0].model_copy(update={"type": "pi"})
-    step = make_step().model_copy(update={"goal_id": "g001"})
+    step = make_step().model_copy(update={"goal_id": "g001", "description": _READY_ROW_STEP})
     project = make_project(steps=[step])
     client = FakeClient(project)
-    client.get_project = lambda _project_id: (_ for _ in ()).throw(RuntimeError("projection failed"))  # type: ignore[method-assign]
+    monkeypatch.setattr(client, "get_project", lambda _: pytest.fail("unexpected evidence lookup"))
     containers = FakeContainerManager()
 
     class CapturingDriver(FakeDriver):
@@ -708,8 +771,8 @@ def test_execute_conclude_nonmock_uses_no_optional_evidence_lookup_and_keeps_ses
     driver = CapturingDriver()
     lease = FakeLease()
     results = iter([
-        ProcessResult(0, "not-json", ""),
-        ProcessResult(0, '{"accepted":true,"data":{"description":"bounded summary"}}', ""),
+        interrupted_process,
+        ProcessResult(0, json.dumps({"accepted": True, "data": {"description": summary}}), ""),
     ])
 
     monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
@@ -725,9 +788,24 @@ def test_execute_conclude_nonmock_uses_no_optional_evidence_lookup_and_keeps_ses
     [conclude_prompt] = driver.conclude_prompts
     assert conclude_prompt.startswith("# Execute working context\n")
     assert '"availability":"unavailable"' in conclude_prompt
-    assert "READ-ONLY SUMMARY" in conclude_prompt
+    assert f"Dispatcher interruption reason: {reason}." in conclude_prompt
+    assert _READY_ROW_STEP in conclude_prompt
+    for instruction in (
+        "READ-ONLY SUMMARY",
+        "only observations already verified in this session or in existing readable records",
+        "Do not rerun, wait, or continue exploring",
+        "do not recreate it",
+        "retain verified observations, including partial ones, and their scope",
+        "expected or discriminating observation or completion criterion, if stated",
+        "supports, refutes, or leaves inconclusive within the tested scope",
+        "specific interruption reason and any verified execution limitation separately from domain evidence",
+        "Say what remains unverified, or explicitly state if no observation was obtained",
+        "An unmade observation is not a negative result; do not guess",
+        "Keep decision-relevant new information inline",
+    ):
+        assert instruction in conclude_prompt
     assert driver.conclude_sessions == ["session-001"]
-    assert client.concluded == [("proj_001", "s001", "test-worker", "bounded summary")]
+    assert client.concluded == [("proj_001", "s001", "test-worker", summary)]
 
 
 def test_execute_conclude_uses_matching_advisory_evidence_and_latest_hint_baseline(

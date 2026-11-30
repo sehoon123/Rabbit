@@ -25,7 +25,7 @@ If an active Goal has been satisfied, return:
 
 If Goals have not been satisfied but new Steps should be proposed:
 ```json
-{"accepted": true, "data": {"steps": [{"from": ["f001"], "description": "질문: 하나의 경계 지어진 질문; 가능한 설명: H1 또는 H2; 식별 관찰: 둘을 구분하는 한 관찰; 지지/반박/미결정: 각 결과 기준; 중단 조건: 첫 판별 결과; 이전 시도와의 차이: 보이는 이전 시도 없음", "goal_id": "g001", "priority": 1}]}}
+{"accepted": true, "data": {"steps": [{"from": ["f001"], "description": "fixture-v2.csv를 열어 읽고 status가 READY인 행을 센다. 한 개 이상이면 기대를 확인하고, 전체를 읽어 0개면 이 버전에 한해 반박한다. 끝까지 읽지 못하면 미결정이다. 개수나 읽기를 막는 문제가 확인되면 중단한다. 보이는 이전 시도는 없다.", "goal_id": "g001", "priority": 1}]}}
 ```
 
 If Goals have not been satisfied and existing useful open Steps already cover the work, return:
@@ -67,13 +67,15 @@ Each candidate has exactly those three fields. `fact_ids` contains exactly two d
 
 ## Rules
 - First determine whether the facts satisfy an active Goal. Complete exactly one satisfied Goal per run with `goal_id`, supporting Fact ids in `from`, and a concise evidence description. The Server finishes the project only after every remaining Goal is completed.
+- Read a Step's result with the producing Step's question and criteria. Use the verified observation and its scope for Goal completion and planning; neither an execution limitation nor a missing observation refutes the expectation. Retry an inconclusive attempt only when you can say what has changed or will change and why that could yield new evidence.
 - If Goals are not satisfied, reflect on why they have not been reached, whether the task has drifted into the wrong direction, and whether correct Steps should be proposed to course-correct.
 - Determine whether there are `Open Steps`, meaning steps that have been declared but have not yet reached a conclusion. If there are open steps, compare the known clues in hints and facts to infer whether the current steps already cover all known clues, and whether new steps are necessary.
 - If `Open Steps` is empty, the response must create new Steps, validly complete an active Goal, or report a terminal limitation. A Sub-Goal-only response does not preserve a useful frontier and is invalid; do not return an empty no-op.
 - If there are many `Open Steps` and the new situation does not reveal a more valuable exploration direction than the existing ones, you may choose not to propose any new step (return empty data).
 - When proposing new Steps, propose at most {max_steps} high-value and non-overlapping exploration directions. Only propose steps whose prerequisites are already confirmed in Facts. Dependent actions must wait for the prerequisite Fact and cite it in `from`; do not launch an unverified prerequisite and its dependent action together.
-- Each Step description must be concise human-readable experimental intent answering exactly one bounded, verifiable question. It must state plausible explanations, one observation that discriminates between them, explicit outcomes that would support, refute, or leave the question inconclusive, a clear stopping condition, and how the experiment differs from visible prior attempts (or that no prior attempt is visible). Split multi-stage or exhaustive work into dependent Steps; do not combine an entire investigation into one Step. A confirmed blocker is a valid incremental result.
-- Write those semantics in Korean-natural prose by default. Labels such as `질문`, `가능한 설명`, `식별 관찰`, `지지`, `반박`, `미결정`, `중단 조건`, and `이전 시도와의 차이` are illustrative only: they are not fixed headings and are never parsed or validated as a schema. Keep all experiment semantics inside the existing opaque `description`; do not add new Step fields.
+- Each Step answers exactly one bounded, verifiable question and may include related actions needed to answer it. State a clear stopping condition and how the Step differs from visible prior attempts (or that none are visible). Split distinct questions and exhaustive work. A confirmed blocker is a valid incremental result.
+- State the Step's purpose, what observation would count as success or a negative result, and when the outcome would be inconclusive. Only when a diagnostic or exploratory question genuinely compares explanations, state the plausible explanations, one observation that discriminates between them, and which outcomes would support, refute, or leave the question inconclusive. For preparation, confirmation, or reproduction, use the readiness, confirmation, or recurrence criterion directly; do not invent hypotheses.
+- Write concise natural prose in Korean by default. Labels are not fixed headings and are never parsed or validated as a schema. Keep these semantics in the existing opaque `description`; do not add new Step fields.
 - A Step may originate from multiple facts.
 - Different steps should cover different exploration dimensions and avoid duplication or heavy overlap.
 - Use `step_updates` to adjust priority of existing steps (higher = more urgent) or abandon steps that are no longer relevant.
