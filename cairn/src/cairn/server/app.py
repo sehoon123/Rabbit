@@ -15,6 +15,7 @@ from cairn.server.routers import (
     artifacts,
     automation,
     evidence,
+    execution_traces,
     export,
     findings,
     goals,
@@ -56,6 +57,7 @@ app.include_router(projects.router, dependencies=_protected)
 app.include_router(artifacts.router, dependencies=_protected)
 app.include_router(automation.router, dependencies=_protected)
 app.include_router(evidence.router, dependencies=_protected)
+app.include_router(execution_traces.router, dependencies=_protected)
 app.include_router(hints.router, dependencies=_protected)
 app.include_router(intents.router, dependencies=_protected)
 app.include_router(steps.router, dependencies=_protected)

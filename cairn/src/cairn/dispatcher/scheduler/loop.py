@@ -43,7 +43,7 @@ from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_ide
 from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.dispatcher.tasks.decide import run_decide_task, run_decision_receipt_recovery
-from cairn.dispatcher.tasks.execute import run_execute_task
+from cairn.dispatcher.tasks.execute import run_diagnostic_trace_sweep, run_execute_task
 from cairn.dispatcher.tasks.runtime_event import (
     run_runtime_event_task,
     sdk_finish_marker_project_reason,
@@ -112,6 +112,9 @@ class DispatcherLoop:
             self.container_manager = ContainerManager(self.config.container)
         self.executor = ThreadPoolExecutor(max_workers=self.config.runtime.max_workers)
         self.cleanup_executor = ThreadPoolExecutor(max_workers=max(1, min(8, self.config.runtime.max_workers)))
+        self.diagnostic_executor = ThreadPoolExecutor(max_workers=1)
+        self.diagnostic_future: Future[tuple[str, dict[str, str | None]]] | None = None
+        self.diagnostic_cursor: dict[str, str | None] = {}
         self.futures: dict[Future[str], RunningTask] = {}
         self.cleanup_futures: dict[Future[bool], tuple[str, str | None, str | None]] = {}
         self.runtime_project_ids: set[str] = set()
@@ -188,6 +191,9 @@ class DispatcherLoop:
             )
         self.executor.shutdown(wait=True)
         self.cleanup_executor.shutdown(wait=True)
+        diagnostic_executor = getattr(self, "diagnostic_executor", None)
+        if diagnostic_executor is not None:
+            diagnostic_executor.shutdown(wait=True)
         self.container_manager.close()
         self.client.close()
 
@@ -201,11 +207,15 @@ class DispatcherLoop:
                         self._settings_checked = True
                     self._reap_futures()
                     self._reap_cleanup_futures()
+                    self._reap_diagnostic_future()
                     summaries = self.client.list_projects()
                     self._refresh_runtime_projects(summaries)
                     self._cancel_inactive_tasks(summaries)
                     self._queue_container_cleanups(summaries)
                     self._dispatch_available(summaries)
+                    # Diagnostics use a separate bounded executor after authority
+                    # scheduling and never create a RunningTask or read a journal.
+                    self._queue_execute_trace_sweep()
                 except requests.RequestException as exc:
                     if once:
                         raise
@@ -473,7 +483,11 @@ class DispatcherLoop:
             return False
         try:
             future = self.executor.submit(
-                run_decision_receipt_recovery, self.client, store, record,
+                run_decision_receipt_recovery,
+                self.client,
+                store,
+                record,
+                configured_worker,
             )
         except Exception:
             LOG.exception("提交 Decision receipt 恢复失败 项目=%s", summary.id)
@@ -536,6 +550,46 @@ class DispatcherLoop:
         if views is not None and (view is None or not view[2]):
             views[summary.id] = view
         return view
+
+    def _queue_execute_trace_sweep(self) -> None:
+        """Queue one bounded diagnostic sweep outside authority worker capacity."""
+        if (
+            getattr(self, "diagnostic_future", None) is not None
+            or getattr(self, "step_recovery", None) is None
+        ):
+            return
+        active_execution_ids = frozenset(
+            identity.execution_id
+            for task in self.futures.values()
+            if (identity := task.execution_identity) is not None
+        )
+        try:
+            self.diagnostic_future = self.diagnostic_executor.submit(
+                run_diagnostic_trace_sweep,
+                self.client,
+                self.step_recovery,
+                self.decision_recovery,
+                tuple(self.config.workers),
+                active_execution_ids,
+                getattr(self, "diagnostic_cursor", None),
+            )
+        except Exception:
+            self.diagnostic_future = None
+            LOG.exception("execution trace 진단 sweep 제출 실패")
+
+    def _reap_diagnostic_future(self) -> None:
+        future = getattr(self, "diagnostic_future", None)
+        if future is None or not future.done():
+            return
+        self.diagnostic_future = None
+        try:
+            outcome, cursor = future.result()
+            self.diagnostic_cursor = cursor
+            if outcome not in {"idle", "success"}:
+                LOG.warning("execution trace 진단 sweep 결과=%s", outcome)
+        except Exception:
+            # Diagnostics must not stop or back off authority scheduling.
+            LOG.exception("execution trace 진단 sweep 실패")
 
     def _try_dispatch_runtime_event(self, summary: ProjectSummary) -> bool:
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:

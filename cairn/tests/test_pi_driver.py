@@ -97,7 +97,7 @@ def test_pi_driver_surfaces_agent_error_instead_of_returning_jsonl():
         {"type": "session", "id": "session-1"},
         _agent_end("", stop_reason="error", error_message="No API provider registered for api: openai"),
     )
-    with pytest.raises(RuntimeError, match="No API provider registered"):
+    with pytest.raises(RuntimeError, match="Pi assistant reported a provider error"):
         PiDriver().extract_response_text(stdout, "")
 
 

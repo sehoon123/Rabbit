@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import os
 import shlex
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from pydantic import ValidationError
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.local_process import LocalProcess
+from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.runtime import startup_healthcheck
 from cairn.dispatcher.scheduler import loop as loop_module
 from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError
@@ -19,6 +22,7 @@ from cairn.dispatcher.tasks import common, execute
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.workers.adapters.codex import CodexDriver
 from cairn.dispatcher.workers.adapters.pi import PiDriver
+from cairn.dispatcher.workers.base import WorkerProcessState
 from cairn.dispatcher.workers.registry import get_driver
 
 from conftest import FakeClient, make_config, make_execute_identity, make_step, make_project
@@ -43,6 +47,37 @@ def test_local_process_captures_stdout_and_exit_code() -> None:
     assert result.stdout.strip() == "hello"
     assert result.returncode == 3
     assert not result.timed_out
+
+
+def test_cancelled_local_worker_result_is_recorded_in_diagnostic_trace(tmp_path: Path) -> None:
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path)))
+    workdir = backend.ensure_running("p1")
+    cancellation = TaskCancellation()
+    recorded = []
+
+    class _Recorder:
+        def record(self, phase, result):
+            recorded.append((phase, result))
+
+    timer = threading.Timer(0.2, lambda: cancellation.cancel("project_stopped"))
+    timer.start()
+    try:
+        result = common.run_worker_process(
+            backend,
+            workdir,
+            _bare_worker("mock"),
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            phase="execute",
+            timeout_seconds=60,
+            cancellation=cancellation,
+            trace_recorder=_Recorder(),
+        )
+    finally:
+        timer.cancel()
+
+    assert result.cancelled is True
+    assert result.cancel_reason == "project_stopped"
+    assert recorded == [("execute", result)]
 
 
 def test_local_process_inherits_cwd(tmp_path: Path) -> None:
@@ -153,6 +188,8 @@ def test_local_backend_exposes_expanded_and_default_effective_workspace_root(
 
 def test_local_backend_merges_host_env_with_worker_env(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("CAIRN_HOST_VAR", "host")
+    monkeypatch.setenv("CAIRN_INTERNAL_TOKEN", "server-secret")
+    monkeypatch.setenv("CAIRN_DISPATCHER_INTERNAL_TOKEN", "dispatcher-secret")
     backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path)))
     handle = backend.ensure_running("proj_001")
 
@@ -162,6 +199,8 @@ def test_local_backend_merges_host_env_with_worker_env(tmp_path: Path, monkeypat
         ["sh", "-c", 'printf "%s-%s" "$CAIRN_HOST_VAR" "$CAIRN_WORKER_VAR"'],
         timeout_seconds=10,
     )
+    assert "CAIRN_INTERNAL_TOKEN" not in process.env
+    assert "CAIRN_DISPATCHER_INTERNAL_TOKEN" not in process.env
     process.start()
     result = process.communicate(timeout=20)
 
@@ -434,6 +473,57 @@ def test_codex_local_driver_omits_provider_injection() -> None:
     assert not any("model_providers" in part for part in conclude)
 
 
+def test_pi_command_json_is_normalized_into_recovery_identity() -> None:
+    base = {
+        "name": "pi-local",
+        "type": "pi",
+        "task_types": ["decide", "execute"],
+        "max_running": 1,
+        "priority": 0,
+        "env": {
+            "PI_MODEL": "model",
+            "PI_BASE_URL": "https://provider.invalid",
+            "PI_API_KEY": "key",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    }
+    first = WorkerConfig.model_validate({
+        **base,
+        "env": {**base["env"], "PI_CLI_COMMAND_JSON": '["C:/node.exe", "C:/pi.js"]'},
+    })
+    equivalent = WorkerConfig.model_validate({
+        **base,
+        "env": {
+            **base["env"],
+            "PI_CLI": "ignored.exe",
+            "PI_CLI_COMMAND_JSON": '[ "C:/node.exe" , "C:/pi.js" ]',
+        },
+    })
+    changed = WorkerConfig.model_validate({
+        **base,
+        "env": {**base["env"], "PI_CLI_COMMAND_JSON": '["D:/node.exe", "C:/pi.js"]'},
+    })
+
+    assert worker_identity(first) == worker_identity(equivalent)
+    assert worker_identity(first) != worker_identity(changed)
+
+    with pytest.raises(ValidationError, match="does not support PI_CLI_COMMAND_JSON"):
+        WorkerConfig.model_validate({
+            "name": "pi-sdk",
+            "type": "pi",
+            "task_types": ["execute"],
+            "max_running": 1,
+            "priority": 0,
+            "pi_execute_backend": "sdk",
+            "env": {
+                "PI_PROVIDER": "openai",
+                "PI_MODEL": "model",
+                "PI_API_KEY": "key",
+                "PI_CLI_COMMAND_JSON": '["C:/node.exe", "C:/pi.js"]',
+            },
+        })
+
+
 def test_pi_local_driver_omits_models_json_and_provider() -> None:
     worker = _bare_worker("pi")
     argv = PiDriver(local=True).build_execute(worker, "PROMPT", None).argv
@@ -442,6 +532,29 @@ def test_pi_local_driver_omits_models_json_and_provider() -> None:
     assert "--provider" not in argv
     assert "--model" not in argv
     assert argv[-2:] == ["-p", "PROMPT"]
+
+
+def test_local_pi_prompt_is_staged_outside_windows_command_line(tmp_path: Path) -> None:
+    private_root = tmp_path / "protected-private"
+    backend = LocalBackend(LocalConfig(
+        workspace_root=str(tmp_path / "workspaces"),
+        private_root=str(private_root),
+    ))
+    worker = _bare_worker("pi")
+    prompt = "한글 Windows prompt & value\n" * 4_000
+
+    with common.stage_worker_prompt(backend, worker, prompt) as prompt_reference:
+        prompt_path = Path(prompt_reference[1:])
+        argv = PiDriver(local=True).build_execute(worker, prompt_reference, None).argv
+        assert prompt_reference.startswith("@")
+        assert prompt_path.is_relative_to(private_root)
+        assert prompt_path.read_text(encoding="utf-8") == prompt
+        assert prompt not in argv
+        assert argv[-2:] == ["-p", prompt_reference]
+        assert len(" ".join(argv)) < 4_096
+
+    assert not prompt_path.exists()
+    assert not prompt_path.parent.exists()
 
 
 def test_pi_local_driver_honors_explicit_cli_and_writes_provider_config(tmp_path, monkeypatch) -> None:
@@ -469,21 +582,246 @@ def test_pi_local_driver_honors_explicit_cli_and_writes_provider_config(tmp_path
     assert driver.local_binary(worker) == "/real/pi"
     assert "/real/pi" in argv
     assert "top-secret" not in " ".join(argv)
-    assert "top-secret" in (tmp_path / "agent" / "models.json").read_text()
+    assert not (tmp_path / "agent" / "models.json").exists()
+    process_state = driver.prepare_process_state(worker)
+    attempt_dir = Path(process_state.env["PI_CODING_AGENT_DIR"])
+    assert attempt_dir.parent == tmp_path / "agent" / "attempts"
+    assert "top-secret" in (attempt_dir / "models.json").read_text()
     assert argv[argv.index("--tools") + 1] == "read"
-    assert (tmp_path / "agent" / "models.json").stat().st_mode & 0o777 == 0o600
-    assert (tmp_path / "agent").stat().st_mode & 0o777 == 0o700
+    assert (attempt_dir / "models.json").stat().st_mode & 0o777 == 0o600
+    assert attempt_dir.stat().st_mode & 0o777 == 0o700
 
     execute_argv = driver.build_execute(worker, "PROMPT", None).argv
     assert execute_argv[execute_argv.index("--tools") + 1] == "read,write,edit,bash,grep,find,ls"
+
+
+def test_custom_pi_credentials_are_removed_when_admission_fails_before_spawn(
+    tmp_path: Path,
+) -> None:
+    agent_dir = tmp_path / "private-agent"
+    worker = WorkerConfig.model_validate({
+        "name": "pi-custom",
+        "type": "pi",
+        "task_types": ["decide"],
+        "max_running": 1,
+        "priority": 0,
+        "env": {
+            "PI_CODING_AGENT_DIR": str(agent_dir),
+            "PI_MODEL": "model",
+            "PI_BASE_URL": "http://api",
+            "PI_API_KEY": "top-secret",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    })
+    driver = PiDriver(local=True)
+    argv = driver.build_decide(worker, "PROMPT", None).argv
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path / "workspaces")))
+    workdir = backend.ensure_running("p1")
+    assert not (agent_dir / "models.json").exists()
+
+    with pytest.raises(common.WorkerProcessAdmissionError):
+        common.run_worker_process(
+            backend,
+            workdir,
+            worker,
+            argv,
+            phase="decide",
+            timeout_seconds=30,
+            pre_start_admission=lambda: False,
+            driver=driver,
+        )
+
+    assert list(agent_dir.rglob("models.json")) == []
+
+
+def test_custom_pi_uses_new_attempt_path_after_unconfirmed_cleanup(
+    tmp_path: Path,
+) -> None:
+    agent_dir = tmp_path / "private-agent"
+    worker = WorkerConfig.model_validate({
+        "name": "pi-custom",
+        "type": "pi",
+        "task_types": ["execute"],
+        "max_running": 1,
+        "priority": 0,
+        "env": {
+            "PI_CODING_AGENT_DIR": str(agent_dir),
+            "PI_MODEL": "model",
+            "PI_BASE_URL": "http://api",
+            "PI_API_KEY": "top-secret",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    })
+    driver = PiDriver(local=True)
+
+    first_state = driver.prepare_process_state(worker)
+    first_dir = Path(first_state.env["PI_CODING_AGENT_DIR"])
+    first_bytes = (first_dir / "models.json").read_bytes()
+    # No cleanup call: the prior process tree was not confirmed empty.
+    second_state = driver.prepare_process_state(worker)
+    second_dir = Path(second_state.env["PI_CODING_AGENT_DIR"])
+
+    assert second_dir != first_dir
+    assert (first_dir / "models.json").read_bytes() == first_bytes
+    assert (second_dir / "models.json").read_bytes() == first_bytes
+    second_state.cleanup()
+    assert (first_dir / "models.json").read_bytes() == first_bytes
+    assert not second_dir.exists()
+
+
+def test_failed_later_pi_setup_cannot_delete_retained_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent_dir = tmp_path / "private-agent"
+    worker = WorkerConfig.model_validate({
+        "name": "pi-custom",
+        "type": "pi",
+        "task_types": ["execute"],
+        "max_running": 1,
+        "priority": 0,
+        "env": {
+            "PI_CODING_AGENT_DIR": str(agent_dir),
+            "PI_MODEL": "model",
+            "PI_BASE_URL": "http://api",
+            "PI_API_KEY": "top-secret",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    })
+    driver = PiDriver(local=True)
+    retained_state = driver.prepare_process_state(worker)
+    retained_dir = Path(retained_state.env["PI_CODING_AGENT_DIR"])
+    retained_bytes = (retained_dir / "models.json").read_bytes()
+
+    monkeypatch.setattr(
+        driver,
+        "_write_custom_provider_config",
+        lambda *_args: (_ for _ in ()).throw(OSError("setup failed")),
+    )
+    with pytest.raises(OSError, match="setup failed"):
+        driver.prepare_process_state(worker)
+
+    assert (retained_dir / "models.json").read_bytes() == retained_bytes
+    assert [path for path in (agent_dir / "attempts").iterdir()] == [retained_dir]
+
+
+def test_pi_attempt_cleanup_keeps_shared_parent_stable(tmp_path: Path) -> None:
+    agent_dir = tmp_path / "private-agent"
+    worker = WorkerConfig.model_validate({
+        "name": "pi-custom",
+        "type": "pi",
+        "task_types": ["execute"],
+        "max_running": 1,
+        "priority": 0,
+        "env": {
+            "PI_CODING_AGENT_DIR": str(agent_dir),
+            "PI_MODEL": "model",
+            "PI_BASE_URL": "http://api",
+            "PI_API_KEY": "top-secret",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    })
+    state = PiDriver(local=True).prepare_process_state(worker)
+    attempts_root = agent_dir / "attempts"
+
+    state.cleanup()
+
+    assert attempts_root.is_dir()
+    assert list(attempts_root.iterdir()) == []
+
+
+def test_pi_attempt_acl_failure_rolls_back_exclusive_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cairn.dispatcher.workers.adapters import pi as pi_module
+
+    agent_dir = tmp_path / "private-agent"
+    attempts_root = agent_dir / "attempts"
+    attempts_root.mkdir(parents=True)
+    worker = WorkerConfig.model_validate({
+        "name": "pi-custom",
+        "type": "pi",
+        "task_types": ["execute"],
+        "max_running": 1,
+        "priority": 0,
+        "env": {
+            "PI_CODING_AGENT_DIR": str(agent_dir),
+            "PI_MODEL": "model",
+            "PI_BASE_URL": "http://api",
+            "PI_API_KEY": "top-secret",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    })
+    original = pi_module.restrict_private_directory
+
+    def fail_attempt_child(path):
+        candidate = Path(path)
+        if candidate.parent == attempts_root:
+            raise OSError("ACL setup failed")
+        return original(path)
+
+    monkeypatch.setattr(pi_module, "restrict_private_directory", fail_attempt_child)
+    with pytest.raises(OSError, match="ACL setup failed"):
+        PiDriver(local=True).prepare_process_state(worker)
+
+    assert list(attempts_root.iterdir()) == []
+
+
+def test_transient_credentials_survive_unconfirmed_post_start_failure(tmp_path: Path) -> None:
+    credential_path = tmp_path / "models.json"
+    credential_path.write_text("secret", encoding="utf-8")
+
+    class Process:
+        @staticmethod
+        def start(_admission):
+            raise RuntimeError("reader setup failed after target release")
+
+        @staticmethod
+        def transient_state_cleanup_safe():
+            return False
+
+        @staticmethod
+        def kill():
+            pass
+
+        @staticmethod
+        def cancel(_reason):
+            pass
+
+    class Backend:
+        @staticmethod
+        def build_exec_process(*_args, **_kwargs):
+            return Process()
+
+    class Driver:
+        @staticmethod
+        def prepare_process_state(_worker):
+            return WorkerProcessState(
+                env={},
+                cleanup_callback=lambda: credential_path.unlink(),
+            )
+
+    with pytest.raises(RuntimeError, match="reader setup failed"):
+        common.run_worker_process(
+            Backend(),
+            "workdir",
+            _bare_worker("pi"),
+            ["pi"],
+            phase="execute",
+            timeout_seconds=30,
+            driver=Driver(),
+        )
+
+    assert credential_path.read_text(encoding="utf-8") == "secret"
 
 
 def test_get_driver_selects_local_or_container_variant() -> None:
     assert get_driver("codex", "local").local is True
     assert get_driver("codex").local is False
     assert get_driver("pi", "local").local is True
-    # claudecode and mock are shared instances across both modes
-    assert get_driver("claudecode", "local") is get_driver("claudecode")
+    assert get_driver("claudecode", "local").local is True
+    assert get_driver("claudecode").local is False
     assert get_driver("mock", "local") is get_driver("mock")
 
 
@@ -557,9 +895,11 @@ def test_explore_runs_real_local_cli_end_to_end(tmp_path: Path, monkeypatch) -> 
 
     assert outcome == "success"
     assert client.concluded == [("proj_001", "s001", "test-worker", "local fake fact")]
-    # graph snapshot was materialised on the host under the patched root
+    # Local snapshots use the protected backend root and are attempt-scoped.
     snapshot_root = tmp_path / "prompts"
-    assert any(p.name == "graph.yaml" for p in snapshot_root.rglob("*"))
+    assert not snapshot_root.exists()
+    assert backend.private_root == tmp_path / "work" / ".cairn-private"
+    assert list(backend.private_root.iterdir()) == []
 
 
 def test_explore_local_cli_rejection_releases_intent(tmp_path: Path, monkeypatch) -> None:

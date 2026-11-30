@@ -14,6 +14,15 @@ from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
+from cairn.dispatcher.runtime.execution_trace import (
+    TraceRecorder,
+    flush_trace_best_effort,
+    pending_trace_spool_metadata,
+    prepare_trace_spool_best_effort,
+    trace_spool_is_unavailable,
+    trace_spool_restored_sealed,
+    TraceSpool,
+)
 from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError, run_pi_sdk_execute
@@ -34,6 +43,7 @@ from cairn.dispatcher.tasks.common import (
     lease_failure_outcome,
     project_allows_conclude_fallback,
     run_worker_process,
+    stage_worker_prompt,
     task_healthcheck_enabled,
     write_conclude_result,
     write_graph_snapshot_reference,
@@ -44,10 +54,239 @@ from cairn.server.models import Step, ProjectDetail
 LOG = logging.getLogger(__name__)
 
 
+MAX_TRACE_SWEEP_ATTEMPTS_PER_KIND = 2
+_TRACE_KINDS = ("execute", "decide")
+
+
+def run_diagnostic_trace_sweep(
+    client,
+    execute_recovery_store,
+    decision_recovery_store,
+    workers,
+    active_execution_ids: frozenset[str],
+    cursors: dict[str, str | None] | None = None,
+) -> tuple[str, dict[str, str | None]]:
+    """Drain bounded sealed traces without reading authority journals."""
+    return _run_trace_kinds(
+        client,
+        {
+            "execute": execute_recovery_store,
+            "decide": decision_recovery_store,
+        },
+        workers,
+        active_execution_ids,
+        _TRACE_KINDS,
+        {kind: (cursors or {}).get(kind) for kind in _TRACE_KINDS},
+    )
+
+
+def run_execute_trace_sweep(
+    client,
+    recovery_store,
+    workers,
+    active_execution_ids: frozenset[str],
+    cursor: str | None = None,
+) -> tuple[str, str | None]:
+    """Compatibility wrapper for the Execute-only focused tests."""
+    outcome, cursors = _run_trace_kinds(
+        client,
+        {"execute": recovery_store},
+        workers,
+        active_execution_ids,
+        ("execute",),
+        {"execute": cursor},
+    )
+    return outcome, cursors["execute"]
+
+
+def _run_trace_kinds(
+    client,
+    recovery_stores,
+    workers,
+    active_execution_ids: frozenset[str],
+    execution_kinds: tuple[str, ...],
+    cursors: dict[str, str | None],
+) -> tuple[str, dict[str, str | None]]:
+    cli_workers = [
+        worker
+        for worker in workers
+        if worker.type == "pi" and worker.pi_execute_backend == "cli"
+    ]
+    outcomes: list[str] = []
+    for execution_kind in execution_kinds:
+        recovery_store = recovery_stores[execution_kind]
+        candidates = pending_trace_spool_metadata(
+            recovery_store.root / "execution-traces",
+            execution_kind=execution_kind,
+            cursor=cursors.get(execution_kind),
+        )
+        for record in candidates[:MAX_TRACE_SWEEP_ATTEMPTS_PER_KIND]:
+            cursors[execution_kind] = record["spool_cursor"]
+            if record.get("read_unavailable") or record.get("quarantine_failed"):
+                outcomes.append("retry")
+                continue
+            if record["execution_id"] in active_execution_ids:
+                continue
+            # Unsealed bytes remain available only for a later authority merge.
+            if not record["sweep_ready"]:
+                continue
+            if record["project_id"] is None:
+                _discard_trace_generation(recovery_store, record)
+                outcomes.append("discarded")
+                continue
+            worker = next(
+                (item for item in cli_workers if item.name == record["worker_name"]),
+                None,
+            )
+            if worker is None:
+                _discard_trace_generation(recovery_store, record)
+                outcomes.append("discarded")
+                continue
+            outcomes.append(run_trace_recovery(
+                client, recovery_store, record, worker,
+            ))
+    for candidate in ("success", "retry", "discarded"):
+        if candidate in outcomes:
+            return candidate, cursors
+    return "idle", cursors
+
+
+def _discard_trace_generation(recovery_store, record) -> None:
+    try:
+        TraceSpool(recovery_store.root / "execution-traces").delete_generation(
+            execution_id=record["execution_id"],
+            execution_kind=record["execution_kind"],
+            generation=record["record_generation"],
+        )
+    except (OSError, ValueError):
+        LOG.exception(
+            "execution trace spool cleanup failed execution=%s",
+            record["execution_id"],
+        )
+
+
+def _trace_upload_outcome(result) -> str:
+    if result.ok:
+        return "success"
+    if getattr(result, "uncertain", False) or result.status_code in {0, 408, 429}:
+        return "retry"
+    if result.status_code >= 500:
+        return "retry"
+    detail = (
+        result.data.get("detail")
+        if isinstance(getattr(result, "data", None), dict)
+        else None
+    )
+    if result.status_code == 409 and detail == "Execution must be terminal before trace upload":
+        return "retry"
+    if result.status_code in {400, 403, 404, 409, 413, 422}:
+        return "discarded"
+    return "retry"
+
+
+def run_trace_recovery(client, recovery_store, record, worker) -> str:
+    """Upload one sealed diagnostic generation without resuming authority."""
+    execution_kind = record["execution_kind"]
+    recorder = TraceRecorder(worker)
+    spool = prepare_trace_spool_best_effort(
+        recorder,
+        root=recovery_store.root / "execution-traces",
+        execution_id=record["execution_id"],
+        execution_kind=execution_kind,
+        generation=record["record_generation"],
+    )
+    if trace_spool_is_unavailable(spool):
+        return "retry"
+    if spool is None or not recorder.has_phases:
+        return "discarded"
+    result = client.put_execution_trace(
+        record["project_id"],
+        record["execution_id"],
+        recorder.to_bytes(
+            execution_id=record["execution_id"], execution_kind=execution_kind,
+        ),
+    )
+    outcome = _trace_upload_outcome(result)
+    if outcome == "retry":
+        return outcome
+    _discard_trace_generation(recovery_store, record)
+    return outcome
+
+
+def run_execute_trace_recovery(client, recovery_store, record, worker) -> str:
+    """Compatibility wrapper for existing Execute recovery callers."""
+    return run_trace_recovery(
+        client,
+        recovery_store,
+        {**record, "execution_kind": record.get("execution_kind", "execute")},
+        worker,
+    )
+
+
 def run_execute_task(config, client, container_manager, project, export_yaml, step,
                      worker, identity: ExecuteIdentity, release_key: str, commit_key: str,
                      cancellation, *, recovery_store=None, tool_recovery_store=None,
                      tool_recovery_path=None) -> str:
+    trace_recorder = TraceRecorder(worker)
+    trace_spool = (
+        prepare_trace_spool_best_effort(
+            trace_recorder,
+            root=recovery_store.root / "execution-traces",
+            execution_id=identity.execution_id,
+            execution_kind="execute",
+        )
+        if recovery_store is not None
+        else None
+    )
+    initial_phase_count = trace_recorder.phase_count
+    restored_sealed = trace_spool_restored_sealed(
+        trace_spool,
+        execution_id=identity.execution_id,
+        execution_kind="execute",
+    )
+    outcome: str | None = None
+    try:
+        outcome = _run_execute_task(
+            config,
+            client,
+            container_manager,
+            project,
+            export_yaml,
+            step,
+            worker,
+            identity,
+            release_key,
+            commit_key,
+            cancellation,
+            recovery_store=recovery_store,
+            tool_recovery_store=tool_recovery_store,
+            tool_recovery_path=tool_recovery_path,
+            trace_recorder=trace_recorder,
+        )
+        return outcome
+    finally:
+        flush_trace_best_effort(
+            client,
+            project_id=project.project.id,
+            execution_id=identity.execution_id,
+            execution_kind="execute",
+            recorder=trace_recorder,
+            spool=trace_spool,
+            upload=(
+                outcome is not None
+                and outcome != "summary_pending"
+                and (
+                    trace_recorder.phase_count > initial_phase_count
+                    or restored_sealed
+                )
+            ),
+        )
+
+
+def _run_execute_task(config, client, container_manager, project, export_yaml, step,
+                      worker, identity: ExecuteIdentity, release_key: str, commit_key: str,
+                      cancellation, *, recovery_store=None, tool_recovery_store=None,
+                      tool_recovery_path=None, trace_recorder: TraceRecorder) -> str:
     pid = project.project.id
     runtime_observation: dict[str, dict[str, object | None]] = {}
     if recovery_store is None:
@@ -58,6 +297,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
             tool_recovery_store=tool_recovery_store,
             tool_recovery_path=tool_recovery_path,
             runtime_observation=runtime_observation,
+            trace_recorder=trace_recorder,
         )
         report_runtime_terminal_best_effort(
             client,
@@ -148,6 +388,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
             tool_recovery_store=tool_recovery_store,
             tool_recovery_path=tool_recovery_path,
             runtime_observation=runtime_observation,
+            trace_recorder=trace_recorder,
         )
     except Exception:
         LOG.exception("步骤检查点任务失败 项目=%s 步骤=%s", pid, step.id)
@@ -417,6 +658,7 @@ def _run_execute_task_once(
     cancellation: TaskCancellation,
     *, recovery=None, checkpoint=None, tool_recovery_store=None,
     tool_recovery_path=None, runtime_observation=None,
+    trace_recorder: TraceRecorder,
 ) -> str:
     if worker.type == "pi" and worker.pi_execute_backend == "sdk":
         return _run_pi_sdk_task(
@@ -459,7 +701,8 @@ def _run_execute_task_once(
                 worker, identity, release_key, commit_key, driver, project.project.id, step,
                 export_yaml, recovery["session"],
                 lease, cancellation, config.tasks.execute.conclude_timeout,
-                task_started=task_started, checkpoint=checkpoint, recovery=recovery)
+                task_started=task_started, checkpoint=checkpoint, recovery=recovery,
+                trace_recorder=trace_recorder)
 
         if task_healthcheck_enabled(config):
             LOG.info(
@@ -482,40 +725,50 @@ def _run_execute_task_once(
         reserve = min(config.tasks.execute.conclude_reserve_seconds, execute_timeout // 2)
         phase_timeout = execute_timeout - reserve if worker.type == "pi" else execute_timeout
 
-        prompt = render_prompt(
-            load_prompt(config.runtime.prompt_group, "execute.md"),
-            {
-                "graph_yaml": write_graph_snapshot_reference(
-                    container_manager, container_name, export_yaml.strip(), phase="execute",
-                ),
-                "step_id": step.id,
-                "step_description": step.description,
-            },
-        )
+        with write_graph_snapshot_reference(
+            container_manager,
+            container_name,
+            export_yaml.strip(),
+            phase="execute",
+        ) as graph_reference:
+            prompt = render_prompt(
+                load_prompt(config.runtime.prompt_group, "execute.md"),
+                {
+                    "graph_yaml": graph_reference,
+                    "step_id": step.id,
+                    "step_description": step.description,
+                },
+            )
 
-        if worker.type != "mock":
-            prompt = operator_context(project) + prompt
-            prompt += (f"\nExecution time budget: {phase_timeout} seconds before mandatory summary. "
-                       "Return the required JSON as soon as this bounded Step has a confirmed result. "
-                       "Use finite tool timeouts within the remaining budget. Do not start another "
-                       "investigation after this Step is answered; leave follow-up work to Decide.\n")
-        if config.runtime.execution == "local" and worker.type != "mock":
-            prompt += ('Local runtime: use "$CAIRN_PYTHON" for Python commands. '
-                       'Check optional executables before using them; do not assume convert/magick '
-                       'is installed. Pillow is the declared Python image-processing dependency.\n')
-        if config.runtime.execution == "local" and worker.type != "mock":
-            environment = LocalBackend.environment_summary()
-            modules = {**environment["modules"], **environment["optional_modules"]}
-            prompt += "Detected Python module availability: " + ", ".join(
-                f"{name}={'available' if present else 'absent'}" for name, present in modules.items()) + ".\n"
-        session = driver.prepare_session()
-        execute = driver.build_execute(worker, prompt, session)
-        session = execute.session
-        execute_started = time.perf_counter()
-        first = _run_process(
-            container_manager, container_name, worker, execute.argv,
-            phase="execute", timeout=phase_timeout, lease=lease, cancellation=cancellation,
-        )
+            if worker.type != "mock":
+                prompt = operator_context(project) + prompt
+                prompt += (f"\nExecution time budget: {phase_timeout} seconds before mandatory summary. "
+                           "Return the required JSON as soon as this bounded Step has a confirmed result. "
+                           "Use finite tool timeouts within the remaining budget. Do not start another "
+                           "investigation after this Step is answered; leave follow-up work to Decide.\n")
+            if config.runtime.execution == "local" and worker.type != "mock":
+                prompt += ('Local runtime: CAIRN_PYTHON contains the exact Python executable path. '
+                           'Invoke that path using the current host shell syntax; do not assume a '
+                           'python alias or a POSIX shell. Check optional executables before using '
+                           'them; do not assume convert/magick is installed. Pillow is the declared '
+                           'Python image-processing dependency.\n')
+            if config.runtime.execution == "local" and worker.type != "mock":
+                environment = LocalBackend.environment_summary()
+                modules = {**environment["modules"], **environment["optional_modules"]}
+                prompt += "Detected Python module availability: " + ", ".join(
+                    f"{name}={'available' if present else 'absent'}"
+                    for name, present in modules.items()
+                ) + ".\n"
+            session = driver.prepare_session()
+            with stage_worker_prompt(container_manager, worker, prompt) as process_prompt:
+                execute = driver.build_execute(worker, process_prompt, session)
+                session = execute.session
+                execute_started = time.perf_counter()
+                first = _run_process(
+                    container_manager, container_name, worker, execute.argv,
+                    phase="execute", timeout=phase_timeout, lease=lease, cancellation=cancellation,
+                    driver=driver, trace_recorder=trace_recorder,
+                )
         execute_ms = int((time.perf_counter() - execute_started) * 1000)
         session = driver.extract_session(session, first.stdout, first.stderr)
         if checkpoint:
@@ -549,6 +802,7 @@ def _run_execute_task_once(
                     session, lease, cancellation,
                     conclude_timeout, task_started=task_started, checkpoint=checkpoint, recovery=recovery,
                     interruption_reason=reason,
+                    trace_recorder=trace_recorder,
                 )
             if kind == "rejected":
                 best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
@@ -575,6 +829,7 @@ def _run_execute_task_once(
                 session, lease, cancellation,
                 conclude_timeout, task_started=task_started, checkpoint=checkpoint, recovery=recovery,
                 interruption_reason="execution_timeout",
+                trace_recorder=trace_recorder,
             )
         LOG.warning("执行命令失败 项目=%s 步骤=%s 返回码=%s", project.project.id, step.id, first.returncode)
         if checkpoint:
@@ -596,6 +851,7 @@ def _try_conclude_fallback(
     identity: ExecuteIdentity, release_key: str, commit_key: str, driver,
     project_id, step, export_yaml, session, lease, cancellation, conclude_timeout,
     *, task_started=None, checkpoint=None, recovery=None, interruption_reason=None,
+    trace_recorder=None,
 ) -> str:
     reason = interruption_reason or (recovery or {}).get("interruption_reason", "unknown_interruption")
     if checkpoint:
@@ -623,34 +879,40 @@ def _try_conclude_fallback(
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "cancelled"
     export_yaml = serialize_graph(latest_project)
-    prompt = render_prompt(
-        load_prompt(config.runtime.prompt_group, "execute_conclude.md"),
-        {
-            "graph_yaml": write_graph_snapshot_reference(
-                container_manager, container_name, export_yaml.strip(), phase="execute_conclude",
-            ),
-            "step_id": step.id,
-            "step_description": step.description,
-        },
-    )
-    if worker.type != "mock":
-        prompt = operator_context(latest_project) + prompt
-    prompt += (f"\nDispatcher interruption reason: {reason}. "
-               "Only execution_timeout means the execution deadline was reached. output_limit "
-               "means the provider response exhausted its output allowance; invalid_response "
-               "means the final answer failed parsing or schema validation. operator_update "
-               "means newer operator guidance interrupted the old task. Do not relabel these "
-               "as timeouts or invent a network failure. If no new result was verified, state "
-               "that explicitly and distinguish the execution limitation from domain facts.\n")
-    if checkpoint:
-        checkpoint(status="summary_pending", session=session,
-                   summary_attempts=recovery.get("summary_attempts", 0) + 1)
-    conclude_argv = driver.build_conclude(worker, prompt, session)
-    LOG.info("starting conclude fallback project=%s step=%s reason=%s", project_id, step.id, reason)
-    result = _run_process(
-        container_manager, container_name, worker, conclude_argv,
-        phase="execute_conclude", timeout=conclude_timeout, lease=lease, cancellation=cancellation,
-    )
+    with write_graph_snapshot_reference(
+        container_manager,
+        container_name,
+        export_yaml.strip(),
+        phase="execute_conclude",
+    ) as graph_reference:
+        prompt = render_prompt(
+            load_prompt(config.runtime.prompt_group, "execute_conclude.md"),
+            {
+                "graph_yaml": graph_reference,
+                "step_id": step.id,
+                "step_description": step.description,
+            },
+        )
+        if worker.type != "mock":
+            prompt = operator_context(latest_project) + prompt
+        prompt += (f"\nDispatcher interruption reason: {reason}. "
+                   "Only execution_timeout means the execution deadline was reached. output_limit "
+                   "means the provider response exhausted its output allowance; invalid_response "
+                   "means the final answer failed parsing or schema validation. operator_update "
+                   "means newer operator guidance interrupted the old task. Do not relabel these "
+                   "as timeouts or invent a network failure. If no new result was verified, state "
+                   "that explicitly and distinguish the execution limitation from domain facts.\n")
+        if checkpoint:
+            checkpoint(status="summary_pending", session=session,
+                       summary_attempts=recovery.get("summary_attempts", 0) + 1)
+        LOG.info("starting conclude fallback project=%s step=%s reason=%s", project_id, step.id, reason)
+        with stage_worker_prompt(container_manager, worker, prompt) as process_prompt:
+            conclude_argv = driver.build_conclude(worker, process_prompt, session)
+            result = _run_process(
+                container_manager, container_name, worker, conclude_argv,
+                phase="execute_conclude", timeout=conclude_timeout, lease=lease, cancellation=cancellation,
+                driver=driver, trace_recorder=trace_recorder,
+            )
     format_retries = config.tasks.execute.format_retries if worker.type == "pi" else 0
     for attempt in range(format_retries + 1):
         cancelled = cancel_reason(result, cancellation)
@@ -704,12 +966,14 @@ def _try_conclude_fallback(
             "brackets and escape string quotes. No prose or Markdown fences. "
             + serialization_diagnostic(model_output)
         )
-        result = _run_process(
-            container_manager, container_name, worker,
-            driver.build_conclude(worker, repair, session),
-            phase="execute_conclude_format", timeout=remaining,
-            lease=lease, cancellation=cancellation,
-        )
+        with stage_worker_prompt(container_manager, worker, repair) as process_prompt:
+            result = _run_process(
+                container_manager, container_name, worker,
+                driver.build_conclude(worker, process_prompt, session),
+                phase="execute_conclude_format", timeout=remaining,
+                lease=lease, cancellation=cancellation,
+                driver=driver, trace_recorder=trace_recorder,
+            )
     if kind == "rejected":
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "rejected"
@@ -724,8 +988,12 @@ def _try_conclude_fallback(
     )
 
 
-def _run_process(container_manager, container_name, worker, argv, *, phase, timeout, lease, cancellation):
+def _run_process(
+    container_manager, container_name, worker, argv, *, phase, timeout, lease,
+    cancellation, driver=None, trace_recorder=None,
+):
     return run_worker_process(
         container_manager, container_name, worker, argv,
         phase=phase, timeout_seconds=timeout, lease=lease, cancellation=cancellation,
+        driver=driver, trace_recorder=trace_recorder,
     )

@@ -1,14 +1,28 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import tempfile
 from pathlib import Path
+import uuid
 from typing import Any
 
-from cairn.dispatcher.config import WorkerConfig
-from cairn.dispatcher.workers.base import DriverResult, WorkerDriver
+from cairn.dispatcher.config import WorkerConfig, parse_pi_cli_command_json
+from cairn.dispatcher.runtime.fs import (
+    restrict_private_directory,
+    restrict_private_file_descriptor,
+)
+from cairn.dispatcher.workers.base import (
+    DriverResult,
+    WorkerDriver,
+    WorkerProcessState,
+)
 from cairn.dispatcher.workers.health import HealthResult, http_ping, proxies_from_env
+
+
+LOG = logging.getLogger(__name__)
 
 
 class PiDriver(WorkerDriver):
@@ -17,12 +31,73 @@ class PiDriver(WorkerDriver):
     def __init__(self, local: bool = False):
         self.local = local
 
-    def local_binary(self, worker: WorkerConfig | None = None) -> str | None:
+    def local_command(self, worker: WorkerConfig | None = None) -> list[str]:
         if worker is not None:
-            configured = worker.env.get("PI_CLI")
+            configured = worker.env.get("PI_CLI_COMMAND_JSON", "").strip()
             if configured:
-                return configured
-        return "pi"
+                return list(parse_pi_cli_command_json(configured))
+            binary = worker.env.get("PI_CLI", "").strip()
+            if binary:
+                return [binary]
+        return ["pi"]
+
+    def local_binary(self, worker: WorkerConfig | None = None) -> str | None:
+        return self.local_command(worker)[0]
+
+    def prepare_process_state(self, worker: WorkerConfig) -> WorkerProcessState:
+        if not self.local or not self._has_custom_provider(worker):
+            return WorkerProcessState(env={})
+        attempts_root = Path(self._agent_dir(worker)) / "attempts"
+        self._ensure_private_directory(str(attempts_root))
+        attempt_dir = self._create_attempt_directory(attempts_root)
+        try:
+            self._write_custom_provider_config(worker, attempt_dir)
+        except Exception:
+            self._cleanup_attempt_directory(attempt_dir)
+            raise
+        return WorkerProcessState(
+            env={"PI_CODING_AGENT_DIR": str(attempt_dir)},
+            cleanup_callback=lambda: self._cleanup_attempt_directory(attempt_dir),
+        )
+
+    @staticmethod
+    def _create_attempt_directory(attempts_root: Path) -> Path:
+        for _attempt in range(8):
+            attempt_dir = attempts_root / uuid.uuid4().hex
+            try:
+                attempt_dir.mkdir(mode=0o700)
+            except FileExistsError:
+                continue
+            try:
+                restrict_private_directory(attempt_dir)
+            except Exception:
+                try:
+                    attempt_dir.rmdir()
+                except OSError:
+                    LOG.warning(
+                        "failed to roll back Pi attempt directory path=%s",
+                        attempt_dir,
+                    )
+                raise
+            return attempt_dir
+        raise OSError("failed to allocate an exclusive Pi attempt directory")
+
+    @staticmethod
+    def _cleanup_attempt_directory(attempt_dir: Path) -> None:
+        try:
+            (attempt_dir / "models.json").unlink(missing_ok=True)
+        except OSError:
+            LOG.warning(
+                "failed to remove transient Pi provider configuration path=%s",
+                attempt_dir,
+            )
+            return
+        try:
+            # Keep the shared parent stable while another attempt is allocating.
+            attempt_dir.rmdir()
+        except OSError:
+            # Pi may leave non-credential state. Never recurse through an attempt.
+            LOG.info("Pi attempt directory retained without models.json path=%s", attempt_dir)
 
     def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
         if worker.pi_execute_backend == "sdk":
@@ -69,7 +144,10 @@ class PiDriver(WorkerDriver):
 
     def _has_custom_provider(self, worker: WorkerConfig) -> bool:
         env = worker.env
-        return all(k in env for k in ("PI_MODEL", "PI_BASE_URL", "PI_API_KEY", "PI_PROVIDER_API"))
+        return all(
+            env.get(key, "").strip()
+            for key in ("PI_MODEL", "PI_BASE_URL", "PI_API_KEY", "PI_PROVIDER_API")
+        )
 
     def candidate_model_id(self, worker: WorkerConfig) -> str | None:
         # The label is authoritative only on paths that pass --model PI_MODEL.
@@ -99,19 +177,13 @@ class PiDriver(WorkerDriver):
         return self._container_argv(worker, prompt, session, tools="read")
 
     def _custom_local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
-        """Local mode with custom provider: write models.json, run pi with --provider cairn."""
+        """Build local custom-provider argv without materializing credentials."""
         env = worker.env
-        agent_dir = self._agent_dir(worker)
         session_dir = self._session_dir(worker)
-        self._ensure_private_directory(agent_dir)
         self._ensure_private_directory(session_dir)
 
-        with open(os.path.join(agent_dir, "models.json"), "w") as f:
-            f.write(self._models_json(worker))
-        os.chmod(os.path.join(agent_dir, "models.json"), 0o600)
-
         argv = [
-            self.local_binary(worker) or "pi",
+            *self.local_command(worker),
             "--provider", "cairn",
             "--model", env["PI_MODEL"],
             "--mode", "json",
@@ -126,9 +198,28 @@ class PiDriver(WorkerDriver):
             argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
         argv.extend(["-p", prompt])
 
-        # Credentials are already passed in the subprocess environment by the
-        # runtime. Keeping them out of argv prevents exposure through process listings.
-        return ["/usr/bin/env", f"PI_CODING_AGENT_DIR={agent_dir}", *argv]
+        # Credentials and PI_CODING_AGENT_DIR are passed in the subprocess
+        # environment. Prompt and path values remain separate argv elements.
+        return argv
+
+    def _write_custom_provider_config(
+        self, worker: WorkerConfig, agent_dir: Path,
+    ) -> None:
+        self._ensure_private_directory(str(agent_dir))
+        models_path = agent_dir / "models.json"
+        descriptor = os.open(
+            models_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            restrict_private_file_descriptor(descriptor)
+            with os.fdopen(descriptor, "w", encoding="utf-8", closefd=False) as handle:
+                handle.write(self._models_json(worker))
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            os.close(descriptor)
 
     def _local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Local mode without custom provider: use pi's own host configuration."""
@@ -146,7 +237,7 @@ class PiDriver(WorkerDriver):
         if "bash" in tools.split(","):
             pi_argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
         pi_argv.extend(["-p", prompt])
-        return [self.local_binary(worker) or "pi", *pi_argv]
+        return [*self.local_command(worker), *pi_argv]
 
     def _container_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Container mode: inject models.json via shell wrapper."""
@@ -263,16 +354,20 @@ class PiDriver(WorkerDriver):
 
     @staticmethod
     def _agent_dir(worker: WorkerConfig) -> str:
-        return os.path.join("/tmp/cairn-pi", worker.name)
+        configured = worker.env.get("PI_CODING_AGENT_DIR", "").strip()
+        if configured:
+            return configured
+        return str(Path(tempfile.gettempdir()) / "cairn-pi" / worker.name)
 
     @staticmethod
     def _session_dir(worker: WorkerConfig) -> str:
-        return os.path.join(PiDriver._agent_dir(worker), "sessions")
+        return str(Path(PiDriver._agent_dir(worker)) / "sessions")
 
     @staticmethod
     def _ensure_private_directory(path: str) -> None:
-        os.makedirs(path, mode=0o700, exist_ok=True)
-        os.chmod(path, 0o700)
+        target = Path(path)
+        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        restrict_private_directory(target)
 
     @staticmethod
     def _iter_events(stdout: str) -> list[dict[str, Any]]:

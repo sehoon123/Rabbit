@@ -20,6 +20,7 @@ from cairn.server.commands import (
     strict_json_loads,
 )
 from cairn.server.db import V5_MARKED_PARENT_EVENTS_PREDICATE, get_conn
+from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
 from cairn.server.heartbeat_authority import decode_execution_heartbeat_storage
 from cairn.server.event_storage import (
     has_event_storage_alias,
@@ -1314,9 +1315,11 @@ def _relation_ref_exists(
         ).fetchone()
     elif isinstance(reference, ArtifactEvidenceRef):
         row = conn.execute(
-            "SELECT 1 FROM artifacts WHERE project_id = ? AND artifact_id = ?",
+            "SELECT media_type FROM artifacts WHERE project_id = ? AND artifact_id = ?",
             (project_id, reference.artifact_id),
         ).fetchone()
+        if row is not None and row["media_type"] == EXECUTION_TRACE_MEDIA_TYPE:
+            return False
     else:
         raise ValueError("unsupported evidence reference")
     return row is not None

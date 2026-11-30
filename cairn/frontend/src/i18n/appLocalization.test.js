@@ -28,12 +28,32 @@ function sourceRange(start, end) {
 const auditSource = sourceRange("function AuditPage(", "function AuthPage(");
 const dashboardSource = sourceRange("function DashboardPage(", "function ProjectsPage(");
 const projectsSource = sourceRange("function ProjectsPage(", "function NewProjectModal(");
+const intentModalSource = sourceRange("function IntentModal(", "function TextActionModal(");
 const textActionModalSource = sourceRange("function TextActionModal(", "function VulnerabilitiesPage(");
 const localizedRanges = [
   auditSource,
   dashboardSource,
   sourceRange("function VulnerabilityTrend(", "function VulnerabilityItem("),
 ];
+
+test("critical Step creation modal renders localized controls and honors its title", () => {
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+
+  assert.equal(ko("intent.title"), "실행 Step 추가");
+  assert.equal(ko("intent.inputFacts"), "입력 Fact");
+  assert.equal(ko("intent.description"), "Step 설명");
+  assert.equal(ko("intent.worker"), "Worker에 즉시 할당(선택)");
+  assert.equal(ko("common.cancel"), "취소");
+  assert.equal(ko("intent.save"), "저장");
+  assert.equal(en("intent.title"), "Add execution Step");
+  assert.match(intentModalSource, /<Modal title=\{title \|\| t\("intent\.title"\)\}/);
+  for (const key of ["intent.inputFacts", "intent.description", "intent.worker", "common.cancel", "intent.save"]) {
+    assert.ok(intentModalSource.includes(`t("${key}")`), `missing localized modal key: ${key}`);
+  }
+  assert.doesNotMatch(intentModalSource, /\p{Script=Han}/u);
+});
+
 
 test("Audit and Dashboard dictionaries switch locale with named interpolation", () => {
   const ko = createTranslator("ko-KR");
@@ -220,8 +240,11 @@ test("project async and confirmation descriptors resolve with the current locale
   assert.match(projectsSource, /cancelLabel=\{t\("common\.cancel"\)\}/);
   assert.match(projectsSource, /buildProjectReopenRequest\(project\.id, description\)/);
   assert.equal(appSource.match(/cancelLabel=\{t\("common\.cancel"\)\}/g)?.length, 1);
-  assert.match(textActionModalSource, /cancelLabel = "取消"/);
-  assert.match(textActionModalSource, /\{cancelLabel\}/);
+  assert.match(textActionModalSource, /resolvedCancelLabel = cancelLabel \|\| t\("common\.cancel"\)/);
+  assert.match(textActionModalSource, /resolvedSubmitLabel = submitLabel \|\| t\("intent\.save"\)/);
+  assert.match(textActionModalSource, /\{resolvedCancelLabel\}/);
+  assert.match(textActionModalSource, /\{resolvedSubmitLabel\}/);
+  assert.doesNotMatch(textActionModalSource, /保存|取消/);
   assert.match(textActionModalSource, /createTextActionDraftController\(defaultValue\)/);
   assert.match(textActionModalSource, /onSubmit\(prepared\.text, prepared\.submission\.key\)/);
   assert.doesNotMatch(projectsSource, /defaultValue=\{t\(/);

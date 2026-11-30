@@ -1176,6 +1176,54 @@ class CairnClient:
 
         return _retry_command(send(), send, transport_attempts)
 
+    def put_execution_trace(
+        self,
+        project_id: str,
+        execution_id: str,
+        content: bytes,
+    ) -> ApiResult:
+        if type(content) is not bytes or not content or len(content) > 256 * 1024:
+            raise ValueError("Execution trace must be 1..262144 bytes")
+        path = f"/projects/{project_id}/executions/{execution_id}/trace"
+        headers = {"Content-Type": "application/vnd.rabbit.execution-trace+json"}
+
+        def send() -> ApiResult:
+            try:
+                response = self._session().put(
+                    self._url(path),
+                    data=content,
+                    headers=headers,
+                    timeout=self._timeout,
+                    allow_redirects=False,
+                    hooks={"response": _reject_artifact_content_redirect},
+                )
+            except requests.RequestException as exc:
+                LOG.warning("请求失败 method=PUT path=%s 错误=%s", path, exc)
+                return ApiResult(status_code=0, text=str(exc))
+            result = self._response_json(response)
+            if result.status_code in {200, 201} and not result.uncertain:
+                try:
+                    artifact = validate_artifact_metadata_response(
+                        result.data,
+                        project_id=project_id,
+                    )
+                    if (
+                        artifact.execution_id != execution_id
+                        or artifact.kind != "diagnostic"
+                        or artifact.media_type != "application/vnd.rabbit.execution-trace+json"
+                        or artifact.redaction != "credentials_removed"
+                        or artifact.provenance is not None
+                    ):
+                        raise ValueError("Execution trace Artifact metadata does not match request")
+                    result.data = artifact
+                except ValueError:
+                    result.uncertain = True
+            elif result.ok:
+                result.uncertain = True
+            return result
+
+        return _retry_command(send(), send, 2)
+
     def get_artifact_metadata(
         self,
         project_id: str,

@@ -7,6 +7,17 @@ datas/
 
 # Rabbit runtime state. Keep only reusable context templates in Git.
 .rabbit/backups/
+.rabbit/config.json
+.rabbit/dispatch.windows.yaml
+.rabbit/rabbit.db*
+.rabbit/venv/
+.rabbit/workspaces/
+.rabbit/private/
+.rabbit/pi-agent/
+.rabbit/.runtime/
+.rabbit/*-recovery/
+.rabbit/launcher.lock
+.rabbit/launcher-owned-processes.json
 .rabbit/context/projects/*.project-context.yaml
 !.rabbit/context/projects/_template.project-context.yaml
 

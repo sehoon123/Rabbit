@@ -33,11 +33,23 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
+from cairn.dispatcher.runtime.execution_trace import (
+    TraceRecorder,
+    flush_trace_best_effort,
+    prepare_trace_spool_best_effort,
+    trace_spool_restored_sealed,
+)
+from cairn.dispatcher.runtime.fs import (
+    fsync_directory_if_supported,
+    restrict_private_directory,
+    restrict_private_file_descriptor,
+)
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.tasks.common import (
     cancel_reason,
     did_timeout,
     run_worker_process,
+    stage_worker_prompt,
     task_healthcheck_enabled,
     WorkerProcessAdmissionError,
     write_decision_context_reference,
@@ -409,24 +421,48 @@ def run_decision_receipt_recovery(
     client: CairnClient,
     store: DecisionRecoveryStore,
     record: dict,
+    worker: WorkerConfig | None = None,
 ) -> str:
     """Replay only a journaled apply/release; never starts worker runtime."""
     identity = store.identity(record)
-    if record["status"] == "commit_pending":
-        return _apply_pending(client, store, record, identity)
-    if record["status"] == "release_pending":
-        return _release_pending(
-            client, store, record, identity, record["release_outcome"],
-        )
-    if record["status"] == "authority_pending":
-        return _authority_pending(client, store, record, identity)
-    return "needs_attention"
+    try:
+        if record["status"] == "commit_pending":
+            return _apply_pending(client, store, record, identity)
+        if record["status"] == "release_pending":
+            return _release_pending(
+                client, store, record, identity, record["release_outcome"],
+            )
+        if record["status"] == "authority_pending":
+            return _authority_pending(client, store, record, identity)
+        return "needs_attention"
+    finally:
+        if worker is not None:
+            recorder = TraceRecorder(worker)
+            spool = prepare_trace_spool_best_effort(
+                recorder,
+                root=store.root / "execution-traces",
+                execution_id=identity.execution_id,
+                execution_kind="decide",
+            )
+            flush_trace_best_effort(
+                client,
+                project_id=record["project_id"],
+                execution_id=identity.execution_id,
+                execution_kind="decide",
+                recorder=recorder,
+                spool=spool,
+                upload=trace_spool_restored_sealed(
+                    spool,
+                    execution_id=identity.execution_id,
+                    execution_kind="decide",
+                ),
+            )
 
 
 def _write_private_file(path: Path, content: bytes) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.fchmod(descriptor, 0o600)
+        restrict_private_file_descriptor(descriptor)
         with os.fdopen(descriptor, "wb", closefd=False) as handle:
             handle.write(content)
             handle.flush()
@@ -451,14 +487,10 @@ def _private_decision_package(
             for root in excluded_roots
         ):
             raise OSError("private Decision package overlaps a runtime root")
-        directory.chmod(0o700)
+        restrict_private_directory(directory)
         _write_private_file(directory / "snapshot.json", snapshot_bytes)
         _write_private_file(directory / "decision-context.json", context_bytes)
-        descriptor = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        fsync_directory_if_supported(directory)
         yield
     finally:
         if directory.exists():
@@ -607,6 +639,21 @@ def _open_step_records(context: DecisionContext) -> list[dict[str, object]]:
     ]
 
 
+def _decision_trace_can_seal(
+    recovery_store: DecisionRecoveryStore,
+    project_id: str,
+    identity: DecisionIdentity,
+) -> bool:
+    checker = getattr(recovery_store, "confirmed_non_runnable", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker(project_id, identity))
+    except Exception:
+        LOG.exception("Decision trace durable seal 확인 실패 项目=%s", project_id)
+        return False
+
+
 def run_decide_task(
     config: DispatchConfig,
     client: CairnClient,
@@ -618,6 +665,68 @@ def run_decide_task(
     commit_key: str,
     cancellation: TaskCancellation,
     recovery_store: DecisionRecoveryStore,
+) -> str:
+    trace_recorder = TraceRecorder(worker)
+    trace_spool = prepare_trace_spool_best_effort(
+        trace_recorder,
+        root=recovery_store.root / "execution-traces",
+        execution_id=identity.execution_id,
+        execution_kind="decide",
+    )
+    initial_phase_count = trace_recorder.phase_count
+    restored_sealed = trace_spool_restored_sealed(
+        trace_spool,
+        execution_id=identity.execution_id,
+        execution_kind="decide",
+    )
+    try:
+        return _run_decide_task(
+            config,
+            client,
+            container_manager,
+            project_id,
+            worker,
+            identity,
+            release_key,
+            commit_key,
+            cancellation,
+            recovery_store,
+            trace_recorder=trace_recorder,
+        )
+    finally:
+        flush_trace_best_effort(
+            client,
+            project_id=project_id,
+            execution_id=identity.execution_id,
+            execution_kind="decide",
+            recorder=trace_recorder,
+            spool=trace_spool,
+            upload=(
+                trace_recorder.has_phases
+                and _decision_trace_can_seal(
+                    recovery_store, project_id, identity,
+                )
+                and (
+                    trace_recorder.phase_count > initial_phase_count
+                    or restored_sealed
+                )
+            ),
+        )
+
+
+def _run_decide_task(
+    config: DispatchConfig,
+    client: CairnClient,
+    container_manager: ContainerManager,
+    project_id: str,
+    worker: WorkerConfig,
+    identity: DecisionIdentity,
+    release_key: str,
+    commit_key: str,
+    cancellation: TaskCancellation,
+    recovery_store: DecisionRecoveryStore,
+    *,
+    trace_recorder: TraceRecorder,
 ) -> str:
     record = recovery_store.load(project_id)
     if record is None or not _same_identity(record, identity):
@@ -800,11 +909,6 @@ def run_decide_task(
                 stopped = stop_setup_if_unavailable()
                 if stopped is not None:
                     return stopped
-                command = driver.build_decide(worker, prompt, session)
-                stopped = stop_setup_if_unavailable()
-                if stopped is not None:
-                    return stopped
-
                 pre_start_outcome: str | None = None
 
                 def admit_process_start() -> bool:
@@ -842,22 +946,31 @@ def run_decide_task(
                         return False
                     return True
 
-                try:
-                    result = run_worker_process(
-                        container_manager,
-                        container_name,
-                        worker,
-                        command.argv,
-                        phase="decide",
-                        timeout_seconds=(
-                            config.tasks.decide.timeout if config.tasks.decide else 300
-                        ),
-                        lease=lease,
-                        cancellation=cancellation,
-                        pre_start_admission=admit_process_start,
-                    )
-                except WorkerProcessAdmissionError:
-                    return pre_start_outcome or "heartbeat_pending"
+                with stage_worker_prompt(container_manager, worker, prompt) as process_prompt:
+                    command = driver.build_decide(worker, process_prompt, session)
+                    stopped = stop_setup_if_unavailable()
+                    if stopped is not None:
+                        return stopped
+                    try:
+                        result = run_worker_process(
+                            container_manager,
+                            container_name,
+                            worker,
+                            command.argv,
+                            phase="decide",
+                            timeout_seconds=(
+                                config.tasks.decide.timeout if config.tasks.decide else 300
+                            ),
+                            lease=lease,
+                            cancellation=cancellation,
+                            pre_start_admission=admit_process_start,
+                            driver=driver,
+                            trace_recorder=trace_recorder,
+                        )
+                    except WorkerProcessAdmissionError:
+                        # No provider phase began, so do not create or spool a
+                        # diagnostic artifact for retryable admission recovery.
+                        return pre_start_outcome or "heartbeat_pending"
 
         cancelled = cancel_reason(result, cancellation)
         if cancelled is not None:

@@ -22,8 +22,9 @@ export async function apiRequest(path, options = {}) {
   }
 
   const contentType = response.headers.get("content-type") || "";
+  const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
   let payload;
-  if (contentType.includes("application/json")) {
+  if (mediaType === "application/json" || mediaType.endsWith("+json")) {
     try {
       payload = await response.json();
     } catch {

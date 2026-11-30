@@ -5,11 +5,15 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import threading
+from pathlib import Path
 import time
+from collections.abc import Callable
 from contextlib import suppress
 
-from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.process import ProcessResult, ProcessStartRejected
+from cairn.dispatcher.runtime.windows_job import WindowsJob
 
 LOG = logging.getLogger(__name__)
 
@@ -17,6 +21,33 @@ READ_CHUNK_SIZE = 65536
 STREAM_JOIN_TIMEOUT_SECONDS = 5.0
 FORCE_KILL_REAP_TIMEOUT_SECONDS = 2.0
 WAIT_SLICE_SECONDS = 0.05
+WINDOWS_CREATE_NEW_PROCESS_GROUP = getattr(
+    subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200,
+)
+WINDOWS_BOOTSTRAP_START_TOKEN = "rabbit-job-assigned"
+WINDOWS_BOOTSTRAP_PATH = Path(__file__).with_name("windows_job_bootstrap.py")
+
+
+def process_group_popen_options(platform_name: str) -> dict[str, object]:
+    if platform_name == "nt":
+        return {"creationflags": WINDOWS_CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def windows_bootstrap_command(command: list[str]) -> list[str]:
+    return [sys.executable, "-I", "-S", str(WINDOWS_BOOTSTRAP_PATH), *command]
+
+
+def windows_taskkill_command(system_root: str, pid: int) -> list[str]:
+    return [
+        str(Path(system_root) / "System32" / "taskkill.exe"),
+        "/PID",
+        str(pid),
+        "/T",
+        "/F",
+    ]
+
+
 WAITID_UNSUPPORTED_ERRNOS = frozenset(
     value
     for name in ("ENOSYS", "EINVAL", "ENOTSUP")
@@ -40,17 +71,21 @@ class LocalProcess:
         env: dict[str, str],
         timeout_seconds: int | None = None,
         term_grace_seconds: int = 5,
+        platform_name: str | None = None,
     ):
         self.command = command
         self.env = env
         self._cwd = cwd
         self._timeout_seconds = timeout_seconds
         self._term_grace = max(1.0, float(term_grace_seconds))
+        self._platform_name = platform_name or os.name
         self._process: subprocess.Popen[str] | None = None
+        self._windows_job: WindowsJob | None = None
         self._process_group: int | None = None
         self._waitid_state = "unknown"
         self._root_ownership = "owned"
         self._group_absent_observed = False
+        self._target_released = False
         self._stdout_chunks: list[str] = []
         self._stderr_chunks: list[str] = []
         self._stdout_thread: threading.Thread | None = None
@@ -65,33 +100,149 @@ class LocalProcess:
         self._communicate_started = False
         self._finished = False
 
-    def start(self) -> None:
-        self._process = subprocess.Popen(
-            self.command,
-            cwd=self._cwd,
-            env=self.env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            start_new_session=True,
-        )
-        if os.name == "posix" and self._process.pid != os.getpgrp():
+    def start(self, admission: Callable[[], bool] | None = None) -> None:
+        with self._request_lock:
+            if self._cancel_reason is not None or self._force_requested:
+                raise ProcessStartRejected("worker process start was cancelled")
+
+        if self._platform_name == "nt":
+            try:
+                self._windows_job = WindowsJob.create_kill_on_close()
+            except OSError as exc:
+                raise RuntimeError(
+                    "Windows Job Object containment is required before worker launch"
+                ) from exc
+            popen_command = windows_bootstrap_command(self.command)
+        else:
+            popen_command = self.command
+            if admission is not None and not admission():
+                raise ProcessStartRejected("worker process admission rejected")
+
+        try:
+            if self._platform_name == "nt":
+                self._process = subprocess.Popen(
+                    popen_command,
+                    cwd=self._cwd,
+                    env=self.env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    **process_group_popen_options(self._platform_name),
+                )
+            else:
+                # Linearize POSIX spawn against cancellation/lease failure.
+                with self._request_lock:
+                    if self._cancel_reason is not None or self._force_requested:
+                        raise ProcessStartRejected("worker process start was cancelled")
+                    self._process = subprocess.Popen(
+                        popen_command,
+                        cwd=self._cwd,
+                        env=self.env,
+                        stdin=None,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        **process_group_popen_options(self._platform_name),
+                    )
+        except Exception:
+            if self._windows_job is not None:
+                self._windows_job.close()
+                self._windows_job = None
+            raise
+
+        if self._windows_job is not None:
+            try:
+                self._windows_job.assign(self._process)
+            except OSError as exc:
+                self._abort_windows_bootstrap()
+                raise RuntimeError(
+                    "Windows Job assignment failed before worker launch"
+                ) from exc
+
+        if self._platform_name == "nt":
+            try:
+                if admission is not None and not admission():
+                    raise ProcessStartRejected("worker process admission rejected")
+                # The token release and stop requests share this lock. If Stop wins,
+                # the target is never released; if release wins, launch was admitted
+                # before that Stop became known to this process.
+                with self._request_lock:
+                    if self._cancel_reason is not None or self._force_requested:
+                        raise ProcessStartRejected("worker process start was cancelled")
+                    assert self._process.stdin is not None
+                    # From this point a partial write can start the real target;
+                    # transient credentials stay until Job emptiness is observed.
+                    self._target_released = True
+                    self._process.stdin.write(WINDOWS_BOOTSTRAP_START_TOKEN + "\n")
+                    self._process.stdin.flush()
+                    self._process.stdin.close()
+                    self._process.stdin = None
+            except ProcessStartRejected:
+                self._abort_windows_bootstrap()
+                raise
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                self._abort_windows_bootstrap()
+                raise RuntimeError("Windows worker bootstrap failed before target launch") from exc
+            except Exception:
+                self._abort_windows_bootstrap()
+                raise
+        if self._platform_name == "posix" and self._process.pid != os.getpgrp():
             # start_new_session makes the child PID its stable, dispatcher-independent PGID.
             self._process_group = self._process.pid
-        self._stdout_thread = threading.Thread(
-            target=self._drain,
-            args=(self._process.stdout, self._stdout_chunks, "stdout"),
-            daemon=True,
-        )
-        self._stderr_thread = threading.Thread(
-            target=self._drain,
-            args=(self._process.stderr, self._stderr_chunks, "stderr"),
-            daemon=True,
-        )
-        self._stdout_thread.start()
-        self._stderr_thread.start()
+        try:
+            self._stdout_thread = threading.Thread(
+                target=self._drain,
+                args=(self._process.stdout, self._stdout_chunks, "stdout"),
+                daemon=True,
+            )
+            self._stderr_thread = threading.Thread(
+                target=self._drain,
+                args=(self._process.stderr, self._stderr_chunks, "stderr"),
+                daemon=True,
+            )
+            self._stdout_thread.start()
+            self._stderr_thread.start()
+        except Exception:
+            if self._platform_name == "nt":
+                self._abort_windows_bootstrap()
+            raise
+
+    def _abort_windows_bootstrap(self) -> None:
+        job = self._windows_job
+        self._windows_job = None
+        if job is not None:
+            with suppress(OSError):
+                job.terminate()
+            wait_empty = getattr(job, "wait_empty", None)
+            if callable(wait_empty):
+                with suppress(OSError, TypeError):
+                    if wait_empty(FORCE_KILL_REAP_TIMEOUT_SECONDS):
+                        self._group_absent_observed = True
+            job.close()
+        process = self._process
+        if process is None:
+            return
+        with suppress(OSError):
+            process.kill()
+        with suppress(ChildProcessError, OSError, subprocess.TimeoutExpired):
+            process.wait(timeout=FORCE_KILL_REAP_TIMEOUT_SECONDS)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                with suppress(OSError, ValueError):
+                    pipe.close()
+        for reader in (self._stdout_thread, self._stderr_thread):
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=STREAM_JOIN_TIMEOUT_SECONDS)
+
+    def transient_state_cleanup_safe(self) -> bool:
+        """Whether a released Windows target is confirmed absent from its Job."""
+        with self._request_lock:
+            return not self._target_released or self._group_absent_observed
 
     def communicate(self, timeout: float | None) -> ProcessResult:
         process = self._process
@@ -147,6 +298,9 @@ class LocalProcess:
                 wait_slice = min(wait_slice, max(0.0, next_deadline - time.monotonic()))
             if self._wait_root_slice(wait_slice):
                 break
+
+        if self._platform_name == "nt":
+            self._finalize_windows_tree()
 
         # Stop accepting requests as soon as root ownership is gone or this owner gives up.
         # Reader joins cannot extend the period in which a cached PID/PGID may be used.
@@ -223,7 +377,7 @@ class LocalProcess:
         pid = getattr(process, "pid", None)
         required_attributes = ("waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT")
         if (
-            os.name != "posix"
+            self._platform_name != "posix"
             or not isinstance(pid, int)
             or not all(hasattr(os, name) for name in required_attributes)
         ):
@@ -284,6 +438,9 @@ class LocalProcess:
         if not self._preflight_signal_ownership():
             return False
 
+        if self._platform_name == "nt":
+            return self._signal_windows_tree(force=force)
+
         group_exists = self._group_exists()
         if group_exists is True:
             signal_name = "SIGKILL" if force else "SIGTERM"
@@ -297,6 +454,75 @@ class LocalProcess:
         with suppress(ProcessLookupError, PermissionError, ValueError):
             action()
         return True
+
+    def _signal_windows_tree(self, *, force: bool) -> bool:
+        assert self._process is not None
+        if not force:
+            ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
+            if ctrl_break is not None:
+                with suppress(ProcessLookupError, PermissionError, ValueError, OSError):
+                    self._process.send_signal(ctrl_break)
+                    return True
+            with suppress(ProcessLookupError, PermissionError, ValueError, OSError):
+                self._process.terminate()
+                return True
+            return False
+
+        if self._windows_job is not None:
+            try:
+                self._windows_job.terminate()
+                return True
+            except OSError as exc:
+                LOG.warning("Windows Job termination failed; using taskkill fallback: %s", exc)
+        if self._taskkill_windows_tree():
+            return True
+        with suppress(ProcessLookupError, PermissionError, ValueError, OSError):
+            self._process.kill()
+            return True
+        return False
+
+    def _taskkill_windows_tree(self) -> bool:
+        assert self._process is not None
+        system_root = self.env.get("SystemRoot") or os.environ.get("SystemRoot")
+        if not system_root:
+            return False
+        command = windows_taskkill_command(system_root, self._process.pid)
+        try:
+            completed = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                shell=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        # taskkill success records an attempted tree kill, not observed Job
+        # emptiness. Credential cleanup remains gated on Windows Job state.
+        return completed.returncode == 0
+
+    def _finalize_windows_tree(self) -> None:
+        job = self._windows_job
+        self._windows_job = None
+        if job is None:
+            return
+        try:
+            count = job.active_process_count()
+            if count is None or count > 0:
+                try:
+                    job.terminate()
+                except OSError as exc:
+                    LOG.warning("Windows Job final termination failed: %s", exc)
+            if job.wait_empty(FORCE_KILL_REAP_TIMEOUT_SECONDS):
+                self._group_absent_observed = True
+            if self._process is not None and self._process.returncode is None:
+                with suppress(ChildProcessError, OSError, subprocess.TimeoutExpired):
+                    self._process.wait(timeout=FORCE_KILL_REAP_TIMEOUT_SECONDS)
+        finally:
+            # Kill-on-close is the final kernel-owned safety net.
+            job.close()
 
     def _group_exists(self) -> bool | None:
         if self._group_absent_observed:

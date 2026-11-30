@@ -99,6 +99,19 @@ v1.0 将执行核心与 Cairn-Y 完全对齐，重点解决"长实验被切断�
 - **运营与审计**：全局统计、风险趋势、通知、操作审计、数据保留策略和系统健康检查。
 - **身份安全**：注册开关、算术验证码、失败次数限制、bcrypt 密码哈希和服务端 Session。
 
+## Windows 로컬 MVP (Revision 2)
+
+Windows에서 Docker 없이 Pi CLI Worker 하나로 `Decide`와 `Execute`를 실행하는 경로입니다. API 키는 설정 파일이나 명령줄에 저장하지 않습니다.
+
+```powershell
+.\tools\run-rabbit.ps1 -Setup
+.\tools\run-rabbit.ps1
+```
+
+기본 제한은 프로젝트 하나, Worker slot 하나입니다. 프로젝트의 **중지**는 향후 예약을 차단하고 Rabbit이 시작한 Windows process tree를 종료합니다. DB, workspace, recovery 상태, Fact/Finding, 진단용 도구 실행 기록은 유지되며 중지된 프로젝트는 재시작 후 자동 재개되지 않습니다.
+
+전체 절차와 실제 Windows 인수인계 점검표는 [Windows 로컬 MVP 실행](docs/windows-local-mvp.md)을 참조하세요. 현재 Windows 호스트와 실제 모델 제공자에서의 수동 acceptance는 아직 수행하지 않았습니다.
+
 ## 快速启动
 
 完整的首次安装、升级、备份和故障排查见 [安装与升级](INSTALL.md)。

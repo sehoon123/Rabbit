@@ -5,6 +5,7 @@ import {
   workerDraftForPiBackend,
   workerTestSuccessMessage,
 } from "./workerPresets.js";
+import { startBoundedTraceRefresh } from "./traceRefresh.js";
 import cytoscape from "cytoscape";
 import dagre from "cytoscape-dagre";
 import elk from "cytoscape-elk";
@@ -2213,15 +2214,15 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
   };
 
   return (
-    <Modal title="新建项目" subtitle="只需要定义起点、目标和必要提示，Worker 会围绕事实图推进。" onClose={onClose} wide>
+    <Modal title="새 프로젝트" subtitle="시작점, 목표, 필요한 힌트를 정의하면 Worker가 Fact 그래프를 따라 진행합니다." onClose={onClose} wide>
       <form className="stack-form modal-body" onSubmit={submit}>
         <label>
-          <span>项目名称</span>
+          <span>프로젝트 이름</span>
           <input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} required />
         </label>
         <div className="two-col">
           <label>
-            <span>起点</span>
+            <span>시작점</span>
             <textarea
               value={form.origin}
               onChange={(event) => setForm({ ...form, origin: event.target.value })}
@@ -2230,7 +2231,7 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
             />
           </label>
           <label>
-            <span>目标</span>
+            <span>목표</span>
             <textarea
               value={form.goal}
               onChange={(event) => setForm({ ...form, goal: event.target.value })}
@@ -2240,21 +2241,21 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
           </label>
         </div>
         <label>
-          <span>初始提示</span>
+          <span>초기 힌트</span>
           <textarea
             value={form.hints}
             onChange={(event) => setForm({ ...form, hints: event.target.value })}
             rows={4}
-            placeholder="每行一条提示"
+            placeholder="한 줄에 힌트 하나"
           />
         </label>
         <div className="modal-footer">
           <button className="ghost-button" type="button" onClick={onClose}>
-            取消
+            취소
           </button>
           <button className="primary-button compact" type="submit" disabled={saving}>
             {saving ? <Loader2 className="spin" size={18} /> : <Plus size={18} />}
-            创建项目
+            프로젝트 만들기
           </button>
         </div>
       </form>
@@ -2277,6 +2278,8 @@ function ProjectWorkspace({
   const [detail, setDetail] = useState(null);
   const [campaign, setCampaign] = useState(null);
   const [timeline, setTimeline] = useState([]);
+  const [executionTraces, setExecutionTraces] = useState([]);
+  const [executionTraceError, setExecutionTraceError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState(null);
   const [tab, setTab] = useState("details");
@@ -2284,8 +2287,10 @@ function ProjectWorkspace({
   const [layout, setLayout] = useState("dagre_tb");
   const statusPollTimer = useRef(null);
   const detailRequestGeneration = useRef(0);
+  const executionTraceRequestGeneration = useRef(0);
   const lastStatusRefreshSequence = useRef(statusRefreshSequence);
   const currentProjectId = useRef(projectId);
+  const previousTraceRefreshStatus = useRef(null);
   currentProjectId.current = projectId;
   const pendingStatusSubmission = statusController.getPending(actorId, projectId);
   const statusSubmissionInFlight = statusController.isInFlight(actorId, projectId);
@@ -2312,23 +2317,48 @@ function ProjectWorkspace({
     } catch (error) {
       if (!isCurrentRequest()) return;
       setCampaign(null);
-      setToast({ type: "danger", ...toastMessage(error, "项目加载失败") });
+      setToast({ type: "danger", ...toastMessage(error, "프로젝트를 불러오지 못했습니다") });
     } finally {
       if (finishLoading && isCurrentRequest()) setLoading(false);
     }
   }, [actorId, authController, projectId, setToast]);
+
+  const loadExecutionTraces = useCallback(async () => {
+    const requestedProjectId = projectId;
+    const snapshot = authController.capture();
+    const generation = ++executionTraceRequestGeneration.current;
+    const isCurrentRequest = () =>
+      currentProjectId.current === requestedProjectId
+      && snapshot.actorId === actorId
+      && authController.isCurrent(snapshot)
+      && executionTraceRequestGeneration.current === generation;
+    try {
+      const traces = await apiRequest(`/projects/${requestedProjectId}/execution-traces`);
+      if (!isCurrentRequest()) return;
+      setExecutionTraces(traces);
+      setExecutionTraceError(null);
+    } catch (error) {
+      if (!isCurrentRequest()) return;
+      setExecutionTraceError(error?.message || "실행 기록 목록을 불러오지 못했습니다");
+    }
+  }, [actorId, authController, projectId]);
 
   useEffect(() => {
     setLoading(true);
     setDetail(null);
     setCampaign(null);
     setTimeline([]);
+    setExecutionTraces([]);
+    setExecutionTraceError(null);
     setSelected(null);
+    previousTraceRefreshStatus.current = null;
     load({ finishLoading: true });
+    loadExecutionTraces();
     return () => {
       detailRequestGeneration.current += 1;
+      executionTraceRequestGeneration.current += 1;
     };
-  }, [load]);
+  }, [load, loadExecutionTraces]);
 
   useEffect(() => {
     if (
@@ -2343,13 +2373,27 @@ function ProjectWorkspace({
     if (statusPollTimer.current) window.clearInterval(statusPollTimer.current);
     statusPollTimer.current = null;
     if (detail?.project?.status !== "active" || pendingStatusSubmission) return undefined;
-    const timer = window.setInterval(load, 5000);
+    const timer = window.setInterval(() => {
+      load();
+      loadExecutionTraces();
+    }, 5000);
     statusPollTimer.current = timer;
     return () => {
       window.clearInterval(timer);
       if (statusPollTimer.current === timer) statusPollTimer.current = null;
     };
-  }, [detail?.project?.status, load, pendingStatusSubmission]);
+  }, [detail?.project?.status, load, loadExecutionTraces, pendingStatusSubmission]);
+
+  useEffect(() => {
+    const currentStatus = detail?.project?.status || null;
+    const previousStatus = previousTraceRefreshStatus.current;
+    previousTraceRefreshStatus.current = currentStatus;
+    if (
+      currentStatus !== "stopped"
+      || (previousStatus !== "active" && previousStatus !== null)
+    ) return undefined;
+    return startBoundedTraceRefresh(loadExecutionTraces);
+  }, [detail?.project?.status, loadExecutionTraces]);
 
   const project = detail?.project;
   const facts = detail?.facts || [];
@@ -2394,10 +2438,10 @@ function ProjectWorkspace({
 
   const deleteProject = async () => {
     const ok = await confirmAction({
-      title: "删除项目",
-      message: `确认删除项目「${project.title}」？此操作不可恢复。`,
+      title: "프로젝트 삭제",
+      message: `프로젝트 “${project.title}”을(를) 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.`,
       tone: "danger",
-      confirmLabel: "删除",
+      confirmLabel: "삭제",
     });
     if (!ok) return;
     const snapshot = authController.capture();
@@ -2408,7 +2452,7 @@ function ProjectWorkspace({
       discard: (originActorId, originProjectId) =>
         statusController.discard(originActorId, originProjectId),
       onCurrentSuccess: () => {
-        setToast({ type: "success", message: "项目已删除" });
+        setToast({ type: "success", message: "프로젝트를 삭제했습니다" });
         go("#/projects");
       },
       onCurrentError: (error) => {
@@ -2456,8 +2500,8 @@ function ProjectWorkspace({
         </div>
         <div className="workspace-actions">
           <div className="status-pill">
-            <span>{facts.length} 个事实</span>
-            <span>{steps.length} 个步骤</span>
+            <span>Fact {facts.length}개</span>
+            <span>Step {steps.length}개</span>
           </div>
           <button className="ghost-button compact" type="button" onClick={() => exportProject("yaml")}>
             <Download size={16} />
@@ -2465,7 +2509,7 @@ function ProjectWorkspace({
           </button>
           <button className="ghost-button compact" type="button" onClick={() => exportProject("timeline")}>
             <Clock size={16} />
-            时间线
+            타임라인
           </button>
           {pendingStatusSubmission ? (
             <button
@@ -2480,32 +2524,32 @@ function ProjectWorkspace({
                 ? <Loader2 className="spin" size={16} />
                 : <RefreshCw size={16} />}
               {statusSubmissionInFlight
-                ? "正在重试原状态命令"
-                : `重试${pendingStatusSubmission.targetStatus === "stopped" ? "停止" : "继续"}命令`}
+                ? "기존 상태 명령을 다시 보내는 중"
+                : `${pendingStatusSubmission.targetStatus === "stopped" ? "중지" : "재개"} 명령 다시 시도`}
             </button>
           ) : project.status === "active" ? (
             <button className="ghost-button compact warning" type="button" onClick={() => updateStatus("stopped")}>
               <Square size={16} />
-              停止
+              중지
             </button>
           ) : project.status === "stopped" ? (
             <button className="ghost-button compact" type="button" onClick={() => updateStatus("active")}>
               <Play size={16} />
-              继续
+              수동 재개
             </button>
           ) : (
             <button className="ghost-button compact" type="button" onClick={() => setModal("reopen")}>
               <RefreshCw size={16} />
-              重新打开
+              다시 열기
             </button>
           )}
           <button className="ghost-button compact danger" type="button" onClick={deleteProject}>
             <Trash2 size={16} />
-            删除
+            삭제
           </button>
           <button className="ghost-button compact" type="button" onClick={load}>
             <RefreshCw size={16} />
-            刷新
+            새로고침
           </button>
         </div>
       </section>
@@ -2513,7 +2557,7 @@ function ProjectWorkspace({
         <div className="graph-panel">
           <div className="graph-controls">
           <div className="graph-toolbar">
-            <button className="ghost-button compact" type="button" aria-label="适配图谱" title="适配图谱" onClick={() => window.dispatchEvent(new Event("rabbit:fit-graph"))}>
+            <button className="ghost-button compact" type="button" aria-label="그래프 맞춤" title="그래프 맞춤" onClick={() => window.dispatchEvent(new Event("rabbit:fit-graph"))}>
               <Maximize2 size={16} />
             </button>
             <select value={layout} onChange={(event) => setLayout(event.target.value)}>
@@ -2528,7 +2572,7 @@ function ProjectWorkspace({
           <div className="graph-actions">
             <button className="primary-outline compact" type="button" onClick={() => setModal("intent")}>
               <Plus size={16} />
-              步骤
+              Step
             </button>
             <button
               className="primary-outline compact success"
@@ -2537,15 +2581,15 @@ function ProjectWorkspace({
               disabled={!selectedStep || selectedStep.to}
             >
               <CheckCircle2 size={16} />
-              完成
+              완료
             </button>
             <button className="primary-outline compact warning" type="button" onClick={() => setModal("hint")}>
               <Sparkles size={16} />
-              提示
+              힌트
             </button>
             <button className="primary-outline compact" type="button" onClick={() => setModal("complete")}>
               <ShieldAlert size={16} />
-              总结
+              프로젝트 요약
             </button>
           </div>
           </div>
@@ -2559,18 +2603,20 @@ function ProjectWorkspace({
           tab={tab}
           setTab={setTab}
           timeline={timeline}
+          executionTraces={executionTraces}
+          executionTraceError={executionTraceError}
           onRefresh={load}
           runAction={runAction}
         />
       </section>
       {modal === "intent" && (
         <IntentModal
-          title="新增执行步骤"
+          title="실행 Step 추가"
           fromIds={selectedFactIds}
           facts={facts}
           onClose={() => setModal(null)}
           onSubmit={async (payload) => {
-            await runAction("步骤已创建", () =>
+            await runAction("Step을 만들었습니다", () =>
               apiRequest(`/projects/${project.id}/steps`, { method: "POST", body: payload }),
             );
             setModal(null);
@@ -2580,11 +2626,11 @@ function ProjectWorkspace({
       )}
       {modal === "conclude" && selectedStep && (
         <TextActionModal
-          title={`完成步骤 ${selectedStep.id}`}
-          label="产出事实"
+          title={`Step 완료 ${selectedStep.id}`}
+          label="생성된 Fact"
           onClose={() => setModal(null)}
           onSubmit={async (description) => {
-            await runAction("步骤已完成", () =>
+            await runAction("Step을 완료했습니다", () =>
               apiRequest(`/projects/${project.id}/steps/${selectedStep.id}/conclude`, {
                 method: "POST",
                 body: { worker: selectedStep.worker || HUMAN_WORKER, description },
@@ -2597,11 +2643,11 @@ function ProjectWorkspace({
       )}
       {modal === "hint" && (
         <TextActionModal
-          title="添加项目提示"
-          label="提示内容"
+          title="프로젝트 힌트 추가"
+          label="힌트 내용"
           onClose={() => setModal(null)}
           onSubmit={async (content, submissionKey) => {
-            await runAction("提示已添加", () =>
+            await runAction("힌트를 추가했습니다", () =>
               apiRequest(`/projects/${project.id}/hints`, {
                 method: "POST",
                 body: { content, creator: HUMAN_WORKER },
@@ -2616,11 +2662,11 @@ function ProjectWorkspace({
       )}
       {modal === "complete" && (
         <TextActionModal
-          title="总结项目"
-          label="总结结论"
+          title="프로젝트 요약"
+          label="요약 결론"
           onClose={() => setModal(null)}
           onSubmit={async (description) => {
-            await runAction("项目已完成", () =>
+            await runAction("프로젝트를 완료했습니다", () =>
               apiRequest(`/projects/${project.id}/complete`, {
                 method: "POST",
                 body: { from: selectedFactIds, worker: HUMAN_WORKER, description },
@@ -2633,11 +2679,11 @@ function ProjectWorkspace({
       )}
       {modal === "reopen" && (
         <TextActionModal
-          title="重新打开项目"
-          label="重新打开原因"
+          title="프로젝트 다시 열기"
+          label="다시 여는 이유"
           onClose={() => setModal(null)}
           onSubmit={async (description) => {
-            await runAction("项目已重新打开", () =>
+            await runAction("프로젝트를 다시 열었습니다", () =>
               apiRequest(`/projects/${project.id}/reopen`, {
                 method: "POST",
                 body: { creator: HUMAN_WORKER, description },
@@ -2650,11 +2696,11 @@ function ProjectWorkspace({
       )}
       {modal === "title" && (
         <TextActionModal
-          title="重命名项目"
-          label="项目名称"
+          title="프로젝트 이름 변경"
+          label="프로젝트 이름"
           multiline={false}
           defaultValue={project.title}
-          submitLabel="保存名称"
+          submitLabel="이름 저장"
           onClose={() => setModal(null)}
           onSubmit={submitTitle}
         />
@@ -3332,7 +3378,156 @@ function InspectorListItem({ title, description, meta, onClick }) {
   );
 }
 
-function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timeline, onRefresh, runAction }) {
+function traceValueText(value) {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "string") return value;
+  return JSON.stringify(value, null, 2);
+}
+
+function ExecutionTraceHistory({ projectId, traces, loadError = null, title = "실행 기록" }) {
+  const { formatDateTime } = useI18n();
+  const [openExecutionId, setOpenExecutionId] = useState(null);
+  const [documents, setDocuments] = useState({});
+  const [errors, setErrors] = useState({});
+  const [loadingId, setLoadingId] = useState(null);
+
+  const toggleTrace = async (executionId) => {
+    if (openExecutionId === executionId) {
+      setOpenExecutionId(null);
+      return;
+    }
+    setOpenExecutionId(executionId);
+    if (documents[executionId] || loadingId === executionId) return;
+    setLoadingId(executionId);
+    try {
+      const document = await apiRequest(
+        `/projects/${projectId}/executions/${executionId}/trace`,
+      );
+      setDocuments((current) => ({ ...current, [executionId]: document }));
+      setErrors((current) => ({ ...current, [executionId]: null }));
+    } catch (error) {
+      setErrors((current) => ({
+        ...current,
+        [executionId]: error?.message || "실행 기록을 불러오지 못했습니다",
+      }));
+    } finally {
+      setLoadingId((current) => (current === executionId ? null : current));
+    }
+  };
+
+  return (
+    <section className="execution-trace-history">
+      <div className="execution-trace-heading">
+        <div>
+          <span>진단 기록</span>
+          <h4>{title}</h4>
+        </div>
+        <Badge tone="muted">{traces.length}</Badge>
+      </div>
+      <p className="execution-trace-warning">
+        이 기록은 도구 실행을 확인하기 위한 진단 정보입니다. Fact, Finding, 예약 또는 보고 권한을 부여하지 않습니다.
+      </p>
+      {loadError && <p className="execution-trace-error">실행 기록 목록 오류: {loadError}</p>}
+      {!loadError && traces.length === 0 ? (
+        <p className="execution-trace-empty">저장된 실행 기록이 없습니다.</p>
+      ) : traces.length > 0 ? (
+        <div className="execution-trace-list">
+          {traces.map((trace) => {
+            const isOpen = openExecutionId === trace.execution_id;
+            const document = documents[trace.execution_id];
+            return (
+              <article className="execution-trace-item" key={trace.execution_id}>
+                <button
+                  className="execution-trace-toggle"
+                  type="button"
+                  onClick={() => toggleTrace(trace.execution_id)}
+                  aria-expanded={isOpen}
+                >
+                  <div>
+                    <strong>{trace.execution_kind === "decide" ? "판단" : "실행"}</strong>
+                    <code>{trace.execution_id}</code>
+                  </div>
+                  <div className="execution-trace-summary-meta">
+                    <span>{trace.status}</span>
+                    <span>{trace.worker}</span>
+                    <span>{formatDateTime(trace.trace_created_at)}</span>
+                  </div>
+                </button>
+                {isOpen && (
+                  <div className="execution-trace-document">
+                    {loadingId === trace.execution_id && (
+                      <p><Loader2 className="spin" size={16} /> 기록을 불러오는 중입니다.</p>
+                    )}
+                    {errors[trace.execution_id] && (
+                      <p className="execution-trace-error">{errors[trace.execution_id]}</p>
+                    )}
+                    {document && (
+                      <>
+                        <div className="execution-trace-flags">
+                          <Badge tone={document.complete ? "success" : "warning"}>
+                            {document.complete ? "전체 기록" : "일부 기록"}
+                          </Badge>
+                          <span>도구 {document.summary.tool_count}개</span>
+                          <span>파싱 오류 {document.summary.parse_errors}개</span>
+                          <span>redaction: {document.redaction}</span>
+                        </div>
+                        {document.phases.map((phase, phaseIndex) => (
+                          <section
+                            className="execution-trace-phase"
+                            key={`${trace.execution_id}-${phase.phase}-${phaseIndex}`}
+                          >
+                            <header>
+                              <strong>{phase.phase}</strong>
+                              <span>exit: {phase.returncode ?? "—"}</span>
+                              {phase.timed_out && <Badge tone="warning">시간 초과</Badge>}
+                              {phase.cancelled && <Badge tone="warning">중지됨</Badge>}
+                            </header>
+                            {phase.cancel_reason && <p>reason: {phase.cancel_reason}</p>}
+                            {phase.tools.length === 0 ? (
+                              <p className="execution-trace-empty">이 단계에는 기록된 도구 호출이 없습니다.</p>
+                            ) : (
+                              <div className="execution-tool-list">
+                                {phase.tools.map((tool, toolIndex) => (
+                                  <article
+                                    className="execution-tool-item"
+                                    key={`${tool.call_id}-${toolIndex}`}
+                                  >
+                                    <header>
+                                      <strong>{tool.name}</strong>
+                                      <code>{tool.call_id}</code>
+                                      <Badge tone={tool.is_error ? "danger" : tool.status === "completed" ? "success" : "warning"}>
+                                        {tool.is_error ? "오류" : tool.status === "completed" ? "완료" : "중단"}
+                                      </Badge>
+                                      {tool.duration_ms !== null && <span>{tool.duration_ms}ms</span>}
+                                    </header>
+                                    <details>
+                                      <summary>입력 인수</summary>
+                                      <pre>{traceValueText(tool.arguments)}</pre>
+                                    </details>
+                                    <details>
+                                      <summary>실행 결과</summary>
+                                      <pre>{traceValueText(tool.result)}</pre>
+                                    </details>
+                                  </article>
+                                ))}
+                              </div>
+                            )}
+                          </section>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timeline, executionTraces, executionTraceError, onRefresh, runAction }) {
   const { formatDateTime } = useI18n();
   const facts = detail.facts;
   const steps = detail.steps;
@@ -3340,16 +3535,22 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
   const step = selected?.type === "step" ? steps.find((item) => item.id === selected.id) : null;
   const goal = selected?.type === "goal" ? (detail.goals || []).find((item) => item.id === selected.id) : null;
   const finding = selected?.type === "finding" ? (detail.findings || []).find((item) => item.id === selected.id) : null;
+  const factTraces = fact?.producer_execution_id
+    ? executionTraces.filter((trace) => trace.execution_id === fact.producer_execution_id)
+    : [];
+  const stepTraces = step
+    ? executionTraces.filter((trace) => trace.step_id === step.id)
+    : [];
   const tabs = [
-    ["details", "详情", null],
-    ["hints", "提示", detail.hints.length],
-    ["logs", "日志", steps.length],
-    ["timeline", "时间线", timeline.length],
+    ["details", "상세", null],
+    ["hints", "힌트", detail.hints.length],
+    ["logs", "실행 기록", executionTraces.length],
+    ["timeline", "타임라인", timeline.length],
   ];
 
   const claimStep = async () => {
     if (!step) return;
-    await runAction("步骤已认领", () =>
+    await runAction("Step을 수동 할당했습니다", () =>
       apiRequest(`/projects/${detail.project.id}/steps/${step.id}/heartbeat`, {
         method: "POST",
         body: { worker: HUMAN_WORKER },
@@ -3360,7 +3561,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
 
   const releaseStep = async () => {
     if (!step) return;
-    await runAction("步骤已释放", () =>
+    await runAction("Step 할당을 해제했습니다", () =>
       apiRequest(`/projects/${detail.project.id}/steps/${step.id}/release`, {
         method: "POST",
         body: { worker: step.worker || HUMAN_WORKER },
@@ -3385,76 +3586,101 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
             {!selected && (
               <>
                 <div className="detail-card">
-                  <span>项目</span>
+                  <span>프로젝트</span>
                   <h3>{detail.project.title}</h3>
                   <p>{detail.project.id}</p>
                   <div className="detail-grid">
-                    <MiniStat label="事实" value={facts.length} />
-                    <MiniStat label="目标" value={(detail.goals || []).length} />
-                    <MiniStat label="步骤" value={steps.length} />
-                    <MiniStat label="发现" value={(detail.findings || []).length} />
+                    <MiniStat label="Fact" value={facts.length} />
+                    <MiniStat label="목표" value={(detail.goals || []).length} />
+                    <MiniStat label="Step" value={steps.length} />
+                    <MiniStat label="Finding" value={(detail.findings || []).length} />
                   </div>
                 </div>
                 <ProjectCampaignPanel campaign={campaign} />
+                <ExecutionTraceHistory
+                  projectId={detail.project.id}
+                  traces={executionTraces}
+                  loadError={executionTraceError}
+                  title="저장된 판단 및 실행 기록"
+                />
               </>
             )}
             {fact && (
               <div className="detail-card">
-                <span>事实</span>
+                <span>Fact</span>
                 <h3>{fact.id}</h3>
                 <p>{fact.description}</p>
+                {fact.producer_execution_id && (
+                  <div className="detail-meta">
+                    <span>producer_execution_id: {fact.producer_execution_id}</span>
+                  </div>
+                )}
+                {fact.producer_execution_id && (
+                  <ExecutionTraceHistory
+                    projectId={detail.project.id}
+                    traces={factTraces}
+                    loadError={executionTraceError}
+                    title="이 Fact를 만든 실행 기록"
+                  />
+                )}
               </div>
             )}
             {step && (
               <div className="detail-card">
-                <span>步骤</span>
+                <span>Step</span>
                 <h3>{step.id}</h3>
                 <p>{step.description}</p>
                 <div className="detail-meta">
-                  <span>来源：{(step.from || []).join(", ")}</span>
-                  <span>产出：{step.to || "未完成"}</span>
-                  <span>创建者：{step.creator}</span>
-                  <span>Worker：{step.worker || "未认领"}</span>
+                  <span>입력 Fact: {(step.from || []).join(", ")}</span>
+                  <span>출력 Fact: {step.to || "미완료"}</span>
+                  <span>생성자: {step.creator}</span>
+                  <span>Worker: {step.worker || "미할당"}</span>
                 </div>
                 {!step.to && (
                   <div className="button-row">
                     {!step.worker ? (
                       <button className="primary-outline compact" type="button" onClick={claimStep}>
                         <Activity size={16} />
-                        认领
+                        수동 할당
                       </button>
                     ) : (
                       <button className="ghost-button compact" type="button" onClick={releaseStep}>
                         <Pause size={16} />
-                        释放
+                        할당 해제
                       </button>
                     )}
                   </div>
                 )}
+                <ExecutionTraceHistory
+                  projectId={detail.project.id}
+                  traces={stepTraces}
+                  loadError={executionTraceError}
+                  title="이 Step의 실행 기록"
+                />
               </div>
             )}
             {goal && (
               <div className="detail-card">
-                <span>目标</span>
+                <span>목표</span>
                 <h3>{goal.id}</h3>
                 <p>{goal.description}</p>
                 <div className="detail-meta">
-                  <span>状态：{goal.status}</span>
-                  <span>父目标：{goal.parent_goal_id || "顶层目标"}</span>
-                  <span>完成证据：{(goal.from || []).join(", ") || "暂无"}</span>
+                  <span>상태: {goal.status}</span>
+                  <span>상위 목표: {goal.parent_goal_id || "최상위 목표"}</span>
+                  <span>완료 근거: {(goal.from || []).join(", ") || "없음"}</span>
                 </div>
               </div>
             )}
             {finding && (
               <div className="detail-card">
-                <span>发现</span>
+                <span>Finding</span>
                 <h3>{finding.title || finding.id}</h3>
                 <p>{finding.description}</p>
                 <div className="detail-meta">
                   <span>ID：{finding.id}</span>
-                  <span>类型：{finding.kind}</span>
-                  <span>等级：{finding.severity}</span>
-                  <span>关联事实：{finding.fact_id || "暂无"}</span>
+                  <span>종류: {finding.kind}</span>
+                  <span>등급: {finding.severity}</span>
+                  <span>연결 Fact: {finding.fact_id || "없음"}</span>
                 </div>
               </div>
             )}
@@ -3463,7 +3689,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
         {tab === "hints" && (
           <div className="timeline-list">
             {detail.hints.length === 0 ? (
-              <EmptyState title="暂无提示" />
+              <EmptyState title="저장된 힌트가 없습니다" />
             ) : (
               detail.hints.map((hint) => (
                 <InspectorListItem
@@ -3478,6 +3704,12 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
         )}
         {tab === "logs" && (
           <div className="timeline-list">
+            <ExecutionTraceHistory
+              projectId={detail.project.id}
+              traces={executionTraces}
+              loadError={executionTraceError}
+              title="실제 도구 실행 기록"
+            />
             {steps.map((item) => (
               <InspectorListItem
                 key={item.id}
@@ -3495,7 +3727,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
         {tab === "timeline" && (
           <div className="timeline-list">
             {timeline.length === 0 ? (
-              <EmptyState title="暂无时间线" />
+              <EmptyState title="저장된 타임라인이 없습니다" />
             ) : (
               timeline.map((event) => (
                 <InspectorListItem
@@ -3632,7 +3864,8 @@ function findingConfidenceTone(confidence) {
   return "warning";
 }
 
-function IntentModal({ fromIds, facts, onClose, onSubmit }) {
+function IntentModal({ title, fromIds, facts, onClose, onSubmit }) {
+  const { t } = useI18n();
   const [form, setForm] = useState({
     from: fromIds,
     description: "",
@@ -3656,10 +3889,10 @@ function IntentModal({ fromIds, facts, onClose, onSubmit }) {
   };
 
   return (
-    <Modal title="新增执行步骤" onClose={onClose}>
+    <Modal title={title || t("intent.title")} onClose={onClose}>
       <form className="stack-form modal-body" onSubmit={submit}>
         <label>
-          <span>来源事实</span>
+          <span>{t("intent.inputFacts")}</span>
           <select
             multiple
             value={form.from}
@@ -3675,7 +3908,7 @@ function IntentModal({ fromIds, facts, onClose, onSubmit }) {
           </select>
         </label>
         <label>
-          <span>步骤描述</span>
+          <span>{t("intent.description")}</span>
           <textarea
             rows={5}
             value={form.description}
@@ -3684,16 +3917,16 @@ function IntentModal({ fromIds, facts, onClose, onSubmit }) {
           />
         </label>
         <label>
-          <span>直接认领给 Worker（可选）</span>
+          <span>{t("intent.worker")}</span>
           <input value={form.worker} onChange={(event) => setForm({ ...form, worker: event.target.value })} />
         </label>
         <div className="modal-footer">
           <button className="ghost-button" type="button" onClick={onClose}>
-            取消
+            {t("common.cancel")}
           </button>
           <button className="primary-button compact" type="submit" disabled={saving || !form.from.length}>
             {saving ? <Loader2 className="spin" size={18} /> : <Plus size={18} />}
-            保存
+            {t("intent.save")}
           </button>
         </div>
       </form>
@@ -3709,9 +3942,12 @@ function TextActionModal({
   defaultValue = "",
   multiline = true,
   placeholder,
-  submitLabel = "保存",
-  cancelLabel = "取消",
+  submitLabel,
+  cancelLabel,
 }) {
+  const { t } = useI18n();
+  const resolvedSubmitLabel = submitLabel || t("intent.save");
+  const resolvedCancelLabel = cancelLabel || t("common.cancel");
   const draftController = useRef(null);
   if (!draftController.current) {
     draftController.current = createTextActionDraftController(defaultValue);
@@ -3758,11 +3994,11 @@ function TextActionModal({
         </label>
         <div className="modal-footer">
           <button className="ghost-button" type="button" onClick={onClose}>
-            {cancelLabel}
+            {resolvedCancelLabel}
           </button>
           <button className="primary-button compact" type="submit" disabled={saving}>
             {saving ? <Loader2 className="spin" size={18} /> : <Save size={18} />}
-            {submitLabel}
+            {resolvedSubmitLabel}
           </button>
         </div>
       </form>

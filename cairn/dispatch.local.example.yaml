@@ -34,14 +34,20 @@ tasks:
     conclude_timeout: 120
 
 # Optional. If omitted: workspace_root defaults to the dispatcher's current directory,
-# completed_action defaults to keep. Each project gets an isolated <workspace_root>/<project_id>/.
+# private_root defaults to <workspace_root>/.cairn-private, and completed_action defaults to keep.
+# Each project gets an isolated <workspace_root>/<project_id>/; transient prompts and snapshots
+# are staged under private_root and removed after each attempt.
 local:
   # workspace_root: "/data/cairn-runs"
+  # private_root: "/data/cairn-private"
   completed_action: keep       # keep | remove
 
 # Extra environment variables for every local worker process.
 # common_env:
-#   # Optional: use this when `pi` on PATH is a wrapper rather than the real CLI.
+#   # Preferred shell-free command prefix, especially on Windows. This JSON array
+#   # preserves spaces and metacharacters without invoking cmd.exe or a POSIX shell.
+#   PI_CLI_COMMAND_JSON: '["C:\\Program Files\\nodejs\\node.exe", "C:\\path\\to\\pi\\dist\\cli.js"]'
+#   # Legacy single-executable override. Use only when the value is a real executable.
 #   PI_CLI: "/absolute/path/to/pi"
 #   https_proxy: "http://127.0.0.1:7897"
 #   http_proxy: "http://127.0.0.1:7897"

@@ -7,12 +7,17 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import uuid
 
 from pydantic import ValidationError
 
 from cairn.dispatcher.protocol.client import DecisionIdentity
+from cairn.dispatcher.runtime.fs import (
+    fsync_directory_if_supported,
+    restrict_private_directory,
+)
 from cairn.server.models import PlanDeltaRequest, ProjectDetail, ProjectMeta
 
 
@@ -34,6 +39,9 @@ _RELEASE_OUTCOMES = {
     "snapshot_rejected", "executor_submit_failed",
 }
 _AUTHORITY_CONTEXTS = {"snapshot_pending", "running", "release_pending"}
+_NON_RUNNABLE_TRACE_STATUSES = {
+    "commit_pending", "release_pending", "authority_pending", "needs_attention", "done",
+}
 _MAX_REASON = 512
 _CONTEXT_POLICY = "rabbit:decision-context:full-v1"
 _ALLOWED_FIELDS = {
@@ -53,7 +61,9 @@ class DecisionRecoveryStore:
     def __init__(self, root: Path):
         self.root = root
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        root.chmod(0o700)
+        restrict_private_directory(root)
+        self._confirmed_save_lock = threading.Lock()
+        self._confirmed_saves: dict[str, tuple[object, ...]] = {}
 
     def _path(self, project_id: str) -> Path:
         digest = hashlib.sha256(project_id.encode()).hexdigest()
@@ -115,9 +125,35 @@ class DecisionRecoveryStore:
                 os.fsync(handle.fileno())
             os.replace(temporary, path)
             self._fsync_directory()
+            confirmation = (
+                persisted.get("execution_id"),
+                persisted.get("project_epoch"),
+                persisted.get("generation"),
+                persisted.get("status"),
+            )
+            with self._confirmed_save_lock:
+                self._confirmed_saves[persisted["project_id"]] = confirmation
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+
+    def confirmed_non_runnable(
+        self,
+        project_id: str,
+        identity: DecisionIdentity,
+    ) -> bool:
+        with self._confirmed_save_lock:
+            confirmation = self._confirmed_saves.get(project_id)
+        if confirmation is None:
+            return False
+        return (
+            confirmation[:3] == (
+                identity.execution_id,
+                identity.project_epoch,
+                identity.generation,
+            )
+            and confirmation[3] in _NON_RUNNABLE_TRACE_STATUSES
+        )
 
     def new_record(self, project: ProjectMeta, worker, trigger: str, worker_identity: str) -> dict:
         return {
@@ -392,8 +428,4 @@ class DecisionRecoveryStore:
             raise ValueError("Decision snapshot identity mismatch")
 
     def _fsync_directory(self) -> None:
-        directory = os.open(self.root, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        fsync_directory_if_supported(self.root)

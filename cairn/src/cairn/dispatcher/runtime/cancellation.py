@@ -14,19 +14,22 @@ class TaskCancellation:
     def attach_process(self, process: ExecProcess | None) -> None:
         with self._lock:
             self._process = process
-            reason = self._reason
-        if process is not None and reason is not None:
-            process.cancel(reason)
+            if process is not None and self._reason is not None:
+                # Latch the process-local veto before exposing the attachment.
+                process.cancel(self._reason)
 
     def cancel(self, reason: str) -> bool:
         with self._lock:
             already_cancelled = self._reason is not None
+            process = self._process
+            # Forward under the same publication lock. Final process release and
+            # process.cancel() then race on the process lock with no state where
+            # cancellation is published but the launch veto is not latched.
+            if process is not None:
+                process.cancel(self._reason or reason)
             if not already_cancelled:
                 self._reason = reason
-            process = self._process
-        if process is not None:
-            process.cancel(reason)
-        return not already_cancelled
+            return not already_cancelled
 
     @property
     def is_cancelled(self) -> bool:

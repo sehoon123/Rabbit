@@ -409,6 +409,44 @@ def _plan_delta(identity: DecisionIdentity) -> dict:
     }
 
 
+def test_post_replace_sync_failure_is_not_a_confirmed_trace_seal(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record, identity, content = _record(store, project)
+    record.update(
+        status="running",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=content.decode(),
+    )
+    store.save(record)
+    assert not store.confirmed_non_runnable(project.project.id, identity)
+
+    record.update(status="commit_pending", plan_delta=_plan_delta(identity))
+    with monkeypatch.context() as context:
+        context.setattr(
+            store,
+            "_fsync_directory",
+            lambda: (_ for _ in ()).throw(OSError("directory sync failed")),
+        )
+        with pytest.raises(OSError, match="directory sync failed"):
+            store.save(record)
+
+    assert store.load(project.project.id)["status"] == "commit_pending"
+    assert not store.confirmed_non_runnable(project.project.id, identity)
+    store.save(record)
+    assert store.confirmed_non_runnable(project.project.id, identity)
+
+
 def _v2_record(
     store: DecisionRecoveryStore,
     project,

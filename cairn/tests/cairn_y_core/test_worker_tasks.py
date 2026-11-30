@@ -30,7 +30,7 @@ from cairn.server.models import (
 )
 from cairn.dispatcher.prompting import operator_context
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
-from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.process import ProcessResult, ProcessStartRejected
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
@@ -185,7 +185,9 @@ def test_worker_process_admission_runs_after_lookup_and_before_start() -> None:
     events: list[str] = []
 
     class Process:
-        def start(self) -> None:
+        def start(self, admission=None) -> None:
+            if admission is not None and not admission():
+                raise ProcessStartRejected("rejected")
             events.append("start")
 
     class Backend:
@@ -202,6 +204,47 @@ def test_worker_process_admission_runs_after_lookup_and_before_start() -> None:
         )
 
     assert events == ["lookup", "admission"]
+
+
+def test_worker_process_latches_cancellation_before_spawn() -> None:
+    cancellation = TaskCancellation()
+    cancellation.cancel("project stopped during setup")
+
+    class Process:
+        started = False
+        cancelled = False
+
+        def start(self, admission=None) -> None:
+            if admission is not None and not admission():
+                raise ProcessStartRejected("cancelled")
+            self.started = True
+
+        def cancel(self, _reason: str) -> None:
+            self.cancelled = True
+
+        def kill(self) -> None:
+            return None
+
+    process = Process()
+
+    class Backend:
+        @staticmethod
+        def build_exec_process(*_args, **_kwargs):
+            return process
+
+    with pytest.raises(common.WorkerProcessAdmissionError):
+        common.run_worker_process(
+            Backend(),
+            "container",
+            make_config().workers[0],
+            ["command"],
+            phase="execute",
+            timeout_seconds=10,
+            cancellation=cancellation,
+        )
+
+    assert process.cancelled
+    assert not process.started
 
 
 @pytest.mark.parametrize(
@@ -1258,7 +1301,9 @@ def test_decide_final_admission_renews_before_start_and_commit_clears_attempts(
     class Process:
         started = False
 
-        def start(self) -> None:
+        def start(self, admission=None) -> None:
+            if admission is not None and not admission():
+                raise ProcessStartRejected("rejected")
             self.started = True
             saved = store.load(project.project.id)
             assert saved["lease_expires_at"] == "2098-01-01T00:00:00Z"
@@ -1363,8 +1408,16 @@ def test_decide_post_renewal_veto_during_final_lease_save_never_starts_process(
     class Process:
         started = False
 
-        def start(self) -> None:
+        def start(self, admission=None) -> None:
+            if admission is not None and not admission():
+                raise ProcessStartRejected("rejected")
             self.started = True
+
+        def cancel(self, _reason: str) -> None:
+            return None
+
+        def kill(self) -> None:
+            return None
 
     process = Process()
 
@@ -1575,7 +1628,9 @@ def test_decide_final_admission_failure_builds_but_never_starts_process(
     class Process:
         started = False
 
-        def start(self) -> None:
+        def start(self, admission=None) -> None:
+            if admission is not None and not admission():
+                raise ProcessStartRejected("rejected")
             self.started = True
 
     process = Process()
@@ -1626,7 +1681,9 @@ def test_decide_lookup_latched_lease_failure_never_starts_process(
     class Process:
         started = False
 
-        def start(self) -> None:
+        def start(self, admission=None) -> None:
+            if admission is not None and not admission():
+                raise ProcessStartRejected("rejected")
             self.started = True
 
     process = Process()

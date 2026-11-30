@@ -429,6 +429,90 @@ def test_runtime_event_same_read_warns_and_retries_with_saturated_admission(capl
     assert "project:proj_001:needs_reconciliation" in loop._log_state
 
 
+def test_diagnostic_trace_sweep_uses_separate_executor_without_authority_reads(
+    tmp_path,
+) -> None:
+    from cairn.dispatcher.models import RunningTask
+    from cairn.dispatcher.scheduler import loop as loop_module
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    identity = make_execute_identity()
+    receipt_identity = make_decision_identity()
+    authority_future: Future[str] = Future()
+    receipt_future: Future[str] = Future()
+    loop.futures = {
+        authority_future: RunningTask(
+            "proj_001",
+            "execute",
+            "test-worker",
+            None,
+            execution_identity=identity,
+            release_key="release-key",
+        ),
+        receipt_future: RunningTask(
+            "proj_002",
+            "decision_receipt",
+            None,
+            None,
+            execution_identity=receipt_identity,
+            release_key="decision-release-key",
+        ),
+    }
+    loop.step_recovery = type(
+        "Store",
+        (),
+        {
+            "root": tmp_path / "step-recovery",
+            "for_step": lambda *_args: (_ for _ in ()).throw(
+                AssertionError("diagnostics must not read authority checkpoints")
+            ),
+        },
+    )()
+    loop.decision_recovery = type(
+        "DecisionStore",
+        (),
+        {
+            "root": tmp_path / "decision-recovery",
+            "for_decision": lambda *_args: (_ for _ in ()).throw(
+                AssertionError("diagnostics must not read decision checkpoints")
+            ),
+        },
+    )()
+    loop._project_scheduling_view = lambda *_args: (_ for _ in ()).throw(
+        AssertionError("diagnostics must not call the scheduling endpoint")
+    )
+    loop.client = object()
+    loop.diagnostic_future = None
+    loop.diagnostic_cursor = {"execute": "last-execute", "decide": "last-decide"}
+    submitted = []
+
+    class DiagnosticExecutor:
+        @staticmethod
+        def submit(*args):
+            submitted.append(args)
+            return Future()
+
+    loop.diagnostic_executor = DiagnosticExecutor()
+    loop._queue_execute_trace_sweep()
+
+    assert submitted[0][0] is loop_module.run_diagnostic_trace_sweep
+    assert submitted[0][1] is loop.client
+    assert submitted[0][2] is loop.step_recovery
+    assert submitted[0][3] is loop.decision_recovery
+    assert submitted[0][4] == tuple(loop.config.workers)
+    assert submitted[0][5] == frozenset({
+        identity.execution_id,
+        receipt_identity.execution_id,
+    })
+    assert submitted[0][6] == {
+        "execute": "last-execute",
+        "decide": "last-decide",
+    }
+    assert isinstance(loop.diagnostic_future, Future)
+    assert list(loop.futures) == [authority_future, receipt_future]
+
+
 def test_runtime_event_uncertain_retry_preserves_owned_warning_dedup(caplog) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()

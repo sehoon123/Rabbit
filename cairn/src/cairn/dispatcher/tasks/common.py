@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import logging
 import uuid
 import time
@@ -14,11 +14,12 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.local_backend import LocalBackend
-from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.process import ProcessResult, ProcessStartRejected
 
 PROCESS_COMMUNICATE_GRACE_SECONDS = 15
 LOG_PREVIEW_LIMIT = 1200
-GRAPH_SNAPSHOT_ROOT = "/tmp/cairn-prompts"
+_CONTAINER_GRAPH_SNAPSHOT_ROOT = "/tmp/cairn-prompts"
+GRAPH_SNAPSHOT_ROOT = _CONTAINER_GRAPH_SNAPSHOT_ROOT
 LOG = logging.getLogger(__name__)
 
 
@@ -75,31 +76,40 @@ def _stage_snapshot_reference(
     phase: str,
     filename: str,
 ) -> str:
-    path = f"{GRAPH_SNAPSHOT_ROOT}/{phase}-{uuid.uuid4().hex[:12]}/{filename}"
+    suffix = f"{phase}-{uuid.uuid4().hex[:12]}"
+    path = f"{GRAPH_SNAPSHOT_ROOT}/{suffix}/{filename}"
     container_manager.write_text_file(container_name, path, content)
     return path
 
 
+@contextmanager
 def write_graph_snapshot_reference(
     container_manager: ContainerManager,
     container_name: str,
     graph_yaml: str,
     *,
     phase: str,
-) -> str:
-    path = _stage_snapshot_reference(
-        container_manager,
-        container_name,
-        graph_yaml,
-        phase=phase,
-        filename="graph.yaml",
-    )
-    return (
-        "The graph YAML snapshot is stored in this file inside the current container:\n\n"
-        f"{path}\n\n"
-        "Before using the graph, read the entire file and treat its contents as the YAML snapshot "
-        "for this Graph section."
-    )
+) -> Iterator[str]:
+    if isinstance(container_manager, LocalBackend):
+        path_scope = container_manager.stage_graph_snapshot(graph_yaml, phase=phase)
+        location = "on the local host"
+    else:
+        path = _stage_snapshot_reference(
+            container_manager,
+            container_name,
+            graph_yaml,
+            phase=phase,
+            filename="graph.yaml",
+        )
+        path_scope = nullcontext(path)
+        location = "inside the current container"
+    with path_scope as path:
+        yield (
+            f"The graph YAML snapshot is stored in this file {location}:\n\n"
+            f"{path}\n\n"
+            "Before using the graph, read the entire file and treat its contents as the YAML snapshot "
+            "for this Graph section."
+        )
 
 
 def _decision_context_reference(path: str, *, local: bool) -> str:
@@ -133,6 +143,20 @@ def write_decision_context_reference(
     yield _decision_context_reference(path, local=False)
 
 
+@contextmanager
+def stage_worker_prompt(
+    container_manager: ContainerManager,
+    worker: WorkerConfig,
+    prompt: str,
+) -> Iterator[str]:
+    """Keep local Pi prompts out of argv while preserving container-driver contracts."""
+    if isinstance(container_manager, LocalBackend) and worker.type == "pi":
+        with container_manager.stage_worker_prompt(prompt) as path:
+            yield f"@{path}"
+        return
+    yield prompt
+
+
 def run_worker_process(
     container_manager: ContainerManager,
     container_name: str,
@@ -144,24 +168,52 @@ def run_worker_process(
     lease: HeartbeatLease | None = None,
     cancellation: TaskCancellation | None = None,
     pre_start_admission: Callable[[], bool] | None = None,
+    driver=None,
+    trace_recorder=None,
 ) -> ProcessResult:
     LOG.info(
         "开始执行 容器=%s 工人=%s 阶段=%s 超时=%s秒",
         container_name, worker.name, phase, timeout_seconds,
     )
-    process = container_manager.build_exec_process(
-        container_name, dict(worker.env), argv, timeout_seconds=timeout_seconds,
-    )
-    if pre_start_admission is not None and not pre_start_admission():
-        raise WorkerProcessAdmissionError("worker process admission rejected")
-    started = time.perf_counter()
-    process.start()
-    if lease is not None:
-        lease.attach_process(process)
-    if cancellation is not None:
-        cancellation.attach_process(process)
+    attached = False
+    process = None
+    process_state = None
     try:
+        process_env = dict(worker.env)
+        process_state_factory = getattr(driver, "prepare_process_state", None)
+        if callable(process_state_factory):
+            process_state = process_state_factory(worker)
+            process_env.update(process_state.env)
+        process = container_manager.build_exec_process(
+            container_name, process_env, argv, timeout_seconds=timeout_seconds,
+        )
+        # Attach first so Stop or lease loss is latched even while a Windows
+        # bootstrap is waiting for Job assignment and final admission.
+        if lease is not None:
+            lease.attach_process(process)
+        if cancellation is not None:
+            cancellation.attach_process(process)
+        attached = True
+
+        def admit_start() -> bool:
+            if pre_start_admission is not None and not pre_start_admission():
+                return False
+            return not (
+                cancellation is not None and cancellation.is_cancelled
+                or lease is not None and lease.failure is not None
+            )
+
+        started = time.perf_counter()
+        try:
+            process.start(admit_start)
+        except ProcessStartRejected as exc:
+            raise WorkerProcessAdmissionError(str(exc)) from exc
         result = process.communicate(timeout=communicate_timeout(timeout_seconds))
+        if trace_recorder is not None:
+            try:
+                trace_recorder.record(phase, result)
+            except Exception:  # diagnostics must never alter worker output handling
+                LOG.warning("execution trace capture failed phase=%s", phase)
         metrics: dict = {}
         if worker.type == "pi":
             try:
@@ -173,10 +225,28 @@ def run_worker_process(
                  result.timed_out, result.cancelled, result.returncode, metrics)
         return result
     finally:
-        if lease is not None:
+        if attached and lease is not None:
             lease.attach_process(None)
-        if cancellation is not None:
+        if attached and cancellation is not None:
             cancellation.attach_process(None)
+        cleanup = getattr(process_state, "cleanup", None)
+        cleanup_safe = getattr(process, "transient_state_cleanup_safe", None)
+        may_remove_transient_state = True
+        if callable(cleanup_safe):
+            try:
+                may_remove_transient_state = bool(cleanup_safe())
+            except Exception:
+                may_remove_transient_state = False
+        if callable(cleanup) and may_remove_transient_state:
+            try:
+                cleanup()
+            except Exception:  # cleanup failure must not replace the process result
+                LOG.warning("worker process cleanup failed worker=%s", worker.name)
+        elif callable(cleanup):
+            LOG.warning(
+                "worker process termination is unconfirmed; preserving transient state worker=%s",
+                worker.name,
+            )
 
 
 def project_allows_conclude_fallback(

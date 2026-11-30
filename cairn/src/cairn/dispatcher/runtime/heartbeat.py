@@ -117,9 +117,9 @@ class HeartbeatLease:
     def attach_process(self, process: ExecProcess | None) -> None:
         with self._lock:
             self._process = process
-            failed = self._failure is not None
-        if process is not None and failed:
-            process.kill()
+            if process is not None and self._failure is not None:
+                # Latch the process-local veto before exposing the attachment.
+                process.kill()
 
     @property
     def failure(self) -> HeartbeatFailure | None:
@@ -150,11 +150,13 @@ class HeartbeatLease:
         with self._lock:
             if self._failure is not None:
                 return
-            self._failure = HeartbeatFailure(status_code, text)
             process = self._process
+            # Forward under the publication lock so a recorded lease failure can
+            # never precede the process-local launch veto.
+            if process is not None:
+                process.kill()
+            self._failure = HeartbeatFailure(status_code, text)
         LOG.warning(
             "心跳失败 scope=%s 工人=%s 状态=%s",
             self._scope, self._worker_name, status_code,
         )
-        if process is not None:
-            process.kill()

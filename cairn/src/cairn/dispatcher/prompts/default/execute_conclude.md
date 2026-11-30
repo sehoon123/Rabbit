@@ -6,6 +6,7 @@ You will receive a YAML snapshot of the FGS graph and the Current Step you were 
 
 # Output Requirements
 Return only one raw JSON object. Do not output anything else. The JSON must be valid, including proper escaping of quotation marks.
+Write model-authored human-readable descriptions, Finding titles, and Finding descriptions in Korean by default. Preserve raw commands, paths, URLs, IDs, protocol tokens, JSON keys, and quoted evidence exactly; do not translate those technical values.
 
 When rejecting, return:
 ```json

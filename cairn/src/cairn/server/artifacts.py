@@ -20,6 +20,7 @@ from cairn.server.commands import (
     record_receipt,
 )
 from cairn.server.db import get_conn
+from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
 from cairn.server.executions import require_active_execute
 from cairn.server.models import ArtifactMetadata, ArtifactProvenance, RegisterArtifactRequest
 from cairn.server.services import utcnow
@@ -380,6 +381,8 @@ def register_artifact(
     path = f"/projects/{project_id}/artifacts"
     if body.provenance is not None:
         raise HTTPException(422, "Artifact provenance authority is not available")
+    if body.media_type == EXECUTION_TRACE_MEDIA_TYPE:
+        raise HTTPException(422, "Execution trace media type is reserved for diagnostic upload")
     request_hash = _request_hash(
         path=path,
         body=body,

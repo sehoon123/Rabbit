@@ -165,6 +165,7 @@ class ContainerConfig(BaseModel):
 
 class LocalConfig(BaseModel):
     workspace_root: str | None = None
+    private_root: str | None = None
     completed_action: LocalCompletedAction = "keep"
 
 
@@ -236,6 +237,10 @@ class WorkerConfig(BaseModel):
                         f"worker {self.name} Pi SDK Execute does not support routing env names: "
                         f"{', '.join(unsupported)}"
                     )
+                if self.env.get("PI_CLI_COMMAND_JSON", "").strip():
+                    raise ValueError(
+                        f"worker {self.name} Pi SDK Execute does not support PI_CLI_COMMAND_JSON"
+                    )
             provider_api = self.env.get("PI_PROVIDER_API")
             if provider_api in {"openai", "openai-chat-completions"}:
                 # Pi's custom-provider schema calls the Chat Completions
@@ -243,6 +248,9 @@ class WorkerConfig(BaseModel):
                 # spellings but keep one canonical value at runtime.
                 self.env = {**self.env, "PI_PROVIDER_API": "openai-completions"}
             _validate_optional_positive_int_env(self.name, self.env, "PI_MODEL_CONTEXT_WINDOW")
+            command_json = self.env.get("PI_CLI_COMMAND_JSON", "").strip()
+            if command_json:
+                parse_pi_cli_command_json(command_json)
         if self.type == "mock":
             resolve_mock_behavior(self.name, self.env)
         return self
@@ -362,6 +370,29 @@ def _expand_env_placeholders(value: Any) -> Any:
             lambda match: os.environ.get(match.group(1), match.group(0)), value
         )
     return value
+
+
+def parse_pi_cli_command_json(value: str) -> tuple[str, ...]:
+    """Parse a shell-free Pi command prefix from strict JSON configuration."""
+    if type(value) is not str or not value.strip() or len(value) > 16 * 4096:
+        raise ValueError("PI_CLI_COMMAND_JSON must be a non-empty JSON string")
+    try:
+        parsed = json.loads(value)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("PI_CLI_COMMAND_JSON must be valid JSON") from exc
+    if (
+        type(parsed) is not list
+        or not 1 <= len(parsed) <= 16
+        or (type(parsed[0]) is str and not parsed[0].strip())
+        or any(
+            type(item) is not str or not item or "\x00" in item or len(item) > 4096
+            for item in parsed
+        )
+    ):
+        raise ValueError(
+            "PI_CLI_COMMAND_JSON must be an array of 1..16 non-empty strings"
+        )
+    return tuple(parsed)
 
 
 def _validate_optional_positive_int_env(worker_name: str, env: dict[str, str], key: str) -> None:

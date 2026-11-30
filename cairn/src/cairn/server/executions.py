@@ -21,6 +21,7 @@ from cairn.server.commands import (
     strict_json_loads,
 )
 from cairn.server.db import get_conn
+from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
 from cairn.server.finding_projection import sync_finding
 from cairn.server.models import (
     CreateFindingRequest,
@@ -845,13 +846,15 @@ def publish_fact_command(
                 raise HTTPException(404, f"Fact {fact_id} not found")
         for artifact_id in body.artifact_ids:
             artifact = conn.execute(
-                "SELECT project_id, execution_id FROM artifacts WHERE artifact_id = ?",
+                "SELECT project_id, execution_id, media_type FROM artifacts WHERE artifact_id = ?",
                 (artifact_id,),
             ).fetchone()
             if artifact is None or artifact["project_id"] != project_id:
                 raise HTTPException(404, f"Artifact {artifact_id} not found")
             if artifact["execution_id"] not in (None, execution_id):
                 raise HTTPException(409, f"Artifact {artifact_id} belongs to another execution")
+            if artifact["media_type"] == EXECUTION_TRACE_MEDIA_TYPE:
+                raise HTTPException(409, "Diagnostic execution traces cannot authorize Facts")
 
         fact_id = next_fact_id(conn, project_id)
         conn.execute(

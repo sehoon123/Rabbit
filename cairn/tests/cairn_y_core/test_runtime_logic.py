@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
 
 from cairn.dispatcher.config import ContainerConfig
 from cairn.dispatcher.protocol.client import ApiResult
@@ -57,6 +58,75 @@ def test_task_cancellation_keeps_first_reason_and_cancels_late_process() -> None
     process = FakeProcess()
     cancellation.attach_process(process)
     assert process.cancelled == ["project stopped"]
+
+
+def test_cancellation_publication_waits_for_process_launch_veto() -> None:
+    cancellation = TaskCancellation()
+    veto_entered = threading.Event()
+    allow_veto = threading.Event()
+    read_done = threading.Event()
+    observed = []
+
+    class BlockingProcess(FakeProcess):
+        def cancel(self, reason: str) -> None:
+            veto_entered.set()
+            assert allow_veto.wait(1)
+            super().cancel(reason)
+
+    process = BlockingProcess()
+    cancellation.attach_process(process)
+    cancel_thread = threading.Thread(target=lambda: cancellation.cancel("stopped"))
+    cancel_thread.start()
+    assert veto_entered.wait(1)
+
+    def read_reason() -> None:
+        observed.append(cancellation.reason)
+        read_done.set()
+
+    reader = threading.Thread(target=read_reason)
+    reader.start()
+    assert not read_done.wait(0.05)
+    allow_veto.set()
+    cancel_thread.join(1)
+    reader.join(1)
+
+    assert process.cancelled == ["stopped"]
+    assert observed == ["stopped"]
+
+
+def test_heartbeat_failure_publication_waits_for_process_launch_veto() -> None:
+    lease = HeartbeatLease(lambda: ApiResult(409, text="lost"), "intent", "worker", interval=60)
+    veto_entered = threading.Event()
+    allow_veto = threading.Event()
+    read_done = threading.Event()
+    observed = []
+
+    class BlockingProcess(FakeProcess):
+        def kill(self) -> None:
+            veto_entered.set()
+            assert allow_veto.wait(1)
+            super().kill()
+
+    process = BlockingProcess()
+    lease.attach_process(process)
+    failure_thread = threading.Thread(target=lambda: lease._fail(409, "lost"))
+    failure_thread.start()
+    assert veto_entered.wait(1)
+
+    def read_failure() -> None:
+        observed.append(lease.failure)
+        read_done.set()
+
+    reader = threading.Thread(target=read_failure)
+    reader.start()
+    assert not read_done.wait(0.05)
+    allow_veto.set()
+    failure_thread.join(1)
+    reader.join(1)
+
+    assert process.kill_count == 1
+    assert observed[0] is not None
+    assert observed[0].status_code == 409
 
 
 def test_heartbeat_failure_is_replayed_to_process_attached_later() -> None:

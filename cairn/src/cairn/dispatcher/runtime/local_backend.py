@@ -11,9 +11,24 @@ import tempfile
 from pathlib import Path
 
 from cairn.dispatcher.config import LocalConfig
+from cairn.dispatcher.runtime.fs import (
+    restrict_private_directory,
+    restrict_private_file_descriptor,
+)
 from cairn.dispatcher.runtime.local_process import LocalProcess
 
 LOG = logging.getLogger(__name__)
+
+_WORKER_CONTROL_ENV = frozenset(
+    {
+        "CAIRN_INTERNAL_TOKEN",
+        "CAIRN_DISPATCHER_INTERNAL_API",
+        "CAIRN_DISPATCHER_INTERNAL_HOST",
+        "CAIRN_DISPATCHER_INTERNAL_PORT",
+        "CAIRN_DISPATCHER_INTERNAL_TOKEN",
+        "CAIRN_DISPATCHER_INTERNAL_URL",
+    },
+)
 
 
 class LocalBackend:
@@ -39,10 +54,22 @@ class LocalBackend:
         self._config = config
         root = config.workspace_root
         self._root = Path(root).expanduser() if root else Path.cwd()
+        private_root = config.private_root
+        self._private_root = (
+            Path(private_root).expanduser()
+            if private_root
+            else self._root / ".cairn-private"
+        )
+        self._private_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        restrict_private_directory(self._private_root)
 
     @property
     def workspace_root(self) -> Path:
         return self._root
+
+    @property
+    def private_root(self) -> Path:
+        return self._private_root
 
     def close(self) -> None:
         return None
@@ -65,6 +92,9 @@ class LocalBackend:
         kill_after_seconds: int = 5,
     ) -> LocalProcess:
         merged_env = {**os.environ, **(env or {})}
+        for name in _WORKER_CONTROL_ENV:
+            merged_env.pop(name, None)
+        merged_env.setdefault("CAIRN_PYTHON", sys.executable)
         return LocalProcess(
             command,
             cwd=container_name,
@@ -81,16 +111,21 @@ class LocalBackend:
         target.write_text(content, encoding="utf-8")
 
     @contextmanager
-    def stage_decision_context(self, content: str) -> Iterator[str]:
-        """Stage one private local Decide context for exactly one task attempt."""
-        directory = Path(tempfile.mkdtemp(prefix="cairn-decide-context-"))
-        target = directory / "decision-context.yaml"
+    def _stage_private_text(
+        self,
+        content: str,
+        *,
+        prefix: str,
+        filename: str,
+    ) -> Iterator[str]:
+        directory = Path(tempfile.mkdtemp(prefix=prefix, dir=self._private_root))
+        target = directory / filename
         try:
-            directory.chmod(0o700)
+            restrict_private_directory(directory)
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             descriptor = os.open(target, flags, 0o600)
             try:
-                os.fchmod(descriptor, 0o600)
+                restrict_private_file_descriptor(descriptor)
                 with os.fdopen(descriptor, "w", encoding="utf-8", closefd=False) as handle:
                     handle.write(content)
                     handle.flush()
@@ -101,6 +136,37 @@ class LocalBackend:
         finally:
             if directory.exists():
                 shutil.rmtree(directory)
+
+    @contextmanager
+    def stage_decision_context(self, content: str) -> Iterator[str]:
+        """Stage one private local Decide context for exactly one task attempt."""
+        with self._stage_private_text(
+            content,
+            prefix="decide-context-",
+            filename="decision-context.yaml",
+        ) as path:
+            yield path
+
+    @contextmanager
+    def stage_worker_prompt(self, content: str) -> Iterator[str]:
+        """Stage one private prompt so local CLIs avoid OS command-line limits."""
+        with self._stage_private_text(
+            content,
+            prefix="worker-prompt-",
+            filename="prompt.md",
+        ) as path:
+            yield path
+
+    @contextmanager
+    def stage_graph_snapshot(self, content: str, *, phase: str) -> Iterator[str]:
+        """Stage one graph snapshot and remove it when that process attempt ends."""
+        safe_phase = "".join(character for character in phase if character.isalnum() or character == "-")
+        with self._stage_private_text(
+            content,
+            prefix=f"graph-{safe_phase or 'worker'}-",
+            filename="graph.yaml",
+        ) as path:
+            yield path
 
     def needs_completed_cleanup(self, project_id: str) -> bool:
         return self._config.completed_action == "remove" and self._project_dir(project_id).exists()

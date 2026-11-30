@@ -1,0 +1,43 @@
+# Reference shape for the bounded Windows-local MVP. tools/run-rabbit.ps1 generates
+# the runtime copy under .rabbit. Do not put a real API key in either file.
+server: http://127.0.0.1:8000
+
+runtime:
+  execution: local
+  worker_healthcheck: startup_only
+  max_workers: 1
+  max_running_projects: 1
+  max_project_workers: 1
+  interval: 3
+  healthcheck_timeout: 15
+  prompt_group: default
+
+tasks:
+  decide:
+    timeout: 300
+    max_steps: 3
+  execute:
+    timeout: 900
+    conclude_timeout: 180
+
+local:
+  workspace_root: .rabbit/workspaces
+  private_root: .rabbit/private
+  completed_action: keep
+
+workers:
+  - name: local-pi
+    type: pi
+    task_types: [decide, execute]
+    max_running: 1
+    priority: 0
+    env:
+      # The real generated value is a JSON argv array: ["node.exe", ".../dist/cli.js"].
+      PI_CLI_COMMAND_JSON: '["C:\\Program Files\\nodejs\\node.exe", "C:\\Users\\you\\AppData\\Roaming\\npm\\node_modules\\@mariozechner\\pi-coding-agent\\dist\\cli.js"]'
+      # The launcher generates a per-checkout, ACL-protected absolute path here.
+      PI_CODING_AGENT_DIR: 'C:\path\to\Rabbit\.rabbit\pi-agent\local-pi'
+      PI_MODEL: 'provider-model-id'
+      PI_BASE_URL: 'https://provider.example/v1'
+      PI_PROVIDER_API: 'openai-completions'
+      PI_API_KEY: "${PI_API_KEY}"
+      # PI_MODEL_CONTEXT_WINDOW: '32768'

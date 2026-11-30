@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import Any, Protocol, runtime_checkable
 
 from docker.errors import APIError, DockerException
@@ -29,6 +30,10 @@ class ProcessResult:
     processes_remaining: int | None = None
 
 
+class ProcessStartRejected(RuntimeError):
+    """Raised when admission or a latched stop prevents target process launch."""
+
+
 @runtime_checkable
 class ExecProcess(Protocol):
     """A worker process, regardless of whether it runs inside a container or on the host.
@@ -37,7 +42,7 @@ class ExecProcess(Protocol):
     surface so the task runners, heartbeat lease and cancellation stay backend-agnostic.
     """
 
-    def start(self) -> None: ...
+    def start(self, admission: Callable[[], bool] | None = None) -> None: ...
 
     def communicate(self, timeout: float | None) -> ProcessResult: ...
 
@@ -63,18 +68,28 @@ class ManagedProcess:
         self._cancel_reason: str | None = None
         self._read_error: str | None = None
         self._done = threading.Event()
+        self._request_lock = threading.Lock()
+        self._force_requested = False
 
-    def start(self) -> None:
-        exec_info = self._api.exec_create(
-            self._container.id,
-            self.command,
-            stdout=True,
-            stderr=True,
-            stdin=False,
-            tty=False,
-            environment=self.env,
-        )
-        self._exec_id = exec_info["Id"]
+    def start(self, admission: Callable[[], bool] | None = None) -> None:
+        if admission is not None and not admission():
+            raise ProcessStartRejected("worker process admission rejected")
+        # Linearize container creation against cancellation/lease failure. A stop
+        # that acquires this lock first latches the veto; a start that acquires it
+        # first was admitted before that stop became known to this process.
+        with self._request_lock:
+            if self._cancel_reason is not None or self._force_requested:
+                raise ProcessStartRejected("worker process start was cancelled")
+            exec_info = self._api.exec_create(
+                self._container.id,
+                self.command,
+                stdout=True,
+                stderr=True,
+                stdin=False,
+                tty=False,
+                environment=self.env,
+            )
+            self._exec_id = exec_info["Id"]
         self._reader = threading.Thread(target=self._read_stream, daemon=True)
         self._reader.start()
 
@@ -105,24 +120,31 @@ class ManagedProcess:
         )
 
     def kill(self) -> None:
-        if self._exec_id is None:
-            return
+        with self._request_lock:
+            if self._exec_id is None:
+                self._force_requested = True
+                return
+            exec_id = self._exec_id
         try:
-            details = self._api.exec_inspect(self._exec_id)
+            details = self._api.exec_inspect(exec_id)
         except DockerException as exc:
-            LOG.warning("failed to inspect exec before kill exec_id=%s error=%s", self._exec_id, exc)
+            LOG.warning("failed to inspect exec before kill exec_id=%s error=%s", exec_id, exc)
             return
         if not details.get("Running"):
             return
         pid = details.get("Pid")
         if not pid:
-            LOG.warning("container exec missing pid for kill exec_id=%s", self._exec_id)
+            LOG.warning("container exec missing pid for kill exec_id=%s", exec_id)
             return
         self._kill_pid(int(pid))
 
     def cancel(self, reason: str) -> None:
-        if self._cancel_reason is None:
-            self._cancel_reason = reason
+        with self._request_lock:
+            if self._cancel_reason is None:
+                self._cancel_reason = reason
+            if self._exec_id is None:
+                self._force_requested = True
+                return
         self.kill()
 
     def _read_stream(self) -> None:

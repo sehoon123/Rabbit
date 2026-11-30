@@ -4,6 +4,7 @@ import abc
 import re
 import uuid
 from dataclasses import dataclass
+from typing import Callable
 
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.workers.health import HealthResult
@@ -13,6 +14,16 @@ from cairn.dispatcher.workers.health import HealthResult
 class DriverResult:
     argv: list[str]
     session: str | None = None
+
+
+@dataclass(slots=True)
+class WorkerProcessState:
+    env: dict[str, str]
+    cleanup_callback: Callable[[], None] | None = None
+
+    def cleanup(self) -> None:
+        if self.cleanup_callback is not None:
+            self.cleanup_callback()
 
 
 class WorkerDriver(abc.ABC):
@@ -27,6 +38,10 @@ class WorkerDriver(abc.ABC):
         None means the driver has no host binary to verify (or is not used locally).
         """
         return None
+
+    def prepare_process_state(self, worker: WorkerConfig) -> WorkerProcessState:
+        """Return environment and an attempt-owned transient-state cleanup."""
+        return WorkerProcessState(env={})
 
     def prepare_session(self) -> str | None:
         return None

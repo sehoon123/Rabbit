@@ -17,6 +17,7 @@ import rfc8785
 
 from cairn.server import db
 from cairn.server import evidence as evidence_service
+from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
 from cairn.server.app import app as production_app
 from cairn.server.automation import _parse_stored_snapshot, build_decision_snapshot
 from cairn.server.commands import canonical_json_bytes, canonical_request_hash
@@ -672,6 +673,36 @@ def test_relation_commands_canonicalize_replay_validate_and_project_v2(evidence_
         "superseded", "confirmed_conflict", "conflict_candidate", "condition_never_bound"
     ]
     assert assessments["f2"]["status"] == "conflicted"
+
+
+def test_diagnostic_trace_cannot_authorize_operator_evidence_relation(evidence_api) -> None:
+    operator, _, _ = evidence_api
+    content = b"diagnostic-only"
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO artifacts "
+            "(artifact_id, project_id, kind, media_type, byte_length, sha256, content, "
+            "redaction, created_at) VALUES (?, 'p1', 'diagnostic', ?, ?, ?, ?, "
+            "'credentials_removed', '2026-01-01T00:00:00Z')",
+            (
+                "art_trace_diagnostic",
+                EXECUTION_TRACE_MEDIA_TYPE,
+                len(content),
+                hashlib.sha256(content).hexdigest(),
+                content,
+            ),
+        )
+    before = _counts_and_revisions()
+
+    response = _relation(
+        operator,
+        "conflict_candidate",
+        key="diagnostic-trace-support",
+        support={"kind": "artifact", "artifact_id": "art_trace_diagnostic"},
+    )
+
+    assert response.status_code == 404
+    assert _counts_and_revisions() == before
 
 
 def test_relation_v2_parser_rejects_condition_head_order_linkage_and_missing_replacement(

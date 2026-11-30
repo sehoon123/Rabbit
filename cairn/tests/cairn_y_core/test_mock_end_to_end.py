@@ -391,7 +391,9 @@ class LocalProcess:
         self._cancel_reason: str | None = None
         self._lock = threading.Lock()
 
-    def start(self) -> None:
+    def start(self, admission=None) -> None:
+        if admission is not None and not admission():
+            raise RuntimeError("worker process admission rejected")
         with self._lock:
             self._process = subprocess.Popen(
                 self.command,
