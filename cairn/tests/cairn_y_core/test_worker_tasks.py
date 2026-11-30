@@ -681,9 +681,20 @@ def test_execute_compatibility_near_arg_limit_sheds_only_context(monkeypatch) ->
     description = "x" * 126_000
     step = make_step().model_copy(update={"description": description, "goal_id": "g001"})
     project = make_project(steps=[step])
+    latest_hint = "latest-authority-hint-".ljust(1_450, "h")
+    latest_project = project.model_copy(update={
+        "hints": [Hint(
+            id="h-new",
+            content=latest_hint,
+            creator="human",
+            created_at="2026-01-01T00:00:03Z",
+        )],
+    })
+    client = FakeClient(project)
     driver = FakeDriver()
     lease = FakeLease()
 
+    monkeypatch.setattr(client, "get_project_without_evidence", lambda _: latest_project)
     monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
     monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(lease))
     results = iter([
@@ -693,19 +704,23 @@ def test_execute_compatibility_near_arg_limit_sheds_only_context(monkeypatch) ->
     monkeypatch.setattr(execute, "_run_process", lambda *_args, **_kwargs: next(results))
 
     outcome = execute.run_execute_task(
-        config, FakeClient(project), FakeContainerManager(), project,
+        config, client, FakeContainerManager(), project,
         "facts:\n- id: f001", step, worker, make_execute_identity(),
         "release-key", "commit-key", TaskCancellation(),
     )
 
     assert outcome == "success"
     [prompt] = driver.execute_prompts
-    assert 126 * 1024 < len(prompt.encode("utf-8")) <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
+    prompt_bytes = len(prompt.encode("utf-8"))
+    assert 126 * 1024 < prompt_bytes <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
+    assert latest_hint not in prompt
     assert prompt.count(description) == 1
     assert "Execution time budget:" in prompt
     assert "leave follow-up work to Decide" in prompt
     [conclude_prompt] = driver.conclude_prompts
-    assert len(conclude_prompt.encode("utf-8")) <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
+    assert conclude_prompt.count(latest_hint) == 1
+    conclude_prompt_bytes = len(conclude_prompt.encode("utf-8"))
+    assert conclude_prompt_bytes <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
     assert conclude_prompt.count(description) == 1
     assert "Dispatcher interruption reason: invalid_response" in conclude_prompt
     assert "Do not relabel these as timeouts" in conclude_prompt

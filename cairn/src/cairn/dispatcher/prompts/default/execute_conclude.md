@@ -1,5 +1,5 @@
 # Task
-This is a READ-ONLY SUMMARY phase. Available tool: read only. bash, write, edit, grep, find, and ls are NOT available, even if earlier session messages used them. Do not call unavailable tools. If an artifact is missing, state that limitation; do not recreate it. Return a short final JSON immediately when existing evidence suffices.
+READ-ONLY SUMMARY. Available tool: read only. Do not call any other tool, even if used earlier in this session. If an artifact is missing, state that limitation; do not recreate it. Return a short final JSON immediately when existing evidence suffices.
 Summarize the Current Step using only observations already verified in this session or in existing readable records of that work. Do not rerun, wait, or continue exploring.
 
 # Output Requirements
