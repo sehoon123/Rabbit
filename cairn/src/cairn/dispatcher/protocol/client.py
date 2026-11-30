@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, field
 from datetime import datetime
 from typing import Any
 import base64
@@ -553,6 +553,7 @@ class SchedulingProjectDetail:
     reconciliation_required_count: int
     reconciliation_required_step_ids: tuple[str, ...]
     decision_trigger: str | None
+    step_generations: dict[str, int] = field(default_factory=dict)
 
     @property
     def reconciliation_sample_complete(self) -> bool:
@@ -618,6 +619,13 @@ def validate_scheduling_project_response(
         raw_decision_trigger = values[header_names[3]]
         if raw_decision_trigger not in {"none", "initial", "knowledge", "event"}:
             raise ValueError("invalid Decision trigger")
+        step_generations_present = (
+            "X-Rabbit-Scheduling-Step-Generations" in values
+        )
+        raw_step_generations = values.get(
+            "X-Rabbit-Scheduling-Step-Generations", "{}",
+        )
+        step_generations = json.loads(raw_step_generations)
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError("scheduling metadata is malformed") from exc
     expected_sample_size = min(
@@ -657,8 +665,38 @@ def validate_scheduling_project_response(
     }:
         raise ValueError("scheduling metadata does not match ProjectDetail")
     visible_unclaimed = candidate_ids - sampled_ids
+    if step_generations_present and (
+        not isinstance(step_generations, dict)
+        or len(step_generations) != min(
+            unclaimed_step_count, PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
+        )
+        or any(
+            not isinstance(step_id, str)
+            or not step_id
+            or len(step_id) > 256
+            or step_id not in visible_unclaimed
+            or type(generation) is not int
+            or generation < 0
+            or generation > _IJSON_MAX_INTEGER
+            for step_id, generation in step_generations.items()
+        )
+        or raw_step_generations != json.dumps(
+            step_generations, separators=(",", ":"), ensure_ascii=True,
+        )
+    ):
+        raise ValueError("scheduling metadata is malformed")
     if reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT:
         counts_match = unclaimed_step_count == len(visible_unclaimed)
+        expected_generation_ids = [
+            step.id for step in sorted(
+                (step for step in project.steps if step.id in visible_unclaimed),
+                key=lambda step: (-step.priority, step.created_at, step.id),
+            )[:PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT]
+        ]
+        counts_match = counts_match and (
+            not step_generations_present
+            or list(step_generations) == expected_generation_ids
+        )
     else:
         cutoff = reconciliation_required_step_ids[-1]
         eligible_after_cutoff = {step_id for step_id in candidate_ids if step_id > cutoff}
@@ -681,6 +719,7 @@ def validate_scheduling_project_response(
         unclaimed_step_count=unclaimed_step_count,
         reconciliation_required_count=reconciliation_required_count,
         reconciliation_required_step_ids=tuple(reconciliation_required_step_ids),
+        step_generations=step_generations,
         decision_trigger=None if raw_decision_trigger == "none" else raw_decision_trigger,
     )
 
@@ -1739,6 +1778,8 @@ class CairnClient:
                         response.execution_id != identity.execution_id
                         or response.runtime_seq != runtime_seq
                         or response.type != type
+                        or type == "cleanup_confirmed"
+                        and response.cleanup_confirmed is not True
                     ):
                         raise ValueError("runtime event response does not match request")
                     result.data = response.model_dump(mode="json")

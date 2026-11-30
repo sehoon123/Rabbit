@@ -125,7 +125,7 @@ class WindowsJob:
 
     def active_process_count(self) -> int | None:
         if self._handle is None:
-            return 0
+            return None
         information = _BasicAccountingInformation()
         query = self._kernel32.QueryInformationJobObject
         query.argtypes = (

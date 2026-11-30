@@ -30,7 +30,11 @@ from cairn.server.models import (
 )
 from cairn.dispatcher.prompting import operator_context
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
-from cairn.dispatcher.runtime.process import ProcessResult, ProcessStartRejected
+from cairn.dispatcher.runtime.process import (
+    ProcessPreLaunchError,
+    ProcessResult,
+    ProcessStartRejected,
+)
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
@@ -204,6 +208,24 @@ def test_worker_process_admission_runs_after_lookup_and_before_start() -> None:
         )
 
     assert events == ["lookup", "admission"]
+
+
+def test_worker_process_classifies_definitive_prelaunch_failure() -> None:
+    class Process:
+        @staticmethod
+        def start(admission=None) -> None:
+            raise ProcessPreLaunchError("spawn failed before target launch")
+
+    class Backend:
+        @staticmethod
+        def build_exec_process(*_args, **_kwargs):
+            return Process()
+
+    with pytest.raises(common.WorkerProcessPreLaunchError):
+        common.run_worker_process(
+            Backend(), "container", make_config().workers[0], ["command"],
+            phase="execute", timeout_seconds=10,
+        )
 
 
 def test_worker_process_latches_cancellation_before_spawn() -> None:
@@ -773,8 +795,11 @@ def test_decide_package_is_exact_fsynced_alive_during_run_and_cleaned(
         assert context_path.read_bytes() == expected_context_bytes
         assert snapshot_path.stat().st_mode & 0o777 == 0o600
         assert context_path.stat().st_mode & 0o777 == 0o600
-        # Admission persists the refreshed lease before the package fsyncs.
-        assert fsynced_kinds[-3:] == ["file", "file", "directory"]
+        # The package is durable before the launch attempt; the final file and
+        # directory sync durably record that cleanup observation has begun.
+        assert fsynced_kinds[-5:] == [
+            "file", "file", "directory", "file", "directory",
+        ]
         assert str(package_path) not in args[3]
         assert str(package_path) not in driver.execute_prompts[0]
         return ProcessResult(
@@ -1658,6 +1683,8 @@ def test_decide_final_admission_failure_builds_but_never_starts_process(
     assert not process.started
     assert saved["authority_attempts"] == 1
     assert saved["reason"] == "admission_heartbeat_unresolved:409"
+    assert saved.get("cleanup_observation") is None
+    assert saved.get("cleanup_payload") is None
 
 
 def test_decide_lookup_latched_lease_failure_never_starts_process(
@@ -1944,6 +1971,20 @@ def test_decide_pin_mismatch_starts_no_worker(monkeypatch, tmp_path) -> None:
     assert saved["snapshot_json"] == record["snapshot_json"]
     assert saved["context_sha256"] == "0" * 64
     assert containers.writes == []
+
+
+def test_conclude_fallback_rejects_active_project_with_new_epoch() -> None:
+    project = make_project()
+    project.project.project_epoch = 2
+    client = FakeClient(project)
+
+    assert common.project_allows_conclude_fallback(
+        client,
+        project.project.id,
+        worker_name="test-worker",
+        step_id="s001",
+        expected_project_epoch=0,
+    ) is False
 
 
 @pytest.mark.parametrize("projection_status", [409, 413])
@@ -2632,6 +2673,127 @@ def test_release_conflict_enters_authority_only_rechecks_until_terminal(tmp_path
     assert decide.run_decision_receipt_recovery(client, store, still_quarantined) == "continue"
     assert store.load(project.project.id)["status"] == "done"
     assert release_calls == 3
+
+
+@pytest.mark.parametrize("state_kind", ["unresolved", "nonterminal"])
+def test_stopped_decision_cleanup_waits_for_exact_terminal_authority(
+    tmp_path, state_kind,
+) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    record.update(
+        status="authority_pending",
+        authority_mode="state_recheck",
+        authority_context="running",
+        cleanup_payload={
+            "processes_remaining": 0,
+            "reaped": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+            "note": "owned Job is empty",
+        },
+        cleanup_event_key="cleanup-key",
+        cleanup_confirmed=False,
+        cleanup_retry_after=0,
+    )
+    store.save(record)
+    authority_calls = []
+    if state_kind == "unresolved":
+        result = ApiResult(503)
+    else:
+        result = ApiResult(200, DecisionState(
+            project_id=project.project.id,
+            execution_id=identity.execution_id,
+            owner_actor="service:dispatcher",
+            project_epoch=identity.project_epoch,
+            generation=identity.generation,
+            status="running",
+            reason=None,
+            lease_expires_at=identity.lease_expires_at,
+            current=True,
+            project_status="stopped",
+        ))
+
+    def get_state(project_id, exact_identity):
+        authority_calls.append((project_id, exact_identity))
+        return result
+
+    client.get_decision_state = get_state  # type: ignore[method-assign]
+    client.record_runtime_event = lambda *_a, **_k: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        AssertionError("cleanup must not publish before terminal authority")
+    )
+
+    outcome = decide.run_decision_receipt_recovery(
+        client, store, store.load(project.project.id),
+    )
+
+    assert outcome == "authority_pending"
+    assert authority_calls == [(project.project.id, identity)]
+    pending = store.load(project.project.id)
+    assert pending["status"] == "authority_pending"
+    assert pending["retry_after"] > 0
+    assert pending["cleanup_confirmed"] is False
+
+
+def test_stopped_decision_terminal_authority_publishes_cleanup_without_worker(tmp_path) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    record.update(
+        status="authority_pending",
+        authority_mode="state_recheck",
+        authority_context="running",
+        cleanup_payload={
+            "processes_remaining": 0,
+            "reaped": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+            "note": "owned Job is empty",
+        },
+        cleanup_event_key="cleanup-key",
+        cleanup_confirmed=False,
+        cleanup_retry_after=0,
+    )
+    store.save(record)
+    terminal = DecisionState(
+        project_id=project.project.id,
+        execution_id=identity.execution_id,
+        owner_actor="service:dispatcher",
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        status="cancelled",
+        reason="project_stopped",
+        lease_expires_at=identity.lease_expires_at,
+        current=False,
+        project_status="stopped",
+    )
+    authority_calls = []
+    events = []
+
+    def get_state(project_id, exact_identity):
+        authority_calls.append((project_id, exact_identity))
+        return ApiResult(200, terminal)
+
+    client.get_decision_state = get_state  # type: ignore[method-assign]
+    client.record_runtime_event = lambda *args, **_kwargs: (  # type: ignore[method-assign]
+        events.append(args) or ApiResult(200, {})
+    )
+
+    outcome = decide.run_decision_receipt_recovery(
+        client, store, store.load(project.project.id),
+    )
+
+    assert outcome == "continue"
+    assert authority_calls == [
+        (project.project.id, identity),
+        (project.project.id, identity),
+    ]
+    assert len(events) == 1
+    assert events[0][1] == identity
+    assert store.load(project.project.id)["cleanup_confirmed"] is True
 
 
 def test_legacy_authority_pending_only_reads_state_until_terminal(tmp_path) -> None:

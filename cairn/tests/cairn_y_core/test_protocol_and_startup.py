@@ -177,6 +177,34 @@ def test_scheduling_project_client_validates_body_with_same_read_metadata() -> N
         client.get_project_for_scheduling("proj_001")
 
 
+def test_scheduling_project_client_validates_bounded_step_generation_authority() -> None:
+    step = make_step()
+    step.worker = None
+    detail = make_project(steps=[step])
+    headers = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": "1",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+        "X-Rabbit-Scheduling-Decision-Trigger": "none",
+        "X-Rabbit-Scheduling-Step-Generations": '{"s001":3}',
+    }
+
+    scheduling = validate_scheduling_project_response(
+        detail.model_dump(mode="json", by_alias=True),
+        headers,
+        project_id="proj_001",
+    )
+    assert scheduling.step_generations == {"s001": 3}
+
+    headers["X-Rabbit-Scheduling-Step-Generations"] = '{"s001":true}'
+    with pytest.raises(ValueError, match="malformed"):
+        validate_scheduling_project_response(
+            detail.model_dump(mode="json", by_alias=True),
+            headers,
+            project_id="proj_001",
+        )
+
+
 def test_scheduling_project_client_distinguishes_missing_from_partial_headers() -> None:
     detail = make_project()
     body = detail.model_dump(mode="json", by_alias=True)
@@ -845,6 +873,61 @@ def test_runtime_event_malformed_success_retries_once_then_remains_uncertain() -
     assert {call["headers"]["Idempotency-Key"] for call in session.calls} == {
         "stable-runtime-key"
     }
+
+
+def test_cleanup_receipt_must_confirm_cleanup_or_remains_uncertain() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=0,
+        generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class Response:
+        status_code = 200
+        headers = {"Content-Type": "application/json"}
+        text = ""
+
+        @staticmethod
+        def json():
+            return {
+                "execution_id": identity.execution_id,
+                "runtime_seq": 1,
+                "type": "cleanup_confirmed",
+                "event_seq": 7,
+                "cleanup_confirmed": False,
+            }
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, *_args, **kwargs):
+            self.calls.append(kwargs)
+            return Response()
+
+    client = CairnClient("http://server/")
+    session = Session()
+    client._local.session = session
+
+    result = client.record_runtime_event(
+        "proj_001",
+        identity,
+        1,
+        "cleanup_confirmed",
+        {
+            "supervisor_id": "windows-job-object-v1",
+            "processes_remaining": 0,
+            "reaped": True,
+            "pipes_drained": True,
+            "note": "owned Job is empty",
+        },
+        "stable-cleanup-key",
+    )
+
+    assert result.uncertain
+    assert not result.ok
+    assert len(session.calls) == 2
 
 
 def test_client_attaches_internal_service_token_to_each_thread_session() -> None:

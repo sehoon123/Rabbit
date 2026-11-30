@@ -1191,6 +1191,9 @@ def finish_step_command(
 
 
 _RECONCILIATION_CONFLICT = "Step reconciliation conflict"
+RECONCILIATION_RECEIPT_UNVERIFIABLE_DETAIL = {
+    "code": "reconciliation_receipt_unverifiable",
+}
 _IJSON_MAX_INTEGER = 2**53 - 1
 
 
@@ -1202,13 +1205,13 @@ def _reconciliation_binding(
     execution_id: str,
     project_epoch: int,
     generation: int,
-    actor_id: str,
+    owner_actor_id: str,
 ) -> sqlite3.Row:
     row = conn.execute(
         "SELECT * FROM executions WHERE execution_id = ? AND project_id = ? "
         "AND step_id = ? AND kind = 'execute' AND owner_actor = ? "
         "AND project_epoch = ? AND generation = ?",
-        (execution_id, project_id, step_id, actor_id, project_epoch, generation),
+        (execution_id, project_id, step_id, owner_actor_id, project_epoch, generation),
     ).fetchone()
     if row is None:
         raise HTTPException(409, _RECONCILIATION_CONFLICT)
@@ -1231,7 +1234,7 @@ def _validate_reconciliation_replay(
     path: str,
     body: ReconcileStepRequest,
 ) -> ReconcileCommandResult:
-    invalid = HTTPException(409, _RECONCILIATION_CONFLICT)
+    invalid = HTTPException(409, RECONCILIATION_RECEIPT_UNVERIFIABLE_DETAIL)
     if (
         receipt.scope_key != f"project:{project_id}"
         or receipt.project_id != project_id
@@ -1337,39 +1340,87 @@ def reconcile_step_retry_safe_command(
     actor_id: str,
     submission_key: str,
     execution_id: str,
-    historical_project_epoch: int,
+    historical_project_epoch: int | None,
     historical_generation: int,
     expected_project_epoch: int,
+    owner_actor_id: str | None = None,
+    command_path: str | None = None,
+    derive_historical_binding: bool = False,
 ) -> ReconcileCommandResult:
-    path = f"/projects/{project_id}/steps/{step_id}/reconcile"
-    identity = {
-        "execution_id": execution_id,
-        "project_epoch": historical_project_epoch,
-        "generation": historical_generation,
-    }
-    try:
-        request_hash = canonical_request_hash(
-            method="POST",
-            path=path,
-            body=body.model_dump(mode="json"),
-            identity=identity,
-            expected_planning_revision=None,
-            expected_project_epoch=expected_project_epoch,
-        )
-    except rfc8785.CanonicalizationError as exc:
-        raise HTTPException(422, "Request cannot be canonicalized") from exc
+    path = command_path or f"/projects/{project_id}/steps/{step_id}/reconcile"
+    scope_key = f"project:{project_id}"
 
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        execution = _reconciliation_binding(
-            conn,
-            project_id=project_id,
-            step_id=step_id,
-            execution_id=execution_id,
-            project_epoch=historical_project_epoch,
-            generation=historical_generation,
-            actor_id=actor_id,
-        )
+        if derive_historical_binding:
+            execution = conn.execute(
+                "SELECT * FROM executions WHERE execution_id = ? AND project_id = ? "
+                "AND step_id = ? AND kind = 'execute' AND generation = ?",
+                (execution_id, project_id, step_id, historical_generation),
+            ).fetchone()
+            if (
+                execution is None
+                or type(execution["project_epoch"]) is not int
+                or not 0 <= execution["project_epoch"] <= _IJSON_MAX_INTEGER
+                or type(execution["owner_actor"]) is not str
+            ):
+                try:
+                    existing_receipt = load_receipt(
+                        conn,
+                        scope_key=scope_key,
+                        actor_id=actor_id,
+                        submission_key=submission_key,
+                        request_hash="0" * 64,
+                        strict_stored_json=True,
+                    )
+                except (
+                    IdempotencyConflict,
+                    json.JSONDecodeError,
+                    ValueError,
+                    RecursionError,
+                    TypeError,
+                ) as exc:
+                    raise HTTPException(
+                        409,
+                        RECONCILIATION_RECEIPT_UNVERIFIABLE_DETAIL,
+                    ) from exc
+                if existing_receipt is not None:
+                    raise HTTPException(
+                        409,
+                        RECONCILIATION_RECEIPT_UNVERIFIABLE_DETAIL,
+                    )
+                raise HTTPException(409, _RECONCILIATION_CONFLICT)
+            historical_project_epoch = execution["project_epoch"]
+        else:
+            if type(historical_project_epoch) is not int:
+                raise HTTPException(409, _RECONCILIATION_CONFLICT)
+            execution = _reconciliation_binding(
+                conn,
+                project_id=project_id,
+                step_id=step_id,
+                execution_id=execution_id,
+                project_epoch=historical_project_epoch,
+                generation=historical_generation,
+                owner_actor_id=owner_actor_id or actor_id,
+            )
+
+        identity = {
+            "execution_id": execution_id,
+            "project_epoch": historical_project_epoch,
+            "generation": historical_generation,
+        }
+        try:
+            request_hash = canonical_request_hash(
+                method="POST",
+                path=path,
+                body=body.model_dump(mode="json"),
+                identity=identity,
+                expected_planning_revision=None,
+                expected_project_epoch=expected_project_epoch,
+            )
+        except rfc8785.CanonicalizationError as exc:
+            raise HTTPException(422, "Request cannot be canonicalized") from exc
+
         try:
             receipt = load_receipt(
                 conn,
@@ -1379,14 +1430,21 @@ def reconcile_step_retry_safe_command(
                 request_hash=request_hash,
                 strict_stored_json=True,
             )
+        except IdempotencyConflict as exc:
+            raise HTTPException(
+                409,
+                RECONCILIATION_RECEIPT_UNVERIFIABLE_DETAIL,
+            ) from exc
         except (
-            IdempotencyConflict,
             json.JSONDecodeError,
             ValueError,
             RecursionError,
             TypeError,
         ) as exc:
-            raise HTTPException(409, _RECONCILIATION_CONFLICT) from exc
+            raise HTTPException(
+                409,
+                RECONCILIATION_RECEIPT_UNVERIFIABLE_DETAIL,
+            ) from exc
         if receipt is not None:
             return _validate_reconciliation_replay(
                 conn,

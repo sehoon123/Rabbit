@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from cairn.dispatcher import config as config_module
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.runtime import fs as runtime_fs
 from cairn.dispatcher.runtime import local_process as local_process_module
@@ -51,6 +52,7 @@ def test_shell_free_pi_command_prefix_preserves_windows_argv(
 ) -> None:
     conflicting_tmpdir = tmp_path / "conflicting-tmpdir"
     monkeypatch.setenv("TMPDIR", str(conflicting_tmpdir))
+    monkeypatch.setattr(config_module, "_HOST_OS_NAME", "nt")
     prefix = [
         r"C:\Program Files\nodejs\node.exe",
         'C:\\사용자 폴더\\Pi & tools\\cli "entry".js',
@@ -85,6 +87,18 @@ def test_shell_free_pi_command_prefix_preserves_windows_argv(
     assert (tmp_path / "Pi 상태 & 한글" / "sessions").is_dir()
 
 
+def test_blank_optional_context_window_is_omitted(tmp_path: Path) -> None:
+    worker = _pi_worker(tmp_path, PI_MODEL_CONTEXT_WINDOW="   ")
+    process_state = PiDriver(local=True).prepare_process_state(worker)
+
+    payload = json.loads(
+        (Path(process_state.env["PI_CODING_AGENT_DIR"]) / "models.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert "contextWindow" not in payload["providers"]["cairn"]["models"][0]
+
+
 def test_optional_context_window_is_emitted_only_when_configured(tmp_path: Path) -> None:
     worker = _pi_worker(tmp_path, PI_MODEL_CONTEXT_WINDOW="32768")
     driver = PiDriver(local=True)
@@ -107,6 +121,20 @@ def test_optional_context_window_is_emitted_only_when_configured(tmp_path: Path)
 def test_pi_command_prefix_rejects_non_argv_json(value: str) -> None:
     with pytest.raises(ValidationError, match="PI_CLI_COMMAND_JSON"):
         _pi_worker(Path("unused"), PI_CLI_COMMAND_JSON=value)
+
+
+@pytest.mark.parametrize("entry_point", [r"\Rabbit\pi.js", "/Rabbit/pi.js", "C:pi.js"])
+def test_windows_pi_command_rejects_current_drive_relative_entry_point(
+    entry_point: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config_module, "_HOST_OS_NAME", "nt")
+
+    with pytest.raises(ValidationError, match="host-absolute"):
+        _pi_worker(
+            Path("unused"),
+            PI_CLI_COMMAND_JSON=json.dumps([r"C:\node.exe", entry_point]),
+        )
 
 
 def test_empty_custom_provider_values_use_host_pi_configuration(tmp_path: Path) -> None:
@@ -211,12 +239,24 @@ def test_windows_job_owns_assigns_terminates_and_closes() -> None:
     job.terminate(exit_code=7)
     assert job.wait_empty(0.1)
     job.close()
+    assert job.active_process_count() is None
+    assert job.wait_empty(0) is False
     job.close()
 
     assert kernel.limit_flags == windows_job_module.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     assert kernel.assigned == [(123, 456)]
     assert kernel.terminated == [(123, 7)]
     assert kernel.closed == [123]
+
+
+def test_windows_job_query_failure_is_unknown_not_empty() -> None:
+    kernel = _FakeKernel32()
+    kernel.QueryInformationJobObject = _KernelFunction(lambda *_args: 0)
+    job = WindowsJob.create_kill_on_close(kernel)
+
+    assert job.active_process_count() is None
+    assert job.wait_empty(0.01) is False
+    job.close()
 
 
 def test_platform_spawn_options_and_absolute_taskkill_command() -> None:

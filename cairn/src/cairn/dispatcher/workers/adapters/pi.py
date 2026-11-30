@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import tempfile
+import threading
 from pathlib import Path
 import uuid
 from typing import Any
@@ -28,10 +30,19 @@ LOG = logging.getLogger(__name__)
 class PiDriver(WorkerDriver):
     type_name = "pi"
 
-    def __init__(self, local: bool = False):
+    def __init__(
+        self,
+        local: bool = False,
+        *,
+        frozen_local_command: tuple[str, ...] | None = None,
+    ):
         self.local = local
+        self._frozen_local_command = frozen_local_command
+        self._local_resolution_lock = threading.Lock()
+        self._local_resolutions: dict[str, tuple[str, ...]] = {}
 
-    def local_command(self, worker: WorkerConfig | None = None) -> list[str]:
+    @staticmethod
+    def _configured_local_command(worker: WorkerConfig | None) -> list[str]:
         if worker is not None:
             configured = worker.env.get("PI_CLI_COMMAND_JSON", "").strip()
             if configured:
@@ -41,8 +52,59 @@ class PiDriver(WorkerDriver):
                 return [binary]
         return ["pi"]
 
+    @staticmethod
+    def _local_resolution_key(
+        worker: WorkerConfig, prefix: tuple[str, ...],
+    ) -> str:
+        material = json.dumps(
+            [worker.name, list(prefix), worker.env.get("PATH", "")],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode()
+        return hashlib.sha256(material).hexdigest()
+
+    def local_command(self, worker: WorkerConfig | None = None) -> list[str]:
+        configured = self._configured_local_command(worker)
+        if not self.local or worker is None:
+            return configured
+        if self._frozen_local_command is not None:
+            return list(self._frozen_local_command)
+        resolved = self.resolved_local_command(worker)
+        return list(resolved) if resolved is not None else configured
+
+    def resolved_local_command(
+        self, worker: WorkerConfig,
+    ) -> tuple[str, ...] | None:
+        prefix = tuple(self._configured_local_command(worker))
+        key = self._local_resolution_key(worker, prefix)
+        with self._local_resolution_lock:
+            return self._local_resolutions.get(key)
+
+    def bind_local_probe_resolution(
+        self,
+        worker: WorkerConfig,
+        prefix: tuple[str, ...],
+        resolved_command: tuple[str, ...],
+    ) -> None:
+        key = self._local_resolution_key(worker, prefix)
+        with self._local_resolution_lock:
+            # Admission copies this tuple into the task before executor submit, so
+            # already-admitted tasks remain immutable. A successful later probe
+            # must replace the shared value used by tasks admitted afterward.
+            self._local_resolutions[key] = resolved_command
+
+    def with_frozen_local_command(
+        self, command: tuple[str, ...],
+    ) -> "PiDriver":
+        if not self.local or not command:
+            raise ValueError("a local Pi command is required")
+        return PiDriver(local=True, frozen_local_command=tuple(command))
+
     def local_binary(self, worker: WorkerConfig | None = None) -> str | None:
         return self.local_command(worker)[0]
+
+    def local_probe_prefix(self, worker: WorkerConfig) -> tuple[str, ...]:
+        return tuple(self._configured_local_command(worker))
 
     def prepare_process_state(self, worker: WorkerConfig) -> WorkerProcessState:
         if not self.local or not self._has_custom_provider(worker):
@@ -401,7 +463,7 @@ class PiDriver(WorkerDriver):
             "id": env["PI_MODEL"],
             "name": env["PI_MODEL"],
         }
-        context_window = env.get("PI_MODEL_CONTEXT_WINDOW")
+        context_window = env.get("PI_MODEL_CONTEXT_WINDOW", "").strip()
         if context_window:
             model["contextWindow"] = int(context_window)
 

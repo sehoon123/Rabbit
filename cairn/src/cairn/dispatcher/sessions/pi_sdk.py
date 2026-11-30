@@ -1179,6 +1179,7 @@ def run_pi_sdk_execute(
     cancellation: TaskCancellation,
     deadline_monotonic: float,
     on_domain_finish: Callable[[str], None],
+    on_process_launch: Callable[[], None] | None = None,
     adapter_argv: Sequence[str] | None = None,
     lease: object | None = None,
 ) -> PiSdkRunResult:
@@ -1217,6 +1218,8 @@ def run_pi_sdk_execute(
     if deadline_monotonic <= time.monotonic():
         raise PiSdkBridgeError("deadline_exceeded")
     process = InteractiveJsonlProcess(argv, absolute_cwd, child_environment)
+    if on_process_launch is not None:
+        on_process_launch()
     process.start()
     cancellation.attach_process(process)
     if lease is not None:

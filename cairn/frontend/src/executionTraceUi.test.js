@@ -37,7 +37,10 @@ test("project state is not blocked by diagnostics and stopped initial loads retr
   );
 
   assert.doesNotMatch(projectLoadSource, /execution-traces/);
-  assert.match(workspaceSource, /load\(\{ finishLoading: true \}\);\s*loadExecutionTraces\(\);/);
+  assert.match(
+    workspaceSource,
+    /load\(\{ finishLoading: true, preserveLifecycle: false \}\);\s*loadExecutionTraces\(\);/,
+  );
   assert.match(
     workspaceSource,
     /currentStatus !== "stopped"\s*\|\| \(previousStatus !== "active" && previousStatus !== null\)/,
@@ -54,6 +57,10 @@ test("project, Step, and Fact inspectors expose persisted diagnostic traces", ()
   assert.match(appSource, /Fact, Finding, 예약 또는 보고 권한을 부여하지 않습니다/);
   assert.match(appSource, /traceValueText\(tool\.arguments\)/);
   assert.match(appSource, /traceValueText\(tool\.result\)/);
-  assert.match(appSource, /startBoundedTraceRefresh\(loadExecutionTraces\)/);
+  assert.match(
+    appSource,
+    /Promise\.all\(\[loadExecutionTraces\(\), load\(\)\]\)/,
+  );
+  assert.match(appSource, /startBoundedTraceRefresh\(refreshStoppedDiagnostics\)/);
   assert.match(styleSource, /\.execution-tool-item pre\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/s);
 });

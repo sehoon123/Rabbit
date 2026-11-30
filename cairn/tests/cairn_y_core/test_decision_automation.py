@@ -273,6 +273,42 @@ def test_exact_decision_state_reports_current_then_terminal_without_owning_state
     assert terminal.json()["current"] is False
 
 
+def test_terminal_decision_accepts_cleanup_confirmation(client) -> None:
+    project_id = _create_project(client, title="decision cleanup event")
+    claim = _claim(client, project_id, key="cleanup-event-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    released = client.post(
+        f"/projects/{project_id}/decisions/{execution_id}/release",
+        headers=_identity_headers(claim, key="cleanup-event-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+
+    cleanup = client.post(
+        f"/projects/{project_id}/executions/{execution_id}/events",
+        headers=_identity_headers(claim, key="decision-cleanup-event"),
+        json={
+            "runtime_seq": 1,
+            "type": "cleanup_confirmed",
+            "payload": {
+                "supervisor_id": "windows-job-object-v1",
+                "processes_remaining": 0,
+                "reaped": True,
+                "pipes_drained": True,
+                "note": "owned Job is empty",
+            },
+        },
+    )
+
+    assert cleanup.status_code == 200, cleanup.text
+    assert cleanup.json()["cleanup_confirmed"] is True
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT cleanup_confirmed FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()[0] == 1
+
+
 def test_exact_decision_state_atomically_materializes_elapsed_lease(client) -> None:
     project_id = _create_project(client, title="state expiry")
     claim = _claim(client, project_id, key="state-expiry-claim")

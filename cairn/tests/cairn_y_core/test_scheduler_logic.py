@@ -5,6 +5,7 @@ from dataclasses import replace
 import hashlib
 import logging
 from concurrent.futures import Future
+import time
 from unittest.mock import patch
 
 import pytest
@@ -19,7 +20,7 @@ from cairn.dispatcher.protocol.client import (
     validate_scheduling_project_response,
 )
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
-from cairn.dispatcher.runtime.step_recovery import worker_identity
+from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop, WorkerSelection
 from cairn.server.models import DecisionState, ProjectDecide, ProjectMeta, ProjectSummary, Step
 
@@ -623,6 +624,281 @@ def test_knowledge_due_precedes_existing_unclaimed_execute_step() -> None:
     assert DispatcherLoop._decision_trigger(summary) == "knowledge"
 
 
+def _summary_pending_recovery_record(project, step, *, project_epoch: int) -> dict:
+    identity = make_execute_identity()
+    worker = make_config().workers[0]
+    return {
+        "project_id": project.project.id,
+        "step_id": step.id,
+        "status": "summary_pending",
+        "instance": [project.project.created_at, step.created_at],
+        "execution_id": identity.execution_id,
+        "project_epoch": project_epoch,
+        "generation": identity.generation,
+        "lease_expires_at": identity.lease_expires_at,
+        "worker": worker.name,
+        "worker_identity": worker_identity(worker),
+        "submission_key": "old-submission",
+        "release_key": "old-release",
+        "commit_key": "old-commit",
+        "runtime_seq": 0,
+        "runtime_terminal_recorded": False,
+        "runtime_terminal_key": "old-runtime",
+        "claim_attempts": 1,
+        "summary_attempts": 1,
+        "commit_attempts": 0,
+        "created_at": 1.0,
+        "retry_after": 0,
+        "session": "old-provider-session",
+    }
+
+
+def test_stopped_summary_recovery_prepares_terminal_and_cleanup_delivery(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.status = "stopped"
+    project.project.project_epoch = 1
+    store = StepRecoveryStore(tmp_path / "recovery")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        cleanup_event_key="cleanup-key",
+        cleanup_confirmed=False,
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+
+    prepared = loop._prepare_stopped_cleanup_recovery(project, record)
+
+    assert prepared["status"] == "runtime_event_pending"
+    assert prepared["post_event_status"] == "needs_attention"
+    assert prepared["runtime_event_outcome"] == "failed"
+    assert prepared["runtime_event"]["payload"]["outcome"] == "lost"
+    assert prepared["cleanup_payload"]["supervisor_id"] == "windows-job-object-v1"
+    assert store.load(project.project.id, step.id)["status"] == "runtime_event_pending"
+
+
+def test_stopped_cleanup_recovery_preserves_backoff_and_definitive_block(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.status = "stopped"
+    store = StepRecoveryStore(tmp_path / "recovery")
+    cleanup = {
+        "supervisor_id": "windows-job-object-v1",
+        "processes_remaining": 0,
+        "reaped": True,
+        "pipes_drained": True,
+        "note": "owned Job is empty",
+    }
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        status="cleanup_event_pending",
+        runtime_seq=1,
+        runtime_terminal_recorded=True,
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        cleanup_payload=cleanup,
+        cleanup_event_key="cleanup-key",
+        cleanup_event={
+            "runtime_seq": 2,
+            "type": "cleanup_confirmed",
+            "payload": cleanup,
+        },
+        cleanup_post_event_status="needs_attention",
+        retry_after=12345.0,
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+
+    pending = loop._prepare_stopped_cleanup_recovery(project, record)
+    assert pending["retry_after"] == 12345.0
+
+    pending.update(
+        status="needs_attention",
+        reason="cleanup_event_rejected",
+        cleanup_delivery_blocked=True,
+        retry_after=0,
+    )
+    blocked = loop._prepare_stopped_cleanup_recovery(project, pending)
+    assert blocked["status"] == "needs_attention"
+    assert blocked["cleanup_delivery_blocked"] is True
+
+
+def test_execute_recovery_refuses_epoch_that_did_not_cross_stop_and_resume(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.project_epoch = 1
+    store = StepRecoveryStore(tmp_path / "recovery")
+    store.save(_summary_pending_recovery_record(project, step, project_epoch=0))
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    loop._select_worker = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("stale recovery must be rejected before worker selection")
+    )
+
+    assert loop._dispatch_execute(project, "graph", step) is False
+    record = store.for_step(project, step)
+    assert record is not None
+    assert record["status"] == "needs_attention"
+    assert record["reason"] == "stale_project_epoch"
+
+
+def test_execute_recovery_epoch_change_without_step_approval_stays_blocked(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.project_epoch = 2
+    store = StepRecoveryStore(tmp_path / "recovery")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(status="needs_attention", reason="cancelled")
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    loop._scheduling_step_generations = {project.project.id: {step.id: 2}}
+
+    assert loop._step_ready(
+        project.project.id, step.id, project=project, step=step,
+    ) is False
+    saved = store.load(project.project.id, step.id)
+    assert saved is not None
+    assert saved["status"] == "needs_attention"
+    assert saved["reason"] == "stale_project_epoch"
+
+
+def test_execute_recovery_after_safe_resume_starts_fresh_claim(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.project_epoch = 2
+    store = StepRecoveryStore(tmp_path / "recovery")
+    resumed_record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    resumed_record.update(
+        status="needs_attention",
+        runtime_seq=1,
+        runtime_terminal_recorded=True,
+        runtime_event={
+            "runtime_seq": 1,
+            "type": "runtime_terminal",
+            "payload": {"outcome": "cancelled", "exit_code": None, "reason": "project_stopped"},
+        },
+        post_event_status="needs_attention",
+        runtime_event_outcome="cancelled",
+        cleanup_confirmed=True,
+        reason="cancelled",
+        payload={"outcome_fact_id": "old-frozen-payload"},
+    )
+    store.save(resumed_record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    loop._scheduling_step_generations = {project.project.id: {step.id: 3}}
+    worker = loop.config.workers[0]
+    loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
+        worker=worker,
+        blocked_busy=[],
+        blocked_unhealthy=[],
+        blocked_rejected=[],
+        blocked_failed=[],
+        blocked_task_type=[],
+    )
+    new_identity = replace(make_execute_identity(), project_epoch=2, generation=3)
+    loop.client = type(
+        "Client",
+        (),
+        {
+            "claim_step": lambda _self, *_args: ApiResult(
+                200,
+                {},
+                headers=new_identity.request_headers()
+                | {"X-Rabbit-Lease-Expires-At": new_identity.lease_expires_at},
+            ),
+        },
+    )()
+    submitted = []
+    loop.executor = type(
+        "Executor",
+        (),
+        {"submit": lambda _self, *args, **_kwargs: submitted.append(args) or Future()},
+    )()
+    loop.container_manager = object()
+    loop.futures = {}
+    loop.runtime_project_ids = set()
+    loop._clear_log_state = lambda _scope: None
+    loop._clear_project_log_state = lambda _project_id: None
+    loop._tool_recovery_path = lambda *_args: None
+
+    # This is the gate used by the normal unclaimed-Step comprehension, not
+    # only the direct dispatch helper.
+    assert loop._step_ready(
+        project.project.id, step.id, project=project, step=step,
+    ) is True
+    assert loop._dispatch_execute(project, "graph", step) is True
+
+    record = store.for_step(project, step)
+    assert record is not None
+    assert record["project_epoch"] == 2
+    assert record["execution_id"] == new_identity.execution_id
+    assert submitted
+    archived = list((tmp_path / "recovery").glob("archived-*.json"))
+    assert archived
+    assert "old-frozen-payload" in archived[0].read_text()
+
+
+def test_safe_resume_archive_reenters_normal_decision_admission(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.project_epoch = 2
+    store = StepRecoveryStore(tmp_path / "recovery")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        status="summary_pending",
+        payload={"outcome_fact_id": "frozen-before-resume"},
+    )
+    store.save(record)
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop.decision_recovery = None
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    loop._project_running_task_count = lambda _project_id: 0
+    loop._project_running_execute_steps = lambda _project_id: set()
+    loop._project_has_running_decide = lambda _project_id: False
+    loop._project_scheduling_view = lambda _summary: (project, None, True)
+    loop._scheduling_step_generations = {project.project.id: {step.id: 3}}
+    loop.client = type("Client", (), {})()
+    loop._dispatch_execute = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("archived recovery must not claim from the receipt lane")
+    )
+    dispatched = []
+    loop._dispatch_decision = lambda *_args, **_kwargs: dispatched.append("decision") or True
+    summary = _summary(knowledge_revision=1, acknowledged_knowledge_revision=0)
+
+    assert loop._try_dispatch_project(summary) is True
+    assert dispatched == ["decision"]
+    assert list((tmp_path / "recovery").glob("archived-*.json"))
+
+
 def test_dispatch_execute_refuses_malformed_claim_identity_without_submitting() -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
@@ -658,8 +934,14 @@ def test_existing_execute_continuation_precedes_fresh_decision() -> None:
     loop.config = make_config()
     loop.futures = {}
     loop._cleanup_pending = set()
-    project = make_project(steps=[make_step()])
-    record = {"status": "summary_pending"}
+    step = make_step().model_copy(update={"generation": 1})
+    project = make_project(steps=[step])
+    record = {
+        "status": "summary_pending",
+        "execution_id": "00000000-0000-4000-8000-000000000001",
+        "project_epoch": project.project.project_epoch,
+        "generation": 1,
+    }
     loop.step_recovery = type(
         "Store", (), {
             "for_step": lambda _self, *_args: record,
@@ -761,6 +1043,216 @@ def test_project_decision_receipt_or_authority_recovery_is_admitted_without_work
     assert loop._try_dispatch_decision_receipt(_summary(status=project_status)) is True
     assert submitted[0][0].__name__ == "run_decision_receipt_recovery"
     assert next(iter(loop.futures.values())).worker_name == worker.name
+
+
+def test_running_decision_cleanup_waits_for_domain_authority_recovery() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    identity = make_decision_identity()
+    worker = loop.config.workers[0]
+    record = {
+        "status": "running",
+        "release_key": "release-key",
+        "worker": worker.name,
+        "worker_identity": worker_identity(worker),
+        "cleanup_payload": {
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        "cleanup_event_key": "cleanup-key",
+        "cleanup_confirmed": False,
+        "cleanup_retry_after": 0,
+    }
+    loop.decision_recovery = type(
+        "Store", (), {
+            "for_project": lambda _self, _summary: record,
+            "eligible": staticmethod(lambda _record: True),
+            "identity": staticmethod(lambda _record: identity),
+        },
+    )()
+    loop.executor = type(
+        "Executor", (), {
+            "submit": lambda _self, *_args: (_ for _ in ()).throw(
+                AssertionError("cleanup receipt must wait for running recovery")
+            ),
+        },
+    )()
+
+    assert loop._try_dispatch_decision_receipt(_summary()) is False
+
+
+def test_stopped_running_decision_queues_authority_check_outside_scheduler() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._log_state = {}
+    identity = make_decision_identity()
+    worker = loop.config.workers[0]
+    record = {
+        "status": "running",
+        "release_key": "release-key",
+        "worker": worker.name,
+        "worker_identity": worker_identity(worker),
+        "cleanup_payload": {
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        "cleanup_event_key": "cleanup-key",
+        "cleanup_confirmed": False,
+        "cleanup_retry_after": 0,
+    }
+    saved = []
+    loop.decision_recovery = type(
+        "Store", (), {
+            "for_project": lambda _self, _summary: record,
+            "eligible": staticmethod(lambda _record: True),
+            "identity": staticmethod(lambda _record: identity),
+            "save": lambda _self, value: saved.append(dict(value)),
+        },
+    )()
+    loop.client = type(
+        "Client", (), {
+            "get_decision_state": lambda _self, *_args: (_ for _ in ()).throw(
+                AssertionError("authority I/O must run in the receipt executor")
+            ),
+        },
+    )()
+    submitted = []
+    loop.executor = type(
+        "Executor", (), {
+            "submit": lambda _self, *args: submitted.append(args) or Future(),
+        },
+    )()
+
+    assert loop._try_dispatch_decision_receipt(_summary(status="stopped")) is True
+    assert saved[-1]["status"] == "authority_pending"
+    assert saved[-1]["authority_context"] == "running"
+    assert submitted[0][0].__name__ == "run_decision_receipt_recovery"
+    assert submitted[0][3] is record
+
+
+def test_stopped_decision_authority_backoff_prevents_receipt_submission() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    worker = loop.config.workers[0]
+    record = {
+        "status": "authority_pending",
+        "release_key": "release-key",
+        "worker": worker.name,
+        "worker_identity": worker_identity(worker),
+        "cleanup_payload": {
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        "cleanup_event_key": "cleanup-key",
+        "cleanup_confirmed": False,
+        "cleanup_retry_after": 0,
+        "retry_after": time.time() + 60,
+    }
+    loop.decision_recovery = type(
+        "Store", (), {
+            "for_project": lambda _self, _summary: record,
+            "eligible": staticmethod(lambda _record: False),
+        },
+    )()
+    loop.executor = type(
+        "Executor", (), {
+            "submit": lambda _self, *_args: (_ for _ in ()).throw(
+                AssertionError("persisted authority backoff must gate submission")
+            ),
+        },
+    )()
+
+    assert loop._try_dispatch_decision_receipt(_summary(status="stopped")) is False
+
+
+def test_fresh_decision_archives_non_publishable_cleanup_evidence() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    archived = []
+    loop.decision_recovery = type(
+        "Store", (), {
+            "archive": lambda _self, project_id: archived.append(project_id) or True,
+        },
+    )()
+    loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
+        worker=None,
+        blocked_busy=[],
+        blocked_unhealthy=[],
+        blocked_rejected=[],
+        blocked_failed=[],
+        blocked_task_type=[],
+    )
+    record = {
+        "status": "done",
+        "cleanup_observation": {
+            "process_count": 1,
+            "confirmed_count": 1,
+            "supervisor_id": None,
+        },
+        "cleanup_confirmed": False,
+    }
+    project = make_project()
+
+    assert loop._dispatch_decision(
+        project, _summary(), "event", record=record,
+    ) is False
+    assert archived == [project.project.id]
+
+
+def test_decision_cleanup_recovery_is_admitted_without_original_worker() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._log_state = {}
+    identity = make_decision_identity()
+    record = {
+        "status": "needs_attention",
+        "release_key": "release-key",
+        "worker": "removed-worker",
+        "worker_identity": "removed-identity",
+        "cleanup_observation": {
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        "cleanup_confirmed": False,
+        "cleanup_retry_after": 0,
+    }
+    saved = []
+    loop.decision_recovery = type(
+        "Store", (), {
+            "for_project": lambda _self, _summary: record,
+            "eligible": staticmethod(lambda _record: False),
+            "identity": staticmethod(lambda _record: identity),
+            "save": lambda _self, value: saved.append(dict(value)),
+        },
+    )()
+    submitted = []
+    loop.executor = type(
+        "Executor", (), {
+            "submit": lambda _self, *args: submitted.append(args) or Future(),
+        },
+    )()
+    loop.client = object()
+
+    assert loop._try_dispatch_decision_receipt(_summary(status="stopped")) is True
+    assert submitted[0][0].__name__ == "run_decision_receipt_recovery"
+    assert submitted[0][4] is None
+    assert saved and saved[0]["cleanup_event_key"] == record["cleanup_event_key"]
+    assert saved[0]["cleanup_payload"]["supervisor_id"] == "windows-job-object-v1"
 
 
 def _decision_headers(identity) -> dict[str, str]:

@@ -12,7 +12,11 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 
-from cairn.dispatcher.runtime.process import ProcessResult, ProcessStartRejected
+from cairn.dispatcher.runtime.process import (
+    ProcessPreLaunchError,
+    ProcessResult,
+    ProcessStartRejected,
+)
 from cairn.dispatcher.runtime.windows_job import WindowsJob
 
 LOG = logging.getLogger(__name__)
@@ -109,7 +113,7 @@ class LocalProcess:
             try:
                 self._windows_job = WindowsJob.create_kill_on_close()
             except OSError as exc:
-                raise RuntimeError(
+                raise ProcessPreLaunchError(
                     "Windows Job Object containment is required before worker launch"
                 ) from exc
             popen_command = windows_bootstrap_command(self.command)
@@ -149,10 +153,14 @@ class LocalProcess:
                         errors="replace",
                         **process_group_popen_options(self._platform_name),
                     )
-        except Exception:
+        except Exception as exc:
             if self._windows_job is not None:
                 self._windows_job.close()
                 self._windows_job = None
+            if isinstance(exc, (OSError, ValueError, subprocess.SubprocessError)):
+                raise ProcessPreLaunchError(
+                    "process spawn failed before target launch"
+                ) from exc
             raise
 
         if self._windows_job is not None:
@@ -160,7 +168,7 @@ class LocalProcess:
                 self._windows_job.assign(self._process)
             except OSError as exc:
                 self._abort_windows_bootstrap()
-                raise RuntimeError(
+                raise ProcessPreLaunchError(
                     "Windows Job assignment failed before worker launch"
                 ) from exc
 
@@ -322,6 +330,13 @@ class LocalProcess:
             processes_remaining=(
                 0
                 if self._group_absent_observed and self._root_ownership != "lost"
+                else None
+            ),
+            cleanup_supervisor_id=(
+                "windows-job-object-v1"
+                if self._platform_name == "nt"
+                and self._group_absent_observed
+                and self._root_ownership != "lost"
                 else None
             ),
         )

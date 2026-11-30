@@ -8,8 +8,9 @@ import requests
 from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.runtime_terminal import report_cleanup_confirmed
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
-from cairn.dispatcher.tasks import execute
+from cairn.dispatcher.tasks import decide, execute
 from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.server.models import Fact
 
@@ -19,6 +20,7 @@ from conftest import (
     FakeDriver,
     FakeLease,
     make_config,
+    make_decision_identity,
     make_execute_identity,
     make_project,
     make_step,
@@ -36,12 +38,14 @@ def _install_runtime(monkeypatch, process_result: ProcessResult) -> None:
 
 
 def _run(monkeypatch, tmp_path, client: FakeClient, process_result: ProcessResult,
-         cancellation: TaskCancellation | None = None):
+         cancellation: TaskCancellation | None = None, process_runner=None):
     config = make_config()
     step = make_step()
     project = make_project(steps=[step])
     store = StepRecoveryStore(tmp_path / "recovery")
     _install_runtime(monkeypatch, process_result)
+    if process_runner is not None:
+        monkeypatch.setattr(execute, "_run_process", process_runner)
     outcome = execute.run_execute_task(
         config,
         client,
@@ -88,6 +92,305 @@ def test_success_records_one_runtime_terminal_and_keeps_cleanup_unconfirmed(
     assert payload == {"outcome": "settled", "exit_code": None, "reason": None}
     assert key == record["runtime_terminal_key"]
     assert all(event[3] != "cleanup_confirmed" for event in client.runtime_events)
+
+
+def test_strong_process_tree_evidence_records_cleanup_after_terminal(
+    monkeypatch, tmp_path,
+) -> None:
+    client = FakeClient(make_project(steps=[make_step()]))
+
+    outcome, record, *_ = _run(
+        monkeypatch,
+        tmp_path,
+        client,
+        ProcessResult(
+            0,
+            '{"accepted":true,"data":{"description":"durable result"}}',
+            "",
+            reaped=True,
+            pipes_drained=True,
+            processes_remaining=0,
+            cleanup_supervisor_id="windows-job-object-v1",
+        ),
+    )
+
+    assert outcome == "success"
+    assert record is not None
+    assert record["status"] == "done"
+    assert record["runtime_seq"] == 2
+    assert record["cleanup_confirmed"] is True
+    assert [event[3] for event in client.runtime_events] == [
+        "runtime_terminal",
+        "cleanup_confirmed",
+    ]
+    cleanup = client.runtime_events[1]
+    assert cleanup[2] == 2
+    assert cleanup[4] == {
+        "supervisor_id": "windows-job-object-v1",
+        "processes_remaining": 0,
+        "reaped": True,
+        "pipes_drained": True,
+        "note": "all launched processes are absent from their owned Windows Jobs",
+    }
+    assert cleanup[5] == record["cleanup_event_key"]
+
+
+def test_process_group_absence_without_owned_windows_job_stays_unconfirmed(
+    monkeypatch, tmp_path,
+) -> None:
+    client = FakeClient(make_project(steps=[make_step()]))
+
+    outcome, record, *_ = _run(
+        monkeypatch,
+        tmp_path,
+        client,
+        ProcessResult(
+            0,
+            '{"accepted":true,"data":{"description":"durable result"}}',
+            "",
+            reaped=True,
+            pipes_drained=True,
+            processes_remaining=0,
+        ),
+    )
+
+    assert outcome == "success"
+    assert record is not None
+    assert record.get("cleanup_confirmed") is False
+    assert [event[3] for event in client.runtime_events] == ["runtime_terminal"]
+
+
+def test_unobserved_later_process_attempt_prevents_cleanup_confirmation(
+    monkeypatch, tmp_path,
+) -> None:
+    client = FakeClient(make_project(steps=[make_step()]))
+    first = ProcessResult(
+        0,
+        "not-json",
+        "",
+        reaped=True,
+        pipes_drained=True,
+        processes_remaining=0,
+        cleanup_supervisor_id="windows-job-object-v1",
+    )
+    calls = 0
+
+    def process(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return first
+        raise RuntimeError("second launch result unavailable")
+
+    outcome, record, *_ = _run(
+        monkeypatch, tmp_path, client, first, process_runner=process,
+    )
+
+    assert calls == 2
+    assert outcome == "failed"
+    assert record is not None
+    assert record.get("cleanup_confirmed") is False
+    assert record["cleanup_observation"]["process_count"] == 2
+    assert record["cleanup_observation"]["confirmed_count"] == 1
+    assert record.get("cleanup_payload") is None
+    assert [event[3] for event in client.runtime_events] == ["runtime_terminal"]
+
+
+def test_cleanup_attempt_is_durable_before_a_recovery_process_can_crash(
+    monkeypatch, tmp_path,
+) -> None:
+    client = FakeClient(make_project(steps=[make_step()]))
+    first = ProcessResult(
+        0,
+        "not-json",
+        "",
+        reaped=True,
+        pipes_drained=True,
+        processes_remaining=0,
+        cleanup_supervisor_id="windows-job-object-v1",
+    )
+    calls = 0
+
+    def process(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return first
+        raise KeyboardInterrupt("simulated host crash after launch admission")
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(monkeypatch, tmp_path, client, first, process_runner=process)
+
+    record = StepRecoveryStore(tmp_path / "recovery").load("proj_001", "s001")
+    assert record is not None
+    assert record["cleanup_observation"]["process_count"] == 2
+    assert record["cleanup_observation"]["confirmed_count"] == 1
+    assert record.get("cleanup_payload") is None
+    assert [event[3] for event in client.runtime_events] == []
+
+
+def test_restarted_decision_keeps_unobserved_prior_process_in_cleanup_ledger() -> None:
+    runtime_observation = {}
+    decide._restore_decision_cleanup_observation(
+        {
+            "cleanup_observation": {
+                "process_count": 1,
+                "confirmed_count": 0,
+                "confirmed_empty": True,
+                "pipes_drained": True,
+                "supervisor_id": None,
+            },
+        },
+        runtime_observation,
+    )
+    decide.begin_cleanup_observation(runtime_observation)
+    decide.record_cleanup_observation(
+        runtime_observation,
+        ProcessResult(
+            0,
+            "",
+            "",
+            False,
+            False,
+            reaped=True,
+            processes_remaining=0,
+            pipes_drained=True,
+            cleanup_supervisor_id="windows-job-object-v1",
+        ),
+        attempt_recorded=True,
+    )
+
+    assert runtime_observation["cleanup_observation"]["process_count"] == 2
+    assert runtime_observation["cleanup_observation"]["confirmed_count"] == 1
+    assert decide.cleanup_payload(runtime_observation["cleanup_observation"]) is None
+
+
+def test_terminal_decision_reports_owned_windows_job_cleanup() -> None:
+    client = FakeClient(make_project())
+    identity = make_decision_identity()
+    events = []
+    client.get_decision_state = lambda *_args: ApiResult(  # type: ignore[method-assign]
+        200,
+        type("State", (), {"current": False, "status": "succeeded"})(),
+    )
+
+    def record(*args):
+        events.append(args)
+        return ApiResult(200, {})
+
+    client.record_runtime_event = record  # type: ignore[method-assign]
+    class Store:
+        def save(self, _record):
+            return None
+
+    cleanup = {
+        "supervisor_id": "windows-job-object-v1",
+        "processes_remaining": 0,
+        "reaped": True,
+        "pipes_drained": True,
+        "note": "all launched processes are absent from their owned Windows Jobs",
+    }
+    record = {
+        "project_id": "p1",
+        "status": "done",
+        "cleanup_payload": cleanup,
+        "cleanup_event_key": "stable-cleanup-key",
+        "cleanup_confirmed": False,
+    }
+
+    assert decide._deliver_decision_cleanup(
+        client, Store(), record, identity,
+    ) == "delivered"
+
+    assert len(events) == 1
+    assert events[0][0:4] == ("p1", identity, 1, "cleanup_confirmed")
+    assert events[0][4] == cleanup
+    assert events[0][5] == "stable-cleanup-key"
+    assert record["cleanup_confirmed"] is True
+    assert record["status"] == "done"
+
+
+def test_definitive_cleanup_rejection_blocks_automatic_redelivery() -> None:
+    identity = make_execute_identity()
+    record = {
+        "status": "done",
+        "runtime_seq": 1,
+        "runtime_terminal_recorded": True,
+        "cleanup_confirmed": False,
+        "cleanup_event_key": "cleanup-key",
+    }
+    client = type(
+        "Client", (), {
+            "record_runtime_event": lambda _self, *_args: ApiResult(409, {}),
+        },
+    )()
+    payload = {
+        "supervisor_id": "windows-job-object-v1",
+        "processes_remaining": 0,
+        "reaped": True,
+        "pipes_drained": True,
+        "note": "owned Job is empty",
+    }
+
+    result = report_cleanup_confirmed(
+        client,
+        "proj_001",
+        identity,
+        record,
+        payload,
+        "done",
+        lambda **updates: record.update(updates),
+    )
+
+    assert result.status_code == 409
+    assert record["status"] == "needs_attention"
+    assert record["reason"] == "cleanup_event_rejected"
+    assert record["cleanup_delivery_blocked"] is True
+
+
+def test_decision_cleanup_response_loss_keeps_stable_durable_event() -> None:
+    client = FakeClient(make_project())
+    identity = make_decision_identity()
+    client.get_decision_state = lambda *_args: ApiResult(  # type: ignore[method-assign]
+        200,
+        type("State", (), {"current": False, "status": "succeeded"})(),
+    )
+    sent_keys = []
+    responses = iter([ApiResult(0, text="lost"), ApiResult(200, {})])
+
+    def send(*args):
+        sent_keys.append(args[5])
+        return next(responses)
+
+    client.record_runtime_event = send  # type: ignore[method-assign]
+
+    class Store:
+        def save(self, _record):
+            return None
+
+    record = {
+        "project_id": "p1",
+        "status": "done",
+        "cleanup_payload": {
+            "supervisor_id": "windows-job-object-v1",
+            "processes_remaining": 0,
+            "reaped": True,
+            "pipes_drained": True,
+            "note": "owned Job is empty",
+        },
+        "cleanup_event_key": "stable-decision-cleanup",
+        "cleanup_confirmed": False,
+    }
+
+    assert decide._deliver_decision_cleanup(
+        client, Store(), record, identity,
+    ) == "cleanup_pending"
+    assert record["status"] == "cleanup_event_pending"
+    assert decide._deliver_decision_cleanup(
+        client, Store(), record, identity,
+    ) == "delivered"
+    assert sent_keys == ["stable-decision-cleanup", "stable-decision-cleanup"]
+    assert record["cleanup_confirmed"] is True
 
 
 def test_response_loss_then_restart_replays_only_same_runtime_event(
@@ -219,13 +522,23 @@ def test_commit_pending_event_recovery_restores_commit_then_concludes_without_ac
 
     client.conclude_step = conclude_step  # type: ignore[method-assign]
     event_responses = iter(
-        [ApiResult(0, text="response lost"), ApiResult(200, {
-            "execution_id": identity.execution_id,
-            "runtime_seq": 1,
-            "type": "runtime_terminal",
-            "event_seq": 1,
-            "cleanup_confirmed": False,
-        })]
+        [
+            ApiResult(0, text="response lost"),
+            ApiResult(200, {
+                "execution_id": identity.execution_id,
+                "runtime_seq": 1,
+                "type": "runtime_terminal",
+                "event_seq": 1,
+                "cleanup_confirmed": False,
+            }),
+            ApiResult(200, {
+                "execution_id": identity.execution_id,
+                "runtime_seq": 2,
+                "type": "cleanup_confirmed",
+                "event_seq": 2,
+                "cleanup_confirmed": True,
+            }),
+        ]
     )
     event_keys: list[str] = []
 
@@ -240,6 +553,10 @@ def test_commit_pending_event_recovery_restores_commit_then_concludes_without_ac
             0,
             '{"accepted":true,"data":{"description":"durable result"}}',
             "",
+            reaped=True,
+            pipes_drained=True,
+            processes_remaining=0,
+            cleanup_supervisor_id="windows-job-object-v1",
         ),
     )
 
@@ -285,9 +602,14 @@ def test_commit_pending_event_recovery_restores_commit_then_concludes_without_ac
     final = store.load(project.project.id, step.id)
     assert third == "success"
     assert final is not None and final["status"] == "done"
-    assert final["runtime_seq"] == 1
+    assert final["runtime_seq"] == 2
+    assert final["cleanup_confirmed"] is True
     assert conclude_keys == ["commit-key", "commit-key"]
-    assert event_keys == [pending_event["runtime_terminal_key"]] * 2
+    assert event_keys == [
+        pending_event["runtime_terminal_key"],
+        pending_event["runtime_terminal_key"],
+        final["cleanup_event_key"],
+    ]
     assert client.released == []
 
 

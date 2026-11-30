@@ -199,14 +199,42 @@ def _preserve_masked_secrets(
     return resolved
 
 
+class HostOwnedWorkerConfigError(ValueError):
+    """A session-authenticated request tried to change host launch authority."""
+
+
+def _require_host_owned_worker_fields(
+    workers: list[WorkerConfig],
+    existing_workers: dict[str, WorkerConfig],
+    *,
+    require_exact_identities: bool,
+) -> None:
+    if require_exact_identities and [worker.name for worker in workers] != list(existing_workers):
+        raise HostOwnedWorkerConfigError("worker identities are host-owned")
+    for worker in workers:
+        existing = existing_workers.get(worker.name)
+        if existing is None or any((
+            worker.type != existing.type,
+            worker.pi_execute_backend != existing.pi_execute_backend,
+            worker.env != existing.env,
+        )):
+            raise HostOwnedWorkerConfigError(
+                "worker executable, backend, and environment are host-owned"
+            )
+
+
 def _validate_worker_payloads(loop: "DispatcherLoop", payload: Any) -> list[WorkerConfig]:
     if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
     raw_workers = payload.get("workers")
     if not isinstance(raw_workers, list):
         raise ValueError("workers must be an array")
-    worker_data = _preserve_masked_secrets(raw_workers, _existing_workers_by_name(loop))
+    existing_workers = _existing_workers_by_name(loop)
+    worker_data = _preserve_masked_secrets(raw_workers, existing_workers)
     workers = [WorkerConfig.model_validate(worker) for worker in worker_data]
+    _require_host_owned_worker_fields(
+        workers, existing_workers, require_exact_identities=True,
+    )
     if not any(worker.enabled for worker in workers):
         raise ValueError("at least one worker must be enabled")
     return workers
@@ -560,6 +588,11 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
         try:
             workers = _validate_worker_payloads(loop, payload)
             config = _config_with_workers(loop, workers)
+        except HostOwnedWorkerConfigError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={"message": "worker launch settings are host-owned"},
+            ) from exc
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
 
@@ -574,7 +607,18 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
 
         apply_config = getattr(loop, "apply_config", None)
         if callable(apply_config):
-            apply_config(config)
+            try:
+                apply_config(config)
+            except RuntimeError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "message": (
+                            "worker config was saved, but its local startup probe failed; "
+                            "correct the worker command/environment or restart after fixing it"
+                        ),
+                    },
+                ) from exc
         else:  # pragma: no cover - compatibility fallback for older loops
             loop.config = config
         return _workers_config_payload(loop)
@@ -588,7 +632,15 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
         try:
             worker_data = _preserve_masked_secrets([worker_payload], existing_workers)[0]
             draft_worker = WorkerConfig.model_validate(worker_data)
+            _require_host_owned_worker_fields(
+                [draft_worker], existing_workers, require_exact_identities=False,
+            )
             config, worker = _config_for_worker_test(loop, draft_worker)
+        except HostOwnedWorkerConfigError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={"message": "worker launch settings are host-owned"},
+            ) from exc
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
 

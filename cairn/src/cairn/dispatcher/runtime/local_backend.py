@@ -83,6 +83,14 @@ class LocalBackend:
         LOG.debug("local project workdir ready project=%s dir=%s", project_id, project_dir)
         return str(project_dir)
 
+    @staticmethod
+    def worker_environment(env: dict[str, str] | None = None) -> dict[str, str]:
+        merged_env = {**os.environ, **(env or {})}
+        for name in _WORKER_CONTROL_ENV:
+            merged_env.pop(name, None)
+        merged_env.setdefault("CAIRN_PYTHON", sys.executable)
+        return merged_env
+
     def build_exec_process(
         self,
         container_name: str,
@@ -91,14 +99,10 @@ class LocalBackend:
         timeout_seconds: int | None = None,
         kill_after_seconds: int = 5,
     ) -> LocalProcess:
-        merged_env = {**os.environ, **(env or {})}
-        for name in _WORKER_CONTROL_ENV:
-            merged_env.pop(name, None)
-        merged_env.setdefault("CAIRN_PYTHON", sys.executable)
         return LocalProcess(
             command,
             cwd=container_name,
-            env=merged_env,
+            env=self.worker_environment(env),
             timeout_seconds=timeout_seconds,
             term_grace_seconds=kill_after_seconds,
         )

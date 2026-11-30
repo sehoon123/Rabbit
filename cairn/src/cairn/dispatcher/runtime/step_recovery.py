@@ -56,7 +56,7 @@ class StepRecoveryStore:
             value = json.loads(path.read_text())
             if (not isinstance(value, dict) or value.get('project_id') != project_id
                     or value.get('step_id') != step_id or value.get('version') != 1
-                    or value.get('status') not in {'claim_pending', 'running', 'summary_pending', 'commit_pending', 'runtime_event_pending', 'needs_attention', 'done'}):
+                    or value.get('status') not in {'claim_pending', 'running', 'summary_pending', 'commit_pending', 'runtime_event_pending', 'cleanup_event_pending', 'needs_attention', 'done'}):
                 raise ValueError('invalid checkpoint')
             if any(not isinstance(value.get(k, 0), int) or value.get(k, 0) < 0
                    for k in ('claim_attempts', 'summary_attempts', 'commit_attempts')):
@@ -193,6 +193,20 @@ class StepRecoveryStore:
                             'unhealthy', 'rejected', 'needs_attention'
                         }):
                     raise ValueError('invalid pending runtime event')
+            if value['status'] == 'cleanup_event_pending':
+                event = _RUNTIME_EVENT_ADAPTER.validate_python(
+                    value.get('cleanup_event'), strict=True,
+                )
+                if (event.type != 'cleanup_confirmed'
+                        or not value['runtime_terminal_recorded']
+                        or value.get('cleanup_confirmed') is True
+                        or event.runtime_seq != runtime_seq + 1
+                        or value.get('cleanup_post_event_status') not in {
+                            'commit_pending', 'needs_attention', 'done'
+                        }
+                        or not isinstance(value.get('cleanup_event_key'), str)
+                        or not value['cleanup_event_key']):
+                    raise ValueError('invalid pending cleanup event')
             delay = value.get('retry_after', 0)
             if not isinstance(delay, (int, float)) or not math.isfinite(delay):
                 raise ValueError('invalid retry timestamp')
@@ -227,6 +241,15 @@ class StepRecoveryStore:
             if os.path.exists(tmp):
                 os.unlink(tmp)
 
+    def archive(self, project_id: str, step_id: str) -> bool:
+        """Preserve a superseded checkpoint before a fresh authority claim."""
+        path = self._path(project_id, step_id)
+        if not path.exists():
+            return False
+        os.replace(path, self.root / f"archived-{uuid.uuid4().hex}.json")
+        fsync_directory_if_supported(self.root)
+        return True
+
     @staticmethod
     def sdk_finish_record(record: dict | None) -> bool:
         """Return whether a validated checkpoint contains SDK finish evidence."""
@@ -259,7 +282,7 @@ class StepRecoveryStore:
             return True
         if record.get('status') == 'claim_pending':
             return record.get('retry_after', 0) <= time.time()
-        if record.get('status') == 'runtime_event_pending':
+        if record.get('status') in {'runtime_event_pending', 'cleanup_event_pending'}:
             return record.get('retry_after', 0) <= time.time()
         return (record.get('status') in {'summary_pending', 'commit_pending'}
                 and bool(record.get('session') or record.get('payload'))

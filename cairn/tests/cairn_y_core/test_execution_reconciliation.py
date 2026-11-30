@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import re
+import threading
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
@@ -134,6 +137,23 @@ def _stopped_cancelled(client: TestClient, project_id: str, step_id: str):
     stopped = _status(client, project_id, "stopped", "stop", 0)
     assert stopped.status_code == 200, stopped.text
     return claim
+
+
+def _operator_client() -> TestClient:
+    operator = TestClient(app, base_url="https://testserver")
+    captcha = operator.get("/api/auth/captcha").json()
+    numbers = [int(value) for value in re.findall(r"\d+", captcha["question"])]
+    registered = operator.post(
+        "/api/auth/register",
+        json={
+            "username": "resume-operator",
+            "password": "password123",
+            "captcha_id": captcha["captcha_id"],
+            "captcha_answer": str(sum(numbers)),
+        },
+    )
+    assert registered.status_code == 201, registered.text
+    return operator
 
 
 def test_reconciliation_models_are_strict_exact_and_bounded() -> None:
@@ -395,6 +415,353 @@ def test_retry_safe_reconciliation_is_e_only_and_replays_after_resume_and_claim(
     assert [response.status_code for response in stale_writes] == [409, 409, 409]
 
 
+def test_session_operator_approves_each_retry_then_resumes_separately(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "operator-retry-approval")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    assert _cleanup(client, project_id, claim).status_code == 200
+    operator = _operator_client()
+    approval_path = f"/projects/{project_id}/steps/{step_id}/retry-approval"
+    headers = {
+        "Idempotency-Key": "operator-step-approval",
+        "X-Rabbit-Expected-Project-Epoch": "1",
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    mismatched = operator.post(
+        approval_path,
+        headers={
+            **headers,
+            "Idempotency-Key": "mismatched-reviewed-execution",
+            "X-Rabbit-Execution-Id": "00000000-0000-0000-0000-000000000001",
+        },
+        json={"note": "This approval must not select a different execution."},
+    )
+    wrong_generation = operator.post(
+        approval_path,
+        headers={
+            **headers,
+            "Idempotency-Key": "mismatched-reviewed-generation",
+            "X-Rabbit-Generation": "99",
+        },
+        json={"note": "This approval must not select a different generation."},
+    )
+    assert mismatched.status_code == wrong_generation.status_code == 409
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT reconciliation_required FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'step.reconciled'",
+            (project_id,),
+        ).fetchone()[0] == 0
+
+    approved = operator.post(
+        approval_path,
+        headers=headers,
+        json={"note": "I reviewed this interrupted Step and approve a retry."},
+    )
+    replay = operator.post(
+        approval_path,
+        headers=headers,
+        json={"note": "I reviewed this interrupted Step and approve a retry."},
+    )
+
+    assert approved.status_code == replay.status_code == 200
+    assert approved.json() == replay.json()
+    assert approved.headers["X-Rabbit-Receipt-Replayed"] == "false"
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert approved.json()["step_id"] == step_id
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT actor_id FROM events WHERE project_id = ? AND type = 'step.reconciled'",
+            (project_id,),
+        ).fetchone()
+    assert event["actor_id"].startswith("user:")
+
+    still_stopped = operator.get(f"/projects/{project_id}/lifecycle").json()
+    assert still_stopped["project_status"] == "stopped"
+    assert still_stopped["can_resume"] is True
+    resumed = operator.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": "operator-separate-resume",
+            "X-Rabbit-Expected-Project-Epoch": "1",
+        },
+        json={"status": "active"},
+    )
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["project_epoch"] == 2
+    active_replay = operator.post(
+        approval_path,
+        headers=headers,
+        json={"note": "I reviewed this interrupted Step and approve a retry."},
+    )
+    assert active_replay.status_code == 200, active_replay.text
+    assert active_replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+    restopped = operator.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": "operator-second-stop",
+            "X-Rabbit-Expected-Project-Epoch": "2",
+        },
+        json={"status": "stopped"},
+    )
+    assert restopped.status_code == 200, restopped.text
+    assert restopped.json()["project_epoch"] == 3
+
+    historical_replay = operator.post(
+        approval_path,
+        headers=headers,
+        json={"note": "I reviewed this interrupted Step and approve a retry."},
+    )
+    assert historical_replay.status_code == 200, historical_replay.text
+    assert historical_replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET status = 'completed' WHERE id = ?",
+            (project_id,),
+        )
+    completed_replay = operator.post(
+        approval_path,
+        headers=headers,
+        json={"note": "I reviewed this interrupted Step and approve a retry."},
+    )
+    assert completed_replay.status_code == 200, completed_replay.text
+    assert completed_replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET project_epoch = ? WHERE execution_id = ?",
+            (2**53, claim.headers["X-Rabbit-Execution-Id"]),
+        )
+    invalid_historical_epoch = operator.post(
+        approval_path,
+        headers=headers,
+        json={"note": "I reviewed this interrupted Step and approve a retry."},
+    )
+    assert invalid_historical_epoch.status_code == 409
+    assert invalid_historical_epoch.json() == {
+        "detail": {"code": "reconciliation_receipt_unverifiable"},
+    }
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET project_epoch = ? WHERE execution_id = ?",
+            (
+                int(claim.headers["X-Rabbit-Project-Epoch"]),
+                claim.headers["X-Rabbit-Execution-Id"],
+            ),
+        )
+        conn.execute(
+            "UPDATE receipts SET submission_key = CAST(submission_key AS BLOB) "
+            "WHERE project_id = ? AND submission_key = 'operator-step-approval'",
+            (project_id,),
+        )
+    malformed_identity = operator.post(
+        approval_path,
+        headers=headers,
+        json={"note": "I reviewed this interrupted Step and approve a retry."},
+    )
+    assert malformed_identity.status_code == 409
+    assert malformed_identity.json() == {
+        "detail": {"code": "reconciliation_receipt_unverifiable"},
+    }
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE receipts SET submission_key = CAST(submission_key AS TEXT), "
+            "response_meta_json = '[]' WHERE project_id = ? "
+            "AND submission_key = CAST('operator-step-approval' AS BLOB)",
+            (project_id,),
+        )
+    unverifiable = operator.post(
+        approval_path,
+        headers=headers,
+        json={"note": "I reviewed this interrupted Step and approve a retry."},
+    )
+    assert unverifiable.status_code == 409
+    assert unverifiable.json() == {
+        "detail": {"code": "reconciliation_receipt_unverifiable"},
+    }
+    operator.close()
+
+
+def test_concurrent_operator_approval_replays_the_committed_receipt(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "concurrent-operator-retry-approval")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    assert _cleanup(client, project_id, claim).status_code == 200
+    operator = _operator_client()
+    path = f"/projects/{project_id}/steps/{step_id}/retry-approval"
+    headers = {
+        "Idempotency-Key": "concurrent-operator-step-approval",
+        "X-Rabbit-Expected-Project-Epoch": "1",
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    barrier = threading.Barrier(2)
+
+    def submit() -> httpx.Response:
+        barrier.wait(timeout=5)
+        return operator.post(
+            path,
+            headers=headers,
+            json={"note": "I reviewed this interrupted Step and approve a retry."},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = [future.result(timeout=10) for future in [
+            pool.submit(submit),
+            pool.submit(submit),
+        ]]
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert {response.headers["X-Rabbit-Receipt-Replayed"] for response in responses} == {
+        "false",
+        "true",
+    }
+    assert responses[0].json() == responses[1].json()
+    operator.close()
+
+
+def test_lifecycle_projection_separates_cleanup_retry_approval_and_resume(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "lifecycle-projection")
+    step_id = _step(project_id)
+    claim = _stopped_cancelled(client, project_id, step_id)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+
+    blocked = client.get(f"/projects/{project_id}/lifecycle")
+    assert blocked.status_code == 200, blocked.text
+    assert blocked.json() == {
+        "project_id": project_id,
+        "project_status": "stopped",
+        "project_epoch": 1,
+        "progress_state": "attention_required",
+        "can_resume": False,
+        "resume_blockers": ["cleanup_unconfirmed", "reconciliation_required"],
+        "executions": [{
+            "execution_id": execution_id,
+            "kind": "execute",
+            "step_id": step_id,
+            "step_description": "inspect",
+            "worker": "executor",
+            "generation": 1,
+            "status": "cancelled",
+            "reason": "project_stopped",
+            "cleanup_confirmed": False,
+            "trace_available": False,
+            "blockers": ["cleanup_unconfirmed", "reconciliation_required"],
+            "retry_approval_required": True,
+        }],
+    }
+
+    assert _cleanup(client, project_id, claim).status_code == 200
+    cleaned = client.get(f"/projects/{project_id}/lifecycle").json()
+    assert cleaned["resume_blockers"] == ["reconciliation_required"]
+    assert cleaned["executions"][0]["retry_approval_required"] is True
+    assert cleaned["executions"][0]["cleanup_confirmed"] is True
+
+    assert _reconcile(client, project_id, step_id, claim).status_code == 200
+    ready = client.get(f"/projects/{project_id}/lifecycle").json()
+    assert ready["progress_state"] == "stopped"
+    assert ready["can_resume"] is True
+    assert ready["resume_blockers"] == []
+    assert ready["executions"] == []
+
+
+def test_active_project_does_not_treat_successful_unsupported_cleanup_as_attention(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "active-success-cleanup")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id)
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET status = 'succeeded' WHERE execution_id = ?",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    body = lifecycle.json()
+    assert body["project_status"] == "active"
+    assert body["progress_state"] == "ready"
+    assert body["resume_blockers"] == ["cleanup_unconfirmed"]
+    assert body["executions"][0]["blockers"] == ["cleanup_unconfirmed"]
+
+
+def test_lifecycle_and_resume_share_orphan_reconciliation_blocker(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "orphan-reconciliation")
+    step_id = _step(project_id)
+    stopped = _status(client, project_id, "stopped", "orphan-stop", 0)
+    assert stopped.status_code == 200, stopped.text
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET reconciliation_required = 1 "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["resume_blockers"] == ["reconciliation_required"]
+    assert lifecycle.json()["can_resume"] is False
+    assert lifecycle.json()["executions"] == []
+    assert (
+        _status(client, project_id, "active", "orphan-resume", 1).status_code
+        == 409
+    )
+
+
+def test_lifecycle_marks_legacy_protocol_as_non_resumable(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "legacy-lifecycle")
+    assert _status(client, project_id, "stopped", "legacy-stop", 0).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET protocol_mode = 'legacy' WHERE id = ?",
+            (project_id,),
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is False
+    assert lifecycle.json()["resume_blockers"] == ["legacy_protocol"]
+    assert _status(client, project_id, "active", "legacy-resume", 1).status_code == 409
+
+
+def test_only_current_interrupted_generation_requires_retry_approval(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "current-generation-retry")
+    step_id = _step(project_id)
+    first = _stopped_cancelled(client, project_id, step_id)
+    assert _cleanup(client, project_id, first, "first-cleanup").status_code == 200
+    assert _reconcile(client, project_id, step_id, first, "first-reconcile").status_code == 200
+    assert _status(client, project_id, "active", "first-resume", 1).status_code == 200
+
+    second = _claim(client, project_id, step_id, "second-claim")
+    assert _status(client, project_id, "stopped", "second-stop", 2).status_code == 200
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+
+    executions = lifecycle.json()["executions"]
+    assert len(executions) == 1
+    assert executions[0]["execution_id"] == second.headers["X-Rabbit-Execution-Id"]
+    assert executions[0]["retry_approval_required"] is True
+
+
 def test_reconcile_requires_cleanup_and_cleanup_alone_cannot_resume(
     client: TestClient,
 ) -> None:
@@ -554,6 +921,12 @@ def test_historical_fact_is_untouched_and_makes_cancelled_execution_ineligible(
                 "SELECT * FROM facts WHERE project_id = ? AND id = 'f999'", (project_id,)
             ).fetchone()
         )
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["resume_blockers"] == ["reconciliation_required"]
+    assert len(lifecycle.json()["executions"]) == 1
+    assert lifecycle.json()["executions"][0]["retry_approval_required"] is False
+
     response = _reconcile(client, project_id, step_id, claim)
     assert response.status_code == 409
     with db.get_conn() as conn:
@@ -932,7 +1305,9 @@ def test_reconciliation_replay_rejects_corrupt_json_without_fresh_write(
     replay = _reconcile(client, project_id, step_id, claim)
 
     assert replay.status_code == 409
-    assert replay.json() == {"detail": "Step reconciliation conflict"}
+    assert replay.json() == {
+        "detail": {"code": "reconciliation_receipt_unverifiable"},
+    }
     with db.get_conn() as conn:
         after = (
             tuple(

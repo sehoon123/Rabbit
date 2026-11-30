@@ -17,6 +17,7 @@ from cairn.server.commands import (
     record_receipt,
 )
 from cairn.server.db import get_conn
+from cairn.server.execution_traces import execution_trace_artifact_id
 from cairn.server.models import (
     CompleteRequest,
     CreateProjectRequest,
@@ -25,6 +26,8 @@ from cairn.server.models import (
     Hint,
     HeartbeatRequest,
     ProjectDetail,
+    ProjectLifecycleExecution,
+    ProjectLifecycleStatus,
     ProjectMeta,
     ProjectSummary,
     PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
@@ -308,6 +311,18 @@ def get_project(project_id: str, response: Response, include_evidence: bool = Tr
         response.headers["X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids"] = (
             scheduling["reconciliation_required_step_ids"]
         )
+        generation_rows = conn.execute(f"""
+            SELECT id, generation FROM steps
+            WHERE project_id = ? AND concluded_at IS NULL AND worker IS NULL
+              AND abandoned = 0 AND reconciliation_required = 0
+            ORDER BY priority DESC, created_at, id
+            LIMIT {PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT}
+        """, (project_id,)).fetchall()
+        response.headers["X-Rabbit-Scheduling-Step-Generations"] = json.dumps(
+            {row["id"]: row["generation"] for row in generation_rows},
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
         project = conn.execute(
             "SELECT decide_generation, knowledge_revision, acknowledged_knowledge_revision, "
             "acknowledged_decision_event_seq FROM projects WHERE id = ?",
@@ -325,6 +340,172 @@ def get_project(project_id: str, response: Response, include_evidence: bool = Tr
             decision_trigger = "none"
         response.headers["X-Rabbit-Scheduling-Decision-Trigger"] = decision_trigger
         return detail
+
+
+_LIFECYCLE_BLOCKER_ORDER = (
+    "legacy_protocol",
+    "active_execution",
+    "uncertain_execution",
+    "cleanup_unconfirmed",
+    "reconciliation_required",
+)
+_LIFECYCLE_FAILURE_STATUSES = {"failed", "rejected", "cancelled", "expired", "uncertain"}
+
+
+def _lifecycle_resume_blockers(conn: sqlite3.Connection, project_id: str) -> list[str]:
+    state = conn.execute(
+        "SELECT "
+        "EXISTS(SELECT 1 FROM projects WHERE id = ? "
+        "       AND protocol_mode != 'strict_v1') AS legacy_protocol, "
+        "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
+        "       AND status IN ('claimed', 'running')) AS active_execution, "
+        "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
+        "       AND status = 'uncertain') AS uncertain_execution, "
+        "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
+        "       AND status NOT IN ('claimed', 'running') AND cleanup_confirmed = 0) "
+        "       AS cleanup_unconfirmed, "
+        "EXISTS(SELECT 1 FROM steps WHERE project_id = ? "
+        "       AND reconciliation_required = 1) AS reconciliation_required",
+        (project_id, project_id, project_id, project_id, project_id),
+    ).fetchone()
+    return [code for code in _LIFECYCLE_BLOCKER_ORDER if state[code]]
+
+
+@router.get(
+    "/projects/{project_id}/lifecycle",
+    response_model=ProjectLifecycleStatus,
+)
+def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
+    with get_conn() as conn:
+        conn.execute("BEGIN")
+        project = get_project_or_404(conn, project_id)
+        rows = conn.execute(
+            "SELECT e.*, s.description AS step_description, "
+            "s.reconciliation_required AS step_reconciliation_required, "
+            "s.generation AS step_generation, "
+            "s.to_fact_id AS step_to_fact_id, s.concluded_at AS step_concluded_at, "
+            "s.abandoned AS step_abandoned, s.worker AS step_worker, "
+            "s.active_execution_id AS step_active_execution_id, "
+            "EXISTS(SELECT 1 FROM facts f WHERE f.project_id = e.project_id "
+            "       AND f.producer_execution_id = e.execution_id) "
+            "       AS execution_produced_fact "
+            "FROM executions e "
+            "LEFT JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
+            "WHERE e.project_id = ? ORDER BY e.rowid DESC",
+            (project_id,),
+        ).fetchall()
+
+        executions: list[ProjectLifecycleExecution] = []
+        resume_blockers = set(_lifecycle_resume_blockers(conn, project_id))
+        has_active_execution = "active_execution" in resume_blockers
+        passive_active_blockers = {"active_execution"}
+        if project["status"] == "active":
+            # Unsupported cleanup proof remains a strict future-Resume blocker,
+            # but a successful historical run does not make current work unhealthy.
+            passive_active_blockers.add("cleanup_unconfirmed")
+        attention_required = bool(resume_blockers - passive_active_blockers) or (
+            has_active_execution and project["status"] != "active"
+        )
+        latest_open_step_execution: set[str] = set()
+        for row in rows:
+            blockers: list[str] = []
+            if row["status"] in {"claimed", "running"}:
+                blockers.append("active_execution")
+                has_active_execution = True
+            if row["status"] == "uncertain":
+                blockers.append("uncertain_execution")
+            if (
+                row["status"] not in {"claimed", "running"}
+                and row["cleanup_confirmed"] == 0
+            ):
+                blockers.append("cleanup_unconfirmed")
+            retry_approval_required = (
+                row["kind"] == "execute"
+                and row["status"] in {"cancelled", "expired"}
+                and row["step_reconciliation_required"] == 1
+                and row["step_generation"] == row["generation"] + 1
+                and row["step_worker"] is None
+                and row["step_to_fact_id"] is None
+                and row["step_concluded_at"] is None
+                and row["step_abandoned"] == 0
+                and row["step_active_execution_id"] is None
+                and row["execution_produced_fact"] == 0
+            )
+            if retry_approval_required:
+                blockers.append("reconciliation_required")
+            blockers = [code for code in _LIFECYCLE_BLOCKER_ORDER if code in blockers]
+            resume_blockers.update(blockers)
+
+            latest_open_failure = False
+            step_id = row["step_id"]
+            if step_id is not None and step_id not in latest_open_step_execution:
+                latest_open_step_execution.add(step_id)
+                latest_open_failure = (
+                    row["status"] in _LIFECYCLE_FAILURE_STATUSES
+                    and row["step_generation"] == row["generation"] + 1
+                    and row["step_to_fact_id"] is None
+                    and row["step_concluded_at"] is None
+                    and row["step_abandoned"] == 0
+                )
+            include = bool(blockers) or latest_open_failure
+            if not include:
+                continue
+            cleanup_needs_attention = (
+                "cleanup_unconfirmed" in blockers
+                and (
+                    project["status"] != "active"
+                    or row["status"] != "succeeded"
+                )
+            )
+            if (
+                latest_open_failure
+                or "uncertain_execution" in blockers
+                or cleanup_needs_attention
+                or "reconciliation_required" in blockers
+                or (project["status"] != "active" and "active_execution" in blockers)
+            ):
+                attention_required = True
+            trace_available = conn.execute(
+                "SELECT 1 FROM artifacts WHERE project_id = ? AND artifact_id = ? LIMIT 1",
+                (project_id, execution_trace_artifact_id(row["execution_id"])),
+            ).fetchone() is not None
+            executions.append(ProjectLifecycleExecution(
+                execution_id=row["execution_id"],
+                kind=row["kind"],
+                step_id=step_id,
+                step_description=row["step_description"],
+                worker=row["worker"],
+                generation=row["generation"],
+                status=row["status"],
+                reason=row["reason"],
+                cleanup_confirmed=bool(row["cleanup_confirmed"]),
+                trace_available=trace_available,
+                blockers=blockers,
+                retry_approval_required=retry_approval_required,
+            ))
+
+        ordered_blockers = [
+            code for code in _LIFECYCLE_BLOCKER_ORDER if code in resume_blockers
+        ]
+        if attention_required:
+            progress_state = "attention_required"
+        elif project["status"] == "completed":
+            progress_state = "completed"
+        elif project["status"] == "stopped":
+            progress_state = "stopped"
+        elif has_active_execution:
+            progress_state = "running"
+        else:
+            progress_state = "ready"
+        return ProjectLifecycleStatus(
+            project_id=project_id,
+            project_status=project["status"],
+            project_epoch=project["project_epoch"],
+            progress_state=progress_state,
+            can_resume=project["status"] == "stopped" and not ordered_blockers,
+            resume_blockers=ordered_blockers,
+            executions=executions,
+        )
 
 
 @router.delete("/projects/{project_id}", status_code=204)
@@ -486,20 +667,7 @@ def _resume_project(
     conn: sqlite3.Connection, row: sqlite3.Row, actor_id: str, expected_epoch: int
 ) -> None:
     project_id = row["id"]
-    dirty = conn.execute(
-        "SELECT "
-        "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
-        "       AND status IN ('claimed', 'running')) AS active_execution, "
-        "EXISTS(SELECT 1 FROM steps WHERE project_id = ? "
-        "       AND reconciliation_required = 1) AS reconciliation_required, "
-        "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
-        "       AND status = 'uncertain') AS uncertain_execution, "
-        "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
-        "       AND status NOT IN ('claimed', 'running') AND cleanup_confirmed = 0) "
-        "       AS cleanup_required",
-        (project_id, project_id, project_id, project_id),
-    ).fetchone()
-    if any(dirty):
+    if _lifecycle_resume_blockers(conn, project_id):
         raise HTTPException(409, "Project requires cleanup or reconciliation before resume")
 
     now = utcnow()

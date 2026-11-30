@@ -1,0 +1,487 @@
+const PROGRESS_META = Object.freeze({
+  ready: { tone: "info", messageKey: "lifecycle.ready" },
+  running: { tone: "success", messageKey: "lifecycle.running" },
+  attention_required: { tone: "danger", messageKey: "lifecycle.attentionRequired" },
+  stopped: { tone: "neutral", messageKey: "lifecycle.stopped" },
+  completed: { tone: "success", messageKey: "lifecycle.completed" },
+});
+
+export const LIFECYCLE_BLOCKER_MESSAGE_KEYS = Object.freeze({
+  legacy_protocol: "lifecycle.blocker.legacyProtocol",
+  active_execution: "lifecycle.blocker.activeExecution",
+  uncertain_execution: "lifecycle.blocker.uncertainExecution",
+  cleanup_unconfirmed: "lifecycle.blocker.cleanupUnconfirmed",
+  reconciliation_required: "lifecycle.blocker.reconciliationRequired",
+});
+
+export const INITIAL_LIFECYCLE_REQUEST_STATE = Object.freeze({
+  status: "idle",
+  value: null,
+  error: null,
+  requestGeneration: 0,
+});
+
+export const INITIAL_PROJECT_DETAIL_REQUEST_STATE = Object.freeze({
+  status: "idle",
+  value: null,
+  requestGeneration: 0,
+});
+
+export function beginProjectDetailRequest(
+  previous = INITIAL_PROJECT_DETAIL_REQUEST_STATE,
+  requestGeneration = previous?.requestGeneration ?? 0,
+) {
+  return {
+    status: "loading",
+    value: previous?.value ?? null,
+    requestGeneration,
+  };
+}
+
+export function completeProjectDetailRequest(value, requestGeneration = 0) {
+  return { status: "available", value, requestGeneration };
+}
+
+export function failProjectDetailRequest(
+  previous = INITIAL_PROJECT_DETAIL_REQUEST_STATE,
+  requestGeneration = previous?.requestGeneration ?? 0,
+) {
+  return {
+    status: "unavailable",
+    value: previous?.value ?? null,
+    requestGeneration,
+  };
+}
+
+export function beginLifecycleRequest(
+  previous = INITIAL_LIFECYCLE_REQUEST_STATE,
+  requestGeneration = previous?.requestGeneration ?? 0,
+) {
+  const value = previous?.status === "available" || previous?.status === "loading"
+    ? previous.value
+    : null;
+  return { status: "loading", value, error: null, requestGeneration };
+}
+
+export function completeLifecycleRequest(value, requestGeneration = 0) {
+  return { status: "available", value, error: null, requestGeneration };
+}
+
+export function failLifecycleRequest(error, requestGeneration = 0) {
+  return {
+    status: "unavailable",
+    value: null,
+    error: typeof error?.message === "string" && error.message ? error.message : null,
+    requestGeneration,
+  };
+}
+
+const PROJECT_STATUSES = new Set(["active", "stopped", "completed"]);
+const PROGRESS_STATES = new Set([
+  "ready", "running", "attention_required", "stopped", "completed",
+]);
+const EXECUTION_KINDS = new Set(["decide", "execute"]);
+const EXECUTION_STATUSES = new Set([
+  "claimed", "running", "succeeded", "failed", "rejected", "cancelled",
+  "expired", "uncertain",
+]);
+const LIFECYCLE_BLOCKERS = new Set(Object.keys(LIFECYCLE_BLOCKER_MESSAGE_KEYS));
+const EXECUTION_BLOCKERS = new Set([
+  "active_execution", "uncertain_execution", "cleanup_unconfirmed", "reconciliation_required",
+]);
+const FAILURE_EXECUTION_STATUSES = new Set([
+  "failed", "rejected", "cancelled", "expired", "uncertain",
+]);
+const EXECUTION_BACKED_BLOCKERS = [
+  "active_execution", "uncertain_execution", "cleanup_unconfirmed",
+];
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.length > 0;
+}
+
+function hasValidBlockers(value) {
+  return Array.isArray(value)
+    && new Set(value).size === value.length
+    && value.every((item) => LIFECYCLE_BLOCKERS.has(item));
+}
+
+function hasValidExecutionBlockers(value) {
+  return Array.isArray(value)
+    && new Set(value).size === value.length
+    && value.every((item) => EXECUTION_BLOCKERS.has(item));
+}
+
+function executionBlockersAreConsistent(execution) {
+  const blockers = new Set(execution.blockers);
+  const isActive = execution.status === "claimed" || execution.status === "running";
+  const retryRequired = execution.retry_approval_required;
+  return (
+    blockers.has("active_execution") === isActive
+    && blockers.has("uncertain_execution") === (execution.status === "uncertain")
+    && blockers.has("cleanup_unconfirmed") === (!isActive && !execution.cleanup_confirmed)
+    && blockers.has("reconciliation_required") === retryRequired
+    && (
+      !retryRequired
+      || (
+        execution.kind === "execute"
+        && (execution.status === "cancelled" || execution.status === "expired")
+        && isNonEmptyString(execution.step_id)
+        && execution.generation <= Number.MAX_SAFE_INTEGER - 2
+      )
+    )
+  );
+}
+
+export function validateProjectLifecyclePayload(value, projectId) {
+  const validExecution = (execution) => (
+    execution !== null
+    && typeof execution === "object"
+    && isNonEmptyString(execution.execution_id)
+    && EXECUTION_KINDS.has(execution.kind)
+    && (execution.step_id === null || isNonEmptyString(execution.step_id))
+    && (execution.step_description === null || typeof execution.step_description === "string")
+    && isNonEmptyString(execution.worker)
+    && Number.isSafeInteger(execution.generation)
+    && execution.generation >= 0
+    && EXECUTION_STATUSES.has(execution.status)
+    && (execution.reason === null || typeof execution.reason === "string")
+    && typeof execution.cleanup_confirmed === "boolean"
+    && typeof execution.trace_available === "boolean"
+    && hasValidExecutionBlockers(execution.blockers)
+    && typeof execution.retry_approval_required === "boolean"
+    && executionBlockersAreConsistent(execution)
+  );
+  const structurallyValid = (
+    value !== null
+    && typeof value === "object"
+    && value.project_id === projectId
+    && PROJECT_STATUSES.has(value.project_status)
+    && Number.isSafeInteger(value.project_epoch)
+    && value.project_epoch >= 0
+    && PROGRESS_STATES.has(value.progress_state)
+    && typeof value.can_resume === "boolean"
+    && hasValidBlockers(value.resume_blockers)
+    && Array.isArray(value.executions)
+    && value.executions.every(validExecution)
+  );
+  if (!structurallyValid) {
+    throw new Error("invalid project lifecycle response");
+  }
+
+  const projectBlockers = new Set(value.resume_blockers);
+  const executionIds = new Set();
+  for (const execution of value.executions) {
+    if (executionIds.has(execution.execution_id)) {
+      throw new Error("invalid project lifecycle response");
+    }
+    executionIds.add(execution.execution_id);
+    if (execution.blockers.some((blocker) => !projectBlockers.has(blocker))) {
+      throw new Error("invalid project lifecycle response");
+    }
+  }
+  for (const blocker of EXECUTION_BACKED_BLOCKERS) {
+    const projectedFromExecution = value.executions.some(
+      (execution) => execution.blockers.includes(blocker),
+    );
+    if (projectBlockers.has(blocker) !== projectedFromExecution) {
+      throw new Error("invalid project lifecycle response");
+    }
+  }
+
+  const canResume = value.project_status === "stopped" && projectBlockers.size === 0;
+  const passiveBlockers = new Set(["active_execution"]);
+  if (value.project_status === "active") passiveBlockers.add("cleanup_unconfirmed");
+  const attentionRequired = (
+    value.resume_blockers.some((blocker) => !passiveBlockers.has(blocker))
+    || (projectBlockers.has("active_execution") && value.project_status !== "active")
+    || value.executions.some((execution) => FAILURE_EXECUTION_STATUSES.has(execution.status))
+  );
+  const expectedProgress = attentionRequired
+    ? "attention_required"
+    : value.project_status === "completed"
+      ? "completed"
+      : value.project_status === "stopped"
+        ? "stopped"
+        : projectBlockers.has("active_execution")
+          ? "running"
+          : "ready";
+  if (value.can_resume !== canResume || value.progress_state !== expectedProgress) {
+    throw new Error("invalid project lifecycle response");
+  }
+  return value;
+}
+
+export function lifecycleMatchesProjectView(project, lifecycle) {
+  return Boolean(
+    project
+    && lifecycle
+    && project.id === lifecycle.project_id
+    && PROJECT_STATUSES.has(project.status)
+    && project.status === lifecycle.project_status
+    && Number.isSafeInteger(project.project_epoch)
+    && project.project_epoch >= 0
+    && project.project_epoch === lifecycle.project_epoch
+  );
+}
+
+export function lifecycleMatchesProjectSnapshot(project, lifecycle) {
+  return lifecycleMatchesProjectView(project, lifecycle)
+    && project.status === "stopped";
+}
+
+export function projectLifecycleViewAuthority(
+  detailRequestState,
+  lifecycleRequestState,
+  routeProjectId,
+  latestRequestGeneration = lifecycleRequestState?.requestGeneration,
+) {
+  const project = detailRequestState?.value?.project;
+  const lifecycle = lifecycleRequestState?.value;
+  if (
+    detailRequestState?.status !== "available"
+    || detailRequestState.requestGeneration !== latestRequestGeneration
+    || lifecycleRequestState?.status !== "available"
+    || lifecycleRequestState.requestGeneration !== latestRequestGeneration
+    || project?.id !== routeProjectId
+    || !lifecycleMatchesProjectView(project, lifecycle)
+  ) return null;
+  return {
+    projectId: project.id,
+    projectEpoch: lifecycle.project_epoch,
+    lifecycle,
+  };
+}
+
+export function projectLifecycleAuthority(
+  detailRequestState,
+  lifecycleRequestState,
+  routeProjectId,
+  latestRequestGeneration = lifecycleRequestState?.requestGeneration,
+) {
+  const view = projectLifecycleViewAuthority(
+    detailRequestState,
+    lifecycleRequestState,
+    routeProjectId,
+    latestRequestGeneration,
+  );
+  if (!view || view.lifecycle.project_status !== "stopped") return null;
+  return {
+    ...view,
+    canResume: view.lifecycle.can_resume,
+  };
+}
+
+export function resumeAuthorityRemainsCurrent(reviewed, current) {
+  return Boolean(
+    reviewed?.canResume
+    && current?.canResume
+    && reviewed.projectId === current.projectId
+    && reviewed.projectEpoch === current.projectEpoch
+  );
+}
+
+export function projectWorkspaceRequests(request, projectId) {
+  return {
+    detail: Promise.all([
+      request(`/projects/${projectId}`),
+      request(`/api/projects/${projectId}/timeline`).catch(() => []),
+      request(`/api/projects/${projectId}/campaign`).catch(() => null),
+    ]).then(([project, timeline, campaign]) => ({ project, timeline, campaign })),
+    lifecycle: request(`/projects/${projectId}/lifecycle`)
+      .then((value) => validateProjectLifecyclePayload(value, projectId)),
+  };
+}
+
+export function lifecycleProgressMeta(t, lifecycle) {
+  const value = lifecycle?.progress_state;
+  const meta = PROGRESS_META[value];
+  if (!meta) return { tone: "neutral", label: value || t("lifecycle.unknown") };
+  return { tone: meta.tone, label: t(meta.messageKey) };
+}
+
+export function prepareRetryApprovalSubmission(
+  previous,
+  actorId,
+  projectId,
+  stepId,
+  executionId,
+  reviewedGeneration,
+  note,
+  expectedEpoch,
+  makeKey = () => crypto.randomUUID(),
+) {
+  const expectedResultGeneration = reviewedGeneration + 2;
+  const signature = JSON.stringify({
+    actorId,
+    projectId,
+    stepId,
+    executionId,
+    reviewedGeneration,
+    note,
+    expectedEpoch,
+  });
+  if (previous?.signature === signature) return previous;
+  return {
+    actorId,
+    projectId,
+    stepId,
+    executionId,
+    reviewedGeneration,
+    expectedResultGeneration,
+    note,
+    expectedEpoch,
+    signature,
+    key: makeKey(),
+  };
+}
+
+export function retryApprovalCommandMatchesExecution(command, execution) {
+  return Boolean(
+    command
+    && execution
+    && execution.retry_approval_required
+    && command.stepId === execution.step_id
+    && command.executionId === execution.execution_id
+    && command.reviewedGeneration === execution.generation
+  );
+}
+
+export function pendingRetryApprovalCanReplay(command, authority) {
+  return Boolean(
+    command
+    && authority
+    && command.projectId === authority.projectId
+  );
+}
+
+export function pendingRetryApprovalCommands(lifecycle, approvalCommands) {
+  const retryExecutions = Array.isArray(lifecycle?.executions)
+    ? lifecycle.executions.filter((execution) => execution.retry_approval_required)
+    : [];
+  return Object.values(approvalCommands || {}).filter(
+    (command) => command && !retryExecutions.some(
+      (execution) => retryApprovalCommandMatchesExecution(command, execution),
+    ),
+  );
+}
+
+function retryApprovalRegistryKey(actorId, projectId, stepId) {
+  return JSON.stringify([actorId, projectId, stepId]);
+}
+
+export function createRetryApprovalController(onChange = () => {}) {
+  const pending = new Map();
+  const inFlight = new Map();
+
+  const getPending = (actorId, projectId, stepId) =>
+    pending.get(retryApprovalRegistryKey(actorId, projectId, stepId));
+
+  const projectEntries = (source, actorId, projectId) => {
+    const entries = [];
+    for (const command of source.values()) {
+      if (command.actorId === actorId && command.projectId === projectId) {
+        entries.push([command.stepId, command]);
+      }
+    }
+    return Object.fromEntries(entries);
+  };
+
+  const put = (command) => {
+    const key = retryApprovalRegistryKey(command.actorId, command.projectId, command.stepId);
+    const current = pending.get(key);
+    if (current) return current.signature === command.signature ? current : null;
+    pending.set(key, command);
+    onChange();
+    return command;
+  };
+
+  const clear = (command) => {
+    const key = retryApprovalRegistryKey(command.actorId, command.projectId, command.stepId);
+    if (pending.get(key) !== command) return false;
+    pending.delete(key);
+    onChange();
+    return true;
+  };
+
+  const begin = (command) => {
+    const key = retryApprovalRegistryKey(command.actorId, command.projectId, command.stepId);
+    if (pending.get(key) !== command || inFlight.has(key)) return false;
+    inFlight.set(key, command);
+    onChange();
+    return true;
+  };
+
+  const finish = (command) => {
+    const key = retryApprovalRegistryKey(command.actorId, command.projectId, command.stepId);
+    if (inFlight.get(key) !== command) return false;
+    inFlight.delete(key);
+    onChange();
+    return true;
+  };
+
+  return {
+    begin,
+    clear,
+    finish,
+    getPending,
+    getProject: (actorId, projectId) => projectEntries(pending, actorId, projectId),
+    getProjectInFlight: (actorId, projectId) => {
+      const commands = projectEntries(inFlight, actorId, projectId);
+      return Object.fromEntries(Object.keys(commands).map((stepId) => [stepId, true]));
+    },
+    put,
+  };
+}
+
+export function buildRetryApprovalRequest(command) {
+  return {
+    path: `/projects/${command.projectId}/steps/${command.stepId}/retry-approval`,
+    options: {
+      method: "POST",
+      body: { note: command.note },
+      headers: {
+        "Idempotency-Key": command.key,
+        "X-Rabbit-Expected-Project-Epoch": String(command.expectedEpoch),
+        "X-Rabbit-Execution-Id": command.executionId,
+        "X-Rabbit-Generation": String(command.reviewedGeneration),
+      },
+      receiptBacked: true,
+    },
+  };
+}
+
+export function isRetryApprovalReceiptUnverifiable(error) {
+  return error?.status === 409
+    && error?.payload?.detail?.code === "reconciliation_receipt_unverifiable";
+}
+
+export function isDefinitiveRetryApprovalError(error) {
+  return error?.status >= 400
+    && error.status < 500
+    && error.status !== 401
+    && error.status !== 403
+    && !isRetryApprovalReceiptUnverifiable(error);
+}
+
+export function validateRetryApprovalResponse(response, command) {
+  if (
+    response?.project_id !== command.projectId
+    || response?.step_id !== command.stepId
+    || response?.disposition !== "retry_safe"
+    || !isNonEmptyString(command.executionId)
+    || response?.execution_id !== command.executionId
+    || !Number.isSafeInteger(command.expectedResultGeneration)
+    || command.expectedResultGeneration < 1
+    || response?.generation !== command.expectedResultGeneration
+    || !Number.isSafeInteger(response?.event_seq)
+    || response.event_seq < 1
+  ) {
+    const error = new Error();
+    error.messageKey = "api.incompleteReceipt";
+    error.messageParams = {};
+    error.uncertain = true;
+    throw error;
+  }
+  return response;
+}

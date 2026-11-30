@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from datetime import datetime, timezone
 import logging
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import time
+import uuid
 from collections.abc import Iterator
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
@@ -33,6 +35,12 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
+from cairn.dispatcher.runtime.runtime_terminal import (
+    begin_cleanup_observation,
+    cleanup_payload,
+    record_cleanup_observation,
+    rollback_rejected_cleanup_attempt,
+)
 from cairn.dispatcher.runtime.execution_trace import (
     TraceRecorder,
     flush_trace_best_effort,
@@ -427,14 +435,36 @@ def run_decision_receipt_recovery(
     identity = store.identity(record)
     try:
         if record["status"] == "commit_pending":
-            return _apply_pending(client, store, record, identity)
-        if record["status"] == "release_pending":
-            return _release_pending(
+            outcome = _apply_pending(client, store, record, identity)
+        elif record["status"] == "release_pending":
+            outcome = _release_pending(
                 client, store, record, identity, record["release_outcome"],
             )
-        if record["status"] == "authority_pending":
-            return _authority_pending(client, store, record, identity)
-        return "needs_attention"
+        elif record["status"] == "authority_pending":
+            outcome = _authority_pending(client, store, record, identity)
+            if outcome == "authority_pending":
+                # Cleanup evidence is publishable only after the exact Decision
+                # tuple is terminal. The persisted deadline gates the next sweep.
+                return outcome
+        elif record["status"] == "cleanup_event_pending" or (
+            record.get("cleanup_payload") is not None
+            and record.get("cleanup_confirmed") is not True
+        ):
+            outcome = "continue"
+        else:
+            return "needs_attention"
+        if (
+            record.get("cleanup_payload") is not None
+            and record.get("cleanup_confirmed") is not True
+        ):
+            cleanup_outcome = _deliver_decision_cleanup(
+                client, store, record, identity,
+            )
+            if cleanup_outcome in {"cleanup_pending", "cleanup_waiting"}:
+                return cleanup_outcome
+            if cleanup_outcome == "needs_attention":
+                return "needs_attention"
+        return outcome
     finally:
         if worker is not None:
             recorder = TraceRecorder(worker)
@@ -654,6 +684,123 @@ def _decision_trace_can_seal(
         return False
 
 
+def _restore_decision_cleanup_observation(
+    record: dict,
+    runtime_observation: dict[str, dict[str, object | None]],
+) -> None:
+    stored_observation = record.get("cleanup_observation")
+    if isinstance(stored_observation, dict):
+        runtime_observation["cleanup_observation"] = deepcopy(stored_observation)
+
+
+def _deliver_decision_cleanup(
+    client: CairnClient,
+    store: DecisionRecoveryStore,
+    record: dict,
+    identity: DecisionIdentity,
+) -> str:
+    payload = record.get("cleanup_payload")
+    if payload is None or record.get("cleanup_confirmed") is True:
+        return "delivered"
+    if record.get("cleanup_delivery_blocked") is True:
+        return "needs_attention"
+    if record.get("status") in {
+        "commit_pending", "release_pending", "authority_pending",
+    }:
+        return "domain_pending"
+    if not record.get("cleanup_event_key"):
+        record["cleanup_event_key"] = str(uuid.uuid4())
+        store.save(record)
+
+    if record.get("status") != "cleanup_event_pending":
+        try:
+            state_result = client.get_decision_state(record["project_id"], identity)
+        except Exception:
+            record.update(cleanup_retry_after=time.time() + 5)
+            store.save(record)
+            return "cleanup_waiting"
+        state = state_result.data if state_result.ok else None
+        if (
+            state is None
+            or state.current
+            or state.status not in _TERMINAL_DECISION_STATES
+        ):
+            record.update(cleanup_retry_after=time.time() + 5)
+            store.save(record)
+            return "cleanup_waiting"
+        post_status = (
+            record["status"]
+            if record.get("status") in {"done", "needs_attention"}
+            else "needs_attention"
+        )
+        record.update(
+            status="cleanup_event_pending",
+            cleanup_event={
+                "runtime_seq": 1,
+                "type": "cleanup_confirmed",
+                "payload": payload,
+            },
+            cleanup_post_event_status=post_status,
+            cleanup_retry_after=0,
+            retry_after=0,
+        )
+        store.save(record)
+
+    event = record["cleanup_event"]
+    try:
+        result = client.record_runtime_event(
+            record["project_id"],
+            identity,
+            event["runtime_seq"],
+            event["type"],
+            event["payload"],
+            record["cleanup_event_key"],
+        )
+    except Exception:
+        record.update(
+            status="cleanup_event_pending",
+            cleanup_retry_after=time.time() + 5,
+            retry_after=time.time() + 5,
+        )
+        store.save(record)
+        return "cleanup_pending"
+    if result.ok:
+        post_status = record["cleanup_post_event_status"]
+        record.update(
+            status=post_status,
+            cleanup_confirmed=True,
+            cleanup_retry_after=0,
+            retry_after=0,
+            last_cleanup_event_status=result.status_code,
+            cleanup_delivery_blocked=False,
+        )
+        record.pop("cleanup_event", None)
+        record.pop("cleanup_post_event_status", None)
+        store.save(record)
+        return "delivered"
+    if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+        record.update(
+            status="cleanup_event_pending",
+            cleanup_retry_after=time.time() + 5,
+            retry_after=time.time() + 5,
+            last_cleanup_event_status=result.status_code,
+        )
+        store.save(record)
+        return "cleanup_pending"
+    record.update(
+        status="needs_attention",
+        reason="cleanup_event_rejected",
+        cleanup_retry_after=0,
+        retry_after=0,
+        last_cleanup_event_status=result.status_code,
+        cleanup_delivery_blocked=True,
+    )
+    record.pop("cleanup_event", None)
+    record.pop("cleanup_post_event_status", None)
+    store.save(record)
+    return "needs_attention"
+
+
 def run_decide_task(
     config: DispatchConfig,
     client: CairnClient,
@@ -665,6 +812,7 @@ def run_decide_task(
     commit_key: str,
     cancellation: TaskCancellation,
     recovery_store: DecisionRecoveryStore,
+    resolved_local_command: tuple[str, ...] | None = None,
 ) -> str:
     trace_recorder = TraceRecorder(worker)
     trace_spool = prepare_trace_spool_best_effort(
@@ -679,8 +827,9 @@ def run_decide_task(
         execution_id=identity.execution_id,
         execution_kind="decide",
     )
+    runtime_observation: dict[str, dict[str, object | None]] = {}
     try:
-        return _run_decide_task(
+        outcome = _run_decide_task(
             config,
             client,
             container_manager,
@@ -691,8 +840,23 @@ def run_decide_task(
             commit_key,
             cancellation,
             recovery_store,
+            resolved_local_command=resolved_local_command,
+            runtime_observation=runtime_observation,
             trace_recorder=trace_recorder,
         )
+        record = recovery_store.load(project_id)
+        if record is not None:
+            try:
+                _deliver_decision_cleanup(client, recovery_store, record, identity)
+            except Exception:
+                # Durable proof and event identity remain in the journal; the
+                # receipt sweep retries publication without rerunning Decision.
+                LOG.exception(
+                    "Decision cleanup confirmation failed project=%s execution=%s",
+                    project_id,
+                    identity.execution_id,
+                )
+        return outcome
     finally:
         flush_trace_best_effort(
             client,
@@ -726,11 +890,14 @@ def _run_decide_task(
     cancellation: TaskCancellation,
     recovery_store: DecisionRecoveryStore,
     *,
+    resolved_local_command: tuple[str, ...] | None,
+    runtime_observation: dict[str, dict[str, object | None]],
     trace_recorder: TraceRecorder,
 ) -> str:
     record = recovery_store.load(project_id)
     if record is None or not _same_identity(record, identity):
         return "needs_attention"
+    _restore_decision_cleanup_observation(record, runtime_observation)
     if record.get("release_key") != release_key or record.get("commit_key") != commit_key:
         record.update(status="needs_attention", reason="recovery_key_changed")
         recovery_store.save(record)
@@ -822,6 +989,16 @@ def _run_decide_task(
             return stopped
 
         driver = get_driver(worker.type, config.runtime.execution)
+        if (
+            config.runtime.execution == "local"
+            and worker.type == "pi"
+            and worker.pi_execute_backend == "cli"
+        ):
+            if resolved_local_command is None:
+                return _release_pending(
+                    client, recovery_store, record, identity, "unhealthy",
+                )
+            driver = driver.with_frozen_local_command(resolved_local_command)
         task_started = time.perf_counter()
         container_name = container_manager.ensure_running(project_id)
         stopped = stop_setup_if_unavailable()
@@ -951,6 +1128,13 @@ def _run_decide_task(
                     stopped = stop_setup_if_unavailable()
                     if stopped is not None:
                         return stopped
+                    def cleanup_checkpoint(**updates) -> None:
+                        record.update(updates)
+                        recovery_store.save(record)
+
+                    previous_cleanup_observation = begin_cleanup_observation(
+                        runtime_observation, cleanup_checkpoint,
+                    )
                     try:
                         result = run_worker_process(
                             container_manager,
@@ -968,9 +1152,35 @@ def _run_decide_task(
                             trace_recorder=trace_recorder,
                         )
                     except WorkerProcessAdmissionError:
+                        # Admission was rejected before spawn.  Remove only this
+                        # phantom attempt; preserve every earlier observation.
+                        rollback_rejected_cleanup_attempt(
+                            runtime_observation,
+                            previous_cleanup_observation,
+                            cleanup_checkpoint,
+                        )
                         # No provider phase began, so do not create or spool a
                         # diagnostic artifact for retryable admission recovery.
                         return pre_start_outcome or "heartbeat_pending"
+                    record_cleanup_observation(
+                        runtime_observation,
+                        result,
+                        attempt_recorded=True,
+                    )
+                    completed_observation = deepcopy(
+                        runtime_observation["cleanup_observation"],
+                    )
+                    confirmed_cleanup = cleanup_payload(completed_observation)
+                    cleanup_updates: dict[str, object] = {
+                        "cleanup_observation": completed_observation,
+                        "cleanup_payload": confirmed_cleanup,
+                    }
+                    if confirmed_cleanup is not None and not record.get(
+                        "cleanup_event_key"
+                    ):
+                        cleanup_updates["cleanup_event_key"] = str(uuid.uuid4())
+                    record.update(cleanup_updates)
+                    recovery_store.save(record)
 
         cancelled = cancel_reason(result, cancellation)
         if cancelled is not None:

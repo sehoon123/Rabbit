@@ -4,7 +4,10 @@ import logging
 import time
 
 from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
-from cairn.dispatcher.runtime.runtime_terminal import report_runtime_terminal
+from cairn.dispatcher.runtime.runtime_terminal import (
+    report_cleanup_confirmed,
+    report_runtime_terminal,
+)
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
 from cairn.server.models import ProjectDetail, Step
 
@@ -44,7 +47,8 @@ def run_runtime_event_task(
     record = recovery_store.load(project_id, step_id)
     marker = recovery_store.sdk_finish_marker(record)
     if record is None or (
-        record.get("status") != "runtime_event_pending" and not marker
+        record.get("status") not in {"runtime_event_pending", "cleanup_event_pending"}
+        and not marker
     ):
         return "needs_attention" if record else "ineligible"
 
@@ -109,26 +113,62 @@ def run_runtime_event_task(
             retry_after=0,
         )
 
+    if record.get("status") == "runtime_event_pending":
+        try:
+            result = report_runtime_terminal(
+                client,
+                project_id,
+                identity,
+                record,
+                record["runtime_event"]["payload"],
+                record["post_event_status"],
+                record["runtime_event_outcome"],
+                checkpoint,
+            )
+        except Exception:
+            LOG.exception(
+                "runtime_terminal recovery failed project=%s step=%s", project_id, step_id,
+            )
+            if record.get("status") != "runtime_event_pending":
+                raise
+            checkpoint(status="runtime_event_pending", retry_after=time.time() + 5)
+            return "pending"
+        if not result.ok:
+            return (
+                "pending"
+                if record.get("status") == "runtime_event_pending"
+                else "needs_attention"
+            )
+
+    if record.get("status") == "commit_pending":
+        # Domain receipt recovery must settle the execution before the Server
+        # can accept cleanup for this identity.
+        return "delivered"
+    cleanup_payload = record.get("cleanup_payload")
+    if cleanup_payload is None or record.get("cleanup_confirmed") is True:
+        return "delivered"
     try:
-        result = report_runtime_terminal(
+        result = report_cleanup_confirmed(
             client,
             project_id,
             identity,
             record,
-            record["runtime_event"]["payload"],
-            record["post_event_status"],
-            record["runtime_event_outcome"],
+            cleanup_payload,
+            record.get("cleanup_post_event_status", record["status"]),
             checkpoint,
         )
     except Exception:
         LOG.exception(
-            "runtime_terminal recovery failed project=%s step=%s", project_id, step_id,
+            "cleanup_confirmed recovery failed project=%s step=%s", project_id, step_id,
         )
-        if record.get("status") != "runtime_event_pending":
+        if record.get("status") != "cleanup_event_pending":
             raise
-        checkpoint(status="runtime_event_pending", retry_after=time.time() + 5)
+        checkpoint(status="cleanup_event_pending", retry_after=time.time() + 5)
         return "pending"
-
     if result.ok:
         return "delivered"
-    return "pending" if record.get("status") == "runtime_event_pending" else "needs_attention"
+    return (
+        "pending"
+        if record.get("status") == "cleanup_event_pending"
+        else "needs_attention"
+    )

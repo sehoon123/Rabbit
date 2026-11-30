@@ -62,6 +62,49 @@ def test_decision_recovery_persists_strict_states_and_stable_keys(tmp_path) -> N
     assert not list(store.root.glob(".decision-*"))
 
 
+def test_decision_cleanup_pending_event_is_durable_and_strict(tmp_path) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record, identity, content = _record(store, project)
+    cleanup = {
+        "supervisor_id": "windows-job-object-v1",
+        "processes_remaining": 0,
+        "reaped": True,
+        "pipes_drained": True,
+        "note": "owned Job is empty",
+    }
+    record.update(
+        status="cleanup_event_pending",
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+        snapshot_json=content.decode(),
+        cleanup_payload=cleanup,
+        cleanup_event_key="stable-cleanup-key",
+        cleanup_confirmed=False,
+        cleanup_event={
+            "runtime_seq": 1,
+            "type": "cleanup_confirmed",
+            "payload": cleanup,
+        },
+        cleanup_post_event_status="done",
+        cleanup_retry_after=0,
+    )
+
+    store.save(record)
+    loaded = store.load(project.project.id)
+
+    assert loaded is not None
+    assert loaded["status"] == "cleanup_event_pending"
+    assert loaded["cleanup_event_key"] == "stable-cleanup-key"
+    assert loaded["cleanup_event"]["payload"] == cleanup
+
+
 def test_decision_recovery_corruption_fails_closed_and_preserves_evidence(tmp_path) -> None:
     store = DecisionRecoveryStore(tmp_path / "decisions")
     project = make_project()
@@ -487,6 +530,46 @@ def _v2_record(
     if plan_delta:
         record["plan_delta"] = _plan_delta(identity)
     return record
+
+
+def test_cleanup_pending_preserves_unresolved_plan_without_replaying_it(tmp_path) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record = _v2_record(
+        store,
+        project,
+        "needs_attention",
+        snapshot=True,
+        pinned=True,
+        plan_delta=True,
+    )
+    cleanup = {
+        "supervisor_id": "windows-job-object-v1",
+        "processes_remaining": 0,
+        "reaped": True,
+        "pipes_drained": True,
+        "note": "owned Job is empty",
+    }
+    record.update(
+        status="cleanup_event_pending",
+        cleanup_payload=cleanup,
+        cleanup_confirmed=False,
+        cleanup_event={
+            "runtime_seq": 1,
+            "type": "cleanup_confirmed",
+            "payload": cleanup,
+        },
+        cleanup_post_event_status="needs_attention",
+        cleanup_retry_after=0,
+    )
+
+    store.save(record)
+    loaded = store.load(project.project.id)
+
+    assert loaded is not None
+    assert loaded["status"] == "cleanup_event_pending"
+    assert loaded["cleanup_post_event_status"] == "needs_attention"
+    assert loaded["plan_delta"] == record["plan_delta"]
 
 
 def _deep_v2_json_with_validation_recursion(record: dict) -> tuple[str, dict]:

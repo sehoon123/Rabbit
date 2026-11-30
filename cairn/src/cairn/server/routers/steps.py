@@ -38,6 +38,7 @@ from cairn.server.executions import (
     require_current_claim_receipt,
 )
 from cairn.server.models import (
+    ApproveStepRetryRequest,
     ConcludeRequest,
     ConcludeResponse,
     CreateStepRequest,
@@ -1454,6 +1455,50 @@ async def reconcile_step_retry_safe(
         historical_project_epoch=project_epoch,
         historical_generation=generation,
         expected_project_epoch=expected_project_epoch,
+    )
+    _set_reconciliation_headers(response, result.metadata, result.replayed)
+    return result.value
+
+
+@router.post(
+    "/projects/{project_id}/steps/{step_id}/retry-approval",
+    response_model=ReconcileStepResponse,
+)
+def approve_step_retry(
+    project_id: str,
+    step_id: str,
+    body: ApproveStepRetryRequest,
+    request: Request,
+    response: Response,
+    submission_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    expected_project_epoch: Annotated[
+        int, Header(alias="X-Rabbit-Expected-Project-Epoch", ge=0, le=2**53 - 1)
+    ],
+    reviewed_execution_id: Annotated[
+        UUID, Header(alias="X-Rabbit-Execution-Id")
+    ],
+    reviewed_generation: Annotated[
+        int, Header(alias="X-Rabbit-Generation", ge=1, le=2**53 - 1)
+    ],
+):
+    actor_id = getattr(request.state, "actor_id", None)
+    if getattr(request.state, "auth_kind", None) != "session" or not actor_id:
+        raise HTTPException(403, "Retry approval requires an authenticated operator")
+    path = f"/projects/{project_id}/steps/{step_id}/retry-approval"
+    result = reconcile_step_retry_safe_command(
+        project_id=project_id,
+        step_id=step_id,
+        body=ReconcileStepRequest(disposition="retry_safe", note=body.note),
+        actor_id=actor_id,
+        submission_key=submission_key,
+        execution_id=str(reviewed_execution_id),
+        historical_project_epoch=None,
+        historical_generation=reviewed_generation,
+        expected_project_epoch=expected_project_epoch,
+        command_path=path,
+        derive_historical_binding=True,
     )
     _set_reconciliation_headers(response, result.metadata, result.replayed)
     return result.value

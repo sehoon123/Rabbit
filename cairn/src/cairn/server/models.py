@@ -136,6 +136,45 @@ class ProjectMeta(BaseModel):
     decide: ProjectDecide | None = None
 
 
+LifecycleBlocker = Literal[
+    "legacy_protocol",
+    "active_execution",
+    "uncertain_execution",
+    "cleanup_unconfirmed",
+    "reconciliation_required",
+]
+
+
+class ProjectLifecycleExecution(BaseModel):
+    execution_id: str
+    kind: Literal["decide", "execute"]
+    step_id: str | None = None
+    step_description: str | None = None
+    worker: str
+    generation: int = Field(ge=0)
+    status: Literal[
+        "claimed", "running", "succeeded", "failed", "rejected", "cancelled",
+        "expired", "uncertain",
+    ]
+    reason: str | None = None
+    cleanup_confirmed: bool
+    trace_available: bool
+    blockers: list[LifecycleBlocker] = Field(default_factory=list)
+    retry_approval_required: bool = False
+
+
+class ProjectLifecycleStatus(BaseModel):
+    project_id: str
+    project_status: Literal["active", "stopped", "completed"]
+    project_epoch: int = Field(ge=0)
+    progress_state: Literal[
+        "ready", "running", "attention_required", "stopped", "completed",
+    ]
+    can_resume: bool
+    resume_blockers: list[LifecycleBlocker] = Field(default_factory=list)
+    executions: list[ProjectLifecycleExecution] = Field(default_factory=list)
+
+
 class DecisionState(BaseModel):
     project_id: str
     execution_id: str
@@ -2629,6 +2668,10 @@ class RuntimeLifecycleEventResponse(BaseModel):
 
 class ReconcileStepRequest(_StrictPlanModel):
     disposition: Literal["retry_safe"]
+    note: str = Field(min_length=1, max_length=4096)
+
+
+class ApproveStepRetryRequest(_StrictPlanModel):
     note: str = Field(min_length=1, max_length=4096)
 
 

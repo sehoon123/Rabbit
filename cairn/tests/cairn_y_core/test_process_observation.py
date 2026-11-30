@@ -40,6 +40,7 @@ def test_process_result_observation_defaults_preserve_existing_constructors() ->
     assert not result.reaped
     assert not result.pipes_drained
     assert result.processes_remaining is None
+    assert result.cleanup_supervisor_id is None
 
 
 @POSIX_ONLY

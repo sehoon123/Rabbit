@@ -6,6 +6,7 @@ import subprocess
 
 import pytest
 
+from cairn.dispatcher import config as config_module
 from cairn.dispatcher.config import DispatchConfig
 
 
@@ -18,6 +19,7 @@ def test_windows_example_is_one_local_pi_worker_for_both_phases(
     monkeypatch,
 ) -> None:
     monkeypatch.setenv("PI_API_KEY", "offline-placeholder")
+    monkeypatch.setattr(config_module, "_HOST_OS_NAME", "nt")
     config = DispatchConfig.load(EXAMPLE_CONFIG)
 
     assert config.runtime.execution == "local"
@@ -150,7 +152,11 @@ def test_korean_first_model_descriptions_and_critical_controls() -> None:
     app = (REPOSITORY_ROOT / "cairn" / "frontend" / "src" / "App.jsx").read_text(encoding="utf-8")
     workspace = app[app.index("function ProjectWorkspace("):app.index("export function GraphCanvas(")]
     assert "중지" in workspace
-    assert "수동 재개" in workspace
+    assert 't("lifecycle.resumeAction")' in workspace
+    korean_locale = (
+        REPOSITORY_ROOT / "cairn" / "frontend" / "src" / "i18n" / "locales" / "ko-KR.js"
+    ).read_text(encoding="utf-8")
+    assert '"lifecycle.resumeAction": "수동 재개"' in korean_locale
     assert "저장된 판단 및 실행 기록" in app
     assert "프로젝트를 불러오지 못했습니다" in workspace
 

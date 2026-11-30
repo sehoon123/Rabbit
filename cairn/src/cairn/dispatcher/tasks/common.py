@@ -14,7 +14,11 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.local_backend import LocalBackend
-from cairn.dispatcher.runtime.process import ProcessResult, ProcessStartRejected
+from cairn.dispatcher.runtime.process import (
+    ProcessPreLaunchError,
+    ProcessResult,
+    ProcessStartRejected,
+)
 
 PROCESS_COMMUNICATE_GRACE_SECONDS = 15
 LOG_PREVIEW_LIMIT = 1200
@@ -30,7 +34,11 @@ class ConcludeWriteResult:
 
 
 class WorkerProcessAdmissionError(RuntimeError):
-    """Raised when a final admission check vetoes process start."""
+    """Raised when containment proves that no worker target was launched."""
+
+
+class WorkerProcessPreLaunchError(WorkerProcessAdmissionError):
+    """Raised for a definitive process-launch failure before target start."""
 
 
 def preview(text: str, limit: int = LOG_PREVIEW_LIMIT) -> str:
@@ -208,6 +216,8 @@ def run_worker_process(
             process.start(admit_start)
         except ProcessStartRejected as exc:
             raise WorkerProcessAdmissionError(str(exc)) from exc
+        except ProcessPreLaunchError as exc:
+            raise WorkerProcessPreLaunchError(str(exc)) from exc
         result = process.communicate(timeout=communicate_timeout(timeout_seconds))
         if trace_recorder is not None:
             try:
@@ -250,15 +260,30 @@ def run_worker_process(
 
 
 def project_allows_conclude_fallback(
-    client: CairnClient, project_id: str, *, worker_name: str, step_id: str | None = None, intent_id: str | None = None,
+    client: CairnClient,
+    project_id: str,
+    *,
+    worker_name: str,
+    expected_project_epoch: int,
+    step_id: str | None = None,
+    intent_id: str | None = None,
 ) -> bool:
     sid = step_id or intent_id
     project = client.get_project_without_evidence(project_id)
-    if project.project.status == "active":
+    if (
+        project.project.status == "active"
+        and project.project.project_epoch == expected_project_epoch
+    ):
         return True
     LOG.info(
-        "跳过总结回退 项目已非活跃 项目=%s 步骤=%s 工人=%s 状态=%s",
-        project_id, sid, worker_name, project.project.status,
+        "跳过总结回退 项目状态或epoch已改变 项目=%s 步骤=%s 工人=%s 状态=%s "
+        "预期epoch=%s 当前epoch=%s",
+        project_id,
+        sid,
+        worker_name,
+        project.project.status,
+        expected_project_epoch,
+        project.project.project_epoch,
     )
     return False
 

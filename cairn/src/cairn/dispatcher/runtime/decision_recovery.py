@@ -11,14 +11,19 @@ import threading
 import time
 import uuid
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.dispatcher.runtime.fs import (
     fsync_directory_if_supported,
     restrict_private_directory,
 )
-from cairn.server.models import PlanDeltaRequest, ProjectDetail, ProjectMeta
+from cairn.server.models import (
+    PlanDeltaRequest,
+    ProjectDetail,
+    ProjectMeta,
+    RuntimeLifecycleEventRequest,
+)
 
 
 _STATUSES = {
@@ -29,6 +34,7 @@ _STATUSES = {
     "release_pending",
     "authority_pending",
     "needs_attention",
+    "cleanup_event_pending",
     "done",
 }
 _KEYS = ("claim_key", "commit_key", "release_key")
@@ -40,7 +46,8 @@ _RELEASE_OUTCOMES = {
 }
 _AUTHORITY_CONTEXTS = {"snapshot_pending", "running", "release_pending"}
 _NON_RUNNABLE_TRACE_STATUSES = {
-    "commit_pending", "release_pending", "authority_pending", "needs_attention", "done",
+    "commit_pending", "release_pending", "authority_pending", "needs_attention",
+    "cleanup_event_pending", "done",
 }
 _MAX_REASON = 512
 _CONTEXT_POLICY = "rabbit:decision-context:full-v1"
@@ -53,8 +60,12 @@ _ALLOWED_FIELDS = {
     "snapshot_sha256", "snapshot_json", "plan_delta", "model_duration_ms",
     "authority_attempts", "authority_mode", "authority_context",
     "release_outcome", "failure_accounted", "context_policy",
-    "context_sha256",
+    "context_sha256", "cleanup_observation", "cleanup_payload",
+    "cleanup_event_key", "cleanup_confirmed", "cleanup_event",
+    "cleanup_post_event_status", "cleanup_retry_after",
+    "cleanup_delivery_blocked", "last_cleanup_event_status",
 }
+_RUNTIME_EVENT_ADAPTER = TypeAdapter(RuntimeLifecycleEventRequest)
 
 
 class DecisionRecoveryStore:
@@ -104,6 +115,17 @@ class DecisionRecoveryStore:
                 self._fsync_directory()
                 return None
         return record
+
+    def archive(self, project_id: str) -> bool:
+        """Preserve a completed Decision checkpoint before its next generation."""
+        path = self._path(project_id)
+        if not path.exists():
+            return False
+        os.replace(path, self.root / f"archived-{uuid.uuid4().hex}.json")
+        self._fsync_directory()
+        with self._confirmed_save_lock:
+            self._confirmed_saves.pop(project_id, None)
+        return True
 
     def save(self, value: dict) -> None:
         raw_version = self._raw_checkpoint_version(value)
@@ -171,6 +193,10 @@ class DecisionRecoveryStore:
             "commit_attempts": 0,
             "release_attempts": 0,
             "failure_accounted": False,
+            "cleanup_event_key": uuid.uuid4().hex,
+            "cleanup_confirmed": False,
+            "cleanup_retry_after": 0,
+            "cleanup_delivery_blocked": False,
             "retry_after": 0,
             "created_at": time.time(),
             "reason": "",
@@ -183,6 +209,7 @@ class DecisionRecoveryStore:
             or record.get("status") in {
                 "claim_pending", "snapshot_pending", "running",
                 "commit_pending", "release_pending", "authority_pending",
+                "cleanup_event_pending",
             }
             and record.get("retry_after", 0) <= time.time()
         )
@@ -233,6 +260,38 @@ class DecisionRecoveryStore:
             raise ValueError("invalid authority_attempts")
         if type(value.get("failure_accounted")) is not bool:
             raise ValueError("invalid failure_accounted")
+        if type(value.get("cleanup_confirmed", False)) is not bool:
+            raise ValueError("invalid cleanup confirmation")
+        if type(value.get("cleanup_delivery_blocked", False)) is not bool:
+            raise ValueError("invalid cleanup delivery block")
+        cleanup_event_key = value.get("cleanup_event_key")
+        if cleanup_event_key is not None and (
+            not isinstance(cleanup_event_key, str)
+            or not cleanup_event_key
+            or len(cleanup_event_key) > 128
+        ):
+            raise ValueError("invalid cleanup event key")
+        cleanup_retry_after = value.get("cleanup_retry_after", 0)
+        if not isinstance(cleanup_retry_after, (int, float)) or not math.isfinite(
+            cleanup_retry_after
+        ):
+            raise ValueError("invalid cleanup retry timestamp")
+        if status == "cleanup_event_pending":
+            event = _RUNTIME_EVENT_ADAPTER.validate_python(
+                value.get("cleanup_event"), strict=True,
+            )
+            if (
+                event.type != "cleanup_confirmed"
+                or event.runtime_seq != 1
+                or value.get("cleanup_confirmed") is True
+                or not cleanup_event_key
+                or value.get("cleanup_post_event_status") not in {
+                    "done", "needs_attention",
+                }
+            ):
+                raise ValueError("invalid pending cleanup event")
+        elif "cleanup_event" in value or "cleanup_post_event_status" in value:
+            raise ValueError("cleanup event fields require cleanup_event_pending")
         release_outcome = value.get("release_outcome")
         if release_outcome is not None and release_outcome not in _RELEASE_OUTCOMES:
             raise ValueError("invalid release_outcome")
@@ -316,9 +375,14 @@ class DecisionRecoveryStore:
             })
         has_plan_delta = "plan_delta" in value
         needs_attention_with_plan_delta = status == "needs_attention" and has_plan_delta
+        cleanup_pending_with_plan_delta = (
+            status == "cleanup_event_pending"
+            and value.get("cleanup_post_event_status") == "needs_attention"
+            and has_plan_delta
+        )
         snapshot_required = status in {"running", "commit_pending"} or (
             status == "authority_pending" and authority_context == "running"
-        ) or needs_attention_with_plan_delta
+        ) or needs_attention_with_plan_delta or cleanup_pending_with_plan_delta
         if version == 1:
             legacy_snapshot_pending = status == "snapshot_pending" or (
                 status == "authority_pending"
@@ -345,7 +409,11 @@ class DecisionRecoveryStore:
                     raise ValueError("Decision context pair requires snapshot")
             if has_snapshot:
                 self._validate_snapshot(value, match_identity=True)
-        plan_delta_required = status == "commit_pending" or needs_attention_with_plan_delta
+        plan_delta_required = (
+            status == "commit_pending"
+            or needs_attention_with_plan_delta
+            or cleanup_pending_with_plan_delta
+        )
         if plan_delta_required:
             delta = PlanDeltaRequest.model_validate(value.get("plan_delta"), strict=True)
             if version == 1 and delta.conflict_candidates:
@@ -353,7 +421,10 @@ class DecisionRecoveryStore:
             if delta.basis.model_dump(mode="json") != self.identity(value).basis():
                 raise ValueError("PlanDelta basis does not match Decision identity")
         elif has_plan_delta:
-            raise ValueError("PlanDelta is permitted only at commit_pending or needs_attention")
+            raise ValueError(
+                "PlanDelta is permitted only at commit_pending, needs_attention, "
+                "or cleanup_event_pending for needs_attention"
+            )
 
     @staticmethod
     def _raw_checkpoint_version(value: object) -> int:

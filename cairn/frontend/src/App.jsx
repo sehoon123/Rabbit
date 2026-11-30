@@ -84,6 +84,31 @@ import {
 } from "./projectSubmission";
 import { buildFactGraph, fitFactGraph } from "./graphModel";
 import {
+  INITIAL_LIFECYCLE_REQUEST_STATE,
+  INITIAL_PROJECT_DETAIL_REQUEST_STATE,
+  LIFECYCLE_BLOCKER_MESSAGE_KEYS,
+  beginLifecycleRequest,
+  beginProjectDetailRequest,
+  buildRetryApprovalRequest,
+  completeLifecycleRequest,
+  completeProjectDetailRequest,
+  createRetryApprovalController,
+  failLifecycleRequest,
+  failProjectDetailRequest,
+  isDefinitiveRetryApprovalError,
+  isRetryApprovalReceiptUnverifiable,
+  lifecycleProgressMeta,
+  projectLifecycleAuthority,
+  projectLifecycleViewAuthority,
+  pendingRetryApprovalCanReplay,
+  pendingRetryApprovalCommands,
+  prepareRetryApprovalSubmission,
+  projectWorkspaceRequests,
+  resumeAuthorityRemainsCurrent,
+  retryApprovalCommandMatchesExecution,
+  validateRetryApprovalResponse,
+} from "./projectLifecycle.js";
+import {
   SETTINGS_FALLBACK,
   buildPasswordUpdateRequest,
   buildSettingsCleanupRequest,
@@ -244,6 +269,7 @@ export default function App() {
   const [, setStatusRegistryVersion] = useState(0);
   const statusControllerRef = useRef(null);
   const statusRefreshRegistryRef = useRef(null);
+  const retryApprovalControllerRef = useRef(null);
   const authControllerRef = useRef(null);
   const authProbeRef = useRef(null);
   const authApplicationPromiseRef = useRef(null);
@@ -258,6 +284,11 @@ export default function App() {
       setStatusRegistryVersion((version) => version + 1);
     });
   }
+  if (!retryApprovalControllerRef.current) {
+    retryApprovalControllerRef.current = createRetryApprovalController(() => {
+      setStatusRegistryVersion((version) => version + 1);
+    });
+  }
   if (!authControllerRef.current) {
     authControllerRef.current = createAuthGenerationController(setConfirmState);
   }
@@ -269,6 +300,7 @@ export default function App() {
   }
   const statusController = statusControllerRef.current;
   const statusRefreshRegistry = statusRefreshRegistryRef.current;
+  const retryApprovalController = retryApprovalControllerRef.current;
   const authController = authControllerRef.current;
   const authProbe = authProbeRef.current;
   const runAction = useAsyncAction(setToast, authController);
@@ -443,6 +475,7 @@ export default function App() {
             actorId={user.id}
             authController={authController}
             statusController={statusController}
+            retryApprovalController={retryApprovalController}
             submitProjectStatus={submitProjectStatus}
             statusRefreshSequence={statusRefreshRegistry.getProjectSequence(user.id, route.projectId)}
             runAction={runAction}
@@ -1729,11 +1762,11 @@ function ProjectsPage({
     });
   };
 
-  const updateStatus = (project, targetStatus) => {
+  const stopProject = (project) => {
     const command = statusController.create(
       actorId,
       project.id,
-      targetStatus,
+      "stopped",
       project.project_epoch,
     );
     if (command) return submitProjectStatus(command);
@@ -1862,8 +1895,8 @@ function ProjectsPage({
                   pendingStatus={pendingStatus}
                   statusInFlight={statusController.isInFlight(actorId, project.id)}
                   onDelete={() => deleteProject(project)}
-                  onStop={() => updateStatus(project, "stopped")}
-                  onStart={() => updateStatus(project, "active")}
+                  onStop={() => stopProject(project)}
+                  onReviewResume={() => go(`#/projects/${project.id}`)}
                   onRetryStatus={() => submitProjectStatus(
                     statusController.getPending(actorId, project.id),
                   )}
@@ -1957,7 +1990,7 @@ function ProjectCard({
   statusInFlight,
   onDelete,
   onStop,
-  onStart,
+  onReviewResume,
   onRetryStatus,
   onReopen,
 }) {
@@ -2015,7 +2048,7 @@ function ProjectCard({
                   </button>
                 )}
                 {project.status === "stopped" && (
-                  <button type="button" onClick={onStart}>
+                  <button type="button" onClick={onReviewResume}>
                     <Play size={15} />
                     {t("projects.resumeProject")}
                   </button>
@@ -2097,7 +2130,7 @@ function ProjectCard({
               </button>
             )}
             {project.status === "stopped" && (
-              <button className="ghost-button compact project-action-button" type="button" onClick={onStart}>
+              <button className="ghost-button compact project-action-button" type="button" onClick={onReviewResume}>
                 <Play size={16} />
                 {t("projects.resume")}
               </button>
@@ -2263,11 +2296,210 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
   );
 }
 
+function ProjectLifecyclePanel({
+  lifecycle,
+  authorityAvailable,
+  replayAuthorityAvailable,
+  notes,
+  approvalCommands,
+  approvingSteps,
+  onNoteChange,
+  onApproveRetry,
+  onRetryPendingApproval,
+  onOpenTrace,
+}) {
+  const { t } = useI18n();
+  const progress = lifecycleProgressMeta(t, lifecycle);
+  const retryExecutions = lifecycle.executions.filter((execution) => execution.retry_approval_required);
+  const pendingReceiptRetries = pendingRetryApprovalCommands(lifecycle, approvalCommands);
+  const cleanupBlocked = lifecycle.resume_blockers.includes("cleanup_unconfirmed");
+  const attentionRequired = lifecycle.progress_state === "attention_required";
+  const showBlockers = lifecycle.resume_blockers.length > 0 && (
+    lifecycle.project_status === "stopped" || attentionRequired
+  );
+
+  return (
+    <section className={cn("project-lifecycle-panel", attentionRequired && "attention")} aria-live="polite">
+      <header className="project-lifecycle-header">
+        <div>
+          <span className="eyebrow">{t("lifecycle.eyebrow")}</span>
+          <div className="project-lifecycle-title">
+            {attentionRequired ? <AlertTriangle size={20} /> : <Activity size={20} />}
+            <h2>{attentionRequired ? t("lifecycle.blockedTitle") : t("lifecycle.statusTitle")}</h2>
+            <Badge tone={progress.tone}>{progress.label}</Badge>
+          </div>
+        </div>
+        <span className="project-lifecycle-epoch">
+          {t("lifecycle.epoch", { epoch: lifecycle.project_epoch })}
+        </span>
+      </header>
+
+      {showBlockers && (
+        <div className="project-lifecycle-blockers">
+          <strong>{t("lifecycle.blockersLabel")}</strong>
+          <ul>
+            {lifecycle.resume_blockers.map((blocker) => (
+              <li key={blocker}>
+                {t(LIFECYCLE_BLOCKER_MESSAGE_KEYS[blocker] || "lifecycle.blocker.unknown", { blocker })}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {retryExecutions.length > 0 && (
+        <div className="project-recovery-sequence">
+          <div className={cn("recovery-step", !cleanupBlocked && "complete")}>
+            <span>1</span>
+            <div>
+              <strong>{t("lifecycle.cleanupTitle")}</strong>
+              <small>
+                {cleanupBlocked ? t("lifecycle.cleanupPending") : t("lifecycle.cleanupConfirmed")}
+              </small>
+            </div>
+          </div>
+          <div className="recovery-step active">
+            <span>2</span>
+            <div>
+              <strong>{t("lifecycle.reviewTitle")}</strong>
+              <small>{t("lifecycle.reviewHelp", { count: retryExecutions.length })}</small>
+            </div>
+          </div>
+          <div className={cn("recovery-step", lifecycle.can_resume && "ready")}>
+            <span>3</span>
+            <div>
+              <strong>{t("lifecycle.resumeTitle")}</strong>
+              <small>{t("lifecycle.resumeSeparate")}</small>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {lifecycle.executions.length > 0 && (
+        <div className="project-lifecycle-executions">
+          {lifecycle.executions.map((execution) => {
+            const candidateCommand = approvalCommands[execution.step_id];
+            const pendingCommand = retryApprovalCommandMatchesExecution(
+              candidateCommand,
+              execution,
+            ) ? candidateCommand : null;
+            const note = notes[execution.step_id] || "";
+            const approving = Boolean(approvingSteps[execution.step_id]);
+            const mustStopBeforeApproval = lifecycle.project_status !== "stopped";
+            const uncertain = execution.status === "uncertain"
+              || execution.blockers.includes("uncertain_execution");
+            return (
+              <article className="lifecycle-execution-card" key={execution.execution_id}>
+                <div className="lifecycle-execution-summary">
+                  <div>
+                    <strong>
+                      {execution.step_id
+                        ? t("lifecycle.stepLabel", { step: execution.step_id })
+                        : t("lifecycle.executionLabel", { kind: execution.kind })}
+                    </strong>
+                    <code>{execution.execution_id}</code>
+                  </div>
+                  <div className="button-row">
+                    <Badge tone={uncertain ? "danger" : "neutral"}>
+                      {uncertain ? t("lifecycle.uncertain") : execution.status}
+                    </Badge>
+                    {execution.trace_available ? (
+                      <button
+                        className="ghost-button compact"
+                        type="button"
+                        onClick={() => onOpenTrace(execution)}
+                      >
+                        <Eye size={15} />
+                        {t("lifecycle.openTrace")}
+                      </button>
+                    ) : (
+                      <small>{t("lifecycle.traceUnavailable")}</small>
+                    )}
+                  </div>
+                </div>
+                {execution.reason && <small className="lifecycle-execution-reason">{execution.reason}</small>}
+                {execution.retry_approval_required && (
+                  <div className="retry-approval-form">
+                    <label>
+                      <span>{t("lifecycle.approvalNote")}</span>
+                      <textarea
+                        rows={2}
+                        value={pendingCommand?.note ?? note}
+                        disabled={Boolean(pendingCommand)}
+                        placeholder={t("lifecycle.approvalPlaceholder")}
+                        onChange={(event) => onNoteChange(execution.step_id, event.target.value)}
+                      />
+                    </label>
+                    {mustStopBeforeApproval && (
+                      <small>{t("lifecycle.stopBeforeApproval")}</small>
+                    )}
+                    <button
+                      className="primary-outline compact"
+                      type="button"
+                      disabled={!authorityAvailable || mustStopBeforeApproval || cleanupBlocked || approving || !(pendingCommand?.note ?? note).trim()}
+                      onClick={() => onApproveRetry(execution)}
+                    >
+                      {approving ? <Loader2 className="spin" size={16} /> : <CheckCheck size={16} />}
+                      {pendingCommand ? t("lifecycle.retryApproval") : t("lifecycle.approveRetry")}
+                    </button>
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {pendingReceiptRetries.length > 0 && (
+        <div className="project-lifecycle-executions pending-receipt-retries">
+          {pendingReceiptRetries.map((command) => {
+            const approving = Boolean(approvingSteps[command.stepId]);
+            return (
+              <article
+                className="lifecycle-execution-card"
+                key={`pending-receipt-${command.stepId}-${command.executionId}`}
+              >
+                <div className="lifecycle-execution-summary">
+                  <div>
+                    <strong>{t("lifecycle.stepLabel", { step: command.stepId })}</strong>
+                    <code>{command.executionId}</code>
+                  </div>
+                  <Badge tone="warning">{t("lifecycle.retryApproval")}</Badge>
+                </div>
+                <div className="retry-approval-form">
+                  <label>
+                    <span>{t("lifecycle.approvalNote")}</span>
+                    <textarea rows={2} value={command.note} readOnly disabled />
+                  </label>
+                  <button
+                    className="primary-outline compact"
+                    type="button"
+                    disabled={
+                      !replayAuthorityAvailable
+                      || approving
+                      || command.projectId !== lifecycle.project_id
+                    }
+                    onClick={() => onRetryPendingApproval(command)}
+                  >
+                    {approving ? <Loader2 className="spin" size={16} /> : <RefreshCw size={16} />}
+                    {t("lifecycle.retryApproval")}
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function ProjectWorkspace({
   projectId,
   actorId,
   authController,
   statusController,
+  retryApprovalController,
   submitProjectStatus,
   statusRefreshSequence,
   runAction,
@@ -2275,9 +2507,20 @@ function ProjectWorkspace({
   confirmAction,
 }) {
   const { t } = useI18n();
-  const [detail, setDetail] = useState(null);
+  const [detailRequestState, setDetailRequestState] = useState(
+    INITIAL_PROJECT_DETAIL_REQUEST_STATE,
+  );
+  const detail = detailRequestState.value;
   const [campaign, setCampaign] = useState(null);
   const [timeline, setTimeline] = useState([]);
+  const [lifecycleRequestState, setLifecycleRequestState] = useState(
+    INITIAL_LIFECYCLE_REQUEST_STATE,
+  );
+  const lifecycle = lifecycleRequestState.value;
+  const lifecycleUnavailable = lifecycleRequestState.status === "unavailable";
+  const [retryNotes, setRetryNotes] = useState({});
+  const approvalCommands = retryApprovalController.getProject(actorId, projectId);
+  const approvingSteps = retryApprovalController.getProjectInFlight(actorId, projectId);
   const [executionTraces, setExecutionTraces] = useState([]);
   const [executionTraceError, setExecutionTraceError] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -2291,11 +2534,16 @@ function ProjectWorkspace({
   const lastStatusRefreshSequence = useRef(statusRefreshSequence);
   const currentProjectId = useRef(projectId);
   const previousTraceRefreshStatus = useRef(null);
+  const lifecycleAuthorityRef = useRef(null);
+  const lifecycleViewAuthorityRef = useRef(null);
   currentProjectId.current = projectId;
   const pendingStatusSubmission = statusController.getPending(actorId, projectId);
   const statusSubmissionInFlight = statusController.isInFlight(actorId, projectId);
 
-  const load = useCallback(async ({ finishLoading = false } = {}) => {
+  const load = useCallback(async ({
+    finishLoading = false,
+    preserveLifecycle = true,
+  } = {}) => {
     const requestedProjectId = projectId;
     const snapshot = authController.capture();
     const generation = ++detailRequestGeneration.current;
@@ -2304,18 +2552,34 @@ function ProjectWorkspace({
       && snapshot.actorId === actorId
       && authController.isCurrent(snapshot)
       && detailRequestGeneration.current === generation;
+    lifecycleAuthorityRef.current = null;
+    lifecycleViewAuthorityRef.current = null;
+    setDetailRequestState((current) => beginProjectDetailRequest(current, generation));
+    setLifecycleRequestState((current) => beginLifecycleRequest(
+      preserveLifecycle ? current : INITIAL_LIFECYCLE_REQUEST_STATE,
+      generation,
+    ));
+    const requests = projectWorkspaceRequests(apiRequest, requestedProjectId);
+    void requests.lifecycle
+      .then((value) => {
+        if (isCurrentRequest()) {
+          setLifecycleRequestState(completeLifecycleRequest(value, generation));
+        }
+      })
+      .catch((error) => {
+        if (isCurrentRequest()) {
+          setLifecycleRequestState(failLifecycleRequest(error, generation));
+        }
+      });
     try {
-      const [project, events, synthesis] = await Promise.all([
-        apiRequest(`/projects/${requestedProjectId}`),
-        apiRequest(`/api/projects/${requestedProjectId}/timeline`).catch(() => []),
-        apiRequest(`/api/projects/${requestedProjectId}/campaign`).catch(() => null),
-      ]);
+      const { project, timeline: events, campaign: synthesis } = await requests.detail;
       if (!isCurrentRequest()) return;
-      setDetail(project);
+      setDetailRequestState(completeProjectDetailRequest(project, generation));
       setTimeline(events);
       setCampaign(synthesis);
     } catch (error) {
       if (!isCurrentRequest()) return;
+      setDetailRequestState((current) => failProjectDetailRequest(current, generation));
       setCampaign(null);
       setToast({ type: "danger", ...toastMessage(error, "프로젝트를 불러오지 못했습니다") });
     } finally {
@@ -2345,14 +2609,16 @@ function ProjectWorkspace({
 
   useEffect(() => {
     setLoading(true);
-    setDetail(null);
+    setDetailRequestState(INITIAL_PROJECT_DETAIL_REQUEST_STATE);
     setCampaign(null);
     setTimeline([]);
+    setLifecycleRequestState(INITIAL_LIFECYCLE_REQUEST_STATE);
+    setRetryNotes({});
     setExecutionTraces([]);
     setExecutionTraceError(null);
     setSelected(null);
     previousTraceRefreshStatus.current = null;
-    load({ finishLoading: true });
+    load({ finishLoading: true, preserveLifecycle: false });
     loadExecutionTraces();
     return () => {
       detailRequestGeneration.current += 1;
@@ -2384,6 +2650,10 @@ function ProjectWorkspace({
     };
   }, [detail?.project?.status, load, loadExecutionTraces, pendingStatusSubmission]);
 
+  const refreshStoppedDiagnostics = useCallback(async () => {
+    await Promise.all([loadExecutionTraces(), load()]);
+  }, [load, loadExecutionTraces]);
+
   useEffect(() => {
     const currentStatus = detail?.project?.status || null;
     const previousStatus = previousTraceRefreshStatus.current;
@@ -2392,10 +2662,31 @@ function ProjectWorkspace({
       currentStatus !== "stopped"
       || (previousStatus !== "active" && previousStatus !== null)
     ) return undefined;
-    return startBoundedTraceRefresh(loadExecutionTraces);
-  }, [detail?.project?.status, loadExecutionTraces]);
+    return startBoundedTraceRefresh(refreshStoppedDiagnostics);
+  }, [detail?.project?.status, refreshStoppedDiagnostics]);
+
+  useEffect(() => () => {
+    lifecycleAuthorityRef.current = null;
+    lifecycleViewAuthorityRef.current = null;
+  }, [projectId]);
 
   const project = detail?.project;
+  const lifecycleViewAuthority = projectLifecycleViewAuthority(
+    detailRequestState,
+    lifecycleRequestState,
+    projectId,
+    detailRequestGeneration.current,
+  );
+  const lifecycleAuthority = projectLifecycleAuthority(
+    detailRequestState,
+    lifecycleRequestState,
+    projectId,
+    detailRequestGeneration.current,
+  );
+  lifecycleViewAuthorityRef.current = lifecycleViewAuthority;
+  lifecycleAuthorityRef.current = lifecycleAuthority;
+  const lifecycleViewAuthorityAvailable = Boolean(lifecycleViewAuthority);
+  const lifecycleAuthorityAvailable = Boolean(lifecycleAuthority);
   const facts = detail?.facts || [];
   const steps = detail?.steps || [];
   const selectedFactIds = selected?.type === "fact" ? [selected.id] : facts.length ? ["origin"] : [];
@@ -2425,15 +2716,130 @@ function ProjectWorkspace({
     return submitProjectStatus(command);
   };
 
-  const updateStatus = (targetStatus) => {
+  const updateStatus = (targetStatus, expectedEpoch = project.project_epoch) => {
     const command = statusController.create(
       actorId,
       project.id,
       targetStatus,
-      project.project_epoch,
+      expectedEpoch,
     );
     if (command) return submitStatus(command);
     return false;
+  };
+
+  const resumeProject = async () => {
+    const reviewedAuthority = lifecycleAuthorityRef.current;
+    if (!reviewedAuthority?.canResume) return;
+    const reviewedLifecycleEpoch = reviewedAuthority.projectEpoch;
+    const ok = await confirmAction({
+      title: t("lifecycle.resumeConfirmTitle"),
+      message: t("lifecycle.resumeConfirmMessage"),
+      confirmLabel: t("lifecycle.resumeAction"),
+    });
+    if (!ok) return;
+    const currentAuthority = lifecycleAuthorityRef.current;
+    if (!resumeAuthorityRemainsCurrent(reviewedAuthority, currentAuthority)) return;
+    await updateStatus("active", reviewedLifecycleEpoch);
+  };
+
+  const discardApprovalCommand = (command) => {
+    retryApprovalController.clear(command);
+  };
+
+  const submitRetryApprovalCommand = async (command) => {
+    const stepId = command.stepId;
+    if (!retryApprovalController.begin(command)) return;
+
+    try {
+      const request = buildRetryApprovalRequest(command);
+      await runAction({ messageKey: "lifecycle.approvalRecorded" }, async () => {
+        const result = await apiRequest(request.path, request.options);
+        return validateRetryApprovalResponse(result, command);
+      });
+      discardApprovalCommand(command);
+      setRetryNotes((notes) => {
+        const next = { ...notes };
+        delete next[stepId];
+        return next;
+      });
+      await load();
+    } catch (error) {
+      if (isRetryApprovalReceiptUnverifiable(error)) {
+        setToast({
+          type: "danger",
+          messageKey: "api.incompleteReceipt",
+          uncertain: true,
+        });
+      } else if (isDefinitiveRetryApprovalError(error)) {
+        discardApprovalCommand(command);
+        await load();
+      }
+    } finally {
+      retryApprovalController.finish(command);
+    }
+  };
+
+  const approveRetry = async (renderedExecution) => {
+    const authority = lifecycleAuthorityRef.current;
+    if (!authority || authority.projectId !== project.id) return;
+    const execution = authority.lifecycle.executions.find(
+      (candidate) => candidate.execution_id === renderedExecution.execution_id
+        && candidate.step_id === renderedExecution.step_id
+        && candidate.retry_approval_required,
+    );
+    if (!execution) return;
+    const stepId = execution.step_id;
+    const priorCommand = retryApprovalController.getPending(
+      actorId,
+      authority.projectId,
+      stepId,
+    );
+    if (priorCommand && !retryApprovalCommandMatchesExecution(priorCommand, execution)) return;
+    const note = (priorCommand?.note || retryNotes[stepId] || "").trim();
+    if (
+      !note
+      || authority.lifecycle.resume_blockers.includes("cleanup_unconfirmed")
+    ) return;
+
+    const command = prepareRetryApprovalSubmission(
+      priorCommand,
+      actorId,
+      authority.projectId,
+      stepId,
+      execution.execution_id,
+      execution.generation,
+      note,
+      authority.projectEpoch,
+    );
+    const storedCommand = retryApprovalController.put(command);
+    if (!storedCommand) return;
+    await submitRetryApprovalCommand(storedCommand);
+  };
+
+  const retryPendingApproval = async (renderedCommand) => {
+    const authority = lifecycleViewAuthorityRef.current;
+    const command = retryApprovalController.getPending(
+      actorId,
+      renderedCommand.projectId,
+      renderedCommand.stepId,
+    );
+    if (
+      !pendingRetryApprovalCanReplay(renderedCommand, authority)
+      || command?.key !== renderedCommand.key
+      || command.signature !== renderedCommand.signature
+    ) return;
+    await submitRetryApprovalCommand(command);
+  };
+
+  const openLifecycleTrace = (execution) => {
+    if (execution.step_id) {
+      setSelected({ type: "step", id: execution.step_id });
+      setTab("details");
+    } else {
+      setSelected(null);
+      setTab("logs");
+    }
+    window.setTimeout(() => document.querySelector(".inspector")?.scrollIntoView({ behavior: "smooth" }), 0);
   };
 
   const deleteProject = async () => {
@@ -2533,9 +2939,17 @@ function ProjectWorkspace({
               중지
             </button>
           ) : project.status === "stopped" ? (
-            <button className="ghost-button compact" type="button" onClick={() => updateStatus("active")}>
+            <button
+              className="ghost-button compact"
+              type="button"
+              disabled={!lifecycleAuthorityAvailable || !lifecycle?.can_resume}
+              title={!lifecycleAuthorityAvailable || !lifecycle?.can_resume
+                ? t("lifecycle.resumeBlocked")
+                : undefined}
+              onClick={resumeProject}
+            >
               <Play size={16} />
-              수동 재개
+              {t("lifecycle.resumeAction")}
             </button>
           ) : (
             <button className="ghost-button compact" type="button" onClick={() => setModal("reopen")}>
@@ -2553,7 +2967,32 @@ function ProjectWorkspace({
           </button>
         </div>
       </section>
-      <section className="workspace-layout">
+      <section className={cn("workspace-layout", (lifecycle || lifecycleUnavailable) && "with-lifecycle")}>
+        {lifecycleUnavailable && !lifecycle && (
+          <section className="project-lifecycle-panel attention" role="status">
+            <header>
+              <div>
+                <span className="eyebrow">{t("lifecycle.eyebrow")}</span>
+                <h3>{t("lifecycle.unavailable")}</h3>
+                <p>{t("lifecycle.unavailableHelp")}</p>
+              </div>
+            </header>
+          </section>
+        )}
+        {lifecycle && (
+          <ProjectLifecyclePanel
+            lifecycle={lifecycle}
+            authorityAvailable={lifecycleAuthorityAvailable}
+            replayAuthorityAvailable={lifecycleViewAuthorityAvailable}
+            notes={retryNotes}
+            approvalCommands={approvalCommands}
+            approvingSteps={approvingSteps}
+            onNoteChange={(stepId, note) => setRetryNotes((current) => ({ ...current, [stepId]: note }))}
+            onApproveRetry={approveRetry}
+            onRetryPendingApproval={retryPendingApproval}
+            onOpenTrace={openLifecycleTrace}
+          />
+        )}
         <div className="graph-panel">
           <div className="graph-controls">
           <div className="graph-toolbar">
@@ -5864,8 +6303,8 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
               <button
                 className="primary-button compact"
                 type="button"
-                disabled={!config}
-                onClick={() => setEditor(defaultWorkerDraft(config?.workers || []))}
+                disabled
+                title="Worker identity and environment are configured on the dispatcher host"
               >
                 <Plus size={18} />
                 新增 Worker
@@ -5891,8 +6330,8 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
               <button
                 className="primary-button compact"
                 type="button"
-                disabled={!config}
-                onClick={() => setEditor(defaultWorkerDraft(config?.workers || []))}
+                disabled
+                title="Worker identity and environment are configured on the dispatcher host"
               >
                 <Plus size={18} />
                 新增 Worker
@@ -6169,7 +6608,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
           worker={editor}
           onClose={() => setEditor(null)}
           onSave={saveEditor}
-          onDelete={config?.workers?.some((item) => item.name === editor.name) ? () => deleteWorker(editor) : null}
+          onDelete={null}
         />
       )}
     </>
@@ -6322,12 +6761,12 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
   };
 
   return (
-    <Modal title="Worker 配置" subtitle="保存后由调度器验证并热更新，失败时原配置保持不变。" onClose={onClose} wide>
+    <Modal title="Worker 配置" subtitle="실행 파일, 백엔드, 모델 환경은 호스트의 Dispatcher YAML에서만 변경할 수 있습니다." onClose={onClose} wide>
       <form className="stack-form modal-body" onSubmit={submit}>
         <div className="two-col tight">
           <label>
             <span>快速模板</span>
-            <select defaultValue="" onChange={(event) => applyPreset(event.target.value)}>
+            <select defaultValue="" disabled onChange={(event) => applyPreset(event.target.value)}>
               <option value="" disabled>
                 选择模型模板
               </option>
@@ -6352,12 +6791,13 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
         <div className="two-col tight">
           <label>
             <span>名称</span>
-            <input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} required />
+            <input value={draft.name} disabled onChange={(event) => setDraft({ ...draft, name: event.target.value })} required />
           </label>
           <label>
             <span>类型</span>
             <select
               value={draft.type}
+              disabled
               onChange={(event) => {
                 const type = event.target.value;
                 setDraft({ ...draft, type, pi_execute_backend: "cli", env: defaultEnvForType(type), secret_env_keys: workerEnvKeys(type, "cli").filter((key) => /KEY|TOKEN|SECRET/i.test(key)) });
@@ -6375,6 +6815,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
             <span>Execute 后端</span>
             <select
               value={draft.pi_execute_backend || "cli"}
+              disabled
               onChange={(event) => {
                 setDraft(workerDraftForPiBackend(draft, event.target.value));
               }}
@@ -6435,6 +6876,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
                 <input
                   type={secret ? "password" : "text"}
                   value={draft.env?.[key] ?? ""}
+                  disabled
                   placeholder={secret ? SECRET_MASK : ""}
                   onChange={(event) =>
                     setDraft({
@@ -6445,7 +6887,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
                         : draft.secret_env_keys || [],
                     })
                   }
-                  required={draft.type !== "mock"}
+                  required={draft.type !== "mock" && key !== "PI_MODEL_CONTEXT_WINDOW"}
                 />
               </label>
             );

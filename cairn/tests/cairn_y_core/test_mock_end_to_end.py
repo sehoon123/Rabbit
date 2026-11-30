@@ -1288,10 +1288,14 @@ def test_mock_scheduler_runs_decide_execute_decide_complete_chain(http_client: T
         # Round 3: Decide → complete (fact_ids_gte=3 rule fires)
         _dispatch_and_wait(loop)
         project = client.get_project(project_id)
+        archived_decisions = list(
+            loop.decision_recovery.root.glob("archived-*.json"),
+        )
     finally:
         loop.close()
 
     assert project.project.status == "completed"
+    assert archived_decisions
     assert [g.status for g in project.goals] == ["completed"]
     with db.get_conn() as conn:
         runtime_terminal_count = conn.execute(
@@ -2012,6 +2016,10 @@ def test_scheduler_sdk_finish_marker_recovery_is_worker_independent(
             worker_payload["env"]["PI_PROVIDER"] = "anthropic"
         else:
             worker_payload["pi_execute_backend"] = "cli"
+            worker_payload["env"].update({
+                "PI_BASE_URL": "https://provider.invalid",
+                "PI_PROVIDER_API": "openai-completions",
+            })
         loop.config.workers = [WorkerConfig.model_validate(worker_payload), decide_worker]
     DispatchConfig.model_validate(loop.config.model_dump())
     summary = next(item for item in client.list_projects() if item.id == project_id)

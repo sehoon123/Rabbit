@@ -1,0 +1,598 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  beginLifecycleRequest,
+  beginProjectDetailRequest,
+  buildRetryApprovalRequest,
+  completeLifecycleRequest,
+  completeProjectDetailRequest,
+  createRetryApprovalController,
+  failLifecycleRequest,
+  failProjectDetailRequest,
+  isDefinitiveRetryApprovalError,
+  isRetryApprovalReceiptUnverifiable,
+  lifecycleMatchesProjectSnapshot,
+  lifecycleMatchesProjectView,
+  lifecycleProgressMeta,
+  pendingRetryApprovalCanReplay,
+  pendingRetryApprovalCommands,
+  prepareRetryApprovalSubmission,
+  projectLifecycleAuthority,
+  projectLifecycleViewAuthority,
+  projectWorkspaceRequests,
+  resumeAuthorityRemainsCurrent,
+  retryApprovalCommandMatchesExecution,
+  validateProjectLifecyclePayload,
+  validateRetryApprovalResponse,
+} from "./projectLifecycle.js";
+
+function validLifecycle(overrides = {}) {
+  return {
+    project_id: "project-1",
+    project_status: "stopped",
+    project_epoch: 2,
+    progress_state: "stopped",
+    can_resume: true,
+    resume_blockers: [],
+    executions: [],
+    ...overrides,
+  };
+}
+
+function availableDetail(project, requestGeneration = 0) {
+  return completeProjectDetailRequest({ project }, requestGeneration);
+}
+
+
+test("project detail resolves while lifecycle authority is still pending", async () => {
+  let resolveLifecycle;
+  const lifecycle = new Promise((resolve) => {
+    resolveLifecycle = resolve;
+  });
+  const request = (path) => {
+    if (path.endsWith("/lifecycle")) return lifecycle;
+    if (path.endsWith("/timeline")) return Promise.resolve([{ id: "event-1" }]);
+    if (path.endsWith("/campaign")) return Promise.resolve({ id: "campaign-1" });
+    return Promise.resolve({ project: { id: "project-1" } });
+  };
+
+  const requests = projectWorkspaceRequests(request, "project-1");
+  const detail = await requests.detail;
+  let lifecycleSettled = false;
+  void requests.lifecycle.then(() => {
+    lifecycleSettled = true;
+  });
+
+  assert.equal(detail.project.project.id, "project-1");
+  assert.equal(lifecycleSettled, false);
+  resolveLifecycle(validLifecycle());
+  assert.equal((await requests.lifecycle).can_resume, true);
+});
+
+
+test("lifecycle refresh fails closed even when the error message is empty", () => {
+  const previous = completeLifecycleRequest(validLifecycle());
+  assert.equal(previous.value.can_resume, true);
+
+  const loading = beginLifecycleRequest(previous);
+  assert.equal(loading.status, "loading");
+  assert.strictEqual(loading.value, previous.value);
+  assert.equal(loading.error, null);
+  assert.equal(loading.requestGeneration, 0);
+
+  const malformedJsonFailure = failLifecycleRequest(new Error());
+  assert.deepEqual(malformedJsonFailure, {
+    status: "unavailable",
+    value: null,
+    error: null,
+    requestGeneration: 0,
+  });
+  assert.equal(failLifecycleRequest(new Error("rejected")).error, "rejected");
+});
+
+
+test("syntactically valid malformed lifecycle successes fail closed", async () => {
+  const valid = validLifecycle();
+  assert.strictEqual(
+    validateProjectLifecyclePayload(valid, "project-1"),
+    valid,
+  );
+  let lifecycleState = completeLifecycleRequest(valid);
+  assert.equal(lifecycleState.status, "available");
+  for (const payload of [
+    null,
+    {},
+    validLifecycle({ project_id: "other-project" }),
+    validLifecycle({ executions: [{}] }),
+    validLifecycle({ can_resume: true, resume_blockers: ["cleanup_unconfirmed"] }),
+    validLifecycle({
+      executions: [{
+        execution_id: "execution-1",
+        kind: "execute",
+        step_id: "step-1",
+        step_description: "review",
+        worker: "pi-local",
+        generation: 1,
+        status: "cancelled",
+        reason: "stopped",
+        cleanup_confirmed: false,
+        trace_available: true,
+        blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+        retry_approval_required: true,
+      }],
+    }),
+    validLifecycle({
+      progress_state: "attention_required",
+      can_resume: false,
+      resume_blockers: ["legacy_protocol", "reconciliation_required"],
+      executions: [{
+        execution_id: "execution-1",
+        kind: "execute",
+        step_id: "step-1",
+        step_description: "review",
+        worker: "pi-local",
+        generation: 1,
+        status: "cancelled",
+        reason: "stopped",
+        cleanup_confirmed: true,
+        trace_available: true,
+        blockers: ["legacy_protocol", "reconciliation_required"],
+        retry_approval_required: true,
+      }],
+    }),
+  ]) {
+    lifecycleState = completeLifecycleRequest(valid);
+    const requests = projectWorkspaceRequests(
+      (path) => path.endsWith("/lifecycle")
+        ? Promise.resolve(payload)
+        : Promise.resolve(path.endsWith("/timeline") ? [] : null),
+      "project-1",
+    );
+    await assert.rejects(requests.lifecycle, /invalid project lifecycle response/);
+    lifecycleState = beginLifecycleRequest(lifecycleState);
+    assert.strictEqual(lifecycleState.value, valid);
+    lifecycleState = failLifecycleRequest(
+      await requests.lifecycle.catch((error) => error),
+    );
+    assert.equal(lifecycleState.status, "unavailable");
+    assert.equal(lifecycleState.value, null);
+  }
+});
+
+
+test("consistent retry authority remains a valid lifecycle response", () => {
+  const retryLifecycle = validLifecycle({
+    progress_state: "attention_required",
+    can_resume: false,
+    resume_blockers: ["reconciliation_required"],
+    executions: [{
+      execution_id: "execution-1",
+      kind: "execute",
+      step_id: "step-1",
+      step_description: "review",
+      worker: "pi-local",
+      generation: 1,
+      status: "cancelled",
+      reason: "stopped",
+      cleanup_confirmed: true,
+      trace_available: true,
+      blockers: ["reconciliation_required"],
+      retry_approval_required: true,
+    }],
+  });
+
+  assert.strictEqual(
+    validateProjectLifecyclePayload(retryLifecycle, "project-1"),
+    retryLifecycle,
+  );
+});
+
+
+test("individually valid detail and lifecycle snapshots require the same stopped epoch", async () => {
+  const requests = projectWorkspaceRequests((path) => {
+    if (path.endsWith("/lifecycle")) return Promise.resolve(validLifecycle({ project_epoch: 2 }));
+    if (path.endsWith("/timeline")) return Promise.resolve([]);
+    if (path.endsWith("/campaign")) return Promise.resolve(null);
+    return Promise.resolve({
+      project: { id: "project-1", status: "stopped", project_epoch: 4 },
+    });
+  }, "project-1");
+  const [detail, lifecycle] = await Promise.all([requests.detail, requests.lifecycle]);
+
+  assert.equal(
+    lifecycleMatchesProjectSnapshot(detail.project.project, lifecycle),
+    false,
+  );
+});
+
+
+test("project lifecycle authority requires the reviewed stopped detail epoch", () => {
+  const lifecycle = validLifecycle({ project_epoch: 2 });
+  assert.equal(
+    lifecycleMatchesProjectSnapshot(
+      { id: "project-1", status: "stopped", project_epoch: 2 },
+      lifecycle,
+    ),
+    true,
+  );
+  assert.equal(
+    lifecycleMatchesProjectSnapshot(
+      { id: "project-1", status: "stopped", project_epoch: 4 },
+      lifecycle,
+    ),
+    false,
+  );
+  assert.equal(
+    lifecycleMatchesProjectSnapshot(
+      { id: "project-1", status: "active", project_epoch: 2 },
+      lifecycle,
+    ),
+    false,
+  );
+});
+
+
+test("Resume confirmation loses authority while lifecycle refreshes or fails", () => {
+  const project = { id: "project-1", status: "stopped", project_epoch: 2 };
+  const detail = availableDetail(project);
+  const available = completeLifecycleRequest(validLifecycle());
+  const reviewed = projectLifecycleAuthority(detail, available, "project-1");
+  const current = projectLifecycleAuthority(detail, available, "project-1");
+
+  assert.equal(resumeAuthorityRemainsCurrent(reviewed, current), true);
+  assert.equal(
+    projectLifecycleAuthority(detail, available, "project-1", 1),
+    null,
+  );
+  assert.equal(
+    projectLifecycleAuthority(
+      beginProjectDetailRequest(detail, 1),
+      beginLifecycleRequest(available, 1),
+      "project-1",
+      1,
+    ),
+    null,
+  );
+  assert.equal(
+    projectLifecycleAuthority(
+      detail,
+      failLifecycleRequest(new Error("unavailable")),
+      "project-1",
+    ),
+    null,
+  );
+  assert.equal(resumeAuthorityRemainsCurrent(reviewed, null), false);
+});
+
+
+test("current lifecycle cannot pair with delayed or failed stale detail", () => {
+  const project = { id: "project-1", status: "stopped", project_epoch: 2 };
+  const priorDetail = availableDetail(project, 1);
+  const currentLifecycle = completeLifecycleRequest(validLifecycle(), 2);
+  const delayedDetail = beginProjectDetailRequest(priorDetail, 2);
+
+  assert.strictEqual(delayedDetail.value, priorDetail.value);
+  assert.equal(
+    projectLifecycleViewAuthority(
+      delayedDetail,
+      currentLifecycle,
+      "project-1",
+      2,
+    ),
+    null,
+  );
+  assert.equal(
+    projectLifecycleAuthority(delayedDetail, currentLifecycle, "project-1", 2),
+    null,
+  );
+
+  const failedDetail = failProjectDetailRequest(delayedDetail, 2);
+  assert.strictEqual(failedDetail.value, priorDetail.value);
+  assert.equal(
+    projectLifecycleViewAuthority(failedDetail, currentLifecycle, "project-1", 2),
+    null,
+  );
+  assert.equal(
+    projectLifecycleAuthority(failedDetail, currentLifecycle, "project-1", 2),
+    null,
+  );
+
+  const currentDetail = availableDetail(project, 2);
+  assert.equal(
+    projectLifecycleAuthority(currentDetail, currentLifecycle, "project-1", 2)?.canResume,
+    true,
+  );
+});
+
+
+test("retry approval keeps one exact receipt command until its reviewed note changes", () => {
+  let sequence = 0;
+  const makeKey = () => `key-${++sequence}`;
+  const first = prepareRetryApprovalSubmission(
+    null, "user:1", "p1", "s1", "e1", 1, "reviewed", 3, makeKey,
+  );
+  const retry = prepareRetryApprovalSubmission(
+    first, "user:1", "p1", "s1", "e1", 1, "reviewed", 3, makeKey,
+  );
+  const changed = prepareRetryApprovalSubmission(
+    retry, "user:1", "p1", "s1", "e1", 1, "different review", 3, makeKey,
+  );
+
+  assert.strictEqual(retry, first);
+  assert.equal(first.expectedResultGeneration, 3);
+  assert.equal(changed.key, "key-2");
+  assert.deepEqual(buildRetryApprovalRequest(first), {
+    path: "/projects/p1/steps/s1/retry-approval",
+    options: {
+      method: "POST",
+      body: { note: "reviewed" },
+      headers: {
+        "Idempotency-Key": "key-1",
+        "X-Rabbit-Expected-Project-Epoch": "3",
+        "X-Rabbit-Execution-Id": "e1",
+        "X-Rabbit-Generation": "1",
+      },
+      receiptBacked: true,
+    },
+  });
+});
+
+
+test("retry approval controller retains an exact command across workspace remounts", () => {
+  let changes = 0;
+  const controller = createRetryApprovalController(() => {
+    changes += 1;
+  });
+  const command = prepareRetryApprovalSubmission(
+    null,
+    "user:1",
+    "project-1",
+    "step-1",
+    "execution-1",
+    1,
+    "reviewed",
+    2,
+    () => "key-1",
+  );
+
+  assert.strictEqual(controller.put(command), command);
+  assert.strictEqual(
+    controller.getProject("user:1", "project-1")["step-1"],
+    command,
+  );
+  assert.equal(controller.begin(command), true);
+  assert.deepEqual(
+    controller.getProjectInFlight("user:1", "project-1"),
+    { "step-1": true },
+  );
+  assert.equal(controller.begin(command), false);
+  assert.equal(controller.finish(command), true);
+  assert.equal(controller.clear(command), true);
+  assert.deepEqual(controller.getProject("user:1", "project-1"), {});
+  assert.equal(changes, 4);
+});
+
+
+test("a pending receipt retry survives after its execution leaves the projection", () => {
+  const command = prepareRetryApprovalSubmission(
+    null,
+    "user:1",
+    "project-1",
+    "step-1",
+    "execution-1",
+    1,
+    "reviewed",
+    2,
+    () => "key-1",
+  );
+  const projectedExecution = {
+    execution_id: "execution-1",
+    step_id: "step-1",
+    generation: 1,
+    retry_approval_required: true,
+  };
+  assert.equal(retryApprovalCommandMatchesExecution(command, projectedExecution), true);
+  assert.deepEqual(
+    pendingRetryApprovalCommands(
+      { executions: [projectedExecution] },
+      { "step-1": command },
+    ),
+    [],
+  );
+  assert.deepEqual(
+    pendingRetryApprovalCommands(
+      { executions: [] },
+      { "step-1": command },
+    ),
+    [command],
+  );
+});
+
+
+test("historical receipt replay while active clears the Step slot for a later interruption", () => {
+  const controller = createRetryApprovalController();
+  const historical = prepareRetryApprovalSubmission(
+    null,
+    "user:1",
+    "project-1",
+    "step-1",
+    "execution-1",
+    1,
+    "first review",
+    2,
+    () => "key-1",
+  );
+  controller.put(historical);
+  const newerLifecycle = validateProjectLifecyclePayload(validLifecycle({
+    project_status: "active",
+    project_epoch: 4,
+    progress_state: "ready",
+    can_resume: false,
+  }), "project-1");
+  const newerAuthority = projectLifecycleViewAuthority(
+    availableDetail(
+      { id: "project-1", status: "active", project_epoch: 4 },
+      3,
+    ),
+    completeLifecycleRequest(newerLifecycle, 3),
+    "project-1",
+    3,
+  );
+
+  assert.equal(pendingRetryApprovalCanReplay(historical, newerAuthority), true);
+  assert.equal(controller.clear(historical), true);
+  const laterInterruption = prepareRetryApprovalSubmission(
+    null,
+    "user:1",
+    "project-1",
+    "step-1",
+    "execution-2",
+    3,
+    "second review",
+    4,
+    () => "key-2",
+  );
+  assert.strictEqual(controller.put(laterInterruption), laterInterruption);
+});
+
+
+test("historical receipt replay remains available while active or completed", () => {
+  const command = prepareRetryApprovalSubmission(
+    null,
+    "user:1",
+    "project-1",
+    "step-1",
+    "execution-1",
+    1,
+    "reviewed",
+    2,
+    () => "key-1",
+  );
+
+  for (const [status, progressState] of [
+    ["active", "ready"],
+    ["completed", "completed"],
+  ]) {
+    const lifecycle = validateProjectLifecyclePayload(validLifecycle({
+      project_status: status,
+      progress_state: progressState,
+      can_resume: false,
+    }), "project-1");
+    const project = { id: "project-1", status, project_epoch: 2 };
+    const detailState = availableDetail(project, 4);
+    const requestState = completeLifecycleRequest(lifecycle, 4);
+    const replayAuthority = projectLifecycleViewAuthority(
+      detailState,
+      requestState,
+      "project-1",
+      4,
+    );
+
+    assert.equal(lifecycleMatchesProjectView(project, lifecycle), true);
+    assert.equal(
+      projectLifecycleAuthority(detailState, requestState, "project-1", 4),
+      null,
+    );
+    assert.equal(pendingRetryApprovalCanReplay(command, replayAuthority), true);
+    assert.deepEqual(buildRetryApprovalRequest(command).options.headers, {
+      "Idempotency-Key": "key-1",
+      "X-Rabbit-Expected-Project-Epoch": "2",
+      "X-Rabbit-Execution-Id": "execution-1",
+      "X-Rabbit-Generation": "1",
+    });
+    assert.equal(
+      projectLifecycleViewAuthority(detailState, requestState, "project-1", 5),
+      null,
+    );
+    assert.equal(
+      projectLifecycleViewAuthority(
+        availableDetail({ ...project, project_epoch: 3 }, 4),
+        requestState,
+        "project-1",
+        4,
+      ),
+      null,
+    );
+  }
+});
+
+
+test("an unverifiable historical receipt remains retryable", () => {
+  const error = Object.assign(new Error("unverifiable"), {
+    status: 409,
+    payload: { detail: { code: "reconciliation_receipt_unverifiable" } },
+  });
+
+  assert.equal(isRetryApprovalReceiptUnverifiable(error), true);
+  assert.equal(isDefinitiveRetryApprovalError(error), false);
+  assert.equal(isDefinitiveRetryApprovalError(Object.assign(new Error(), { status: 409 })), true);
+});
+
+
+test("retry approval accepts only the reviewed execution receipt", () => {
+  const command = {
+    projectId: "p1",
+    stepId: "s1",
+    executionId: "e1",
+    expectedResultGeneration: 3,
+    key: "original-key",
+  };
+  for (const response of [
+    { project_id: "p1", step_id: "s1" },
+    {
+      project_id: "p1",
+      step_id: "s1",
+      execution_id: true,
+      disposition: "retry_safe",
+      generation: 0,
+      event_seq: 0,
+    },
+    {
+      project_id: "p1",
+      step_id: "s1",
+      execution_id: "other-execution",
+      disposition: "retry_safe",
+      generation: 3,
+      event_seq: 4,
+    },
+    {
+      project_id: "p1",
+      step_id: "s1",
+      execution_id: "e1",
+      disposition: "retry_safe",
+      generation: 4,
+      event_seq: 4,
+    },
+  ]) {
+    assert.throws(
+      () => validateRetryApprovalResponse(response, command),
+      (error) => error.uncertain === true && error.messageKey === "api.incompleteReceipt",
+    );
+    assert.equal(command.key, "original-key");
+  }
+  assert.equal(
+    validateRetryApprovalResponse({
+      project_id: "p1",
+      step_id: "s1",
+      execution_id: "e1",
+      disposition: "retry_safe",
+      generation: 3,
+      event_seq: 4,
+    }, command).execution_id,
+    "e1",
+  );
+});
+
+
+test("lifecycle status distinguishes active readiness from attention", () => {
+  const t = (key) => key;
+  assert.deepEqual(
+    lifecycleProgressMeta(t, { progress_state: "ready" }),
+    { tone: "info", label: "lifecycle.ready" },
+  );
+  assert.deepEqual(
+    lifecycleProgressMeta(t, { progress_state: "attention_required" }),
+    { tone: "danger", label: "lifecycle.attentionRequired" },
+  );
+});

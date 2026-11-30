@@ -560,8 +560,8 @@ def get_worker_config() -> WorkerConfigResponse:
 def update_worker_config(config: WorkerConfigUpdate, request: Request) -> WorkerConfigResponse:
     """Persist and apply the dispatcher worker list.
 
-    The dispatcher validates and writes the underlying YAML file before applying
-    the new config, so validation/write failures leave active scheduling intact.
+    Host-owned executable and environment fields are enforced by the dispatcher
+    boundary before it writes or applies this session-authenticated request.
     """
     payload = _request_internal_json(
         "PUT",
@@ -600,7 +600,7 @@ def update_worker_config(config: WorkerConfigUpdate, request: Request) -> Worker
 
 @router.post("/config/test", response_model=WorkerConnectionTestResult)
 def test_worker_config(request: WorkerConnectionTestRequest) -> WorkerConnectionTestResult:
-    """Run the dispatcher's own startup healthcheck for a draft worker config."""
+    """Test only a dispatcher-authorized worker configuration."""
     payload = _request_internal_json(
         "POST",
         TEST_PATH,

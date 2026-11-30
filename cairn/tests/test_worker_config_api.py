@@ -66,6 +66,17 @@ class _Loop:
 class _ProductionApplyLoop(_Loop):
     apply_config = DispatcherLoop.apply_config
 
+    def __init__(self, config_path, config: DispatchConfig):
+        super().__init__(config_path, config)
+        self._local_ready_sdk = True
+        self._local_ready_probe_prefixes = set()
+        self._local_ready_worker_signatures = {
+            DispatcherLoop._local_probe_signature(worker)
+            for worker in config.workers
+            if worker.enabled
+        }
+        self.local_startup_unready_workers = set()
+
 
 def _client(
     tmp_path, config: DispatchConfig, *, loop_class: type[_Loop] = _Loop,
@@ -207,7 +218,7 @@ def test_internal_worker_config_preserves_masked_secret_on_update(tmp_path):
                     "max_running": 2,
                     "priority": 1,
                     "env": {
-                        "ANTHROPIC_MODEL": "model-b",
+                        "ANTHROPIC_MODEL": "model-a",
                         "ANTHROPIC_BASE_URL": "https://example.test",
                         "ANTHROPIC_AUTH_TOKEN": SECRET_MASK,
                     },
@@ -219,10 +230,37 @@ def test_internal_worker_config_preserves_masked_secret_on_update(tmp_path):
     assert response.status_code == 200
     worker = loop.config.workers[0]
     assert worker.max_running == 2
-    assert worker.env["ANTHROPIC_MODEL"] == "model-b"
+    assert worker.env["ANTHROPIC_MODEL"] == "model-a"
     assert worker.env["ANTHROPIC_AUTH_TOKEN"] == "secret-token"
     assert "removed" not in loop.worker_unhealthy_until
     assert loop.worker_rejected_until == {}
+
+
+def test_internal_worker_config_rejects_session_authored_launch_environment(tmp_path):
+    client, loop = _client(
+        tmp_path,
+        _config([{
+            "name": "claude-1",
+            "type": "claudecode",
+            "enabled": True,
+            "task_types": ["decide", "execute"],
+            "max_running": 1,
+            "priority": 0,
+            "env": {
+                "ANTHROPIC_MODEL": "model-a",
+                "ANTHROPIC_BASE_URL": "https://example.test",
+                "ANTHROPIC_AUTH_TOKEN": "secret-token",
+            },
+        }]),
+    )
+    body = client.get("/internal/workers/config").json()
+    body["workers"][0]["env"]["PATH"] = "/browser/supplied"
+
+    response = client.put("/internal/workers/config", json=body)
+
+    assert response.status_code == 403
+    assert "browser/supplied" not in response.text
+    assert "PATH" not in loop.config.workers[0].env
 
 
 def test_internal_worker_config_update_preserves_container_isolation(tmp_path):
@@ -258,12 +296,12 @@ def test_internal_worker_config_update_preserves_container_isolation(tmp_path):
         json={
             "workers": [
                 {
-                    "name": "mock-2",
+                    "name": "mock-1",
                     "type": "mock",
                     "enabled": True,
                     "task_types": ["bootstrap"],
                     "max_running": 1,
-                    "priority": 0,
+                    "priority": 1,
                     "env": {},
                 }
             ]
@@ -305,16 +343,13 @@ def test_internal_worker_config_validation_failure_does_not_apply(tmp_path):
         json={
             "workers": [
                 {
-                    "name": "bad-codex",
-                    "type": "codex",
+                    "name": "mock-1",
+                    "type": "mock",
                     "enabled": True,
-                    "task_types": ["explore"],
-                    "max_running": 1,
+                    "task_types": ["bootstrap"],
+                    "max_running": 0,
                     "priority": 0,
-                    "env": {
-                        "CODEX_MODEL": "gpt-test",
-                        "CODEX_BASE_URL": "https://example.test/v1",
-                    },
+                    "env": {},
                 }
             ]
         },
@@ -425,7 +460,7 @@ def test_internal_worker_test_rejects_mixed_sdk_tasks(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("config_factory", "draft_env", "message"),
+    ("config_factory", "draft_env", "status_code", "message"),
     [
         (
             lambda path: _config([{
@@ -433,22 +468,25 @@ def test_internal_worker_test_rejects_mixed_sdk_tasks(tmp_path, monkeypatch):
                 "max_running": 1, "priority": 0, "env": {},
             }]),
             {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "new-secret"},
-            "requires runtime.execution=local",
+            403,
+            "host-owned",
         ),
         (
             lambda path: _local_mock_config(path),
             {"PI_PROVIDER": "${PI_PROVIDER}", "PI_MODEL": "model", "PI_API_KEY": "new-secret"},
+            422,
             "missing Pi SDK env names: PI_PROVIDER",
         ),
         (
             lambda path: _local_mock_config(path, common_env={"PI_BASE_URL": "https://unsupported.invalid"}),
             {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "new-secret"},
-            "does not support routing env names: PI_BASE_URL",
+            403,
+            "host-owned",
         ),
     ],
 )
 def test_sdk_draft_full_config_validation_precedes_probe(
-    tmp_path, monkeypatch, config_factory, draft_env, message,
+    tmp_path, monkeypatch, config_factory, draft_env, status_code, message,
 ):
     client, _loop = _client(tmp_path, config_factory(tmp_path))
     monkeypatch.setattr(
@@ -460,7 +498,7 @@ def test_sdk_draft_full_config_validation_precedes_probe(
         "task_types": ["execute"], "max_running": 1, "priority": 0, "env": draft_env,
     }})
 
-    assert response.status_code == 422
+    assert response.status_code == status_code
     assert message in response.text
     assert "new-secret" not in response.text
 
@@ -494,14 +532,12 @@ def test_worker_test_probes_worker_after_full_common_env_validation(tmp_path, mo
     monkeypatch.setattr(
         "cairn.dispatcher.internal_api._run_single_startup_healthcheck_compat", probe,
     )
-    response = client.post("/internal/workers/test", json={"worker": {
-        "name": "mock-draft", "type": "mock", "task_types": ["execute"],
-        "max_running": 1, "priority": 0, "env": {},
-    }})
+    worker = client.get("/internal/workers/config").json()["workers"][0]
+    response = client.post("/internal/workers/test", json={"worker": worker})
 
     assert response.status_code == 200
     assert seen["worker"] is next(
-        worker for worker in seen["config"].workers if worker.name == "mock-draft"
+        worker for worker in seen["config"].workers if worker.name == "mock-both"
     )
     assert seen["worker"].env["HTTP_PROXY"] == "http://proxy.test"
 
@@ -520,8 +556,9 @@ def test_unsaved_same_name_draft_does_not_change_live_unhealthy_hold(tmp_path, m
     )
     response = client.post("/internal/workers/test", json={"worker": worker})
 
-    assert response.status_code == 200
-    assert response.json()["ok"] is False
+    assert response.status_code == 403
+    assert "host-owned" in response.text
+    assert "unsaved-model" not in response.text
     assert loop.worker_unhealthy_until["pi-sdk"] == 123.0
 
 
@@ -555,10 +592,10 @@ def test_replaced_same_name_worker_is_not_changed_by_inflight_probe(
     thread.start()
     assert started.wait(5)
     replacement = client.get("/internal/workers/config").json()
-    replacement["workers"][1]["env"]["PI_MODEL"] = "replacement-model"
+    replacement["workers"][1]["priority"] = 10
     update = client.put("/internal/workers/config", json=replacement)
     assert update.status_code == 200, update.text
-    assert loop.config.workers[1].env["PI_MODEL"] == "replacement-model"
+    assert loop.config.workers[1].priority == 10
     release.set()
     thread.join(5)
 

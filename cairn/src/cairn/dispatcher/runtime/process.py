@@ -28,10 +28,15 @@ class ProcessResult:
     reaped: bool = False
     pipes_drained: bool = False
     processes_remaining: int | None = None
+    cleanup_supervisor_id: str | None = None
 
 
 class ProcessStartRejected(RuntimeError):
     """Raised when admission or a latched stop prevents target process launch."""
+
+
+class ProcessPreLaunchError(RuntimeError):
+    """Raised only when containment proves the target process never started."""
 
 
 @runtime_checkable

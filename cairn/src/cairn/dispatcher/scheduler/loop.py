@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import shutil
-import subprocess
+import tempfile
 import threading
 import time
 import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +36,8 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.local_backend import LocalBackend
+from cairn.dispatcher.runtime.local_process import LocalProcess
+from cairn.dispatcher.runtime.runtime_terminal import cleanup_payload
 from cairn.dispatcher.runtime.startup_healthcheck import (
     format_failure_summary,
     run_single_startup_healthcheck,
@@ -122,6 +126,14 @@ class DispatcherLoop:
         self.worker_rejected_until: dict[tuple[str, str, str], float] = {}
         self.worker_failed_until: dict[tuple[str, str, str], float] = {}
         self.worker_failure_counts: dict[tuple[str, str, str], int] = {}
+        self._local_ready_probe_prefixes: set[tuple[str, ...]] = set()
+        self._local_ready_worker_signatures: set[str] = set()
+        self._local_ready_sdk = False
+        self.local_startup_unready_workers: set[str] = {
+            worker.name
+            for worker in self.config.workers
+            if self.config.runtime.execution == "local" and worker.enabled
+        }
         self.task_history: deque[dict[str, object]] | None = None
         self._log_state: dict[str, tuple[int, str, tuple[object, ...]]] = {}
         self._scheduling_views: dict[
@@ -138,6 +150,97 @@ class DispatcherLoop:
         """Atomically replace the live config for internal API readers."""
         with self._config_lock:
             self.config = config
+            if config.runtime.execution == "local":
+                ready_sdk = getattr(self, "_local_ready_sdk", False)
+                ready_prefixes = getattr(self, "_local_ready_probe_prefixes", set())
+                ready_worker_signatures = getattr(
+                    self, "_local_ready_worker_signatures", None,
+                )
+                if ready_worker_signatures is not None:
+                    enabled_signatures = {
+                        DispatcherLoop._local_probe_signature(worker)
+                        for worker in config.workers
+                        if worker.enabled
+                    }
+                    ready_worker_signatures = (
+                        set(ready_worker_signatures) & enabled_signatures
+                    )
+                    self._local_ready_worker_signatures = ready_worker_signatures
+                self.local_startup_unready_workers = {
+                    worker.name
+                    for worker in config.workers
+                    if worker.enabled
+                    and not DispatcherLoop._worker_has_startup_readiness(
+                        worker,
+                        ready_sdk=ready_sdk,
+                        ready_prefixes=ready_prefixes,
+                        ready_worker_signatures=ready_worker_signatures,
+                    )
+                }
+                if self.local_startup_unready_workers:
+                    # A live edit changed the exact command/environment that was
+                    # probed at startup. Re-probe it now rather than silently
+                    # accepting a worker the scheduler will never select.
+                    reprobe = getattr(self, "_run_local_binary_check", None)
+                    if callable(reprobe):
+                        reprobe()
+                    else:  # compatibility for embedders binding only apply_config
+                        DispatcherLoop._run_local_binary_check(self)
+            else:
+                self.local_startup_unready_workers = set()
+
+    @staticmethod
+    def _worker_has_startup_readiness(
+        worker: WorkerConfig,
+        *,
+        ready_sdk: bool,
+        ready_prefixes: set[tuple[str, ...]],
+        ready_worker_signatures: set[str] | None,
+    ) -> bool:
+        if worker.type == "pi" and worker.pi_execute_backend == "sdk":
+            if ready_worker_signatures is not None:
+                return DispatcherLoop._local_probe_signature(worker) in ready_worker_signatures
+            return ready_sdk
+        prefix = get_driver(worker.type, "local").local_probe_prefix(worker)
+        if prefix is None:
+            return True
+        if ready_worker_signatures is not None:
+            return DispatcherLoop._local_probe_signature(worker) in ready_worker_signatures
+        return prefix in ready_prefixes
+
+    def _frozen_local_pi_command(
+        self, worker: WorkerConfig,
+    ) -> tuple[str, ...] | None:
+        if not (
+            self.config.runtime.execution == "local"
+            and worker.type == "pi"
+            and worker.pi_execute_backend == "cli"
+        ):
+            return None
+        driver = get_driver("pi", "local")
+        resolved_command = driver.resolved_local_command(worker)
+        if resolved_command is None:
+            self.local_startup_unready_workers.add(worker.name)
+            raise RuntimeError(
+                f"local Pi worker {worker.name!r} has no frozen startup-probe command"
+            )
+        return tuple(resolved_command)
+
+    @staticmethod
+    def _local_probe_signature(worker: WorkerConfig) -> str:
+        prefix = get_driver(worker.type, "local").local_probe_prefix(worker)
+        encoded = json.dumps(
+            [
+                worker.name,
+                worker.type,
+                worker.pi_execute_backend,
+                prefix,
+                sorted(worker.env.items()),
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
     def enable_internal_state_tracking(self, history_size: int = 200) -> None:
         """Enable the optional bounded history consumed by the internal API."""
@@ -252,74 +355,212 @@ class DispatcherLoop:
         self._startup_healthchecks_checked = True
 
     def _run_local_binary_check(self) -> None:
-        binaries: dict[str, list[str]] = {}
+        config_lock = getattr(self, "_config_lock", None)
+        with config_lock if config_lock is not None else nullcontext():
+            self._run_local_binary_check_with_stable_config()
+
+    @staticmethod
+    def _startup_probe_requires_attempt_state() -> bool:
+        return os.name == "nt"
+
+    def _run_local_binary_check_with_stable_config(self) -> None:
+        cli_workers: list[tuple[WorkerConfig, tuple[str, ...]]] = []
         sdk_workers: list[WorkerConfig] = []
         available: list[str] = []
-        missing: list[str] = []
+        unavailable: list[str] = []
+        unready_workers: set[str] = set()
+        self._local_ready_probe_prefixes = set()
+        self._local_ready_worker_signatures = set()
+        self._local_ready_sdk = False
         for worker in self.config.workers:
             if not worker.enabled:
                 continue
             if worker.type == "pi" and worker.pi_execute_backend == "sdk":
                 sdk_workers.append(worker)
                 continue
-            binary = get_driver(worker.type, "local").local_binary(worker)
-            if binary is None:
+            prefix = get_driver(worker.type, "local").local_probe_prefix(worker)
+            if prefix is None:
                 continue
-            binaries.setdefault(binary, []).append(worker.name)
+            cli_workers.append((worker, prefix))
         if sdk_workers:
-            result = run_single_startup_healthcheck(self.config, None, sdk_workers[0])
-            workers = ", ".join(sorted(worker.name for worker in sdk_workers))
-            if result.ok:
-                available.append("pi-sdk")
-                LOG.info("[+] %-8s %s (workers: %s)", "pi-sdk", result.detail, workers)
-            else:
-                missing.append(f"pi-sdk: {result.detail}")
-                LOG.error("[-] %-8s %s (workers: %s)", "pi-sdk", result.detail, workers)
-        if not binaries and not sdk_workers:
+            sdk_groups: dict[str, list[WorkerConfig]] = {}
+            for worker in sdk_workers:
+                context_key = json.dumps(
+                    sorted(worker.env.items()),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                sdk_groups.setdefault(context_key, []).append(worker)
+            for group in sdk_groups.values():
+                result = run_single_startup_healthcheck(self.config, None, group[0])
+                worker_names = sorted(worker.name for worker in group)
+                workers = ", ".join(worker_names)
+                if result.ok:
+                    self._local_ready_sdk = True
+                    self._local_ready_worker_signatures.update(
+                        self._local_probe_signature(worker) for worker in group
+                    )
+                    available.append("pi-sdk")
+                    LOG.info("[+] %-8s %s (workers: %s)", "pi-sdk", result.detail, workers)
+                else:
+                    unready_workers.update(worker_names)
+                    unavailable.append(f"pi-sdk/{workers}: {result.detail}")
+                    LOG.error("[-] %-8s %s (workers: %s)", "pi-sdk", result.detail, workers)
+        if not cli_workers and not sdk_workers:
+            self.local_startup_unready_workers = set()
             return
-        LOG.info("[*] 本地执行: 检查 %d 个 CLI/SDK 后端", len(binaries) + bool(sdk_workers))
-        for binary in sorted(binaries):
-            workers = ", ".join(sorted(binaries[binary]))
-            path, runnable = self._probe_local_cli(binary)
+        LOG.info("[*] 本地执行: 检查 %d 个 CLI/SDK 后端", len(cli_workers) + bool(sdk_workers))
+        local_backend = getattr(self, "container_manager", None)
+        private_root = getattr(local_backend, "private_root", None)
+        probe_parent = private_root / "startup-probes" if private_root is not None else None
+        if probe_parent is not None:
+            probe_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for worker, prefix in sorted(cli_workers, key=lambda item: item[0].name):
+            binary = prefix[0]
+            probe_target: str | tuple[str, ...] = prefix[0] if len(prefix) == 1 else prefix
+            driver = get_driver(worker.type, "local")
+            process_state = None
+            resolved_command: tuple[str, ...] | None = None
+            runnable = False
+            cleanup_safe = True
+            try:
+                if self._startup_probe_requires_attempt_state():
+                    process_state = driver.prepare_process_state(worker)
+                probe_env = dict(worker.env)
+                if process_state is not None:
+                    probe_env.update(process_state.env)
+                effective_env = LocalBackend.worker_environment(probe_env)
+                with tempfile.TemporaryDirectory(dir=probe_parent) as probe_cwd:
+                    resolved_command, runnable, cleanup_safe = self._probe_local_cli(
+                        probe_target,
+                        cwd=probe_cwd,
+                        env=effective_env,
+                    )
+            except Exception:
+                cleanup_safe = False
+                LOG.exception(
+                    "本地 CLI 启动探测准备失败 worker=%s binary=%s",
+                    worker.name,
+                    binary,
+                )
+            finally:
+                if process_state is not None and cleanup_safe:
+                    try:
+                        process_state.cleanup()
+                    except Exception:
+                        LOG.warning(
+                            "本地 CLI 启动探测清理失败 worker=%s", worker.name,
+                        )
+                elif process_state is not None:
+                    LOG.error(
+                        "本地 CLI 探测未证明进程树退出；保留临时凭据 worker=%s",
+                        worker.name,
+                    )
+            path = resolved_command[0] if resolved_command is not None else None
             if path is None:
-                missing.append(f"{binary}: not found")
-                LOG.error("[-] %-8s 未找到 (workers: %s)", binary, workers)
-            elif runnable:
+                unready_workers.add(worker.name)
+                unavailable.append(f"{worker.name}/{binary}: not found or unsupported prefix")
+                LOG.error("[-] %-8s 未找到或 prefix 不受支持 (worker: %s)", binary, worker.name)
+            elif runnable and cleanup_safe:
+                bind_resolution = getattr(driver, "bind_local_probe_resolution", None)
+                if callable(bind_resolution):
+                    bind_resolution(worker, prefix, resolved_command)
+                self._local_ready_probe_prefixes.add(prefix)
+                self._local_ready_worker_signatures.add(
+                    self._local_probe_signature(worker),
+                )
                 available.append(binary)
-                LOG.info("[+] %-8s %s (workers: %s)", binary, path, workers)
+                LOG.info("[+] %-8s %s (worker: %s)", binary, path, worker.name)
             else:
-                available.append(binary)
-                LOG.warning("[!] %-8s %s 已找到但 `%s --help` 失败 (workers: %s)", binary, path, binary, workers)
+                unready_workers.add(worker.name)
+                failure = (
+                    "process-tree cleanup unconfirmed"
+                    if not cleanup_safe
+                    else "--help failed"
+                )
+                unavailable.append(f"{worker.name}/{binary}: {failure}")
+                LOG.error(
+                    "[-] %-8s %s 已找到但启动探测失败: %s (worker: %s)",
+                    binary, path, failure, worker.name,
+                )
+        self.local_startup_unready_workers = unready_workers
         if not available:
             raise RuntimeError(
                 "local execution: none of the configured worker CLIs/SDK backends are available ("
-                + ", ".join(sorted(missing))
+                + ", ".join(sorted(unavailable))
                 + "). Install them and make sure each runs directly from your shell, then retry."
             )
-        if missing:
-            LOG.warning("[!] 缺失 CLI，对应工人无法运行: %s", ", ".join(sorted(missing)))
+        if unavailable:
+            LOG.warning("[!] 不可用 CLI，对应工人已禁用: %s", ", ".join(sorted(unavailable)))
         LOG.warning(
             "[!] 本地模式直接运行主机 CLI: 确保 %s 可非交互运行，且已通过 CLI 配置或 worker env 配好模型凭据",
             ", ".join(sorted(available)),
         )
 
     @staticmethod
-    def _probe_local_cli(binary: str) -> tuple[str | None, bool]:
-        path = shutil.which(binary)
+    def _probe_local_cli(
+        prefix: str | tuple[str, ...],
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> tuple[tuple[str, ...] | None, bool, bool]:
+        command = (prefix,) if isinstance(prefix, str) else prefix
+        search_path = env.get("PATH") if env is not None else None
+        if search_path is not None and any(
+            not entry or not Path(entry).is_absolute()
+            for entry in search_path.split(os.pathsep)
+        ):
+            return None, False, True
+        executable = command[0]
+        if os.path.dirname(executable) and not Path(executable).is_absolute():
+            return None, False, True
+        # Multi-part prefixes are supported only as an interpreter plus one
+        # host-absolute entry-point file. Module names, -m/-e forms, and
+        # relative arguments can change meaning when the later worker cwd is a
+        # checkout.
+        if len(command) > 2 or (
+            len(command) == 2 and not Path(command[1]).is_absolute()
+        ):
+            return None, False, True
+        resolved_arguments = tuple(
+            os.path.realpath(argument) for argument in command[1:]
+        )
+        if resolved_arguments and not os.path.isfile(resolved_arguments[0]):
+            return None, False, True
+        path = shutil.which(executable, path=search_path)
         if path is None:
-            return None, False
+            return None, False, True
+        resolved_command = (os.path.realpath(path), *resolved_arguments)
+        process = LocalProcess(
+            [*resolved_command, "--help"],
+            cwd=cwd or os.getcwd(),
+            env=env or LocalBackend.worker_environment({}),
+            timeout_seconds=15,
+        )
         try:
-            result = subprocess.run(
-                [binary, "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return path, False
-        return path, result.returncode == 0
+            process.start()
+            result = process.communicate(timeout=30)
+        except Exception:
+            process.kill()
+            return resolved_command, False, process.transient_state_cleanup_safe()
+        return (
+            resolved_command,
+            result.returncode == 0 and not result.timed_out and not result.cancelled,
+            process.transient_state_cleanup_safe(),
+        )
 
     # ── Dispatch main loop ─────────────────────────────────────────────
 
     def _dispatch_available(self, summaries: list[ProjectSummary]) -> None:
+        config_lock = getattr(self, "_config_lock", None)
+        with config_lock if config_lock is not None else nullcontext():
+            self._dispatch_available_with_stable_config(summaries)
+
+    def _dispatch_available_with_stable_config(
+        self, summaries: list[ProjectSummary],
+    ) -> None:
         self._scheduling_views = {}
+        self._scheduling_step_generations: dict[str, dict[str, int]] = {}
         self._update_reconciliation_attention(summaries)
         if len(self.futures) >= self.config.runtime.max_workers:
             self._log_changed("dispatch/global", logging.INFO,
@@ -457,20 +698,68 @@ class DispatcherLoop:
             return False
         store = self.decision_recovery
         record = store.for_project(summary)
+        if record is None or self._project_has_running_decide(summary.id):
+            return False
+        stored_cleanup_observation = record.get("cleanup_observation")
+        derived_cleanup = cleanup_payload(
+            stored_cleanup_observation
+            if isinstance(stored_cleanup_observation, dict)
+            else None
+        )
+        cleanup_checkpoint_changed = False
         if (
-            record is None
-            or record.get("status") not in {
-                "commit_pending", "release_pending", "authority_pending",
-            }
-            or not store.eligible(record)
-            or self._project_has_running_decide(summary.id)
+            derived_cleanup is not None
+            and record.get("cleanup_payload") != derived_cleanup
         ):
+            record["cleanup_payload"] = derived_cleanup
+            cleanup_checkpoint_changed = True
+        if record.get("cleanup_payload") is not None and not record.get(
+            "cleanup_event_key"
+        ):
+            record["cleanup_event_key"] = str(uuid.uuid4())
+            cleanup_checkpoint_changed = True
+        if cleanup_checkpoint_changed:
+            store.save(record)
+        if (
+            record.get("status") == "running"
+            and record.get("cleanup_payload") is not None
+            and summary.status != "active"
+        ):
+            # Stop prevents normal Decision worker recovery. Convert the journal
+            # to receipt-only authority recovery under the scheduler lock, then
+            # perform the potentially slow exact-state read in the executor.
+            if not store.eligible(record):
+                return False
+            record.update(
+                status="authority_pending",
+                authority_mode="state_recheck",
+                authority_context="running",
+                authority_attempts=record.get("authority_attempts", 0),
+                reason="stopped_authority_recheck",
+                retry_after=0,
+            )
+            store.save(record)
+        domain_status = record.get("status") in {
+            "commit_pending", "release_pending", "authority_pending",
+        }
+        domain_pending = domain_status and store.eligible(record)
+        cleanup_due = (
+            record.get("status") not in {"claim_pending", "snapshot_pending", "running"}
+            and record.get("cleanup_payload") is not None
+            and record.get("cleanup_confirmed") is not True
+            and record.get("cleanup_delivery_blocked") is not True
+            and record.get("cleanup_retry_after", 0) <= time.time()
+        )
+        if domain_status and not domain_pending:
+            return False
+        if not domain_pending and not cleanup_due:
             return False
         configured_worker = next(
             (worker for worker in self.config.workers if worker.name == record.get("worker")),
             None,
         )
-        if record["status"] != "authority_pending" and (
+        cleanup_only = cleanup_due and not domain_pending
+        if not cleanup_only and record["status"] != "authority_pending" and (
             configured_worker is None
             or worker_identity(configured_worker) != record.get("worker_identity")
         ):
@@ -546,6 +835,11 @@ class DispatcherLoop:
                 self._clear_log_state(f"project:{summary.id}:scheduling_metadata_unavailable")
                 self._clear_log_state(f"project:{summary.id}:scheduling_metadata_invalid")
                 self._update_project_reconciliation_attention(summary, scheduling)
+                generation_views = getattr(
+                    self, "_scheduling_step_generations", None,
+                )
+                if generation_views is not None:
+                    generation_views[summary.id] = scheduling.step_generations
                 view = (scheduling.project, scheduling, True)
         if views is not None and (view is None or not view[2]):
             views[summary.id] = view
@@ -591,6 +885,61 @@ class DispatcherLoop:
             # Diagnostics must not stop or back off authority scheduling.
             LOG.exception("execution trace 진단 sweep 실패")
 
+    def _prepare_stopped_cleanup_recovery(
+        self,
+        project: ProjectDetail,
+        record: dict,
+    ) -> dict:
+        if project.project.status != "stopped":
+            return record
+        if (
+            record.get("cleanup_delivery_blocked") is True
+            or record.get("runtime_delivery_blocked") is True
+        ):
+            return record
+        confirmed_cleanup = cleanup_payload(record.get("cleanup_observation"))
+        if confirmed_cleanup is None or record.get("cleanup_confirmed") is True:
+            return record
+        updates: dict[str, object] = {
+            "cleanup_payload": confirmed_cleanup,
+            "cleanup_event_key": record.get("cleanup_event_key") or uuid.uuid4().hex,
+        }
+        if record.get("status") in {"runtime_event_pending", "cleanup_event_pending"}:
+            # Preserve transport backoff for an already-pending receipt.
+            record.update(updates)
+            self.step_recovery.save(record)
+            return record
+        updates["retry_after"] = 0
+        if record.get("runtime_terminal_recorded") is True:
+            updates.update(
+                status="cleanup_event_pending",
+                cleanup_event={
+                    "runtime_seq": record["runtime_seq"] + 1,
+                    "type": "cleanup_confirmed",
+                    "payload": confirmed_cleanup,
+                },
+                cleanup_post_event_status="needs_attention",
+            )
+        else:
+            updates.update(
+                status="runtime_event_pending",
+                runtime_event={
+                    "runtime_seq": record["runtime_seq"] + 1,
+                    "type": "runtime_terminal",
+                    "payload": {
+                        "outcome": "lost",
+                        "exit_code": None,
+                        "reason": "runtime_observation_recovered_after_project_stop",
+                    },
+                },
+                post_event_status="needs_attention",
+                runtime_event_outcome="failed",
+                last_outcome="failed",
+            )
+        record.update(updates)
+        self.step_recovery.save(record)
+        return record
+
     def _try_dispatch_runtime_event(self, summary: ProjectSummary) -> bool:
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
             return False
@@ -607,7 +956,11 @@ class DispatcherLoop:
             record = store.for_step(project, step)
             if record is None:
                 continue
-            if record.get("status") == "runtime_event_pending" and store.eligible(record):
+            record = self._prepare_stopped_cleanup_recovery(project, record)
+            if (
+                record.get("status") in {"runtime_event_pending", "cleanup_event_pending"}
+                and store.eligible(record)
+            ):
                 pending_steps.append((step, False))
                 continue
             if not store.sdk_finish_marker_due(record):
@@ -682,13 +1035,20 @@ class DispatcherLoop:
         # Existing Execute authority continues before any fresh Decision or
         # Server display barrier; these paths do not create a new claim.
         if store is not None:
-            recovery_steps = [
-                step for step in project.steps
-                if step.id not in running_step_ids
-                and (step_record := store.for_step(project, step)) is not None
-                and step_record.get("status") in {"summary_pending", "commit_pending"}
-                and store.eligible(step_record)
-            ]
+            recovery_steps = []
+            for step in project.steps:
+                if step.id in running_step_ids:
+                    continue
+                step_record = store.for_step(project, step)
+                if step_record is None or step_record.get("status") not in {
+                    "summary_pending", "commit_pending",
+                }:
+                    continue
+                step_record = self._normalize_execute_recovery_epoch(
+                    project, step, step_record,
+                )
+                if step_record is not None and store.eligible(step_record):
+                    recovery_steps.append(step)
             if recovery_steps:
                 recovery_steps.sort(key=lambda s: (-s.priority, s.created_at))
                 export_yaml = self.client.export_project(summary.id)
@@ -697,6 +1057,7 @@ class DispatcherLoop:
         pending_decision = decision_record and decision_record.get("status") in {
             "claim_pending", "snapshot_pending", "running",
             "commit_pending", "release_pending", "authority_pending",
+            "cleanup_event_pending",
         }
         if pending_decision:
             if self._project_has_running_decide(project.project.id):
@@ -705,6 +1066,7 @@ class DispatcherLoop:
                 return False
             if decision_record.get("status") in {
                 "commit_pending", "release_pending", "authority_pending",
+                "cleanup_event_pending",
             }:
                 return False  # The scheduler-wide receipt pass owns these states.
             if decision_store.eligible(decision_record):
@@ -720,6 +1082,14 @@ class DispatcherLoop:
                 summary.id, decision_record.get("reason"),
             )
             return False
+        if (
+            decision_record
+            and decision_record.get("cleanup_payload") is not None
+            and decision_record.get("cleanup_confirmed") is not True
+        ):
+            # The scheduler-wide receipt pass owns terminal publishable proof.
+            # A running journal instead re-enters Decision authority recovery above.
+            return False
 
         if not metadata_available:
             return False
@@ -734,7 +1104,9 @@ class DispatcherLoop:
                 return False
             if project.project.decide is not None:
                 return False
-            return self._dispatch_decision(project, summary, decide_trigger)
+            return self._dispatch_decision(
+                project, summary, decide_trigger, record=decision_record,
+            )
 
         # A claim_pending journal precedes the request and therefore proves no
         # Execute identity. Replay it only after both Decision barriers clear.
@@ -803,6 +1175,19 @@ class DispatcherLoop:
         record: dict | None = None,
     ) -> bool:
         store = self.decision_recovery
+        if (
+            record
+            and record.get("status") != "running"
+            and record.get("cleanup_payload") is not None
+            and record.get("cleanup_confirmed") is not True
+        ):
+            return False
+        if record is not None and record.get("status") == "done":
+            # Preserve the previous Decision journal, including cleanup evidence
+            # unsupported by this backend, before starting a fresh generation.
+            if not store.archive(project.project.id):
+                return False
+            record = None
         preferred = record.get("worker") if record else None
         selection = self._select_worker(
             project.project.id, "decide", preferred_worker=preferred,
@@ -810,12 +1195,17 @@ class DispatcherLoop:
         worker = selection.worker
         if worker is None:
             return False
+        try:
+            resolved_local_command = self._frozen_local_pi_command(worker)
+        except RuntimeError as exc:
+            LOG.error("拒绝未探测的本地 Pi Decision worker=%s error=%s", worker.name, exc)
+            return False
         current_worker_identity = worker_identity(worker)
         if record and record.get("worker_identity") != current_worker_identity:
             record.update(status="needs_attention", reason="worker_identity_changed")
             store.save(record)
             return False
-        if record is None or record.get("status") == "done":
+        if record is None:
             record = store.new_record(
                 project.project, worker, trigger, current_worker_identity,
             )
@@ -1117,6 +1507,7 @@ class DispatcherLoop:
                 record["commit_key"],
                 cancellation := TaskCancellation(),
                 store,
+                resolved_local_command,
             )
         except Exception:
             LOG.exception("提交决策任务失败 项目=%s", project.project.id)
@@ -1176,12 +1567,21 @@ class DispatcherLoop:
     def _dispatch_execute(self, project: ProjectDetail, export_yaml: str, step: Step) -> bool:
         store = getattr(self, "step_recovery", None)
         record = store.for_step(project, step) if store else None
-        if store and not self._step_ready(project.project.id, step.id, project=project, step=step):
-            return False
+        if store:
+            record = self._normalize_execute_recovery_epoch(project, step, record)
+            if not self._step_ready(
+                project.project.id, step.id, project=project, step=step,
+            ):
+                return False
         preferred = record.get("worker") if record else None
         selection = self._select_worker(project.project.id, "execute", preferred_worker=preferred)
         worker = selection.worker
         if worker is None:
+            return False
+        try:
+            resolved_local_command = self._frozen_local_pi_command(worker)
+        except RuntimeError as exc:
+            LOG.error("拒绝未探测的本地 Pi Execute worker=%s error=%s", worker.name, exc)
             return False
         current_worker_identity = worker_identity(worker)
         if record and record.get("worker_identity") != current_worker_identity:
@@ -1210,6 +1610,7 @@ class DispatcherLoop:
                     record["commit_key"], cancellation := TaskCancellation(),
                     recovery_store=store,
                     tool_recovery_path=self._tool_recovery_path(identity, worker),
+                    resolved_local_command=resolved_local_command,
                 )
             except Exception:
                 LOG.exception("提交执行恢复任务失败 项目=%s 步骤=%s", project.project.id, step.id)
@@ -1243,6 +1644,7 @@ class DispatcherLoop:
                 "worker": worker.name,
                 "worker_identity": current_worker_identity,
                 "submission_key": uuid.uuid4().hex,
+                "claim_project_epoch": project.project.project_epoch,
                 "release_key": uuid.uuid4().hex,
                 "commit_key": (record or {}).get("commit_key", uuid.uuid4().hex),
                 "runtime_seq": (record or {}).get("runtime_seq", 0),
@@ -1251,6 +1653,10 @@ class DispatcherLoop:
                 ),
                 "runtime_terminal_key": (record or {}).get(
                     "runtime_terminal_key", uuid.uuid4().hex
+                ),
+                "cleanup_confirmed": (record or {}).get("cleanup_confirmed", False),
+                "cleanup_event_key": (record or {}).get(
+                    "cleanup_event_key", uuid.uuid4().hex
                 ),
                 "claim_attempts": 0,
                 "session": (record or {}).get("session"),
@@ -1365,6 +1771,7 @@ class DispatcherLoop:
                 project, export_yaml, step, worker, identity, release_key,
                 record["commit_key"], cancellation := TaskCancellation(),
                 tool_recovery_path=self._tool_recovery_path(identity, worker),
+                resolved_local_command=resolved_local_command,
                 **({"recovery_store": store} if store else {}),
             )
         except Exception:
@@ -1395,12 +1802,112 @@ class DispatcherLoop:
         LOG.info("派发执行 项目=%s 步骤=%s 工人=%s", project.project.id, step.id, worker.name)
         return True
 
+    def _step_generation_for_recovery(
+        self, project_id: str, step: Step,
+    ) -> int | None:
+        generation_views = getattr(self, "_scheduling_step_generations", None)
+        if isinstance(generation_views, dict):
+            generation = generation_views.get(project_id, {}).get(step.id)
+            if type(generation) is int:
+                return generation
+        # Unit-level callers may provide the authority as a non-serialized
+        # model-copy field; production uses the bounded scheduling header.
+        generation = getattr(step, "generation", None)
+        return generation if type(generation) is int else None
+
+    def _normalize_execute_recovery_epoch(
+        self,
+        project: ProjectDetail,
+        step: Step,
+        record: dict | None,
+    ) -> dict | None:
+        if record is None:
+            return None
+        store = self.step_recovery
+        current_epoch = project.project.project_epoch
+        pre_claim = record.get("execution_id") is None
+        observed_epoch = (
+            record.get("claim_project_epoch")
+            if pre_claim
+            else record.get("project_epoch")
+        )
+        if observed_epoch is None and pre_claim and record.get("status") == "claim_pending":
+            # Pre-upgrade claims never launched a process without a server identity.
+            # Bind them to the epoch in which they are first retried after upgrade.
+            record["claim_project_epoch"] = current_epoch
+            store.save(record)
+            return record
+        if type(observed_epoch) is int and observed_epoch == current_epoch:
+            return record
+
+        step_generation = self._step_generation_for_recovery(
+            project.project.id, step,
+        )
+        if (
+            not pre_claim
+            and type(record.get("generation")) is int
+            and type(observed_epoch) is int
+            and current_epoch >= observed_epoch + 2
+            and step_generation is None
+        ):
+            blocked = dict(record)
+            blocked.update(
+                status="needs_attention",
+                reason="scheduling_generation_unavailable",
+                retry_after=0,
+            )
+            return blocked
+
+        fresh_retry_allowed = (
+            type(observed_epoch) is int
+            and observed_epoch >= 0
+            and current_epoch >= observed_epoch + 2
+            and project.project.status == "active"
+            and step.worker is None
+            and step.to is None
+            and step.concluded_at is None
+            and not step.abandoned
+            and (
+                pre_claim
+                or type(record.get("generation")) is int
+                and step_generation is not None
+                and step_generation >= record["generation"] + 2
+            )
+            and record.get("status") in {
+                "claim_pending", "running", "summary_pending", "runtime_event_pending",
+                "cleanup_event_pending", "needs_attention", "done",
+            }
+            and record.get("sdk_domain_finished") is not True
+        )
+        if fresh_retry_allowed:
+            # Explicit retry-safe approval advanced the Step generation.  Keep
+            # any frozen payload only in the archived checkpoint as evidence;
+            # it must never be replayed under this fresh authority.
+            store.archive(project.project.id, step.id)
+            LOG.info(
+                "安全恢复后重新领取步骤 项目=%s 步骤=%s 旧epoch=%s 新epoch=%s",
+                project.project.id, step.id, observed_epoch, current_epoch,
+            )
+            return None
+
+        record.update(status="needs_attention", reason="stale_project_epoch", retry_after=0)
+        store.save(record)
+        LOG.error(
+            "步骤恢复epoch过期，禁止继续旧进程 项目=%s 步骤=%s 记录epoch=%s 当前epoch=%s",
+            project.project.id, step.id, observed_epoch, current_epoch,
+        )
+        return record
+
     def _step_ready(self, project_id: str, step_id: str, *, project=None, step=None) -> bool:
         store = getattr(self, "step_recovery", None)
         if store is None:
             return True
         record = store.for_step(project, step) if project is not None else store.load(project_id, step_id)
-        if record and record.get("status") == "runtime_event_pending":
+        if project is not None and step is not None:
+            record = self._normalize_execute_recovery_epoch(project, step, record)
+        if record and record.get("status") in {
+            "runtime_event_pending", "cleanup_event_pending",
+        }:
             return False
         ready = store.eligible(record)
         if record and not ready and record.get("status") in {"needs_attention", "running"}:
@@ -1433,13 +1940,28 @@ class DispatcherLoop:
         blocked_failed: list[str] = []
         blocked_task_type: list[str] = []
         running_counts = self._worker_counts()
-        for worker in self.config.workers:
+        config_lock = getattr(self, "_config_lock", None)
+        if config_lock is None:
+            configured_workers = tuple(self.config.workers)
+            startup_unready = set(
+                getattr(self, "local_startup_unready_workers", set()),
+            )
+        else:
+            with config_lock:
+                configured_workers = tuple(self.config.workers)
+                startup_unready = set(
+                    getattr(self, "local_startup_unready_workers", set()),
+                )
+        for worker in configured_workers:
             if not worker.enabled:
                 continue
             if preferred_worker is not None and worker.name != preferred_worker:
                 continue
             if task_type not in worker.task_types:
                 blocked_task_type.append(worker.name)
+                continue
+            if worker.name in startup_unready:
+                blocked_unhealthy.append(f"{worker.name}(startup)")
                 continue
             running = running_counts.get(worker.name, 0)
             if running >= worker.max_running:

@@ -5,7 +5,7 @@ import json
 import os
 import re
 from importlib import resources
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 import yaml
@@ -19,6 +19,8 @@ WorkerHealthcheckMode = Literal["startup_and_task", "startup_only", "disabled"]
 ExecutionMode = Literal["container", "local"]
 LocalCompletedAction = Literal["keep", "remove"]
 PiExecuteBackend = Literal["cli", "sdk"]
+
+_HOST_OS_NAME = os.name
 
 WORKER_ENV_KEYS: dict[WorkerType, tuple[str, ...]] = {
     "claudecode": (
@@ -181,7 +183,7 @@ class RuntimeConfig(BaseModel):
 
 
 class WorkerConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     name: str
     type: WorkerType
@@ -223,6 +225,7 @@ class WorkerConfig(BaseModel):
                 missing = [
                     key for key in ("PI_PROVIDER", "PI_MODEL", "PI_API_KEY")
                     if not self.env.get(key, "").strip()
+                    or _UNRESOLVED_PLACEHOLDER_RE.search(self.env[key]) is not None
                 ]
                 if missing:
                     raise ValueError(
@@ -257,7 +260,7 @@ class WorkerConfig(BaseModel):
 
 
 class DispatchConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     server: str
     runtime: RuntimeConfig
@@ -317,6 +320,9 @@ class DispatchConfig(BaseModel):
             worker for worker in self.workers
             if worker.type == "pi" and worker.pi_execute_backend == "sdk"
         ]
+        for worker in self.workers:
+            if worker.type == "pi" and worker.pi_execute_backend == "cli":
+                _validate_pi_cli_routing(worker.name, worker.env)
         if sdk_workers and self.runtime.execution != "local":
             raise ValueError(
                 f"worker {sdk_workers[0].name} Pi SDK Execute requires runtime.execution=local"
@@ -354,6 +360,25 @@ class DispatchConfig(BaseModel):
 
 
 _ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+_UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\$\{[^{}]*\}")
+
+
+def _validate_pi_cli_routing(worker_name: str, env: dict[str, str]) -> None:
+    values = {
+        key: env.get(key, "").strip()
+        for key in WORKER_ENV_KEYS["pi"]
+    }
+    if not any(values.values()):
+        return
+    invalid = [
+        key
+        for key, value in values.items()
+        if not value or _UNRESOLVED_PLACEHOLDER_RE.search(value) is not None
+    ]
+    if invalid:
+        raise ValueError(
+            f"worker {worker_name} incomplete Pi CLI BYOK env names: {', '.join(invalid)}"
+        )
 
 
 def _expand_env_placeholders(value: Any) -> Any:
@@ -382,7 +407,7 @@ def parse_pi_cli_command_json(value: str) -> tuple[str, ...]:
         raise ValueError("PI_CLI_COMMAND_JSON must be valid JSON") from exc
     if (
         type(parsed) is not list
-        or not 1 <= len(parsed) <= 16
+        or not 1 <= len(parsed) <= 2
         or (type(parsed[0]) is str and not parsed[0].strip())
         or any(
             type(item) is not str or not item or "\x00" in item or len(item) > 4096
@@ -390,8 +415,19 @@ def parse_pi_cli_command_json(value: str) -> tuple[str, ...]:
         )
     ):
         raise ValueError(
-            "PI_CLI_COMMAND_JSON must be an array of 1..16 non-empty strings"
+            "PI_CLI_COMMAND_JSON must be an array of 1..2 non-empty strings"
         )
+    if len(parsed) == 2:
+        entry_point = parsed[1]
+        is_host_absolute = (
+            PureWindowsPath(entry_point).is_absolute()
+            if _HOST_OS_NAME == "nt"
+            else PurePosixPath(entry_point).is_absolute()
+        )
+        if not is_host_absolute:
+            raise ValueError(
+                "PI_CLI_COMMAND_JSON second item must be a host-absolute entry-point path"
+            )
     return tuple(parsed)
 
 

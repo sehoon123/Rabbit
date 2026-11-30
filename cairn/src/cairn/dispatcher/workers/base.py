@@ -39,6 +39,11 @@ class WorkerDriver(abc.ABC):
         """
         return None
 
+    def local_probe_prefix(self, worker: WorkerConfig) -> tuple[str, ...] | None:
+        """Return the exact command prefix whose ``--help`` path must work."""
+        binary = self.local_binary(worker)
+        return (binary,) if binary else None
+
     def prepare_process_state(self, worker: WorkerConfig) -> WorkerProcessState:
         """Return environment and an attempt-owned transient-state cleanup."""
         return WorkerProcessState(env={})
