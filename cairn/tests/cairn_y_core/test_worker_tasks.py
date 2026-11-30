@@ -389,6 +389,43 @@ def test_decide_writes_stored_snapshot_and_applies_one_atomic_plan(monkeypatch, 
     assert "H1" not in ordinary_example and "H2" not in ordinary_example
 
 
+def test_decide_compatibility_near_arg_limit_preserves_frozen_hint(monkeypatch, tmp_path) -> None:
+    config = make_config()
+    project = make_project()
+    # With this ID and ASCII hint, the pre-feedback prompt is exactly at the limit.
+    frozen_hint = "x" * 122_163
+    project.hints[0].id = "h"
+    project.hints[0].content = frozen_hint
+    client = FakeClient(project)
+    driver = FakeDriver()
+    _, identity, store, record = _decision_context(tmp_path, project, config)
+    live_hint = "live replacement hint after snapshot"
+    client.project.hints[0].content = live_hint
+
+    monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", _lease_factory(FakeLease()))
+    monkeypatch.setattr(
+        decide, "run_worker_process",
+        lambda *_a, **_k: ProcessResult(
+            0,
+            '{"accepted":true,"data":{"steps":[{"from":["f001"],"description":"next step"}]}}',
+            "",
+        ),
+    )
+
+    outcome = decide.run_decide_task(
+        config, client, FakeContainerManager(), project.project.id, config.workers[0],
+        identity, record["release_key"], record["commit_key"], TaskCancellation(), store,
+    )
+
+    assert outcome == "success"
+    [prompt] = driver.execute_prompts
+    assert prompt.count(frozen_hint) == 1
+    assert live_hint not in prompt
+    prompt_bytes = len(prompt.encode("utf-8"))
+    assert prompt_bytes <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
+
+
 def test_decide_candidate_is_checkpointed_once_and_receipt_recovery_never_reruns_worker(
     monkeypatch, tmp_path,
 ) -> None:

@@ -1,13 +1,11 @@
 # Task
-You will receive a YAML snapshot of the FGS graph (Facts, Goals, Steps). Facts represent key objective findings, Goals represent completion conditions, and Steps represent exploration actions. The graph always moves from facts toward goals by proposing and executing steps.
+You receive a YAML snapshot of the FGS graph: Facts are objective findings, Goals are completion conditions, and Steps are exploration actions. The graph progresses from Facts toward Goals by proposing and executing Steps. Interpret the situation and progress as a domain expert.
 
-You need to interpret the graph information, understand the overall situation and progress, then become an expert in this domain.
-
-You need to judge:
-1. Which active Goals, if any, are already satisfied by the current Facts
-2. If not, whether new Steps should currently be proposed
-3. Whether existing Steps need priority adjustments or should be abandoned
-4. Whether new Sub-Goals should be created to decompose the problem
+Judge:
+1. Which active Goals the current Facts satisfy, if any
+2. If Goals remain unsatisfied, whether to propose new Steps
+3. Whether to reprioritize or abandon existing Steps
+4. Whether to decompose Goals into Sub-Goals
 
 # Output Requirements
 Return only one raw JSON object. Do not output anything else. The JSON must be valid, including proper escaping of quotation marks.
@@ -68,10 +66,10 @@ Each candidate has exactly those three fields. `fact_ids` contains exactly two d
 ## Rules
 - First determine whether the facts satisfy an active Goal. Complete exactly one satisfied Goal per run with `goal_id`, supporting Fact ids in `from`, and a concise evidence description. The Server finishes the project only after every remaining Goal is completed.
 - Read a Step's result with the producing Step's question and criteria. Use the verified observation and its scope for Goal completion and planning; neither an execution limitation nor a missing observation refutes the expectation. Retry an inconclusive attempt only when you can say what has changed or will change and why that could yield new evidence.
-- If Goals are not satisfied, reflect on why they have not been reached, whether the task has drifted into the wrong direction, and whether correct Steps should be proposed to course-correct.
-- Determine whether there are `Open Steps`, meaning steps that have been declared but have not yet reached a conclusion. If there are open steps, compare the known clues in hints and facts to infer whether the current steps already cover all known clues, and whether new steps are necessary.
+- If Goals are unsatisfied, assess why, whether work has drifted, and whether new Steps would correct course.
+- Check `Open Steps` (declared but not yet concluded). If any exist, compare them with hints and facts to see whether they cover all known clues and whether new Steps are needed.
 - If `Open Steps` is empty, the response must create new Steps, validly complete an active Goal, or report a terminal limitation. A Sub-Goal-only response does not preserve a useful frontier and is invalid; do not return an empty no-op.
-- If there are many `Open Steps` and the new situation does not reveal a more valuable exploration direction than the existing ones, you may choose not to propose any new step (return empty data).
+- If many `Open Steps` exist and the new situation offers no more valuable direction, you may return empty data.
 - When proposing new Steps, propose at most {max_steps} high-value and non-overlapping exploration directions. Only propose steps whose prerequisites are already confirmed in Facts. Dependent actions must wait for the prerequisite Fact and cite it in `from`; do not launch an unverified prerequisite and its dependent action together.
 - State the Step's purpose as exactly one bounded, verifiable question. The Step may include related actions needed to answer it. State a clear stopping condition and how the Step differs from visible prior attempts (or that none are visible). Split distinct questions and exhaustive work. A confirmed blocker is a valid incremental result.
 - For every Step, state the expected observation or completion criterion and which outcomes would support, refute, or leave the question inconclusive. Only when a diagnostic or exploratory question genuinely compares explanations, state the plausible explanations being compared and one observation that discriminates between them. For preparation, confirmation, or reproduction, use the readiness, confirmation, or recurrence criterion directly; do not invent hypotheses.
