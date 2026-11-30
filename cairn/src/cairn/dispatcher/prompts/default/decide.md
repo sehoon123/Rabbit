@@ -25,7 +25,7 @@ If an active Goal has been satisfied, return:
 
 If Goals have not been satisfied but new Steps should be proposed:
 ```json
-{"accepted": true, "data": {"steps": [{"from": ["f001"], "description": "...", "goal_id": "g001", "priority": 1}]}}
+{"accepted": true, "data": {"steps": [{"from": ["f001"], "description": "질문: 하나의 경계 지어진 질문; 가능한 설명: H1 또는 H2; 식별 관찰: 둘을 구분하는 한 관찰; 지지/반박/미결정: 각 결과 기준; 중단 조건: 첫 판별 결과; 이전 시도와의 차이: 보이는 이전 시도 없음", "goal_id": "g001", "priority": 1}]}}
 ```
 
 If Goals have not been satisfied and existing useful open Steps already cover the work, return:
@@ -72,7 +72,8 @@ Each candidate has exactly those three fields. `fact_ids` contains exactly two d
 - If `Open Steps` is empty, the response must create new Steps, validly complete an active Goal, or report a terminal limitation. A Sub-Goal-only response does not preserve a useful frontier and is invalid; do not return an empty no-op.
 - If there are many `Open Steps` and the new situation does not reveal a more valuable exploration direction than the existing ones, you may choose not to propose any new step (return empty data).
 - When proposing new Steps, propose at most {max_steps} high-value and non-overlapping exploration directions. Only propose steps whose prerequisites are already confirmed in Facts. Dependent actions must wait for the prerequisite Fact and cite it in `from`; do not launch an unverified prerequisite and its dependent action together.
-- Each Step should answer one bounded, verifiable question with a clear stopping condition. Split multi-stage or exhaustive work into dependent Steps; do not combine an entire investigation into one Step. A confirmed blocker is a valid incremental result.
+- Each Step description must be concise human-readable experimental intent answering exactly one bounded, verifiable question. It must state plausible explanations, one observation that discriminates between them, explicit outcomes that would support, refute, or leave the question inconclusive, a clear stopping condition, and how the experiment differs from visible prior attempts (or that no prior attempt is visible). Split multi-stage or exhaustive work into dependent Steps; do not combine an entire investigation into one Step. A confirmed blocker is a valid incremental result.
+- Write those semantics in Korean-natural prose by default. Labels such as `질문`, `가능한 설명`, `식별 관찰`, `지지`, `반박`, `미결정`, `중단 조건`, and `이전 시도와의 차이` are illustrative only: they are not fixed headings and are never parsed or validated as a schema. Keep all experiment semantics inside the existing opaque `description`; do not add new Step fields.
 - A Step may originate from multiple facts.
 - Different steps should cover different exploration dimensions and avoid duplication or heavy overlap.
 - Use `step_updates` to adjust priority of existing steps (higher = more urgent) or abandon steps that are no longer relevant.

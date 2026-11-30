@@ -8,7 +8,12 @@ import uuid
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.contracts import parse_json_output, validate_execute_payload
 from cairn.dispatcher.output_parser import serialization_diagnostic
-from cairn.dispatcher.prompting import load_prompt, render_prompt, operator_context, serialize_graph
+from cairn.dispatcher.execute_context import (
+    COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES,
+    FullGraphReread,
+    compose_execute_prompt,
+)
+from cairn.dispatcher.prompting import load_prompt, render_prompt, serialize_graph
 from cairn.dispatcher.runtime.diagnostics import response_failure_reason
 from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -25,7 +30,11 @@ from cairn.dispatcher.runtime.execution_trace import (
 )
 from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.runtime.local_backend import LocalBackend
-from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError, run_pi_sdk_execute
+from cairn.dispatcher.sessions.pi_sdk import (
+    PI_SDK_PROMPT_MAX_UTF8_BYTES,
+    PiSdkBridgeError,
+    run_pi_sdk_execute,
+)
 from cairn.dispatcher.tools import (
     ExecutionToolContext,
     ToolDispatcher,
@@ -604,13 +613,25 @@ def _run_pi_sdk_task(
                 ),
             },
         )
-        prompt = operator_context(project) + render_prompt(
+        task_prompt = render_prompt(
             prompt_template,
             {
                 "graph_yaml": export_yaml.strip(),
                 "step_id": step.id,
                 "step_description": step.description,
             },
+        )
+        prompt = compose_execute_prompt(
+            project=project,
+            current_step=step,
+            task_prompt=task_prompt,
+            full_graph=FullGraphReread(
+                kind="inline",
+                reference="the inline full-graph snapshot section in this prompt",
+                graph_yaml=export_yaml.strip(),
+                managed_artifact_tool_available=True,
+            ),
+            max_prompt_utf8_bytes=PI_SDK_PROMPT_MAX_UTF8_BYTES,
         )
         dispatcher = ToolDispatcher(
             client,
@@ -801,7 +822,7 @@ def _run_execute_task_once(
         if recovery and recovery.get("session"):
             return _try_conclude_fallback(config, client, container_manager, container_name,
                 worker, identity, release_key, commit_key, driver, project.project.id, step,
-                export_yaml, recovery["session"],
+                export_yaml, project, recovery["session"],
                 lease, cancellation, config.tasks.execute.conclude_timeout,
                 task_started=task_started, checkpoint=checkpoint, recovery=recovery,
                 runtime_observation=runtime_observation,
@@ -834,7 +855,7 @@ def _run_execute_task_once(
             export_yaml.strip(),
             phase="execute",
         ) as graph_reference:
-            prompt = render_prompt(
+            task_prompt = render_prompt(
                 load_prompt(config.runtime.prompt_group, "execute.md"),
                 {
                     "graph_yaml": graph_reference,
@@ -844,24 +865,37 @@ def _run_execute_task_once(
             )
 
             if worker.type != "mock":
-                prompt = operator_context(project) + prompt
-                prompt += (f"\nExecution time budget: {phase_timeout} seconds before mandatory summary. "
-                           "Return the required JSON as soon as this bounded Step has a confirmed result. "
-                           "Use finite tool timeouts within the remaining budget. Do not start another "
-                           "investigation after this Step is answered; leave follow-up work to Decide.\n")
-            if config.runtime.execution == "local" and worker.type != "mock":
-                prompt += ('Local runtime: CAIRN_PYTHON contains the exact Python executable path. '
-                           'Invoke that path using the current host shell syntax; do not assume a '
-                           'python alias or a POSIX shell. Check optional executables before using '
-                           'them; do not assume convert/magick is installed. Pillow is the declared '
-                           'Python image-processing dependency.\n')
-            if config.runtime.execution == "local" and worker.type != "mock":
-                environment = LocalBackend.environment_summary()
-                modules = {**environment["modules"], **environment["optional_modules"]}
-                prompt += "Detected Python module availability: " + ", ".join(
-                    f"{name}={'available' if present else 'absent'}"
-                    for name, present in modules.items()
-                ) + ".\n"
+                task_prompt += (f"\nExecution time budget: {phase_timeout} seconds before mandatory summary. "
+                                "Return the required JSON as soon as this bounded Step has a confirmed result. "
+                                "Use finite tool timeouts within the remaining budget. Do not start another "
+                                "investigation after this Step is answered; leave follow-up work to Decide.\n")
+                if config.runtime.execution == "local":
+                    task_prompt += (
+                        'Local runtime: CAIRN_PYTHON contains the exact Python executable path. '
+                        'Invoke that path using the current host shell syntax; do not assume a '
+                        'python alias or a POSIX shell. Check optional executables before using '
+                        'them; do not assume convert/magick is installed. Pillow is the declared '
+                        'Python image-processing dependency.\n'
+                    )
+                    environment = LocalBackend.environment_summary()
+                    modules = {**environment["modules"], **environment["optional_modules"]}
+                    task_prompt += "Detected Python module availability: " + ", ".join(
+                        f"{name}={'available' if present else 'absent'}"
+                        for name, present in modules.items()
+                    ) + ".\n"
+                prompt = compose_execute_prompt(
+                    project=project,
+                    current_step=step,
+                    task_prompt=task_prompt,
+                    full_graph=FullGraphReread(
+                        kind="staged",
+                        reference=graph_reference,
+                        graph_yaml=export_yaml.strip(),
+                    ),
+                    max_prompt_utf8_bytes=COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES,
+                )
+            else:
+                prompt = task_prompt
             session = driver.prepare_session()
             with stage_worker_prompt(container_manager, worker, prompt) as process_prompt:
                 execute = driver.build_execute(worker, process_prompt, session)
@@ -905,7 +939,7 @@ def _run_execute_task_once(
                 return _try_conclude_fallback(
                     config, client, container_manager, container_name, worker, identity,
                     release_key, commit_key, driver, project.project.id, step, export_yaml,
-                    session, lease, cancellation,
+                    project, session, lease, cancellation,
                     conclude_timeout, task_started=task_started, checkpoint=checkpoint, recovery=recovery,
                     interruption_reason=reason,
                     runtime_observation=runtime_observation,
@@ -933,7 +967,7 @@ def _run_execute_task_once(
             return _try_conclude_fallback(
                 config, client, container_manager, container_name, worker, identity,
                 release_key, commit_key, driver, project.project.id, step, export_yaml,
-                session, lease, cancellation,
+                project, session, lease, cancellation,
                 conclude_timeout, task_started=task_started, checkpoint=checkpoint, recovery=recovery,
                 interruption_reason="execution_timeout",
                 runtime_observation=runtime_observation,
@@ -954,10 +988,59 @@ def _run_execute_task_once(
         lease.stop()
 
 
+def _matching_conclude_advisory_project(
+    latest_project: ProjectDetail,
+    advisory_project: ProjectDetail,
+    step: Step,
+    expected_worker: str,
+) -> ProjectDetail:
+    """Use the already-held evidence projection only when it matches conclude authority."""
+    expected = latest_project.project
+    actual = advisory_project.project
+    if (
+        actual.id != expected.id
+        or actual.created_at != expected.created_at
+        or actual.project_epoch != expected.project_epoch
+        or actual.status != expected.status
+    ):
+        return latest_project
+    latest_matches = [item for item in latest_project.steps if item.id == step.id]
+    advisory_matches = [item for item in advisory_project.steps if item.id == step.id]
+    if len(latest_matches) != 1 or len(advisory_matches) != 1:
+        return latest_project
+
+    def relevant_state(item: Step):
+        return (
+            item.id,
+            item.created_at,
+            item.goal_id,
+            tuple(item.from_),
+            item.to,
+            item.concluded_at,
+            item.abandoned,
+        )
+
+    latest_step = latest_matches[0]
+    advisory_step = advisory_matches[0]
+    if not (
+        relevant_state(latest_step)
+        == relevant_state(advisory_step)
+        == relevant_state(step)
+    ):
+        return latest_project
+    if advisory_step.worker != step.worker:
+        return latest_project
+    if latest_step.worker != advisory_step.worker and not (
+        advisory_step.worker is None and latest_step.worker == expected_worker
+    ):
+        return latest_project
+    return advisory_project
+
+
 def _try_conclude_fallback(
     config, client, container_manager, container_name, worker,
     identity: ExecuteIdentity, release_key: str, commit_key: str, driver,
-    project_id, step, export_yaml, session, lease, cancellation, conclude_timeout,
+    project_id, step, export_yaml, advisory_project, session, lease, cancellation, conclude_timeout,
     *, task_started=None, checkpoint=None, recovery=None, interruption_reason=None,
     runtime_observation=None, trace_recorder=None,
 ) -> str:
@@ -996,13 +1079,20 @@ def _try_conclude_fallback(
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "cancelled"
     export_yaml = serialize_graph(latest_project)
+    context_project = (
+        _matching_conclude_advisory_project(
+            latest_project, advisory_project, step, worker.name,
+        )
+        if worker.type != "mock"
+        else latest_project
+    )
     with write_graph_snapshot_reference(
         container_manager,
         container_name,
         export_yaml.strip(),
         phase="execute_conclude",
     ) as graph_reference:
-        prompt = render_prompt(
+        task_prompt = render_prompt(
             load_prompt(config.runtime.prompt_group, "execute_conclude.md"),
             {
                 "graph_yaml": graph_reference,
@@ -1011,20 +1101,34 @@ def _try_conclude_fallback(
             },
         )
         if worker.type != "mock":
-            prompt = operator_context(latest_project) + prompt
-        prompt += (f"\nDispatcher interruption reason: {reason}. "
-                   "Only execution_timeout means the execution deadline was reached. output_limit "
-                   "means the provider response exhausted its output allowance; invalid_response "
-                   "means the final answer failed parsing or schema validation. operator_update "
-                   "means newer operator guidance interrupted the old task. Do not relabel these "
-                   "as timeouts or invent a network failure. If no new result was verified, state "
-                   "that explicitly and distinguish the execution limitation from domain facts.\n")
+            task_prompt += (f"\nDispatcher interruption reason: {reason}. "
+                            "Only execution_timeout means the execution deadline was reached. output_limit "
+                            "means the provider response exhausted its output allowance; invalid_response "
+                            "means the final answer failed parsing or schema validation. operator_update "
+                            "means newer operator guidance interrupted the old task. Do not relabel these "
+                            "as timeouts or invent a network failure. If no new result was verified, state "
+                            "that explicitly and distinguish the execution limitation from domain facts.\n")
+            prompt = compose_execute_prompt(
+                project=context_project,
+                operator_project=latest_project,
+                current_step=step,
+                task_prompt=task_prompt,
+                full_graph=FullGraphReread(
+                    kind="staged",
+                    reference=graph_reference,
+                    graph_yaml=export_yaml.strip(),
+                ),
+                max_prompt_utf8_bytes=COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES,
+            )
+        else:
+            prompt = task_prompt
         if checkpoint:
             checkpoint(status="summary_pending", session=session,
                        summary_attempts=recovery.get("summary_attempts", 0) + 1)
         LOG.info("starting conclude fallback project=%s step=%s reason=%s", project_id, step.id, reason)
         with stage_worker_prompt(container_manager, worker, prompt) as process_prompt:
             conclude_argv = driver.build_conclude(worker, process_prompt, session)
+            repair_budget_started = time.perf_counter()
             result = _run_observed_process(
                 container_manager, container_name, worker, conclude_argv,
                 phase="execute_conclude", timeout=conclude_timeout, lease=lease,
@@ -1070,7 +1174,7 @@ def _try_conclude_fallback(
             parse_error_type = type(exc).__name__
         if parse_error_type is None:
             break
-        remaining = int(conclude_timeout - (time.perf_counter() - conclude_started))
+        remaining = int(conclude_timeout - (time.perf_counter() - repair_budget_started))
         LOG.warning(
             "收尾解析失败 项目=%s 步骤=%s 错误类型=%s 修复次数=%s 剩余=%ss",
             project_id, step.id, parse_error_type, attempt, remaining,

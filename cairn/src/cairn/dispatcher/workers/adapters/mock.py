@@ -95,8 +95,44 @@ if outcome=="invalid_payload":
     raise SystemExit(0)
 
 # ── Decide phase ───────────────────────────────────────────────────────
+def _has_matching_visible_attempt(open_steps, source_ids):
+    expected=set(source_ids)
+    return any(
+        set(item.get("from") or item.get("from_") or []) == expected
+        for item in open_steps
+        if isinstance(item,dict)
+    )
+
+def _experiment_description(source_id, index, pair=None, matching_prior=False):
+    prior=(
+        "일치하는 보이는 open Step 존재; 입증된 차이 없음"
+        if matching_prior else "일치하는 보이는 이전 시도 없음"
+    )
+    if pair is None:
+        question=f"Fact {source_id}에서 한 번의 독립 mock 실행으로 재현 가능한 결과를 얻는가?"
+        explanations=(
+            "H1 — 출처가 재현 가능한 객관적 결과를 만든다; "
+            "H2 — 출처는 확인된 차단 요인만 만들거나 재현되지 않는다"
+        )
+        observation=f"Fact {source_id}를 사용한 첫 mock 실행의 objective_result 또는 confirmed_blocker"
+        support="objective_result가 반환되면 H1을 지지함"
+        refute="confirmed_blocker가 반환되면 H1을 반박하고 H2를 지지함"
+    else:
+        question=f"Fact {pair[0]}과 Fact {pair[1]}의 차이가 동일 조건에서 실제 모순으로 재현되는가?"
+        explanations="H1 — 조건 차이로 생긴 겉보기 상충이다; H2 — 동일 조건에서도 실제 모순이다"
+        observation=f"동일 조건에서 Fact {pair[0]}과 Fact {pair[1]}을 비교한 한 번의 재현 결과"
+        support="서로 양립 불가능한 두 결과가 함께 재현되면 H2를 지지함"
+        refute="결과가 수렴하거나 하나만 재현되면 H2를 반박하고 H1을 지지함"
+    return (
+        f"질문: {question}; 가능한 설명: {explanations}; 식별 관찰: {observation}; "
+        f"지지: {support}; 반박: {refute}; 미결정: 실행이 결과 없이 끝나면 어느 설명도 판별하지 못함; "
+        f"중단 조건: 첫 objective_result 또는 confirmed_blocker; 이전 시도와의 차이: {prior}; "
+        f"mock 시도 번호: {index}"
+    )
+
 if phase=="decide":
     fact_ids=prompt.get("fact_ids") or []
+    open_steps=prompt.get("open_steps") or []
     active_goal_ids=sorted(prompt.get("active_goal_ids") or [])
     max_s=prompt.get("max_steps",3)
     # Keep the mock replay deterministic and use the newest graph evidence.
@@ -110,7 +146,10 @@ if phase=="decide":
         steps=[]
         for idx in range(count):
             fi=[fact_ids[-1]] if fact_ids else []
-            steps.append({"from":fi,"description":f"mock step {idx+1} from {fi[0] if fi else 'none'}"})
+            source_id=fi[0] if fi else "none"
+            steps.append({"from":fi,"description":_experiment_description(
+                source_id,idx+1,matching_prior=_has_matching_visible_attempt(open_steps,fi)
+            )})
         print(json.dumps({"accepted":True,"data":{"steps":steps}}, ensure_ascii=False))
     elif outcome=="noop":
         print(json.dumps({"accepted":True,"data":{}}, ensure_ascii=False))
@@ -118,7 +157,9 @@ if phase=="decide":
         pair=sorted(fact_ids)[:2]
         candidate={"fact_ids":pair,"evidence_ref":{"kind":"fact","fact_id":pair[0]},"reason":"mock frozen facts may conflict"}
         data={"conflict_candidates":[candidate]}
-        data["steps"]=[{"from":[fact_ids[-1]],"description":f"mock step 1 from {fact_ids[-1]}"}]
+        data["steps"]=[{"from":pair,"description":_experiment_description(
+            pair[0],1,pair,matching_prior=_has_matching_visible_attempt(open_steps,pair)
+        )}]
         print(json.dumps({"accepted":True,"data":data}, ensure_ascii=False))
     elif outcome=="rejected":
         print(json.dumps({"accepted":False,"reason":"mock_rejected"}, ensure_ascii=False))

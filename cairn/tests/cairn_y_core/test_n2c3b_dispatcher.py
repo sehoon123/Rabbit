@@ -584,6 +584,15 @@ def test_decide_prompt_documents_bounded_untrusted_candidate_contract_without_ne
         "256 UTF-8 bytes",
         "512 UTF-8 bytes",
         "64 total operations",
+        "one bounded, verifiable question",
+        "plausible explanations",
+        "one observation that discriminates",
+        "support, refute, or leave the question inconclusive",
+        "clear stopping condition",
+        "differs from visible prior attempts",
+        "do not add new Step fields",
+        "not fixed headings",
+        "never parsed or validated as a schema",
     ):
         assert required in prompt
     assert PROMPT_REQUIRED_TOKENS_BY_GROUP["mock"]["decide.md"] == (
@@ -620,18 +629,26 @@ def test_opt_in_mock_conflict_candidate_is_deterministic_and_never_invents_ids()
         completed = subprocess.run(command.argv, check=True, capture_output=True, text=True)
         return json.loads(completed.stdout)
 
-    with_open = invoke([{"id": "s001"}])
+    matching_open = invoke([{"id": "s001", "from": ["other-fact", "a-fact"]}])
+    unrelated_open = invoke([{"id": "s002", "from": ["z-fact"]}])
     without_open = invoke([])
-    for result in (with_open, without_open):
+    for result in (matching_open, unrelated_open, without_open):
         [candidate] = result["data"]["conflict_candidates"]
         assert candidate["fact_ids"] == ["a-fact", "other-fact"]
         assert candidate["evidence_ref"] == {"kind": "fact", "fact_id": "a-fact"}
-    assert with_open["data"]["steps"] == [{
-        "from": ["other-fact"], "description": "mock step 1 from other-fact",
-    }]
-    assert without_open["data"]["steps"] == [{
-        "from": ["other-fact"], "description": "mock step 1 from other-fact",
-    }]
+        [created] = result["data"]["steps"]
+        assert created["from"] == ["a-fact", "other-fact"]
+        description = created["description"]
+        for concept in (
+            "질문:", "가능한 설명:", "식별 관찰:", "지지:", "반박:",
+            "미결정:", "중단 조건:", "이전 시도와의 차이:",
+        ):
+            assert concept in description
+        assert "a-fact" in description
+        assert "other-fact" in description
+    assert "일치하는 보이는 open Step 존재; 입증된 차이 없음" in matching_open["data"]["steps"][0]["description"]
+    assert "일치하는 보이는 이전 시도 없음" in unrelated_open["data"]["steps"][0]["description"]
+    assert "일치하는 보이는 이전 시도 없음" in without_open["data"]["steps"][0]["description"]
 
 
 @pytest.mark.parametrize(
@@ -826,9 +843,54 @@ def test_forced_mock_candidate_runs_when_context_removes_all_weighted_choices() 
 
     payload = json.loads(completed.stdout)
     assert payload["data"]["conflict_candidates"][0]["fact_ids"] == ["fact-a", "fact-b"]
-    assert payload["data"]["steps"] == [{
-        "from": ["fact-a"], "description": "mock step 1 from fact-a",
-    }]
+    [created] = payload["data"]["steps"]
+    assert created["from"] == ["fact-a", "fact-b"]
+    assert "fact-a" in created["description"]
+    assert "fact-b" in created["description"]
+    assert "이전 시도와의 차이:" in created["description"]
+
+
+def test_mock_ordinary_step_uses_opaque_experiment_quality_description() -> None:
+    worker = WorkerConfig.model_validate({
+        "name": "mock-rich-step",
+        "type": "mock",
+        "task_types": ["decide"],
+        "max_running": 1,
+        "priority": 0,
+        "env": {
+            "MOCK_DECIDE": json.dumps({
+                "delay": [0, 0],
+                "outcomes": {"steps": "1.0"},
+                "rules": [{"force": "steps", "fact_ids_gte": 1}],
+            }),
+        },
+    })
+    prompt = json.dumps({
+        "phase": "decide",
+        "fact_ids": ["raw-fact-id"],
+        "active_goal_ids": ["g001"],
+        "open_steps": [],
+        "max_steps": 1,
+    })
+    completed = subprocess.run(
+        MockDriver().build_decide(worker, prompt, None).argv,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    payload = json.loads(completed.stdout)
+    [created] = payload["data"]["steps"]
+    parsed = validate_decide_payload(payload, open_steps_empty=True, max_steps=1)
+    assert parsed.kind == "steps"
+    assert parsed.data["steps"][0]["description"] == created["description"]
+    assert created.keys() == {"from", "description"}
+    assert created["from"] == ["raw-fact-id"]
+    for concept in (
+        "질문:", "가능한 설명:", "식별 관찰:", "지지:", "반박:",
+        "미결정:", "중단 조건:", "이전 시도와의 차이:",
+    ):
+        assert concept in created["description"]
+    assert "raw-fact-id" in created["description"]
 
 
 def test_mock_completion_selects_a_real_active_goal_deterministically() -> None:

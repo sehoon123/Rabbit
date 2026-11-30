@@ -119,6 +119,10 @@ def send(value):
 send({{"v":1,"type":"hello","pi_package":"@earendil-works/pi-coding-agent","pi_version":"1.6.0","registry_sha256":"{digest}"}})
 start = json.loads(sys.stdin.readline())
 assert start["type"] == "start" and isinstance(start["budget_ms"], int)
+assert isinstance(start["prompt"], str) and len(start["prompt"].encode("utf-8")) <= 256 * 1024
+assert "bounded Rabbit Execute worker" in start["system_prompt"]
+assert "Assistant prose never completes the Step." in start["system_prompt"]
+assert "Execute working context" not in start["system_prompt"]
 assert "sdk-secret-value" not in json.dumps(start)
 assert "CAIRN_INTERNAL_TOKEN" not in os.environ and "DATABASE_URL" not in os.environ and "NODE_OPTIONS" not in os.environ
 sys.stderr.write("sdk-secret-value must be suppressed\\n"); sys.stderr.flush()
@@ -196,6 +200,59 @@ def test_execute_sdk_branch_preserves_finish_and_null_unknown_exit(
     }
 
 
+def test_execute_sdk_near_prompt_limit_preserves_task_and_execution_suffix(
+    monkeypatch, tmp_path,
+) -> None:
+    payload = make_config().model_dump()
+    payload["runtime"]["execution"] = "local"
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path)}
+    payload["workers"][0] = _worker().model_dump()
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
+    config = DispatchConfig.model_validate(payload)
+    description = "y" * 255_000
+    step = make_step().model_copy(update={"description": description})
+    project = make_project(steps=[step])
+    lease = FakeLease()
+    captured: dict[str, str] = {}
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", lambda *_a, **_k: lease)
+
+    def capture(**kwargs):
+        captured["prompt"] = kwargs["prompt"]
+        kwargs["on_domain_finish"]("f002")
+        return PiSdkRunResult(
+            agent_settled=True, aborted=False, domain_finished=True,
+            outcome_fact_id="f002", usage=None,
+            usage_unavailable_reason="provider_usage_not_emitted",
+            process=ProcessResult(0, "", ""), terminal_outcome="domain_finished",
+        )
+
+    monkeypatch.setattr(execute, "run_pi_sdk_execute", capture)
+    outcome = execute.run_execute_task(
+        config, FakeClient(project), LocalBackend(config.local), project, "facts: []",
+        step, config.workers[0], make_execute_identity(), "release-key", "conclude-key",
+        TaskCancellation(), tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+    )
+
+    assert outcome == "success"
+    prompt = captured["prompt"]
+    assert len(prompt.encode("utf-8")) <= pi_sdk.PI_SDK_PROMPT_MAX_UTF8_BYTES
+    assert prompt.count(description) == 1
+    assert "publish_observation" in prompt
+    assert "finish_step" in prompt
+
+
+def test_python_sdk_prompt_limit_matches_node_adapter_byte_limit() -> None:
+    adapter = (Path(__file__).parents[2] / "pi-sdk" / "adapter.mjs").read_text(
+        encoding="utf-8",
+    )
+    assert pi_sdk.PI_SDK_PROMPT_MAX_UTF8_BYTES == 256 * 1024
+    assert 'boundedString(value.prompt, 1, 256 * 1024, "invalid_prompt")' in adapter
+
+
 @pytest.mark.parametrize("resource_present", [False, True])
 def test_execute_sdk_prompt_replaces_workflow_before_untrusted_graph_and_step_text(
     monkeypatch, tmp_path, resource_present: bool,
@@ -238,12 +295,13 @@ def test_execute_sdk_prompt_replaces_workflow_before_untrusted_graph_and_step_te
         )
 
     monkeypatch.setattr(execute, "run_pi_sdk_execute", capture_prompt)
+    graph_yaml = "facts:\n- id: f-token\n  description: fact literal {observation_workflow}"
     outcome = execute.run_execute_task(
         config,
         FakeClient(project),
         LocalBackend(config.local),
         project,
-        "facts:\n- id: f-token\n  description: fact literal {observation_workflow}",
+        graph_yaml,
         step,
         config.workers[0],
         make_execute_identity(),
@@ -254,7 +312,11 @@ def test_execute_sdk_prompt_replaces_workflow_before_untrusted_graph_and_step_te
     )
 
     assert outcome == "success" and len(prompts) == 1
-    assert prompts[0].count("{observation_workflow}") == 2
+    assert prompts[0].startswith("# Execute working context\n")
+    assert prompts[0].index("# Execute working context") < prompts[0].index("# Project hints")
+    assert prompts[0].index("# Project hints") < prompts[0].index("# Full immutable graph snapshot")
+    assert prompts[0].count(graph_yaml) == 1
+    assert prompts[0].count("{observation_workflow}") == 3
     assert fixture_bytes.decode() not in prompts[0]
     expected_tool = "capture_local_observation" if resource_present else "publish_observation"
     assert f"Call `{expected_tool}`" in prompts[0]

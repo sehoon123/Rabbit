@@ -14,6 +14,7 @@ import stat
 import pytest
 
 from cairn.dispatcher.config import LocalConfig
+from cairn.dispatcher.execute_context import COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
 from cairn.dispatcher.decision_context import (
     build_decision_context,
     canonical_decision_context_bytes,
@@ -578,6 +579,372 @@ def test_pi_extraction_failure_and_release_checkpoint_failure_never_log_payload(
     assert "injected release checkpoint failure" in caplog.text
     assert secret not in caplog.text
     assert "provider echoed malformed candidate" not in caplog.text
+
+
+def test_execute_and_conclude_mock_prompts_remain_single_raw_json_documents(monkeypatch) -> None:
+    config = make_config()
+    config.runtime.prompt_group = "mock"
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    containers = FakeContainerManager()
+    driver = FakeDriver()
+    lease = FakeLease()
+    results = iter([
+        ProcessResult(0, "not-json", ""),
+        ProcessResult(0, '{"accepted":true,"data":{"description":"mock summary"}}', ""),
+    ])
+
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(lease))
+    monkeypatch.setattr(execute, "_run_process", lambda *_args, **_kwargs: next(results))
+
+    outcome = execute.run_execute_task(
+        config, client, containers, project, "facts: []", step, config.workers[0],
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(),
+    )
+
+    assert outcome == "success"
+    assert json.loads(driver.execute_prompts[0]) == {"phase": "execute", "step_id": "s001"}
+    assert json.loads(driver.conclude_prompts[0]) == {
+        "phase": "execute_conclude", "step_id": "s001",
+    }
+    assert "Execute working context" not in driver.execute_prompts[0]
+    assert "Execute working context" not in driver.conclude_prompts[0]
+
+
+def test_execute_nonmock_context_precedes_hints_and_unchanged_staged_graph(monkeypatch) -> None:
+    config = make_config()
+    worker = config.workers[0].model_copy(update={"type": "pi"})
+    step = make_step().model_copy(update={"goal_id": "g001"})
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    containers = FakeContainerManager()
+    driver = FakeDriver()
+    lease = FakeLease()
+    graph_yaml = "facts:\n- id: f001\n  description: immutable graph bytes\n"
+
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(lease))
+    monkeypatch.setattr(
+        execute,
+        "_run_process",
+        lambda *_args, **_kwargs: ProcessResult(
+            0, '{"accepted":true,"data":{"description":"verified"}}', "",
+        ),
+    )
+
+    outcome = execute.run_execute_task(
+        config, client, containers, project, graph_yaml, step, worker,
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(),
+    )
+
+    assert outcome == "success"
+    [prompt] = driver.execute_prompts
+    assert prompt.index("# Execute working context") < prompt.index("# Project hints")
+    assert prompt.index("# Project hints") < prompt.index("# Task")
+    assert prompt.index("# Task") < prompt.index("## Graph")
+    assert prompt.count("immutable graph bytes") == 0
+    assert containers.writes[0][2] == graph_yaml.strip()
+    assert containers.writes[0][1].endswith("/graph.yaml")
+
+
+def test_execute_compatibility_near_arg_limit_sheds_only_context(monkeypatch) -> None:
+    config = make_config()
+    worker = config.workers[0].model_copy(update={"type": "pi"})
+    description = "x" * 126_000
+    step = make_step().model_copy(update={"description": description, "goal_id": "g001"})
+    project = make_project(steps=[step])
+    driver = FakeDriver()
+    lease = FakeLease()
+
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(lease))
+    results = iter([
+        ProcessResult(0, "not-json", ""),
+        ProcessResult(0, '{"accepted":true,"data":{"description":"verified"}}', ""),
+    ])
+    monkeypatch.setattr(execute, "_run_process", lambda *_args, **_kwargs: next(results))
+
+    outcome = execute.run_execute_task(
+        config, FakeClient(project), FakeContainerManager(), project,
+        "facts:\n- id: f001", step, worker, make_execute_identity(),
+        "release-key", "commit-key", TaskCancellation(),
+    )
+
+    assert outcome == "success"
+    [prompt] = driver.execute_prompts
+    assert 126 * 1024 < len(prompt.encode("utf-8")) <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
+    assert prompt.count(description) == 1
+    assert "Execution time budget:" in prompt
+    assert "leave follow-up work to Decide" in prompt
+    [conclude_prompt] = driver.conclude_prompts
+    assert len(conclude_prompt.encode("utf-8")) <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
+    assert conclude_prompt.count(description) == 1
+    assert "Dispatcher interruption reason: invalid_response" in conclude_prompt
+    assert "Do not relabel these as timeouts" in conclude_prompt
+
+
+def test_execute_conclude_nonmock_uses_no_optional_evidence_lookup_and_keeps_session(
+    monkeypatch,
+) -> None:
+    config = make_config()
+    worker = config.workers[0].model_copy(update={"type": "pi"})
+    step = make_step().model_copy(update={"goal_id": "g001"})
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    client.get_project = lambda _project_id: (_ for _ in ()).throw(RuntimeError("projection failed"))  # type: ignore[method-assign]
+    containers = FakeContainerManager()
+
+    class CapturingDriver(FakeDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conclude_sessions: list[str] = []
+
+        def build_conclude(self, worker, prompt, session):
+            self.conclude_sessions.append(session)
+            return super().build_conclude(worker, prompt, session)
+
+    driver = CapturingDriver()
+    lease = FakeLease()
+    results = iter([
+        ProcessResult(0, "not-json", ""),
+        ProcessResult(0, '{"accepted":true,"data":{"description":"bounded summary"}}', ""),
+    ])
+
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(lease))
+    monkeypatch.setattr(execute, "_run_process", lambda *_args, **_kwargs: next(results))
+
+    outcome = execute.run_execute_task(
+        config, client, containers, project, "facts: []", step, worker,
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(),
+    )
+
+    assert outcome == "success"
+    [conclude_prompt] = driver.conclude_prompts
+    assert conclude_prompt.startswith("# Execute working context\n")
+    assert '"availability":"unavailable"' in conclude_prompt
+    assert "READ-ONLY SUMMARY" in conclude_prompt
+    assert driver.conclude_sessions == ["session-001"]
+    assert client.concluded == [("proj_001", "s001", "test-worker", "bounded summary")]
+
+
+def test_execute_conclude_uses_matching_advisory_evidence_and_latest_hint_baseline(
+    monkeypatch,
+) -> None:
+    config = make_config()
+    worker = config.workers[0].model_copy(update={"type": "pi"})
+    description = "d" * 115_000
+    step = make_step().model_copy(update={"goal_id": "g001", "description": description})
+    advisory = _add_evidence(make_project(steps=[step]))
+    latest_hint = "latest-authority-hint-" + "h" * 1000
+    latest = make_project(steps=[step]).model_copy(update={
+        "hints": [Hint(
+            id="h-latest",
+            content=latest_hint,
+            creator="human",
+            created_at="2026-01-01T00:00:03Z",
+        )],
+    })
+    client = FakeClient(advisory)
+    ordinary_reads: list[str] = []
+    client.get_project = lambda project_id: ordinary_reads.append(project_id) or advisory  # type: ignore[method-assign]
+    client.get_project_without_evidence = lambda _project_id: latest  # type: ignore[method-assign]
+    containers = FakeContainerManager()
+    driver = FakeDriver()
+    lease = FakeLease()
+    results = iter([
+        ProcessResult(0, "not-json", ""),
+        ProcessResult(0, '{"accepted":true,"data":{"description":"evidence summary"}}', ""),
+    ])
+
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(lease))
+    monkeypatch.setattr(execute, "_run_process", lambda *_args, **_kwargs: next(results))
+
+    outcome = execute.run_execute_task(
+        config, client, containers, advisory, "facts: []", step, worker,
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(),
+    )
+
+    assert outcome == "success"
+    [conclude_prompt] = driver.conclude_prompts
+    assert len(conclude_prompt.encode("utf-8")) <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
+    assert conclude_prompt.count(description) == 1
+    assert latest_hint in conclude_prompt
+    assert "use the clue" not in conclude_prompt
+    assert '"availability":"available"' in conclude_prompt
+    assert '"fact_id":"f001"' in conclude_prompt
+    assert ordinary_reads == []
+    # Authority graph staging still comes from the evidence-free latest projection.
+    assert "evidence:" not in containers.writes[-1][2]
+
+
+def test_execute_conclude_accepts_own_fresh_claim_transition_without_lookup(
+    monkeypatch,
+) -> None:
+    config = make_config()
+    worker = config.workers[0].model_copy(update={"type": "pi"})
+    held_step = make_step().model_copy(update={"worker": None, "goal_id": "g001"})
+    advisory = _add_evidence(make_project(steps=[held_step]))
+    latest_step = held_step.model_copy(update={
+        "worker": worker.name,
+        "last_heartbeat_at": "2026-01-01T00:00:04Z",
+    })
+    latest = make_project(steps=[latest_step])
+    client = FakeClient(advisory)
+    ordinary_reads: list[str] = []
+    client.get_project = lambda project_id: ordinary_reads.append(project_id) or advisory  # type: ignore[method-assign]
+    client.get_project_without_evidence = lambda _project_id: latest  # type: ignore[method-assign]
+    driver = FakeDriver()
+    results = iter([
+        ProcessResult(0, "not-json", ""),
+        ProcessResult(0, '{"accepted":true,"data":{"description":"fresh claim"}}', ""),
+    ])
+
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(FakeLease()))
+    monkeypatch.setattr(execute, "_run_process", lambda *_args, **_kwargs: next(results))
+
+    outcome = execute.run_execute_task(
+        config, client, FakeContainerManager(), advisory, "facts: []", held_step, worker,
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(),
+    )
+
+    assert outcome == "success"
+    [conclude_prompt] = driver.conclude_prompts
+    assert '"availability":"available"' in conclude_prompt
+    assert '"fact_id":"f001"' in conclude_prompt
+    assert ordinary_reads == []
+
+
+def test_conclude_advisory_rejects_fresh_claim_by_unexpected_worker() -> None:
+    held_step = make_step().model_copy(update={"worker": None})
+    advisory = _add_evidence(make_project(steps=[held_step]))
+    latest_step = held_step.model_copy(update={"worker": "other-worker"})
+    latest = make_project(steps=[latest_step])
+
+    result = execute._matching_conclude_advisory_project(
+        latest, advisory, held_step, "test-worker",
+    )
+
+    assert result is latest
+
+
+def test_execute_conclude_mismatched_advisory_step_state_degrades_without_lookup(
+    monkeypatch,
+) -> None:
+    config = make_config()
+    worker = config.workers[0].model_copy(update={"type": "pi"})
+    step = make_step().model_copy(update={"goal_id": "g001"})
+    latest = make_project(steps=[step])
+    advisory_step = step.model_copy(update={"goal_id": "g-stale"})
+    advisory = _add_evidence(make_project(steps=[advisory_step]))
+    client = FakeClient(advisory)
+    client.get_project = lambda _project_id: (_ for _ in ()).throw(AssertionError("no optional GET"))  # type: ignore[method-assign]
+    client.get_project_without_evidence = lambda _project_id: latest  # type: ignore[method-assign]
+    driver = FakeDriver()
+    results = iter([
+        ProcessResult(0, "not-json", ""),
+        ProcessResult(0, '{"accepted":true,"data":{"description":"fallback"}}', ""),
+    ])
+
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(FakeLease()))
+    monkeypatch.setattr(execute, "_run_process", lambda *_args, **_kwargs: next(results))
+
+    outcome = execute.run_execute_task(
+        config, client, FakeContainerManager(), advisory, "facts: []", step, worker,
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(),
+    )
+
+    assert outcome == "success"
+    [conclude_prompt] = driver.conclude_prompts
+    assert '"availability":"unavailable"' in conclude_prompt
+    assert '"fact_id":"f001"' not in conclude_prompt
+
+
+@pytest.mark.parametrize(
+    ("updates", "matches"),
+    [
+        ({"goal_id": "g-other"}, False),
+        ({"from_": ["f-other"]}, False),
+        ({"to": "f-result"}, False),
+        ({"concluded_at": "2026-01-02T00:00:00Z"}, False),
+        ({"abandoned": True}, False),
+        ({"worker": "other-worker"}, False),
+        ({"last_heartbeat_at": "2026-01-02T00:00:00Z"}, True),
+    ],
+)
+def test_conclude_advisory_step_match_uses_relevant_state_not_heartbeat(
+    updates, matches,
+) -> None:
+    step = make_step()
+    latest = make_project(steps=[step])
+    advisory_step = step.model_copy(update=updates)
+    advisory = _add_evidence(make_project(steps=[advisory_step]))
+
+    result = execute._matching_conclude_advisory_project(
+        latest, advisory, step, "test-worker",
+    )
+
+    assert (result is advisory) is matches
+    assert (result is latest) is (not matches)
+
+
+def test_conclude_repair_budget_starts_after_advisory_rendering(monkeypatch) -> None:
+    config = make_config()
+    worker = config.workers[0].model_copy(update={"type": "pi"})
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    driver = FakeDriver()
+    now = [0.0]
+    timeouts: list[int] = []
+    results = iter([
+        ProcessResult(0, "not-json", ""),
+        ProcessResult(0, '{"accepted":true,"data":{"description":"repaired"}}', ""),
+    ])
+
+    monkeypatch.setattr(execute.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(execute, "project_allows_conclude_fallback", lambda *_a, **_k: True)
+
+    def delayed_compose(**kwargs):
+        now[0] = 9.2
+        return kwargs["task_prompt"]
+
+    def observed(*_args, timeout, **_kwargs):
+        timeouts.append(timeout)
+        now[0] = 10.1
+        return next(results)
+
+    monkeypatch.setattr(execute, "compose_execute_prompt", delayed_compose)
+    monkeypatch.setattr(execute, "_run_observed_process", observed)
+
+    outcome = execute._try_conclude_fallback(
+        config,
+        client,
+        FakeContainerManager(),
+        "container",
+        worker,
+        make_execute_identity(),
+        "release-key",
+        "commit-key",
+        driver,
+        project.project.id,
+        step,
+        "facts: []",
+        project,
+        "session-001",
+        FakeLease(),
+        TaskCancellation(),
+        10,
+    )
+
+    assert outcome == "success"
+    assert timeouts == [10, 9]
+    assert client.concluded == [("proj_001", "s001", "test-worker", "repaired")]
 
 
 def test_pi_unknown_stop_reason_is_absent_from_execute_and_conclude_logs(
