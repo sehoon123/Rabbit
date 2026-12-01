@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { apiRequest } from "../src/api.js";
-import { createTranslator, errorMessageDescriptor, resolveLocalizedMessage } from "../src/i18n/core.js";
+import { createTranslator, resolveLocalizedMessage } from "../src/i18n/core.js";
 import { authErrorDescriptor } from "../src/utils.js";
 
 function malformedSuccess() {
@@ -44,12 +44,36 @@ test("the screenshot consumer keeps malformed-success uncertainty and refresh-be
 
   release(malformedSuccess());
   const error = await request.catch((caught) => caught);
-  const inlineMessage = errorMessageDescriptor(error, "证明截图上传失败");
+  const { vulnerabilityReportErrorDescriptor } = await import("../src/vulnerabilityReportPresentation.js");
+  const inlineMessage = vulnerabilityReportErrorDescriptor(error, "vulnerability.screenshotUploadFailed");
   assert.equal(inlineMessage.messageKey, "api.incompleteUncertain");
   assert.equal(inlineMessage.uncertain, true);
   assert.match(resolveLocalizedMessage(inlineMessage, createTranslator("en")), /may have succeeded; refresh the status before retrying/);
   assert.match(resolveLocalizedMessage(inlineMessage, createTranslator("ko-KR")), /작업이 반영되었을 수 있으므로/);
-  assert.notEqual(resolveLocalizedMessage(inlineMessage, createTranslator("ko-KR")), "证明截图上传失败");
+  assert.notEqual(resolveLocalizedMessage(inlineMessage, createTranslator("ko-KR")), createTranslator("ko-KR")("vulnerability.screenshotUploadFailed"));
+});
+
+test("screenshot and report feedback resolves in the current locale without translating the server error or model", async () => {
+  const { reportModelReadyDescriptor, vulnerabilityReportErrorDescriptor } = await import("../src/vulnerabilityReportPresentation.js");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  const raw = "원문 {model}\nhttps://example.test/proof.png?q={id}\n原始错误";
+  const existingKey = "api.incompleteUncertain";
+  const fallback = "vulnerability.screenshotUploadFailed";
+  const error = vulnerabilityReportErrorDescriptor({ message: raw, messageKey: existingKey, uncertain: true }, fallback);
+  assert.equal(resolveLocalizedMessage(error, ko), raw);
+  assert.equal(resolveLocalizedMessage(error, en), raw);
+  assert.equal(error.uncertain, true);
+  const empty = vulnerabilityReportErrorDescriptor({}, fallback);
+  assert.equal(empty.messageKey, fallback);
+  assert.notEqual(resolveLocalizedMessage(empty, ko), resolveLocalizedMessage(empty, en));
+  const model = "provider/raw-model {model}\n原文";
+  const ready = reportModelReadyDescriptor(model);
+  assert.notEqual(resolveLocalizedMessage(ready, ko), resolveLocalizedMessage(ready, en));
+  assert.ok(resolveLocalizedMessage(ready, ko).includes(model));
+  assert.ok(resolveLocalizedMessage(ready, en).includes(model));
+  const generic = reportModelReadyDescriptor(null);
+  assert.notEqual(resolveLocalizedMessage(generic, en), resolveLocalizedMessage(generic, ko));
 });
 
 test("login and registration preserve malformed-success uncertainty", async (context) => {

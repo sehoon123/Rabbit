@@ -84,11 +84,71 @@ test("project status toasts resolve after a delayed locale switch and have fresh
 });
 
 
+test("project create body and receipt signature are unchanged after a locale switch", async () => {
+  const { buildProjectCreateBody } = await import("../src/projectSubmission.js");
+  const form = Object.freeze({
+    title: "원문 제목 {title}",
+    origin: " https://example.test/a?b=1 \n원문 시작점",
+    goal: "원문 목표\n保留原文",
+    hints: " 첫 힌트 \n\nhttps://example.test/hint \n 原始提示 ",
+  });
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  const koBody = buildProjectCreateBody(form);
+  const submission = prepareProjectSubmission(null, koBody, () => "project-create-key");
+  assert.notEqual(ko("projects.created"), en("projects.created"));
+  const enBody = buildProjectCreateBody(form);
+  assert.deepEqual(koBody, enBody);
+  assert.deepEqual(enBody, {
+    title: form.title,
+    origin: form.origin,
+    goal: form.goal,
+    hints: [
+      { content: "첫 힌트", creator: "Human" },
+      { content: "https://example.test/hint", creator: "Human" },
+      { content: "原始提示", creator: "Human" },
+    ],
+  });
+  assert.deepEqual(submission, { key: "project-create-key", signature: JSON.stringify(enBody) });
+  assert.strictEqual(prepareProjectSubmission(submission, enBody, () => "unexpected-new-key"), submission);
+});
+
+test("workspace hint keeps raw content and an exact receipt request across locale switches", async () => {
+  const { buildProjectHintRequest } = await import("../src/projectSubmission.js");
+  const content = "  원문 힌트\nhttps://example.test/a/b?x={count}\n原文  ";
+  const draft = createTextActionDraftController(content, () => "hint-key");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  const before = draft.prepare();
+  const request = buildProjectHintRequest("project-원문", before.text, before.submission.key);
+  assert.notEqual(ko("workspace.hintAdded"), en("workspace.hintAdded"));
+  const after = draft.prepare();
+  assert.strictEqual(after.submission, before.submission);
+  assert.equal(after.submission.signature, JSON.stringify({ text: content }));
+  assert.deepEqual(buildProjectHintRequest("project-원문", after.text, after.submission.key), request);
+  assert.deepEqual(request, {
+    path: "/projects/project-원문/hints",
+    options: {
+      method: "POST",
+      body: { content, creator: "Human" },
+      headers: { "Idempotency-Key": "hint-key" },
+      receiptBacked: true,
+    },
+  });
+});
+
 test("an unreadable committed response keeps the key for an unchanged retry", () => {
   const body = { title: "Rabbit", origin: "start", goal: "finish", hints: [] };
   const pending = prepareProjectSubmission(null, body, () => "submission-1");
 
-  assert.throws(() => projectIdFromCreation(null), /响应不完整/);
+  assert.throws(() => projectIdFromCreation(null), (error) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, "");
+    assert.equal(error.messageKey, "api.incompleteReceipt");
+    assert.equal(error.uncertain, undefined);
+    assertReceiptMessageInBothLocales(error);
+    return true;
+  });
   const retry = prepareProjectSubmission(pending, body, () => "submission-2");
 
   assert.strictEqual(retry, pending);
@@ -298,6 +358,12 @@ test("project status command signature changes with every canonical input", () =
 });
 
 
+function assertReceiptMessageInBothLocales(error) {
+  const descriptor = projectStatusErrorToast(error);
+  assert.equal(resolveLocalizedMessage(descriptor, createTranslator("en")), "The server response is incomplete. Retry with the original submission.");
+  assert.equal(resolveLocalizedMessage(descriptor, createTranslator("ko-KR")), "서버 응답이 완전하지 않습니다. 원래 제출 내용으로 다시 시도하세요.");
+}
+
 test("project status response validation requires the exact increment and matching data", () => {
   const command = prepareProjectStatusSubmission(null, "user-a", "proj_001", "stopped", 7, () => "status-1");
   assert.equal(
@@ -318,7 +384,15 @@ test("project status response validation requires the exact increment and matchi
   ]) {
     assert.throws(
       () => validateProjectStatusResponse(invalid, command),
-      (error) => error.uncertain === true && error.messageKey === "api.incompleteReceipt",
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message, "");
+        assert.equal(error.messageKey, "api.incompleteReceipt");
+        assert.equal(error.uncertain, true);
+        assert.equal(projectStatusErrorToast(error).uncertain, true);
+        assertReceiptMessageInBothLocales(error);
+        return true;
+      },
     );
   }
 });

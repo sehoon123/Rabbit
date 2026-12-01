@@ -4,12 +4,14 @@ import test from "node:test";
 
 import { createTranslator, DICTIONARIES, resolveLocalizedMessage } from "./core.js";
 import {
+  TASK_TYPES,
   auditRowModel,
   goalStatusLabel,
   pageLoadErrorDescriptor,
   projectCampaignEvidenceModel,
   projectCardEvidenceModel,
   projectStatusLabel,
+  reviewStatusLabel,
   severityLabel,
   workerStatusLabel,
 } from "../utils.js";
@@ -28,13 +30,373 @@ function sourceRange(start, end) {
 const auditSource = sourceRange("function AuditPage(", "function AuthPage(");
 const dashboardSource = sourceRange("function DashboardPage(", "function ProjectsPage(");
 const projectsSource = sourceRange("function ProjectsPage(", "function NewProjectModal(");
+const newProjectSource = sourceRange("function NewProjectModal(", "function ProjectLifecyclePanel(");
+const workspaceSource = sourceRange("function ProjectWorkspace(", "export function GraphCanvas(");
+const traceLoadSource = sourceRange("  const loadExecutionTraces = useCallback(", "\n  useEffect(");
+const workspaceChromeSource = workspaceSource.replace(traceLoadSource, "");
+const traceHistorySource = sourceRange("function ExecutionTraceHistory(", "function Inspector(");
+const inspectorSource = sourceRange("function Inspector(", "function ProjectCampaignPanel(");
+const campaignPanelSource = sourceRange("function ProjectCampaignPanel(", "function CampaignListBlock(");
 const intentModalSource = sourceRange("function IntentModal(", "function TextActionModal(");
 const textActionModalSource = sourceRange("function TextActionModal(", "function VulnerabilitiesPage(");
+const vulnerabilitiesSource = sourceRange("function VulnerabilitiesPage(", "function ExportRecordsView(");
+const exportRecordsSource = sourceRange("function ExportRecordsView(", "function summarizeSeverity(");
+const vulnerabilityItemSource = sourceRange("function VulnerabilityItem(", "function VulnerabilityDrawer(");
+const vulnerabilityDrawerSource = sourceRange("function VulnerabilityDrawer(", "function ProofPacket(");
+const proofPacketSource = sourceRange("function ProofPacket(", "function VulnerabilityNarrativeCard(");
+const narrativeSource = sourceRange("function VulnerabilityNarrativeCard(", "function InfoBox(");
+const evidenceSource = [vulnerabilityItemSource, vulnerabilityDrawerSource, proofPacketSource, narrativeSource].join("\n");
+const workerSource = sourceRange("function WorkersPage(", "function TemplatesPage(");
+const workerEditorSource = sourceRange("function WorkerEditor(", "function workerEnvKeys(");
 const localizedRanges = [
   auditSource,
   dashboardSource,
   sourceRange("function VulnerabilityTrend(", "function VulnerabilityItem("),
 ];
+
+test("every App form guards submit-capable keydowns during IME composition", () => {
+  const forms = [...appSource.matchAll(/<form\b[^>]*>/g)];
+  assert.ok(forms.length > 0, "no App forms found");
+  const unguarded = forms
+    .filter(([tag]) => !/\bonKeyDown\s*=\s*\{\s*preventComposedEnterSubmit\s*\}/.test(tag))
+    .map(({ index }) => appSource.slice(0, index).split("\n").length);
+  assert.deepEqual(unguarded, [], "missing form IME keydown guard at App.jsx line(s)");
+});
+
+test("new project and workspace shell use complete bilingual chrome keys", () => {
+  const source = `${newProjectSource}\n${workspaceChromeSource}`;
+  const keys = new Set([...source.matchAll(/\b(?:t\(|messageKey:|pageLoadErrorDescriptor\(error,)\s*"([\w.]+)"/g)]
+    .map(([, key]) => key));
+  for (const key of [
+    "projects.new", "projects.created", "workspace.loading", "workspace.unavailable", "workspace.graphLayout",
+    "workspace.concludeTitle", "workspace.addHint", "workspace.completeTitle", "projects.reopenProject", "workspace.renameTitle",
+  ]) assert.ok(keys.has(key), `missing L2 chrome key: ${key}`);
+  for (const key of keys) {
+    for (const [locale, dictionary] of Object.entries(DICTIONARIES)) {
+      assert.ok(Object.hasOwn(dictionary, key), `${locale}: ${key}`);
+    }
+  }
+  assert.ok(!/\p{Script=Han}/u.test(source), "Han UI literal in L2 source");
+  assert.doesNotMatch(source, /\bt\(\s*(?:project\.|form\.|selectedStep\.|PROJECT_REOPEN_DESCRIPTION_SEED)/);
+  assert.match(workspaceSource, /\{\s*project\.title\s*\}/);
+  assert.match(workspaceSource, /\{\s*project\.id\s*\}/);
+  assert.match(workspaceSource, /\bdefaultValue\s*=\s*\{\s*project\.title\s*\}/);
+  assert.match(newProjectSource, /\bbuildProjectCreateBody\(\s*form\s*\)/);
+  assert.match(workspaceSource, /\bbuildProjectHintRequest\(\s*project\.id,\s*content,\s*submissionKey\s*\)/);
+});
+
+test("workspace resume confirmation keeps descriptors until render and preserves the reviewed epoch check", () => {
+  const resume = sourceRange("  const resumeProject = async () =>", "  const discardApprovalCommand = ");
+  const fields = Object.fromEntries([...resume.matchAll(/(title|message|confirmLabel):\s*\{\s*messageKey:\s*"([\w.]+)"/g)]
+    .map(([, field, messageKey]) => [field, { messageKey }]));
+  assert.deepEqual(Object.keys(fields).sort(), ["confirmLabel", "message", "title"], "resume confirmation fields must be deferred");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  for (const descriptor of Object.values(fields)) {
+    assert.notEqual(resolveLocalizedMessage(descriptor, ko), resolveLocalizedMessage(descriptor, en));
+  }
+  const confirm = resume.indexOf("await confirmAction");
+  const validate = resume.indexOf("resumeAuthorityRemainsCurrent(reviewedAuthority, currentAuthority)");
+  const submit = resume.indexOf('updateStatus("active", reviewedLifecycleEpoch)');
+  assert.ok(confirm >= 0 && validate > confirm && submit > validate);
+});
+
+test("workspace success and fallback descriptors switch locale without translating raw server evidence", () => {
+  const source = `${newProjectSource}\n${workspaceChromeSource}`;
+  const successes = [...source.matchAll(/\brunAction\(\s*\{\s*messageKey:\s*"([\w.]+)"/g)].map(([, messageKey]) => ({ messageKey }));
+  for (const key of ["projects.created", "workspace.renamed", "workspace.stepCreated", "workspace.stepConcluded",
+    "workspace.hintAdded", "workspace.completed", "projects.reopened"]) {
+    assert.ok(successes.some(({ messageKey }) => messageKey === key), `missing success descriptor: ${key}`);
+  }
+  assert.doesNotMatch(source, /\brunAction\(\s*(?:["'`]|t\()|\b(?:title|message|confirmLabel):\s*t\(/);
+  const loadKey = workspaceChromeSource.match(/\bpageLoadErrorDescriptor\(\s*error,\s*"([\w.]+)"/)?.[1];
+  assert.equal(loadKey, "workspace.loadFailed");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  for (const descriptor of [...successes, pageLoadErrorDescriptor({}, loadKey)]) {
+    assert.notEqual(resolveLocalizedMessage(descriptor, ko), resolveLocalizedMessage(descriptor, en));
+  }
+  const raw = "서버 원문\nhttps://example.test/trace?note={title}\n原始证据";
+  const error = pageLoadErrorDescriptor({ message: raw, uncertain: true }, loadKey);
+  for (const t of [ko, en]) {
+    assert.equal(resolveLocalizedMessage(error, t), raw);
+    assert.equal(projectStatusLabel(t, "future_status"), "future_status");
+  }
+  assert.equal(error.uncertain, true);
+});
+
+test("project trace, inspector, and campaign chrome use complete bilingual keys", () => {
+  const source = [traceLoadSource, traceHistorySource, inspectorSource, campaignPanelSource].join("\n");
+  const keys = new Set([...source.matchAll(/\b(?:t\(\s*|messageKey:\s*|traceLoadErrorDescriptor\(\s*error\s*,\s*)"([\w.]+)"/g)]
+    .map(([, key]) => key));
+  for (const key of [
+    "trace.listLoadFailed", "trace.documentLoadFailed", "trace.warning", "trace.exitCode", "trace.toolCount",
+    "inspector.details", "inspector.sections", "inspector.claimStep", "inspector.stepReleased", "projects.campaignHeading",
+    "projects.campaignUnavailableHelp", "campaign.signals",
+  ]) assert.ok(keys.has(key), `missing L3 chrome key: ${key}`);
+  for (const key of keys) {
+    for (const [locale, dictionary] of Object.entries(DICTIONARIES)) {
+      assert.ok(Object.hasOwn(dictionary, key), `${locale}: ${key}`);
+    }
+  }
+  assert.ok(!/\p{Script=Han}/u.test(source), "Han UI literal in L3 source");
+  assert.doesNotMatch(inspectorSource, /\brunAction\(\s*(?:["'`]|t\()/);
+  assert.match(inspectorSource, /\bgoalStatusLabel\(t, goal\.status\)/);
+  assert.match(inspectorSource, /\bstepStatusLabel\(t, "unclaimed"\)/);
+  assert.match(inspectorSource, /\blocalizedSeverityLabel\(t, finding\.severity\)/);
+  assert.match(campaignPanelSource, /\bconfidenceLabel\(t, finding\.confidence\)/);
+});
+
+test("campaign and inspector keep stored evidence out of translation", () => {
+  for (const [source, expressions] of [
+    [campaignPanelSource, ["campaign.lead", "campaign.summary", "finding.title", "finding.summary", "finding.source_id"]],
+    [inspectorSource, ["detail.project.title", "fact.description", "step.description", "goal.description", "finding.description", "finding.kind", "hint.content", "event.description"]],
+  ]) {
+    for (const expression of expressions) {
+      const raw = new RegExp(`\\{\\s*${expression.replaceAll(".", "\\.")}\\s*\\}`);
+      assert.match(source, raw, `${expression} must render raw`);
+    }
+    assert.doesNotMatch(source, /\bt\(\s*(?:detail\.|campaign\.|fact\.|step\.|goal\.|finding\.|hint\.|event\.)/);
+  }
+  assert.doesNotMatch(campaignPanelSource, /\b(?:clampText|JSON\.stringify)\(/);
+});
+
+test("vulnerability and export list headings, actions, counts and ARIA use bilingual keys", () => {
+  const source = `${vulnerabilitiesSource}\n${exportRecordsSource}`;
+  const keys = new Set([...source.matchAll(/"((?:vulnerabilities|exportRecords|nav|common|search|review|projects|inspector)\.[\w.]+)"/g)]
+    .map(([, key]) => key));
+  for (const key of ["nav.reportOverview", "nav.exportRecords", "vulnerabilities.results", "vulnerabilities.importTemplate", "exportRecords.download"]) {
+    assert.ok(keys.has(key), `missing L4 chrome key: ${key}`);
+  }
+  for (const key of keys) {
+    for (const [locale, dictionary] of Object.entries(DICTIONARIES)) assert.ok(Object.hasOwn(dictionary, key), `${locale}: ${key}`);
+  }
+  assert.match(vulnerabilitiesSource, /\baria-label\s*=\s*\{\s*t\("vulnerabilities\.search"\)/);
+  assert.match(exportRecordsSource, /\baria-label\s*=\s*\{\s*t\("exportRecords\.download"\)/);
+  assert.match(vulnerabilitiesSource, /\bclientReportDownloadFilename\(project\?\.title\)/);
+  assert.ok(!/\p{Script=Han}/u.test(source), "Han UI literal in L4 source");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  assert.notEqual(ko("nav.exportRecords"), en("nav.exportRecords"));
+  assert.notEqual(ko("vulnerabilities.importTemplate"), en("vulnerabilities.importTemplate"));
+  assert.equal(ko("vulnerabilities.results", { count: 4 }), "결과 4개");
+  assert.equal(en("vulnerabilities.results", { count: 4 }), "Results: 4");
+  assert.equal(ko("exportRecords.download"), "다시 내보내기");
+  assert.equal(en("exportRecords.download"), "Export again");
+});
+
+test("vulnerability and export messages wait for the current locale and keep raw errors and filenames", () => {
+  const source = `${vulnerabilitiesSource}\n${exportRecordsSource}`;
+  const descriptors = [...source.matchAll(/\bmessageKey:\s*"([\w.]+)"/g)].map(([, messageKey]) => ({ messageKey }));
+  const willResolve = new Set(descriptors.map(({ messageKey }) => messageKey));
+  for (const key of ["vulnerabilities.refreshed", "vulnerabilities.mdExported", "exportRecords.exported", "exportRecords.deleted", "exportRecords.cleared", "exportRecords.deleteTitle", "exportRecords.clearMessage"]) {
+    assert.ok(willResolve.has(key), `missing deferred key: ${key}`);
+  }
+  assert.doesNotMatch(source, /\brunAction\(\s*(?:["'`]|t\()|\b(?:title|message|confirmLabel):\s*t\(/);
+  const filename = "원본 {filename}\n报告https://example.test/x?y=1.docx";
+  const deleteKey = exportRecordsSource.match(/\bmessageKey:\s*"([\w.]+)"\s*,\s*messageParams:\s*\{\s*filename:\s*record\.filename/)?.[1];
+  assert.equal(deleteKey, "exportRecords.deleteMessage");
+  const confirmation = { messageKey: deleteKey, messageParams: { filename } };
+  const raw = `서버 원문\n${filename}`;
+  const error = pageLoadErrorDescriptor({ message: raw, uncertain: true }, "exportRecords.loadFailed");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  assert.notEqual(resolveLocalizedMessage(confirmation, ko), resolveLocalizedMessage(confirmation, en));
+  for (const key of ["vulnerabilities.refreshed", "exportRecords.exported", "exportRecords.deleted", "exportRecords.clearMessage"]) {
+    const descriptor = descriptors.find(({ messageKey }) => messageKey === key);
+    assert.notEqual(resolveLocalizedMessage(descriptor, ko), resolveLocalizedMessage(descriptor, en));
+  }
+  const fallback = pageLoadErrorDescriptor({}, "exportRecords.loadFailed");
+  assert.notEqual(resolveLocalizedMessage(fallback, ko), resolveLocalizedMessage(fallback, en));
+  for (const t of [ko, en]) {
+    assert.ok(resolveLocalizedMessage(confirmation, t).includes(filename));
+    assert.equal(resolveLocalizedMessage(error, t), raw);
+  }
+  assert.equal(error.uncertain, true);
+});
+
+test("vulnerability and export lists preserve route, wire, selection, and raw data wiring", () => {
+  assert.match(vulnerabilitiesSource, /\b(?:severityViews|statusViews)\[view\]/);
+  assert.match(vulnerabilitiesSource, /\bObject\.hasOwn\(severityViews, view\)/);
+  assert.match(vulnerabilitiesSource, /setFilters\(\(prev\) => \(prev\.search === route\.search \? prev : \{[^}]*search: route\.search \|\| ""/);
+  assert.match(vulnerabilitiesSource, /\bparams\.set\("vulnerability_ids", selected\.join\(","\)\)/);
+  assert.match(vulnerabilitiesSource, /apiRequest\(`\/api\/vulnerabilities\/\$\{encodeURIComponent\(vuln\.id\)\}\/status`,\s*\{\s*method: "PATCH",\s*body: \{ status \}/);
+  assert.match(vulnerabilitiesSource, /apiRequest\("\/api\/vulnerabilities\/batch\/status",\s*\{\s*method: "POST",\s*body: \{ ids: selectedIds, status \}/);
+  assert.match(vulnerabilitiesSource, /downloadFromApi\(`\/api\/vulnerabilities\/export\?\$\{params\}`, `\$\{title\}\.md`\)/);
+  assert.match(vulnerabilitiesSource, /`\/api\/report-templates\/\$\{encodeURIComponent\(active\.id\)\}\/export\?project_id=\$\{encodeURIComponent\(filters\.project_id\)\}`/);
+  assert.match(vulnerabilitiesSource, /selected=\{selectedIds\.includes\(vuln\.id\)\}/);
+  assert.match(vulnerabilitiesSource, /\{project\.title\}/);
+  assert.match(exportRecordsSource, /downloadFromApi\(`\/api\/vulnerabilities\/export\?\$\{params\}`, record\.filename\)/);
+  assert.match(exportRecordsSource, /apiRequest\(`\/api\/vulnerabilities\/export-records\/\$\{record\.id\}`, \{ method: "DELETE" \}\)/);
+  for (const rawField of ["scope", "project_name", "filename"]) assert.ok(exportRecordsSource.includes(`{record.${rawField}}`));
+  assert.doesNotMatch(`${vulnerabilitiesSource}\n${exportRecordsSource}`, /\bt\(\s*(?:vuln\.|record\.|project\.|route\.|filters\.)/);
+});
+
+test("vulnerability route filters admit only own severity and review view keys", () => {
+  assert.match(vulnerabilitiesSource, /\bconst viewSeverity\s*=\s*Object\.hasOwn\(severityViews, view\)\s*\?\s*view\s*:\s*"";/);
+  assert.match(vulnerabilitiesSource, /\bconst viewStatus\s*=\s*Object\.hasOwn\(statusViews, view\)\s*\?\s*view\s*:\s*"";/);
+});
+
+test("export format badges use only own aliases and preserve unknown format text exactly", () => {
+  assert.match(exportRecordsSource, /\{\s*Object\.hasOwn\(formatLabels, record\.format\)\s*\?\s*formatLabels\[record\.format\]\s*:\s*record\.format\s*\}/);
+});
+
+test("vulnerability row and drawer preserve raw review labels and the ignored-only muted tone", () => {
+  for (const source of [vulnerabilityItemSource, vulnerabilityDrawerSource]) {
+    assert.match(source, /\bconst ignored\s*=\s*vuln\.status\s*===\s*"ignored";/);
+    assert.match(source, /<Badge\s+tone=\{\s*ignored\s*\?\s*"muted"\s*:\s*"success"\s*\}>\s*\{reviewStatusLabel\(t, vuln\.status\)\}/);
+  }
+  const rawStatus = "Future-Review 原文";
+  for (const locale of ["ko-KR", "en"]) {
+    assert.equal(reviewStatusLabel(createTranslator(locale), rawStatus), rawStatus);
+  }
+});
+
+test("vulnerability row, drawer, packet and draft chrome use bilingual keys and accessible controls", () => {
+  const keys = new Set([...evidenceSource.matchAll(/"((?:vulnerability|vulnerabilities|proofPacket|reportDraft|common|inspector)\.[\w.]+)"/g)]
+    .map(([, key]) => key));
+  for (const key of ["vulnerability.openDetails", "vulnerability.select", "vulnerability.export", "vulnerability.detailsNav",
+    "proofPacket.copyRequest", "proofPacket.copyResponse", "proofPacket.expand", "reportDraft.regenerate", "reportDraft.model"]) {
+    assert.ok(keys.has(key), `missing L5 chrome key: ${key}`);
+  }
+  for (const key of keys) {
+    for (const [locale, dictionary] of Object.entries(DICTIONARIES)) assert.ok(Object.hasOwn(dictionary, key), `${locale}: ${key}`);
+  }
+  assert.ok(!/\p{Script=Han}/u.test(evidenceSource), "Han UI literal in L5 source");
+  for (const source of [vulnerabilityItemSource, vulnerabilityDrawerSource]) {
+    assert.match(source, /\breviewStatusLabel\(t, vuln\.status\)/);
+    assert.match(source, /\bseverityMeta\(t, vuln\.severity\)/);
+  }
+  assert.match(vulnerabilityDrawerSource, /\baria-label=\{t\("common\.closeModal"\)\}/);
+  assert.match(proofPacketSource, /\baria-label=\{t\("proofPacket\.copyRequest"\)\}/);
+  assert.match(proofPacketSource, /\baria-expanded=\{expanded\}/);
+  assert.match(narrativeSource, /\baria-label=\{t\("reportDraft\.copyScript"\)\}/);
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  assert.equal(ko("reportDraft.model"), "모델 초안");
+  assert.equal(en("reportDraft.model"), "Model draft");
+  assert.notEqual(ko("vulnerability.restoreConfirmed"), en("vulnerability.restoreConfirmed"));
+  assert.equal(ko("proofPacket.expand", { count: 14 }), "모두 펼치기 (14줄)");
+  assert.equal(en("proofPacket.expand", { count: 14 }), "Show all (14 lines)");
+});
+
+test("screenshot and report actions store deferred feedback and preserve exact request wiring", () => {
+  for (const key of ["vulnerability.screenshotSaved", "reportDraft.regenerating", "reportDraft.modelNoResponse", "reportDraft.templateReady"]) {
+    assert.ok(vulnerabilityDrawerSource.includes(`messageKey: "${key}"`), `missing deferred key: ${key}`);
+  }
+  assert.match(vulnerabilityDrawerSource, /\bvulnerabilityReportErrorDescriptor\(error, "vulnerability\.screenshotUploadFailed"\)/);
+  assert.match(vulnerabilityDrawerSource, /\bvulnerabilityReportErrorDescriptor\(error, "reportDraft\.loadFailed"\)/);
+  assert.match(narrativeSource, /\bresolveLocalizedMessage\(hint, t\)/);
+  assert.doesNotMatch(vulnerabilityDrawerSource, /\bsetReport(?:Hint|Error)\(\s*(?:t\(|`)/);
+  assert.match(vulnerabilityDrawerSource, /apiRequest\(`\/api\/vulnerabilities\/\$\{encodeURIComponent\(vuln\.id\)\}\/evidence\/screenshot`,\s*\{\s*method: "POST",\s*body: \{ filename: file\.name, mime_type: file\.type, content_base64: content \}/);
+  assert.match(vulnerabilityDrawerSource, /`\/api\/vulnerabilities\/\$\{encodeURIComponent\(vuln\.id\)\}\/report\?use_model=1`/);
+  assert.match(vulnerabilityDrawerSource, /apiRequest\(`\/api\/vulnerabilities\/\$\{encodeURIComponent\(vuln\.id\)\}\/report`\)/);
+});
+
+test("vulnerability evidence and report content render raw and clipboard payload expressions remain intact", () => {
+  assert.doesNotMatch(evidenceSource, /\bt\(\s*(?:vuln|packet|report|step)\.|\bclampText\(/);
+  for (const raw of ["vuln.title", "vuln.fact_id", "vuln.project_name", "vuln.project_id", "packet.note",
+    "report.executive_summary", "report.vulnerability_proof", "point.content", "report.impact", "report.root_cause"]) {
+    assert.ok(evidenceSource.includes(`{${raw}}`), `missing raw value: ${raw}`);
+  }
+  for (const field of ["evidence", "remediation", "evidence_highlights", "operator_notes", "attack_surface"]) {
+    assert.match(evidenceSource, new RegExp(`\\b(?:vuln|report)\\.${field}\\b`), field);
+  }
+  for (const field of ["request", "response"]) {
+    assert.match(proofPacketSource, new RegExp(`\\bconst ${field} = packet\\.${field} \\|\\| "";`));
+    assert.match(proofPacketSource, new RegExp(`\\bcopy\\("${field}", ${field}\\)`));
+  }
+  assert.match(proofPacketSource, /\bnavigator\.clipboard\.writeText\(text\)/);
+  assert.match(proofPacketSource, /\bta\.value = text;/);
+  const script = 'report.exploit_script.replace(/^```python\\s*/, "").replace(/```\\s*$/, "")';
+  assert.ok(narrativeSource.includes(`const text = ${script};`));
+  assert.ok(narrativeSource.includes(`{${script}}`));
+  assert.match(narrativeSource, /\bnavigator\.clipboard\.writeText\(text\)/);
+  assert.match(narrativeSource, /composerSource !== "template"\s*\? composerSource\s*:/,
+    "an unknown composer source must be displayed raw instead of being labeled as a template");
+});
+
+test("L5 vulnerability names, packet data and draft prose use wrapping rather than automatic clipping", () => {
+  for (const selector of [".vuln-title-text", ".vuln-project-cell strong", ".vulnerability-drawer .packet-block pre",
+    ".vulnerability-drawer .report-draft-summary p", ".vulnerability-drawer .report-draft-list li", ".exploit-script-pre"]) {
+    const rules = [...styleSource.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, selectors]) => selectors.split(",").some((part) => part.trim() === selector))
+      .map(([, , declarations]) => declarations).join("\n");
+    assert.match(rules, /white-space:\s*pre-wrap\b/, selector);
+    assert.match(rules, /overflow-wrap:\s*anywhere\b/, selector);
+    assert.doesNotMatch(rules, /overflow:\s*hidden|text-overflow:\s*ellipsis|-webkit-line-clamp/, selector);
+  }
+});
+
+test("Worker page, observability and editor use bilingual chrome and accessible layout controls", () => {
+  const keys = new Set([...workerSource.matchAll(/"((?:worker|workerStatus|common|outcome|dashboard|projects|nav)\.[\w.]+)"/g)]
+    .map(([, key]) => key));
+  for (const key of ["nav.workers", "worker.search", "worker.capacity", "worker.recentTaskCount", "worker.backoffCount",
+    "common.retryAfterSeconds", "worker.gridView", "worker.listView", "worker.editorTitle", "worker.sdkHelp"]) {
+    assert.ok(keys.has(key), `missing L6 chrome key: ${key}`);
+  }
+  for (const key of keys) {
+    for (const [locale, dictionary] of Object.entries(DICTIONARIES)) assert.ok(Object.hasOwn(dictionary, key), `${locale}: ${key}`);
+  }
+  assert.ok(!/\p{Script=Han}|\p{Script=Hangul}/u.test(workerSource), "Han or Hangul UI literal in L6 source");
+  for (const layout of ["grid", "list"]) {
+    assert.match(workerSource, new RegExp(`aria-label=\\{t\\("worker\\.${layout}View"\\)\\}[^>]*onClick=\\{\\(\\) => setViewMode\\("${layout}"\\)`, "s"));
+  }
+  assert.match(workerSource, /\baria-label=\{t\(autoRefresh \? "worker\.disableAutoRefresh" : "worker\.enableAutoRefresh"\)\}/);
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  assert.notEqual(ko("worker.editorTitle"), en("worker.editorTitle"));
+  assert.equal(ko("worker.backoffCount", { count: 4 }), "재시도 대기 4건");
+  assert.equal(en("worker.backoffCount", { count: 4 }), "Backoff records: 4");
+});
+
+test("Worker actions use deferred notices and confirmations and keep request expressions intact", () => {
+  assert.match(workerSource, /confirmAction\(\{\s*title: \{ messageKey: "worker\.deleteTitle" \},\s*message: \{ messageKey: "worker\.deleteMessage", messageParams: \{ worker: worker\.name \} \}/);
+  assert.match(workerSource, /\bworkerLoadErrorDescriptor\(error, "worker\.statusUnavailable"\)/);
+  assert.match(workerSource, /\bworkerTestFailureDescriptor\(result\)/);
+  assert.match(workerSource, /messageKey: "worker\.batchTestFailed",\s*messageParams: \{ ok, failed: failed\.length \}/);
+  assert.doesNotMatch(workerSource, /\brunAction\(\s*(?:["'`]|t\()|\b(?:message|confirmLabel):\s*t\(/);
+  assert.match(workerSource, /apiRequest\("\/api\/workers\/config", \{ method: "PUT", body: \{ workers: nextWorkers \} \}\)/);
+  assert.equal([...workerSource.matchAll(/apiRequest\("\/api\/workers\/config\/test",\s*\{\s*method: "POST",\s*body: \{ worker: normalizeWorkerForSave\(source\) \}/g)].length, 2);
+  assert.match(workerSource, /apiRequest\(`\/api\/workers\/\$\{encodeURIComponent\(workerName\)\}\/history`\)/);
+  const confirmation = { messageKey: "worker.deleteMessage", messageParams: { worker: "원문 {worker}\n原始Worker" } };
+  const ko = resolveLocalizedMessage(confirmation, createTranslator("ko-KR"));
+  const en = resolveLocalizedMessage(confirmation, createTranslator("en"));
+  assert.notEqual(ko, en);
+  for (const message of [ko, en]) assert.ok(message.includes(confirmation.messageParams.worker));
+});
+
+test("actual Worker normalization yields the same save body after locale switches", () => {
+  const normalizerSource = sourceRange("function normalizeWorkerForSave(", "const WORKER_PRESETS =");
+  const normalizeWorkerForSave = new Function("TASK_TYPES", `${normalizerSource}\nreturn normalizeWorkerForSave;`)(TASK_TYPES);
+  const draft = Object.freeze({ name: " Worker-원문 ", type: "pi", enabled: true, task_types: ["execute"],
+    max_running: "2", priority: "5", pi_execute_backend: "sdk", secret_env_keys: ["PI_API_KEY"],
+    env: Object.freeze({ PI_MODEL: "provider/raw-model\n原文", PI_PROVIDER: "RAW.Provider", PI_BASE_URL: "https://example.test/a?x={y}", PI_API_KEY: "" }),
+  });
+  const body = () => ({ workers: [normalizeWorkerForSave(draft)] });
+  const before = body();
+  assert.notEqual(createTranslator("ko-KR")("worker.editorTitle"), createTranslator("en")("worker.editorTitle"));
+  assert.deepEqual(body(), before);
+  assert.deepEqual(before, { workers: [{ ...draft, name: "Worker-원문", max_running: 2, priority: 5 }] });
+});
+
+test("Worker task evidence stays raw and the editor preserves host-owned controls and preset wiring", () => {
+  assert.match(workerSource, /workerModelSearchText\(t, worker\)/);
+  assert.match(workerSource, /\{item\.current_task\}/);
+  assert.match(workerSource, /\{status\.current_task\}/);
+  assert.match(workerSource, /\{row\.description\}/);
+  assert.doesNotMatch(workerSource, /\bclampText\(|\bt\(\s*(?:worker\.|row\.|card\.|status\.|item\.|draft\.)/);
+  assert.match(workerEditorSource, /availableWorkerPresets\(draft, WORKER_PRESETS\)/);
+  assert.match(workerEditorSource, /<option key=\{preset\.id\} value=\{preset\.id\}>\s*\{preset\.label\}/);
+  assert.match(workerEditorSource, /\benv:\s*\{\s*\.\.\.preset\.env\s*\}/);
+  assert.match(workerEditorSource, /<select defaultValue="" disabled onChange=\{\(event\) => applyPreset\(event\.target\.value\)\}/);
+  assert.match(workerEditorSource, /TASK_TYPES\.filter\(\(type\) => !piSdk \|\| type === "execute"\)/);
+  assert.match(workerEditorSource, /value=\{draft\.name\}\s+disabled/);
+  assert.match(workerEditorSource, /value=\{draft\.type\}\s+disabled/);
+  assert.match(workerEditorSource, /value=\{draft\.pi_execute_backend \|\| "cli"\}\s+disabled/);
+  assert.match(workerEditorSource, /value=\{draft\.env\?\.\[key\] \?\? ""\}\s+disabled/);
+  assert.match(workerEditorSource, /onKeyDown=\{preventComposedEnterSubmit\}/);
+});
 
 test("critical Step creation modal renders localized controls and honors its title", () => {
   const ko = createTranslator("ko-KR");

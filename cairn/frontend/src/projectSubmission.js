@@ -1,4 +1,5 @@
 import { errorMessageDescriptor } from "./i18n/core.js";
+import { parseHintLines } from "./utils.js";
 
 export function projectStatusUpdatedToast() {
   return { type: "success", messageKey: "shell.projectStatusUpdated" };
@@ -23,6 +24,27 @@ export function prepareSubmission(previous, body, makeKey = () => crypto.randomU
 }
 
 export const prepareProjectSubmission = prepareSubmission;
+
+export function buildProjectCreateBody(form) {
+  return {
+    title: form.title,
+    origin: form.origin,
+    goal: form.goal,
+    hints: parseHintLines(form.hints),
+  };
+}
+
+export function buildProjectHintRequest(projectId, content, submissionKey) {
+  return {
+    path: `/projects/${projectId}/hints`,
+    options: {
+      method: "POST",
+      body: { content, creator: "Human" },
+      headers: { "Idempotency-Key": submissionKey },
+      receiptBacked: true,
+    },
+  };
+}
 
 // Persisted evidence seed from the original workflow; presentation locale must not change it.
 export const PROJECT_REOPEN_DESCRIPTION_SEED = "补充验证或重新探索";
@@ -88,7 +110,7 @@ export function validateProjectStatusResponse(project, command) {
     || !Number.isSafeInteger(epoch)
     || epoch !== command.expectedEpoch + 1
   ) {
-    const error = new Error("服务器响应不完整，请使用原提交重试");
+    const error = new Error();
     error.messageKey = "api.incompleteReceipt";
     error.messageParams = {};
     error.uncertain = true;
@@ -207,7 +229,9 @@ export function createProjectStatusController(onChange = () => {}) {
 export function projectIdFromCreation(detail) {
   const projectId = detail?.project?.id;
   if (typeof projectId !== "string" || !projectId) {
-    throw new Error("项目已提交，但响应不完整；请使用原提交重试");
+    const error = new Error();
+    error.messageKey = "api.incompleteReceipt";
+    throw error;
   }
   return projectId;
 }

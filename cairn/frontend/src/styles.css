@@ -828,7 +828,8 @@ img {
   font-family: var(--mono);
   font-size: var(--fs-sm);
   line-height: 1.55;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   border: 0;
   border-radius: 0;
 }
@@ -3258,11 +3259,8 @@ input[aria-invalid="true"] {
   font-size: var(--fs-md);
   font-weight: 500;
   line-height: 1.45;
-  word-break: break-word;
-  overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   transition: color 0.16s ease;
 }
 
@@ -3275,10 +3273,15 @@ input[aria-invalid="true"] {
 .vuln-project-cell strong {
   font-size: var(--fs-base);
   font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   color: var(--text);
+}
+
+.vuln-meta > span,
+.vuln-project-cell span {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .vuln-project-cell span,
@@ -3625,8 +3628,33 @@ input[aria-invalid="true"] {
   }
 }
 
-.drawer-body .soft-box {
+.vulnerability-drawer .drawer-fact-id,
+.vulnerability-drawer .drawer-heading h2,
+.vulnerability-drawer .drawer-heading p,
+.vulnerability-drawer .info-box strong,
+.vulnerability-drawer .soft-box,
+.vulnerability-drawer .evidence-list p,
+.vulnerability-drawer .packet-head strong,
+.vulnerability-drawer .packet-block pre,
+.vulnerability-drawer .packet-note,
+.vulnerability-drawer .process-step strong,
+.vulnerability-drawer .process-step small,
+.vulnerability-drawer .process-step p,
+.vulnerability-drawer .report-draft-chip,
+.vulnerability-drawer .report-draft-hint,
+.vulnerability-drawer .report-draft-error p,
+.vulnerability-drawer .report-draft-type,
+.vulnerability-drawer .report-draft-summary p,
+.vulnerability-drawer .report-draft-block p,
+.vulnerability-drawer .report-draft-tags span,
+.vulnerability-drawer .report-draft-points strong,
+.vulnerability-drawer .report-draft-list li {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.vulnerability-drawer .drawer-fact-id {
+  text-transform: none;
 }
 
 .drawer-info-grid {
@@ -3702,6 +3730,7 @@ input[aria-invalid="true"] {
 .report-draft-heading {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   min-width: 0;
 }
@@ -3815,7 +3844,6 @@ input[aria-invalid="true"] {
   font-weight: 600;
   font-family: var(--mono);
   letter-spacing: 0.04em;
-  text-transform: uppercase;
 }
 
 .report-draft-summary p,
@@ -3886,7 +3914,6 @@ input[aria-invalid="true"] {
   font-size: var(--fs-xs);
   font-weight: 600;
   font-family: var(--mono);
-  text-transform: uppercase;
   letter-spacing: 0.04em;
 }
 
@@ -5658,6 +5685,24 @@ strong {
   font-size: var(--fs-md);
 }
 
+.template-card h3,
+.template-description,
+.template-section p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.template-editor input,
+.template-editor textarea {
+  min-width: 0;
+}
+
+.template-editor textarea {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .template-foot {
   display: flex;
   align-items: center;
@@ -5685,6 +5730,13 @@ strong {
 .template-foot .card-actions {
   margin: 0;
   gap: 8px;
+}
+
+@media (max-width: 760px) {
+  .template-grid,
+  .template-editor .two-col {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* --- Dashboard ----------------------------------------------- */
@@ -6210,6 +6262,12 @@ strong {
   min-width: 0;
   display: grid;
   gap: 3px;
+}
+
+.notification-item-main strong,
+.notification-item-main p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .notification-item-main strong {
@@ -6822,6 +6880,9 @@ strong {
   color: #0f172a;
   font-size: var(--fs-md);
   font-weight: 620;
+}
+
+.worker-node-stats strong {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -6894,6 +6955,18 @@ strong {
 
 .worker-node-history {
   margin-top: -2px;
+}
+
+.workers-console-page .worker-node-title h3,
+.workers-console-page .worker-node-title p,
+.workers-console-page .worker-node-task,
+.workers-console-page .worker-node-meta strong,
+.workers-console-page .worker-node-tags span,
+.workers-console-page .worker-node-history article,
+.workers-console-page .workers-observability-list article,
+.workers-console-page .workers-task-mix-item {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 1320px) {

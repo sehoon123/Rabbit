@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bell, CheckCheck, Inbox, Loader2, Trash2 } from "lucide-react";
 
 import { apiRequest } from "../../api";
+import { errorMessageDescriptor } from "../../i18n/core.js";
 import { useI18n } from "../../i18n/index.jsx";
-import { clampText, cn, groupNotificationsByDate, go, notificationLevelLabel } from "../../utils";
+import { cn, groupNotificationsByDate, go, notificationLevelLabel } from "../../utils";
 
 export default function NotificationBell({ setToast }) {
   const { t, formatDateTime } = useI18n();
@@ -42,9 +43,9 @@ export default function NotificationBell({ setToast }) {
     if (!setToast) return;
     setToast({
       type: "danger",
-      message: error.message,
-      messageKey: error.messageKey || (!error.message ? fallbackKey : undefined),
-      messageParams: error.messageParams,
+      ...(error?.message
+        ? { message: error.message, uncertain: error.uncertain }
+        : errorMessageDescriptor(error, { messageKey: fallbackKey })),
     });
   }, [setToast]);
 
@@ -193,7 +194,7 @@ export default function NotificationBell({ setToast }) {
                       <span className="sr-only">{notificationLevelLabel(t, item.level || "info")}</span>
                       <span className="notification-item-main">
                         <strong>{item.title}</strong>
-                        {item.body && <p>{clampText(item.body, 90)}</p>}
+                        {item.body && <p>{item.body}</p>}
                         <small>{formatDateTime(item.created_at)}</small>
                       </span>
                     </button>

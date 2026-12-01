@@ -31,6 +31,7 @@ export const TASK_TYPES = Object.freeze(["decide", "execute"]);
 
 const LABEL_KEYS = Object.freeze({
   severity: { critical: "severity.critical", high: "severity.high", medium: "severity.medium", low: "severity.low" },
+  review: { confirmed: "review.confirmed", ignored: "review.ignored" },
   project: { active: "projectStatus.active", stopped: "projectStatus.stopped", completed: "projectStatus.completed" },
   goal: { achieved: "goalStatus.achieved", in_progress: "goalStatus.in_progress", blocked: "goalStatus.blocked", completed: "goalStatus.completed", active: "goalStatus.active" },
   step: { pending: "stepStatus.pending", in_progress: "stepStatus.in_progress", completed: "stepStatus.completed", abandoned: "stepStatus.abandoned", concluded: "stepStatus.concluded", unclaimed: "stepStatus.unclaimed" },
@@ -40,6 +41,25 @@ const LABEL_KEYS = Object.freeze({
   health: { error: "health.error", warning: "health.warning", normal: "health.normal", ok: "health.ok" },
   outcome: { success: "outcome.success", failed: "outcome.failed", rejected: "outcome.rejected", released: "outcome.released" },
   notification: { info: "notification.info", success: "notification.success", warning: "notification.warning", danger: "notification.danger" },
+  // Trace enums come from the executions table and the server's trace artifact validation.
+  traceKind: { decide: "trace.kindDecide", execute: "trace.kindExecute" },
+  tracePhase: {
+    decide: "trace.kindDecide",
+    execute: "trace.kindExecute",
+    execute_conclude: "trace.phaseConclude",
+    execute_conclude_format: "trace.phaseConcludeFormat",
+  },
+  traceStatus: {
+    claimed: "trace.statusClaimed",
+    running: "lifecycle.running",
+    succeeded: "trace.statusSucceeded",
+    failed: "outcome.failed",
+    rejected: "outcome.rejected",
+    cancelled: "trace.cancelled",
+    expired: "trace.statusExpired",
+    uncertain: "lifecycle.uncertain",
+  },
+  traceToolStatus: { completed: "stepStatus.completed", interrupted: "trace.toolInterrupted" },
 });
 
 function runtimeLabel(t, family, value, {
@@ -60,6 +80,7 @@ function runtimeLabel(t, family, value, {
 }
 
 export const severityLabel = (t, value, options) => runtimeLabel(t, "severity", value, options);
+export const reviewStatusLabel = (t, value, options) => runtimeLabel(t, "review", value, options);
 export const projectStatusLabel = (t, value, options) => runtimeLabel(t, "project", value, options);
 export const goalStatusLabel = (t, value, options) => runtimeLabel(t, "goal", value, options);
 export const stepStatusLabel = (t, value, options) => runtimeLabel(t, "step", value, options);
@@ -69,6 +90,14 @@ export const sourceLabel = (t, value, options) => runtimeLabel(t, "source", valu
 export const healthLabel = (t, value, options) => runtimeLabel(t, "health", value, options);
 export const outcomeLabel = (t, value, options) => runtimeLabel(t, "outcome", value, options);
 export const notificationLevelLabel = (t, value, options) => runtimeLabel(t, "notification", value, options);
+export const traceKindLabel = (t, value, options) => runtimeLabel(t, "traceKind", value, options);
+export const tracePhaseLabel = (t, value, options) => runtimeLabel(t, "tracePhase", value, options);
+export const traceStatusLabel = (t, value, options) => runtimeLabel(t, "traceStatus", value, options);
+
+export function traceToolStatusLabel(t, status, isError, options) {
+  if (isError && hasOwn(LABEL_KEYS.traceToolStatus, status)) return t("trace.toolError");
+  return runtimeLabel(t, "traceToolStatus", status, options);
+}
 
 export function severityMeta(t, value) {
   return { ...(hasOwn(SEVERITY_META, value) ? SEVERITY_META[value] : { tone: "muted" }), label: severityLabel(t, value) };
@@ -160,6 +189,12 @@ export function pageLoadErrorDescriptor(error, fallbackKey) {
   return { type: "danger", ...errorMessageDescriptor(error, { messageKey: fallbackKey }) };
 }
 
+export function traceLoadErrorDescriptor(error, fallbackKey) {
+  return error?.message
+    ? { message: error.message, uncertain: error.uncertain }
+    : errorMessageDescriptor(error, { messageKey: fallbackKey });
+}
+
 export function groupNotificationsByDate(items) {
   const groups = new Map();
   for (const item of items) {
@@ -168,6 +203,12 @@ export function groupNotificationsByDate(items) {
     groups.get(key).push(item);
   }
   return [...groups.entries()];
+}
+
+export function preventComposedEnterSubmit(event) {
+  if (event.key === "Enter" && (event.isComposing || event.nativeEvent?.isComposing)) {
+    event.preventDefault();
+  }
 }
 
 export function shouldOpenVulnerabilityFromKey(event) {

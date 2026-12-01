@@ -2,8 +2,23 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 
+import { LIFECYCLE_BLOCKER_MESSAGE_KEYS, lifecycleProgressMeta } from "../projectLifecycle.js";
+import {
+  confidenceLabel,
+  goalStatusLabel,
+  healthLabel,
+  notificationLevelLabel,
+  outcomeLabel,
+  projectStatusLabel,
+  severityLabel,
+  sourceLabel,
+  stepStatusLabel,
+  workerStatusLabel,
+} from "../utils.js";
+import { batchWorkerTestSuccessMessage, workerTestSuccessMessage } from "../workerPresets.js";
 import {
   DEFAULT_LOCALE,
+  DICTIONARIES,
   DISPLAY_TIME_ZONE,
   KOREAN_FALLBACK_ALLOWLIST,
   LOCALE_STORAGE_KEY,
@@ -65,8 +80,66 @@ test("missing warning history can remain provider-scoped across locale switches"
 
 test("dictionary parity permits only the reviewed Korean fallback allowlist", () => {
   const parity = dictionaryParity();
-  assert.deepEqual(parity.missingKorean.sort(), [...KOREAN_FALLBACK_ALLOWLIST].sort());
+  assert.deepEqual(parity.missingKorean, ["locale.englishName"]);
+  assert.deepEqual(KOREAN_FALLBACK_ALLOWLIST, parity.missingKorean);
   assert.deepEqual(parity.extraKorean, []);
+});
+
+test("all dictionary values are non-empty strings", () => {
+  for (const [locale, dictionary] of Object.entries(DICTIONARIES)) {
+    for (const [key, value] of Object.entries(dictionary)) {
+      assert.ok(typeof value === "string" && value.trim().length > 0, `${locale}: ${key}`);
+    }
+  }
+});
+
+test("shared dictionary keys use the same set of named placeholders", () => {
+  const namedPlaceholders = (text) => new Set(
+    Array.from(text.matchAll(/\{([A-Za-z][A-Za-z0-9_]*)\}/g), ([, name]) => name),
+  );
+  const { en, "ko-KR": ko } = DICTIONARIES;
+  for (const [key, english] of Object.entries(en)) {
+    if (Object.hasOwn(ko, key)) {
+      assert.deepEqual(namedPlaceholders(ko[key]), namedPlaceholders(english), key);
+    }
+  }
+});
+
+test("closed runtime labels and descriptor selections have keys in both dictionaries", () => {
+  const runtimeLabels = [
+    [severityLabel, ["critical", "high", "medium", "low"]],
+    [projectStatusLabel, ["active", "stopped", "completed"]],
+    [goalStatusLabel, ["achieved", "in_progress", "blocked", "completed", "active"]],
+    [stepStatusLabel, ["pending", "in_progress", "completed", "abandoned", "concluded", "unclaimed"]],
+    [workerStatusLabel, ["idle", "busy", "offline", "disabled"]],
+    [confidenceLabel, ["confirmed", "supported", "tentative", "unverified"]],
+    [sourceLabel, ["vulnerability", "fact", "hint"]],
+    [healthLabel, ["error", "warning", "normal", "ok"]],
+    [outcomeLabel, ["success", "failed", "rejected", "released"]],
+    [notificationLevelLabel, ["info", "success", "warning", "danger"]],
+  ];
+  const lifecycleStates = ["ready", "running", "attention_required", "stopped", "completed"];
+  const sdk = { type: "pi", pi_execute_backend: "sdk" };
+  const cli = { type: "pi", pi_execute_backend: "cli" };
+  const keyOnly = (key) => key;
+  const keys = [
+    ...runtimeLabels.flatMap(([label, values]) => values.map((value) => label(keyOnly, value))),
+    ...lifecycleStates.map((progress_state) => lifecycleProgressMeta(keyOnly, { progress_state }).label),
+    ...Object.values(LIFECYCLE_BLOCKER_MESSAGE_KEYS),
+    ...[sdk, cli].map((worker) => workerTestSuccessMessage(worker, "worker").messageKey),
+    ...[[cli], [sdk], [sdk, cli]].map((workers) => batchWorkerTestSuccessMessage(workers, workers.length).messageKey),
+  ];
+  for (const [locale, dictionary] of Object.entries(DICTIONARIES)) {
+    for (const key of keys) {
+      assert.ok(Object.hasOwn(dictionary, key), `missing ${locale} key: ${key}`);
+    }
+  }
+});
+
+test("dictionaries do not contain the unused time.invalid key", () => {
+  for (const [locale, dictionary] of Object.entries(DICTIONARIES)) {
+    assert.ok(!Object.hasOwn(dictionary, "time.invalid"), `${locale} contains the unused time.invalid key`);
+  }
 });
 
 test("locale persistence and document lang application tolerate denied storage", () => {

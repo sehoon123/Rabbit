@@ -5,6 +5,12 @@ import {
   workerDraftForPiBackend,
   workerTestSuccessMessage,
 } from "./workerPresets.js";
+import {
+  workerLoadErrorDescriptor,
+  workerModelLabel,
+  workerModelSearchText,
+  workerTestFailureDescriptor,
+} from "./workerPresentation.js";
 import { startBoundedTraceRefresh } from "./traceRefresh.js";
 import cytoscape from "cytoscape";
 import dagre from "cytoscape-dagre";
@@ -71,6 +77,8 @@ import {
 } from "./authGeneration";
 import {
   PROJECT_REOPEN_DESCRIPTION_SEED,
+  buildProjectCreateBody,
+  buildProjectHintRequest,
   buildProjectReopenRequest,
   createProjectStatusController,
   createTextActionDraftController,
@@ -114,6 +122,13 @@ import {
   buildSettingsCleanupRequest,
   buildSettingsUpdateRequest,
 } from "./settingsOperations.js";
+import {
+  TEMPLATE_CATEGORIES,
+  buildTemplateCreateRequest,
+  templateCategory,
+  templateDeleteConfirmation,
+} from "./templatePresentation.js";
+import { clientReportDownloadFilename, reportModelReadyDescriptor, vulnerabilityReportErrorDescriptor } from "./vulnerabilityReportPresentation.js";
 import NotificationBell from "./components/notifications/NotificationBell";
 import {
   Badge,
@@ -136,20 +151,29 @@ import {
   cn,
   confidenceLabel,
   go,
+  goalStatusLabel,
   goalStatusMeta,
   healthLabel as localizedHealthLabel,
   offsetDateKey,
   outcomeLabel,
   parseHash,
-  parseHintLines,
   pageLoadErrorDescriptor,
+  preventComposedEnterSubmit,
   projectCampaignEvidenceModel,
   projectCardEvidenceModel,
   projectStatusMeta,
+  reviewStatusLabel,
   severityLabel as localizedSeverityLabel,
   severityMeta,
   shouldOpenVulnerabilityFromKey,
   sourceLabel,
+  stepStatusLabel,
+  traceKindLabel,
+  traceLoadErrorDescriptor,
+  tracePhaseLabel,
+  traceStatusLabel,
+  traceToolStatusLabel,
+  workerStatusLabel,
   workerStatusMeta,
 } from "./utils";
 
@@ -1148,7 +1172,7 @@ function AuthPage({ onAuthed, setToast }) {
               </button>
               <button
                 type="button"
-                onClick={() => setToast({ type: "info", message: t("auth.phoneUnavailable") })}
+                onClick={() => setToast({ type: "info", messageKey: "auth.phoneUnavailable" })}
               >
                 {t("auth.phoneLogin")}
               </button>
@@ -1170,7 +1194,7 @@ function AuthPage({ onAuthed, setToast }) {
               </div>
             </div>
           )}
-          <form className="stack-form auth-stack-form" onSubmit={submit}>
+          <form className="stack-form auth-stack-form" onSubmit={submit} onKeyDown={preventComposedEnterSubmit}>
             <label>
               <span>{t("auth.username")}</span>
               <input
@@ -2210,6 +2234,7 @@ function ProjectCampaignPreview({ campaign, loading }) {
 }
 
 function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
+  const { t } = useI18n();
   const [form, setForm] = useState({
     title: initial?.title || "",
     origin: initial?.origin || "",
@@ -2221,16 +2246,11 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
 
   const submit = async (event) => {
     event.preventDefault();
-    const body = {
-      title: form.title,
-      origin: form.origin,
-      goal: form.goal,
-      hints: parseHintLines(form.hints, HUMAN_WORKER),
-    };
+    const body = buildProjectCreateBody(form);
     pendingSubmission.current = prepareProjectSubmission(pendingSubmission.current, body);
     setSaving(true);
     try {
-      const detail = await runAction("项目已创建", () =>
+      const detail = await runAction({ messageKey: "projects.created" }, () =>
         apiRequest("/projects", {
           method: "POST",
           body,
@@ -2247,15 +2267,15 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
   };
 
   return (
-    <Modal title="새 프로젝트" subtitle="시작점, 목표, 필요한 힌트를 정의하면 Worker가 Fact 그래프를 따라 진행합니다." onClose={onClose} wide>
-      <form className="stack-form modal-body" onSubmit={submit}>
+    <Modal title={t("projects.new")} subtitle={t("projects.createHelp")} onClose={onClose} wide>
+      <form className="stack-form modal-body" onSubmit={submit} onKeyDown={preventComposedEnterSubmit}>
         <label>
-          <span>프로젝트 이름</span>
+          <span>{t("projects.name")}</span>
           <input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} required />
         </label>
         <div className="two-col">
           <label>
-            <span>시작점</span>
+            <span>{t("graph.origin")}</span>
             <textarea
               value={form.origin}
               onChange={(event) => setForm({ ...form, origin: event.target.value })}
@@ -2264,7 +2284,7 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
             />
           </label>
           <label>
-            <span>목표</span>
+            <span>{t("graph.goal")}</span>
             <textarea
               value={form.goal}
               onChange={(event) => setForm({ ...form, goal: event.target.value })}
@@ -2274,21 +2294,21 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
           </label>
         </div>
         <label>
-          <span>초기 힌트</span>
+          <span>{t("projects.initialHints")}</span>
           <textarea
             value={form.hints}
             onChange={(event) => setForm({ ...form, hints: event.target.value })}
             rows={4}
-            placeholder="한 줄에 힌트 하나"
+            placeholder={t("projects.initialHintsPlaceholder")}
           />
         </label>
         <div className="modal-footer">
           <button className="ghost-button" type="button" onClick={onClose}>
-            취소
+            {t("common.cancel")}
           </button>
           <button className="primary-button compact" type="submit" disabled={saving}>
             {saving ? <Loader2 className="spin" size={18} /> : <Plus size={18} />}
-            프로젝트 만들기
+            {t("projects.create")}
           </button>
         </div>
       </form>
@@ -2581,7 +2601,7 @@ function ProjectWorkspace({
       if (!isCurrentRequest()) return;
       setDetailRequestState((current) => failProjectDetailRequest(current, generation));
       setCampaign(null);
-      setToast({ type: "danger", ...toastMessage(error, "프로젝트를 불러오지 못했습니다") });
+      setToast(pageLoadErrorDescriptor(error, "workspace.loadFailed"));
     } finally {
       if (finishLoading && isCurrentRequest()) setLoading(false);
     }
@@ -2603,7 +2623,7 @@ function ProjectWorkspace({
       setExecutionTraceError(null);
     } catch (error) {
       if (!isCurrentRequest()) return;
-      setExecutionTraceError(error?.message || "실행 기록 목록을 불러오지 못했습니다");
+      setExecutionTraceError(traceLoadErrorDescriptor(error, "trace.listLoadFailed"));
     }
   }, [actorId, authController, projectId]);
 
@@ -2701,7 +2721,7 @@ function ProjectWorkspace({
       setModal(null);
       return;
     }
-    await runAction("项目名称已更新", () =>
+    await runAction({ messageKey: "workspace.renamed" }, () =>
       apiRequest(`/projects/${project.id}/title`, { method: "PUT", body: { title } }),
     );
     setModal(null);
@@ -2732,9 +2752,9 @@ function ProjectWorkspace({
     if (!reviewedAuthority?.canResume) return;
     const reviewedLifecycleEpoch = reviewedAuthority.projectEpoch;
     const ok = await confirmAction({
-      title: t("lifecycle.resumeConfirmTitle"),
-      message: t("lifecycle.resumeConfirmMessage"),
-      confirmLabel: t("lifecycle.resumeAction"),
+      title: { messageKey: "lifecycle.resumeConfirmTitle" },
+      message: { messageKey: "lifecycle.resumeConfirmMessage" },
+      confirmLabel: { messageKey: "lifecycle.resumeAction" },
     });
     if (!ok) return;
     const currentAuthority = lifecycleAuthorityRef.current;
@@ -2844,10 +2864,10 @@ function ProjectWorkspace({
 
   const deleteProject = async () => {
     const ok = await confirmAction({
-      title: "프로젝트 삭제",
-      message: `프로젝트 “${project.title}”을(를) 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.`,
+      title: { messageKey: "projects.deleteTitle" },
+      message: { messageKey: "projects.deleteMessage", messageParams: { title: project.title } },
       tone: "danger",
-      confirmLabel: "삭제",
+      confirmLabel: { messageKey: "projects.deleteConfirm" },
     });
     if (!ok) return;
     const snapshot = authController.capture();
@@ -2858,11 +2878,11 @@ function ProjectWorkspace({
       discard: (originActorId, originProjectId) =>
         statusController.discard(originActorId, originProjectId),
       onCurrentSuccess: () => {
-        setToast({ type: "success", message: "프로젝트를 삭제했습니다" });
+        setToast({ type: "success", messageKey: "projects.deleted" });
         go("#/projects");
       },
       onCurrentError: (error) => {
-        setToast({ type: "danger", ...toastMessage(error, "操作失败") });
+        setToast({ type: "danger", ...toastMessage(error, { messageKey: "common.operationFailed" }) });
       },
     });
   };
@@ -2872,17 +2892,17 @@ function ProjectWorkspace({
   };
 
   if (loading) {
-    return <EmptyState icon={Loader2} title="正在载入图谱" />;
+    return <EmptyState icon={Loader2} title={t("workspace.loading")} />;
   }
 
   if (!detail) {
     return (
       <EmptyState
         icon={AlertTriangle}
-        title="项目不可用"
+        title={t("workspace.unavailable")}
         action={
           <button className="primary-outline" type="button" onClick={() => go("#/projects")}>
-            返回项目
+            {t("workspace.backToProjects")}
           </button>
         }
       />
@@ -2890,11 +2910,17 @@ function ProjectWorkspace({
   }
 
   const status = projectStatusMeta(t, project.status);
+  const pendingStatusTarget = pendingStatusSubmission?.targetStatus;
+  const pendingActionLabel = pendingStatusTarget === "stopped"
+    ? t("projects.stopAction")
+    : pendingStatusTarget === "active"
+      ? t("projects.resumeAction")
+      : pendingStatusTarget;
 
   return (
     <>
       <section className="workspace-header">
-        <button className="icon-button" type="button" onClick={() => go("#/projects")}>
+        <button className="icon-button" type="button" aria-label={t("workspace.backToProjects")} onClick={() => go("#/projects")}>
           <ArrowLeft size={20} />
         </button>
         <div className="workspace-title">
@@ -2906,8 +2932,8 @@ function ProjectWorkspace({
         </div>
         <div className="workspace-actions">
           <div className="status-pill">
-            <span>Fact {facts.length}개</span>
-            <span>Step {steps.length}개</span>
+            <span>{t("workspace.factCount", { count: facts.length })}</span>
+            <span>{t("workspace.stepCount", { count: steps.length })}</span>
           </div>
           <button className="ghost-button compact" type="button" onClick={() => exportProject("yaml")}>
             <Download size={16} />
@@ -2915,7 +2941,7 @@ function ProjectWorkspace({
           </button>
           <button className="ghost-button compact" type="button" onClick={() => exportProject("timeline")}>
             <Clock size={16} />
-            타임라인
+            {t("workspace.timeline")}
           </button>
           {pendingStatusSubmission ? (
             <button
@@ -2930,13 +2956,13 @@ function ProjectWorkspace({
                 ? <Loader2 className="spin" size={16} />
                 : <RefreshCw size={16} />}
               {statusSubmissionInFlight
-                ? "기존 상태 명령을 다시 보내는 중"
-                : `${pendingStatusSubmission.targetStatus === "stopped" ? "중지" : "재개"} 명령 다시 시도`}
+                ? t("projects.retryingOriginalStatusCommand")
+                : t("projects.retryStatusCommand", { action: pendingActionLabel })}
             </button>
           ) : project.status === "active" ? (
             <button className="ghost-button compact warning" type="button" onClick={() => updateStatus("stopped")}>
               <Square size={16} />
-              중지
+              {t("projects.stop")}
             </button>
           ) : project.status === "stopped" ? (
             <button
@@ -2954,16 +2980,16 @@ function ProjectWorkspace({
           ) : (
             <button className="ghost-button compact" type="button" onClick={() => setModal("reopen")}>
               <RefreshCw size={16} />
-              다시 열기
+              {t("projects.reopen")}
             </button>
           )}
           <button className="ghost-button compact danger" type="button" onClick={deleteProject}>
             <Trash2 size={16} />
-            삭제
+            {t("projects.delete")}
           </button>
           <button className="ghost-button compact" type="button" onClick={load}>
             <RefreshCw size={16} />
-            새로고침
+            {t("common.refresh")}
           </button>
         </div>
       </section>
@@ -2996,10 +3022,10 @@ function ProjectWorkspace({
         <div className="graph-panel">
           <div className="graph-controls">
           <div className="graph-toolbar">
-            <button className="ghost-button compact" type="button" aria-label="그래프 맞춤" title="그래프 맞춤" onClick={() => window.dispatchEvent(new Event("rabbit:fit-graph"))}>
+            <button className="ghost-button compact" type="button" aria-label={t("workspace.fitGraph")} title={t("workspace.fitGraph")} onClick={() => window.dispatchEvent(new Event("rabbit:fit-graph"))}>
               <Maximize2 size={16} />
             </button>
-            <select value={layout} onChange={(event) => setLayout(event.target.value)}>
+            <select aria-label={t("workspace.graphLayout")} value={layout} onChange={(event) => setLayout(event.target.value)}>
               <option value="dagre_tb">Dagre ↓</option>
               <option value="dagre_lr">Dagre →</option>
               <option value="klay_tb">Klay ↓</option>
@@ -3011,7 +3037,7 @@ function ProjectWorkspace({
           <div className="graph-actions">
             <button className="primary-outline compact" type="button" onClick={() => setModal("intent")}>
               <Plus size={16} />
-              Step
+              {t("workspace.addStep")}
             </button>
             <button
               className="primary-outline compact success"
@@ -3020,15 +3046,15 @@ function ProjectWorkspace({
               disabled={!selectedStep || selectedStep.to}
             >
               <CheckCircle2 size={16} />
-              완료
+              {t("workspace.concludeStep")}
             </button>
             <button className="primary-outline compact warning" type="button" onClick={() => setModal("hint")}>
               <Sparkles size={16} />
-              힌트
+              {t("workspace.addHint")}
             </button>
             <button className="primary-outline compact" type="button" onClick={() => setModal("complete")}>
               <ShieldAlert size={16} />
-              프로젝트 요약
+              {t("workspace.completeTitle")}
             </button>
           </div>
           </div>
@@ -3050,12 +3076,11 @@ function ProjectWorkspace({
       </section>
       {modal === "intent" && (
         <IntentModal
-          title="실행 Step 추가"
           fromIds={selectedFactIds}
           facts={facts}
           onClose={() => setModal(null)}
           onSubmit={async (payload) => {
-            await runAction("Step을 만들었습니다", () =>
+            await runAction({ messageKey: "workspace.stepCreated" }, () =>
               apiRequest(`/projects/${project.id}/steps`, { method: "POST", body: payload }),
             );
             setModal(null);
@@ -3065,11 +3090,11 @@ function ProjectWorkspace({
       )}
       {modal === "conclude" && selectedStep && (
         <TextActionModal
-          title={`Step 완료 ${selectedStep.id}`}
-          label="생성된 Fact"
+          title={t("workspace.concludeTitle", { id: selectedStep.id })}
+          label={t("workspace.resultingFact")}
           onClose={() => setModal(null)}
           onSubmit={async (description) => {
-            await runAction("Step을 완료했습니다", () =>
+            await runAction({ messageKey: "workspace.stepConcluded" }, () =>
               apiRequest(`/projects/${project.id}/steps/${selectedStep.id}/conclude`, {
                 method: "POST",
                 body: { worker: selectedStep.worker || HUMAN_WORKER, description },
@@ -3082,18 +3107,12 @@ function ProjectWorkspace({
       )}
       {modal === "hint" && (
         <TextActionModal
-          title="프로젝트 힌트 추가"
-          label="힌트 내용"
+          title={t("workspace.addHint")}
+          label={t("workspace.hintContent")}
           onClose={() => setModal(null)}
           onSubmit={async (content, submissionKey) => {
-            await runAction("힌트를 추가했습니다", () =>
-              apiRequest(`/projects/${project.id}/hints`, {
-                method: "POST",
-                body: { content, creator: HUMAN_WORKER },
-                headers: { "Idempotency-Key": submissionKey },
-                receiptBacked: true,
-              }),
-            );
+            const request = buildProjectHintRequest(project.id, content, submissionKey);
+            await runAction({ messageKey: "workspace.hintAdded" }, () => apiRequest(request.path, request.options));
             setModal(null);
             await load();
           }}
@@ -3101,11 +3120,11 @@ function ProjectWorkspace({
       )}
       {modal === "complete" && (
         <TextActionModal
-          title="프로젝트 요약"
-          label="요약 결론"
+          title={t("workspace.completeTitle")}
+          label={t("workspace.completeDescription")}
           onClose={() => setModal(null)}
           onSubmit={async (description) => {
-            await runAction("프로젝트를 완료했습니다", () =>
+            await runAction({ messageKey: "workspace.completed" }, () =>
               apiRequest(`/projects/${project.id}/complete`, {
                 method: "POST",
                 body: { from: selectedFactIds, worker: HUMAN_WORKER, description },
@@ -3118,11 +3137,11 @@ function ProjectWorkspace({
       )}
       {modal === "reopen" && (
         <TextActionModal
-          title="프로젝트 다시 열기"
-          label="다시 여는 이유"
+          title={t("projects.reopenProject")}
+          label={t("projects.reopenReason")}
           onClose={() => setModal(null)}
           onSubmit={async (description) => {
-            await runAction("프로젝트를 다시 열었습니다", () =>
+            await runAction({ messageKey: "projects.reopened" }, () =>
               apiRequest(`/projects/${project.id}/reopen`, {
                 method: "POST",
                 body: { creator: HUMAN_WORKER, description },
@@ -3135,11 +3154,11 @@ function ProjectWorkspace({
       )}
       {modal === "title" && (
         <TextActionModal
-          title="프로젝트 이름 변경"
-          label="프로젝트 이름"
+          title={t("workspace.renameTitle")}
+          label={t("projects.name")}
           multiline={false}
           defaultValue={project.title}
-          submitLabel="이름 저장"
+          submitLabel={t("workspace.saveName")}
           onClose={() => setModal(null)}
           onSubmit={submitTitle}
         />
@@ -3823,8 +3842,8 @@ function traceValueText(value) {
   return JSON.stringify(value, null, 2);
 }
 
-function ExecutionTraceHistory({ projectId, traces, loadError = null, title = "실행 기록" }) {
-  const { formatDateTime } = useI18n();
+function ExecutionTraceHistory({ projectId, traces, loadError = null, title }) {
+  const { t, formatDateTime } = useI18n();
   const [openExecutionId, setOpenExecutionId] = useState(null);
   const [documents, setDocuments] = useState({});
   const [errors, setErrors] = useState({});
@@ -3847,7 +3866,7 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title = "�
     } catch (error) {
       setErrors((current) => ({
         ...current,
-        [executionId]: error?.message || "실행 기록을 불러오지 못했습니다",
+        [executionId]: traceLoadErrorDescriptor(error, "trace.documentLoadFailed"),
       }));
     } finally {
       setLoadingId((current) => (current === executionId ? null : current));
@@ -3858,17 +3877,17 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title = "�
     <section className="execution-trace-history">
       <div className="execution-trace-heading">
         <div>
-          <span>진단 기록</span>
-          <h4>{title}</h4>
+          <span>{t("trace.diagnostics")}</span>
+          <h4>{title ?? t("trace.title")}</h4>
         </div>
         <Badge tone="muted">{traces.length}</Badge>
       </div>
-      <p className="execution-trace-warning">
-        이 기록은 도구 실행을 확인하기 위한 진단 정보입니다. Fact, Finding, 예약 또는 보고 권한을 부여하지 않습니다.
-      </p>
-      {loadError && <p className="execution-trace-error">실행 기록 목록 오류: {loadError}</p>}
+      <p className="execution-trace-warning">{t("trace.warning")}</p>
+      {loadError && (
+        <p className="execution-trace-error">{t("trace.listError")}: {resolveLocalizedMessage(loadError, t)}</p>
+      )}
       {!loadError && traces.length === 0 ? (
-        <p className="execution-trace-empty">저장된 실행 기록이 없습니다.</p>
+        <p className="execution-trace-empty">{t("trace.empty")}</p>
       ) : traces.length > 0 ? (
         <div className="execution-trace-list">
           {traces.map((trace) => {
@@ -3883,11 +3902,11 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title = "�
                   aria-expanded={isOpen}
                 >
                   <div>
-                    <strong>{trace.execution_kind === "decide" ? "판단" : "실행"}</strong>
+                    <strong>{traceKindLabel(t, trace.execution_kind)}</strong>
                     <code>{trace.execution_id}</code>
                   </div>
                   <div className="execution-trace-summary-meta">
-                    <span>{trace.status}</span>
+                    <span>{traceStatusLabel(t, trace.status)}</span>
                     <span>{trace.worker}</span>
                     <span>{formatDateTime(trace.trace_created_at)}</span>
                   </div>
@@ -3895,20 +3914,20 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title = "�
                 {isOpen && (
                   <div className="execution-trace-document">
                     {loadingId === trace.execution_id && (
-                      <p><Loader2 className="spin" size={16} /> 기록을 불러오는 중입니다.</p>
+                      <p role="status"><Loader2 className="spin" size={16} /> {t("trace.loading")}</p>
                     )}
                     {errors[trace.execution_id] && (
-                      <p className="execution-trace-error">{errors[trace.execution_id]}</p>
+                      <p className="execution-trace-error">{resolveLocalizedMessage(errors[trace.execution_id], t)}</p>
                     )}
                     {document && (
                       <>
                         <div className="execution-trace-flags">
                           <Badge tone={document.complete ? "success" : "warning"}>
-                            {document.complete ? "전체 기록" : "일부 기록"}
+                            {document.complete ? t("trace.complete") : t("trace.partial")}
                           </Badge>
-                          <span>도구 {document.summary.tool_count}개</span>
-                          <span>파싱 오류 {document.summary.parse_errors}개</span>
-                          <span>redaction: {document.redaction}</span>
+                          <span>{t("trace.toolCount")}: {document.summary.tool_count}</span>
+                          <span>{t("trace.parseErrorCount")}: {document.summary.parse_errors}</span>
+                          <span>{t("trace.redaction")}: {document.redaction}</span>
                         </div>
                         {document.phases.map((phase, phaseIndex) => (
                           <section
@@ -3916,14 +3935,14 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title = "�
                             key={`${trace.execution_id}-${phase.phase}-${phaseIndex}`}
                           >
                             <header>
-                              <strong>{phase.phase}</strong>
-                              <span>exit: {phase.returncode ?? "—"}</span>
-                              {phase.timed_out && <Badge tone="warning">시간 초과</Badge>}
-                              {phase.cancelled && <Badge tone="warning">중지됨</Badge>}
+                              <strong>{tracePhaseLabel(t, phase.phase)}</strong>
+                              <span>{t("trace.exitCode")}: {phase.returncode ?? "—"}</span>
+                              {phase.timed_out && <Badge tone="warning">{t("trace.timedOut")}</Badge>}
+                              {phase.cancelled && <Badge tone="warning">{t("trace.cancelled")}</Badge>}
                             </header>
-                            {phase.cancel_reason && <p>reason: {phase.cancel_reason}</p>}
+                            {phase.cancel_reason && <p>{t("trace.cancelReason")}: {phase.cancel_reason}</p>}
                             {phase.tools.length === 0 ? (
-                              <p className="execution-trace-empty">이 단계에는 기록된 도구 호출이 없습니다.</p>
+                              <p className="execution-trace-empty">{t("trace.noTools")}</p>
                             ) : (
                               <div className="execution-tool-list">
                                 {phase.tools.map((tool, toolIndex) => (
@@ -3935,16 +3954,16 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title = "�
                                       <strong>{tool.name}</strong>
                                       <code>{tool.call_id}</code>
                                       <Badge tone={tool.is_error ? "danger" : tool.status === "completed" ? "success" : "warning"}>
-                                        {tool.is_error ? "오류" : tool.status === "completed" ? "완료" : "중단"}
+                                        {traceToolStatusLabel(t, tool.status, tool.is_error)}
                                       </Badge>
                                       {tool.duration_ms !== null && <span>{tool.duration_ms}ms</span>}
                                     </header>
                                     <details>
-                                      <summary>입력 인수</summary>
+                                      <summary>{t("trace.arguments")}</summary>
                                       <pre>{traceValueText(tool.arguments)}</pre>
                                     </details>
                                     <details>
-                                      <summary>실행 결과</summary>
+                                      <summary>{t("trace.result")}</summary>
                                       <pre>{traceValueText(tool.result)}</pre>
                                     </details>
                                   </article>
@@ -3967,7 +3986,7 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title = "�
 }
 
 function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timeline, executionTraces, executionTraceError, onRefresh, runAction }) {
-  const { formatDateTime } = useI18n();
+  const { t, formatDateTime } = useI18n();
   const facts = detail.facts;
   const steps = detail.steps;
   const fact = selected?.type === "fact" ? facts.find((item) => item.id === selected.id) : null;
@@ -3981,15 +4000,15 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
     ? executionTraces.filter((trace) => trace.step_id === step.id)
     : [];
   const tabs = [
-    ["details", "상세", null],
-    ["hints", "힌트", detail.hints.length],
-    ["logs", "실행 기록", executionTraces.length],
-    ["timeline", "타임라인", timeline.length],
+    ["details", t("inspector.details"), null],
+    ["hints", t("inspector.hints"), detail.hints.length],
+    ["logs", t("trace.title"), executionTraces.length],
+    ["timeline", t("workspace.timeline"), timeline.length],
   ];
 
   const claimStep = async () => {
     if (!step) return;
-    await runAction("Step을 수동 할당했습니다", () =>
+    await runAction({ messageKey: "inspector.stepClaimed" }, () =>
       apiRequest(`/projects/${detail.project.id}/steps/${step.id}/heartbeat`, {
         method: "POST",
         body: { worker: HUMAN_WORKER },
@@ -4000,7 +4019,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
 
   const releaseStep = async () => {
     if (!step) return;
-    await runAction("Step 할당을 해제했습니다", () =>
+    await runAction({ messageKey: "inspector.stepReleased" }, () =>
       apiRequest(`/projects/${detail.project.id}/steps/${step.id}/release`, {
         method: "POST",
         body: { worker: step.worker || HUMAN_WORKER },
@@ -4010,10 +4029,10 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
   };
 
   return (
-    <aside className="inspector">
-      <div className="inspector-tabs">
+    <aside className="inspector" aria-label={t("inspector.title")}>
+      <div className="inspector-tabs" role="group" aria-label={t("inspector.sections")}>
         {tabs.map(([key, label, count]) => (
-          <button key={key} className={cn(tab === key && "active")} type="button" onClick={() => setTab(key)}>
+          <button key={key} className={cn(tab === key && "active")} type="button" aria-pressed={tab === key} onClick={() => setTab(key)}>
             <span className="inspector-tab-label">{label}</span>
             {count !== null && <span className="inspector-tab-badge">{count}</span>}
           </button>
@@ -4025,14 +4044,14 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
             {!selected && (
               <>
                 <div className="detail-card">
-                  <span>프로젝트</span>
+                  <span>{t("inspector.project")}</span>
                   <h3>{detail.project.title}</h3>
                   <p>{detail.project.id}</p>
                   <div className="detail-grid">
-                    <MiniStat label="Fact" value={facts.length} />
-                    <MiniStat label="목표" value={(detail.goals || []).length} />
-                    <MiniStat label="Step" value={steps.length} />
-                    <MiniStat label="Finding" value={(detail.findings || []).length} />
+                    <MiniStat label={t("inspector.fact")} value={facts.length} />
+                    <MiniStat label={t("graph.goal")} value={(detail.goals || []).length} />
+                    <MiniStat label={t("inspector.step")} value={steps.length} />
+                    <MiniStat label={t("inspector.finding")} value={(detail.findings || []).length} />
                   </div>
                 </div>
                 <ProjectCampaignPanel campaign={campaign} />
@@ -4040,18 +4059,18 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                   projectId={detail.project.id}
                   traces={executionTraces}
                   loadError={executionTraceError}
-                  title="저장된 판단 및 실행 기록"
+                  title={t("trace.savedHistory")}
                 />
               </>
             )}
             {fact && (
               <div className="detail-card">
-                <span>Fact</span>
+                <span>{t("inspector.fact")}</span>
                 <h3>{fact.id}</h3>
                 <p>{fact.description}</p>
                 {fact.producer_execution_id && (
                   <div className="detail-meta">
-                    <span>producer_execution_id: {fact.producer_execution_id}</span>
+                    <span>{t("inspector.producerExecutionId")}: {fact.producer_execution_id}</span>
                   </div>
                 )}
                 {fact.producer_execution_id && (
@@ -4059,33 +4078,33 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                     projectId={detail.project.id}
                     traces={factTraces}
                     loadError={executionTraceError}
-                    title="이 Fact를 만든 실행 기록"
+                    title={t("trace.factHistory")}
                   />
                 )}
               </div>
             )}
             {step && (
               <div className="detail-card">
-                <span>Step</span>
+                <span>{t("inspector.step")}</span>
                 <h3>{step.id}</h3>
                 <p>{step.description}</p>
                 <div className="detail-meta">
-                  <span>입력 Fact: {(step.from || []).join(", ")}</span>
-                  <span>출력 Fact: {step.to || "미완료"}</span>
-                  <span>생성자: {step.creator}</span>
-                  <span>Worker: {step.worker || "미할당"}</span>
+                  <span>{t("intent.inputFacts")}: {(step.from || []).join(", ")}</span>
+                  <span>{t("inspector.outputFact")}: {step.to || t("inspector.noOutputFact")}</span>
+                  <span>{t("inspector.creator")}: {step.creator}</span>
+                  <span>{t("inspector.worker")}: {step.worker || stepStatusLabel(t, "unclaimed")}</span>
                 </div>
                 {!step.to && (
                   <div className="button-row">
                     {!step.worker ? (
                       <button className="primary-outline compact" type="button" onClick={claimStep}>
                         <Activity size={16} />
-                        수동 할당
+                        {t("inspector.claimStep")}
                       </button>
                     ) : (
                       <button className="ghost-button compact" type="button" onClick={releaseStep}>
                         <Pause size={16} />
-                        할당 해제
+                        {t("inspector.releaseStep")}
                       </button>
                     )}
                   </div>
@@ -4094,32 +4113,32 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                   projectId={detail.project.id}
                   traces={stepTraces}
                   loadError={executionTraceError}
-                  title="이 Step의 실행 기록"
+                  title={t("trace.stepHistory")}
                 />
               </div>
             )}
             {goal && (
               <div className="detail-card">
-                <span>목표</span>
+                <span>{t("graph.goal")}</span>
                 <h3>{goal.id}</h3>
                 <p>{goal.description}</p>
                 <div className="detail-meta">
-                  <span>상태: {goal.status}</span>
-                  <span>상위 목표: {goal.parent_goal_id || "최상위 목표"}</span>
-                  <span>완료 근거: {(goal.from || []).join(", ") || "없음"}</span>
+                  <span>{t("inspector.status")}: {goalStatusLabel(t, goal.status)}</span>
+                  <span>{t("inspector.parentGoal")}: {goal.parent_goal_id || t("inspector.rootGoal")}</span>
+                  <span>{t("graph.completionEvidence")}: {(goal.from || []).join(", ") || t("inspector.none")}</span>
                 </div>
               </div>
             )}
             {finding && (
               <div className="detail-card">
-                <span>Finding</span>
+                <span>{t("inspector.finding")}</span>
                 <h3>{finding.title || finding.id}</h3>
                 <p>{finding.description}</p>
                 <div className="detail-meta">
-                  <span>ID：{finding.id}</span>
-                  <span>종류: {finding.kind}</span>
-                  <span>등급: {finding.severity}</span>
-                  <span>연결 Fact: {finding.fact_id || "없음"}</span>
+                  <span>ID: {finding.id}</span>
+                  <span>{t("inspector.kind")}: {finding.kind}</span>
+                  <span>{t("inspector.severity")}: {finding.severity === "info" ? t("inspector.severityInfo") : localizedSeverityLabel(t, finding.severity)}</span>
+                  <span>{t("inspector.linkedFact")}: {finding.fact_id || t("inspector.none")}</span>
                 </div>
               </div>
             )}
@@ -4128,7 +4147,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
         {tab === "hints" && (
           <div className="timeline-list">
             {detail.hints.length === 0 ? (
-              <EmptyState title="저장된 힌트가 없습니다" />
+              <EmptyState title={t("inspector.noHints")} />
             ) : (
               detail.hints.map((hint) => (
                 <InspectorListItem
@@ -4147,7 +4166,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
               projectId={detail.project.id}
               traces={executionTraces}
               loadError={executionTraceError}
-              title="실제 도구 실행 기록"
+              title={t("trace.toolHistory")}
             />
             {steps.map((item) => (
               <InspectorListItem
@@ -4166,7 +4185,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
         {tab === "timeline" && (
           <div className="timeline-list">
             {timeline.length === 0 ? (
-              <EmptyState title="저장된 타임라인이 없습니다" />
+              <EmptyState title={t("inspector.noTimeline")} />
             ) : (
               timeline.map((event) => (
                 <InspectorListItem
@@ -4196,11 +4215,11 @@ function ProjectCampaignPanel({ campaign }) {
       <div className="detail-card project-campaign-card project-campaign-empty">
         <div className="project-campaign-head">
           <div>
-            <span>项目级研判</span>
-            <h3>摘要暂不可用</h3>
+            <span>{t("projects.campaignHeading")}</span>
+            <h3>{t("projects.campaignUnavailable")}</h3>
           </div>
         </div>
-        <p>当前项目还没有形成稳定的项目级主线摘要，或摘要接口暂时不可用。</p>
+        <p>{t("projects.campaignUnavailableHelp")}</p>
       </div>
     );
   }
@@ -4212,8 +4231,8 @@ function ProjectCampaignPanel({ campaign }) {
     <div className="detail-card project-campaign-card">
       <div className="project-campaign-head">
         <div>
-          <span>项目级研判</span>
-          <h3>当前主线</h3>
+          <span>{t("projects.campaignHeading")}</span>
+          <h3>{t("campaign.currentSummary")}</h3>
         </div>
         <div className="project-campaign-badges">
           <Badge tone={goalMeta.tone}>{goalMeta.label}</Badge>
@@ -4223,13 +4242,13 @@ function ProjectCampaignPanel({ campaign }) {
       <p className="project-campaign-lead">{campaign.lead}</p>
       <p className="project-campaign-summary">{campaign.summary}</p>
       <div className="detail-grid project-campaign-stats">
-        <MiniStat label="高价值漏洞" value={campaign.counts.high_value_vulnerabilities} />
-        <MiniStat label="开放步骤" value={campaign.counts.open_steps} />
-        <MiniStat label="阻塞项" value={campaign.blockers.length} />
-        <MiniStat label="下一步" value={campaign.next_steps.length} />
+        <MiniStat label={t("campaign.highValueVulnerabilities")} value={campaign.counts.high_value_vulnerabilities} />
+        <MiniStat label={t("campaign.openSteps")} value={campaign.counts.open_steps} />
+        <MiniStat label={t("campaign.blockers")} value={campaign.blockers.length} />
+        <MiniStat label={t("campaign.nextSteps")} value={campaign.next_steps.length} />
       </div>
       {!!campaign.top_findings?.length && (
-        <CampaignListBlock title="强信号">
+        <CampaignListBlock title={t("campaign.signals")}>
           {campaign.top_findings.map((finding) => (
             <article key={`${finding.source_type}-${finding.source_id}`} className="project-campaign-item">
               <div className="project-campaign-item-head">
@@ -4248,7 +4267,7 @@ function ProjectCampaignPanel({ campaign }) {
         </CampaignListBlock>
       )}
       {!!campaign.open_steps?.length && (
-        <CampaignListBlock title="待推进步骤">
+        <CampaignListBlock title={t("campaign.openSteps")}>
           {campaign.open_steps.map((item, index) => (
             <article key={`open-intent-${index}`} className="project-campaign-item">
               <strong>{item}</strong>
@@ -4257,7 +4276,7 @@ function ProjectCampaignPanel({ campaign }) {
         </CampaignListBlock>
       )}
       {!!campaign.blockers?.length && (
-        <CampaignListBlock title="当前阻塞">
+        <CampaignListBlock title={t("campaign.blockers")}>
           {campaign.blockers.map((item, index) => (
             <article key={`blocker-${index}`} className="project-campaign-item blocker">
               <strong>{item}</strong>
@@ -4266,7 +4285,7 @@ function ProjectCampaignPanel({ campaign }) {
         </CampaignListBlock>
       )}
       {!!campaign.next_steps?.length && (
-        <CampaignListBlock title="建议下一步">
+        <CampaignListBlock title={t("campaign.nextSteps")}>
           {campaign.next_steps.map((item, index) => (
             <article key={`next-step-${index}`} className="project-campaign-item next-step">
               <strong>{item}</strong>
@@ -4329,7 +4348,7 @@ function IntentModal({ title, fromIds, facts, onClose, onSubmit }) {
 
   return (
     <Modal title={title || t("intent.title")} onClose={onClose}>
-      <form className="stack-form modal-body" onSubmit={submit}>
+      <form className="stack-form modal-body" onSubmit={submit} onKeyDown={preventComposedEnterSubmit}>
         <label>
           <span>{t("intent.inputFacts")}</span>
           <select
@@ -4409,7 +4428,7 @@ function TextActionModal({
   };
   return (
     <Modal title={title} onClose={onClose}>
-      <form className="stack-form modal-body" onSubmit={submit}>
+      <form className="stack-form modal-body" onSubmit={submit} onKeyDown={preventComposedEnterSubmit}>
         <label>
           <span>{label}</span>
           {multiline ? (
@@ -4448,12 +4467,18 @@ function TextActionModal({
 function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
   const { t } = useI18n();
   const view = route?.view || "overview";
-  const severityViews = { critical: "严重漏洞", high: "高危漏洞", medium: "中危漏洞", low: "低危漏洞" };
-  const statusViews = { confirmed: "已确认漏洞", ignored: "已忽略漏洞" };
-  const viewTitle =
-    view === "export-records"
-      ? "导出记录"
-      : severityViews[view] || statusViews[view] || "报告总览";
+  const severityViews = {
+    critical: "nav.criticalVulnerabilities",
+    high: "nav.highVulnerabilities",
+    medium: "nav.mediumVulnerabilities",
+    low: "nav.lowVulnerabilities",
+  };
+  const statusViews = { confirmed: "nav.confirmedVulnerabilities", ignored: "nav.ignoredVulnerabilities" };
+  const viewTitleKey = Object.hasOwn(severityViews, view)
+    ? severityViews[view]
+    : Object.hasOwn(statusViews, view)
+      ? statusViews[view]
+      : "nav.reportOverview";
 
   const [vulnerabilities, setVulnerabilities] = useState([]);
   const [projects, setProjects] = useState([]);
@@ -4479,8 +4504,8 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
 
   // The left sub-nav drives a severity or status filter via the URL view. The
   // in-page filter selects (project/search) still compose on top of it.
-  const viewSeverity = severityViews[view] ? view : "";
-  const viewStatus = statusViews[view] ? view : "";
+  const viewSeverity = Object.hasOwn(severityViews, view) ? view : "";
+  const viewStatus = Object.hasOwn(statusViews, view) ? view : "";
 
   const query = useMemo(() => {
     const params = new URLSearchParams();
@@ -4505,7 +4530,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
       setProjects(projectList);
       setReportTemplates(templateList);
     } catch (error) {
-      if (!silent) setToast({ type: "danger", ...toastMessage(error, "漏洞报告加载失败") });
+      if (!silent) setToast(pageLoadErrorDescriptor(error, "vulnerabilities.loadFailed"));
     } finally {
       if (!silent) setLoading(false);
     }
@@ -4531,18 +4556,18 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
   }, [load]);
 
   const refresh = async () => {
-    await runAction("漏洞报告已刷新", () => apiRequest("/api/vulnerabilities/refresh", { method: "POST" }));
+    await runAction({ messageKey: "vulnerabilities.refreshed" }, () => apiRequest("/api/vulnerabilities/refresh", { method: "POST" }));
     await load();
   };
 
   const exportMd = async ({ selected = [], title = "vulnerabilities" }) => {
     if (!selected.length) {
-      setToast({ type: "warning", message: "请先选择要导出的漏洞" });
+      setToast({ type: "warning", messageKey: "vulnerabilities.selectForExport" });
       return;
     }
     const params = new URLSearchParams({ format: "md" });
     params.set("vulnerability_ids", selected.join(","));
-    await runAction("MD 报告已生成", () => downloadFromApi(`/api/vulnerabilities/export?${params}`, `${title}.md`));
+    await runAction({ messageKey: "vulnerabilities.mdExported" }, () => downloadFromApi(`/api/vulnerabilities/export?${params}`, `${title}.md`));
   };
 
   const uploadReportTemplate = async (event) => {
@@ -4550,7 +4575,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
     event.target.value = "";
     if (!file) return;
     if (!file.name.toLowerCase().endsWith(".docx")) {
-      setToast({ type: "warning", message: "请选择 DOCX 报告模板" });
+      setToast({ type: "warning", messageKey: "vulnerabilities.templateMustBeDocx" });
       return;
     }
     setTemplateUploading(true);
@@ -4558,17 +4583,17 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
       const content = await new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
-        reader.onerror = () => reject(new Error("模板读取失败"));
+        reader.onerror = () => reject(Object.assign(new Error(), { messageKey: "vulnerabilities.templateReadFailed" }));
         reader.readAsDataURL(file);
       });
       await apiRequest("/api/report-templates", {
         method: "POST",
         body: { name: file.name.replace(/\.docx$/i, ""), filename: file.name, content_base64: content },
       });
-      setToast({ type: "success", message: "报告 Agent 已识别并启用该模板" });
+      setToast({ type: "success", messageKey: "vulnerabilities.templateImported" });
       await load({ silent: true });
     } catch (error) {
-      setToast({ type: "danger", ...toastMessage(error, "报告模板导入失败") });
+      setToast({ type: "danger", ...toastMessage(error, { messageKey: "vulnerabilities.templateImportFailed" }) });
     } finally {
       setTemplateUploading(false);
     }
@@ -4577,25 +4602,25 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
   const exportTemplateReport = async () => {
     const active = reportTemplates.find((item) => item.is_active);
     if (!active) {
-      setToast({ type: "warning", message: "请先导入并启用 DOCX 报告模板" });
+      setToast({ type: "warning", messageKey: "vulnerabilities.activeTemplateRequired" });
       return;
     }
     if (!filters.project_id) {
-      setToast({ type: "warning", message: "请先选择一个项目再生成客户报告" });
+      setToast({ type: "warning", messageKey: "vulnerabilities.projectRequired" });
       return;
     }
     const project = projects.find((item) => item.id === filters.project_id);
-    await runAction("客户报告已生成", () =>
+    await runAction({ messageKey: "vulnerabilities.clientReportExported" }, () =>
       downloadFromApi(
         `/api/report-templates/${encodeURIComponent(active.id)}/export?project_id=${encodeURIComponent(filters.project_id)}`,
-        `${project?.title || "渗透测试"}-渗透测试报告.docx`,
+        clientReportDownloadFilename(project?.title),
       ),
     );
   };
 
   const updateVulnerabilityStatus = async (vuln, status) => {
-    const label = status === "ignored" ? "漏洞已标记为忽略" : "漏洞已恢复为已确认";
-    await runAction(label, () =>
+    const messageKey = status === "ignored" ? "vulnerabilities.reviewIgnored" : "vulnerabilities.reviewConfirmed";
+    await runAction({ messageKey }, () =>
       apiRequest(`/api/vulnerabilities/${encodeURIComponent(vuln.id)}/status`, {
         method: "PATCH",
         body: { status },
@@ -4606,11 +4631,11 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
 
   const updateSelectedStatus = async (status) => {
     if (!selectedIds.length) {
-      setToast({ type: "warning", message: "请先选择要处理的漏洞" });
+      setToast({ type: "warning", messageKey: "vulnerabilities.selectForReview" });
       return;
     }
-    const label = status === "ignored" ? "已批量标记为忽略" : "已批量恢复为已确认";
-    await runAction(label, () =>
+    const messageKey = status === "ignored" ? "vulnerabilities.bulkIgnored" : "vulnerabilities.bulkConfirmed";
+    await runAction({ messageKey }, () =>
       apiRequest("/api/vulnerabilities/batch/status", {
         method: "POST",
         body: { ids: selectedIds, status },
@@ -4664,9 +4689,9 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
     const sev = viewSeverity || filters.severity;
     if (sev) chips.push({ key: "severity", label: localizedSeverityLabel(t, sev) });
     const st = viewStatus || filters.status;
-    if (st) chips.push({ key: "status", label: st === "confirmed" ? "已确认" : "已忽略" });
-    if (filters.date_from) chips.push({ key: "date_from", label: `起 ${filters.date_from}` });
-    if (filters.date_to) chips.push({ key: "date_to", label: `止 ${filters.date_to}` });
+    if (st) chips.push({ key: "status", label: reviewStatusLabel(t, st) });
+    if (filters.date_from) chips.push({ key: "date_from", label: `${t("vulnerabilities.dateFrom")}: ${filters.date_from}` });
+    if (filters.date_to) chips.push({ key: "date_to", label: `${t("vulnerabilities.dateTo")}: ${filters.date_to}` });
     return chips;
   }, [filters, projects, t, viewSeverity, viewStatus]);
 
@@ -4746,17 +4771,17 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
     <>
       <PageHeader
         compact
-        title={`漏洞报告 / ${viewTitle}`}
-        subtitle="查看和管理所有漏洞报告，跟踪漏洞处理进度和状态"
+        title={`${t("nav.vulnerabilityReports")} / ${t(viewTitleKey)}`}
+        subtitle={t("vulnerabilities.subtitle")}
         actions={<div className="button-row">
           <input ref={reportTemplateInputRef} type="file" accept=".docx" hidden onChange={uploadReportTemplate} />
           <button className="primary-outline compact" type="button" disabled={templateUploading} onClick={() => reportTemplateInputRef.current?.click()}>
             {templateUploading ? <Loader2 className="spin" size={17} /> : <FileText size={17} />}
-            导入报告模板
+            {t("vulnerabilities.importTemplate")}
           </button>
           <button className="primary-button compact report-export-button" type="button" onClick={exportTemplateReport}>
             <Download size={18} />
-            生成客户报告
+            {t("vulnerabilities.generateClientReport")}
           </button>
         </div>}
       />
@@ -4764,16 +4789,16 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
         <div className="notice-banner info">
           <FileText size={18} />
           <div>
-            <strong>{reportTemplates.find((item) => item.is_active)?.name || "尚未导入报告模板"}</strong>
-            <span>报告 Agent 根据项目当前已确认漏洞实时整理；项目暂停不会影响现有漏洞查看和导出。</span>
+            <strong>{reportTemplates.find((item) => item.is_active)?.name || t("vulnerabilities.noTemplate")}</strong>
+            <span>{t("vulnerabilities.templateHelp")}</span>
           </div>
         </div>
         <div className="report-summary-grid">
-          <VulnerabilitySummaryCard icon={ShieldAlert} label="严重漏洞" value={visibleSummary.critical || 0} tone="critical" />
-          <VulnerabilitySummaryCard icon={AlertTriangle} label="高危漏洞" value={visibleSummary.high || 0} tone="high" />
-          <VulnerabilitySummaryCard icon={AlertCircle} label="中危漏洞" value={visibleSummary.medium || 0} tone="medium" />
-          <VulnerabilitySummaryCard icon={ShieldCheck} label="低危漏洞" value={visibleSummary.low || 0} tone="low" />
-          <VulnerabilitySummaryCard icon={CheckCheck} label="已确认" value={statusDistribution.confirmed || 0} tone="success" />
+          <VulnerabilitySummaryCard icon={ShieldAlert} label={t(severityViews.critical)} value={visibleSummary.critical || 0} tone="critical" />
+          <VulnerabilitySummaryCard icon={AlertTriangle} label={t(severityViews.high)} value={visibleSummary.high || 0} tone="high" />
+          <VulnerabilitySummaryCard icon={AlertCircle} label={t(severityViews.medium)} value={visibleSummary.medium || 0} tone="medium" />
+          <VulnerabilitySummaryCard icon={ShieldCheck} label={t(severityViews.low)} value={visibleSummary.low || 0} tone="low" />
+          <VulnerabilitySummaryCard icon={CheckCheck} label={reviewStatusLabel(t, "confirmed")} value={statusDistribution.confirmed || 0} tone="success" />
         </div>
         <div className="vuln-filter-bar">
           <div className="vuln-search-row">
@@ -4782,13 +4807,14 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
               <input
                 value={filters.search}
                 onChange={(event) => setFilters({ ...filters, search: event.target.value })}
-                placeholder="搜索漏洞标题、编号、项目、标签..."
+                placeholder={t("search.vulnerabilitiesPlaceholder")}
+                aria-label={t("vulnerabilities.search")}
               />
               {filters.search && (
                 <button
                   type="button"
                   className="vuln-search-clear"
-                  aria-label="清除搜索"
+                  aria-label={t("common.clearSearch")}
                   onClick={() => setFilters((prev) => ({ ...prev, search: "" }))}
                 >
                   <X size={13} />
@@ -4797,8 +4823,8 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
             </label>
             <span className="vuln-result-count">
               {filteredVulnCount > 0
-                ? `${filteredVulnCount} 条结果`
-                : "无匹配结果"}
+                ? t("vulnerabilities.results", { count: filteredVulnCount })
+                : t("search.noResults")}
             </span>
             <button
               className="ghost-button compact filter-reset"
@@ -4807,13 +4833,13 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
               onClick={() => setFilters({ severity: "", project_id: "", status: "", search: "", date_from: "", date_to: "" })}
             >
               <X size={14} />
-              重置
+              {t("vulnerabilities.resetFilters")}
             </button>
           </div>
           <div className="vuln-filter-row">
             <label className="vuln-filter-field">
-              <select value={filters.project_id} onChange={(event) => setFilters({ ...filters, project_id: event.target.value })}>
-                <option value="">项目</option>
+              <select aria-label={t("vulnerabilities.project")} value={filters.project_id} onChange={(event) => setFilters({ ...filters, project_id: event.target.value })}>
+                <option value="">{t("vulnerabilities.project")}</option>
                 {projects.map((project) => (
                   <option key={project.id} value={project.id}>
                     {project.title}
@@ -4823,11 +4849,12 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
             </label>
             <label className="vuln-filter-field">
               <select
+                aria-label={t("vulnerabilities.severity")}
                 value={viewSeverity || filters.severity}
                 disabled={!!viewSeverity}
                 onChange={(event) => setFilters({ ...filters, severity: event.target.value })}
               >
-                <option value="">严重程度</option>
+                <option value="">{t("vulnerabilities.severity")}</option>
                 {Object.keys(SEVERITY_META).map((key) => (
                   <option key={key} value={key}>
                     {localizedSeverityLabel(t, key)}
@@ -4837,18 +4864,20 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
             </label>
             <label className="vuln-filter-field">
               <select
+                aria-label={t("vulnerabilities.reviewStatus")}
                 value={viewStatus || filters.status}
                 disabled={!!viewStatus}
                 onChange={(event) => setFilters({ ...filters, status: event.target.value })}
               >
-                <option value="">状态</option>
-                <option value="confirmed">已确认</option>
-                <option value="ignored">已忽略</option>
+                <option value="">{t("vulnerabilities.reviewStatus")}</option>
+                <option value="confirmed">{reviewStatusLabel(t, "confirmed")}</option>
+                <option value="ignored">{reviewStatusLabel(t, "ignored")}</option>
               </select>
             </label>
             <label className="vuln-filter-field vuln-date-field">
               <input
                 type="date"
+                aria-label={t("vulnerabilities.dateFrom")}
                 value={filters.date_from}
                 max={filters.date_to || undefined}
                 onChange={(event) => setFilters({ ...filters, date_from: event.target.value })}
@@ -4856,6 +4885,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
               <span className="vuln-date-sep"><ChevronRight size={12} /></span>
               <input
                 type="date"
+                aria-label={t("vulnerabilities.dateTo")}
                 value={filters.date_to}
                 min={filters.date_from || undefined}
                 onChange={(event) => setFilters({ ...filters, date_to: event.target.value })}
@@ -4867,7 +4897,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
                 type="button"
                 className="vuln-chip"
                 onClick={() => clearFilter(chip.key)}
-                title="点击移除该筛选"
+                title={t("vulnerabilities.removeFilter")}
               >
                 {chip.label}
                 <X size={12} />
@@ -4876,39 +4906,39 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
           </div>
         </div>
         {loading ? (
-          <EmptyState icon={Loader2} title="正在分析漏洞报告" />
+          <EmptyState icon={Loader2} title={t("vulnerabilities.loading")} />
         ) : visibleVulnerabilities.length === 0 ? (
-          <EmptyState icon={CheckCircle2} title="没有匹配的漏洞" subtitle="当前筛选范围内尚未发现漏洞。" />
+          <EmptyState icon={CheckCircle2} title={t("vulnerabilities.empty")} subtitle={t("vulnerabilities.emptyHelp")} />
         ) : (
           <article className="vuln-table-card vuln-table-card-full">
             <header className="vuln-table-title">
               <div>
-                <h2>漏洞列表</h2>
-                <p>点击单条漏洞查看证据、过程和证明数据包</p>
+                <h2>{t("vulnerabilities.list")}</h2>
+                <p>{t("vulnerabilities.listHelp")}</p>
               </div>
               <div className="button-row">
                 <button className="ghost-button compact" type="button" disabled={!pageIds.length} onClick={togglePageSelected}>
-                  {allPageSelected ? "取消本页" : "选择本页"}
+                  {allPageSelected ? t("vulnerabilities.deselectPage") : t("vulnerabilities.selectPage")}
                 </button>
                 <button className="ghost-button compact" type="button" disabled={!visibleIds.length} onClick={toggleVisibleSelected}>
-                  {allVisibleSelected ? "取消结果集" : "全选结果集"}
+                  {allVisibleSelected ? t("vulnerabilities.deselectResults") : t("vulnerabilities.selectResults")}
                 </button>
               </div>
             </header>
             {selectedIds.length > 0 && (
               <div className="vuln-bulk-bar">
                 <div className="vuln-bulk-summary">
-                  <strong>已选 {selectedIds.length} 条</strong>
-                  <span>{allVisibleSelected ? "当前筛选结果已全选" : "可继续翻页追加选择"}</span>
+                  <strong>{t("vulnerabilities.selected", { count: selectedIds.length })}</strong>
+                  <span>{allVisibleSelected ? t("vulnerabilities.resultsSelected") : t("vulnerabilities.moreSelection")}</span>
                 </div>
                 <div className="button-row vuln-bulk-actions">
                   <button className="ghost-button compact" type="button" onClick={() => updateSelectedStatus("confirmed")}>
                     <CheckCircle2 size={15} />
-                    批量确认
+                    {t("vulnerabilities.confirmSelected")}
                   </button>
                   <button className="ghost-button compact warning" type="button" onClick={() => updateSelectedStatus("ignored")}>
                     <X size={15} />
-                    批量忽略
+                    {t("vulnerabilities.ignoreSelected")}
                   </button>
                   <button
                     className="primary-outline compact"
@@ -4916,10 +4946,10 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
                     onClick={() => exportMd({ selected: selectedIds, title: "rabbit-vulnerabilities-batch" })}
                   >
                     <Download size={15} />
-                    批量导出
+                    {t("vulnerabilities.exportSelected")}
                   </button>
                   <button className="ghost-button compact" type="button" onClick={() => setSelectedIds([])}>
-                    清空选择
+                    {t("vulnerabilities.clearSelection")}
                   </button>
                 </div>
               </div>
@@ -4927,12 +4957,12 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
             <div className="vuln-table-scroll">
               <div className="vuln-table-head">
                 <span />
-                <span>漏洞名称</span>
-                <span>所属项目</span>
-                <span>严重程度</span>
-                <span>状态</span>
-                <span>发现时间</span>
-                <span>操作</span>
+                <span>{t("vulnerabilities.name")}</span>
+                <span>{t("vulnerabilities.project")}</span>
+                <span>{t("vulnerabilities.severity")}</span>
+                <span>{t("vulnerabilities.reviewStatus")}</span>
+                <span>{t("vulnerabilities.discoveredAt")}</span>
+                <span>{t("common.actions")}</span>
               </div>
               <div className="vuln-table-body">
                 {pagedVulnerabilities.map((vuln) => (
@@ -4951,14 +4981,16 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
             </div>
             <footer className="vuln-table-footer">
               <span className="vuln-table-footer-meta">
-                共 {filteredVulnCount} 条{filteredVulnCount > 0 ? ` · 第 ${pageStart}-${pageEnd} 条` : ""}
+                {filteredVulnCount > 0
+                  ? t("vulnerabilities.pageRange", { count: filteredVulnCount, start: pageStart, end: pageEnd })
+                  : t("vulnerabilities.total", { count: filteredVulnCount })}
               </span>
               <div className="vuln-table-footer-controls">
                 <label className="pagination-size">
-                  <select value={pageSize} onChange={(event) => setPageSize(Number(event.target.value))}>
+                  <select aria-label={t("vulnerabilities.pageSize")} value={pageSize} onChange={(event) => setPageSize(Number(event.target.value))}>
                     {[10, 20, 50, 100].map((size) => (
                       <option key={size} value={size}>
-                        {size} 条/页
+                        {t("projects.itemsPerPage", { count: size })}
                       </option>
                     ))}
                   </select>
@@ -4966,7 +4998,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
                 <div className="pagination">
                   <button
                     type="button"
-                    aria-label="上一页"
+                    aria-label={t("projects.previousPage")}
                     disabled={currentPage <= 1}
                     onClick={() => setPage((prev) => Math.max(1, prev - 1))}
                   >
@@ -4980,6 +5012,8 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
                         key={item}
                         className={cn(item === currentPage && "active")}
                         type="button"
+                        aria-label={t("vulnerabilities.page", { page: item })}
+                        aria-current={item === currentPage ? "page" : undefined}
                         onClick={() => setPage(item)}
                       >
                         {item}
@@ -4988,7 +5022,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
                   )}
                   <button
                     type="button"
-                    aria-label="下一页"
+                    aria-label={t("projects.nextPage")}
                     disabled={currentPage >= totalPages}
                     onClick={() => setPage((prev) => Math.min(totalPages, prev + 1))}
                   >
@@ -5013,7 +5047,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
 }
 
 function ExportRecordsView({ setToast, confirmAction }) {
-  const { formatDateTime } = useI18n();
+  const { t, formatDateTime } = useI18n();
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState(null);
@@ -5024,7 +5058,7 @@ function ExportRecordsView({ setToast, confirmAction }) {
       const list = await apiRequest("/api/vulnerabilities/export-records");
       setRecords(Array.isArray(list) ? list : []);
     } catch (error) {
-      if (!silent) setToast({ type: "danger", ...toastMessage(error, "导出记录加载失败") });
+      if (!silent) setToast(pageLoadErrorDescriptor(error, "exportRecords.loadFailed"));
     } finally {
       if (!silent) setLoading(false);
     }
@@ -5050,10 +5084,10 @@ function ExportRecordsView({ setToast, confirmAction }) {
       if (record.severity) params.set("severity", record.severity);
       if (record.status) params.set("status", record.status);
       await downloadFromApi(`/api/vulnerabilities/export?${params}`, record.filename);
-      setToast({ type: "success", message: "已重新导出报告" });
+      setToast({ type: "success", messageKey: "exportRecords.exported" });
       await load({ silent: true });
     } catch (error) {
-      setToast({ type: "danger", ...toastMessage(error, "重新导出失败") });
+      setToast({ type: "danger", ...toastMessage(error, { messageKey: "exportRecords.exportFailed" }) });
     } finally {
       setBusyId(null);
     }
@@ -5061,35 +5095,35 @@ function ExportRecordsView({ setToast, confirmAction }) {
 
   const removeRecord = async (record) => {
     const ok = await confirmAction({
-      title: "删除导出记录",
-      message: `确认删除「${record.filename}」这条导出记录？`,
+      title: { messageKey: "exportRecords.deleteTitle" },
+      message: { messageKey: "exportRecords.deleteMessage", messageParams: { filename: record.filename } },
       tone: "danger",
-      confirmLabel: "删除",
+      confirmLabel: { messageKey: "exportRecords.delete" },
     });
     if (!ok) return;
     try {
       await apiRequest(`/api/vulnerabilities/export-records/${record.id}`, { method: "DELETE" });
-      setToast({ type: "success", message: "记录已删除" });
+      setToast({ type: "success", messageKey: "exportRecords.deleted" });
       await load({ silent: true });
     } catch (error) {
-      setToast({ type: "danger", ...toastMessage(error, "删除失败") });
+      setToast({ type: "danger", ...toastMessage(error, { messageKey: "exportRecords.deleteFailed" }) });
     }
   };
 
   const clearAll = async () => {
     const ok = await confirmAction({
-      title: "清空导出记录",
-      message: "确认清空全部导出记录？此操作不可撤销。",
+      title: { messageKey: "exportRecords.clearTitle" },
+      message: { messageKey: "exportRecords.clearMessage" },
       tone: "danger",
-      confirmLabel: "清空",
+      confirmLabel: { messageKey: "exportRecords.clear" },
     });
     if (!ok) return;
     try {
       await apiRequest("/api/vulnerabilities/export-records", { method: "DELETE" });
-      setToast({ type: "success", message: "导出记录已清空" });
+      setToast({ type: "success", messageKey: "exportRecords.cleared" });
       await load({ silent: true });
     } catch (error) {
-      setToast({ type: "danger", ...toastMessage(error, "清空失败") });
+      setToast({ type: "danger", ...toastMessage(error, { messageKey: "exportRecords.clearFailed" }) });
     }
   };
 
@@ -5097,15 +5131,15 @@ function ExportRecordsView({ setToast, confirmAction }) {
     <>
       <PageHeader
         compact
-        title="漏洞报告 / 导出记录"
-        subtitle="查看历史导出操作，包括导出范围、格式和时间"
+        title={`${t("nav.vulnerabilityReports")} / ${t("nav.exportRecords")}`}
+        subtitle={t("exportRecords.subtitle")}
       />
       <section className="content-wrap vulnerability-report-page">
         <article className="vuln-table-card export-records-card">
           <header className="vuln-table-title">
             <div>
-              <h2>导出记录</h2>
-              <p>每次导出漏洞报告都会在此留痕</p>
+              <h2>{t("nav.exportRecords")}</h2>
+              <p>{t("exportRecords.listHelp")}</p>
             </div>
             <div className="button-row">
               <button
@@ -5115,27 +5149,27 @@ function ExportRecordsView({ setToast, confirmAction }) {
                 onClick={clearAll}
               >
                 <Trash2 size={15} />
-                清空记录
+                {t("exportRecords.clear")}
               </button>
               <button className="ghost-button compact" type="button" onClick={() => load()}>
                 <RefreshCw size={15} />
-                刷新
+                {t("common.refresh")}
               </button>
             </div>
           </header>
           <div className="export-records-head">
-            <span>导出时间</span>
-            <span>范围</span>
-            <span>格式</span>
-            <span>漏洞数</span>
-            <span>文件名</span>
-            <span>操作</span>
+            <span>{t("exportRecords.exportedAt")}</span>
+            <span>{t("exportRecords.scope")}</span>
+            <span>{t("exportRecords.format")}</span>
+            <span>{t("exportRecords.count")}</span>
+            <span>{t("exportRecords.filename")}</span>
+            <span>{t("common.actions")}</span>
           </div>
           <div className="export-records-body">
             {loading ? (
-              <EmptyState icon={Loader2} title="正在加载导出记录" />
+              <EmptyState icon={Loader2} title={t("exportRecords.loading")} />
             ) : records.length === 0 ? (
-              <EmptyState icon={Download} title="暂无导出记录" subtitle="在漏洞列表中导出报告后，记录会显示在这里。" />
+              <EmptyState icon={Download} title={t("exportRecords.empty")} subtitle={t("exportRecords.emptyHelp")} />
             ) : (
               records.map((record) => (
                 <div className="export-records-row" key={record.id}>
@@ -5144,15 +5178,15 @@ function ExportRecordsView({ setToast, confirmAction }) {
                     <strong>{record.scope}</strong>
                     {record.project_name && <span>{record.project_name}</span>}
                   </div>
-                  <span><Badge tone="info">{formatLabels[record.format] || record.format.toUpperCase()}</Badge></span>
+                  <span><Badge tone="info">{Object.hasOwn(formatLabels, record.format) ? formatLabels[record.format] : record.format}</Badge></span>
                   <span className="export-count">{record.vulnerability_count}</span>
                   <code title={record.filename}>{record.filename}</code>
                   <div className="button-row export-record-actions">
                     <button
                       className="table-action"
                       type="button"
-                      title="重新导出"
-                      aria-label="重新导出"
+                      title={t("exportRecords.download")}
+                      aria-label={t("exportRecords.download")}
                       disabled={busyId === record.id}
                       onClick={() => redownload(record)}
                     >
@@ -5161,8 +5195,8 @@ function ExportRecordsView({ setToast, confirmAction }) {
                     <button
                       className="table-action danger"
                       type="button"
-                      title="删除记录"
-                      aria-label="删除记录"
+                      title={t("exportRecords.delete")}
+                      aria-label={t("exportRecords.delete")}
                       onClick={() => removeRecord(record)}
                     >
                       <Trash2 size={15} />
@@ -5431,12 +5465,14 @@ function VulnerabilityItem({ vuln, selected, active, onSelect, onOpen, onExport,
   const { t, formatDateTime } = useI18n();
   const meta = severityMeta(t, vuln.severity);
   const ignored = vuln.status === "ignored";
+  const statusActionLabel = t(ignored ? "vulnerability.restoreConfirmed" : "vulnerability.markIgnored");
   return (
     <article className={cn("vuln-table-item", ignored && "ignored", active && "active")}>
       <div
         className="vuln-table-row"
         role="button"
         tabIndex={0}
+        aria-label={`${t("vulnerability.openDetails")}: ${vuln.title}`}
         onClick={onOpen}
         onKeyDown={(event) => {
           if (shouldOpenVulnerabilityFromKey(event)) {
@@ -5446,7 +5482,7 @@ function VulnerabilityItem({ vuln, selected, active, onSelect, onOpen, onExport,
         }}
       >
         <label className="vuln-select" onClick={(event) => event.stopPropagation()}>
-          <input type="checkbox" checked={selected} onChange={onSelect} />
+          <input type="checkbox" aria-label={`${t("vulnerability.select")}: ${vuln.title}`} checked={selected} onChange={onSelect} />
         </label>
         <div className="vuln-name-cell">
           <div className="vuln-meta">
@@ -5472,20 +5508,20 @@ function VulnerabilityItem({ vuln, selected, active, onSelect, onOpen, onExport,
           <Badge tone={meta.tone}>{meta.label}</Badge>
         </div>
         <div>
-          <Badge tone={ignored ? "muted" : "success"}>{ignored ? "已忽略" : "已确认"}</Badge>
+          <Badge tone={ignored ? "muted" : "success"}>{reviewStatusLabel(t, vuln.status)}</Badge>
         </div>
         <time>{formatDateTime(vuln.discovered_at)}</time>
         <div className="button-row vuln-table-actions" onClick={(event) => event.stopPropagation()}>
-          <button className="table-inline-action detail" type="button" onClick={onOpen} title="查看详情" aria-label="查看详情">
+          <button className="table-inline-action detail" type="button" onClick={onOpen} title={t("vulnerability.openDetails")} aria-label={t("vulnerability.openDetails")}>
             <Eye size={14} />
-            详情
+            {t("inspector.details")}
           </button>
           <button
             className="table-inline-action"
             type="button"
             onClick={onExport}
-            title="导出"
-            aria-label="导出"
+            title={t("vulnerability.export")}
+            aria-label={t("vulnerability.export")}
           >
             <Download size={14} />
           </button>
@@ -5493,8 +5529,8 @@ function VulnerabilityItem({ vuln, selected, active, onSelect, onOpen, onExport,
             className={cn("table-inline-action", ignored ? "success" : "warning")}
             type="button"
             onClick={() => onStatusChange(ignored ? "confirmed" : "ignored")}
-            title={ignored ? "恢复确认" : "设为忽略"}
-            aria-label={ignored ? "恢复确认" : "设为忽略"}
+            title={statusActionLabel}
+            aria-label={statusActionLabel}
           >
             {ignored ? <CheckCircle2 size={14} /> : <X size={14} />}
           </button>
@@ -5534,17 +5570,17 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
       const content = await new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
-        reader.onerror = () => reject(new Error("截图读取失败"));
+        reader.onerror = () => reject(Object.assign(new Error(), { messageKey: "vulnerability.screenshotReadFailed" }));
         reader.readAsDataURL(file);
       });
       await apiRequest(`/api/vulnerabilities/${encodeURIComponent(vuln.id)}/evidence/screenshot`, {
         method: "POST",
         body: { filename: file.name, mime_type: file.type, content_base64: content },
       });
-      setReportHint("证明截图已保存，生成客户报告时会自动插入。");
+      setReportHint({ messageKey: "vulnerability.screenshotSaved" });
       await loadScreenshotEvidence();
     } catch (error) {
-      setReportHint(toastMessage(error, "证明截图上传失败"));
+      setReportHint(vulnerabilityReportErrorDescriptor(error, "vulnerability.screenshotUploadFailed"));
     } finally {
       setScreenshotUploading(false);
     }
@@ -5564,7 +5600,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
 
   const regenerateReportDraft = useCallback(async () => {
     setReportRefreshing(true);
-    setReportHint("正在用模型重生成报告…");
+    setReportHint({ messageKey: "reportDraft.regenerating" });
     try {
       const payload = await apiRequest(
         `/api/vulnerabilities/${encodeURIComponent(vuln.id)}/report?use_model=1`,
@@ -5572,15 +5608,15 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
       if (payload?.composer_source === "model") {
         setReportDraft(payload);
         setReportError("");
-        setReportHint(`已切换到 ${payload.composer_model || "模型"} 版`);
+        setReportHint(reportModelReadyDescriptor(payload.composer_model));
       } else {
-        setReportHint("模型暂未返回，当前保留模板版草稿。");
+        setReportHint({ messageKey: "reportDraft.modelNoResponse" });
       }
     } catch (error) {
       if (!reportDraft) {
-        setReportError(toastMessage(error, "报告草稿生成失败"));
+        setReportError(vulnerabilityReportErrorDescriptor(error, "reportDraft.loadFailed"));
       }
-      setReportHint(toastMessage(error, "模型暂时不可用，当前保留模板版草稿。"));
+      setReportHint(vulnerabilityReportErrorDescriptor(error, "reportDraft.modelUnavailable"));
     } finally {
       setReportRefreshing(false);
     }
@@ -5606,15 +5642,22 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
         // Only fetch the template version on open — fast (~1s) and gives
         // the user something to read immediately. The LLM-enhanced version
         // (use_model=1) is slow (~80s on glm-5.2) and is triggered on demand
-        // by the "模型重生成" button, not auto-fired on every drawer open.
+        // by the regenerate button, not auto-fired on every drawer open.
         const payload = await apiRequest(`/api/vulnerabilities/${encodeURIComponent(vuln.id)}/report`);
         if (cancelled) return;
         setReportDraft(payload);
-        setReportHint(payload?.composer_source === "model" ? `已切换到 ${payload.composer_model || "模型"} 版` : "模板草稿已就绪，点「模型重生成」可生成可复现脚本。");
+        const composerSource = payload?.composer_source;
+        if (composerSource === "model") {
+          setReportHint(reportModelReadyDescriptor(payload.composer_model));
+        } else if (!composerSource || composerSource === "template") {
+          setReportHint({ messageKey: "reportDraft.templateReady" });
+        } else {
+          setReportHint("");
+        }
       } catch (error) {
         if (cancelled) return;
         setReportDraft(null);
-        setReportError(toastMessage(error, "报告草稿生成失败"));
+        setReportError(vulnerabilityReportErrorDescriptor(error, "reportDraft.loadFailed"));
       } finally {
         if (!cancelled) {
           setReportLoading(false);
@@ -5638,7 +5681,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
         className="drawer-panel vulnerability-drawer"
         role="dialog"
         aria-modal="true"
-        aria-label={`漏洞详情 ${vuln.fact_id}`}
+        aria-label={`${t("vulnerability.details")} ${vuln.fact_id}`}
         onClick={(event) => event.stopPropagation()}
       >
         <header className="drawer-header">
@@ -5646,25 +5689,25 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
             <div className="drawer-kicker">
               <span className="drawer-fact-id">{vuln.fact_id}</span>
               <Badge tone={meta.tone}>{meta.label}</Badge>
-              <Badge tone={ignored ? "muted" : "success"}>{ignored ? "已忽略" : "已确认"}</Badge>
+              <Badge tone={ignored ? "muted" : "success"}>{reviewStatusLabel(t, vuln.status)}</Badge>
             </div>
             <h2>{vuln.title}</h2>
             <p>
-              {vuln.project_name} · <span className="mono">{vuln.project_id}</span> · 发现于 {formatDateTime(vuln.discovered_at)}
+              {vuln.project_name} · <span className="mono">{vuln.project_id}</span> · {t("vulnerabilities.discoveredAt")} {formatDateTime(vuln.discovered_at)}
             </p>
           </div>
-          <button className="icon-button drawer-close" type="button" onClick={onClose} aria-label="关闭详情">
+          <button className="icon-button drawer-close" type="button" onClick={onClose} aria-label={t("common.closeModal")}>
             <X size={18} />
           </button>
         </header>
         <div className="drawer-body drawer-dual">
-          <nav className="drawer-anchor-nav" aria-label="漏洞详情导航">
-            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-narrative")}>交付草稿</button>
-            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-info")}>基本信息</button>
-            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-description")}>证明说明</button>
-            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-evidence")}>关键证据</button>
-            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-packets")}>证明数据包</button>
-            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-process")}>浮现过程</button>
+          <nav className="drawer-anchor-nav" aria-label={t("vulnerability.detailsNav")}>
+            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-narrative")}>{t("reportDraft.title")}</button>
+            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-info")}>{t("vulnerability.overview")}</button>
+            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-description")}>{t("vulnerability.proofDescription")}</button>
+            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-evidence")}>{t("vulnerability.evidence")}</button>
+            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-packets")}>{t("vulnerability.proofPackets")}</button>
+            <button type="button" className="drawer-anchor-link" onClick={() => scrollDrawerTo("vuln-process")}>{t("vulnerability.discoveryProcess")}</button>
           </nav>
           <div className="drawer-content">
             <section id="vuln-narrative" className="drawer-section">
@@ -5678,39 +5721,41 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
               />
             </section>
             <section id="vuln-info" className="drawer-section">
-              <h4>基本信息</h4>
+              <h4>{t("vulnerability.overview")}</h4>
               <div className="drawer-info-grid">
-                <InfoBox label="所属项目" value={`${vuln.project_name} (${vuln.project_id})`} />
-                <InfoBox label="确认事实" value={vuln.fact_id} />
-                <InfoBox label="来源步骤" value={vuln.source_step_id || vuln.source_intent_id || "-"} />
-                <InfoBox label="工作节点" value={vuln.source_worker || "-"} />
+                <InfoBox label={t("vulnerabilities.project")} value={`${vuln.project_name} (${vuln.project_id})`} />
+                <InfoBox label={t("vulnerability.confirmedFact")} value={vuln.fact_id} />
+                <InfoBox label={t("vulnerability.sourceStep")} value={vuln.source_step_id || vuln.source_intent_id || "-"} />
+                <InfoBox label={t("inspector.worker")} value={vuln.source_worker || "-"} />
               </div>
             </section>
             <section id="vuln-description" className="drawer-section">
-              <h4>证明说明</h4>
-              <p className="soft-box">{vuln.description || "未记录"}</p>
+              <h4>{t("vulnerability.proofDescription")}</h4>
+              <p className="soft-box">{vuln.description || t("vulnerability.notRecorded")}</p>
             </section>
             <section id="vuln-evidence" className="drawer-section">
               <div className="section-title-row">
-                <h4>关键证据</h4>
+                <h4>{t("vulnerability.evidence")}</h4>
                 <input ref={screenshotInputRef} type="file" accept="image/png,image/jpeg" hidden onChange={uploadScreenshotEvidence} />
                 <button className="primary-outline compact" type="button" disabled={screenshotUploading} onClick={() => screenshotInputRef.current?.click()}>
                   {screenshotUploading ? <Loader2 className="spin" size={14} /> : <Eye size={14} />}
-                  添加证明截图
+                  {t("vulnerability.addScreenshot")}
                 </button>
               </div>
               <div className="evidence-list">
-                {(vuln.evidence?.length ? vuln.evidence : ["未记录"]).map((item, index) => (
+                {(vuln.evidence?.length ? vuln.evidence : [t("vulnerability.notRecorded")]).map((item, index) => (
                   <p key={`${item}-${index}`}>{item}</p>
                 ))}
               </div>
-              {!!screenshotEvidence.length && <p className="muted-copy">已保存 {screenshotEvidence.length} 张证明截图，生成客户报告时自动插入。</p>}
+              {!!screenshotEvidence.length && (
+                <p className="muted-copy">{t("vulnerability.screenshotCount", { count: screenshotEvidence.length })}</p>
+              )}
             </section>
             <section id="vuln-packets" className="drawer-section">
-              <h4>漏洞证明数据包</h4>
+              <h4>{t("vulnerability.proofPackets")}</h4>
               <div className="packet-list">
                 {(vuln.proof_packets || []).length === 0 ? (
-                  <p className="soft-box">未记录证明数据包。</p>
+                  <p className="soft-box">{t("vulnerability.noProofPackets")}</p>
                 ) : (
                   vuln.proof_packets.map((packet, index) => (
                     <ProofPacket key={`${packet.title}-${index}`} packet={packet} index={index} />
@@ -5719,10 +5764,10 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
               </div>
             </section>
             <section id="vuln-process" className="drawer-section">
-              <h4>漏洞浮现过程</h4>
+              <h4>{t("vulnerability.discoveryProcess")}</h4>
               <div className="process-list">
                 {(vuln.process || []).length === 0 ? (
-                  <p className="soft-box">未记录漏洞浮现过程。</p>
+                  <p className="soft-box">{t("vulnerability.noProcess")}</p>
                 ) : (
                   (vuln.process || []).map((step, index) => (
                     <article className="process-step" key={`${step.id}-${index}`}>
@@ -5730,7 +5775,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
                       <div className="process-body">
                         <div className="process-head">
                           <strong>
-                            {step.label || step.type || "过程"} {step.id || ""}
+                            {step.label || step.type || t("vulnerability.processStep")} {step.id || ""}
                           </strong>
                           {(step.worker || step.time) && (
                             <small>
@@ -5738,7 +5783,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
                             </small>
                           )}
                         </div>
-                        <p>{step.description || "无描述"}</p>
+                        <p>{step.description || t("vulnerability.noDescription")}</p>
                       </div>
                     </article>
                   ))
@@ -5749,7 +5794,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
         </div>
         <footer className="drawer-footer">
           <button className="ghost-button compact" type="button" onClick={onClose}>
-            关闭
+            {t("common.close")}
           </button>
           <div className="drawer-footer-actions">
             <button
@@ -5759,11 +5804,11 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
               disabled={reportLoading || reportRefreshing}
             >
               {reportRefreshing ? <Loader2 className="spin" size={16} /> : <Sparkles size={16} />}
-              模型重生成
+              {t("reportDraft.regenerate")}
             </button>
             <button className="primary-outline compact" type="button" onClick={onExport}>
               <Download size={16} />
-              导出
+              {t("vulnerability.export")}
             </button>
             <button
               className={cn("ghost-button compact", ignored ? "success" : "warning")}
@@ -5771,7 +5816,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
               onClick={() => onStatusChange(ignored ? "confirmed" : "ignored")}
             >
               {ignored ? <CheckCircle2 size={16} /> : <X size={16} />}
-              {ignored ? "恢复确认" : "设为忽略"}
+              {t(ignored ? "vulnerability.restoreConfirmed" : "vulnerability.markIgnored")}
             </button>
           </div>
         </footer>
@@ -5784,6 +5829,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
 // Pure-client: uses navigator.clipboard, no API. Falls back to a textarea
 // select hack when clipboard API is unavailable (older browsers / non-HTTPS).
 function ProofPacket({ packet, index }) {
+  const { t } = useI18n();
   const request = packet.request || "";
   const response = packet.response || "";
   const [expanded, setExpanded] = useState(false);
@@ -5817,47 +5863,47 @@ function ProofPacket({ packet, index }) {
   return (
     <article className="packet-card">
       <header className="packet-head">
-        <strong>{packet.title || `证明 ${index + 1}`}</strong>
+        <strong>{packet.title || t("proofPacket.title", { count: index + 1 })}</strong>
       </header>
       <div className="packet-block">
         <div className="packet-block-head">
-          <span>请求数据包</span>
+          <span>{t("proofPacket.request")}</span>
           <button
             type="button"
             className="packet-copy"
             onClick={() => copy("request", request)}
             disabled={!request}
-            aria-label="复制请求包"
+            aria-label={t("proofPacket.copyRequest")}
           >
             {copied === "request" ? <Check size={13} /> : <Copy size={13} />}
-            {copied === "request" ? "已复制" : "复制"}
+            {copied === "request" ? t("common.copied") : t("common.copy")}
           </button>
         </div>
-        <pre className={cn(!expanded && longRequest && "collapsed")}>{request || "未记录"}</pre>
+        <pre className={cn(!expanded && longRequest && "collapsed")}>{request || t("vulnerability.notRecorded")}</pre>
         {longRequest && (
-          <button type="button" className="packet-toggle" onClick={() => setExpanded((v) => !v)}>
-            {expanded ? "收起" : `展开全部 (${request.split("\n").length} 行)`}
+          <button type="button" className="packet-toggle" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+            {expanded ? t("proofPacket.collapse") : t("proofPacket.expand", { count: request.split("\n").length })}
           </button>
         )}
       </div>
       <div className="packet-block">
         <div className="packet-block-head">
-          <span>响应/回显</span>
+          <span>{t("proofPacket.response")}</span>
           <button
             type="button"
             className="packet-copy"
             onClick={() => copy("response", response)}
             disabled={!response}
-            aria-label="复制响应包"
+            aria-label={t("proofPacket.copyResponse")}
           >
             {copied === "response" ? <Check size={13} /> : <Copy size={13} />}
-            {copied === "response" ? "已复制" : "复制"}
+            {copied === "response" ? t("common.copied") : t("common.copy")}
           </button>
         </div>
-        <pre className={cn(!expanded && longResponse && "collapsed")}>{response || "未记录"}</pre>
+        <pre className={cn(!expanded && longResponse && "collapsed")}>{response || t("vulnerability.notRecorded")}</pre>
         {longResponse && (
-          <button type="button" className="packet-toggle" onClick={() => setExpanded((v) => !v)}>
-            {expanded ? "收起" : `展开全部 (${response.split("\n").length} 行)`}
+          <button type="button" className="packet-toggle" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+            {expanded ? t("proofPacket.collapse") : t("proofPacket.expand", { count: response.split("\n").length })}
           </button>
         )}
       </div>
@@ -5868,32 +5914,37 @@ function ProofPacket({ packet, index }) {
 
 function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, onRefresh }) {
   const { t } = useI18n();
-  const errorMessage = typeof error === "string" ? error : resolveLocalizedMessage(error, t);
-  const hintMessage = typeof hint === "string" ? hint : resolveLocalizedMessage(hint, t);
+  const errorMessage = resolveLocalizedMessage(error, t);
+  const hintMessage = resolveLocalizedMessage(hint, t);
+  const composerSource = report?.composer_source;
   const statusChip = loading
     ? "loading"
     : error
       ? "error"
-      : report?.composer_source === "model"
+      : composerSource === "model"
         ? "model"
         : refreshing
           ? "enhancing"
           : report
             ? "template"
             : "empty";
-  const statusLabel = {
-    loading: "生成中",
-    error: "不可用",
-    model: `模型版 · ${report?.composer_model || "模型"}`,
-    enhancing: "模板已就绪 · 增强中",
-    template: "模板草稿",
-    empty: "等待生成",
+  const statusKey = {
+    loading: "reportDraft.generating",
+    error: "reportDraft.unavailable",
+    model: "reportDraft.model",
+    enhancing: "reportDraft.enhancing",
+    template: "reportDraft.template",
+    empty: "reportDraft.waiting",
   }[statusChip];
+  const modelLabel = statusChip === "model" && report?.composer_model ? ` · ${report.composer_model}` : "";
+  const statusLabel = statusChip === "template" && composerSource && composerSource !== "template"
+    ? composerSource
+    : `${t(statusKey)}${modelLabel}`;
   return (
     <section className="drawer-section report-draft-section">
       <div className="report-draft-head">
         <div className="report-draft-heading">
-          <h4>交付版报告草稿</h4>
+          <h4>{t("reportDraft.title")}</h4>
           <span className={cn("report-draft-chip", statusChip)}>{statusLabel}</span>
         </div>
         <button
@@ -5903,24 +5954,24 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
           disabled={loading || refreshing}
         >
           {refreshing ? <Loader2 className="spin" size={15} /> : <RefreshCw size={15} />}
-          模型重生成
+          {t("reportDraft.regenerate")}
         </button>
       </div>
       {!!hintMessage && hintMessage !== statusLabel && <small className="report-draft-hint">{hintMessage}</small>}
       {loading ? (
         <div className="report-draft-card report-draft-loading">
           <Loader2 className="spin" size={16} />
-          <span>正在整理报告草稿…</span>
+          <span>{t("reportDraft.loading")}</span>
         </div>
       ) : error ? (
         <div className="report-draft-card report-draft-error">
-          <strong>报告草稿暂不可用</strong>
+          <strong>{t("reportDraft.unavailableTitle")}</strong>
           <p>{errorMessage}</p>
         </div>
       ) : !report ? (
         <div className="report-draft-card report-draft-error">
-          <strong>报告草稿暂不可用</strong>
-          <p>当前漏洞还没有形成可展示的交付版草稿。</p>
+          <strong>{t("reportDraft.unavailableTitle")}</strong>
+          <p>{t("reportDraft.emptyHelp")}</p>
         </div>
       ) : (
         <div className="report-draft-card">
@@ -5930,7 +5981,7 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
           </div>
           {!!report.attack_surface?.length && (
             <div className="report-draft-block">
-              <h5>攻击面</h5>
+              <h5>{t("reportDraft.attackSurface")}</h5>
               <div className="report-draft-tags">
                 {report.attack_surface.map((item) => (
                   <span key={item}>{item}</span>
@@ -5939,15 +5990,15 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
             </div>
           )}
           <div className="report-draft-block">
-            <h5>漏洞证明</h5>
+            <h5>{t("reportDraft.proof")}</h5>
             <p>{report.vulnerability_proof}</p>
           </div>
           {!!report.exploit_script ? (
             <div className="report-draft-block">
-              <h5>利用脚本</h5>
+              <h5>{t("reportDraft.exploitScript")}</h5>
               <div className="exploit-script-card">
                 <div className="exploit-script-head">
-                  <span>可复现 Python3 脚本</span>
+                  <span>{t("reportDraft.pythonScript")}</span>
                   <button
                     type="button"
                     className="packet-copy"
@@ -5957,10 +6008,10 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
                         navigator.clipboard.writeText(text);
                       }
                     }}
-                    aria-label="复制脚本"
+                    aria-label={t("reportDraft.copyScript")}
                   >
                     <Copy size={13} />
-                    复制
+                    {t("common.copy")}
                   </button>
                 </div>
                 <pre className="exploit-script-pre">{report.exploit_script.replace(/^```python\s*/, "").replace(/```\s*$/, "")}</pre>
@@ -5968,13 +6019,13 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
             </div>
           ) : (
             <div className="report-draft-block muted">
-              <h5>利用脚本</h5>
-              <p className="soft-box">此类型漏洞靠上方「漏洞证明」步骤即可复现，无需独立脚本。若需要脚本，点「模型重生成」让模型生成。</p>
+              <h5>{t("reportDraft.exploitScript")}</h5>
+              <p className="soft-box">{t("reportDraft.noScriptHelp")}</p>
             </div>
           )}
           {!!report.proof_points?.length && (
             <div className="report-draft-block">
-              <h5>证明要点</h5>
+              <h5>{t("reportDraft.proofPoints")}</h5>
               <div className="report-draft-points">
                 {report.proof_points.map((point) => (
                   <article key={`${point.label}-${point.content}`}>
@@ -5987,17 +6038,17 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
           )}
           <div className="report-draft-two-col">
             <div className="report-draft-block">
-              <h5>影响结论</h5>
+              <h5>{t("reportDraft.impact")}</h5>
               <p>{report.impact}</p>
             </div>
             <div className="report-draft-block">
-              <h5>成因分析</h5>
+              <h5>{t("reportDraft.rootCause")}</h5>
               <p>{report.root_cause}</p>
             </div>
           </div>
           {!!report.evidence_highlights?.length && (
             <div className="report-draft-block">
-              <h5>关键证据</h5>
+              <h5>{t("vulnerability.evidence")}</h5>
               <ul className="report-draft-list">
                 {report.evidence_highlights.map((item) => (
                   <li key={item}>{item}</li>
@@ -6007,7 +6058,7 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
           )}
           {!!report.remediation?.length && (
             <div className="report-draft-block">
-              <h5>修复建议</h5>
+              <h5>{t("reportDraft.remediation")}</h5>
               <ul className="report-draft-list">
                 {report.remediation.map((item) => (
                   <li key={item}>{item}</li>
@@ -6017,7 +6068,7 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
           )}
           {!!report.operator_notes?.length && (
             <div className="report-draft-block muted">
-              <h5>说明</h5>
+              <h5>{t("reportDraft.notes")}</h5>
               <ul className="report-draft-list">
                 {report.operator_notes.map((item) => (
                   <li key={item}>{item}</li>
@@ -6062,11 +6113,11 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
     try {
       const [statusList, configPayload, observabilityPayload] = await Promise.all([
         apiRequest("/api/workers").catch((error) => {
-          setToast({ type: "warning", ...toastMessage(error, "工作节点状态暂不可用") });
+          setToast({ type: "warning", ...workerLoadErrorDescriptor(error, "worker.statusUnavailable") });
           return [];
         }),
         apiRequest("/api/workers/config").catch((error) => {
-          setToast({ type: "warning", ...toastMessage(error, "Worker 配置暂不可用") });
+          setToast({ type: "warning", ...workerLoadErrorDescriptor(error, "worker.configUnavailable") });
           return null;
         }),
         apiRequest("/api/workers/observability").catch(() => null),
@@ -6118,14 +6169,14 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
         statusKey,
         statusMeta,
         isManaged: configuredNames.has(worker.name),
-        modelLabel: workerModelLabel(worker),
+        modelLabel: workerModelLabel(t, worker),
         runtimeLabel: workerRuntimeLabel(worker),
         heartbeatLabel: formatRelative(live.last_heartbeat_seconds_ago),
         taskTypes,
         searchBlob: [
           worker.name,
           worker.type,
-          workerModelLabel(worker),
+          workerModelSearchText(t, worker),
           workerRuntimeLabel(worker),
           statusMeta.label,
           taskTypes.join(" "),
@@ -6150,13 +6201,13 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
   }, [workerCards]);
   const statusTabs = useMemo(
     () => [
-      { key: "all", label: "全部", count: workerCounts.total, tone: "info" },
-      { key: "online", label: "在线", count: workerCounts.online, tone: "success" },
-      { key: "idle", label: "空闲", count: workerCounts.idle, tone: "info" },
-      { key: "offline", label: "离线", count: workerCounts.offline, tone: "danger" },
-      { key: "disabled", label: "已关闭", count: workerCounts.disabled, tone: "muted" },
+      { key: "all", label: t("projects.all"), count: workerCounts.total, tone: "info" },
+      { key: "online", label: t("dashboard.online"), count: workerCounts.online, tone: "success" },
+      { key: "idle", label: workerStatusLabel(t, "idle"), count: workerCounts.idle, tone: "info" },
+      { key: "offline", label: workerStatusLabel(t, "offline"), count: workerCounts.offline, tone: "danger" },
+      { key: "disabled", label: workerStatusLabel(t, "disabled"), count: workerCounts.disabled, tone: "muted" },
     ],
-    [workerCounts],
+    [t, workerCounts],
   );
   const filteredWorkers = useMemo(() => {
     const keyword = searchTerm.trim().toLowerCase();
@@ -6175,7 +6226,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
       });
   }, [searchTerm, statusFilter, workerCards]);
 
-  const saveWorkers = async (nextWorkers, label = "Worker 配置已保存") => {
+  const saveWorkers = async (nextWorkers, label = { messageKey: "worker.configSaved" }) => {
     const updated = await runAction(label, () =>
       apiRequest("/api/workers/config", { method: "PUT", body: { workers: nextWorkers } }),
     );
@@ -6186,7 +6237,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
   const setEnabled = async (worker, enabled) => {
     if (!config) return;
     const next = config.workers.map((item) => (item.name === worker.name ? { ...item, enabled } : item));
-    await saveWorkers(next, enabled ? "Worker 已启用" : "Worker 已关闭");
+    await saveWorkers(next, { messageKey: enabled ? "worker.enabled" : "worker.disabled" });
   };
 
   const testWorker = async (worker) => {
@@ -6198,7 +6249,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
       type: result.ok ? "success" : "danger",
       ...(result.ok
         ? workerTestSuccessMessage(source, result.worker_name)
-        : { message: `${result.worker_name} 测试失败：${result.preview || result.stderr_preview}` }),
+        : workerTestFailureDescriptor(result)),
     });
   };
 
@@ -6221,20 +6272,20 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
     const next = exists
       ? config.workers.map((item) => (item.name === normalized.name ? normalized : item))
       : [...config.workers, normalized];
-    await saveWorkers(next, exists ? "Worker 已更新" : "Worker 已新增");
+    await saveWorkers(next, { messageKey: exists ? "worker.updated" : "worker.added" });
     setEditor(null);
   };
 
   const deleteWorker = async (worker) => {
     if (!config) return;
     const ok = await confirmAction({
-      title: "删除工作节点",
-      message: `确认删除 Worker「${worker.name}」？`,
+      title: { messageKey: "worker.deleteTitle" },
+      message: { messageKey: "worker.deleteMessage", messageParams: { worker: worker.name } },
       tone: "danger",
-      confirmLabel: "删除",
+      confirmLabel: { messageKey: "worker.delete" },
     });
     if (!ok) return;
-    await saveWorkers(config.workers.filter((item) => item.name !== worker.name), "Worker 已删除");
+    await saveWorkers(config.workers.filter((item) => item.name !== worker.name), { messageKey: "worker.deleted" });
     setEditor(null);
   };
   const openEditorForWorker = (worker) => {
@@ -6268,7 +6319,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
       setToast({
         type: failed.length ? "warning" : "success",
         ...(failed.length
-          ? { message: `批量测试完成：${ok} 个正常，${failed.length} 个失败` }
+          ? { messageKey: "worker.batchTestFailed", messageParams: { ok, failed: failed.length } }
           : batchWorkerTestSuccessMessage(testedWorkers, ok)),
       });
     } finally {
@@ -6287,8 +6338,8 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                 <Monitor size={28} />
               </span>
               <div>
-                <h1>工作节点</h1>
-                <p>管理 Worker 实例、模型通道、任务执行状态与健康检查</p>
+                <h1>{t("nav.workers")}</h1>
+                <p>{t("worker.subtitle")}</p>
               </div>
             </div>
             <div className="workers-console-actions">
@@ -6297,88 +6348,89 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                 <input
                   value={searchTerm}
                   onChange={(event) => setSearchTerm(event.target.value)}
-                  placeholder="搜索 Worker、模型、任务、标签..."
+                  placeholder={t("worker.searchPlaceholder")}
+                  aria-label={t("worker.search")}
                 />
               </label>
               <button
                 className="primary-button compact"
                 type="button"
                 disabled
-                title="Worker identity and environment are configured on the dispatcher host"
+                title={t("worker.hostOwned")}
               >
                 <Plus size={18} />
-                新增 Worker
+                {t("worker.add")}
               </button>
               <button className="ghost-button compact" type="button" disabled={!filteredWorkers.length || batchTesting} onClick={testVisibleWorkers}>
                 <Activity size={16} />
-                {batchTesting ? "测试中" : "批量测试"}
+                {batchTesting ? t("worker.testing") : t("worker.batchTest")}
               </button>
               <button className="ghost-button compact" type="button" onClick={() => load({ background: true })} disabled={refreshing}>
                 <RefreshCw className={refreshing ? "spin" : ""} size={16} />
-                刷新
+                {t("common.refresh")}
               </button>
             </div>
           </div>
         {loading ? (
-          <EmptyState icon={Loader2} title="正在读取工作节点" />
+          <EmptyState icon={Loader2} title={t("worker.loading")} />
         ) : visibleWorkers.length === 0 ? (
           <EmptyState
             icon={Bot}
-            title="暂无 Worker"
-            subtitle="新增 Worker 后，调度器会按优先级和并发配置分配任务。"
+            title={t("worker.empty")}
+            subtitle={t("worker.emptyHelp")}
             action={
               <button
                 className="primary-button compact"
                 type="button"
                 disabled
-                title="Worker identity and environment are configured on the dispatcher host"
+                title={t("worker.hostOwned")}
               >
                 <Plus size={18} />
-                新增 Worker
+                {t("worker.add")}
               </button>
             }
           />
         ) : (
           <>
             <div className="workers-overview-grid">
-              <WorkerOverviewCard tone="success" label="在线节点" value={workerCounts.online} subtitle="可接收任务" />
-              <WorkerOverviewCard tone="muted" label="离线节点" value={workerCounts.offline} subtitle="等待恢复" />
-              <WorkerOverviewCard tone="info" label="运行中任务" value={workerCounts.running} subtitle="当前执行中" />
-              <WorkerOverviewCard tone="violet" label="累计任务数" value={workerCounts.tasks} subtitle="已记录完成" />
+              <WorkerOverviewCard tone="success" label={t("dashboard.onlineWorkers")} value={workerCounts.online} subtitle={t("dashboard.onlineWorkersHelp")} />
+              <WorkerOverviewCard tone="muted" label={t("worker.offlineWorkers")} value={workerCounts.offline} subtitle={t("worker.waitingRecovery")} />
+              <WorkerOverviewCard tone="info" label={t("worker.runningTasks")} value={workerCounts.running} subtitle={t("worker.runningTasksHelp")} />
+              <WorkerOverviewCard tone="violet" label={t("worker.totalTasks")} value={workerCounts.tasks} subtitle={t("worker.completedTasksHelp")} />
             </div>
             {observability && (
               <div className="workers-observability-grid">
                 <section className="workers-observability-card">
                   <header>
-                    <h3>调度容量</h3>
-                    <span>实时限制</span>
+                    <h3>{t("worker.capacity")}</h3>
+                    <span>{t("worker.liveLimits")}</span>
                   </header>
                   <div className="workers-observability-stats">
-                    <MiniStat label="最大并发" value={observability.summary?.max_workers || 0} />
-                    <MiniStat label="运行任务" value={observability.summary?.running_tasks || 0} />
-                    <MiniStat label="运行项目" value={observability.summary?.running_projects || 0} />
-                    <MiniStat label="项目并发上限" value={observability.summary?.max_project_workers || 0} />
+                    <MiniStat label={t("worker.maxConcurrency")} value={observability.summary?.max_workers || 0} />
+                    <MiniStat label={t("worker.runningTasks")} value={observability.summary?.running_tasks || 0} />
+                    <MiniStat label={t("worker.runningProjects")} value={observability.summary?.running_projects || 0} />
+                    <MiniStat label={t("worker.projectConcurrencyLimit")} value={observability.summary?.max_project_workers || 0} />
                   </div>
                 </section>
                 <section className="workers-observability-card">
                   <header>
-                    <h3>最近结果</h3>
-                    <span>任务历史</span>
+                    <h3>{t("worker.recentOutcomes")}</h3>
+                    <span>{t("worker.taskHistory")}</span>
                   </header>
                   <div className="workers-outcome-grid">
-                    <MiniStat label="成功" value={observability.outcomes?.success || 0} />
-                    <MiniStat label="失败" value={observability.outcomes?.failed || 0} />
-                    <MiniStat label="拒绝" value={observability.outcomes?.rejected || 0} />
-                    <MiniStat label="释放" value={observability.outcomes?.released || 0} />
+                    <MiniStat label={outcomeLabel(t, "success")} value={observability.outcomes?.success || 0} />
+                    <MiniStat label={outcomeLabel(t, "failed")} value={observability.outcomes?.failed || 0} />
+                    <MiniStat label={outcomeLabel(t, "rejected")} value={observability.outcomes?.rejected || 0} />
+                    <MiniStat label={outcomeLabel(t, "released")} value={observability.outcomes?.released || 0} />
                   </div>
                 </section>
                 <section className="workers-observability-card">
                   <header>
-                    <h3>任务类型</h3>
-                    <span>近 40 条</span>
+                    <h3>{t("worker.taskTypes")}</h3>
+                    <span>{t("worker.recentTaskCount", { count: 40 })}</span>
                   </header>
                   {(observability.task_mix || []).length === 0 ? (
-                    <p className="analysis-empty">暂无任务分布</p>
+                    <p className="analysis-empty">{t("worker.noTaskMix")}</p>
                   ) : (
                     <div className="workers-task-mix">
                       {observability.task_mix.map((item) => (
@@ -6392,8 +6444,10 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                 </section>
                 <section className="workers-observability-card">
                   <header>
-                    <h3>调度观察</h3>
-                    <span>{observability.rejections?.length ? `${observability.rejections.length} 条退避` : "运行中任务"}</span>
+                    <h3>{t("worker.scheduling")}</h3>
+                    <span>{observability.rejections?.length
+                      ? t("worker.backoffCount", { count: observability.rejections.length })
+                      : t("worker.runningTasks")}</span>
                   </header>
                   {(observability.rejections || []).length > 0 ? (
                     <div className="workers-observability-list">
@@ -6401,7 +6455,9 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                         <article key={`${item.worker_name}-${item.project_id}-${index}`}>
                           <strong>{item.worker_name}</strong>
                           <span>{item.project_name} · {item.task_type}</span>
-                          <small>{item.seconds_remaining ? `${Math.round(item.seconds_remaining)} 秒后重试` : "等待恢复"}</small>
+                          <small>{item.seconds_remaining
+                            ? t("common.retryAfterSeconds", { count: Math.round(item.seconds_remaining) })
+                            : t("worker.waitingRecovery")}</small>
                         </article>
                       ))}
                     </div>
@@ -6410,7 +6466,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                       {observability.running_tasks.map((item, index) => (
                         <article key={`${item.worker_name}-${item.project_id}-${index}`}>
                           <strong>{item.worker_name}</strong>
-                          <span title={item.current_task}>{clampText(item.current_task, 52)}</span>
+                          <span title={item.current_task}>{item.current_task}</span>
                           <small>{item.project_name} · {item.task_type}</small>
                         </article>
                       ))}
@@ -6426,13 +6482,13 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                       ))}
                     </div>
                   ) : (
-                    <p className="analysis-empty">当前没有运行中任务或退避记录</p>
+                    <p className="analysis-empty">{t("worker.noActivity")}</p>
                   )}
                 </section>
               </div>
             )}
             <div className="workers-filter-bar">
-              <div className="workers-filter-tabs" role="tablist" aria-label="工作节点状态筛选">
+              <div className="workers-filter-tabs" role="tablist" aria-label={t("worker.filterStatus")}>
                 {statusTabs.map((tab) => (
                   <button
                     key={tab.key}
@@ -6450,24 +6506,25 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
               <div className="workers-filter-controls">
                 <label className="workers-auto-refresh">
                   <span className={cn("workers-auto-indicator", autoRefresh && "on")} />
-                  自动刷新
+                  {t("worker.autoRefresh")}
                   <button
                     className={cn("switch compact-switch", autoRefresh && "on")}
                     type="button"
                     onClick={() => setAutoRefresh((current) => !current)}
-                    aria-label={autoRefresh ? "关闭自动刷新" : "开启自动刷新"}
+                    aria-label={t(autoRefresh ? "worker.disableAutoRefresh" : "worker.enableAutoRefresh")}
                   >
                     <span />
                   </button>
                 </label>
                 <span className="workers-last-updated">
-                  {lastUpdated ? formatTimeOfDay(lastUpdated) : "待更新"}
+                  {lastUpdated ? formatTimeOfDay(lastUpdated) : t("dashboard.pendingUpdate")}
                 </span>
-                <div className="workers-view-toggle" role="tablist" aria-label="工作节点布局">
+                <div className="workers-view-toggle" role="tablist" aria-label={t("worker.layout")}>
                   <button
                     type="button"
                     role="tab"
                     aria-selected={viewMode === "grid"}
+                    aria-label={t("worker.gridView")}
                     className={cn(viewMode === "grid" && "active")}
                     onClick={() => setViewMode("grid")}
                   >
@@ -6477,6 +6534,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                     type="button"
                     role="tab"
                     aria-selected={viewMode === "list"}
+                    aria-label={t("worker.listView")}
                     className={cn(viewMode === "list" && "active")}
                     onClick={() => setViewMode("list")}
                   >
@@ -6486,14 +6544,16 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
               </div>
             </div>
             {filteredWorkers.length === 0 ? (
-              <EmptyState icon={Search} title="没有匹配的工作节点" subtitle="调整关键字或状态筛选后再试。" />
+              <EmptyState icon={Search} title={t("worker.noMatches")} subtitle={t("worker.noMatchesHelp")} />
             ) : (
               <div className={cn("workers-node-grid", viewMode === "list" && "list")}>
                 {filteredWorkers.map((card) => {
                   const worker = card.worker;
                   const status = card.live;
                   const isExpanded = Boolean(expanded[worker.name]);
-                  const actionLabel = !card.isManaged ? "纳管" : worker.enabled === false ? "启用" : "关闭";
+                  const actionLabel = !card.isManaged
+                    ? t("worker.manage")
+                    : worker.enabled === false ? t("worker.enable") : t("worker.disable");
                   return (
                     <article className="worker-node-card" key={worker.name}>
                       <div className="worker-node-card-head">
@@ -6502,47 +6562,47 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                           <div>
                             <div className="worker-node-title-row">
                               <h3>{worker.name}</h3>
-                              {!card.isManaged && <span className="worker-node-discovered">未纳管</span>}
+                              {!card.isManaged && <span className="worker-node-discovered">{t("worker.unmanaged")}</span>}
                             </div>
                             <p>{card.worker.type} · {card.modelLabel}</p>
                           </div>
                         </div>
                         <Badge tone={card.statusMeta.tone}>{card.statusMeta.label}</Badge>
                       </div>
-                      {status.current_task && <div className="worker-node-task">{clampText(status.current_task, 132)}</div>}
+                      {status.current_task && <div className="worker-node-task">{status.current_task}</div>}
                       <div className="worker-node-meta">
                         <div>
-                          <span>Provider</span>
+                          <span>{t("worker.provider")}</span>
                           <strong>{worker.type}</strong>
                         </div>
                         <div>
-                          <span>Model</span>
+                          <span>{t("worker.model")}</span>
                           <strong>{card.modelLabel}</strong>
                         </div>
                         <div>
-                          <span>Runtime</span>
+                          <span>{t("worker.runtime")}</span>
                           <strong>{card.runtimeLabel}</strong>
                         </div>
                         <div>
-                          <span>最近心跳</span>
+                          <span>{t("worker.lastHeartbeat")}</span>
                           <strong>{card.heartbeatLabel}</strong>
                         </div>
                       </div>
                       <div className="worker-node-stats">
                         <div>
-                          <span>任务数</span>
+                          <span>{t("worker.taskCount")}</span>
                           <strong>{status.tasks_completed ?? 0}</strong>
                         </div>
                         <div>
-                          <span>平均耗时</span>
+                          <span>{t("worker.averageDuration")}</span>
                           <strong>{status.avg_duration_seconds ? `${status.avg_duration_seconds}s` : "-"}</strong>
                         </div>
                         <div>
-                          <span>最大并发</span>
+                          <span>{t("worker.maxConcurrency")}</span>
                           <strong>{worker.max_running ?? 1}</strong>
                         </div>
                         <div>
-                          <span>优先级</span>
+                          <span>{t("worker.priority")}</span>
                           <strong>{worker.priority ?? 0}</strong>
                         </div>
                       </div>
@@ -6563,24 +6623,24 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                         </button>
                         <button className="ghost-button compact" type="button" disabled={!config} onClick={() => testWorker(worker)}>
                           <Activity size={16} />
-                          测试
+                          {t("worker.test")}
                         </button>
                         <button className="ghost-button compact" type="button" disabled={!config} onClick={() => openEditorForWorker(worker)}>
                           <Settings size={16} />
-                          编辑
+                          {t("worker.edit")}
                         </button>
-                        <button className="ghost-button compact" type="button" onClick={() => toggleHistory(worker.name)}>
+                        <button className="ghost-button compact" type="button" onClick={() => toggleHistory(worker.name)} aria-expanded={isExpanded}>
                           <History size={16} />
-                          {isExpanded ? "隐藏历史" : "历史"}
+                          {isExpanded ? t("worker.hideHistory") : t("worker.history")}
                         </button>
-                        <button className="worker-node-menu" type="button" onClick={() => openEditorForWorker(worker)} aria-label="更多操作">
+                        <button className="worker-node-menu" type="button" onClick={() => openEditorForWorker(worker)} aria-label={t("projects.moreActions")}>
                           <MoreVertical size={16} />
                         </button>
                       </div>
                       {isExpanded && (
                         <div className="history-list worker-node-history">
                           {(history[worker.name] || []).length === 0 ? (
-                            <p>该工作节点暂无任务历史记录。</p>
+                            <p>{t("worker.noHistory")}</p>
                           ) : (
                             history[worker.name].map((row, index) => (
                               <article key={`${row.started_at}-${index}`}>
@@ -6626,11 +6686,6 @@ function WorkerOverviewCard({ tone, label, value, subtitle }) {
       </div>
     </article>
   );
-}
-
-function workerModelLabel(worker) {
-  const env = worker.env || {};
-  return env.ANTHROPIC_MODEL || env.CODEX_MODEL || env.PI_MODEL || "未配置模型";
 }
 
 function workerRuntimeLabel(worker) {
@@ -6730,6 +6785,7 @@ const WORKER_PRESETS = [
 ];
 
 function WorkerEditor({ worker, onClose, onSave, onDelete }) {
+  const { t } = useI18n();
   const [draft, setDraft] = useState(() => JSON.parse(JSON.stringify(worker)));
   const [saving, setSaving] = useState(false);
   const envKeys = useMemo(
@@ -6761,14 +6817,14 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
   };
 
   return (
-    <Modal title="Worker 配置" subtitle="실행 파일, 백엔드, 모델 환경은 호스트의 Dispatcher YAML에서만 변경할 수 있습니다." onClose={onClose} wide>
-      <form className="stack-form modal-body" onSubmit={submit}>
+    <Modal title={t("worker.editorTitle")} subtitle={t("worker.editorSubtitle")} onClose={onClose} wide>
+      <form className="stack-form modal-body" onSubmit={submit} onKeyDown={preventComposedEnterSubmit}>
         <div className="two-col tight">
           <label>
-            <span>快速模板</span>
+            <span>{t("worker.preset")}</span>
             <select defaultValue="" disabled onChange={(event) => applyPreset(event.target.value)}>
               <option value="" disabled>
-                选择模型模板
+                {t("worker.choosePreset")}
               </option>
               {availableWorkerPresets(draft, WORKER_PRESETS).map((preset) => (
                 <option key={preset.id} value={preset.id}>
@@ -6778,10 +6834,12 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
             </select>
           </label>
           <label className="switch-line">
-            <span>启用状态</span>
+            <span>{t("worker.enabledField")}</span>
             <button
               className={cn("switch", draft.enabled !== false && "on")}
               type="button"
+              aria-label={t("worker.enabledField")}
+              aria-pressed={draft.enabled !== false}
               onClick={() => setDraft({ ...draft, enabled: draft.enabled === false })}
             >
               <span />
@@ -6790,11 +6848,11 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
         </div>
         <div className="two-col tight">
           <label>
-            <span>名称</span>
+            <span>{t("worker.name")}</span>
             <input value={draft.name} disabled onChange={(event) => setDraft({ ...draft, name: event.target.value })} required />
           </label>
           <label>
-            <span>类型</span>
+            <span>{t("worker.type")}</span>
             <select
               value={draft.type}
               disabled
@@ -6803,16 +6861,16 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
                 setDraft({ ...draft, type, pi_execute_backend: "cli", env: defaultEnvForType(type), secret_env_keys: workerEnvKeys(type, "cli").filter((key) => /KEY|TOKEN|SECRET/i.test(key)) });
               }}
             >
-              <option value="pi">pi</option>
-              <option value="claudecode">claudecode</option>
-              <option value="codex">codex</option>
-              <option value="mock">mock</option>
+              <option value="pi">Pi</option>
+              <option value="claudecode">Claude Code</option>
+              <option value="codex">Codex</option>
+              <option value="mock">{t("worker.mockOption")}</option>
             </select>
           </label>
         </div>
         {draft.type === "pi" && (
           <label>
-            <span>Execute 后端</span>
+            <span>{t("worker.executeBackend")}</span>
             <select
               value={draft.pi_execute_backend || "cli"}
               disabled
@@ -6821,13 +6879,13 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
               }}
             >
               <option value="cli">CLI</option>
-              <option value="sdk">Pi SDK（托管工具）</option>
+              <option value="sdk">{t("worker.sdkOption")}</option>
             </select>
           </label>
         )}
         <div className="three-col">
           <label>
-            <span>最大并发</span>
+            <span>{t("worker.maxConcurrency")}</span>
             <input
               type="number"
               min="1"
@@ -6836,7 +6894,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
             />
           </label>
           <label>
-            <span>优先级</span>
+            <span>{t("worker.priority")}</span>
             <input
               type="number"
               min="0"
@@ -6845,7 +6903,7 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
             />
           </label>
           <label>
-            <span>任务类型</span>
+            <span>{t("worker.taskTypes")}</span>
             <div className="checkbox-row">
               {TASK_TYPES.filter((type) => !piSdk || type === "execute").map((type) => (
                 <label key={type}>
@@ -6860,11 +6918,11 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
                       setDraft({ ...draft, task_types: next });
                     }}
                   />
-                  {type}
+                  {type === "execute" ? "Execute" : type === "decide" ? "Decide" : type}
                 </label>
               ))}
             </div>
-            {piSdk && <small className="field-hint">Pi SDK 仅支持 Execute；Decide 需要单独的 Pi CLI Worker/Profile。</small>}
+            {piSdk && <small className="field-hint">{t("worker.sdkHelp")}</small>}
           </label>
         </div>
         <div className="env-grid">
@@ -6898,17 +6956,17 @@ function WorkerEditor({ worker, onClose, onSave, onDelete }) {
             {onDelete && (
               <button className="ghost-button danger" type="button" onClick={onDelete}>
                 <Trash2 size={16} />
-                删除 Worker
+                {t("worker.deleteTitle")}
               </button>
             )}
           </div>
           <div className="button-row">
             <button className="ghost-button" type="button" onClick={onClose}>
-              取消
+              {t("common.cancel")}
             </button>
             <button className="primary-button compact" type="submit" disabled={saving}>
               {saving ? <Loader2 className="spin" size={18} /> : <Save size={18} />}
-              保存配置
+              {t("worker.save")}
             </button>
           </div>
         </div>
@@ -6931,6 +6989,7 @@ function defaultEnvForType(type) {
 }
 
 function TemplatesPage({ runAction, setToast, confirmAction }) {
+  const { t } = useI18n();
   const [templates, setTemplates] = useState([]);
   const [loading, setLoading] = useState(true);
   const [newTemplate, setNewTemplate] = useState(false);
@@ -6942,7 +7001,7 @@ function TemplatesPage({ runAction, setToast, confirmAction }) {
     try {
       setTemplates(await apiRequest("/api/templates"));
     } catch (error) {
-      setToast({ type: "danger", ...toastMessage(error, "模板加载失败") });
+      setToast(pageLoadErrorDescriptor(error, "templates.loadFailed"));
     } finally {
       setLoading(false);
     }
@@ -6953,14 +7012,11 @@ function TemplatesPage({ runAction, setToast, confirmAction }) {
   }, [load]);
 
   const deleteTemplate = async (template) => {
-    const ok = await confirmAction({
-      title: "删除模板",
-      message: `确认删除模板「${template.title}」？`,
-      tone: "danger",
-      confirmLabel: "删除",
-    });
+    const ok = await confirmAction(templateDeleteConfirmation(template));
     if (!ok) return;
-    await runAction("模板已删除", () => apiRequest(`/api/templates/${template.id}`, { method: "DELETE" }));
+    await runAction({ messageKey: "templates.deleted" }, () =>
+      apiRequest(`/api/templates/${template.id}`, { method: "DELETE" }),
+    );
     await load();
   };
 
@@ -6982,59 +7038,58 @@ function TemplatesPage({ runAction, setToast, confirmAction }) {
     <>
       <PageHeader
         icon={FileText}
-        title="模板"
-        subtitle="把常用目标、起点和提示保存成可复用项目模板"
+        title={t("templates.title")}
+        subtitle={t("templates.subtitle")}
         actions={
           <>
             <button className="primary-outline" type="button" onClick={() => setNewTemplate(true)}>
               <Plus size={18} />
-              新建模板
+              {t("templates.new")}
             </button>
             <button className="ghost-button" type="button" onClick={load}>
               <RefreshCw size={18} />
-              刷新
+              {t("common.refresh")}
             </button>
           </>
         }
       />
       <section className="content-wrap">
-        <div className="template-tabs" role="tablist" aria-label="模板分类">
-          {TEMPLATE_CATEGORIES.map((tab) => {
-            const count = tab.key === "all" ? templates.length : categoryCounts[tab.key] || 0;
+        <div className="template-tabs" role="tablist" aria-label={t("templates.categoryFilter")}>
+          {Object.entries(TEMPLATE_CATEGORIES).map(([key, { labelKey }]) => {
+            const count = key === "all" ? templates.length : categoryCounts[key] || 0;
             return (
               <button
-                key={tab.key}
+                key={key}
                 type="button"
                 role="tab"
-                aria-selected={category === tab.key}
-                className={cn("template-tab", category === tab.key && "active")}
-                onClick={() => setCategory(tab.key)}
+                aria-selected={category === key}
+                className={cn("template-tab", category === key && "active")}
+                onClick={() => setCategory(key)}
               >
-                {tab.label}
+                {t(labelKey)}
                 <span className="template-tab-count">{count}</span>
               </button>
             );
           })}
         </div>
         {loading ? (
-          <EmptyState icon={Loader2} title="正在加载模板" />
+          <EmptyState icon={Loader2} title={t("templates.loading")} />
         ) : visibleTemplates.length === 0 ? (
           <EmptyState
             icon={FileText}
-            title="该分类下暂无模板"
-            subtitle="切换分类查看其他模板，或新建一个自定义模板。"
+            title={t("templates.empty")}
+            subtitle={t("templates.emptyHelp")}
             action={
               <button className="primary-button compact" type="button" onClick={() => setNewTemplate(true)}>
                 <Plus size={16} />
-                新建模板
+                {t("templates.new")}
               </button>
             }
           />
         ) : (
           <div className="template-grid">
             {visibleTemplates.map((template) => {
-              const catKey = templateCategory(template);
-              const catMeta = TEMPLATE_CATEGORY_META[catKey] || TEMPLATE_CATEGORY_META.custom;
+              const { labelKey, tone } = TEMPLATE_CATEGORIES[templateCategory(template)];
               const hintCount = template.hints?.length || 0;
               return (
                 <article className="template-card" key={template.id}>
@@ -7045,32 +7100,42 @@ function TemplatesPage({ runAction, setToast, confirmAction }) {
                     <div className="template-heading">
                       <h3>{template.title}</h3>
                       <div className="template-badges">
-                        <Badge tone={catMeta.tone}>{catMeta.label}</Badge>
+                        <Badge tone={tone}>{t(labelKey)}</Badge>
                         <Badge tone={template.is_builtin ? "info" : "success"}>
-                          {template.is_builtin ? "内置" : "自定义"}
+                          {template.is_builtin ? t("templates.builtin") : t("templates.custom")}
                         </Badge>
                       </div>
                     </div>
                   </header>
                   <p className="template-description">{template.goal}</p>
                   <div className="template-section">
-                    <span>起点</span>
+                    <span>{t("templates.origin")}</span>
                     <p>{template.origin}</p>
                   </div>
                   <div className="template-foot">
                     <span className="template-meta">
                       <Sparkles size={14} />
-                      {hintCount ? `${hintCount} 条提示` : "无初始提示"}
+                      {hintCount ? t("templates.hintCount", { count: hintCount }) : t("templates.noHints")}
                     </span>
                     <div className="card-actions">
-                      <button className="primary-outline compact" type="button" onClick={() => setProjectTemplate(template)}>
+                      <button
+                        className="primary-outline compact"
+                        type="button"
+                        aria-label={t("templates.useNamed", { title: template.title })}
+                        onClick={() => setProjectTemplate(template)}
+                      >
                         <Plus size={16} />
-                        使用模板
+                        {t("templates.use")}
                       </button>
                       {!template.is_builtin && (
-                        <button className="ghost-button compact danger" type="button" onClick={() => deleteTemplate(template)}>
+                        <button
+                          className="ghost-button compact danger"
+                          type="button"
+                          aria-label={t("templates.deleteNamed", { title: template.title })}
+                          onClick={() => deleteTemplate(template)}
+                        >
                           <Trash2 size={16} />
-                          删除
+                          {t("templates.delete")}
                         </button>
                       )}
                     </div>
@@ -7084,8 +7149,9 @@ function TemplatesPage({ runAction, setToast, confirmAction }) {
       {newTemplate && (
         <TemplateEditor
           onClose={() => setNewTemplate(false)}
-          onSave={async (payload) => {
-            await runAction("模板已创建", () => apiRequest("/api/templates", { method: "POST", body: payload }));
+          onSave={async (form) => {
+            const request = buildTemplateCreateRequest(form);
+            await runAction({ messageKey: "templates.created" }, () => apiRequest(request.path, request.options));
             setNewTemplate(false);
             await load();
           }}
@@ -7106,82 +7172,48 @@ function TemplatesPage({ runAction, setToast, confirmAction }) {
   );
 }
 
-const TEMPLATE_CATEGORIES = [
-  { key: "all", label: "全部模板" },
-  { key: "web", label: "Web渗透" },
-  { key: "internal", label: "内网渗透" },
-  { key: "recon", label: "信息收集" },
-  { key: "ctf", label: "CTF挑战" },
-  { key: "custom", label: "自定义" },
-];
-
-const TEMPLATE_CATEGORY_META = {
-  web: { label: "Web渗透", tone: "info" },
-  internal: { label: "内网渗透", tone: "high" },
-  recon: { label: "信息收集", tone: "medium" },
-  ctf: { label: "CTF挑战", tone: "critical" },
-  custom: { label: "自定义", tone: "success" },
-};
-
-// Presentational-only category grouping derived from the template's own text.
-// Templates have no category field from the API, so this never fabricates data;
-// it only buckets a template for the filter tabs and badge.
-function templateCategory(template) {
-  if (!template.is_builtin) return "custom";
-  const text = `${template.title || ""} ${template.origin || ""} ${template.goal || ""}`;
-  if (/CTF/i.test(text)) return "ctf";
-  if (/web/i.test(text)) return "web";
-  if (text.includes("内网")) return "internal";
-  if (text.includes("外网") || text.includes("信息收集") || text.includes("侦察")) return "recon";
-  return "web";
-}
-
 function TemplateEditor({ onClose, onSave }) {
+  const { t } = useI18n();
   const [form, setForm] = useState({ title: "", origin: "", goal: "", hints: "" });
   const [saving, setSaving] = useState(false);
   const submit = async (event) => {
     event.preventDefault();
     setSaving(true);
     try {
-      await onSave({
-        title: form.title,
-        origin: form.origin,
-        goal: form.goal,
-        hints: parseHintLines(form.hints, HUMAN_WORKER),
-      });
+      await onSave(form);
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <Modal title="新建模板" onClose={onClose} wide>
-      <form className="stack-form modal-body" onSubmit={submit}>
+    <Modal title={t("templates.editorTitle")} onClose={onClose} wide>
+      <form className="stack-form modal-body template-editor" onSubmit={submit} onKeyDown={preventComposedEnterSubmit}>
         <label>
-          <span>模板名称</span>
+          <span>{t("templates.name")}</span>
           <input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} required />
         </label>
         <div className="two-col">
           <label>
-            <span>起点</span>
+            <span>{t("templates.origin")}</span>
             <textarea rows={6} value={form.origin} onChange={(event) => setForm({ ...form, origin: event.target.value })} required />
           </label>
           <label>
-            <span>目标</span>
+            <span>{t("templates.goal")}</span>
             <textarea rows={6} value={form.goal} onChange={(event) => setForm({ ...form, goal: event.target.value })} required />
           </label>
         </div>
         <label>
-          <span>提示</span>
+          <span>{t("templates.hints")}</span>
           <textarea rows={4} value={form.hints} onChange={(event) => setForm({ ...form, hints: event.target.value })} />
         </label>
         <div className="modal-footer">
           <button className="ghost-button" type="button" onClick={onClose}>
-            取消
+            {t("common.cancel")}
           </button>
           <button className="primary-button compact" type="submit" disabled={saving}>
             {saving ? <Loader2 className="spin" size={18} /> : <Save size={18} />}
-            保存模板
+            {saving ? t("templates.saving") : t("templates.save")}
           </button>
         </div>
       </form>
@@ -7226,7 +7258,7 @@ function PasswordModal({ onClose, runAction }) {
       className="password-modal"
       backdropClassName="password-modal-backdrop"
     >
-      <form className="stack-form modal-body password-form" onSubmit={submit}>
+      <form className="stack-form modal-body password-form" onSubmit={submit} onKeyDown={preventComposedEnterSubmit}>
         <label>
           <span>{t("password.current")}</span>
           <div className="input-affix">
@@ -7383,7 +7415,7 @@ function SettingsModal({ onClose, runAction }) {
       {!settings ? (
         <EmptyState icon={Loader2} title={t("settings.loading")} />
       ) : (
-        <form className="stack-form modal-body settings-shell" onSubmit={submit}>
+        <form className="stack-form modal-body settings-shell" onSubmit={submit} onKeyDown={preventComposedEnterSubmit}>
           <section className="settings-section">
             <div className="settings-section-head">
               <div>

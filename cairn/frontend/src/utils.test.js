@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createTranslator } from "./i18n/core.js";
+import { DICTIONARIES, createTranslator, resolveLocalizedMessage } from "./i18n/core.js";
 import {
   TASK_TYPES,
   commonAriaLabels,
@@ -9,6 +9,7 @@ import {
   goalStatusMeta,
   groupNotificationsByDate,
   healthLabel,
+  preventComposedEnterSubmit,
   projectStatusLabel,
   severityLabel,
   shouldOpenVulnerabilityFromKey,
@@ -38,6 +39,74 @@ test("wire confidence and health values receive bilingual labels without mutatio
   assert.equal(healthLabel(en, settingsHealth.summary.status), "Normal");
   assert.equal(campaign.findings[0].confidence, "tentative");
   assert.equal(settingsHealth.summary.status, "ok");
+});
+
+test("only schema-known trace enums are labeled and future values stay raw", async () => {
+  const { traceKindLabel, tracePhaseLabel, traceStatusLabel, traceToolStatusLabel } = await import("./utils.js");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  const sets = [
+    [traceKindLabel, ["decide", "execute"]],
+    [tracePhaseLabel, ["decide", "execute", "execute_conclude", "execute_conclude_format"]],
+    [traceStatusLabel, ["claimed", "running", "succeeded", "failed", "rejected", "cancelled", "expired", "uncertain"]],
+    [traceToolStatusLabel, ["completed", "interrupted"]],
+  ];
+  for (const [label, values] of sets) {
+    for (const value of values) {
+      const key = label((key) => key, value);
+      for (const dictionary of Object.values(DICTIONARIES)) assert.ok(Object.hasOwn(dictionary, key), key);
+    }
+    for (const value of ["future-value", "__proto__"]) {
+      assert.equal(label(ko, value), value);
+      assert.equal(label(en, value), value);
+    }
+  }
+  assert.equal(traceKindLabel(ko, "decide"), "Decide");
+  assert.equal(traceKindLabel(en, "execute"), "Execute");
+  assert.equal(tracePhaseLabel(ko, "execute_conclude"), "Execute: 완료 처리");
+  assert.equal(tracePhaseLabel(en, "execute_conclude"), "Execute: conclusion");
+  assert.equal(traceStatusLabel(ko, "succeeded"), "성공");
+  assert.equal(traceStatusLabel(en, "succeeded"), "Succeeded");
+  assert.equal(traceToolStatusLabel(ko, "interrupted"), "중단됨");
+  assert.equal(traceToolStatusLabel(en, "interrupted"), "Interrupted");
+  assert.equal(traceToolStatusLabel(ko, "completed", true), "오류");
+  assert.equal(traceToolStatusLabel(en, "completed", true), "Error");
+  assert.equal(traceToolStatusLabel(en, "future-tool-status", true), "future-tool-status");
+});
+
+test("trace fallback descriptors follow the render locale and keep the raw server error first", async () => {
+  const { traceLoadErrorDescriptor } = await import("./utils.js");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  for (const key of ["trace.listLoadFailed", "trace.documentLoadFailed"]) {
+    const descriptor = traceLoadErrorDescriptor({}, key);
+    assert.equal(descriptor.messageKey, key);
+    assert.notEqual(resolveLocalizedMessage(descriptor, ko), resolveLocalizedMessage(descriptor, en));
+  }
+  const message = "원문\nhttps://example.test/a?raw={count}\n原始错误";
+  const raw = traceLoadErrorDescriptor({ message, messageKey: "api.incompleteUncertain" }, "trace.documentLoadFailed");
+  assert.equal(resolveLocalizedMessage(raw, ko), message);
+  assert.equal(resolveLocalizedMessage(raw, en), message);
+  const client = traceLoadErrorDescriptor({ messageKey: "api.incompleteUncertain", uncertain: true }, "trace.documentLoadFailed");
+  assert.equal(client.messageKey, "api.incompleteUncertain");
+  assert.equal(client.uncertain, true);
+});
+
+test("known vulnerability review labels switch locale and unknown statuses stay raw", async () => {
+  const { reviewStatusLabel } = await import("./utils.js");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  assert.equal(reviewStatusLabel(ko, "confirmed"), "확인됨");
+  assert.equal(reviewStatusLabel(en, "confirmed"), "Confirmed");
+  assert.equal(reviewStatusLabel(ko, "ignored"), "무시됨");
+  assert.equal(reviewStatusLabel(en, "ignored"), "Ignored");
+  assert.equal(severityLabel(ko, "critical"), "치명적");
+  assert.equal(severityLabel(en, "critical"), "Critical");
+  for (const t of [ko, en]) {
+    assert.equal(reviewStatusLabel(t, "future-review"), "future-review");
+    assert.equal(reviewStatusLabel(t, "__proto__"), "__proto__");
+    assert.equal(severityLabel(t, "future-severity"), "future-severity");
+  }
 });
 
 test("unknown enum labels remain raw and warn once in development", () => {
@@ -75,6 +144,22 @@ test("accessible close names are translated", () => {
     closeToast: "알림 닫기",
     clearSearch: "검색어 지우기",
   });
+});
+
+test("form keydown prevents only composed Enter, including React native events", () => {
+  for (const [description, event, expected] of [
+    ["direct composition", { key: "Enter", isComposing: true }, 1],
+    ["native composition", { key: "Enter", nativeEvent: { isComposing: true } }, 1],
+    ["both composition flags", { key: "Enter", isComposing: true, nativeEvent: { isComposing: true } }, 1],
+    ["ordinary Enter", { key: "Enter", isComposing: false, nativeEvent: { isComposing: false } }, 0],
+    ["ordinary textarea newline", { key: "Enter", target: { tagName: "TEXTAREA" } }, 0],
+    ["composed Space", { key: " ", isComposing: true }, 0],
+    ["another composition key", { key: "a", nativeEvent: { isComposing: true } }, 0],
+  ]) {
+    let prevented = 0;
+    preventComposedEnterSubmit({ ...event, preventDefault: () => { prevented += 1; } });
+    assert.equal(prevented, expected, description);
+  }
 });
 
 test("composed Enter is ignored while ordinary Enter and Space open a row", () => {
