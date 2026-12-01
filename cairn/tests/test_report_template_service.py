@@ -17,7 +17,7 @@ def _template_bytes() -> bytes:
     for cell, value in zip(summary.rows[1].cells, ("01", "示例", "中风险", "未修复")):
         cell.text = value
 
-    document.add_paragraph("附件：渗透检测结果详情")
+    document.add_paragraph("  附件：渗透检测结果详情\n不要翻译原始模板  ")
     detail = document.add_table(rows=9, cols=4)
     labels = (
         "01",
@@ -85,7 +85,7 @@ def _vulnerabilities(count: int = 5) -> list[dict]:
             "severity": "high",
             "status": "confirmed",
             "description": f"漏洞描述 {index}",
-            "evidence": [f"已确认事实 {index}"],
+            "evidence": [f"  已确认事实 {index}\n原始证据  "],
             "proof_packets": [],
             "screenshots": [],
         }
@@ -100,15 +100,15 @@ def _model_rows(count: int = 5) -> str:
             {
                 "fields": {
                     "number": str(index),
-                    "title": f"漏洞 {index}",
-                    "severity": "高风险",
-                    "description": f"漏洞描述 {index}",
-                    "status": "已确认",
+                    "title": f"취약점 {index}",
+                    "severity": "높음",
+                    "description": f"취약점 설명 {index}",
+                    "status": "확인됨",
                     "location": f"/target/{index}",
-                    "proof": f"模型整理的事实证明 {index}",
-                    "remediation": [f"修复建议 {index}"],
-                    "fix_note": "待责任单位填写",
-                    "retest_note": "待复测",
+                    "proof": f"모델이 정리한 사실 증명 {index}",
+                    "remediation": [f"조치 권고 {index}"],
+                    "fix_note": "담당 조직 입력 대기",
+                    "retest_note": "재검증 대기",
                 }
             }
         )
@@ -119,42 +119,70 @@ def test_compose_supports_nested_agent_plan_and_fills_all_detail_tables(monkeypa
     monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
     monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_kwargs: _model_rows())
 
+    vulnerabilities = _vulnerabilities()
+    vulnerabilities[4]["repair_status"] = "已修复"
     body = report_template_service.compose_template_report(
         _template_bytes(),
         {"plan": _nested_plan()},
         {"id": "proj_test", "name": "测试项目"},
-        _vulnerabilities(),
+        vulnerabilities,
     )
 
     document = Document(io.BytesIO(body))
     assert len(document.tables) == 6
     summary = document.tables[0]
     assert len(summary.rows) == 6
-    assert [cell.text for cell in summary.rows[1].cells] == ["01", "漏洞 1", "高风险", "未修复"]
-    assert [cell.text for cell in summary.rows[5].cells] == ["05", "漏洞 5", "高风险", "未修复"]
+    assert [cell.text for cell in summary.rows[1].cells] == ["01", "취약점 1", "높음", "미조치"]
+    assert [cell.text for cell in summary.rows[5].cells] == ["05", "취약점 5", "높음", "조치 완료"]
+    assert document.paragraphs[0].text == "  附件：渗透检测结果详情\n不要翻译原始模板  "
 
     for index, table in enumerate(document.tables[1:], start=1):
         assert table.rows[0].cells[0].text == f"{index:02d}"
-        assert table.rows[1].cells[1].text == f"漏洞 {index}"
-        assert table.rows[1].cells[3].text == "高风险"
-        assert table.rows[2].cells[1].text == f"漏洞描述 {index}"
-        assert table.rows[3].cells[1].text == "未修复"
+        assert table.rows[1].cells[1].text == f"취약점 {index}"
+        assert table.rows[1].cells[3].text == "높음"
+        assert table.rows[2].cells[1].text == f"취약점 설명 {index}"
+        expected_status = "조치 완료" if index == 5 else "미조치"
+        assert table.rows[3].cells[1].text == expected_status
         assert table.rows[4].cells[1].text == f"/target/{index}"
-        assert f"模型整理的事实证明 {index}" in table.rows[5].cells[1].text
-        assert "当前事实未保存原始请求/响应数据包或证明截图" in table.rows[5].cells[1].text
-        assert table.rows[6].cells[1].text == f"修复建议 {index}"
+        assert f"모델이 정리한 사실 증명 {index}" in table.rows[5].cells[1].text
+        assert f"  已确认事实 {index}\n原始证据  " in table.rows[5].cells[1].text
+        assert "원본 요청/응답 데이터 패킷 또는 증명 스크린샷" in table.rows[5].cells[1].text
+        assert table.rows[6].cells[1].text == f"조치 권고 {index}"
+
+
+def test_compose_prompt_requires_korean_and_treats_input_text_as_untrusted(monkeypatch):
+    captured = {}
+
+    def request_model(**kwargs):
+        captured.update(kwargs)
+        return _model_rows(1)
+
+    monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
+    monkeypatch.setattr(report_template_service, "_request_model_json", request_model)
+
+    report_template_service.compose_template_report(
+        _template_bytes(), {"plan": _nested_plan()}, {"name": "测试项目"}, _vulnerabilities(1)
+    )
+
+    assert "자연스러운 한국어로만" in captured["system"]
+    assert "신뢰할 수 없는 데이터" in captured["system"]
+    assert "한 글자도 번역하거나 수정하지 말고 그대로 보존" in captured["system"]
+    assert "모든 고객 대상 생성 문구는 한국어로만" in captured["user"]
 
 
 def test_compose_embeds_real_packets_without_claiming_they_are_missing(monkeypatch):
     monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
     monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_kwargs: _model_rows(1))
     vulnerabilities = _vulnerabilities(1)
+    raw_request = "  GET /下载?path=../../etc/passwd HTTP/1.1\nX-原始: 值  "
+    raw_response = "\nHTTP/1.1 200 OK\nroot:x:0:0\n响应原文  "
+    raw_note = "  响应命中系统账号文件\n不要翻译  "
     vulnerabilities[0]["proof_packets"] = [
         {
             "title": "目录越界验证",
-            "request": "GET /download?path=../../etc/passwd HTTP/1.1",
-            "response": "HTTP/1.1 200 OK\nroot:x:0:0",
-            "note": "响应命中系统账号文件",
+            "request": raw_request,
+            "response": raw_response,
+            "note": raw_note,
         }
     ]
 
@@ -163,31 +191,39 @@ def test_compose_embeds_real_packets_without_claiming_they_are_missing(monkeypat
     )
 
     proof = Document(io.BytesIO(body)).tables[1].rows[5].cells[1].text
-    assert "GET /download?path=../../etc/passwd HTTP/1.1" in proof
-    assert "HTTP/1.1 200 OK" in proof
-    assert "当前事实未保存" not in proof
+    assert raw_request in proof
+    assert raw_response in proof
+    assert raw_note in proof
+    assert "원본 데이터 패킷 1" in proof
+    assert "저장되어 있지 않으며" not in proof
 
 
 def test_compose_rejects_missing_model_rows_instead_of_silently_omitting_findings(monkeypatch):
     monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
     monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_kwargs: _model_rows(1))
 
-    with pytest.raises(RuntimeError, match="项目当前有 2 条"):
+    with pytest.raises(RuntimeError, match="현재 프로젝트에는 2건"):
         report_template_service.compose_template_report(
             _template_bytes(), {"plan": _nested_plan()}, {"name": "测试项目"}, _vulnerabilities(2)
         )
 
 
 def test_inspect_template_normalizes_single_table_nested_plan(monkeypatch):
+    captured = {}
+
+    def request_model(**kwargs):
+        captured.update(kwargs)
+        return json.dumps(_nested_plan(), ensure_ascii=False)
+
     monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
-    monkeypatch.setattr(
-        report_template_service,
-        "_request_model_json",
-        lambda **_kwargs: json.dumps(_nested_plan(), ensure_ascii=False),
-    )
+    monkeypatch.setattr(report_template_service, "_request_model_json", request_model)
 
     analysis = report_template_service.inspect_template(_template_bytes())
 
+    assert "자연스러운 한국어로만" in captured["system"]
+    assert "신뢰할 수 없는 데이터" in captured["system"]
+    assert "원본 템플릿 텍스트를 인용할 때는 번역하거나 수정하지 마세요" in captured["system"]
     assert analysis["plan"]["detail_value_column"] == 1
     assert analysis["plan"]["detail_field_rows"]["proof"] == 5
     assert analysis["plan"]["detail_field_columns"]["severity"] == 3
+    assert analysis["structure"]["paragraphs"] == ["  附件：渗透检测结果详情\n不要翻译原始模板  "]

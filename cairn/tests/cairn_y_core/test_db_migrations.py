@@ -226,8 +226,8 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v8_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
-    assert db.V8_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 8
+def test_fresh_migration_records_ordered_v1_through_v9_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+    assert db.V9_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 9
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -263,7 +263,12 @@ def test_fresh_migration_records_ordered_v1_through_v8_and_reapply_is_noop(tmp_p
     assert db.V8_MIGRATION_CHECKSUM == (
         "bc652afee206a98f7392dc9b8ba90b472ac58e7aeb4b4b6fc220c2eba252a5e3"
     )
-    path = tmp_path / "v8.db"
+    assert db.V9_SOURCE_ID == "rabbit:vulnerability-public-identity:v9"
+    assert len(db.V9_MIGRATION_STATEMENTS) == 1
+    assert db.V9_MIGRATION_CHECKSUM == (
+        "64e06ae4b08590342b1c1c94ba206d3f9c2abd968650e2707c8f1d74a74c6896"
+    )
+    path = tmp_path / "v9.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -298,6 +303,7 @@ def test_fresh_migration_records_ordered_v1_through_v8_and_reapply_is_noop(tmp_p
         (db.V6_SCHEMA_VERSION, db.V6_SOURCE_ID, db.V6_MIGRATION_CHECKSUM),
         (db.V7_SCHEMA_VERSION, db.V7_SOURCE_ID, db.V7_MIGRATION_CHECKSUM),
         (db.V8_SCHEMA_VERSION, db.V8_SOURCE_ID, db.V8_MIGRATION_CHECKSUM),
+        (db.V9_SCHEMA_VERSION, db.V9_SOURCE_ID, db.V9_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -326,7 +332,7 @@ def _leave_exact_v1_database(path, monkeypatch) -> None:
     assert db._db_path is None
 
 
-def test_v1_prefix_upgrade_applies_v2_through_v8_and_preserves_data(tmp_path, monkeypatch) -> None:
+def test_v1_prefix_upgrade_applies_v2_through_v9_and_preserves_data(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v1-upgrade.db"
     _leave_exact_v1_database(path, monkeypatch)
     with sqlite3.connect(path) as conn:
@@ -363,7 +369,7 @@ def test_v1_prefix_upgrade_applies_v2_through_v8_and_preserves_data(tmp_path, mo
         sources = conn.execute("SELECT * FROM fact_sources").fetchall()
 
     assert v1_after == v1_before
-    assert versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)]
+    assert versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,)]
     assert project == ("proj_old", "preserved")
     assert facts == [("f001", "old fact"), ("origin", "old origin")]
     assert sources == []
@@ -433,7 +439,7 @@ def _leave_exact_v2_database(path, monkeypatch) -> None:
     assert db._db_path is None
 
 
-def test_v2_prefix_upgrade_applies_v3_through_v8_and_preserves_prefix(tmp_path, monkeypatch) -> None:
+def test_v2_prefix_upgrade_applies_v3_through_v9_and_preserves_prefix(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v2-prefix.db"
     _leave_exact_v2_database(path, monkeypatch)
     with sqlite3.connect(path) as conn:
@@ -471,7 +477,7 @@ def test_v2_prefix_upgrade_applies_v3_through_v8_and_preserves_prefix(tmp_path, 
             "SELECT COUNT(*) FROM events WHERE project_id = 'preserved'"
         ).fetchone()[0]
     assert prefix_after == prefix_before
-    assert versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)]
+    assert versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,)]
     assert fact == ("unchanged",)
     assert project_after == project_before
     assert events_after == events_before == 0
@@ -1193,6 +1199,253 @@ def test_v8_failure_rolls_back_index_and_rerun_succeeds(tmp_path, monkeypatch) -
     assert db.migrate(path) is False
 
 
+def test_v8_product_identity_upgrade_freezes_projection_before_reproject_and_is_idempotent(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "v8-product-identity.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path) is True
+    with sqlite3.connect(path) as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version = 9")
+        conn.execute("DROP TABLE vulnerability_identity_material")
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) "
+            "VALUES ('p1', 'upgrade', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description) "
+            "VALUES ('f1', 'p1', '원본 사실')"
+        )
+        conn.execute(
+            "INSERT INTO findings "
+            "(id, project_id, title, description, severity, kind, data_json, fact_id, created_at) "
+            "VALUES ('finding-a', 'p1', '原始标题', '原始描述', 'high', "
+            "'vulnerability', '{\"report_enrichment\":{\"title\":\"한국어 제목\"}}', "
+            "'f1', '2026-01-01T00:00:01Z')"
+        )
+        conn.execute(
+            "INSERT INTO vulnerabilities "
+            "(id, project_id, fact_id, finding_id, title, description, severity, "
+            "discovered_at, evidence_json) VALUES "
+            "('old-v1', 'p1', 'f1', 'finding-a', 'Legacy Stable Title', "
+            "'Legacy description', 'high', '2026-01-01T00:00:01Z', "
+            "'[\"Legacy confirmation\"]')"
+        )
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with pytest.raises(db.SchemaMigrationError, match="migration 9 is pending"):
+        db.configure(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'vulnerability_identity_material'"
+        ).fetchone() is None
+
+    assert db.migrate(path) is True
+    with db.get_conn() as conn:
+        frozen = conn.execute(
+            "SELECT title, description, evidence_json, severity, discovered_at, "
+            "legacy_order, is_pre_v9 FROM vulnerability_identity_material "
+            "WHERE project_id = 'p1' AND finding_id = 'finding-a'"
+        ).fetchone()
+        projection = conn.execute(
+            "SELECT title, description FROM vulnerabilities "
+            "WHERE project_id = 'p1' AND finding_id = 'finding-a'"
+        ).fetchone()
+        migration = conn.execute(
+            "SELECT source_commit, migration_checksum FROM schema_migrations "
+            "WHERE version = 9"
+        ).fetchone()
+    assert tuple(frozen) == (
+        "Legacy Stable Title",
+        "Legacy description",
+        '["Legacy confirmation"]',
+        "high",
+        "2026-01-01T00:00:01Z",
+        0,
+        1,
+    )
+    assert tuple(projection) == ("原始标题", "原始描述")
+    assert tuple(migration) == (db.V9_SOURCE_ID, db.V9_MIGRATION_CHECKSUM)
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE findings SET title = '변경된 제목', "
+            "data_json = '{\"report_enrichment\":{\"title\":\"새 한국어 제목\"}}' "
+            "WHERE project_id = 'p1' AND id = 'finding-a'"
+        )
+        sync_project_findings(conn, "p1")
+    assert db.migrate(path) is False
+    with db.get_conn() as conn:
+        frozen_after = conn.execute(
+            "SELECT title, description, evidence_json, severity, discovered_at, "
+            "legacy_order, is_pre_v9 FROM vulnerability_identity_material "
+            "WHERE project_id = 'p1' AND finding_id = 'finding-a'"
+        ).fetchone()
+    assert tuple(frozen_after) == tuple(frozen)
+
+
+def test_v8_collision_owner_uses_legacy_merged_report_score(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "v8-merged-collision.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path) is True
+    with sqlite3.connect(path) as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version = 9")
+        conn.execute("DROP TABLE vulnerability_identity_material")
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) "
+            "VALUES ('p1', 'collision', '2026-01-01T00:00:00Z')"
+        )
+        conn.executemany(
+            "INSERT INTO facts (id, project_id, description) VALUES (?, 'p1', ?)",
+            [("f1", "a1"), ("f2", "a2"), ("f3", "b")],
+        )
+        conn.executemany(
+            "INSERT INTO findings "
+            "(id, project_id, title, description, severity, kind, data_json, fact_id, created_at) "
+            "VALUES (?, 'p1', ?, ?, 'high', 'vulnerability', '{}', ?, ?)",
+            [
+                ("finding-a1", "组甲", "已成功验证", "f1", "2026-01-01T00:00:01Z"),
+                ("finding-a2", "组甲", "补充证据", "f2", "2026-01-01T00:00:02Z"),
+                ("finding-b", "组乙", "已成功验证，已确认", "f3", "2026-01-01T00:00:03Z"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO vulnerabilities "
+            "(id, project_id, fact_id, finding_id, title, description, severity, "
+            "discovered_at, evidence_json) "
+            "VALUES (?, 'p1', ?, ?, ?, ?, 'high', ?, ?)",
+            [
+                (
+                    "old-a1", "f1", "finding-a1", "组甲", "已成功验证",
+                    "2026-01-01T00:00:01Z", "[]",
+                ),
+                (
+                    "old-a2", "f2", "finding-a2", "组甲", "补充证据",
+                    "2026-01-01T00:00:02Z", '["uid=0"]',
+                ),
+                (
+                    "old-b", "f3", "finding-b", "组乙", "已成功验证，已确认",
+                    "2026-01-01T00:00:03Z", "[]",
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path) is True
+    from cairn.server.routers.vulnerabilities import (
+        list_vulnerabilities,
+        vulnerability_report,
+    )
+
+    merged = list_vulnerabilities(severity=None, project_id="p1", status=None)
+    assert len(merged) == 2
+    group_a = next(item for item in merged if item.title == "组甲")
+    group_b = next(item for item in merged if item.title == "组乙")
+    assert group_a.id == "vuln_p1_title"
+    assert group_b.id.startswith("vuln_p1_title~")
+    report = vulnerability_report("vuln_p1_title", use_model=False)
+    assert report.title == "组甲"
+    assert set(group_a.related_fact_ids) == {"f1", "f2"}
+
+
+def test_v8_public_identity_cohorts_reject_a_later_bridge(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "v8-bridge.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path) is True
+    with sqlite3.connect(path) as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version = 9")
+        conn.execute("DROP TABLE vulnerability_identity_material")
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) "
+            "VALUES ('p1', 'bridge', '2026-01-01T00:00:00Z')"
+        )
+        conn.executemany(
+            "INSERT INTO facts (id, project_id, description) VALUES (?, 'p1', ?)",
+            [("f1", "a"), ("f2", "b"), ("f3", "c")],
+        )
+        rows = [
+            (
+                "finding-a", "Group A", "RCE 已成功验证 http://example.test/demo-a",
+                "critical", "f1", "2026-01-01T00:00:01Z",
+            ),
+            (
+                "finding-b", "Group B", "RCE 已成功验证 http://example.test/demo_a",
+                "high", "f2", "2026-01-01T00:00:02Z",
+            ),
+            (
+                "finding-c", "Group C", "RCE 已成功验证 http://example.test/demo.a",
+                "low", "f3", "2026-01-01T00:00:03Z",
+            ),
+        ]
+        conn.executemany(
+            "INSERT INTO findings "
+            "(id, project_id, title, description, severity, kind, data_json, fact_id, created_at) "
+            "VALUES (?, 'p1', ?, ?, ?, 'vulnerability', '{}', ?, ?)",
+            rows,
+        )
+        conn.executemany(
+            "INSERT INTO vulnerabilities "
+            "(id, project_id, fact_id, finding_id, title, description, severity, "
+            "discovered_at, evidence_json) "
+            "VALUES (?, 'p1', ?, ?, ?, ?, ?, ?, '[]')",
+            [
+                (f"old-{index}", fact_id, finding_id, title, description, severity, created_at)
+                for index, (
+                    finding_id, title, description, severity, fact_id, created_at
+                ) in enumerate(rows, start=1)
+            ],
+        )
+
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path) is True
+    from cairn.server.routers.vulnerabilities import (
+        list_vulnerabilities,
+        update_vulnerability_status,
+        vulnerability_report,
+    )
+    from cairn.server.vulnerabilities_models import VulnerabilityStatusUpdate
+
+    issued = list_vulnerabilities(severity=None, project_id="p1", status=None)
+    issued_ids = {item.title: item.id for item in issued}
+    assert issued_ids["Group A"] == "vuln_p1_remote_command_execution_path_demo_a"
+    assert issued_ids["Group B"].startswith(
+        "vuln_p1_remote_command_execution_path_demo_a~"
+    )
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description) "
+            "VALUES ('f4', 'p1', 'bridge')"
+        )
+        conn.execute(
+            "INSERT INTO findings "
+            "(id, project_id, title, description, severity, kind, data_json, fact_id, created_at) "
+            "VALUES ('finding-bridge', 'p1', 'Bridge', "
+            "'RCE bridge http://example.test/demo-a http://example.test/demo_a', "
+            "'medium', 'vulnerability', '{}', 'f4', '2026-01-01T00:00:04Z')"
+        )
+        sync_project_findings(conn, "p1")
+
+    after = list_vulnerabilities(severity=None, project_id="p1", status=None)
+    after_ids = {item.title: item.id for item in after}
+    assert after_ids["Group A"] == issued_ids["Group A"]
+    assert after_ids["Group B"] == issued_ids["Group B"]
+    assert vulnerability_report(issued_ids["Group A"], use_model=False).title == "Group A"
+    assert vulnerability_report(issued_ids["Group B"], use_model=False).title == "Group B"
+
+    update_vulnerability_status(
+        issued_ids["Group A"], VulnerabilityStatusUpdate(status="ignored")
+    )
+    reviewed = list_vulnerabilities(severity=None, project_id="p1", status=None)
+    assert {item.title: item.status for item in reviewed} == {
+        "Group A": "ignored",
+        "Group B": "confirmed",
+        "Bridge": "confirmed",
+        "Group C": "confirmed",
+    }
+
+
 @pytest.mark.parametrize(
     ("event_type", "payload"),
     [
@@ -1728,6 +1981,8 @@ def test_migration_history_corruption_fails_closed(tmp_path, monkeypatch) -> Non
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 7", "wrong-v7", "source identifier"),
         ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 8", "7" * 64, "checksum"),
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 8", "wrong-v8", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 9", "8" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 9", "wrong-v9", "source identifier"),
     ]
     for statement, value, message in corruptions:
         copy = tmp_path / f"corrupt-{value[:8]}-{message.replace(' ', '-')}.db"
@@ -1754,7 +2009,7 @@ def test_migration_history_gap_unknown_and_duplicate_fail_closed(tmp_path, monke
     with sqlite3.connect(gap) as conn:
         conn.execute("DELETE FROM schema_migrations WHERE version = 1")
     with sqlite3.connect(unknown) as conn:
-        conn.execute("UPDATE schema_migrations SET version = 9 WHERE version = 8")
+        conn.execute("UPDATE schema_migrations SET version = 10 WHERE version = 9")
     with sqlite3.connect(duplicate) as conn:
         rows = conn.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
         conn.execute("DROP TABLE schema_migrations")

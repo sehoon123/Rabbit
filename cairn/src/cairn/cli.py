@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import click
@@ -113,3 +114,55 @@ def dispatch(config_path: Path, once: bool, startup_healthcheck_only: bool, log_
         loop.run(once=once)
     except RuntimeError as exc:
         raise click.ClickException(str(exc)) from exc
+
+
+@main.group("recover-linux-cleanup")
+def recover_linux_cleanup():
+    """Scan or explicitly attest one legacy Linux cleanup blocker."""
+
+
+@recover_linux_cleanup.command("scan")
+@click.option("--db-path", type=click.Path(path_type=Path), required=True)
+def recover_linux_cleanup_scan(db_path: Path):
+    """Read-only inventory of terminal executions with unconfirmed cleanup."""
+    from cairn.server.cleanup_recovery import scan_cleanup_candidates
+
+    click.echo(json.dumps(scan_cleanup_candidates(db_path), ensure_ascii=False, indent=2))
+
+
+@recover_linux_cleanup.command("attest")
+@click.option("--db-path", type=click.Path(path_type=Path), required=True)
+@click.option("--execution-id", required=True)
+@click.option("--expected-project-id", required=True)
+@click.option("--expected-boot-id", required=True)
+@click.option("--operator-id", required=True)
+@click.option("--idempotency-key", required=True)
+@click.option("--note", required=True)
+@click.option("--confirm-host-boundary", is_flag=True, required=True)
+def recover_linux_cleanup_attest(
+    db_path: Path,
+    execution_id: str,
+    expected_project_id: str,
+    expected_boot_id: str,
+    operator_id: str,
+    idempotency_key: str,
+    note: str,
+    confirm_host_boundary: bool,
+):
+    """Record one host-reboot attestation; never applies implicitly to all."""
+    from cairn.server.cleanup_recovery import CleanupRecoveryError, attest_host_reboot
+
+    try:
+        result = attest_host_reboot(
+            db_path=db_path,
+            execution_id=execution_id,
+            expected_project_id=expected_project_id,
+            expected_boot_id=expected_boot_id,
+            operator_id=operator_id,
+            idempotency_key=idempotency_key,
+            note=note,
+            confirm_host_boundary=confirm_host_boundary,
+        )
+    except CleanupRecoveryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result, ensure_ascii=False, indent=2))

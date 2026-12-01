@@ -38,6 +38,10 @@ test("project workspace renders authoritative blocked lifecycle and separate ret
   assert.match(appSource, /currentAuthority = lifecycleAuthorityRef\.current/);
   assert.match(appSource, /resumeAuthorityRemainsCurrent\(reviewedAuthority, currentAuthority\)/);
   assert.match(appSource, /updateStatus\("active", reviewedLifecycleEpoch\)/);
+  assert.match(appSource, /"operator_retry_on_resume"/);
+  assert.match(appSource, /candidateCount = reviewedAuthority\.lifecycle\.auto_retry_candidate_count/);
+  assert.match(appSource, /lifecycle\.resumeAutoRetryConfirmMessage/);
+  assert.match(appSource, /lifecycle\.stopConfirmMessage/);
   assert.doesNotMatch(appSource, /updateStatus\(project, "active"\)/);
   assert.match(appSource, /onReviewResume=\{\(\) => go\(`#\/projects\/\$\{project\.id\}`\)\}/);
   assert.match(appSource, /authorityAvailable=\{lifecycleAuthorityAvailable\}/);

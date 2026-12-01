@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, field
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 import base64
@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 
 from pydantic import TypeAdapter
@@ -42,6 +43,8 @@ from cairn.server.models import (
 )
 
 LOG = logging.getLogger(__name__)
+_GUARDED_RUNTIME_RESPONSE_SECONDS = 5.0
+_GUARDED_RUNTIME_RESPONSE_BYTES = 64 * 1024
 
 
 class ProtocolError(RuntimeError):
@@ -405,6 +408,84 @@ class ExecuteIdentity:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ExecuteExecutionState:
+    project_id: str
+    step_id: str
+    execution_id: str
+    owner_actor: str
+    project_epoch: int
+    generation: int
+    status: str
+    current: bool
+    project_status: str
+
+    @property
+    def historical_non_runnable(self) -> bool:
+        return not self.current and self.status in {
+            "succeeded", "failed", "rejected", "cancelled", "expired",
+        }
+
+
+def validate_execute_execution_state_response(
+    data: Any,
+    headers: Mapping[str, str],
+    *,
+    project_id: str,
+    step_id: str,
+    identity: ExecuteIdentity,
+    owner_actor: str = "service:dispatcher",
+) -> ExecuteExecutionState:
+    fields = {
+        "project_id", "step_id", "execution_id", "owner_actor", "project_epoch",
+        "generation", "status", "current", "project_status",
+    }
+    if not isinstance(data, dict) or set(data) != fields:
+        raise ValueError("Execute execution state has malformed fields")
+    values = CaseInsensitiveDict(headers)
+    try:
+        header_execution_id = values["X-Rabbit-Execution-Id"]
+        header_project_epoch = _parse_canonical_integer(
+            values["X-Rabbit-Project-Epoch"]
+        )
+        header_generation = _parse_canonical_integer(values["X-Rabbit-Generation"])
+        parsed_id = uuid.UUID(data["execution_id"])
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Execute execution state has malformed identity") from exc
+    state = ExecuteExecutionState(**data)
+    if (
+        type(state.project_id) is not str
+        or type(state.step_id) is not str
+        or type(state.execution_id) is not str
+        or str(parsed_id) != state.execution_id
+        or type(state.owner_actor) is not str
+        or type(state.project_epoch) is not int
+        or type(state.generation) is not int
+        or type(state.status) is not str
+        or type(state.current) is not bool
+        or type(state.project_status) is not str
+        or state.project_id != project_id
+        or state.step_id != step_id
+        or state.execution_id != identity.execution_id
+        or state.owner_actor != owner_actor
+        or state.project_epoch != identity.project_epoch
+        or state.generation != identity.generation
+        or header_execution_id != identity.execution_id
+        or header_project_epoch != identity.project_epoch
+        or header_generation != identity.generation
+        or state.status not in {
+            "claimed", "running", "succeeded", "failed", "rejected", "cancelled",
+            "expired", "uncertain",
+        }
+        or state.project_status not in {"active", "stopped", "completed"}
+        or not 0 <= state.project_epoch <= _IJSON_MAX_INTEGER
+        or not 1 <= state.generation <= _IJSON_MAX_INTEGER
+        or (state.status not in {"claimed", "running"} and state.current)
+    ):
+        raise ValueError("Execute execution state does not match request")
+    return state
+
+
 def validate_execute_command_headers(
     headers: Mapping[str, str], identity: ExecuteIdentity
 ) -> tuple[tuple[int, int, int], ExecuteIdentity]:
@@ -554,6 +635,8 @@ class SchedulingProjectDetail:
     reconciliation_required_step_ids: tuple[str, ...]
     decision_trigger: str | None
     step_generations: dict[str, int] = field(default_factory=dict)
+    authoritative_ordinary_step_generations: dict[str, int] = field(default_factory=dict)
+    generation_map_complete: bool = False
 
     @property
     def reconciliation_sample_complete(self) -> bool:
@@ -622,6 +705,14 @@ def validate_scheduling_project_response(
         step_generations_present = (
             "X-Rabbit-Scheduling-Step-Generations" in values
         )
+        generation_format_present = (
+            "X-Rabbit-Scheduling-Step-Generations-Format" in values
+        )
+        raw_generation_format = values.get(
+            "X-Rabbit-Scheduling-Step-Generations-Format", "",
+        )
+        if generation_format_present and raw_generation_format != "complete-v1":
+            raise ValueError("invalid Step generation format")
         raw_step_generations = values.get(
             "X-Rabbit-Scheduling-Step-Generations", "{}",
         )
@@ -665,16 +756,37 @@ def validate_scheduling_project_response(
     }:
         raise ValueError("scheduling metadata does not match ProjectDetail")
     visible_unclaimed = candidate_ids - sampled_ids
+    sample_complete = (
+        reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+    )
+    ordered_visible_unclaimed_ids = [
+        step.id for step in sorted(
+            (step for step in project.steps if step.id in visible_unclaimed),
+            key=lambda step: (-step.priority, step.created_at, step.id),
+        )
+    ]
+    ordinary_generation_ids = (
+        ordered_visible_unclaimed_ids[:PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT]
+    )
+    expected_generation_ids = [
+        *(reconciliation_required_step_ids if sample_complete else []),
+        *ordinary_generation_ids,
+    ]
+    allowed_generation_ids = visible_unclaimed | (
+        sampled_ids if sample_complete else set()
+    )
+    if (
+        raw_generation_format == "complete-v1"
+        and (not step_generations_present or not sample_complete)
+    ):
+        raise ValueError("complete Step generation map is contradictory")
     if step_generations_present and (
         not isinstance(step_generations, dict)
-        or len(step_generations) != min(
-            unclaimed_step_count, PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
-        )
         or any(
             not isinstance(step_id, str)
             or not step_id
             or len(step_id) > 256
-            or step_id not in visible_unclaimed
+            or step_id not in allowed_generation_ids
             or type(generation) is not int
             or generation < 0
             or generation > _IJSON_MAX_INTEGER
@@ -683,20 +795,35 @@ def validate_scheduling_project_response(
         or raw_step_generations != json.dumps(
             step_generations, separators=(",", ":"), ensure_ascii=True,
         )
+        or (
+            sample_complete
+            and (
+                raw_generation_format == "complete-v1"
+                and list(step_generations) != expected_generation_ids
+                or raw_generation_format != "complete-v1"
+                and list(step_generations) not in (
+                    expected_generation_ids,
+                    ordinary_generation_ids,
+                )
+            )
+        )
+        or (
+            not sample_complete
+            and (
+                len(step_generations) != min(
+                    unclaimed_step_count,
+                    PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
+                )
+                or list(step_generations) != [
+                    step_id for step_id in ordered_visible_unclaimed_ids
+                    if step_id in step_generations
+                ]
+            )
+        )
     ):
         raise ValueError("scheduling metadata is malformed")
-    if reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT:
+    if sample_complete:
         counts_match = unclaimed_step_count == len(visible_unclaimed)
-        expected_generation_ids = [
-            step.id for step in sorted(
-                (step for step in project.steps if step.id in visible_unclaimed),
-                key=lambda step: (-step.priority, step.created_at, step.id),
-            )[:PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT]
-        ]
-        counts_match = counts_match and (
-            not step_generations_present
-            or list(step_generations) == expected_generation_ids
-        )
     else:
         cutoff = reconciliation_required_step_ids[-1]
         eligible_after_cutoff = {step_id for step_id in candidate_ids if step_id > cutoff}
@@ -714,12 +841,28 @@ def validate_scheduling_project_response(
         )
     if not counts_match:
         raise ValueError("scheduling metadata does not match ProjectDetail")
+    generation_map_complete = bool(
+        step_generations_present
+        and raw_generation_format == "complete-v1"
+        and sample_complete
+        and list(step_generations) == expected_generation_ids
+    )
+    authoritative_ordinary_step_generations = (
+        {
+            step_id: step_generations[step_id]
+            for step_id in ordinary_generation_ids
+        }
+        if generation_map_complete
+        else {}
+    )
     return SchedulingProjectDetail(
         project=project,
         unclaimed_step_count=unclaimed_step_count,
         reconciliation_required_count=reconciliation_required_count,
         reconciliation_required_step_ids=tuple(reconciliation_required_step_ids),
         step_generations=step_generations,
+        authoritative_ordinary_step_generations=authoritative_ordinary_step_generations,
+        generation_map_complete=generation_map_complete,
         decision_trigger=None if raw_decision_trigger == "none" else raw_decision_trigger,
     )
 
@@ -984,8 +1127,20 @@ class CairnClient:
         path = f"/projects/{project_id}/decisions/{identity.execution_id}/state"
         try:
             response = self._session().get(
-                self._url(path), headers=identity.request_headers(), timeout=self._timeout,
+                self._url(path),
+                headers=identity.request_headers(),
+                timeout=self._timeout,
+                allow_redirects=False,
+                hooks={"response": _reject_reconciliation_redirect},
             )
+        except ProtocolError as exc:
+            if 300 <= exc.status_code < 400:
+                return ApiResult(
+                    status_code=exc.status_code,
+                    text=exc.response_text,
+                    uncertain=False,
+                )
+            raise
         except requests.RequestException as exc:
             return ApiResult(0, text=str(exc))
         result = self._response_json(response)
@@ -996,6 +1151,48 @@ class CairnClient:
                 )
             except ValueError:
                 result.uncertain = True
+        return result
+
+    def get_execute_execution_state(
+        self,
+        project_id: str,
+        step_id: str,
+        identity: ExecuteIdentity,
+    ) -> ApiResult:
+        path = f"/projects/{project_id}/executions/{identity.execution_id}/state"
+        try:
+            response = self._session().get(
+                self._url(path),
+                headers=identity.request_headers(),
+                timeout=self._timeout,
+                allow_redirects=False,
+                hooks={"response": _reject_reconciliation_redirect},
+            )
+        except ProtocolError as exc:
+            if 300 <= exc.status_code < 400:
+                return ApiResult(
+                    status_code=exc.status_code,
+                    text=exc.response_text,
+                    uncertain=False,
+                )
+            raise
+        except requests.RequestException as exc:
+            return ApiResult(0, text=str(exc))
+        result = self._response_json(response)
+        if result.status_code == 200 and not result.uncertain:
+            try:
+                result.data = validate_execute_execution_state_response(
+                    result.data,
+                    result.headers,
+                    project_id=project_id,
+                    step_id=step_id,
+                    identity=identity,
+                )
+            except ValueError:
+                result.uncertain = True
+        elif 200 <= result.status_code < 300:
+            # Exact execution-state authority is defined only by a direct 200.
+            result.uncertain = True
         return result
 
     def heartbeat_decision(
@@ -1758,7 +1955,10 @@ class CairnClient:
         type: str,
         payload: dict[str, Any],
         idempotency_key: str,
+        *,
+        single_attempt: bool = False,
     ) -> ApiResult:
+        """Guarded callers own retries and must revalidate before another POST."""
         body = self._runtime_event_adapter.validate_python(
             {"runtime_seq": runtime_seq, "type": type, "payload": payload},
             strict=True,
@@ -1768,7 +1968,30 @@ class CairnClient:
         path = f"/projects/{project_id}/executions/{identity.execution_id}/events"
 
         def request() -> ApiResult:
-            result = self._request_json("POST", path, json=body, headers=headers)
+            try:
+                result = self._request_json(
+                    "POST",
+                    path,
+                    json=body,
+                    headers=headers,
+                    allow_redirects=not single_attempt,
+                    reconciliation_redirect_policy=single_attempt,
+                    response_deadline=(
+                        min(self._timeout, _GUARDED_RUNTIME_RESPONSE_SECONDS)
+                        if single_attempt else None
+                    ),
+                    max_response_bytes=(
+                        _GUARDED_RUNTIME_RESPONSE_BYTES if single_attempt else None
+                    ),
+                )
+            except ProtocolError as exc:
+                if single_attempt and 300 <= exc.status_code < 400:
+                    return ApiResult(
+                        status_code=exc.status_code,
+                        text=exc.response_text,
+                        uncertain=False,
+                    )
+                raise
             if result.ok:
                 try:
                     response = RuntimeLifecycleEventResponse.model_validate(
@@ -1788,7 +2011,7 @@ class CairnClient:
             return result
 
         result = request()
-        if result.status_code == 0 or result.uncertain or result.status_code >= 500:
+        if not single_attempt and (result.status_code == 0 or result.uncertain or result.status_code >= 500):
             result = request()
         return result
 
@@ -1843,6 +2066,8 @@ class CairnClient:
         allow_redirects: bool = True,
         send_guard: Callable[[], float] | None = None,
         reconciliation_redirect_policy: bool = False,
+        response_deadline: float | None = None,
+        max_response_bytes: int | None = None,
     ) -> ApiResult:
         request_headers = dict(headers) if headers is not None else None
         redirect_hook = (
@@ -1854,14 +2079,22 @@ class CairnClient:
         try:
             session = self._session()
             if send_guard is None:
+                request_timeout = self._timeout if timeout is None else timeout
+                deadline_at = None
+                if response_deadline is not None:
+                    if max_response_bytes is None or max_response_bytes < 1:
+                        raise ValueError("bounded response requires a positive size cap")
+                    request_timeout = min(request_timeout, response_deadline)
+                    deadline_at = time.monotonic() + response_deadline
                 response = session.request(
                     method,
                     self._url(path),
                     json=json,
                     headers=request_headers,
-                    timeout=self._timeout if timeout is None else timeout,
+                    timeout=request_timeout,
                     allow_redirects=allow_redirects,
                     hooks=hooks,
+                    **({"stream": True} if deadline_at is not None else {}),
                 )
             else:
                 request = requests.Request(
@@ -1881,7 +2114,89 @@ class CairnClient:
         except requests.RequestException as exc:
             LOG.warning("请求失败 method=%s path=%s 错误=%s", method, path, exc)
             return ApiResult(status_code=0, text=str(exc))
+        if response_deadline is not None:
+            assert deadline_at is not None and max_response_bytes is not None
+            return self._bounded_response_json(
+                response, deadline_at=deadline_at,
+                max_response_bytes=max_response_bytes,
+            )
         return self._response_json(response)
+
+    @staticmethod
+    def _bounded_response_json(
+        response,
+        *,
+        deadline_at: float,
+        max_response_bytes: int,
+    ) -> ApiResult:
+        """Read one guarded response within an absolute time and byte budget."""
+        headers = CaseInsensitiveDict(response.headers)
+        status_code = response.status_code
+        raw_content: bytes | None = None
+        timer: threading.Timer | None = None
+        try:
+            content_length = headers.get("content-length")
+            if content_length is not None and (
+                not content_length.isdigit()
+                or int(content_length) > max_response_bytes
+            ):
+                return ApiResult(
+                    status_code=status_code,
+                    text="guarded response exceeds byte limit",
+                    headers=headers,
+                    uncertain=True,
+                )
+            if getattr(response, "_content_consumed", False):
+                raw_content = response.content
+                if len(raw_content) > max_response_bytes:
+                    raise ValueError("guarded response exceeds byte limit")
+            else:
+                remaining = deadline_at - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("guarded response deadline exceeded")
+                # Closing the streamed response is a wall-clock backstop even
+                # when a peer trickles bytes often enough to evade inactivity
+                # timeouts. No response handler or state mutation runs later.
+                timer = threading.Timer(remaining, response.close)
+                timer.daemon = True
+                timer.start()
+                content = bytearray()
+                while True:
+                    remaining = deadline_at - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("guarded response deadline exceeded")
+                    try:
+                        response.raw._fp.fp.raw._sock.settimeout(max(0.001, remaining))
+                    except (AttributeError, OSError):
+                        pass
+                    chunk = response.raw.read(1, decode_content=True)
+                    if not chunk:
+                        break
+                    content.extend(chunk)
+                    if len(content) > max_response_bytes:
+                        raise ValueError("guarded response exceeds byte limit")
+                raw_content = bytes(content)
+            if time.monotonic() > deadline_at:
+                raise TimeoutError("guarded response deadline exceeded")
+            return CairnClient._response_json_bytes(
+                status_code, headers, raw_content,
+            )
+        except BaseException as exc:
+            if not isinstance(exc, Exception):
+                raise
+            return ApiResult(
+                status_code=status_code,
+                text=str(exc),
+                headers=headers,
+                uncertain=True,
+            )
+        finally:
+            if timer is not None:
+                timer.cancel()
+            try:
+                response.close()
+            except Exception:
+                pass
 
     @staticmethod
     def _send_prepared(
@@ -1902,6 +2217,42 @@ class CairnClient:
             timeout=guarded_timeout,
             allow_redirects=allow_redirects,
             **settings,
+        )
+
+    @staticmethod
+    def _response_json_bytes(
+        status_code: int,
+        response_headers: Mapping[str, str],
+        raw_json: bytes,
+    ) -> ApiResult:
+        data: Any | None = None
+        uncertain = False
+        headers = CaseInsensitiveDict(response_headers)
+        if headers.get("content-type", "").startswith("application/json"):
+            try:
+                def reject_duplicate_members(pairs):
+                    value = {}
+                    for key, member in pairs:
+                        if key in value:
+                            raise ValueError("duplicate JSON response member")
+                        value[key] = member
+                    return value
+
+                data = json.loads(
+                    raw_json,
+                    object_pairs_hook=reject_duplicate_members,
+                    parse_constant=lambda _value: (_ for _ in ()).throw(
+                        ValueError("non-finite JSON response number")
+                    ),
+                )
+            except (TypeError, ValueError, RecursionError):
+                uncertain = 200 <= status_code < 300
+        return ApiResult(
+            status_code=status_code,
+            data=data,
+            text=raw_json.decode("utf-8", errors="replace"),
+            headers=headers,
+            uncertain=uncertain,
         )
 
     @staticmethod

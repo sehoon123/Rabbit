@@ -81,18 +81,33 @@ export function prepareProjectStatusSubmission(
   targetStatus,
   expectedEpoch,
   makeKey = () => crypto.randomUUID(),
+  interruptionPolicy = null,
 ) {
-  const signature = JSON.stringify({ actorId, projectId, targetStatus, expectedEpoch });
+  const signature = JSON.stringify({
+    actorId, projectId, targetStatus, expectedEpoch, interruptionPolicy,
+  });
   if (previous?.signature === signature) return previous;
-  return { actorId, projectId, targetStatus, expectedEpoch, signature, key: makeKey() };
+  return {
+    actorId,
+    projectId,
+    targetStatus,
+    expectedEpoch,
+    interruptionPolicy,
+    signature,
+    key: makeKey(),
+  };
 }
 
 export function buildProjectStatusRequest(command) {
+  const body = { status: command.targetStatus };
+  if (command.interruptionPolicy !== null) {
+    body.interruption_policy = command.interruptionPolicy;
+  }
   return {
     path: `/projects/${command.projectId}/status`,
     options: {
       method: "PUT",
-      body: { status: command.targetStatus },
+      body,
       headers: {
         "Idempotency-Key": command.key,
         "X-Rabbit-Expected-Project-Epoch": String(command.expectedEpoch),
@@ -161,7 +176,14 @@ export function createProjectStatusController(onChange = () => {}) {
   const isInFlight = (actorId, projectId) =>
     inFlightByActorProject.has(projectStatusRegistryKey(actorId, projectId));
 
-  const create = (actorId, projectId, targetStatus, expectedEpoch, makeKey) => {
+  const create = (
+    actorId,
+    projectId,
+    targetStatus,
+    expectedEpoch,
+    makeKey,
+    interruptionPolicy = null,
+  ) => {
     const registryKey = projectStatusRegistryKey(actorId, projectId);
     if (pendingByActorProject.has(registryKey)) return null;
     const command = prepareProjectStatusSubmission(
@@ -171,6 +193,7 @@ export function createProjectStatusController(onChange = () => {}) {
       targetStatus,
       expectedEpoch,
       makeKey,
+      interruptionPolicy,
     );
     pendingByActorProject.set(registryKey, command);
     onChange();

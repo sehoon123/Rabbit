@@ -145,6 +145,10 @@ LifecycleBlocker = Literal[
 ]
 
 
+InterruptionPolicy = Literal["operator_retry_on_resume"]
+LifecycleInterruptionPolicy = Literal["manual", "operator_retry_on_resume"]
+
+
 class ProjectLifecycleExecution(BaseModel):
     execution_id: str
     kind: Literal["decide", "execute"]
@@ -158,9 +162,13 @@ class ProjectLifecycleExecution(BaseModel):
     ]
     reason: str | None = None
     cleanup_confirmed: bool
+    cleanup_resolution: Literal[
+        "trusted_supervisor", "host_reboot_attestation", "unresolved",
+    ]
     trace_available: bool
     blockers: list[LifecycleBlocker] = Field(default_factory=list)
     retry_approval_required: bool = False
+    auto_retry_on_resume: bool = False
 
 
 class ProjectLifecycleStatus(BaseModel):
@@ -171,6 +179,8 @@ class ProjectLifecycleStatus(BaseModel):
         "ready", "running", "attention_required", "stopped", "completed",
     ]
     can_resume: bool
+    interruption_policy: LifecycleInterruptionPolicy | None = None
+    auto_retry_candidate_count: int = Field(default=0, ge=0)
     resume_blockers: list[LifecycleBlocker] = Field(default_factory=list)
     executions: list[ProjectLifecycleExecution] = Field(default_factory=list)
 
@@ -2686,6 +2696,18 @@ class ReconcileStepResponse(_StrictPlanModel):
 
 class UpdateProjectStatusRequest(BaseModel):
     status: Literal["active", "stopped"]
+    interruption_policy: InterruptionPolicy | None = None
+
+    @model_validator(mode="after")
+    def validate_interruption_policy(self) -> "UpdateProjectStatusRequest":
+        if (
+            "interruption_policy" in self.model_fields_set
+            and self.interruption_policy is None
+        ):
+            raise ValueError("interruption_policy must be omitted or use a supported value")
+        if self.status == "active" and self.interruption_policy is not None:
+            raise ValueError("interruption_policy is only valid when status is stopped")
+        return self
 
 
 class UpdateProjectTitleRequest(BaseModel):

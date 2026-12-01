@@ -46,7 +46,6 @@ const reviewedHanUses = {
   "projectSubmission.js": ['export const PROJECT_REOPEN_DESCRIPTION_SEED = "补充验证或重新探索";'],
   "utils.js": ['if (error?.status === 400 && String(error.message || "").includes("验证码")) {'],
   "workerPresentation.js": ['return configuredWorkerModel(worker) || `${t("worker.modelNotConfigured")} 未配置模型`;'],
-  "vulnerabilityReportPresentation.js": ['return `${projectTitle || "渗透测试"}-渗透测试报告.docx`;'],
 };
 
 test("production frontend Han literals occur only in exact reviewed non-UI uses", () => {
@@ -220,9 +219,11 @@ test("notification errors keep raw messages ahead of deferred localized fallback
   assert.equal(messages[2].uncertain, true);
 });
 
-test("client DOCX filenames keep the exact pre-localization output", async () => {
+test("client DOCX filenames use a Korean fallback while preserving the raw project title", async () => {
   const { clientReportDownloadFilename } = await import("../vulnerabilityReportPresentation.js");
   const title = " 원문 {title} \nhttps://example.test/报告 ";
-  assert.equal(clientReportDownloadFilename(title), `${title}-渗透测试报告.docx`);
-  for (const missing of [undefined, null, ""]) assert.equal(clientReportDownloadFilename(missing), "渗透测试-渗透测试报告.docx");
+  assert.equal(clientReportDownloadFilename(title), `${title}-모의 침투 테스트 보고서.docx`);
+  for (const missing of [undefined, null, ""]) {
+    assert.equal(clientReportDownloadFilename(missing), "모의 침투 테스트-모의 침투 테스트 보고서.docx");
+  }
 });

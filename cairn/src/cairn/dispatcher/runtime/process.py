@@ -29,6 +29,7 @@ class ProcessResult:
     pipes_drained: bool = False
     processes_remaining: int | None = None
     cleanup_supervisor_id: str | None = None
+    cleanup_evidence_sha256: str | None = None
 
 
 class ProcessStartRejected(RuntimeError):

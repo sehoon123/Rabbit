@@ -100,33 +100,33 @@ def compose_vulnerability_report(
 def render_narrative_markdown(report: VulnerabilityNarrativeReport) -> list[str]:
     """Render one composed vulnerability report as Markdown lines."""
     lines = [
-        "#### 漏洞概述",
+        "#### 취약점 개요",
         "",
         report.executive_summary,
         "",
     ]
 
     if report.attack_surface:
-        lines.extend(["#### 攻击面", ""])
+        lines.extend(["#### 공격 표면", ""])
         for item in report.attack_surface:
             lines.append(f"- {item}")
         lines.append("")
 
-    lines.extend(["#### 漏洞证明", "", report.vulnerability_proof, ""])
+    lines.extend(["#### 취약점 입증", "", report.vulnerability_proof, ""])
 
     if report.proof_points:
-        lines.extend(["##### 证明要点", ""])
+        lines.extend(["##### 입증 요점", ""])
         for point in report.proof_points:
             lines.append(f"- **{point.label}**：{point.content}")
         lines.append("")
 
     lines.extend(
         [
-            "#### 影响结论",
+            "#### 영향 결론",
             "",
             report.impact,
             "",
-            "#### 成因分析",
+            "#### 원인 분석",
             "",
             report.root_cause,
             "",
@@ -134,19 +134,19 @@ def render_narrative_markdown(report: VulnerabilityNarrativeReport) -> list[str]
     )
 
     if report.evidence_highlights:
-        lines.extend(["#### 关键证据", ""])
+        lines.extend(["#### 핵심 증거", ""])
         for item in report.evidence_highlights:
             lines.append(f"- {item}")
         lines.append("")
 
     if report.remediation:
-        lines.extend(["#### 修复建议", ""])
+        lines.extend(["#### 수정 권고", ""])
         for item in report.remediation:
             lines.append(f"- {item}")
         lines.append("")
 
     if report.operator_notes:
-        lines.extend(["#### 说明", ""])
+        lines.extend(["#### 참고 사항", ""])
         for item in report.operator_notes:
             lines.append(f"- {item}")
         lines.append("")
@@ -157,36 +157,36 @@ def render_narrative_markdown(report: VulnerabilityNarrativeReport) -> list[str]
 def render_narrative_plain_lines(report: VulnerabilityNarrativeReport) -> list[str]:
     """Render one composed vulnerability report as wrapped plain-text lines."""
     lines = [
-        "漏洞概述：",
+        "취약점 개요:",
         report.executive_summary,
         "",
     ]
     if report.attack_surface:
-        lines.append("攻击面：")
+        lines.append("공격 표면:")
         for item in report.attack_surface:
             lines.append(f"- {item}")
         lines.append("")
 
-    lines.extend(["漏洞证明：", report.vulnerability_proof, ""])
+    lines.extend(["취약점 입증:", report.vulnerability_proof, ""])
     if report.proof_points:
-        lines.append("证明要点：")
+        lines.append("입증 요점:")
         for point in report.proof_points:
             lines.append(f"- {point.label}：{point.content}")
         lines.append("")
 
-    lines.extend(["影响结论：", report.impact, "", "成因分析：", report.root_cause, ""])
+    lines.extend(["영향 결론:", report.impact, "", "원인 분석:", report.root_cause, ""])
     if report.evidence_highlights:
-        lines.append("关键证据：")
+        lines.append("핵심 증거:")
         for item in report.evidence_highlights:
             lines.append(f"- {item}")
         lines.append("")
     if report.remediation:
-        lines.append("修复建议：")
+        lines.append("수정 권고:")
         for item in report.remediation:
             lines.append(f"- {item}")
         lines.append("")
     if report.operator_notes:
-        lines.append("说明：")
+        lines.append("참고 사항:")
         for item in report.operator_notes:
             lines.append(f"- {item}")
     return lines
@@ -219,13 +219,20 @@ def _build_template_report(
 ) -> VulnerabilityNarrativeReport:
     enrichment = _load_finding_enrichment(vulnerability)
     location_hint = str(enrichment.get("location") or "").strip() or None
-    full_text = _full_text(vulnerability, context)
+    enrichment_description = str(enrichment.get("description") or "").strip()
+    full_text = "\n".join(
+        value for value in (_full_text(vulnerability, context), enrichment_description) if value
+    )
     vuln_type = _classify_vulnerability(full_text)
     front_entry, backend_entry = _entry_points(
         full_text, vulnerability.proof_packets or [], location_hint=location_hint
     )
     param_names = _parameter_names(full_text, vulnerability.proof_packets or [])
-    observed = _observed_result(vulnerability, context)
+    observed = _observed_result(
+        vulnerability,
+        context,
+        preferred=[enrichment.get("proof"), enrichment.get("impact")],
+    )
     root_cause = _root_cause(vuln_type, full_text)
     impact = (
         str(enrichment.get("impact") or "").strip()
@@ -242,18 +249,18 @@ def _build_template_report(
     enrichment_proof = str(enrichment.get("proof") or "").strip()
     if enrichment_proof:
         proof_points.insert(
-            0, VulnerabilityProofPoint(label="证明依据", content=_first_line(enrichment_proof, 220))
+            0, VulnerabilityProofPoint(label="입증 근거", content=_first_line(enrichment_proof, 220))
         )
     for point in _verification_evidence(vulnerability, context, observed):
         if not any(existing.label == point.label and existing.content == point.content for existing in proof_points):
             proof_points.append(point)
     attack_surface = _attack_surface(front_entry, backend_entry, param_names, context.origin)
     if location_hint:
-        attack_surface.insert(0, f"位置：{_first_line(location_hint, 160)}")
+        attack_surface.insert(0, f"위치: {_first_line(location_hint, 160)}")
     evidence_highlights = _evidence_highlights(vulnerability, context)
     remediation = _string_list(enrichment.get("remediation") or []) or _remediation(vuln_type)
     severity_label = _severity_label(vulnerability.severity)
-    source_label = "已忽略" if vulnerability.status == "ignored" else "已确认"
+    source_label = "무시됨" if vulnerability.status == "ignored" else "확인됨"
     executive_summary = _result_summary(
         vulnerability=vulnerability,
         context=context,
@@ -275,18 +282,18 @@ def _build_template_report(
         root_cause=root_cause,
     )
     notes = [
-        "该报告仅基于当前项目内已确认漏洞、关联事实、证明数据包与过程记录整理。",
+        "이 보고서는 현재 프로젝트에서 확인된 취약점, 관련 사실, 입증 데이터 패킷 및 과정 기록만을 바탕으로 작성되었습니다.",
     ]
     if any(packet.get("note") for packet in vulnerability.proof_packets or []):
-        notes.append("部分请求/响应数据包来自事实重构，不是原始抓包，复测时应以真实流量覆盖。")
+        notes.append("일부 요청/응답 데이터 패킷은 사실을 바탕으로 재구성되었으며 원본 캡처가 아니므로 재시험 시 실제 트래픽으로 대체해야 합니다.")
     if context.goal:
-        notes.append(f"项目目标：{_first_line(context.goal, 140)}")
+        notes.append(f"프로젝트 목표: {_first_line(context.goal, 140)}")
 
     return VulnerabilityNarrativeReport(
         vulnerability_id=vulnerability.id,
         project_id=vulnerability.project_id,
         project_name=vulnerability.project_name,
-        title=vulnerability.title,
+        title=str(enrichment.get("title") or vulnerability.title).strip(),
         severity=vulnerability.severity,
         status=vulnerability.status,
         vulnerability_type=vuln_type,
@@ -313,31 +320,27 @@ def _compose_with_model(
 ) -> VulnerabilityNarrativeReport | None:
     prompt_payload = _model_prompt_payload(vulnerability, context, fallback)
     system = (
-        "你是渗透测试报告整理助手, 服务于授权安全测试/CTF 靶场场景。"
-        " 用户只想要一份能照着复现漏洞的简洁报告, 不要套话、不要复述过程事实。"
-        " 严格只使用输入中已经出现的证据, 不得编造接口、参数、URL、响应内容或因果链。"
-        " 返回一个 JSON 对象, 不要加 Markdown 代码块, 不要输出额外说明。"
+        "당신은 인가된 보안 테스트 및 CTF 환경을 위한 침투 테스트 보고서 작성 도우미입니다. "
+        "사용자가 그대로 재현할 수 있는 간결한 한국어 보고서를 작성하고 상투적인 표현이나 과정의 반복은 피하십시오. "
+        "입력에 이미 포함된 증거만 엄격히 사용하고 인터페이스, 매개변수, URL, 응답 내용 또는 인과관계를 만들어 내지 마십시오. "
+        "Markdown 코드 블록이나 추가 설명 없이 JSON 객체 하나만 반환하십시오."
     )
     user = (
-        "基于下面的已确认漏洞材料, 生成一份可复现的漏洞报告。"
-        " 只能返回这些字段："
-        ' executive_summary (字符串: 一行结果摘要, 写明攻击点/权限/验证URL), '
-        ' vulnerability_proof (字符串: 复现步骤, 用 1. 2. 3. 编号, 每步一个动作, 要具体到入口/payload/URL), '
-        ' proof_points (对象数组, 每个含 label 和 content: 一条验证证据, content 写"动作 → 返回内容"), '
-        ' attack_surface (字符串数组: 入口/命中接口/关键参数, 只列真实出现过的), '
-        ' impact (字符串: 一句影响结论), '
-        ' root_cause (字符串: 一句根因), '
-        ' remediation (字符串数组: 修复建议, 1-3条), '
-        ' operator_notes (字符串数组: 复测注意事项). '
-        ' exploit_script (字符串: 仅当漏洞类型属于"命令注入/RCE/文件上传/SQL注入/反序列化"等'
-        '有明确攻击动作的漏洞时才生成; 信息泄露/未授权访问/路径穿越/XSS/SSRF 等只靠验证步骤即可复现的, '
-        '返回空字符串不生成脚本). '
-        '当生成脚本时, 用 ```python 代码块包裹, 含: (1) 顶部注释写明用法, '
-        '(2) 用真实 payload/URL 构造攻击, (3) 提交并验证回显, (4) 打印预期输出. '
-        " 如果某个字段没有真实素材, 就返回空数组或空字符串, 不要编造。"
-        " executive_summary 不要写'已整理出报告草稿'这种话, 直接给结果。"
-        " vulnerability_proof 的步骤要具体: 访问哪个入口、构造什么 payload、提交到哪、访问哪个 URL 验证。"
-        "\n\n上下文：\n"
+        "아래의 확인된 취약점 자료를 바탕으로 재현 가능한 한국어 취약점 보고서를 작성하십시오. "
+        "원본 증거, 요청, 응답, 메모, URL, 경로, 명령, ID 및 코드는 번역하거나 변경하지 마십시오. "
+        "다음 필드만 반환하십시오: "
+        "executive_summary(공격 지점, 권한, 검증 URL을 담은 한 줄 결과 요약), "
+        "vulnerability_proof(1. 2. 3. 형식의 구체적인 재현 단계), "
+        "proof_points(label과 content를 가진 검증 증거 배열, content는 '동작 → 반환 내용'), "
+        "attack_surface(실제로 등장한 진입점, 적중 인터페이스, 핵심 매개변수 배열), "
+        "impact(한 문장의 영향 결론), root_cause(한 문장의 원인), "
+        "remediation(1~3개의 수정 권고), operator_notes(재시험 참고 사항 배열), "
+        "exploit_script(명령 주입, RCE, 파일 업로드, SQL 주입, 역직렬화처럼 명확한 공격 동작이 있는 경우에만 작성). "
+        "정보 노출, 무단 접근, 경로 순회, XSS, SSRF처럼 검증 단계만으로 재현되는 경우 exploit_script는 빈 문자열로 반환하십시오. "
+        "스크립트를 생성할 때는 사용법 주석, 실제 payload/URL 공격 구성, 제출 및 출력 검증, 예상 출력 인쇄를 포함한 ```python 코드 블록을 사용하십시오. "
+        "실제 자료가 없는 필드는 빈 배열 또는 빈 문자열로 반환하고 내용을 만들어 내지 마십시오. "
+        "executive_summary에는 초안을 작성했다는 식의 문구 대신 결과를 직접 쓰고, vulnerability_proof에는 진입점, payload, 제출 위치 및 검증 URL을 구체적으로 쓰십시오."
+        "\n\n컨텍스트:\n"
         + json.dumps(prompt_payload, ensure_ascii=False, separators=(",", ":"))
     )
     # Single attempt: glm-5.x reasoning is slow (~200s for full reports),
@@ -387,7 +390,7 @@ def _compose_with_model(
         except Exception:
             continue
     LOG.warning(
-        "报告模型增强失败 回退模板 漏洞=%s 项目=%s", vulnerability.id, vulnerability.project_id
+        "보고서 모델 보강 실패, 템플릿으로 대체: 취약점=%s 프로젝트=%s", vulnerability.id, vulnerability.project_id
     )
     return None
 
@@ -401,7 +404,7 @@ def _request_model_json(
 ) -> str | None:
     if profile.provider_api != "openai-completions":
         if raise_errors:
-            raise RuntimeError(f"报告 Agent 不支持当前接口类型：{profile.provider_api}")
+            raise RuntimeError(f"보고서 Agent가 현재 인터페이스 유형을 지원하지 않습니다: {profile.provider_api}")
         return None
     endpoint = profile.base_url.rstrip("/")
     if not endpoint.endswith("/chat/completions"):
@@ -434,23 +437,23 @@ def _request_model_json(
         response.raise_for_status()
     except requests.HTTPError as exc:
         if raise_errors:
-            status = exc.response.status_code if exc.response is not None else "未知"
-            raise RuntimeError(f"报告 Agent 接口返回 HTTP {status}") from exc
+            status = exc.response.status_code if exc.response is not None else "알 수 없음"
+            raise RuntimeError(f"보고서 Agent 인터페이스가 HTTP {status}를 반환했습니다") from exc
         return None
     except requests.RequestException as exc:
         if raise_errors:
-            raise RuntimeError(f"报告 Agent 接口连接失败：{exc.__class__.__name__}") from exc
+            raise RuntimeError(f"보고서 Agent 인터페이스 연결 실패: {exc.__class__.__name__}") from exc
         return None
     except Exception as exc:
         if raise_errors:
-            raise RuntimeError(f"报告 Agent 调用失败：{exc.__class__.__name__}") from exc
+            raise RuntimeError(f"보고서 Agent 호출 실패: {exc.__class__.__name__}") from exc
         return None
 
     try:
         body = response.json()
     except ValueError as exc:
         if raise_errors:
-            raise RuntimeError("报告 Agent 接口返回的不是有效 JSON") from exc
+            raise RuntimeError("보고서 Agent 인터페이스가 유효한 JSON을 반환하지 않았습니다") from exc
         return None
 
     # Parse the OpenAI-style chat completion response. This previously lived
@@ -463,13 +466,13 @@ def _request_model_json(
         content = message.get("content")
     except Exception as exc:
         if raise_errors:
-            raise RuntimeError("报告 Agent 响应缺少有效的 choices/message 结构") from exc
+            raise RuntimeError("보고서 Agent 응답에 유효한 choices/message 구조가 없습니다") from exc
         return None
 
     if isinstance(content, str):
         result = content.strip() or None
         if result is None and raise_errors:
-            raise RuntimeError("报告 Agent 返回内容为空")
+            raise RuntimeError("보고서 Agent가 빈 내용을 반환했습니다")
         return result
     if isinstance(content, list):
         parts: list[str] = []
@@ -478,10 +481,10 @@ def _request_model_json(
                 parts.append(item["text"])
         text = "\n".join(parts).strip()
         if not text and raise_errors:
-            raise RuntimeError("报告 Agent 返回内容为空")
+            raise RuntimeError("보고서 Agent가 빈 내용을 반환했습니다")
         return text or None
     if raise_errors:
-        raise RuntimeError("报告 Agent 返回了不支持的内容格式")
+        raise RuntimeError("보고서 Agent가 지원하지 않는 콘텐츠 형식을 반환했습니다")
     return None
 
 
@@ -512,7 +515,7 @@ def _model_prompt_payload(
             "evidence_highlights": _evidence_highlights(vulnerability, context)[:3],
             "process_highlights": [
                 {
-                    "label": str(step.get("label") or step.get("type") or step.get("id") or "过程"),
+                    "label": str(step.get("label") or step.get("type") or step.get("id") or "과정"),
                     "worker": str(step.get("worker") or "").strip() or None,
                     "description": _trim(str(step.get("description") or ""), 120),
                 }
@@ -521,7 +524,7 @@ def _model_prompt_payload(
             ],
             "proof_packets": [
                 {
-                    "title": _trim(str(packet.get("title") or f"证明 {index + 1}"), 80),
+                    "title": _trim(str(packet.get("title") or f"입증 {index + 1}"), 80),
                     "request_target": _trim(_request_target(packet), 140),
                     "response": _trim(_first_line(str(packet.get("response") or ""), 160), 160),
                     "note": _trim(str(packet.get("note") or ""), 100),
@@ -681,23 +684,23 @@ def _full_text(vulnerability: Vulnerability, context: _ReportContext) -> str:
 
 def _classify_vulnerability(text: str) -> str:
     rules = (
-        ("命令注入", (r"命令注入", r"command injection", r"shell=true", r"subprocess", r"randomstring")),
-        ("SQL 注入", (r"sql 注入", r"sql injection", r"\bsqli\b")),
-        ("反序列化", (r"反序列化", r"deseriali[sz]ation", r"\bphar\b", r"\bserialize\b")),
-        ("文件上传", (r"文件上传", r"upload", r"\.phar\b", r"multipart/form-data")),
-        ("路径穿越/任意文件读取", (r"路径穿越", r"path traversal", r"directory traversal", r"任意文件读取", r"\.\./")),
-        ("未授权访问/越权", (r"未授权", r"越权", r"idor", r"authentication bypass", r"鉴权缺失")),
+        ("명령 주입", (r"命令注入", r"command injection", r"shell=true", r"subprocess", r"randomstring")),
+        ("SQL 주입", (r"sql 注入", r"sql injection", r"\bsqli\b")),
+        ("역직렬화", (r"反序列化", r"deseriali[sz]ation", r"\bphar\b", r"\bserialize\b")),
+        ("파일 업로드", (r"文件上传", r"upload", r"\.phar\b", r"multipart/form-data")),
+        ("경로 순회/임의 파일 읽기", (r"路径穿越", r"path traversal", r"directory traversal", r"任意文件读取", r"\.\./")),
+        ("무단 접근/권한 초과", (r"未授权", r"越权", r"idor", r"authentication bypass", r"鉴权缺失")),
         ("SSRF", (r"\bssrf\b", r"server-side request forgery")),
         ("XXE", (r"\bxxe\b", r"xml external entity")),
-        ("跨站脚本", (r"\bxss\b", r"跨站脚本", r"script 注入")),
-        ("信息泄露", (r"信息泄露", r"information disclosure", r"泄露", r"直接返回")),
-        ("远程代码执行", (r"\brce\b", r"远程代码执行", r"远程命令执行")),
+        ("크로스 사이트 스크립팅", (r"\bxss\b", r"跨站脚本", r"script 注入")),
+        ("정보 노출", (r"信息泄露", r"information disclosure", r"泄露", r"直接返回")),
+        ("원격 코드 실행", (r"\brce\b", r"远程代码执行", r"远程命令执行")),
     )
     lowered = text.lower()
     for label, patterns in rules:
         if any(re.search(pattern, lowered, re.IGNORECASE) for pattern in patterns):
             return label
-    return "通用安全缺陷"
+    return "일반 보안 결함"
 
 
 def _entry_points(
@@ -746,13 +749,13 @@ def _attack_surface(
 ) -> list[str]:
     items: list[str] = []
     if front_entry:
-        items.append(f"前台入口：{front_entry}")
+        items.append(f"프런트엔드 진입점: {front_entry}")
     if backend_entry:
-        items.append(f"命中接口：{backend_entry}")
+        items.append(f"적중 인터페이스: {backend_entry}")
     if param_names:
-        items.append(f"关键参数：{', '.join(param_names[:6])}")
+        items.append(f"핵심 매개변수: {', '.join(param_names[:6])}")
     if origin:
-        items.append(f"目标起点：{_first_line(origin, 160)}")
+        items.append(f"대상 시작점: {_first_line(origin, 160)}")
     return _unique(items)
 
 
@@ -775,7 +778,7 @@ def _result_summary(
     text = f"{vulnerability.description}\n{observed}\n" + "\n".join(
         d for _id, d in context.related_facts
     ) + "\n" + "\n".join(vulnerability.evidence or [])
-    perm = "未明确"
+    perm = "명확하지 않음"
     m = re.search(r"uid=\d+\((?:root|www-data|daemon|nobody)\)", text)
     if m:
         perm = m.group(0)
@@ -801,13 +804,13 @@ def _result_summary(
             verify_candidates[0],
         )
     bits = [
-        f"攻击点: {attack_point}",
-        f"严重度: {severity_label} ({vuln_type})",
-        f"权限: {perm}",
+        f"공격 지점: {attack_point}",
+        f"심각도: {severity_label} ({vuln_type})",
+        f"권한: {perm}",
     ]
     if verify_url:
-        bits.append(f"验证 URL: {verify_url}")
-    bits.append(f"状态: {source_label}")
+        bits.append(f"검증 URL: {verify_url}")
+    bits.append(f"상태: {source_label}")
     return " | ".join(bits)
 
 
@@ -828,9 +831,9 @@ def _attack_chain_steps(
     # 步骤1: 入口
     entry = backend_entry or front_entry
     if entry:
-        steps.append(f"访问入口 {entry}")
+        steps.append(f"진입점 {entry}에 접근")
     if param_names:
-        steps.append(f"定位关键参数：{', '.join(param_names[:6])}")
+        steps.append(f"핵심 매개변수 확인: {', '.join(param_names[:6])}")
     # 步骤2: 从 fact 里抓 payload (文件名/参数值含 shell 元字符)
     payloads = re.findall(
         r"[`'\"]?([A-Za-z0-9_./-]*[;|>`$][^'\"\s,；,)）]{0,80})[`'\"]?",
@@ -850,10 +853,10 @@ def _attack_chain_steps(
         p_clean = p.strip("'\"`")
         if p_clean and p_clean not in seen_p:
             seen_p.add(p_clean)
-            steps.append(f"构造 payload: {p_clean}")
+            steps.append(f"payload 구성: {p_clean}")
     # 步骤3: 上传/提交动作
     if re.search(r"POST|上传|提交|multipart", text, re.IGNORECASE):
-        steps.append(f"POST 提交到 {entry or '目标接口'}")
+        steps.append(f"{entry or '대상 인터페이스'}에 POST 제출")
     # 步骤4: 验证
     verify_urls = []
     for url_m in re.finditer(r"https?://[^\s,；,)）]+(?:\.txt|\.php|/output/[^\s,；,)）]+)", text):
@@ -863,7 +866,7 @@ def _attack_chain_steps(
             if url not in verify_urls:
                 verify_urls.append(url)
     for url in verify_urls[:2]:
-        steps.append(f"GET {url} 验证回显")
+        steps.append(f"GET {url}로 출력 검증")
     if not steps:
         # fallback: 至少给出 root_cause
         steps.append(root_cause)
@@ -886,7 +889,7 @@ def _verification_evidence(
             continue
         # 找带成功信号的 response
         if re.search(r"uid=|www-data|root|PWNED|ifconfig|200|成功|返回", response, re.IGNORECASE):
-            title = packet.get("title") or "验证"
+            title = packet.get("title") or "검증"
             # 响应内容取首行 + 关键片段
             head = response.split("\n")[0][:160]
             points.append(VulnerabilityProofPoint(label=title, content=head))
@@ -900,12 +903,12 @@ def _verification_evidence(
         url = m.group(1).rstrip(".;")
         signal = m.group(2)
         if not any(url in p.content for p in points):
-            points.append(VulnerabilityProofPoint(label="HTTP 验证", content=f"{url} → {signal}"))
+            points.append(VulnerabilityProofPoint(label="HTTP 검증", content=f"{url} → {signal}"))
         if len(points) >= 4:
             break
     # 3. 兜底: 用 observed
     if not points and observed:
-        points.append(VulnerabilityProofPoint(label="可观测结果", content=observed))
+        points.append(VulnerabilityProofPoint(label="관찰 결과", content=observed))
     return points
 
 
@@ -920,14 +923,14 @@ def _proof_points(
 ) -> list[VulnerabilityProofPoint]:
     points: list[VulnerabilityProofPoint] = []
     if front_entry:
-        points.append(VulnerabilityProofPoint(label="前台入口", content=front_entry))
+        points.append(VulnerabilityProofPoint(label="프런트엔드 진입점", content=front_entry))
     if backend_entry:
-        points.append(VulnerabilityProofPoint(label="命中接口", content=backend_entry))
+        points.append(VulnerabilityProofPoint(label="적중 인터페이스", content=backend_entry))
     if param_names:
-        points.append(VulnerabilityProofPoint(label="关键参数", content="、".join(param_names[:6])))
-    points.append(VulnerabilityProofPoint(label="危险逻辑", content=root_cause))
-    points.append(VulnerabilityProofPoint(label="可观测结果", content=observed))
-    points.append(VulnerabilityProofPoint(label="影响结论", content=impact))
+        points.append(VulnerabilityProofPoint(label="핵심 매개변수", content=", ".join(param_names[:6])))
+    points.append(VulnerabilityProofPoint(label="위험 로직", content=root_cause))
+    points.append(VulnerabilityProofPoint(label="관찰 결과", content=observed))
+    points.append(VulnerabilityProofPoint(label="영향 결론", content=impact))
     return points
 
 
@@ -943,44 +946,44 @@ def _proof_paragraph(
 ) -> str:
     route_bits = []
     if front_entry:
-        route_bits.append(f"前台入口位于 {front_entry}")
+        route_bits.append(f"프런트엔드 진입점은 {front_entry}입니다")
     if backend_entry and backend_entry != front_entry:
-        route_bits.append(f"最终命中处理点 {backend_entry}")
-    param_text = f"关键输入集中在 {', '.join(param_names[:6])}" if param_names else "当前材料未完整记录参数名称"
+        route_bits.append(f"최종 처리 지점은 {backend_entry}입니다")
+    param_text = f"핵심 입력은 {', '.join(param_names[:6])}입니다" if param_names else "현재 자료에 매개변수 이름이 완전히 기록되지 않았습니다"
     return (
-        f"本次{vuln_type}报告基于现有事实整理出的主证明链为："
-        f"{'，'.join(route_bits) if route_bits else '已确认存在可达入口'}，{param_text}。"
-        f"从已记录证据看，{root_cause}，因此系统表现出了“{observed}”这一可观测结果，"
-        f"据此可以支撑“{impact}”的风险结论。"
+        f"이 {vuln_type} 보고서의 주요 입증 경로는 기존 사실만을 바탕으로 작성되었습니다: "
+        f"{', '.join(route_bits) if route_bits else '접근 가능한 진입점이 확인되었습니다'}, {param_text}. "
+        f"기록된 증거에 따르면 {root_cause}. 관찰 결과는 '{observed}'이며 "
+        f"이를 통해 '{impact}'라는 위험 결론을 뒷받침할 수 있습니다."
     )
 
 
 def _root_cause(vuln_type: str, text: str) -> str:
-    if vuln_type == "命令注入":
+    if vuln_type == "명령 주입":
         if re.search(r"shell\s*=\s*true|subprocess", text, re.IGNORECASE):
-            return "服务端将外部可控内容拼接进 shell 命令执行链，且没有完成命令边界隔离"
-        return "服务端在命令执行链路中直接消费了外部输入，缺少严格的参数隔离与白名单约束"
-    if vuln_type == "SQL 注入":
-        return "服务端在数据库查询链路中对外部输入缺少参数化处理或等价的安全绑定"
-    if vuln_type == "反序列化":
-        return "服务端对不可信序列化数据执行了解析/反序列化，缺少对象类型和来源约束"
-    if vuln_type == "文件上传":
-        return "上传链路的文件类型、解析范围或落地位置约束不足，导致不安全文件进入后续处理流程"
-    if vuln_type == "路径穿越/任意文件读取":
-        return "路径规范化或目录边界校验不足，外部输入可以突破预期访问目录"
-    if vuln_type == "未授权访问/越权":
-        return "接口缺少有效的身份校验或对象级授权检查，导致非授权主体可直接访问目标资源"
+            return "서버가 외부 제어 값을 shell 명령 실행 체인에 결합하며 명령 경계를 격리하지 않았습니다"
+        return "서버의 명령 실행 경로가 외부 입력을 직접 사용하며 엄격한 인자 분리와 허용 목록 검증이 없습니다"
+    if vuln_type == "SQL 주입":
+        return "서버의 데이터베이스 조회 경로가 외부 입력에 매개변수화 또는 동등한 안전 바인딩을 적용하지 않았습니다"
+    if vuln_type == "역직렬화":
+        return "서버가 신뢰할 수 없는 직렬화 데이터를 처리하면서 객체 유형과 출처를 제한하지 않았습니다"
+    if vuln_type == "파일 업로드":
+        return "업로드 경로의 파일 유형, 해석 범위 또는 저장 위치 제한이 부족해 안전하지 않은 파일이 후속 처리로 전달됩니다"
+    if vuln_type == "경로 순회/임의 파일 읽기":
+        return "경로 정규화 또는 디렉터리 경계 검증이 부족해 외부 입력이 허용된 접근 범위를 벗어날 수 있습니다"
+    if vuln_type == "무단 접근/권한 초과":
+        return "인터페이스에 유효한 인증 또는 객체 단위 권한 검사가 없어 권한 없는 주체가 대상 자원에 접근할 수 있습니다"
     if vuln_type == "SSRF":
-        return "服务端发起对外请求时未限制可访问目标、协议或地址段"
+        return "서버의 외부 요청에서 접근 가능한 대상, 프로토콜 또는 주소 대역을 제한하지 않았습니다"
     if vuln_type == "XXE":
-        return "XML 解析配置允许外部实体解析，且输入源未被安全限制"
-    if vuln_type == "跨站脚本":
-        return "输出链路对可控内容缺少上下文相关的编码和过滤"
-    if vuln_type == "信息泄露":
-        return "敏感资源或内部状态被直接暴露到可访问接口，缺少最小暴露控制"
-    if vuln_type == "远程代码执行":
-        return "服务端关键执行链路对可控输入缺少足够约束，最终触发了代码或命令执行能力"
-    return "关键处理链路对外部输入缺少足够约束，导致安全边界被突破"
+        return "XML 파서가 외부 엔터티 해석을 허용하며 입력 출처를 안전하게 제한하지 않았습니다"
+    if vuln_type == "크로스 사이트 스크립팅":
+        return "출력 경로에서 제어 가능한 값에 컨텍스트별 인코딩과 필터링을 적용하지 않았습니다"
+    if vuln_type == "정보 노출":
+        return "민감 자원 또는 내부 상태가 접근 가능한 인터페이스에 직접 노출되어 최소 공개 통제가 없습니다"
+    if vuln_type == "원격 코드 실행":
+        return "서버의 핵심 실행 경로가 제어 가능한 입력을 충분히 제한하지 않아 코드 또는 명령 실행으로 이어졌습니다"
+    return "핵심 처리 경로가 외부 입력을 충분히 제한하지 않아 보안 경계가 무너졌습니다"
 
 
 def _impact_statement(
@@ -991,22 +994,26 @@ def _impact_statement(
     evidence_blob = "\n".join(vulnerability.evidence or [])
     text = f"{vulnerability.title}\n{vulnerability.description}\n{observed}\n{evidence_blob}"
     if re.search(r"\buid=0\b|whoami.*root|root\s*权限", text, re.IGNORECASE):
-        return "攻击者可借此获得系统级命令执行能力，并可能进一步取得高权限控制"
+        return "공격자가 시스템 수준의 명령 실행 능력을 확보하고 추가로 높은 권한을 얻을 수 있습니다"
     if re.search(r"www-data|whoami.*www-data|interactive shell", text, re.IGNORECASE):
-        return "攻击者可借此取得 Web 进程上下文的命令执行能力，并继续向系统权限扩展"
-    if vuln_type in {"路径穿越/任意文件读取", "未授权访问/越权", "信息泄露"}:
-        return "攻击者可在未授权条件下读取他人结果、内部文件或敏感业务数据"
-    if vuln_type == "SQL 注入":
-        return "攻击者可突破正常数据访问边界，读取、篡改或进一步影响后端数据库数据"
-    if vuln_type == "文件上传":
-        return "攻击者可借上传链路将不安全文件带入服务器侧处理流程，进一步引发代码执行或文件落地风险"
-    if vuln_type in {"命令注入", "远程代码执行", "反序列化"}:
-        return "攻击者可将外部输入推进到服务端执行链路，形成对主机或应用的高危控制风险"
-    return f"该问题已经对目标系统造成可验证的安全暴露，当前可观测结果为：{observed}"
+        return "공격자가 Web 프로세스 컨텍스트에서 명령을 실행하고 시스템 권한으로 확장할 수 있습니다"
+    if vuln_type in {"경로 순회/임의 파일 읽기", "무단 접근/권한 초과", "정보 노출"}:
+        return "공격자가 권한 없이 다른 사용자의 결과, 내부 파일 또는 민감한 업무 데이터를 읽을 수 있습니다"
+    if vuln_type == "SQL 주입":
+        return "공격자가 정상 데이터 접근 경계를 넘어 백엔드 데이터베이스를 읽거나 변조하고 추가 영향을 줄 수 있습니다"
+    if vuln_type == "파일 업로드":
+        return "공격자가 안전하지 않은 파일을 서버 처리 경로에 전달하여 코드 실행 또는 파일 저장 위험을 일으킬 수 있습니다"
+    if vuln_type in {"명령 주입", "원격 코드 실행", "역직렬화"}:
+        return "공격자가 외부 입력을 서버 실행 경로까지 전달하여 호스트 또는 애플리케이션을 고위험 상태로 제어할 수 있습니다"
+    return f"이 문제로 대상 시스템에 검증 가능한 보안 노출이 발생했으며 현재 관찰 결과는 다음과 같습니다: {observed}"
 
 
-def _observed_result(vulnerability: Vulnerability, context: _ReportContext) -> str:
-    candidates = []
+def _observed_result(
+    vulnerability: Vulnerability,
+    context: _ReportContext,
+    preferred: list[Any] | None = None,
+) -> str:
+    candidates = [str(value).strip() for value in (preferred or []) if str(value or "").strip()]
     candidates.extend(vulnerability.evidence or [])
     candidates.append(vulnerability.description)
     candidates.extend(description for _fact_id, description in context.related_facts)
@@ -1023,7 +1030,7 @@ def _observed_result(vulnerability: Vulnerability, context: _ReportContext) -> s
             re.IGNORECASE,
         )
     ]
-    source = positive[0] if positive else (candidates[0] if candidates else "当前材料未记录稳定的回显内容")
+    source = positive[0] if positive else (candidates[0] if candidates else "현재 자료에 안정적인 출력 내용이 기록되지 않았습니다")
     return _first_line(source, 220)
 
 
@@ -1123,68 +1130,68 @@ def _evidence_highlights(
 
 def _remediation(vuln_type: str) -> list[str]:
     mapping = {
-        "命令注入": [
-            "禁止将外部输入直接拼接到 shell 命令中，改用参数化执行接口并关闭 shell=True 类模式。",
-            "对涉及命令、脚本、任务名和路径的输入建立严格白名单，并在服务端完成边界校验。",
-            "为高风险执行链增加审计日志和最小权限隔离，避免 Web 进程直接拥有高价值系统能力。",
+        "명령 주입": [
+            "외부 입력을 shell 명령에 직접 결합하지 말고 매개변수화된 실행 API를 사용하며 shell=True 방식은 비활성화하십시오.",
+            "명령, 스크립트, 작업명 및 경로 입력에 엄격한 허용 목록과 서버 측 경계 검증을 적용하십시오.",
+            "고위험 실행 경로에 감사 로그와 최소 권한 격리를 적용하십시오.",
         ],
-        "SQL 注入": [
-            "将动态 SQL 改为参数化查询或预编译语句，避免字符串拼接。",
-            "对查询条件和排序字段建立白名单，禁止将任意可控字段直接进入 SQL 语句。",
-            "补充数据库最小权限和异常审计，降低单点注入的横向影响面。",
+        "SQL 주입": [
+            "동적 SQL을 매개변수화된 쿼리 또는 준비된 문으로 변경하십시오.",
+            "조회 조건과 정렬 필드에 허용 목록을 적용하십시오.",
+            "데이터베이스 최소 권한과 예외 감사를 적용하십시오.",
         ],
-        "反序列化": [
-            "禁止对不可信输入执行反序列化，优先改为安全的数据交换格式。",
-            "若业务必须解析复杂对象，应限制允许的类型集合并校验数据来源。",
-            "移除危险 gadget 依赖或在运行时关闭相关自动装载能力。",
+        "역직렬화": [
+            "신뢰할 수 없는 입력을 역직렬화하지 말고 안전한 데이터 교환 형식을 사용하십시오.",
+            "복합 객체 처리가 필요하면 허용 유형과 데이터 출처를 제한하십시오.",
+            "위험한 gadget 의존성을 제거하거나 자동 로딩 기능을 비활성화하십시오.",
         ],
-        "文件上传": [
-            "将上传链路改为后端重新命名与隔离存储，禁止用户可控文件名直接落地到解析目录。",
-            "在服务端同时校验 MIME、扩展名与内容签名，避免单点校验绕过。",
-            "对上传目录和后续处理程序做最小权限隔离，防止解析型文件被直接执行。",
+        "파일 업로드": [
+            "업로드 파일을 서버에서 다시 명명하고 격리 저장하여 사용자 제어 파일명이 실행 경로에 저장되지 않게 하십시오.",
+            "MIME, 확장자 및 콘텐츠 서명을 함께 검증하십시오.",
+            "업로드 디렉터리와 후속 처리 프로그램에 최소 권한 격리를 적용하십시오.",
         ],
-        "路径穿越/任意文件读取": [
-            "对访问路径做规范化并强制限制在预期目录内，拒绝包含目录跳转片段的输入。",
-            "服务端不要信任用户提交的相对路径、压缩包成员名或文件引用路径。",
-            "对可读资源增加对象级授权校验，避免跨用户或跨任务读取。",
+        "경로 순회/임의 파일 읽기": [
+            "접근 경로를 정규화하고 예상 디렉터리 내부로 강제 제한하십시오.",
+            "사용자가 제출한 상대 경로, 압축 파일 항목명 또는 파일 참조 경로를 신뢰하지 마십시오.",
+            "읽기 가능한 자원에 객체 단위 권한 검사를 추가하십시오.",
         ],
-        "未授权访问/越权": [
-            "在接口入口补全身份鉴别与对象级授权检查，禁止仅依赖前端可见性控制。",
-            "对项目、任务、文件等资源的读取与下载增加属主校验。",
-            "为高价值接口建立未授权访问监控与访问频率告警。",
+        "무단 접근/권한 초과": [
+            "인터페이스 진입점에 인증과 객체 단위 권한 검사를 적용하십시오.",
+            "프로젝트, 작업 및 파일의 읽기와 다운로드에 소유자 검증을 추가하십시오.",
+            "중요 인터페이스의 무단 접근과 접근 빈도를 감시하십시오.",
         ],
         "SSRF": [
-            "限制服务端可访问的协议、域名和地址段，阻断对内网与元数据地址的访问。",
-            "对用户提供的目标地址做解析后校验，避免 DNS 重绑定和协议绕过。",
-            "为外连请求增加最小权限网络出口策略和异常审计。",
+            "서버가 접근할 수 있는 프로토콜, 도메인 및 주소 대역을 제한하십시오.",
+            "사용자 제공 주소는 해석 후 다시 검증하여 DNS 리바인딩과 프로토콜 우회를 차단하십시오.",
+            "외부 연결에 최소 권한 네트워크 송신 정책과 예외 감사를 적용하십시오.",
         ],
         "XXE": [
-            "关闭 XML 解析器的外部实体、DTD 与网络加载能力。",
-            "若业务必须处理 XML，改用安全解析模式并限制可处理文档大小。",
-            "对上传或导入的 XML 内容增加格式校验与隔离处理。",
+            "XML 파서의 외부 엔터티, DTD 및 네트워크 로딩을 비활성화하십시오.",
+            "XML 처리가 필요하면 안전 모드와 문서 크기 제한을 적용하십시오.",
+            "업로드 또는 가져오기 XML에 형식 검증과 격리 처리를 적용하십시오.",
         ],
-        "跨站脚本": [
-            "在输出位置按上下文做 HTML/属性/脚本级别编码，避免直接回显可控内容。",
-            "对富文本和模板变量建立统一过滤策略，并补充 CSP 等缓解措施。",
-            "对历史数据做一次性清理，避免已落库的恶意内容继续触发。",
+        "크로스 사이트 스크립팅": [
+            "출력 위치에 맞는 HTML, 속성 또는 스크립트 컨텍스트 인코딩을 적용하십시오.",
+            "리치 텍스트와 템플릿 변수에 통합 필터링 정책 및 CSP를 적용하십시오.",
+            "저장된 악성 콘텐츠를 정리하십시오.",
         ],
-        "信息泄露": [
-            "收紧对敏感接口、调试信息和内部状态页的访问控制，默认不对外暴露。",
-            "从响应中移除不必要的内部路径、版本、凭证线索和业务细节。",
-            "补充最小暴露原则和基于角色的访问控制，避免匿名访问敏感内容。",
+        "정보 노출": [
+            "민감 인터페이스, 디버그 정보 및 내부 상태 페이지의 접근 통제를 강화하십시오.",
+            "응답에서 불필요한 내부 경로, 버전, 자격 증명 단서 및 업무 세부 정보를 제거하십시오.",
+            "최소 공개 원칙과 역할 기반 접근 통제를 적용하십시오.",
         ],
-        "远程代码执行": [
-            "从执行链路上移除对外部输入的直接控制能力，并对高危执行点做白名单约束。",
-            "对承载执行能力的组件实施最小权限与隔离运行，避免突破后直接影响主机。",
-            "增加进程级审计和异常行为检测，及时发现执行链路被触达的迹象。",
+        "원격 코드 실행": [
+            "실행 경로에서 외부 입력의 직접 제어를 제거하고 고위험 실행 지점에 허용 목록을 적용하십시오.",
+            "실행 기능을 제공하는 구성 요소를 최소 권한으로 격리하십시오.",
+            "프로세스 감사와 이상 행위 탐지를 추가하십시오.",
         ],
     }
     return mapping.get(
         vuln_type,
         [
-            "梳理该漏洞命中的关键处理链路，明确外部输入进入点并补齐边界校验。",
-            "对相关接口增加最小权限控制、输入约束与异常审计，避免同类问题重复出现。",
-            "在修复后补充回归测试，确保同一攻击面不再出现等价绕过。",
+            "취약점이 적중한 핵심 처리 경로와 외부 입력 지점을 확인하고 경계 검증을 추가하십시오.",
+            "관련 인터페이스에 최소 권한, 입력 제한 및 예외 감사를 적용하십시오.",
+            "수정 후 회귀 테스트를 추가하여 같은 공격 표면의 동등한 우회를 방지하십시오.",
         ],
     )
 
@@ -1257,10 +1264,10 @@ def _unique(items: list[str]) -> list[str]:
 
 def _severity_label(severity: str) -> str:
     return {
-        "critical": "严重",
-        "high": "高危",
-        "medium": "中危",
-        "low": "低危",
+        "critical": "치명적",
+        "high": "높음",
+        "medium": "중간",
+        "low": "낮음",
     }.get(severity, severity)
 
 

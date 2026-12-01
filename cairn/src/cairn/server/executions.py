@@ -20,6 +20,8 @@ from cairn.server.commands import (
     record_receipt,
     strict_json_loads,
 )
+from cairn.server.automation import expire_decision_executions
+from cairn.server.cleanup_recovery import exact_cleanup_attestation
 from cairn.server.db import get_conn
 from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
 from cairn.server.finding_projection import sync_finding
@@ -101,6 +103,20 @@ def claim_execute(
     owner_actor: str,
 ) -> tuple[sqlite3.Row, ExecuteIdentity, dict[str, int], str]:
     project, step = check_execute_claim_target(conn, project_id, step_id)
+    expire_decision_executions(conn, project_id)
+    active_decision = conn.execute(
+        "SELECT 1 FROM executions WHERE project_id = ? AND kind = 'decide' "
+        "AND status IN ('claimed', 'running') LIMIT 1",
+        (project_id,),
+    ).fetchone()
+    if active_decision is not None:
+        raise HTTPException(
+            409,
+            {
+                "code": "ACTIVE_DECISION",
+                "message": "A fresh Execute claim cannot overlap an active automated Decision",
+            },
+        )
     if step["active_execution_id"] is not None or step["worker"] is not None:
         raise HTTPException(409, "Step already has an active execution")
 
@@ -1483,6 +1499,7 @@ def reconcile_step_retry_safe_command(
             "SELECT 1 FROM facts WHERE project_id = ? AND producer_execution_id = ? LIMIT 1",
             (project_id, execution_id),
         ).fetchone()
+        cleanup_attested = exact_cleanup_attestation(conn, project_id, execution_id)
         if (
             project is None
             or any(
@@ -1491,7 +1508,7 @@ def reconcile_step_retry_safe_command(
             )
             or execution["status"] not in {"cancelled", "expired"}
             or type(execution["cleanup_confirmed"]) is not int
-            or execution["cleanup_confirmed"] != 1
+            or not (execution["cleanup_confirmed"] == 1 or cleanup_attested)
             or step is None
             or step["to_fact_id"] is not None
             or step["concluded_at"] is not None

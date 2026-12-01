@@ -73,7 +73,7 @@ def _process(
             {
                 "type": "step",
                 "id": str(producer["id"]),
-                "label": "验证步骤",
+                "label": "검증 단계",
                 "description": str(producer["description"]),
                 "worker": str(producer["worker"] or producer["creator"]),
                 "time": str(producer["concluded_at"] or producer["created_at"]),
@@ -83,7 +83,7 @@ def _process(
         item = {
             "type": "fact",
             "id": fact_id,
-            "label": "确认事实",
+            "label": "확인된 사실",
             "description": str(fact["description"]),
         }
         if producer is not None:
@@ -96,24 +96,33 @@ def _process(
 def _evidence(description: str, data: dict[str, Any]) -> list[str]:
     items: list[str] = []
     for value in data.get("evidence") or []:
-        text = str(value or "").strip()
-        if text and text not in items:
+        text = str(value or "")
+        if text.strip() and text not in items:
             items.append(text)
     for value in (
         data.get("location"),
         data.get("proof"),
         data.get("impact"),
     ):
-        text = str(value or "").strip()
-        if text and text not in items:
+        text = str(value or "")
+        if text.strip() and text not in items:
             items.append(text)
     for value in data.get("remediation") or []:
-        text = str(value or "").strip()
-        if text and text not in items:
+        text = str(value or "")
+        if text.strip() and text not in items:
             items.append(text)
     if not items:
         items.append(description)
     return items
+
+
+def _finding_owned_identity_material(
+    row: sqlite3.Row,
+) -> tuple[str, str, list[str]]:
+    """Return immutable identity inputs for a newly projected Finding."""
+    title = str(row["title"])
+    description = str(row["description"])
+    return title, description, _evidence(description, _json_object(row["data_json"]))
 
 
 def sync_finding(
@@ -147,27 +156,36 @@ def sync_finding(
         return False
 
     data = _json_object(row["data_json"])
-    enrichment = data.get("report_enrichment")
-    if not isinstance(enrichment, dict):
-        enrichment = {}
-    title = str(enrichment.get("title") or row["title"]).strip()
-    description = str(enrichment.get("description") or row["description"]).strip()
+    # Report enrichment is presentation state. Keep the product projection's
+    # Finding-owned title, description, evidence, and packets byte-for-byte;
+    # report composition loads enrichment separately when it needs it.
+    title = str(row["title"])
+    description = str(row["description"])
+    identity_title, identity_description, identity_evidence = (
+        _finding_owned_identity_material(row)
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO vulnerability_identity_material "
+        "(project_id, finding_id, title, description, evidence_json, severity, "
+        "discovered_at, legacy_order, is_pre_v9) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, "
+        "COALESCE((SELECT MAX(legacy_order) + 1 "
+        "FROM vulnerability_identity_material WHERE project_id = ?), 0), 0)",
+        (
+            project_id,
+            finding_id,
+            identity_title,
+            identity_description,
+            json.dumps(identity_evidence, ensure_ascii=False),
+            str(row["severity"]),
+            str(row["created_at"]),
+            project_id,
+        ),
+    )
     producer = _producer(conn, project_id, fact_id)
     step_id = str(producer["id"]) if producer is not None else None
     source_ids = _source_fact_ids(conn, project_id, step_id)
-    evidence_data = dict(data)
-    for key in ("location", "proof", "impact", "remediation"):
-        if enrichment.get(key):
-            evidence_data[key] = enrichment[key]
-    if enrichment.get("evidence_status") == "needs_proof":
-        existing_evidence = evidence_data.get("evidence")
-        if not isinstance(existing_evidence, list):
-            existing_evidence = []
-        evidence_data["evidence"] = [
-            *existing_evidence,
-            "证据待补全：需要补充原始数据包或证明截图",
-        ]
-    proof_packets = enrichment.get("proof_packets", data.get("proof_packets"))
+    proof_packets = data.get("proof_packets")
     if not isinstance(proof_packets, list):
         proof_packets = []
     vulnerability_id = f"vuln_{project_id}_{hashlib.sha1(finding_id.encode()).hexdigest()[:12]}"
@@ -207,7 +225,7 @@ def sync_finding(
             str(producer["description"]) if producer is not None else None,
             str(producer["worker"] or producer["creator"]) if producer is not None else None,
             json.dumps(source_ids, ensure_ascii=False),
-            json.dumps(_evidence(description, evidence_data), ensure_ascii=False),
+            json.dumps(_evidence(description, data), ensure_ascii=False),
             json.dumps(proof_packets, ensure_ascii=False),
             json.dumps(_process(conn, project_id, fact_id), ensure_ascii=False),
         ),
@@ -237,6 +255,11 @@ def sync_project_findings(conn: sqlite3.Connection, project_id: str) -> int:
             "DELETE FROM vulnerabilities WHERE project_id = ? AND finding_id IS NOT NULL",
             (project_id,),
         )
+    conn.execute(
+        "DELETE FROM vulnerability_identity_material WHERE project_id = ? "
+        "AND finding_id NOT IN (SELECT id FROM findings WHERE project_id = ?)",
+        (project_id, project_id),
+    )
     return len(keep)
 
 

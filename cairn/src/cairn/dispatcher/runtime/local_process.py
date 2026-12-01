@@ -17,6 +17,12 @@ from cairn.dispatcher.runtime.process import (
     ProcessResult,
     ProcessStartRejected,
 )
+from cairn.dispatcher.runtime.linux_supervisor import (
+    LINUX_SUPERVISOR_ID,
+    LinuxSupervisorHandle,
+    LinuxSupervisorStore,
+)
+from cairn.dispatcher.runtime.runtime_terminal import CleanupAttempt, validate_cleanup_attempt_token
 from cairn.dispatcher.runtime.windows_job import WindowsJob
 
 LOG = logging.getLogger(__name__)
@@ -76,13 +82,41 @@ class LocalProcess:
         timeout_seconds: int | None = None,
         term_grace_seconds: int = 5,
         platform_name: str | None = None,
+        cleanup_attempt: CleanupAttempt | None = None,
+        linux_supervisor_store: LinuxSupervisorStore | None = None,
     ):
+        if cleanup_attempt is not None:
+            try:
+                validate_cleanup_attempt_token(cleanup_attempt)
+            except ValueError as exc:
+                raise TypeError("cleanup_attempt must be a valid CleanupAttempt token") from exc
+        selected_platform = platform_name or os.name
+        if selected_platform == "posix" and sys.platform.startswith("linux"):
+            if (cleanup_attempt is None) != (linux_supervisor_store is None):
+                raise TypeError(
+                    "Linux cleanup attempt and supervisor store must be supplied together"
+                )
+            if linux_supervisor_store is not None and not all(
+                callable(getattr(linux_supervisor_store, method, None))
+                for method in ("spec", "launch")
+            ):
+                raise TypeError(
+                    "linux_supervisor_store must implement spec() and launch()"
+                )
         self.command = command
         self.env = env
         self._cwd = cwd
         self._timeout_seconds = timeout_seconds
         self._term_grace = max(1.0, float(term_grace_seconds))
-        self._platform_name = platform_name or os.name
+        self._platform_name = selected_platform
+        self._cleanup_attempt = cleanup_attempt
+        self._linux_supervisor_store = linux_supervisor_store
+        self._linux_handle: LinuxSupervisorHandle | None = None
+        self._linux_complete = False
+        self._uses_linux_supervisor = bool(
+            self._platform_name == "posix" and sys.platform.startswith("linux")
+            and cleanup_attempt is not None and linux_supervisor_store is not None
+        )
         self._process: subprocess.Popen[str] | None = None
         self._windows_job: WindowsJob | None = None
         self._process_group: int | None = None
@@ -117,13 +151,58 @@ class LocalProcess:
                     "Windows Job Object containment is required before worker launch"
                 ) from exc
             popen_command = windows_bootstrap_command(self.command)
+        elif self._uses_linux_supervisor:
+            assert self._cleanup_attempt is not None
+            assert self._linux_supervisor_store is not None
+            try:
+                spec = self._linux_supervisor_store.spec(
+                    self._cleanup_attempt.attempt_id,
+                    self._cleanup_attempt.owner_digest,
+                    self._term_grace,
+                )
+                self._linux_handle = self._linux_supervisor_store.launch(
+                    spec, self.command, cwd=self._cwd, env=self.env,
+                    stdin=subprocess.DEVNULL, text=True,
+                )
+                self._process = self._linux_handle.process
+            except Exception as exc:
+                raise ProcessPreLaunchError(
+                    "Linux subreaper containment is required before worker launch"
+                ) from exc
+            try:
+                if admission is not None and not admission():
+                    raise ProcessStartRejected("worker process admission rejected")
+                with self._request_lock:
+                    if self._cancel_reason is not None or self._force_requested:
+                        raise ProcessStartRejected("worker process start was cancelled")
+                    # A write may release the target even when the ACK is lost.
+                    self._target_released = True
+                    self._linux_handle.release_start()
+                self._linux_handle.wait_started(5.0)
+            except ProcessStartRejected as exc:
+                rejected = self._linux_handle.reject_before_start(2.0)
+                if rejected is None or rejected.state != "prelaunch_rejected":
+                    raise RuntimeError(
+                        "Linux helper did not durably prove prelaunch rejection"
+                    ) from exc
+                raise
+            except Exception as exc:
+                record = self._linux_handle.reject_before_start(2.0)
+                if record is not None and record.state == "prelaunch_rejected":
+                    with self._request_lock:
+                        self._target_released = False
+                    raise ProcessPreLaunchError("Linux target launch was rejected") from exc
+                raise RuntimeError("Linux helper failed after target launch may have begun") from exc
+            popen_command = self.command
         else:
             popen_command = self.command
             if admission is not None and not admission():
                 raise ProcessStartRejected("worker process admission rejected")
 
         try:
-            if self._platform_name == "nt":
+            if self._uses_linux_supervisor:
+                pass
+            elif self._platform_name == "nt":
                 self._process = subprocess.Popen(
                     popen_command,
                     cwd=self._cwd,
@@ -199,7 +278,8 @@ class LocalProcess:
             except Exception:
                 self._abort_windows_bootstrap()
                 raise
-        if self._platform_name == "posix" and self._process.pid != os.getpgrp():
+        if (self._platform_name == "posix" and not self._uses_linux_supervisor
+                and self._process.pid != os.getpgrp()):
             # start_new_session makes the child PID its stable, dispatcher-independent PGID.
             self._process_group = self._process.pid
         try:
@@ -248,13 +328,15 @@ class LocalProcess:
                 reader.join(timeout=STREAM_JOIN_TIMEOUT_SECONDS)
 
     def transient_state_cleanup_safe(self) -> bool:
-        """Whether a released Windows target is confirmed absent from its Job."""
+        """Whether a released target has trusted platform-owned empty-scope proof."""
         with self._request_lock:
-            return not self._target_released or self._group_absent_observed
+            return not self._target_released or self._group_absent_observed or self._linux_complete
 
     def communicate(self, timeout: float | None) -> ProcessResult:
         process = self._process
         assert process is not None
+        if self._uses_linux_supervisor:
+            return self._communicate_linux(timeout)
         with self._request_lock:
             if self._communicate_started:
                 raise RuntimeError("communicate() may only be called once")
@@ -338,6 +420,80 @@ class LocalProcess:
                 and self._group_absent_observed
                 and self._root_ownership != "lost"
                 else None
+            ),
+        )
+
+    def _communicate_linux(self, timeout: float | None) -> ProcessResult:
+        handle = self._linux_handle
+        process = self._process
+        assert handle is not None and process is not None
+        with self._request_lock:
+            if self._communicate_started:
+                raise RuntimeError("communicate() may only be called once")
+            self._communicate_started = True
+        wait_for = float(self._timeout_seconds) if self._timeout_seconds is not None else timeout
+        wait_deadline = None if wait_for is None else time.monotonic() + wait_for
+        terminate_sent = False
+        kill_sent = False
+        escalation_deadline: float | None = None
+        give_up_deadline: float | None = None
+        while True:
+            with self._request_lock:
+                force_requested = self._force_requested
+                cancel_reason = self._cancel_reason
+            now = time.monotonic()
+            if force_requested and not kill_sent:
+                handle.request_kill("force")
+                kill_sent = True
+                give_up_deadline = now + FORCE_KILL_REAP_TIMEOUT_SECONDS
+            elif cancel_reason is not None and not terminate_sent:
+                handle.request_terminate("cancel")
+                terminate_sent = True
+                escalation_deadline = now + self._term_grace
+            elif wait_deadline is not None and now >= wait_deadline and not terminate_sent:
+                self._timed_out = True
+                handle.request_terminate("timeout")
+                terminate_sent = True
+                escalation_deadline = now + self._term_grace
+            elif terminate_sent and not kill_sent and escalation_deadline is not None and now >= escalation_deadline:
+                handle.request_kill("force")
+                kill_sent = True
+                give_up_deadline = now + FORCE_KILL_REAP_TIMEOUT_SECONDS
+            if give_up_deadline is not None and now >= give_up_deadline:
+                break
+            if process.poll() is not None:
+                break
+            self._request_event.wait(WAIT_SLICE_SECONDS)
+            self._request_event.clear()
+        record = handle.wait_record(FORCE_KILL_REAP_TIMEOUT_SECONDS)
+        handle.close()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            process.wait(timeout=FORCE_KILL_REAP_TIMEOUT_SECONDS)
+        with self._request_lock:
+            self._finished = True
+            cancel_reason = self._cancel_reason
+        pipes_drained = self._finish_readers()
+        complete = bool(record is not None and record.proves_empty())
+        self._linux_complete = complete
+        self._group_absent_observed = complete
+        returncode = (
+            record.target_returncode
+            if complete and record is not None and record.target_returncode is not None
+            else 137 if self._timed_out else 1
+        )
+        return ProcessResult(
+            returncode=returncode,
+            stdout="".join(self._stdout_chunks),
+            stderr="".join(self._stderr_chunks),
+            timed_out=self._timed_out,
+            cancelled=cancel_reason is not None,
+            cancel_reason=cancel_reason,
+            reaped=bool(complete and record is not None and record.root_reaped),
+            pipes_drained=pipes_drained,
+            processes_remaining=0 if complete else None,
+            cleanup_supervisor_id=LINUX_SUPERVISOR_ID if complete else None,
+            cleanup_evidence_sha256=(
+                record.evidence_sha256 if complete and record is not None else None
             ),
         )
 

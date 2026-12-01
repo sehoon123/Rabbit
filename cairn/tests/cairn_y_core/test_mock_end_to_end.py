@@ -56,6 +56,13 @@ class InProcessClient:
         response.raise_for_status()
         return ProjectDetail.model_validate(response.json())
 
+    def get_project_without_evidence(self, project_id: str) -> ProjectDetail:
+        response = self.http.get(f"/projects/{project_id}?include_evidence=false")
+        response.raise_for_status()
+        project = ProjectDetail.model_validate(response.json(), strict=True)
+        assert project.evidence is None
+        return project
+
     def get_project_for_scheduling(self, project_id: str) -> SchedulingProjectDetail:
         response = self.http.get(f"/projects/{project_id}")
         response.raise_for_status()
@@ -1892,6 +1899,10 @@ def test_scheduler_recovers_concluded_inactive_runtime_event_without_worker(
         summary for summary in summaries if summary.id == occupied_project_id
     ).status == "active"
     assert loop._running_project_count(summaries) == 1
+    admitted_record, admitted_digest = loop.step_recovery.load_with_digest(
+        project_id, step_id
+    )
+    assert admitted_record is not None and admitted_digest is not None
 
     loop._dispatch_available(summaries)
 
@@ -1904,7 +1915,10 @@ def test_scheduler_recovers_concluded_inactive_runtime_event_without_worker(
         step_id,
         loop.step_recovery,
     )
-    assert kwargs == {}
+    assert kwargs == {
+        "expected_digest": admitted_digest,
+        "admitted_due_at": admitted_record.get("retry_after", 0),
+    }
     task = next(iter(loop.futures.values()))
     assert task.task_type == "runtime_event"
     assert task.worker_name is None
@@ -1913,7 +1927,7 @@ def test_scheduler_recovers_concluded_inactive_runtime_event_without_worker(
     assert loop.runtime_project_ids == {occupied_project_id}
     assert loop._try_dispatch_runtime_event(event_summary) is False
 
-    assert args[0](*args[1:]) == "delivered"
+    assert args[0](*args[1:], **kwargs) == "delivered"
     recovered = loop.step_recovery.load(project_id, step_id)
     assert recovered is not None
     assert recovered["status"] == "done"
@@ -2033,6 +2047,11 @@ def test_scheduler_sdk_finish_marker_recovery_is_worker_independent(
             (project_id, project_id, project_id, project_id),
         ).fetchone())
 
+    admitted_record, admitted_digest = loop.step_recovery.load_with_digest(
+        project_id, step_id
+    )
+    assert admitted_record is not None and admitted_digest is not None
+
     assert loop._try_dispatch_runtime_event(summary) is True
     args, kwargs = loop.executor.calls[0]
     assert args == (
@@ -2043,7 +2062,10 @@ def test_scheduler_sdk_finish_marker_recovery_is_worker_independent(
         loop.step_recovery,
         project,
     )
-    assert kwargs == {}
+    assert kwargs == {
+        "expected_digest": admitted_digest,
+        "admitted_due_at": admitted_record.get("retry_after", 0),
+    }
 
     def refuse_action(*_args, **_kwargs):
         raise AssertionError("marker recovery must not claim, conclude, or release")
@@ -2051,7 +2073,7 @@ def test_scheduler_sdk_finish_marker_recovery_is_worker_independent(
     client.claim_step = refuse_action  # type: ignore[method-assign]
     client.conclude_step = refuse_action  # type: ignore[method-assign]
     client.release_step = refuse_action  # type: ignore[method-assign]
-    assert args[0](*args[1:]) == "delivered"
+    assert args[0](*args[1:], **kwargs) == "delivered"
 
     record = loop.step_recovery.load(project_id, step_id)
     assert record is not None and record["status"] == "done"
@@ -2114,21 +2136,162 @@ def test_scheduler_commit_recovery_submits_stored_identity_without_replacement_c
     )
     summaries = client.list_projects()
 
-    assert loop._try_dispatch_project(summaries[0]) is True
+    # commit_pending is owned exclusively by the scheduler-wide receipt lane;
+    # ordinary active-project fallback must not handle or normalize it.
+    assert loop._try_dispatch_project(summaries[0]) is False
+    assert loop._try_dispatch_execute_commit_replay(summaries[0]) is True
 
     record = loop.step_recovery.load(project_id, step_id)
     assert record is not None
     assert record["status"] == "commit_pending"
     assert record["execution_id"] == original_execution_id
     assert len(loop.executor.calls) == 1
-    args, _kwargs = loop.executor.calls[0]
-    submitted_identity = args[8]
-    assert submitted_identity.execution_id == original_execution_id
+    args, kwargs = loop.executor.calls[0]
+    task, _original_client, *captured_args = args
+    requests = []
+
+    class ReceiptClient:
+        def conclude_step(self, *call_args, **call_kwargs):
+            requests.append(("conclude", call_args, call_kwargs))
+            return ApiResult(200, {"fact": {"id": "f002"}})
+
+        def record_runtime_event(self, *call_args, **call_kwargs):
+            requests.append(("event", call_args, call_kwargs))
+            return ApiResult(200)
+
+    assert task(ReceiptClient(), *captured_args, **kwargs) == "success"
+    assert requests[0][0] == "conclude"
+    assert requests[0][1][5] == "old-commit-key"
+    assert requests[1][0] == "event"
+    assert requests[1][1][5] == "old-runtime-terminal-key"
+    assert all(request[0] in {"conclude", "event"} for request in requests)
     with db.get_conn() as conn:
         assert conn.execute(
             "SELECT COUNT(*) FROM executions WHERE project_id = ? AND step_id = ?",
             (project_id, step_id),
         ).fetchone()[0] == 0
+
+
+def test_scheduler_holds_commit_replay_a_and_uses_second_slot_for_b(
+    http_client: TestClient, tmp_path,
+) -> None:
+    client = InProcessClient(http_client)
+    project_id = _create_project(http_client)
+    step_ids = []
+    for index in (1, 2):
+        created = client.create_step(
+            project_id, ["origin"], f"execute {index}", "decider",
+        )
+        assert created.ok and isinstance(created.data, dict)
+        step_ids.append(created.data["id"])
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET decide_generation = 1, "
+            "acknowledged_knowledge_revision = knowledge_revision, "
+            "acknowledged_decision_event_seq = event_seq WHERE id = ?",
+            (project_id,),
+        )
+
+    frozen = []
+    for index, step_id in enumerate(step_ids, start=1):
+        key = f"held-commit-{index}"
+        body = f"frozen receipt body {index}"
+        claim = client.claim_step(project_id, step_id, "removed-worker", f"claim-{index}")
+        assert claim.ok
+        identity = ExecuteIdentity.from_headers(claim.headers)
+        assert client.conclude_step(
+            project_id, step_id, "removed-worker", body, identity, key,
+        ).ok
+        frozen.append((step_id, identity, key, body))
+
+    # The project is stopped and the original worker/backend are unavailable;
+    # exact receipt replay must remain scheduler-wide and worker-independent.
+    assert http_client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": "stop-held-replays",
+            "X-Rabbit-Expected-Project-Epoch": "0",
+        },
+        json={"status": "stopped"},
+    ).status_code == 200
+
+    loop = _loop(
+        _config(
+            decide=_phase("complete", all_outcomes=_DECIDE_OUTCOMES),
+            execute=_phase("fact", all_outcomes=_EXECUTE_OUTCOMES),
+            max_workers=2,
+        ),
+        client,
+        LocalContainerManager(),
+    )
+    loop.executor.shutdown(wait=True)
+    loop.executor = CaptureExecutor()
+    loop.step_recovery = StepRecoveryStore(tmp_path / "recovery")
+    project = client.get_project(project_id)
+    for step_id, identity, key, body in frozen:
+        step = next(item for item in project.steps if item.id == step_id)
+        loop.step_recovery.save({
+            "project_id": project_id,
+            "step_id": step_id,
+            "status": "commit_pending",
+            "instance": [project.project.created_at, step.created_at],
+            "execution_id": identity.execution_id,
+            "project_epoch": identity.project_epoch,
+            "generation": identity.generation,
+            "lease_expires_at": identity.lease_expires_at,
+            "worker": "removed-worker",
+            "worker_identity": "removed-worker-identity",
+            "commit_key": key,
+            "release_key": f"unused-release-{step_id}",
+            "runtime_seq": 0,
+            "runtime_terminal_recorded": False,
+            "runtime_terminal_key": f"runtime-{step_id}",
+            "payload": {"description": body},
+            "summary_attempts": 0,
+            "commit_attempts": 0,
+            "created_at": float(len(frozen)),
+            "retry_after": 0,
+        })
+
+    class FatalBackend:
+        linux_supervisor_store = None
+
+        def __getattr__(self, name):
+            raise AssertionError(f"commit receipt replay touched backend: {name}")
+
+    loop.container_manager = FatalBackend()
+    summaries = client.list_projects()
+    loop._dispatch_available(summaries)
+
+    # A remains held by the capture executor, is not resubmitted on the second
+    # stable traversal, and B consumes slot two in the same full scheduler tick.
+    assert len(loop.executor.calls) == 2
+    submitted_step_ids = [call[0][3] for call in loop.executor.calls]
+    assert submitted_step_ids == step_ids
+    assert len(loop.futures) == 2
+    assert len(set(submitted_step_ids)) == 2
+
+    second_args, second_kwargs = loop.executor.calls[1]
+    requests = []
+
+    class ReceiptClient:
+        def __getattr__(self, name):
+            return getattr(client, name)
+
+        def conclude_step(self, *args, **kwargs):
+            requests.append((args, kwargs))
+            return client.conclude_step(*args, **kwargs)
+
+    assert second_args[0](
+        ReceiptClient(), *second_args[2:], **second_kwargs,
+    ) == "success"
+    _step_id, identity, key, body = frozen[1]
+    assert requests == [((
+        project_id, step_ids[1], "removed-worker", body, identity, key,
+    ), {"finding": None})]
+    recovered = loop.step_recovery.load(project_id, step_ids[1])
+    assert recovered is not None and recovered["status"] == "done"
+    assert recovered["execution_id"] == identity.execution_id
 
 
 def test_task_commit_recovery_mismatch_never_releases_current_execution(

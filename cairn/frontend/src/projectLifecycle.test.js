@@ -189,6 +189,115 @@ test("consistent retry authority remains a valid lifecycle response", () => {
 });
 
 
+test("operator retry candidates permit Resume without manual Step approval", () => {
+  const lifecycle = validLifecycle({
+    progress_state: "attention_required",
+    interruption_policy: "operator_retry_on_resume",
+    auto_retry_candidate_count: 1,
+    executions: [{
+      execution_id: "execution-1",
+      kind: "execute",
+      step_id: "step-1",
+      step_description: "review",
+      worker: "pi-local",
+      generation: 1,
+      status: "cancelled",
+      reason: "project_stopped",
+      cleanup_confirmed: true,
+      cleanup_resolution: "trusted_supervisor",
+      trace_available: true,
+      blockers: [],
+      retry_approval_required: false,
+      auto_retry_on_resume: true,
+    }],
+  });
+  assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+
+  for (const invalid of [
+    { ...lifecycle, can_resume: false, resume_blockers: ["reconciliation_required"] },
+    { ...lifecycle, interruption_policy: "manual" },
+    { ...lifecycle, auto_retry_candidate_count: 2 },
+  ]) {
+    assert.throws(
+      () => validateProjectLifecyclePayload(invalid, "project-1"),
+      /invalid project lifecycle response/,
+    );
+  }
+});
+
+
+test("unrelated cleanup blocks Resume without advertising an actionable auto retry", () => {
+  const lifecycle = validLifecycle({
+    progress_state: "attention_required",
+    can_resume: false,
+    interruption_policy: "operator_retry_on_resume",
+    auto_retry_candidate_count: 0,
+    resume_blockers: ["cleanup_unconfirmed"],
+    executions: [
+      {
+        execution_id: "execute-1",
+        kind: "execute",
+        step_id: "step-1",
+        step_description: "review",
+        worker: "pi-local",
+        generation: 1,
+        status: "cancelled",
+        reason: "project_stopped",
+        cleanup_confirmed: true,
+        cleanup_resolution: "trusted_supervisor",
+        trace_available: true,
+        blockers: [],
+        retry_approval_required: false,
+        auto_retry_on_resume: false,
+      },
+      {
+        execution_id: "decide-1",
+        kind: "decide",
+        step_id: null,
+        step_description: null,
+        worker: "planner",
+        generation: 1,
+        status: "cancelled",
+        reason: "project_stopped",
+        cleanup_confirmed: false,
+        cleanup_resolution: "unresolved",
+        trace_available: false,
+        blockers: ["cleanup_unconfirmed"],
+        retry_approval_required: false,
+        auto_retry_on_resume: false,
+      },
+    ],
+  });
+
+  assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+});
+
+
+test("host reboot attestation is distinct from supervisor confirmation", () => {
+  const attested = validLifecycle({
+    progress_state: "attention_required",
+    can_resume: false,
+    resume_blockers: ["reconciliation_required"],
+    executions: [{
+      execution_id: "execution-1",
+      kind: "execute",
+      step_id: "step-1",
+      step_description: "review",
+      worker: "pi-local",
+      generation: 1,
+      status: "cancelled",
+      reason: "stopped",
+      cleanup_confirmed: false,
+      cleanup_resolution: "host_reboot_attestation",
+      trace_available: true,
+      blockers: ["reconciliation_required"],
+      retry_approval_required: true,
+    }],
+  });
+  assert.strictEqual(validateProjectLifecyclePayload(attested, "project-1"), attested);
+});
+
+
 test("individually valid detail and lifecycle snapshots require the same stopped epoch", async () => {
   const requests = projectWorkspaceRequests((path) => {
     if (path.endsWith("/lifecycle")) return Promise.resolve(validLifecycle({ project_epoch: 2 }));

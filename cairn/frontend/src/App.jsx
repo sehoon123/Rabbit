@@ -1786,12 +1786,21 @@ function ProjectsPage({
     });
   };
 
-  const stopProject = (project) => {
+  const stopProject = async (project) => {
+    const ok = await confirmAction({
+      title: { messageKey: "lifecycle.stopConfirmTitle" },
+      message: { messageKey: "lifecycle.stopConfirmMessage" },
+      confirmLabel: { messageKey: "projects.stop" },
+      tone: "danger",
+    });
+    if (!ok) return false;
     const command = statusController.create(
       actorId,
       project.id,
       "stopped",
       project.project_epoch,
+      undefined,
+      "operator_retry_on_resume",
     );
     if (command) return submitProjectStatus(command);
     return false;
@@ -2736,24 +2745,47 @@ function ProjectWorkspace({
     return submitProjectStatus(command);
   };
 
-  const updateStatus = (targetStatus, expectedEpoch = project.project_epoch) => {
+  const updateStatus = (
+    targetStatus,
+    expectedEpoch = project.project_epoch,
+    interruptionPolicy = null,
+  ) => {
     const command = statusController.create(
       actorId,
       project.id,
       targetStatus,
       expectedEpoch,
+      undefined,
+      interruptionPolicy,
     );
     if (command) return submitStatus(command);
     return false;
+  };
+
+  const stopProject = async () => {
+    const ok = await confirmAction({
+      title: { messageKey: "lifecycle.stopConfirmTitle" },
+      message: { messageKey: "lifecycle.stopConfirmMessage" },
+      confirmLabel: { messageKey: "projects.stop" },
+      tone: "danger",
+    });
+    if (!ok) return;
+    await updateStatus("stopped", project.project_epoch, "operator_retry_on_resume");
   };
 
   const resumeProject = async () => {
     const reviewedAuthority = lifecycleAuthorityRef.current;
     if (!reviewedAuthority?.canResume) return;
     const reviewedLifecycleEpoch = reviewedAuthority.projectEpoch;
+    const candidateCount = reviewedAuthority.lifecycle.auto_retry_candidate_count ?? 0;
     const ok = await confirmAction({
       title: { messageKey: "lifecycle.resumeConfirmTitle" },
-      message: { messageKey: "lifecycle.resumeConfirmMessage" },
+      message: {
+        messageKey: candidateCount > 0
+          ? "lifecycle.resumeAutoRetryConfirmMessage"
+          : "lifecycle.resumeConfirmMessage",
+        messageParams: { count: candidateCount },
+      },
       confirmLabel: { messageKey: "lifecycle.resumeAction" },
     });
     if (!ok) return;
@@ -2960,7 +2992,7 @@ function ProjectWorkspace({
                 : t("projects.retryStatusCommand", { action: pendingActionLabel })}
             </button>
           ) : project.status === "active" ? (
-            <button className="ghost-button compact warning" type="button" onClick={() => updateStatus("stopped")}>
+            <button className="ghost-button compact warning" type="button" onClick={stopProject}>
               <Square size={16} />
               {t("projects.stop")}
             </button>

@@ -1,15 +1,31 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
+import sys
+import time
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 import pytest
+import requests
 from pydantic import TypeAdapter, ValidationError
 
+from cairn.dispatcher.models import RunningTask
+from cairn.dispatcher.protocol.client import (
+    CairnClient,
+    ExecuteIdentity,
+    validate_execute_execution_state_response,
+)
+from cairn.dispatcher.runtime.cancellation import TaskCancellation
+from cairn.dispatcher.scheduler.loop import DispatcherLoop
+from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorStore
+from cairn.dispatcher.runtime.local_process import LocalProcess
+from cairn.dispatcher.runtime.runtime_terminal import CleanupAttempt
 from cairn.server import db
 from cairn.server.app import app
-from cairn.server.models import RuntimeLifecycleEventRequest
+from cairn.server.models import ProjectSummary, RuntimeLifecycleEventRequest
 from cairn.server.routers import runtime_events
 from cairn.server.services import next_step_id, utcnow
 from conftest import configure_authenticated_test_client
@@ -128,6 +144,57 @@ def _release(client: TestClient, project_id: str, step_id: str, claim, key: str)
     assert response.status_code == 200, response.text
 
 
+def _runtime_storage_state(project_id: str, execution_id: str) -> tuple:
+    with db.get_conn() as conn:
+        return (
+            tuple(conn.execute(
+                "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id=?",
+                (project_id,),
+            ).fetchone()),
+            tuple(conn.execute(
+                "SELECT status, cleanup_confirmed FROM executions WHERE execution_id=?",
+                (execution_id,),
+            ).fetchone()),
+            tuple(tuple(row) for row in conn.execute(
+                "SELECT event_seq, typeof(type), type, typeof(payload_json), payload_json "
+                "FROM events WHERE execution_id=? OR execution_id=CAST(? AS BLOB) ORDER BY event_seq",
+                (execution_id, execution_id),
+            ).fetchall()),
+            tuple(tuple(row) for row in conn.execute(
+                "SELECT submission_key, typeof(submission_key), method, path, status_code, "
+                "typeof(response_body_json), response_body_json, typeof(response_meta_json), "
+                "response_meta_json FROM receipts WHERE execution_id=? ORDER BY rowid",
+                (execution_id,),
+            ).fetchall()),
+        )
+
+
+def _terminal_receipt(client: TestClient, key: str) -> tuple[str, object, str, dict]:
+    project_id = _project(client, f"{key}-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, f"{key}-claim")
+    path = _path(project_id, claim)
+    headers = _identity(claim, f"{key}-event")
+    body = _terminal(1)
+    assert client.post(path, headers=headers, json=body).status_code == 200
+    return project_id, claim, path, headers
+
+
+def _cleanup_receipt(client: TestClient, key: str) -> tuple[str, object, str, dict, dict]:
+    project_id = _project(client, f"{key}-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, f"{key}-claim")
+    _conclude(client, project_id, step_id, claim, f"{key}-conclude")
+    path = _path(project_id, claim)
+    assert client.post(
+        path, headers=_identity(claim, f"{key}-terminal"), json=_terminal(1)
+    ).status_code == 200
+    body = _cleanup(2, payload={"supervisor_id": "linux-subreaper-v1"})
+    headers = _identity(claim, f"{key}-cleanup")
+    assert client.post(path, headers=headers, json=body).status_code == 200
+    return project_id, claim, path, headers, body
+
+
 def test_runtime_event_models_are_strict_discriminated_and_bounded() -> None:
     adapter = TypeAdapter(RuntimeLifecycleEventRequest)
     assert adapter.validate_python(_terminal(1)).type == "runtime_terminal"
@@ -242,6 +309,167 @@ def test_runtime_events_require_internal_host_not_authenticated_session(
             json=_terminal(1),
         )
     assert wrong_owner.status_code == 409
+
+
+@pytest.mark.parametrize("execution_status", ["claimed", "running"])
+def test_execute_state_get_is_read_only_and_expired_lease_is_not_terminal_proof(
+    client: TestClient, execution_status: str,
+) -> None:
+    project_id = _project(client, "read-only-execute-state")
+    first_step_id = _step(project_id, "target")
+    first_claim = _claim(client, project_id, first_step_id, "state-target-claim")
+    second_step_id = _step(project_id, "unrelated overdue")
+    second_claim = _claim(client, project_id, second_step_id, "state-overdue-claim")
+    second_execution_id = second_claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET status=?, lease_expires_at='2000-01-01T00:00:00Z' "
+            "WHERE execution_id=?",
+            (execution_status, second_execution_id),
+        )
+        before = (
+            tuple(conn.execute(
+                "SELECT status, project_epoch, event_seq FROM projects WHERE id=?",
+                (project_id,),
+            ).fetchone()),
+            tuple(tuple(row) for row in conn.execute(
+                "SELECT id, worker, generation, active_execution_id, reconciliation_required "
+                "FROM steps WHERE project_id=? ORDER BY id",
+                (project_id,),
+            ).fetchall()),
+            tuple(tuple(row) for row in conn.execute(
+                "SELECT execution_id, status, finished_at, revoked_at, reason, cleanup_confirmed "
+                "FROM executions WHERE project_id=? ORDER BY rowid",
+                (project_id,),
+            ).fetchall()),
+            tuple(tuple(row) for row in conn.execute(
+                "SELECT event_seq, type, execution_id, payload_json FROM events "
+                "WHERE project_id=? ORDER BY event_seq",
+                (project_id,),
+            ).fetchall()),
+        )
+
+    first_identity = ExecuteIdentity.from_headers(first_claim.headers)
+    first_response = client.get(
+        f"/projects/{project_id}/executions/{first_identity.execution_id}/state",
+        headers=first_identity.request_headers(),
+    )
+    assert first_response.status_code == 200, first_response.text
+    first_state = validate_execute_execution_state_response(
+        first_response.json(), first_response.headers,
+        project_id=project_id, step_id=first_step_id, identity=first_identity,
+    )
+    assert first_state.current
+
+    second_identity = ExecuteIdentity.from_headers(second_claim.headers)
+    second_response = client.get(
+        f"/projects/{project_id}/executions/{second_identity.execution_id}/state",
+        headers=second_identity.request_headers(),
+    )
+    assert second_response.status_code == 200, second_response.text
+    second_state = validate_execute_execution_state_response(
+        second_response.json(), second_response.headers,
+        project_id=project_id, step_id=second_step_id, identity=second_identity,
+    )
+    assert second_state.status == execution_status
+    assert second_state.current is False
+    assert second_state.historical_non_runnable is False
+
+    with db.get_conn() as conn:
+        after = (
+            tuple(conn.execute(
+                "SELECT status, project_epoch, event_seq FROM projects WHERE id=?",
+                (project_id,),
+            ).fetchone()),
+            tuple(tuple(row) for row in conn.execute(
+                "SELECT id, worker, generation, active_execution_id, reconciliation_required "
+                "FROM steps WHERE project_id=? ORDER BY id",
+                (project_id,),
+            ).fetchall()),
+            tuple(tuple(row) for row in conn.execute(
+                "SELECT execution_id, status, finished_at, revoked_at, reason, cleanup_confirmed "
+                "FROM executions WHERE project_id=? ORDER BY rowid",
+                (project_id,),
+            ).fetchall()),
+            tuple(tuple(row) for row in conn.execute(
+                "SELECT event_seq, type, execution_id, payload_json FROM events "
+                "WHERE project_id=? ORDER BY event_seq",
+                (project_id,),
+            ).fetchall()),
+        )
+    assert after == before
+
+
+@pytest.mark.parametrize("outcome", ["redirect", "not-found", "malformed-success"])
+def test_execute_state_client_transport_failures_never_post_terminal(
+    monkeypatch, outcome,
+) -> None:
+    identity = ExecuteIdentity(
+        "00000000-0000-4000-8000-000000000001",
+        0,
+        1,
+        "2026-01-01T00:05:00Z",
+    )
+    body = {
+        "project_id": "proj_001",
+        "step_id": "s001",
+        "execution_id": identity.execution_id,
+        "owner_actor": "service:dispatcher",
+        "project_epoch": identity.project_epoch,
+        "generation": identity.generation,
+        "status": "expired",
+        "current": False,
+        "project_status": "active",
+    }
+
+    class Session:
+        get_calls = []
+        post_calls = []
+
+        def get(self, url, **kwargs):
+            self.get_calls.append((url, kwargs))
+            response = requests.Response()
+            response.url = url
+            if outcome == "redirect":
+                response.status_code = 307
+                response.headers["Location"] = "http://other.invalid/state"
+                response._content = b""
+                response._content_consumed = True
+            elif outcome == "not-found":
+                response.status_code = 404
+                response._content = b'{"detail":"not found"}'
+                response.headers["Content-Type"] = "application/json"
+            else:
+                response.status_code = 200
+                response._content = json.dumps(body).encode()
+                response.headers["Content-Type"] = "application/json"
+                # Deliberately omit the bound identity response headers.
+            hooks = kwargs.get("hooks", {}).get("response", [])
+            for hook in hooks if isinstance(hooks, list) else [hooks]:
+                hook(response)
+            return response
+
+        def post(self, *args, **kwargs):
+            self.post_calls.append((args, kwargs))
+            raise AssertionError("historical observation failure must not POST")
+
+    session = Session()
+    protocol = CairnClient("http://server.invalid")
+    monkeypatch.setattr(protocol, "_session", lambda: session)
+
+    result = protocol.get_execute_execution_state(
+        "proj_001", "s001", identity,
+    )
+
+    assert len(session.get_calls) == 1
+    assert session.get_calls[0][1]["allow_redirects"] is False
+    assert session.post_calls == []
+    if outcome == "redirect":
+        assert result.status_code == 307 and not result.ok
+    elif outcome == "not-found":
+        assert result.status_code == 404 and not result.ok
+    else:
+        assert result.status_code == 200 and result.uncertain and not result.ok
 
 
 def test_wrong_path_header_and_stored_tuple_are_generic_conflicts(
@@ -385,6 +613,8 @@ def test_receipt_failure_rolls_back_event_sequence_and_cleanup(
     step_id = _step(project_id)
     claim = _claim(client, project_id, step_id, "rollback-claim")
     _conclude(client, project_id, step_id, claim, "rollback-conclude")
+    assert client.post(_path(project_id, claim), headers=_identity(claim, "rollback-terminal"),
+                       json=_terminal(1)).status_code == 200
     execution_id = claim.headers["X-Rabbit-Execution-Id"]
     with db.get_conn() as conn:
         before_event_seq = conn.execute(
@@ -402,7 +632,7 @@ def test_receipt_failure_rolls_back_event_sequence_and_cleanup(
         client.post(
             _path(project_id, claim),
             headers=_identity(claim, "rollback-event"),
-            json=_cleanup(1),
+            json=_cleanup(2),
         )
 
     with db.get_conn() as conn:
@@ -505,6 +735,118 @@ def test_runtime_terminal_records_only_event_receipt_and_e_revision(
     }
 
 
+def test_linux_trusted_cleanup_after_stop_permits_resume(client: TestClient) -> None:
+    project_id = _project(client, "linux-cleanup-resume-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "linux-cleanup-claim")
+    _conclude(client, project_id, step_id, claim, "linux-cleanup-conclude")
+    premature = client.post(
+        _path(project_id, claim), headers=_identity(claim, "linux-cleanup-no-predecessor"),
+        json=_cleanup(1, payload={"supervisor_id": "linux-subreaper-v1"}),
+    )
+    assert premature.status_code == 409, premature.text
+    terminal = client.post(
+        _path(project_id, claim),
+        headers=_identity(claim, "linux-terminal-event"),
+        json=_terminal(1),
+    )
+    assert terminal.status_code == 200, terminal.text
+    stopped = _status(client, project_id, "stopped", "linux-cleanup-stop", 0)
+    assert stopped.status_code == 200
+    blocked = _status(client, project_id, "active", "linux-cleanup-early-resume", 1)
+    assert blocked.status_code == 409
+
+    cleanup = _cleanup(2, payload={
+        "supervisor_id": "linux-subreaper-v1",
+        "note": "all launched descendants were reaped by the per-attempt subreaper",
+    })
+    confirmed = client.post(
+        _path(project_id, claim),
+        headers=_identity(claim, "linux-cleanup-event"),
+        json=cleanup,
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle").json()
+    assert lifecycle["can_resume"] is True
+    assert lifecycle["resume_blockers"] == []
+    resumed = _status(client, project_id, "active", "linux-cleanup-resume", 1)
+    assert resumed.status_code == 200, resumed.text
+
+
+def test_linux_cleanup_active_code_defers_exact_request_until_stop(client: TestClient) -> None:
+    project_id = _project(client, "cleanup-active-defer-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "cleanup-active-defer-claim")
+    path = _path(project_id, claim)
+    assert client.post(
+        path, headers=_identity(claim, "cleanup-active-terminal"), json=_terminal(1),
+    ).status_code == 200
+    cleanup = _cleanup(2, payload={"supervisor_id": "linux-subreaper-v1"})
+    headers = _identity(claim, "cleanup-active-original-key")
+    with db.get_conn() as conn:
+        before = (
+            conn.execute("SELECT event_seq FROM projects WHERE id=?", (project_id,)).fetchone()[0],
+            conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0],
+        )
+
+    deferred = client.post(path, headers=headers, json=cleanup)
+
+    assert deferred.status_code == 409
+    assert deferred.json() == {"detail": "CLEANUP_EXECUTION_ACTIVE"}
+    with db.get_conn() as conn:
+        after = (
+            conn.execute("SELECT event_seq FROM projects WHERE id=?", (project_id,)).fetchone()[0],
+            conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0],
+        )
+        assert conn.execute(
+            "SELECT cleanup_confirmed FROM executions WHERE execution_id=?",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()[0] == 0
+    assert after == before
+    assert _status(client, project_id, "stopped", "cleanup-active-stop", 0).status_code == 200
+    confirmed = client.post(path, headers=headers, json=cleanup)
+    assert confirmed.status_code == 200
+    assert confirmed.json()["cleanup_confirmed"] is True
+
+
+def test_linux_cleanup_rejects_duplicate_member_in_stored_predecessor(client: TestClient) -> None:
+    project_id = _project(client, "cleanup-corrupt-predecessor-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "cleanup-corrupt-predecessor-claim")
+    path = _path(project_id, claim)
+    assert client.post(
+        path, headers=_identity(claim, "cleanup-corrupt-terminal"), json=_terminal(1),
+    ).status_code == 200
+    assert _status(client, project_id, "stopped", "cleanup-corrupt-stop", 0).status_code == 200
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        original = conn.execute(
+            "SELECT payload_json FROM events WHERE execution_id=? AND type='runtime_terminal'",
+            (execution_id,),
+        ).fetchone()[0]
+        corrupt = original.replace('"runtime_seq":1', '"runtime_seq":0,"runtime_seq":1', 1)
+        conn.execute(
+            "UPDATE events SET payload_json=? WHERE execution_id=? AND type='runtime_terminal'",
+            (corrupt, execution_id),
+        )
+    cleanup = _cleanup(2, payload={"supervisor_id": "linux-subreaper-v1"})
+    headers = _identity(claim, "cleanup-corrupt-key")
+
+    rejected = client.post(path, headers=headers, json=cleanup)
+
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"] == "Runtime lifecycle event conflict"
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT cleanup_confirmed FROM executions WHERE execution_id=?", (execution_id,),
+        ).fetchone()[0] == 0
+        conn.execute(
+            "UPDATE events SET payload_json=? WHERE execution_id=? AND type='runtime_terminal'",
+            (original, execution_id),
+        )
+    assert client.post(path, headers=headers, json=cleanup).status_code == 200
+
+
 def test_cleanup_is_monotonic_rejects_active_and_replays_original_receipt(
     client: TestClient,
 ) -> None:
@@ -519,6 +861,8 @@ def test_cleanup_is_monotonic_rejects_active_and_replays_original_receipt(
     assert active.status_code == 409
 
     _conclude(client, project_id, step_id, claim, "cleanup-monotonic-conclude")
+    assert client.post(path, headers=_identity(claim, "cleanup-monotonic-terminal"),
+                       json=_terminal(1)).status_code == 200
     with db.get_conn() as conn:
         before_revisions = tuple(
             conn.execute(
@@ -528,10 +872,10 @@ def test_cleanup_is_monotonic_rejects_active_and_replays_original_receipt(
             ).fetchone()
         )
     headers = _identity(claim, "cleanup-once")
-    first = client.post(path, headers=headers, json=_cleanup(1))
-    replay = client.post(path, headers=headers, json=_cleanup(1))
+    first = client.post(path, headers=headers, json=_cleanup(2))
+    replay = client.post(path, headers=headers, json=_cleanup(2))
     new_key = client.post(
-        path, headers=_identity(claim, "cleanup-twice"), json=_cleanup(2)
+        path, headers=_identity(claim, "cleanup-twice"), json=_cleanup(3)
     )
     assert first.status_code == replay.status_code == 200
     assert first.json() == replay.json()
@@ -564,6 +908,54 @@ def test_cleanup_is_monotonic_rejects_active_and_replays_original_receipt(
     assert state == event_count == 1
 
 
+@pytest.mark.parametrize("request_path", ["active-defer", "cleanup-receipt-replay"])
+def test_duplicate_well_formed_runtime_sequence_one_history_never_mutates(
+    client: TestClient, request_path: str,
+) -> None:
+    if request_path == "active-defer":
+        project_id = _project(client, "duplicate-seq-active-project")
+        step_id = _step(project_id)
+        claim = _claim(client, project_id, step_id, "duplicate-seq-active-claim")
+        path = _path(project_id, claim)
+        assert client.post(
+            path,
+            headers=_identity(claim, "duplicate-seq-active-terminal"),
+            json=_terminal(1),
+        ).status_code == 200
+        headers = _identity(claim, "duplicate-seq-active-cleanup")
+        body = _cleanup(2, payload={"supervisor_id": "linux-subreaper-v1"})
+    else:
+        project_id, claim, path, headers, body = _cleanup_receipt(
+            client, "duplicate-seq-cleanup-replay"
+        )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        first_event_seq = conn.execute(
+            "SELECT MAX(event_seq) + 1 FROM events WHERE project_id=?",
+            (project_id,),
+        ).fetchone()[0]
+        payload_json = json.dumps(
+            {"runtime_seq": 1, "payload": _terminal(1)["payload"]},
+            separators=(",", ":"),
+        )
+        conn.executemany(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES (?, ?, 'runtime_terminal', ?, "
+            "'service:dispatcher', ?, ?)",
+            [
+                (project_id, first_event_seq + offset, execution_id, utcnow(), payload_json)
+                for offset in range(2)
+            ],
+        )
+    before = _runtime_storage_state(project_id, execution_id)
+
+    response = client.post(path, headers=headers, json=body)
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Runtime lifecycle event conflict"}
+    assert _runtime_storage_state(project_id, execution_id) == before
+
+
 def test_succeeded_cleanup_makes_stopped_project_eligible_for_clean_resume(
     client: TestClient,
 ) -> None:
@@ -574,10 +966,12 @@ def test_succeeded_cleanup_makes_stopped_project_eligible_for_clean_resume(
     assert _status(client, project_id, "stopped", "clean-resume-stop", 0).status_code == 200
     assert _status(client, project_id, "active", "clean-resume-before-cleanup", 1).status_code == 409
 
+    assert client.post(_path(project_id, claim), headers=_identity(claim, "clean-resume-cleanup-terminal"),
+                       json=_terminal(1)).status_code == 200
     cleanup = client.post(
         _path(project_id, claim),
         headers=_identity(claim, "clean-resume-cleanup"),
-        json=_cleanup(1),
+        json=_cleanup(2),
     )
     resumed = _status(client, project_id, "active", "clean-resume-after-cleanup", 1)
     assert cleanup.status_code == 200, cleanup.text
@@ -600,10 +994,12 @@ def test_cancelled_cleanup_does_not_clear_quarantine_or_allow_resume_or_reclaim(
     _release(client, project_id, step_id, claim, "quarantined-release")
     assert _status(client, project_id, "stopped", "quarantined-stop", 0).status_code == 200
 
+    assert client.post(_path(project_id, claim), headers=_identity(claim, "quarantined-cleanup-terminal"),
+                       json=_terminal(1)).status_code == 200
     cleanup = client.post(
         _path(project_id, claim),
         headers=_identity(claim, "quarantined-cleanup"),
-        json=_cleanup(1),
+        json=_cleanup(2),
     )
     resume = _status(client, project_id, "active", "quarantined-resume", 1)
     reclaim = client.post(
@@ -626,3 +1022,626 @@ def test_cancelled_cleanup_does_not_clear_quarantine_or_allow_resume_or_reclaim(
         ).fetchone()
     assert step["reconciliation_required"] == 1
     assert tuple(execution) == ("cancelled", 1)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="native Linux only")
+def test_native_localprocess_normal_exit_evidence_drives_stop_cleanup_resume(
+    client: TestClient, tmp_path: Path,
+) -> None:
+    project_id = _project(client, "native-linux-cleanup-resume")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "native-linux-claim")
+    _conclude(client, project_id, step_id, claim, "native-linux-conclude")
+
+    attempt = CleanupAttempt("a" * 32, "b" * 64, None)
+    process = LocalProcess(
+        [sys.executable, "-c", "print('actual helper evidence', flush=True)"],
+        cwd=str(tmp_path), env=dict(os.environ), term_grace_seconds=0.2,
+        cleanup_attempt=attempt,
+        linux_supervisor_store=LinuxSupervisorStore(tmp_path / "linux-supervision"),
+    )
+    process.start(lambda: True)
+    evidence = process.communicate(timeout=5)
+    assert evidence.cleanup_supervisor_id == "linux-subreaper-v1"
+    assert evidence.cleanup_evidence_sha256 is not None
+    assert evidence.processes_remaining == 0 and evidence.reaped is True
+
+    terminal = client.post(
+        _path(project_id, claim), headers=_identity(claim, "native-linux-terminal"),
+        json=_terminal(1),
+    )
+    assert terminal.status_code == 200, terminal.text
+    assert _status(client, project_id, "stopped", "native-linux-stop", 0).status_code == 200
+    assert _status(client, project_id, "active", "native-linux-blocked", 1).status_code == 409
+    cleanup = client.post(
+        _path(project_id, claim), headers=_identity(claim, "native-linux-cleanup"),
+        json={
+            "runtime_seq": 2,
+            "type": "cleanup_confirmed",
+            "payload": {
+                "supervisor_id": evidence.cleanup_supervisor_id,
+                "processes_remaining": evidence.processes_remaining,
+                "reaped": evidence.reaped,
+                "pipes_drained": evidence.pipes_drained,
+                "note": "actual LocalProcess subreaper evidence",
+            },
+        },
+    )
+    assert cleanup.status_code == 200, cleanup.text
+    resumed = _status(client, project_id, "active", "native-linux-resume", 1)
+    assert resumed.status_code == 200, resumed.text
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="native Linux only")
+def test_native_stop_cancels_live_localprocess_and_reaps_detached_descendant(client, tmp_path):
+    project_id = _project(client, "native-live-stop-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "native-live-stop-claim")
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    attempt = CleanupAttempt("d" * 32, "e" * 64, None)
+    store = LinuxSupervisorStore(tmp_path / "linux-supervision")
+    pid_file = tmp_path / "worker-pids"
+    script = """
+import os, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+Path(sys.argv[1]).write_text(f'{os.getpid()} {child.pid}')
+time.sleep(60)
+"""
+    process = LocalProcess(
+        [sys.executable, "-c", script, str(pid_file)], cwd=str(tmp_path), env=dict(os.environ),
+        term_grace_seconds=0.2, cleanup_attempt=attempt, linux_supervisor_store=store,
+    )
+    cancellation = TaskCancellation()
+    cancellation.attach_process(process)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.futures = {object(): RunningTask(project_id, "execute", "executor", cancellation,
+                                         execution_identity=identity, release_key="unused", step_id=step_id)}
+    process.start(lambda: True)
+    communicating = False
+    try:
+        deadline = time.monotonic() + 5
+        pids = []
+        while time.monotonic() < deadline:
+            if pid_file.exists():
+                pids = pid_file.read_text().split()
+                if len(pids) == 2:
+                    break
+            time.sleep(0.02)
+        assert len(pids) == 2
+        root, descendant = map(int, pids)
+        assert os.getsid(descendant) == descendant != os.getsid(root)
+        stop = _status(client, project_id, "stopped", "native-live-stop", 0)
+        assert stop.status_code == 200, stop.text
+        assert Path(f"/proc/{root}").exists() and Path(f"/proc/{descendant}").exists()
+        loop._cancel_inactive_tasks([ProjectSummary.model_validate(item) for item in client.get("/projects").json()])
+        assert cancellation.reason == "stopped"
+        communicating = True
+        evidence = process.communicate(timeout=5)
+    finally:
+        if not communicating:
+            process.kill()
+            process.communicate(timeout=5)
+    assert evidence.cancelled and evidence.cancel_reason == "stopped"
+    assert evidence.cleanup_supervisor_id == "linux-subreaper-v1" and evidence.reaped
+    helper = store.load_complete(attempt.attempt_id, attempt.owner_digest,
+                                 evidence_sha256=evidence.cleanup_evidence_sha256)
+    assert helper is not None and helper.root_reaped and helper.adopted_reaped >= 1
+    assert evidence.processes_remaining == helper.processes_remaining == 0
+    assert not Path(f"/proc/{root}").exists() and not Path(f"/proc/{descendant}").exists()
+
+    base = f"/projects/{project_id}"
+    terminal = client.post(_path(project_id, claim), headers=_identity(claim, "native-live-terminal"),
+                           json=_terminal(1, payload={"outcome": "cancelled", "reason": "stopped"}))
+    assert terminal.status_code == 200, terminal.text
+    reconcile_headers = _identity(claim, "native-live-retry") | {"X-Rabbit-Expected-Project-Epoch": "1"}
+    retry = {"disposition": "retry_safe", "note": "Reviewed interrupted execution"}
+    assert client.post(f"{base}/steps/{step_id}/reconcile", headers=reconcile_headers, json=retry).status_code == 409
+    assert _status(client, project_id, "active", "native-live-blocked", 1).status_code == 409
+    before = client.get(f"{base}/lifecycle").json()
+    assert before["resume_blockers"] == ["cleanup_unconfirmed", "reconciliation_required"]
+    cleanup = client.post(
+        _path(project_id, claim), headers=_identity(claim, "native-live-cleanup"),
+        json=_cleanup(2, payload={"supervisor_id": evidence.cleanup_supervisor_id,
+                                 "processes_remaining": evidence.processes_remaining,
+                                 "reaped": evidence.reaped, "pipes_drained": evidence.pipes_drained}),
+    )
+    assert cleanup.status_code == 200, cleanup.text
+    assert client.get(f"{base}/lifecycle").json()["resume_blockers"] == ["reconciliation_required"]
+    assert _status(client, project_id, "active", "native-live-retry-still-required", 1).status_code == 409
+    approved = client.post(f"{base}/steps/{step_id}/reconcile", headers=reconcile_headers, json=retry)
+    assert approved.status_code == 200, approved.text
+    resumed = _status(client, project_id, "active", "native-live-resume", 1)
+    assert resumed.status_code == 200, resumed.text
+
+
+@pytest.mark.parametrize(
+    ("column", "corruption"),
+    [
+        ("response_body_json", "oversize-valid-json"),
+        ("response_body_json", "duplicate-member"),
+        ("response_body_json", "blob"),
+        ("response_meta_json", "oversize-valid-json"),
+        ("response_meta_json", "duplicate-member"),
+        ("response_meta_json", "blob"),
+    ],
+)
+def test_runtime_receipt_replay_rejects_oversize_or_malformed_body_and_metadata(
+    client: TestClient, column: str, corruption: str,
+) -> None:
+    project_id, claim, path, headers = _terminal_receipt(
+        client, f"bad-receipt-{column}-{corruption}"
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        original = conn.execute(
+            f"SELECT {column} FROM receipts WHERE submission_key=?",
+            (headers["Idempotency-Key"],),
+        ).fetchone()[0]
+        if corruption == "oversize-valid-json":
+            # JSON whitespace preserves the exact valid receipt value, making
+            # the 64 KiB storage limit the only reason replay must reject it.
+            stored: object = original + " " * (64 * 1024 + 1 - len(original.encode()))
+            assert len(stored.encode()) == 64 * 1024 + 1
+        elif corruption == "duplicate-member":
+            member = "runtime_seq" if column == "response_body_json" else "event_seq"
+            stored = "{" + f'"{member}":1,"{member}":1' + "}"
+        else:
+            stored = original.encode()
+        conn.execute(
+            f"UPDATE receipts SET {column}=? WHERE submission_key=?",
+            (stored, headers["Idempotency-Key"]),
+        )
+    before = _runtime_storage_state(project_id, execution_id)
+
+    response = client.post(path, headers=headers, json=_terminal(1))
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Runtime lifecycle event conflict"}
+    assert _runtime_storage_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize(
+    ("column", "stored"),
+    [
+        ("method", "PUT"),
+        ("path", "/wrong"),
+        ("status_code", 201),
+        ("execution_id", None),
+        ("response_body_json", '{"execution_id":"00000000-0000-4000-8000-000000000099",'
+         '"runtime_seq":1,"type":"runtime_terminal","event_seq":1,'
+         '"cleanup_confirmed":false}'),
+        ("response_meta_json", '{"execution_id":"00000000-0000-4000-8000-000000000099",'
+         '"project_epoch":0,"generation":1,"knowledge_revision":0,'
+         '"planning_revision":0,"event_seq":1}'),
+    ],
+)
+def test_runtime_receipt_replay_requires_exact_method_path_status_and_response_identity(
+    client: TestClient, column: str, stored: object,
+) -> None:
+    project_id, claim, path, headers = _terminal_receipt(client, f"identity-receipt-{column}")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            f"UPDATE receipts SET {column}=? WHERE submission_key=?",
+            (stored, headers["Idempotency-Key"]),
+        )
+    before = _runtime_storage_state(project_id, execution_id)
+
+    response = client.post(path, headers=headers, json=_terminal(1))
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Runtime lifecycle event conflict"
+    assert _runtime_storage_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("corruption", ["missing", "altered"])
+def test_terminal_receipt_replay_requires_extant_exact_historical_event(
+    client: TestClient, corruption: str,
+) -> None:
+    project_id, claim, path, headers = _terminal_receipt(
+        client, f"terminal-event-{corruption}"
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        if corruption == "missing":
+            conn.execute(
+                "DELETE FROM events WHERE execution_id=? AND type='runtime_terminal'",
+                (execution_id,),
+            )
+        else:
+            row = conn.execute(
+                "SELECT event_seq, payload_json FROM events WHERE execution_id=? "
+                "AND type='runtime_terminal'",
+                (execution_id,),
+            ).fetchone()
+            envelope = json.loads(row["payload_json"])
+            envelope["payload"]["reason"] = "altered terminal evidence"
+            conn.execute(
+                "UPDATE events SET payload_json=? WHERE project_id=? AND event_seq=?",
+                (
+                    json.dumps(envelope, separators=(",", ":")),
+                    project_id,
+                    row["event_seq"],
+                ),
+            )
+    before = _runtime_storage_state(project_id, execution_id)
+
+    replay = client.post(path, headers=headers, json=_terminal(1))
+
+    assert replay.status_code == 409
+    assert replay.json() == {"detail": "Runtime lifecycle event conflict"}
+    assert _runtime_storage_state(project_id, execution_id) == before
+
+
+def test_terminal_receipt_replay_rejects_fabricated_response_event_seq(
+    client: TestClient,
+) -> None:
+    project_id, claim, path, headers = _terminal_receipt(client, "wrong-receipt-event-seq")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT response_body_json, response_meta_json FROM receipts "
+            "WHERE submission_key=?",
+            (headers["Idempotency-Key"],),
+        ).fetchone()
+        response_body = json.loads(row["response_body_json"])
+        response_meta = json.loads(row["response_meta_json"])
+        fabricated_event_seq = response_body["event_seq"] + 1000
+        response_body["event_seq"] = fabricated_event_seq
+        response_meta["event_seq"] = fabricated_event_seq
+        conn.execute(
+            "UPDATE receipts SET response_body_json=?, response_meta_json=? "
+            "WHERE submission_key=?",
+            (
+                json.dumps(response_body, separators=(",", ":")),
+                json.dumps(response_meta, separators=(",", ":")),
+                headers["Idempotency-Key"],
+            ),
+        )
+    before = _runtime_storage_state(project_id, execution_id)
+
+    replay = client.post(path, headers=headers, json=_terminal(1))
+
+    assert replay.status_code == 409
+    assert replay.json() == {"detail": "Runtime lifecycle event conflict"}
+    assert _runtime_storage_state(project_id, execution_id) == before
+
+
+def test_runtime_receipt_replay_preserves_historical_revisions(client: TestClient) -> None:
+    project_id = _project(client, "historical-receipt-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "historical-receipt-claim")
+    path = _path(project_id, claim)
+    headers = _identity(claim, "historical-receipt-event")
+    body = _terminal(1)
+    original = client.post(path, headers=headers, json=body)
+    assert original.status_code == 200, original.text
+    historical_headers = {
+        name: original.headers[name]
+        for name in (
+            "X-Rabbit-Execution-Id",
+            "X-Rabbit-Project-Epoch",
+            "X-Rabbit-Generation",
+            "X-Rabbit-Knowledge-Revision",
+            "X-Rabbit-Planning-Revision",
+            "X-Rabbit-Event-Seq",
+        )
+    }
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET knowledge_revision=knowledge_revision+3, "
+            "planning_revision=planning_revision+4, event_seq=event_seq+5 WHERE id=?",
+            (project_id,),
+        )
+        live = tuple(conn.execute(
+            "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id=?",
+            (project_id,),
+        ).fetchone())
+
+    replay = client.post(path, headers=headers, json=body)
+
+    assert replay.status_code == original.status_code == 200
+    assert replay.content == original.content
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert original.headers["X-Rabbit-Receipt-Replayed"] == "false"
+    assert {name: replay.headers[name] for name in historical_headers} == historical_headers
+    assert live == (
+        int(historical_headers["X-Rabbit-Knowledge-Revision"]) + 3,
+        int(historical_headers["X-Rabbit-Planning-Revision"]) + 4,
+        int(historical_headers["X-Rabbit-Event-Seq"]) + 5,
+    )
+
+
+def test_blob_receipt_key_alias_conflicts_before_active_defer(client: TestClient) -> None:
+    project_id = _project(client, "blob-receipt-alias-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "blob-receipt-alias-claim")
+    path = _path(project_id, claim)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    assert client.post(
+        path, headers=_identity(claim, "blob-receipt-terminal"), json=_terminal(1)
+    ).status_code == 200
+    key = "blob-receipt-cleanup"
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO receipts (scope_key, project_id, actor_id, submission_key, "
+            "request_hash, method, path, execution_id, status_code, response_body_json, "
+            "response_meta_json, created_at) VALUES (?, ?, ?, ?, ?, 'POST', ?, ?, 200, '{}', '{}', ?)",
+            (
+                f"project:{project_id}", project_id, "service:dispatcher", key.encode(),
+                "0" * 64, path, execution_id, utcnow(),
+            ),
+        )
+    before = _runtime_storage_state(project_id, execution_id)
+
+    response = client.post(
+        path,
+        headers=_identity(claim, key),
+        json=_cleanup(2, payload={"supervisor_id": "linux-subreaper-v1"}),
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Runtime lifecycle event conflict"
+    assert _runtime_storage_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize(
+    "corruption", ["blob-type", "blob-payload", "oversize-payload", "malformed-payload"]
+)
+def test_blob_or_oversize_predecessor_conflicts(
+    client: TestClient, corruption: str,
+) -> None:
+    project_id = _project(client, f"predecessor-{corruption}-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, f"predecessor-{corruption}-claim")
+    _conclude(client, project_id, step_id, claim, f"predecessor-{corruption}-conclude")
+    path = _path(project_id, claim)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    assert client.post(
+        path, headers=_identity(claim, f"predecessor-{corruption}-terminal"), json=_terminal(1)
+    ).status_code == 200
+    with db.get_conn() as conn:
+        terminal_rows = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id=? "
+            "AND execution_id=? AND typeof(type)='text' AND type='runtime_terminal'",
+            (project_id, execution_id),
+        ).fetchall()
+        assert len(terminal_rows) == 1
+        terminal_row = terminal_rows[0]
+        terminal_event_seq = terminal_row["event_seq"]
+        original_payload_json = terminal_row["payload_json"]
+        if corruption == "blob-type":
+            next_project_event_seq = conn.execute(
+                "SELECT MAX(event_seq) + 1 FROM events WHERE project_id=?",
+                (project_id,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+                "created_at, payload_json) VALUES (?, ?, CAST('runtime_terminal' AS BLOB), "
+                "?, 'service:dispatcher', ?, ?)",
+                (
+                    project_id,
+                    next_project_event_seq,
+                    execution_id,
+                    utcnow(),
+                    json.dumps(
+                        {"runtime_seq": 2, "payload": _terminal(2)["payload"]},
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+            assert conn.execute(
+                "SELECT COUNT(*) FROM events WHERE execution_id=? "
+                "AND typeof(type)='text' AND type='runtime_terminal'",
+                (execution_id,),
+            ).fetchone()[0] == 1
+        elif corruption == "blob-payload":
+            updated = conn.execute(
+                "UPDATE events SET payload_json=CAST(payload_json AS BLOB) "
+                "WHERE project_id=? AND event_seq=? AND execution_id=? "
+                "AND typeof(type)='text' AND type='runtime_terminal'",
+                (project_id, terminal_event_seq, execution_id),
+            )
+            assert updated.rowcount == 1
+        else:
+            if corruption == "oversize-payload":
+                original_envelope = json.loads(original_payload_json)
+                assert original_envelope == {
+                    "runtime_seq": 1,
+                    "payload": _terminal(1)["payload"],
+                }
+                TypeAdapter(RuntimeLifecycleEventRequest).validate_python(
+                    {"type": "runtime_terminal", **original_envelope}
+                )
+                byte_limit = 64 * 1024
+                padding_bytes = byte_limit + 1 - len(
+                    original_payload_json.encode("utf-8")
+                )
+                assert padding_bytes > 0
+                stored_payload: str = original_payload_json + " " * padding_bytes
+                assert len(stored_payload.encode("utf-8")) == byte_limit + 1
+                assert json.loads(stored_payload) == original_envelope
+                TypeAdapter(RuntimeLifecycleEventRequest).validate_python(
+                    {"type": "runtime_terminal", **json.loads(stored_payload)}
+                )
+            else:
+                stored_payload = "{"
+            updated = conn.execute(
+                "UPDATE events SET payload_json=? WHERE project_id=? AND event_seq=? "
+                "AND execution_id=? AND typeof(type)='text' AND type='runtime_terminal'",
+                (stored_payload, project_id, terminal_event_seq, execution_id),
+            )
+            assert updated.rowcount == 1
+    before = _runtime_storage_state(project_id, execution_id)
+
+    response = client.post(
+        path,
+        headers=_identity(claim, f"predecessor-{corruption}-cleanup"),
+        json=_cleanup(2, payload={"supervisor_id": "linux-subreaper-v1"}),
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Runtime lifecycle event conflict"
+    assert _runtime_storage_state(project_id, execution_id) == before
+
+
+def test_out_of_order_contiguous_runtime_history_conflicts_without_sorting(
+    client: TestClient,
+) -> None:
+    project_id, claim, path, _headers = _terminal_receipt(client, "out-of-order-history")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    adapter = TypeAdapter(RuntimeLifecycleEventRequest)
+    with db.get_conn() as conn:
+        terminal_rows = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id=? "
+            "AND execution_id=? AND typeof(type)='text' AND type='runtime_terminal'",
+            (project_id, execution_id),
+        ).fetchall()
+        assert len(terminal_rows) == 1
+        terminal_row = terminal_rows[0]
+        terminal_envelope = json.loads(terminal_row["payload_json"])
+        terminal_envelope["runtime_seq"] = 2
+        adapter.validate_python({"type": "runtime_terminal", **terminal_envelope})
+        stored_terminal = json.dumps(terminal_envelope, separators=(",", ":"))
+        updated = conn.execute(
+            "UPDATE events SET payload_json=? WHERE project_id=? AND event_seq=? "
+            "AND execution_id=? AND typeof(type)='text' AND type='runtime_terminal'",
+            (
+                stored_terminal,
+                project_id,
+                terminal_row["event_seq"],
+                execution_id,
+            ),
+        )
+        assert updated.rowcount == 1
+        project_event_seq = conn.execute(
+            "SELECT event_seq FROM projects WHERE id=?", (project_id,)
+        ).fetchone()[0]
+        next_project_event_seq = project_event_seq + 1
+        cleanup_envelope = {
+            "runtime_seq": 1,
+            "payload": _cleanup(1)["payload"],
+        }
+        adapter.validate_python({"type": "cleanup_confirmed", **cleanup_envelope})
+        conn.execute(
+            "INSERT INTO events (project_id, event_seq, type, execution_id, actor_id, "
+            "created_at, payload_json) VALUES (?, ?, 'cleanup_confirmed', ?, ?, ?, ?)",
+            (
+                project_id,
+                next_project_event_seq,
+                execution_id,
+                "service:dispatcher",
+                utcnow(),
+                json.dumps(cleanup_envelope, separators=(",", ":")),
+            ),
+        )
+        advanced = conn.execute(
+            "UPDATE projects SET event_seq=? WHERE id=? AND event_seq=?",
+            (next_project_event_seq, project_id, project_event_seq),
+        )
+        assert advanced.rowcount == 1
+        stored_history = conn.execute(
+            "SELECT type, payload_json FROM events WHERE project_id=? AND execution_id=? "
+            "AND typeof(type)='text' AND type IN ('runtime_terminal', 'cleanup_confirmed') "
+            "ORDER BY event_seq",
+            (project_id, execution_id),
+        ).fetchall()
+        assert [
+            json.loads(row["payload_json"])["runtime_seq"] for row in stored_history
+        ] == [2, 1]
+        for row in stored_history:
+            adapter.validate_python(
+                {"type": row["type"], **json.loads(row["payload_json"])}
+            )
+    before = _runtime_storage_state(project_id, execution_id)
+
+    response = client.post(
+        path,
+        headers=_identity(claim, "out-of-order-third"),
+        json=_terminal(3),
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Runtime lifecycle event conflict"
+    assert _runtime_storage_state(project_id, execution_id) == before
+
+
+def test_cleanup_receipt_replay_requires_exact_stored_cleanup_event(
+    client: TestClient,
+) -> None:
+    project_id, claim, path, headers, body = _cleanup_receipt(client, "exact-cleanup-event")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE execution_id=? "
+            "AND type='cleanup_confirmed'",
+            (execution_id,),
+        ).fetchone()
+        envelope = json.loads(row["payload_json"])
+        envelope["payload"]["note"] = "different stored cleanup evidence"
+        conn.execute(
+            "UPDATE events SET payload_json=? WHERE project_id=? AND event_seq=?",
+            (json.dumps(envelope, separators=(",", ":")), project_id, row["event_seq"]),
+        )
+    before = _runtime_storage_state(project_id, execution_id)
+
+    replay = client.post(path, headers=headers, json=body)
+
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Runtime lifecycle event conflict"
+    assert _runtime_storage_state(project_id, execution_id) == before
+
+
+@pytest.mark.parametrize("field", ["note", "supervisor_id"])
+def test_cleanup_receipt_replay_rejects_whitespace_altered_stored_text(
+    client: TestClient, field: str,
+) -> None:
+    project_id, claim, path, headers, body = _cleanup_receipt(
+        client, f"whitespace-cleanup-{field}"
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE execution_id=? "
+            "AND type='cleanup_confirmed'",
+            (execution_id,),
+        ).fetchone()
+        envelope = json.loads(row["payload_json"])
+        envelope["payload"][field] = f" {envelope['payload'][field]} "
+        conn.execute(
+            "UPDATE events SET payload_json=? WHERE project_id=? AND event_seq=?",
+            (
+                json.dumps(envelope, separators=(",", ":")),
+                project_id,
+                row["event_seq"],
+            ),
+        )
+    before = _runtime_storage_state(project_id, execution_id)
+
+    replay = client.post(path, headers=headers, json=body)
+
+    assert replay.status_code == 409
+    assert replay.json() == {"detail": "Runtime lifecycle event conflict"}
+    assert _runtime_storage_state(project_id, execution_id) == before
+
+
+def test_already_confirmed_active_cleanup_is_generic_conflict(client: TestClient) -> None:
+    project_id, claim, path, _headers, _body = _cleanup_receipt(client, "active-confirmed")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET status='running' WHERE execution_id=?",
+            (execution_id,),
+        )
+    before = _runtime_storage_state(project_id, execution_id)
+
+    response = client.post(
+        path,
+        headers=_identity(claim, "active-confirmed-new-key"),
+        json=_cleanup(3),
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Runtime lifecycle event conflict"}
+    assert _runtime_storage_state(project_id, execution_id) == before

@@ -166,6 +166,77 @@ def _vulnerability_text(vuln: Vulnerability) -> str:
     return "\n".join(part for part in parts if part)
 
 
+def _load_finding_identity_materials(
+    vulnerabilities: list[Vulnerability],
+    *,
+    conn=None,
+) -> dict[tuple[str, str], dict[str, object]]:
+    """Load identity text separately from localized display projection fields."""
+    finding_ids_by_project: dict[str, set[str]] = {}
+    for vulnerability in vulnerabilities:
+        if vulnerability.finding_id:
+            finding_ids_by_project.setdefault(vulnerability.project_id, set()).add(
+                vulnerability.finding_id
+            )
+    if not finding_ids_by_project:
+        return {}
+
+    if conn is None:
+        with get_conn() as loaded_conn:
+            return _load_finding_identity_materials(
+                vulnerabilities, conn=loaded_conn
+            )
+
+    materials: dict[tuple[str, str], dict[str, object]] = {}
+    for project_id, finding_ids in finding_ids_by_project.items():
+        ordered_ids = sorted(finding_ids)
+        for offset in range(0, len(ordered_ids), 500):
+            batch = ordered_ids[offset : offset + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                "SELECT project_id, finding_id, title, description, evidence_json, "
+                "severity, discovered_at, legacy_order, is_pre_v9, cohort_id "
+                "FROM vulnerability_identity_material "
+                f"WHERE project_id = ? AND finding_id IN ({placeholders})",
+                (project_id, *batch),
+            ).fetchall()
+            for row in rows:
+                evidence = _decode_json_list(row["evidence_json"])
+                title = str(row["title"])
+                text = "\n".join(
+                    str(value)
+                    for value in (title, row["description"], *evidence)
+                    if value
+                )
+                materials[(str(row["project_id"]), str(row["finding_id"]))] = {
+                    "title": title,
+                    "description": str(row["description"]),
+                    "evidence": evidence,
+                    "text": text,
+                    "severity": str(row["severity"]),
+                    "discovered_at": str(row["discovered_at"]),
+                    "legacy_order": int(row["legacy_order"]),
+                    "is_pre_v9": bool(row["is_pre_v9"]),
+                    "cohort_id": (
+                        str(row["cohort_id"])
+                        if row["cohort_id"] is not None
+                        else None
+                    ),
+                }
+    return materials
+
+
+def _identity_title_and_text(
+    vulnerability: Vulnerability,
+    materials: dict[tuple[str, str], dict[str, object]],
+) -> tuple[str, str]:
+    if vulnerability.finding_id:
+        material = materials.get((vulnerability.project_id, vulnerability.finding_id))
+        if material is not None:
+            return str(material["title"]), str(material["text"])
+    return vulnerability.title, _vulnerability_text(vulnerability)
+
+
 def _vulnerability_class(text: str) -> str | None:
     lower = text.lower()
     if "sql 注入" in text or "sql injection" in lower or "sqli" in lower:
@@ -217,25 +288,34 @@ def _identity_base_key(text: str, title: str) -> str:
     return f"class:{vuln_class}" if vuln_class else f"title:{_normalized_title(title)}"
 
 
-def _group_identity_keys(members: list[int], identities: list[dict]) -> set[str]:
-    """Every (class, anchor) key under which a merged group is known.
+def _group_review_identity_keys(
+    members: list[int], identities: list[dict]
+) -> tuple[set[str], set[str], set[str]]:
+    """Return concrete review keys and compatible legacy wildcard fallbacks.
 
-    Review decisions are stored and looked up under exactly these keys, so a
-    decision made on one finding set is inherited by later findings that join
-    the same identity group, while a different vulnerability class on the same
-    service (SQLi and XSS on one port) never inherits it.
+    Anchored services must not share mutable review state merely because both
+    are RCE (or another broad class). Old wildcard rows remain a fallback until
+    that concrete service receives its own decision.
     """
-    keys: set[str] = set()
+    cohorts: set[str] = set()
+    concrete: set[str] = set()
+    fallback: set[str] = set()
     for index in members:
         ident = identities[index]
+        if ident["cohort_id"] is not None:
+            cohorts.add(f"cohort:{ident['cohort_id']}")
         base = ident["base"]
-        keys.add(f"{base}|*")
-        keys.update(f"{base}|{anchor}" for anchor in ident["anchors"])
-    return keys
+        anchors = ident["anchors"]
+        if anchors:
+            concrete.update(f"{base}|{anchor}" for anchor in anchors)
+        else:
+            fallback.add(f"{base}|*")
+        if anchors:
+            fallback.add(f"{base}|*")
+    return cohorts, concrete, fallback
 
 
-def _confirmation_score(vuln: Vulnerability) -> tuple[int, int]:
-    text = f"{vuln.title}\n{vuln.description}\n" + "\n".join(vuln.evidence)
+def _confirmation_score(text: str, fact_id: str | None) -> tuple[int, int]:
     score = 0
     for pattern, weight in (
         (r"已成功验证|目标已达成|成功执行|任意命令执行", 40),
@@ -245,7 +325,7 @@ def _confirmation_score(vuln: Vulnerability) -> tuple[int, int]:
     ):
         if re.search(pattern, text, re.IGNORECASE):
             score += weight
-    return (score, _fact_rank(vuln.fact_id))
+    return (score, _fact_rank(fact_id))
 
 
 def _merge_process(vulns: list[Vulnerability]) -> list[dict[str, str]]:
@@ -439,7 +519,7 @@ def _target_host(project_id: str, text: str, endpoint: str, context: str) -> str
                 if port_match:
                     host += ":" + port_match.group(1)
             return host
-    return "<项目事实未记录目标主机>"
+    return "<프로젝트 사실에 대상 호스트가 기록되지 않음>"
 
 
 def _request_method(context: str, endpoint: str) -> str:
@@ -496,8 +576,8 @@ def _response_body(context: str) -> str:
         re.IGNORECASE,
     )
     if behavior:
-        return f"<事实仅记录响应行为：{behavior.group(0).strip()}>"
-    return "<事实未记录原始响应体，需复测补充>"
+        return f"<사실에는 응답 동작만 기록됨: {behavior.group(0).strip()}>"
+    return "<사실에 원본 응답 본문이 기록되지 않아 재시험 보완 필요>"
 
 
 def _reconstructed_http_packets(vulns: list[Vulnerability]) -> list[dict[str, str]]:
@@ -561,7 +641,7 @@ def _reconstructed_http_packets(vulns: list[Vulnerability]) -> list[dict[str, st
             elif method != "GET":
                 body = encoded
         elif method != "GET":
-            body = "<根据事实补充请求参数或载荷>"
+            body = "<사실을 바탕으로 요청 매개변수 또는 payload 보완>"
 
         host = _target_host(project_id, text, endpoint, context)
         request_lines = [
@@ -585,7 +665,7 @@ def _reconstructed_http_packets(vulns: list[Vulnerability]) -> list[dict[str, st
             context,
             re.IGNORECASE,
         )
-        status = status_match.group(1) if status_match else "<事实未记录状态码>"
+        status = status_match.group(1) if status_match else "<사실에 상태 코드가 기록되지 않음>"
         response_body = _response_body(context)
         content_type = (
             "application/json"
@@ -594,7 +674,7 @@ def _reconstructed_http_packets(vulns: list[Vulnerability]) -> list[dict[str, st
         )
         packets.append(
             {
-                "title": f"{endpoint.split('?', 1)[0]} 漏洞证明（依据事实重构）",
+                "title": f"{endpoint.split('?', 1)[0]} 취약점 입증(사실 기반 재구성)",
                 "request": "\n".join(request_lines),
                 "response": (
                     f"HTTP/1.1 {status}\n"
@@ -602,8 +682,8 @@ def _reconstructed_http_packets(vulns: list[Vulnerability]) -> list[dict[str, st
                     f"{response_body}"
                 ),
                 "note": (
-                    f"该数据包仅依据当前项目 {project_id} 的确认事实 {fact_ids} 重构，"
-                    "不是原始抓包。事实未记录的字段使用占位符，复测时应以真实请求和响应替换。"
+                    f"이 데이터 패킷은 현재 프로젝트 {project_id}의 확인된 사실 {fact_ids}만을 바탕으로 재구성되었으며 "
+                    "원본 캡처가 아닙니다. 사실에 기록되지 않은 필드는 자리표시자를 사용했으므로 재시험 시 실제 요청과 응답으로 대체해야 합니다."
                 ),
             }
         )
@@ -617,10 +697,10 @@ def _proof_packets(vulns: list[Vulnerability]) -> list[dict[str, str]]:
     for vuln in vulns:
         for packet in vuln.proof_packets or []:
             normalized = {
-                "title": str(packet.get("title") or "漏洞证明").strip(),
-                "request": str(packet.get("request") or "").strip(),
-                "response": str(packet.get("response") or "").strip(),
-                "note": str(packet.get("note") or "").strip(),
+                "title": str(packet.get("title") or "취약점 입증"),
+                "request": str(packet.get("request") or ""),
+                "response": str(packet.get("response") or ""),
+                "note": str(packet.get("note") or ""),
             }
             key = (normalized["title"], normalized["request"], normalized["response"])
             if key in seen or not (normalized["request"] or normalized["response"]):
@@ -646,8 +726,17 @@ def _evidence_score(text: str) -> int:
     return score
 
 
-def _select_evidence(items: list[str], winner: Vulnerability) -> list[str]:
-    candidates = _unique([winner.description, *items])
+def _select_evidence_values(
+    items: list[str],
+    winner_description: str,
+    *,
+    legacy_normalization: bool = False,
+) -> list[str]:
+    # Current evidence is source-owned data and retains exact bytes. V8 used
+    # `_unique`, including its trim/drop behavior, so migration-only resolver
+    # ranking can request that historical projection precisely.
+    values = [winner_description, *items]
+    candidates = _unique(values) if legacy_normalization else list(dict.fromkeys(values))
     ranked = sorted(
         enumerate(candidates),
         key=lambda pair: (-_evidence_score(pair[1]), pair[0]),
@@ -659,7 +748,11 @@ def _select_evidence(items: list[str], winner: Vulnerability) -> list[str]:
         selected.append(item)
         if len(selected) >= 6:
             break
-    return selected or [winner.description]
+    return selected or [winner_description]
+
+
+def _select_evidence(items: list[str], winner: Vulnerability) -> list[str]:
+    return _select_evidence_values(items, winner.description)
 
 
 def _load_review_status(project_ids: set[str]) -> dict[tuple[str, str], tuple[str, str]]:
@@ -687,11 +780,23 @@ def _record_review_status(members: list[Vulnerability], status: VulnerabilitySta
     ``_apply_merged_vulnerability_status`` still applies.
     """
     keys: set[str] = set()
-    for member in members:
-        text = _vulnerability_text(member)
-        base = _identity_base_key(text, member.title)
-        keys.add(f"{base}|*")
-        keys.update(f"{base}|{anchor}" for anchor in _vulnerability_anchors(text))
+    identity_materials = _load_finding_identity_materials(members)
+    cohort_keys = {
+        f"cohort:{material['cohort_id']}"
+        for material in identity_materials.values()
+        if material["cohort_id"] is not None
+    }
+    if cohort_keys:
+        keys.update(cohort_keys)
+    else:
+        for member in members:
+            identity_title, text = _identity_title_and_text(member, identity_materials)
+            base = _identity_base_key(text, identity_title)
+            anchors = _vulnerability_anchors(text)
+            if anchors:
+                keys.update(f"{base}|{anchor}" for anchor in anchors)
+            else:
+                keys.add(f"{base}|*")
     now = datetime.now(timezone.utc).isoformat()
     try:
         with get_conn() as conn:
@@ -707,7 +812,216 @@ def _record_review_status(members: list[Vulnerability], status: VulnerabilitySta
         pass
 
 
-def _merge_vulnerabilities(vulnerabilities: list[Vulnerability]) -> list[Vulnerability]:
+def _identity_matches(left: dict, right: dict) -> bool:
+    shared = left["anchors"] & right["anchors"]
+    if any(anchor.startswith("cve:") for anchor in shared):
+        return True
+    if left["class"] is not None and left["class"] == right["class"] and shared:
+        return True
+    return (
+        not left["anchors"]
+        and not right["anchors"]
+        and left["title"] == right["title"]
+    )
+
+
+def _identity_components(indexes: list[int], identities: list[dict]) -> list[list[int]]:
+    parent = {index: index for index in indexes}
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for position, left_index in enumerate(indexes):
+        for right_index in indexes[position + 1:]:
+            if not _identity_matches(
+                identities[left_index], identities[right_index]
+            ):
+                continue
+            left_root, right_root = find(left_index), find(right_index)
+            if left_root != right_root:
+                parent[right_root] = left_root
+
+    components: dict[int, list[int]] = {}
+    for index in indexes:
+        components.setdefault(find(index), []).append(index)
+    return list(components.values())
+
+
+def _new_cohort_id(
+    project_id: str,
+    indexes: list[int],
+    vulnerabilities: list[Vulnerability],
+) -> str:
+    sources = sorted(
+        vulnerabilities[index].finding_id or vulnerabilities[index].id
+        for index in indexes
+    )
+    cohort_material = "\0".join([project_id, *sources])
+    digest = hashlib.sha256(cohort_material.encode("utf-8")).hexdigest()
+    return f"cohort:{digest}"
+
+
+def _build_identity_descriptors(
+    vulnerabilities: list[Vulnerability],
+    identity_materials: dict[tuple[str, str], dict[str, object]],
+) -> list[dict]:
+    identities: list[dict] = []
+    for input_order, vulnerability in enumerate(vulnerabilities):
+        identity_title, text = _identity_title_and_text(
+            vulnerability, identity_materials
+        )
+        material = (
+            identity_materials.get(
+                (vulnerability.project_id, vulnerability.finding_id)
+            )
+            if vulnerability.finding_id
+            else None
+        )
+        identities.append(
+            {
+                "class": _vulnerability_class(text),
+                "anchors": _vulnerability_anchors(text),
+                "title": _normalized_title(identity_title),
+                "base": _identity_base_key(text, identity_title),
+                "score": _confirmation_score(text, vulnerability.fact_id),
+                "legacy_severity": (
+                    str(material["severity"])
+                    if material is not None
+                    else vulnerability.severity
+                ),
+                "legacy_discovered_at": (
+                    str(material["discovered_at"])
+                    if material is not None
+                    else str(vulnerability.discovered_at or "")
+                ),
+                "legacy_order": (
+                    int(material["legacy_order"])
+                    if material is not None
+                    else input_order
+                ),
+                "is_pre_v9": (
+                    bool(material["is_pre_v9"])
+                    if material is not None
+                    else False
+                ),
+                "cohort_id": (
+                    material["cohort_id"] if material is not None else None
+                ),
+            }
+        )
+    return identities
+
+
+def _load_scope_vulnerabilities(conn, project_scope: set[str] | None) -> list[Vulnerability]:
+    if project_scope is None:
+        rows = conn.execute(_vulnerability_select(""), []).fetchall()
+    elif not project_scope:
+        return []
+    else:
+        project_ids = sorted(project_scope)
+        placeholders = ",".join("?" for _ in project_ids)
+        rows = conn.execute(
+            _vulnerability_select(f"WHERE v.project_id IN ({placeholders})"),
+            project_ids,
+        ).fetchall()
+    return [_row_to_vulnerability(row) for row in rows]
+
+
+def _freeze_identity_cohorts(
+    project_scope: set[str] | None,
+) -> tuple[
+    list[Vulnerability],
+    dict[tuple[str, str], dict[str, object]],
+]:
+    """Freeze cohorts from one complete locked projection and return that snapshot."""
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        vulnerabilities = _load_scope_vulnerabilities(conn, project_scope)
+        identity_materials = _load_finding_identity_materials(
+            vulnerabilities, conn=conn
+        )
+        identities = _build_identity_descriptors(
+            vulnerabilities, identity_materials
+        )
+        projects: dict[str, list[int]] = {}
+        for index, vulnerability in enumerate(vulnerabilities):
+            if vulnerability.finding_id is not None:
+                projects.setdefault(vulnerability.project_id, []).append(index)
+
+        assignments: dict[int, str] = {}
+        for project_id, project_indexes in projects.items():
+            # Reconstruct V8 groups first, so post-upgrade Findings cannot
+            # bridge owners that existed before migration.
+            unassigned_pre_v9 = [
+                index
+                for index in project_indexes
+                if identities[index]["is_pre_v9"]
+                and identities[index]["cohort_id"] is None
+            ]
+            for component in _identity_components(unassigned_pre_v9, identities):
+                cohort_id = _new_cohort_id(project_id, component, vulnerabilities)
+                for index in component:
+                    identities[index]["cohort_id"] = cohort_id
+                    assignments[index] = cohort_id
+
+            # A fresh component can join exactly one frozen owner. If it would
+            # bridge multiple owners, preserve it as a separate report.
+            unassigned_fresh = [
+                index
+                for index in project_indexes
+                if not identities[index]["is_pre_v9"]
+                and identities[index]["cohort_id"] is None
+            ]
+            for component in _identity_components(unassigned_fresh, identities):
+                matched_cohorts = {
+                    str(identities[existing_index]["cohort_id"])
+                    for existing_index in project_indexes
+                    if identities[existing_index]["cohort_id"] is not None
+                    and existing_index not in component
+                    and any(
+                        _identity_matches(
+                            identities[member_index], identities[existing_index]
+                        )
+                        for member_index in component
+                    )
+                }
+                cohort_id = (
+                    next(iter(matched_cohorts))
+                    if len(matched_cohorts) == 1
+                    else _new_cohort_id(project_id, component, vulnerabilities)
+                )
+                for index in component:
+                    identities[index]["cohort_id"] = cohort_id
+                    assignments[index] = cohort_id
+
+        for index, cohort_id in assignments.items():
+            vulnerability = vulnerabilities[index]
+            cursor = conn.execute(
+                "UPDATE vulnerability_identity_material SET cohort_id = ? "
+                "WHERE project_id = ? AND finding_id = ? AND cohort_id IS NULL",
+                (cohort_id, vulnerability.project_id, vulnerability.finding_id),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("vulnerability identity cohort changed during assignment")
+            material = identity_materials.get(
+                (vulnerability.project_id, vulnerability.finding_id)
+            )
+            if material is None:
+                raise RuntimeError("vulnerability identity material is missing")
+            material["cohort_id"] = cohort_id
+        return vulnerabilities, identity_materials
+
+
+def _merge_vulnerabilities(
+    vulnerabilities: list[Vulnerability],
+    *,
+    project_scope: set[str] | None = None,
+    _cohorts_frozen: bool = False,
+    _identity_materials: dict[tuple[str, str], dict[str, object]] | None = None,
+) -> list[Vulnerability]:
     """Group projections into report items by shared concrete identity.
 
     Two projections merge only when they share a CONCRETE observable — a CVE
@@ -717,16 +1031,28 @@ def _merge_vulnerabilities(vulnerabilities: list[Vulnerability]) -> list[Vulnera
     ("both are RCE") never merges: that collapsed unrelated vulnerabilities
     on different services into one mixed report item.
     """
-    identities: list[dict] = []
-    for vuln in vulnerabilities:
-        text = _vulnerability_text(vuln)
-        identities.append(
-            {
-                "class": _vulnerability_class(text),
-                "anchors": _vulnerability_anchors(text),
-                "title": _normalized_title(vuln.title),
-                "base": _identity_base_key(text, vuln.title),
-            }
+    identity_materials = (
+        _identity_materials
+        if _identity_materials is not None
+        else _load_finding_identity_materials(vulnerabilities)
+    )
+    identities = _build_identity_descriptors(vulnerabilities, identity_materials)
+    has_unassigned_finding = any(
+        vulnerability.finding_id is not None
+        and identities[index]["cohort_id"] is None
+        for index, vulnerability in enumerate(vulnerabilities)
+    )
+    if has_unassigned_finding:
+        if _cohorts_frozen:
+            raise RuntimeError("vulnerability identity cohort assignment is incomplete")
+        locked_snapshot, locked_identity_materials = _freeze_identity_cohorts(
+            project_scope
+        )
+        return _merge_vulnerabilities(
+            locked_snapshot,
+            project_scope=project_scope,
+            _cohorts_frozen=True,
+            _identity_materials=locked_identity_materials,
         )
 
     parent = list(range(len(vulnerabilities)))
@@ -750,14 +1076,11 @@ def _merge_vulnerabilities(vulnerabilities: list[Vulnerability]) -> list[Vulnera
         for pos, i in enumerate(indexes):
             for j in indexes[pos + 1:]:
                 a, b = identities[i], identities[j]
-                shared = a["anchors"] & b["anchors"]
-                if any(anchor.startswith("cve:") for anchor in shared):
-                    union(i, j)
+                if a["cohort_id"] is not None and b["cohort_id"] is not None:
+                    if a["cohort_id"] == b["cohort_id"]:
+                        union(i, j)
                     continue
-                if a["class"] is not None and a["class"] == b["class"] and shared:
-                    union(i, j)
-                    continue
-                if not a["anchors"] and not b["anchors"] and a["title"] == b["title"]:
+                if _identity_matches(a, b):
                     union(i, j)
 
     clusters: dict[int, list[int]] = {}
@@ -766,10 +1089,34 @@ def _merge_vulnerabilities(vulnerabilities: list[Vulnerability]) -> list[Vulnera
 
     review_status = _load_review_status({vuln.project_id for vuln in vulnerabilities})
 
-    merged: list[Vulnerability] = []
+    merged_candidates: list[
+        tuple[
+            Vulnerability,
+            str,
+            str,
+            str,
+            tuple[int, int],
+            tuple[int, int, str, int, str],
+        ]
+    ] = []
     for members in clusters.values():
+        ordered_member_indexes = sorted(
+            members, key=lambda index: int(identities[index]["legacy_order"])
+        )
+        pre_v9_member_indexes = [
+            index for index in ordered_member_indexes if identities[index]["is_pre_v9"]
+        ]
+        resolver_member_indexes = pre_v9_member_indexes or ordered_member_indexes
         items = [vulnerabilities[index] for index in members]
-        winner = max(items, key=_confirmation_score)
+        winner_index = max(
+            ordered_member_indexes,
+            key=lambda index: identities[index]["score"],
+        )
+        resolver_winner_index = max(
+            resolver_member_indexes,
+            key=lambda index: identities[index]["score"],
+        )
+        winner = vulnerabilities[winner_index]
         related_fact_ids = _unique([item.fact_id for item in items])
         related_source_ids = _unique(
             [source_id for item in items for source_id in item.source_fact_ids]
@@ -781,9 +1128,15 @@ def _merge_vulnerabilities(vulnerabilities: list[Vulnerability]) -> list[Vulnera
         process = _merge_process(items)
         proof_packets = _proof_packets(items)
 
+        # V8 groups retain their pre-upgrade signature. A fresh group's first
+        # immutable member owns its signature so later enrichment cannot move
+        # the already-issued public URL.
+        signature_member_indexes = (
+            pre_v9_member_indexes or [ordered_member_indexes[0]]
+        )
         group_anchors: set[str] = set()
         group_class: str | None = None
-        for index in members:
+        for index in signature_member_indexes:
             ident = identities[index]
             group_anchors.update(ident["anchors"])
             if group_class is None and ident["class"] is not None:
@@ -795,14 +1148,31 @@ def _merge_vulnerabilities(vulnerabilities: list[Vulnerability]) -> list[Vulnera
             non_cve = sorted(a for a in group_anchors if not a.startswith("cve:"))
             signature = f"{group_class}:{'+'.join(non_cve[:2])}"
         else:
-            signature = "title:" + _normalized_title(winner.title)
+            signature = "title:" + identities[resolver_winner_index]["title"]
 
         status = "confirmed" if any(item.status == "confirmed" for item in items) else "ignored"
+        (
+            cohort_review_keys,
+            concrete_review_keys,
+            fallback_review_keys,
+        ) = _group_review_identity_keys(members, identities)
         review_hits = [
             review_status[(winner.project_id, key)]
-            for key in _group_identity_keys(members, identities)
+            for key in cohort_review_keys
             if (winner.project_id, key) in review_status
         ]
+        if not review_hits:
+            review_hits = [
+                review_status[(winner.project_id, key)]
+                for key in concrete_review_keys
+                if (winner.project_id, key) in review_status
+            ]
+        if not review_hits:
+            review_hits = [
+                review_status[(winner.project_id, key)]
+                for key in fallback_review_keys
+                if (winner.project_id, key) in review_status
+            ]
         if review_hits:
             review_hits.sort(key=lambda pair: pair[1])
             status = review_hits[-1][0]
@@ -810,34 +1180,181 @@ def _merge_vulnerabilities(vulnerabilities: list[Vulnerability]) -> list[Vulnera
         description = winner.description
         if len(items) > 1:
             description = (
-                f"{description} 已合并同一项目内 {len(items)} 个相关探索事实"
-                f"（{', '.join(related_fact_ids)}），最终确认事实为 {winner.fact_id}。"
+                f"{description} 같은 프로젝트의 관련 탐색 사실 {len(items)}개"
+                f"({', '.join(related_fact_ids)})를 병합했으며 최종 확인된 사실은 {winner.fact_id}입니다."
             )
 
-        merged.append(
+        public_id = (
+            f"vuln_{winner.project_id}_"
+            f"{re.sub(r'[^a-zA-Z0-9]+', '_', signature).strip('_').lower()}"
+        )
+        stable_index = min(
+            ordered_member_indexes,
+            key=lambda index: (
+                int(identities[index]["legacy_order"]),
+                vulnerabilities[index].finding_id or vulnerabilities[index].id,
+            ),
+        )
+        stable_item = vulnerabilities[stable_index]
+        stable_source = stable_item.finding_id or stable_item.id
+        stable_discovered_at = str(stable_item.discovered_at or "")
+        resolver_winner = vulnerabilities[resolver_winner_index]
+        resolver_winner_identity = identities[resolver_winner_index]
+        winner_material = (
+            identity_materials.get(
+                (resolver_winner.project_id, resolver_winner.finding_id)
+            )
+            if resolver_winner.finding_id
+            else None
+        )
+        legacy_winner_title = (
+            str(winner_material["title"])
+            if winner_material is not None
+            else resolver_winner.title
+        )
+        legacy_winner_description = (
+            str(winner_material["description"])
+            if winner_material is not None
+            else resolver_winner.description
+        )
+        legacy_evidence_items: list[str] = []
+        for member_index in resolver_member_indexes:
+            member = vulnerabilities[member_index]
+            material = (
+                identity_materials.get((member.project_id, member.finding_id))
+                if member.finding_id
+                else None
+            )
+            if material is not None:
+                legacy_evidence_items.extend(
+                    str(value) for value in material["evidence"]
+                )
+            else:
+                legacy_evidence_items.extend(member.evidence)
+        legacy_selected_evidence = _select_evidence_values(
+            legacy_evidence_items,
+            legacy_winner_description,
+            legacy_normalization=True,
+        )
+        legacy_merged_description = legacy_winner_description
+        if len(resolver_member_indexes) > 1:
+            legacy_fact_ids = _unique(
+                [vulnerabilities[index].fact_id for index in resolver_member_indexes]
+            )
+            legacy_merged_description = (
+                f"{legacy_winner_description} 已合并同一项目内 "
+                f"{len(resolver_member_indexes)} 个相关探索事实"
+                f"（{', '.join(legacy_fact_ids)}），最终确认事实为 "
+                f"{resolver_winner.fact_id}。"
+            )
+        legacy_report_text = "\n".join(
+            [
+                legacy_winner_title,
+                legacy_merged_description,
+                *legacy_selected_evidence,
+            ]
+        )
+        legacy_report_score = _confirmation_score(
+            legacy_report_text, resolver_winner.fact_id
+        )[0]
+        if pre_v9_member_indexes:
+            legacy_resolution_key = (
+                _SEVERITY_RANK.get(
+                    str(resolver_winner_identity["legacy_severity"]), 99
+                ),
+                -legacy_report_score,
+                str(resolver_winner_identity["legacy_discovered_at"]),
+                int(identities[stable_index]["legacy_order"]),
+                stable_source,
+            )
+        else:
+            legacy_resolution_key = (
+                100,
+                0,
+                "",
+                int(identities[stable_index]["legacy_order"]),
+                stable_source,
+            )
+        merged_candidates.append((
             winner.model_copy(
                 update={
-                    "id": f"vuln_{winner.project_id}_{re.sub(r'[^a-zA-Z0-9]+', '_', signature).strip('_').lower()}",
+                    "id": public_id,
                     "status": status,
                     "description": description,
                     "source_fact_ids": related_source_ids,
                     "related_fact_ids": related_fact_ids,
+                    "member_projection_ids": [item.id for item in items],
                     "evidence": evidence,
                     "process": process,
                     "proof_packets": proof_packets,
                 }
-            )
-        )
+            ),
+            signature,
+            stable_source,
+            stable_discovered_at,
+            identities[winner_index]["score"],
+            legacy_resolution_key,
+        ))
 
-    return sorted(
-        merged,
-        key=lambda item: (
-            _SEVERITY_RANK.get(item.severity, 99),
-            -_confirmation_score(item)[0],
-            str(item.discovered_at or ""),
-            item.id,
+    public_id_counts: dict[str, int] = {}
+    public_id_keepers: dict[str, tuple[int, int, str, int, str]] = {}
+    for item, _signature, _stable_source, _stable_discovered_at, _score, resolution_key in merged_candidates:
+        public_id_counts[item.id] = public_id_counts.get(item.id, 0) + 1
+        if item.id not in public_id_keepers or resolution_key < public_id_keepers[item.id]:
+            public_id_keepers[item.id] = resolution_key
+
+    reserved_ids = {item.id for item, *_rest in merged_candidates}
+    assigned_ids: set[str] = set()
+    merged: list[tuple[Vulnerability, tuple[int, int]]] = []
+    ordered_candidates = sorted(
+        merged_candidates,
+        key=lambda candidate: (
+            candidate[0].id,
+            candidate[5],
+            candidate[1],
         ),
     )
+    for (
+        item,
+        signature,
+        stable_source,
+        _stable_discovered_at,
+        score,
+        resolution_key,
+    ) in ordered_candidates:
+        needs_suffix = (
+            public_id_counts[item.id] > 1
+            and resolution_key != public_id_keepers[item.id]
+        )
+        if needs_suffix:
+            digest = hashlib.sha256(
+                f"{signature}\0{stable_source}".encode("utf-8")
+            ).hexdigest()
+            # Natural IDs contain only ASCII letters, digits, and underscores.
+            # A full-digest '~' namespace therefore cannot be claimed later by
+            # a newly discovered natural base, so an issued collision URL never
+            # moves merely because another Finding appears.
+            candidate_id = f"{item.id}~{digest}"
+            if candidate_id in reserved_ids or candidate_id in assigned_ids:
+                raise RuntimeError("duplicate public vulnerability identity")
+            item = item.model_copy(update={"id": candidate_id})
+        if item.id in assigned_ids:
+            raise RuntimeError("duplicate public vulnerability identity")
+        assigned_ids.add(item.id)
+        merged.append((item, score))
+
+    return [
+        item
+        for item, _score in sorted(
+            merged,
+            key=lambda pair: (
+                _SEVERITY_RANK.get(pair[0].severity, 99),
+                -pair[1][0],
+                str(pair[0].discovered_at or ""),
+                pair[0].id,
+            ),
+        )
+    ]
 
 
 @router.get("", response_model=list[Vulnerability])
@@ -871,26 +1388,15 @@ def list_vulnerabilities(
 
     Each result includes the finding's ``title``, ``severity`` and source
     ``project_name`` (requirement 6.3), resolved by joining ``vulnerabilities``
-    with ``projects``.
+    with ``projects``. Identity assignment always sees the whole selected
+    project before view filters are applied, so links do not depend on the
+    current severity or review-status view.
     """
-    clauses: list[str] = []
     params: list[str] = []
-
-    if severity is not None:
-        clauses.append("v.severity = ?")
-        params.append(severity)
-
-    if project_id is not None:
-        clauses.append("v.project_id = ?")
-        params.append(project_id)
-
-    if status is not None:
-        clauses.append("COALESCE(v.status, 'confirmed') = ?")
-        params.append(status)
-
     where_sql = ""
-    if clauses:
-        where_sql = "WHERE " + " AND ".join(clauses)
+    if project_id is not None:
+        where_sql = "WHERE v.project_id = ?"
+        params.append(project_id)
 
     with get_conn() as conn:
         if project_id is not None:
@@ -902,7 +1408,23 @@ def list_vulnerabilities(
 
         rows = conn.execute(_vulnerability_select(where_sql), params).fetchall()
 
-    return _merge_vulnerabilities([_row_to_vulnerability(row) for row in rows])
+    vulnerabilities = _merge_vulnerabilities(
+        [_row_to_vulnerability(row) for row in rows],
+        project_scope={project_id} if project_id is not None else None,
+    )
+    if severity is not None:
+        vulnerabilities = [
+            vulnerability
+            for vulnerability in vulnerabilities
+            if vulnerability.severity == severity
+        ]
+    if status is not None:
+        vulnerabilities = [
+            vulnerability
+            for vulnerability in vulnerabilities
+            if vulnerability.status == status
+        ]
+    return vulnerabilities
 
 
 @router.get("/summary", response_model=VulnerabilitySummary)
@@ -936,14 +1458,14 @@ def upload_vulnerability_screenshot(vulnerability_id: str, payload: ScreenshotEv
         raise HTTPException(404, "Vulnerability not found")
     mime = payload.mime_type.lower().strip()
     if mime not in {"image/png", "image/jpeg"}:
-        raise HTTPException(422, "只支持 PNG 或 JPEG 截图")
+        raise HTTPException(422, "PNG 또는 JPEG 스크린샷만 지원합니다")
     try:
         content = base64.b64decode(payload.content_base64, validate=True)
     except Exception as exc:
-        raise HTTPException(422, "截图内容无效") from exc
+        raise HTTPException(422, "스크린샷 내용이 유효하지 않습니다") from exc
     valid_magic = content.startswith(b"\x89PNG\r\n\x1a\n") or content.startswith(b"\xff\xd8\xff")
     if not valid_magic or len(content) > 8 * 1024 * 1024:
-        raise HTTPException(422, "截图无效或超过 8MB")
+        raise HTTPException(422, "스크린샷이 유효하지 않거나 8MB를 초과합니다")
     artifact_id = f"evi_{uuid.uuid4().hex[:16]}"
     with get_conn() as conn:
         check_project_mutable(conn, target.project_id)
@@ -1041,24 +1563,11 @@ def _query_filtered_vulnerabilities(
     endpoint; a valid filter that matches nothing yields an empty list, which
     the export layer renders as a summary-only file (requirement 8.5).
     """
-    clauses: list[str] = []
     params: list[str] = []
-
-    if severity is not None:
-        clauses.append("v.severity = ?")
-        params.append(severity)
-
-    if project_id is not None:
-        clauses.append("v.project_id = ?")
-        params.append(project_id)
-
-    if status is not None:
-        clauses.append("COALESCE(v.status, 'confirmed') = ?")
-        params.append(status)
-
     where_sql = ""
-    if clauses:
-        where_sql = "WHERE " + " AND ".join(clauses)
+    if project_id is not None:
+        where_sql = "WHERE v.project_id = ?"
+        params.append(project_id)
 
     with get_conn() as conn:
         if project_id is not None:
@@ -1070,7 +1579,22 @@ def _query_filtered_vulnerabilities(
 
         rows = conn.execute(_vulnerability_select(where_sql), params).fetchall()
 
-    vulnerabilities = _merge_vulnerabilities([_row_to_vulnerability(row) for row in rows])
+    vulnerabilities = _merge_vulnerabilities(
+        [_row_to_vulnerability(row) for row in rows],
+        project_scope={project_id} if project_id is not None else None,
+    )
+    if severity is not None:
+        vulnerabilities = [
+            vulnerability
+            for vulnerability in vulnerabilities
+            if vulnerability.severity == severity
+        ]
+    if status is not None:
+        vulnerabilities = [
+            vulnerability
+            for vulnerability in vulnerabilities
+            if vulnerability.status == status
+        ]
     if vulnerability_id is not None:
         vulnerabilities = [v for v in vulnerabilities if v.id == vulnerability_id]
         if not vulnerabilities:
@@ -1166,44 +1690,44 @@ def _render_markdown_export(vulnerabilities: list[Vulnerability]) -> str:
     lines: list[str] = [
         f"# {_report_title(vulnerabilities)}",
         "",
-        "> Rabbit 自动化安全探索生成的漏洞报告。报告按项目和漏洞组织，包含确认事实、关键证据、证明数据包与漏洞浮现过程。",
+        "> Rabbit 자동 보안 탐색이 생성한 취약점 보고서입니다. 프로젝트와 취약점별로 확인된 사실, 핵심 증거, 입증 데이터 패킷 및 발견 과정을 정리했습니다.",
         "",
-        "## 目录",
+        "## 목차",
         "",
-        "- [报告概览](#报告概览)",
-        "- [漏洞清单](#漏洞清单)",
+        "- [보고서 개요](#보고서-개요)",
+        "- [취약점 목록](#취약점-목록)",
     ]
     for project_id, project_name, _items in _project_groups(vulnerabilities):
-        anchor = f"项目{project_name}{project_id}".lower()
-        lines.append(f"- [项目：{project_name}（{project_id}）](#{anchor})")
+        anchor = f"프로젝트-{project_name}-{project_id}".lower()
+        lines.append(f"- [프로젝트: {project_name} ({project_id})](#{anchor})")
     lines.extend(
         [
             "",
             "---",
             "",
-        "## 报告概览",
+        "## 보고서 개요",
         "",
-        "| 指标 | 数量 |",
+        "| 지표 | 수량 |",
         "| --- | ---: |",
-        f"| 漏洞总数 | {len(vulnerabilities)} |",
-        f"| 严重 | {counts['critical']} |",
-        f"| 高危 | {counts['high']} |",
-        f"| 中危 | {counts['medium']} |",
-        f"| 低危 | {counts['low']} |",
+        f"| 전체 취약점 | {len(vulnerabilities)} |",
+        f"| 치명적 | {counts['critical']} |",
+        f"| 높음 | {counts['high']} |",
+        f"| 중간 | {counts['medium']} |",
+        f"| 낮음 | {counts['low']} |",
         "",
         ]
     )
     if not vulnerabilities:
-        lines.extend(["当前范围内没有漏洞。", ""])
+        lines.extend(["현재 범위에 취약점이 없습니다.", ""])
         return "\n".join(lines)
 
     lines.extend(
         [
             "---",
             "",
-            "## 漏洞清单",
+            "## 취약점 목록",
             "",
-            "| ID | 漏洞名称 | 项目 | 严重程度 | 确认事实 | 发现时间 |",
+            "| ID | 취약점 이름 | 프로젝트 | 심각도 | 확인된 사실 | 발견 시각 |",
             "| --- | --- | --- | --- | --- | --- |",
         ]
     )
@@ -1217,83 +1741,83 @@ def _render_markdown_export(vulnerabilities: list[Vulnerability]) -> str:
     lines.append("")
 
     for project_id, project_name, items in _project_groups(vulnerabilities):
-        lines.extend(["---", "", f"## 项目：{project_name}（`{project_id}`）", ""])
+        lines.extend(["---", "", f"## 프로젝트: {project_name} (`{project_id}`)", ""])
         for index, vuln in enumerate(items, start=1):
             composed = compose_vulnerability_report(vuln, use_model=False)
             lines.extend(
                 [
                     f"### {index}. {vuln.title}",
                     "",
-                    f"> 风险级别：**{_SEVERITY_LABELS.get(vuln.severity, vuln.severity)}**；确认事实：`{_md_escape(vuln.fact_id)}`。",
+                    f"> 위험 등급: **{_SEVERITY_LABELS.get(vuln.severity, vuln.severity)}**; 확인된 사실: `{_md_escape(vuln.fact_id)}`.",
                     "",
-                    "| 字段 | 内容 |",
+                    "| 필드 | 내용 |",
                     "| --- | --- |",
-                    f"| 严重程度 | {_SEVERITY_LABELS.get(vuln.severity, vuln.severity)} |",
-                    f"| 确认事实 | `{_md_escape(vuln.fact_id)}` |",
-                    f"| 关联事实 | {_md_escape(', '.join(vuln.related_fact_ids or [vuln.fact_id]))} |",
-                    f"| 来源意图 | {_md_escape(vuln.source_intent_id or '未记录')} |",
-                    f"| 工作节点 | {_md_escape(vuln.source_worker or '未记录')} |",
-                    f"| 发现时间 | {_md_escape(vuln.discovered_at)} |",
+                    f"| 심각도 | {_SEVERITY_LABELS.get(vuln.severity, vuln.severity)} |",
+                    f"| 확인된 사실 | `{_md_escape(vuln.fact_id)}` |",
+                    f"| 관련 사실 | {_md_escape(', '.join(vuln.related_fact_ids or [vuln.fact_id]))} |",
+                    f"| 출처 의도 | {_md_escape(vuln.source_intent_id or '기록 없음')} |",
+                    f"| 작업 노드 | {_md_escape(vuln.source_worker or '기록 없음')} |",
+                    f"| 발견 시각 | {_md_escape(vuln.discovered_at)} |",
                     "",
                 ]
             )
             lines.extend(render_narrative_markdown(composed))
 
-            lines.extend(["#### 漏洞证明数据包", ""])
+            lines.extend(["#### 취약점 입증 데이터 패킷", ""])
             packets = vuln.proof_packets or []
             if not packets:
-                lines.extend(["未记录真实请求/响应数据包。", ""])
+                lines.extend(["실제 요청/응답 데이터 패킷이 기록되지 않았습니다.", ""])
             for packet_index, packet in enumerate(packets, start=1):
                 lines.extend(
                     [
-                        f"**证明 {packet_index}：{packet.get('title') or '漏洞证明'}**",
+                        f"**입증 {packet_index}: {packet.get('title') or '취약점 입증'}**",
                         "",
-                        "请求数据包：",
+                        "요청 데이터 패킷:",
                         "",
                         "```http",
-                        str(packet.get("request") or "未记录"),
+                        str(packet.get("request") or "기록 없음"),
                         "```",
                         "",
-                        "响应/回显：",
+                        "응답/출력:",
                         "",
                         "```text",
-                        str(packet.get("response") or "未记录"),
+                        str(packet.get("response") or "기록 없음"),
                         "```",
                     ]
                 )
                 if packet.get("note"):
-                    lines.extend(["", f"说明：{packet['note']}"])
+                    lines.extend(["", f"설명: {packet['note']}"])
                 lines.append("")
 
-            lines.extend(["#### 漏洞浮现过程", ""])
+            lines.extend(["#### 취약점 발견 과정", ""])
             for step_index, step in enumerate(vuln.process or [], start=1):
-                label = step.get("label") or step.get("type") or "过程"
+                label = step.get("label") or step.get("type") or "과정"
                 step_id = step.get("id") or ""
-                worker = f"；节点：{step.get('worker')}" if step.get("worker") else ""
-                time = f"；时间：{step.get('time')}" if step.get("time") else ""
+                worker = f"; 노드: {step.get('worker')}" if step.get("worker") else ""
+                time = f"; 시각: {step.get('time')}" if step.get("time") else ""
                 lines.append(
-                    f"{step_index}. **{label} `{step_id}`**{worker}{time}："
-                    f"{step.get('description') or '无描述'}"
+                    f"{step_index}. **{label} `{step_id}`**{worker}{time}: "
+                    f"{step.get('description') or '설명 없음'}"
                 )
             lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
 _SEVERITY_LABELS = {
-    "critical": "严重",
-    "high": "高危",
-    "medium": "中危",
-    "low": "低危",
+    "critical": "치명적",
+    "high": "높음",
+    "medium": "중간",
+    "low": "낮음",
 }
 
 
 def _report_title(vulnerabilities: list[Vulnerability]) -> str:
     if len(vulnerabilities) == 1:
-        return f"{vulnerabilities[0].project_name} - 单漏洞验证报告"
+        return f"{vulnerabilities[0].project_name} - 단일 취약점 검증 보고서"
     projects = _unique([v.project_name for v in vulnerabilities])
     if len(projects) == 1:
-        return f"{projects[0]} - 渗透测试漏洞报告"
-    return "Rabbit 渗透测试漏洞报告"
+        return f"{projects[0]} - 침투 테스트 취약점 보고서"
+    return "Rabbit 침투 테스트 취약점 보고서"
 
 
 def _project_groups(vulnerabilities: list[Vulnerability]) -> list[tuple[str, str, list[Vulnerability]]]:
@@ -1314,19 +1838,42 @@ def _export_filename(vulnerabilities: list[Vulnerability], extension: str) -> st
     return f"{safe}.{extension}"
 
 
-def _apply_merged_vulnerability_status(target: Vulnerability, status: VulnerabilityStatus) -> None:
-    fact_ids = target.related_fact_ids or [target.fact_id]
-    placeholders = ",".join("?" for _ in fact_ids)
+def _raw_projection_members(target: Vulnerability) -> list[Vulnerability]:
+    projection_ids = list(dict.fromkeys(target.member_projection_ids))
+    if not projection_ids:
+        raise HTTPException(409, "Vulnerability projection identity is unavailable; retry")
+    placeholders = ",".join("?" for _ in projection_ids)
+    with get_conn() as conn:
+        rows = conn.execute(
+            _vulnerability_select(
+                f"WHERE v.project_id = ? AND v.id IN ({placeholders})"
+            ),
+            (target.project_id, *projection_ids),
+        ).fetchall()
+    if len(rows) != len(projection_ids):
+        raise HTTPException(409, "Vulnerability projection changed; retry")
+    return [_row_to_vulnerability(row) for row in rows]
+
+
+def _apply_merged_vulnerability_status(
+    target: Vulnerability,
+    members: list[Vulnerability],
+    status: VulnerabilityStatus,
+) -> None:
+    projection_ids = [member.id for member in members]
+    placeholders = ",".join("?" for _ in projection_ids)
     with get_conn() as conn:
         check_project_mutable(conn, target.project_id)
-        conn.execute(
+        cursor = conn.execute(
             f"""
             UPDATE vulnerabilities
             SET status = ?
-            WHERE project_id = ? AND fact_id IN ({placeholders})
+            WHERE project_id = ? AND id IN ({placeholders})
             """,
-            [status, target.project_id, *fact_ids],
+            [status, target.project_id, *projection_ids],
         )
+        if cursor.rowcount != len(projection_ids):
+            raise HTTPException(409, "Vulnerability projection changed; retry")
 
 
 @router.patch("/{vulnerability_id}/status", response_model=Vulnerability)
@@ -1335,33 +1882,28 @@ def update_vulnerability_status(
 ) -> Vulnerability:
     """Mark a merged vulnerability as confirmed or ignored.
 
-    The UI shows merged report findings. Updating a merged finding therefore
-    applies the requested review state to every raw fact row that contributed to
-    that merged report item.
+    The UI shows merged report findings. Updating one therefore applies the
+    requested state only to the exact raw projection members of that report;
+    another Finding may share a source Fact without sharing review authority.
     """
     all_vulnerabilities = _query_filtered_vulnerabilities(None, None)
     target = next((vuln for vuln in all_vulnerabilities if vuln.id == vulnerability_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail="Vulnerability not found")
 
-    member_fact_ids = set(target.related_fact_ids or [target.fact_id])
-    members = [
-        vuln
-        for vuln in all_vulnerabilities
-        if vuln.project_id == target.project_id and vuln.fact_id in member_fact_ids
-    ] or [target]
+    members = _raw_projection_members(target)
 
-    _apply_merged_vulnerability_status(target, payload.status)
+    _apply_merged_vulnerability_status(target, members, payload.status)
     _record_review_status(members, payload.status)
-    status_label = "已忽略" if payload.status == "ignored" else "已确认"
+    status_label = "무시됨" if payload.status == "ignored" else "확인됨"
     record_audit(
         "vulnerability.status",
-        f"漏洞「{target.title}」标记为{status_label}",
+        f"취약점 '{target.title}' 상태를 {status_label}으로 변경",
         target_type="vulnerability",
         target_id=vulnerability_id,
     )
     record_notification(
-        f"漏洞状态已更新",
+        "취약점 상태가 업데이트되었습니다",
         level="warning" if payload.status == "ignored" else "success",
         body=f"{target.project_name} · {target.fact_id} · {status_label}",
         link="#/vulnerabilities",
@@ -1383,26 +1925,21 @@ def batch_update_vulnerability_status(payload: VulnerabilityBatchStatusUpdate) -
         for project_id in {target.project_id for target in targets}:
             check_project_mutable(conn, project_id)
     for target in targets:
-        _apply_merged_vulnerability_status(target, payload.status)
-        member_fact_ids = set(target.related_fact_ids or [target.fact_id])
-        members = [
-            vuln
-            for vuln in all_vulnerabilities
-            if vuln.project_id == target.project_id and vuln.fact_id in member_fact_ids
-        ] or [target]
+        members = _raw_projection_members(target)
+        _apply_merged_vulnerability_status(target, members, payload.status)
         _record_review_status(members, payload.status)
 
-    status_label = "已忽略" if payload.status == "ignored" else "已确认"
+    status_label = "무시됨" if payload.status == "ignored" else "확인됨"
     record_audit(
         "vulnerability.batch_status",
-        f"批量更新 {len(targets)} 条漏洞为{status_label}",
+        f"취약점 {len(targets)}개의 상태를 {status_label}으로 일괄 변경",
         target_type="vulnerability",
         detail=", ".join(target.id for target in targets[:10]),
     )
     record_notification(
-        f"漏洞批量状态更新",
+        "취약점 상태 일괄 업데이트",
         level="warning" if payload.status == "ignored" else "success",
-        body=f"{len(targets)} 条漏洞已标记为{status_label}",
+        body=f"취약점 {len(targets)}개를 {status_label}으로 표시했습니다",
         link="#/vulnerabilities",
     )
     return VulnerabilityBatchStatusResult(
@@ -1416,53 +1953,53 @@ def batch_update_vulnerability_status(payload: VulnerabilityBatchStatusUpdate) -
 def _report_lines(vulnerabilities: list[Vulnerability]) -> list[str]:
     counts = _summarize(vulnerabilities)
     lines = [
-        "Rabbit 漏洞报告",
+        "Rabbit 취약점 보고서",
         "",
-        "报告概览",
-        f"严重：{counts['critical']}  高危：{counts['high']}  中危：{counts['medium']}  低危：{counts['low']}",
-        f"漏洞总数：{len(vulnerabilities)}",
+        "보고서 개요",
+        f"치명적: {counts['critical']}  높음: {counts['high']}  중간: {counts['medium']}  낮음: {counts['low']}",
+        f"전체 취약점: {len(vulnerabilities)}",
         "",
     ]
     if not vulnerabilities:
-        lines.append("当前筛选条件下没有漏洞。")
+        lines.append("현재 필터 조건에 해당하는 취약점이 없습니다.")
         return lines
 
     for index, vuln in enumerate(vulnerabilities, start=1):
         lines.extend(
             [
                 f"{index}. {vuln.title}",
-                f"严重程度：{_SEVERITY_LABELS.get(vuln.severity, vuln.severity)}",
-                f"项目：{vuln.project_name}（{vuln.project_id}）",
-                f"确认事实：{vuln.fact_id}",
-                f"关联事实：{', '.join(vuln.related_fact_ids or [vuln.fact_id])}",
-                f"发现时间：{vuln.discovered_at}",
-                "漏洞描述：",
+                f"심각도: {_SEVERITY_LABELS.get(vuln.severity, vuln.severity)}",
+                f"프로젝트: {vuln.project_name} ({vuln.project_id})",
+                f"확인된 사실: {vuln.fact_id}",
+                f"관련 사실: {', '.join(vuln.related_fact_ids or [vuln.fact_id])}",
+                f"발견 시각: {vuln.discovered_at}",
+                "취약점 설명:",
                 vuln.description,
-                "关键证据：",
+                "핵심 증거:",
             ]
         )
-        for evidence in vuln.evidence or ["未记录"]:
+        for evidence in vuln.evidence or ["기록 없음"]:
             lines.append(f"- {evidence}")
         if vuln.proof_packets:
-            lines.append("漏洞证明数据包：")
+            lines.append("취약점 입증 데이터 패킷:")
             for packet_index, packet in enumerate(vuln.proof_packets, start=1):
-                lines.append(f"证明 {packet_index}：{packet.get('title') or '漏洞证明'}")
-                lines.append("请求：")
-                lines.extend(str(packet.get("request") or "未记录").splitlines())
-                lines.append("响应/回显：")
-                lines.extend(str(packet.get("response") or "未记录").splitlines())
+                lines.append(f"입증 {packet_index}: {packet.get('title') or '취약점 입증'}")
+                lines.append("요청:")
+                lines.extend(str(packet.get("request") or "기록 없음").splitlines())
+                lines.append("응답/출력:")
+                lines.extend(str(packet.get("response") or "기록 없음").splitlines())
                 note = packet.get("note")
                 if note:
-                    lines.append(f"说明：{note}")
+                    lines.append(f"설명: {note}")
         else:
-            lines.extend(["漏洞证明数据包：", "未记录真实请求/响应数据包。"])
+            lines.extend(["취약점 입증 데이터 패킷:", "실제 요청/응답 데이터 패킷이 기록되지 않았습니다."])
         if vuln.process:
-            lines.append("漏洞浮现过程：")
+            lines.append("취약점 발견 과정:")
             for step_index, step in enumerate(vuln.process, start=1):
-                step_type = step.get("type", "过程")
+                step_type = step.get("type", "과정")
                 step_id = step.get("id", "")
                 desc = step.get("description", "")
-                lines.append(f"{step_index}. {step_type} {step_id}：{desc}")
+                lines.append(f"{step_index}. {step_type} {step_id}: {desc}")
         lines.append("")
     return lines
 
@@ -1471,15 +2008,15 @@ def _report_plain_lines(vulnerabilities: list[Vulnerability]) -> list[str]:
     counts = _summarize(vulnerabilities)
     lines = [
         _report_title(vulnerabilities),
-        "报告概览",
-        f"漏洞总数：{len(vulnerabilities)}",
-        f"严重：{counts['critical']}    高危：{counts['high']}    中危：{counts['medium']}    低危：{counts['low']}",
+        "보고서 개요",
+        f"전체 취약점: {len(vulnerabilities)}",
+        f"치명적: {counts['critical']}    높음: {counts['high']}    중간: {counts['medium']}    낮음: {counts['low']}",
         "",
     ]
     if not vulnerabilities:
-        return lines + ["当前范围内没有漏洞。"]
+        return lines + ["현재 범위에 취약점이 없습니다."]
 
-    lines.extend(["漏洞清单", "ID | 漏洞名称 | 项目 | 严重程度 | 确认事实", "-" * 72])
+    lines.extend(["취약점 목록", "ID | 취약점 이름 | 프로젝트 | 심각도 | 확인된 사실", "-" * 72])
     for index, vuln in enumerate(vulnerabilities, start=1):
         lines.append(
             f"{index:02d} | {vuln.title} | {vuln.project_name}({vuln.project_id}) | "
@@ -1488,40 +2025,40 @@ def _report_plain_lines(vulnerabilities: list[Vulnerability]) -> list[str]:
     lines.append("")
 
     for project_id, project_name, items in _project_groups(vulnerabilities):
-        lines.extend([f"项目：{project_name}（{project_id}）", "-" * 72])
+        lines.extend([f"프로젝트: {project_name} ({project_id})", "-" * 72])
         for index, vuln in enumerate(items, start=1):
             composed = compose_vulnerability_report(vuln, use_model=False)
             lines.extend(
                 [
                     f"{index}. {vuln.title}",
-                    f"严重程度：{_SEVERITY_LABELS.get(vuln.severity, vuln.severity)}",
-                    f"确认事实：{vuln.fact_id}",
-                    f"关联事实：{', '.join(vuln.related_fact_ids or [vuln.fact_id])}",
-                    f"发现时间：{vuln.discovered_at}",
+                    f"심각도: {_SEVERITY_LABELS.get(vuln.severity, vuln.severity)}",
+                    f"확인된 사실: {vuln.fact_id}",
+                    f"관련 사실: {', '.join(vuln.related_fact_ids or [vuln.fact_id])}",
+                    f"발견 시각: {vuln.discovered_at}",
                 ]
             )
             lines.extend(render_narrative_plain_lines(composed))
-            lines.append("漏洞证明数据包：")
+            lines.append("취약점 입증 데이터 패킷:")
             packets = vuln.proof_packets or []
             if not packets:
-                lines.append("未记录真实请求/响应数据包。")
+                lines.append("실제 요청/응답 데이터 패킷이 기록되지 않았습니다.")
             for packet_index, packet in enumerate(packets, start=1):
                 lines.extend(
                     [
-                        f"证明 {packet_index}：{packet.get('title') or '漏洞证明'}",
-                        "请求：",
-                        str(packet.get("request") or "未记录"),
-                        "响应/回显：",
-                        str(packet.get("response") or "未记录"),
+                        f"입증 {packet_index}: {packet.get('title') or '취약점 입증'}",
+                        "요청:",
+                        str(packet.get("request") or "기록 없음"),
+                        "응답/출력:",
+                        str(packet.get("response") or "기록 없음"),
                     ]
                 )
                 if packet.get("note"):
-                    lines.append(f"说明：{packet['note']}")
-            lines.append("漏洞浮现过程：")
+                    lines.append(f"설명: {packet['note']}")
+            lines.append("취약점 발견 과정:")
             for step_index, step in enumerate(vuln.process or [], start=1):
                 lines.append(
-                    f"{step_index}. {step.get('label') or step.get('type') or '过程'} "
-                    f"{step.get('id') or ''}：{step.get('description') or '无描述'}"
+                    f"{step_index}. {step.get('label') or step.get('type') or '과정'} "
+                    f"{step.get('id') or ''}: {step.get('description') or '설명 없음'}"
                 )
             lines.append("")
     return lines
@@ -1568,7 +2105,7 @@ def _render_pdf_export(vulnerabilities: list[Vulnerability]) -> bytes:
 
     lines_per_page = 42
     pages = [wrapped[i : i + lines_per_page] for i in range(0, len(wrapped), lines_per_page)]
-    pages = pages or [[_report_title(vulnerabilities), "", "当前范围内没有漏洞。"]]
+    pages = pages or [[_report_title(vulnerabilities), "", "현재 범위에 취약점이 없습니다."]]
 
     objects: list[bytes] = [b"" for _ in range(5)]
     page_object_numbers: list[int] = []
@@ -1581,7 +2118,7 @@ def _render_pdf_export(vulnerabilities: list[Vulnerability]) -> bytes:
         y = 818
         for idx, line in enumerate(page_lines):
             font_size = 16 if idx == 0 else 10
-            if line in ("报告概览", "漏洞清单") or line.startswith("项目："):
+            if line in ("보고서 개요", "취약점 목록") or line.startswith("프로젝트:"):
                 font_size = 13
                 y -= 6
             stream_lines.append(f"BT /F1 {font_size} Tf {48} {y} Td <{_pdf_hex_text(line)}> Tj ET")
@@ -1603,9 +2140,9 @@ def _render_pdf_export(vulnerabilities: list[Vulnerability]) -> bytes:
     objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
     kids = " ".join(f"{num} 0 R" for num in page_object_numbers)
     objects[1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_object_numbers)} >>".encode("ascii")
-    objects[2] = b"<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [4 0 R] >>"
-    objects[3] = b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> /FontDescriptor 5 0 R >>"
-    objects[4] = b"<< /Type /FontDescriptor /FontName /STSong-Light /Flags 6 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 80 >>"
+    objects[2] = b"<< /Type /Font /Subtype /Type0 /BaseFont /HYSMyeongJo-Medium /Encoding /UniKS-UCS2-H /DescendantFonts [4 0 R] >>"
+    objects[3] = b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HYSMyeongJo-Medium /CIDSystemInfo << /Registry (Adobe) /Ordering (Korea1) /Supplement 1 >> /FontDescriptor 5 0 R >>"
+    objects[4] = b"<< /Type /FontDescriptor /FontName /HYSMyeongJo-Medium /Flags 6 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 80 >>"
 
     buffer = io.BytesIO()
     buffer.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
@@ -1659,7 +2196,7 @@ def _docx_table(rows: list[list[str]], header: bool = False) -> str:
 
 
 def _docx_pre_block(text: str) -> str:
-    rows = [[line] for line in str(text or "未记录").splitlines() or ["未记录"]]
+    rows = [[line] for line in str(text or "기록 없음").splitlines() or ["기록 없음"]]
     return _docx_table(rows)
 
 
@@ -1667,10 +2204,10 @@ def _render_docx_export(vulnerabilities: list[Vulnerability]) -> bytes:
     counts = _summarize(vulnerabilities)
     body: list[str] = [
         _docx_paragraph(_report_title(vulnerabilities), style="Title", color="0F172A"),
-        _docx_paragraph("报告概览", style="Heading1"),
+        _docx_paragraph("보고서 개요", style="Heading1"),
         _docx_table(
             [
-                ["总漏洞数", "严重", "高危", "中危", "低危"],
+                ["전체 취약점", "치명적", "높음", "중간", "낮음"],
                 [str(len(vulnerabilities)), str(counts["critical"]), str(counts["high"]), str(counts["medium"]), str(counts["low"])],
             ],
             header=True,
@@ -1679,9 +2216,9 @@ def _render_docx_export(vulnerabilities: list[Vulnerability]) -> bytes:
     if vulnerabilities:
         body.extend(
             [
-                _docx_paragraph("漏洞清单", style="Heading1"),
+                _docx_paragraph("취약점 목록", style="Heading1"),
                 _docx_table(
-                    [["ID", "漏洞名称", "项目", "严重程度", "确认事实"]]
+                    [["ID", "취약점 이름", "프로젝트", "심각도", "확인된 사실"]]
                     + [
                         [
                             f"H-{idx:02d}",
@@ -1697,46 +2234,46 @@ def _render_docx_export(vulnerabilities: list[Vulnerability]) -> bytes:
             ]
         )
     for project_id, project_name, items in _project_groups(vulnerabilities):
-        body.append(_docx_paragraph(f"项目：{project_name}（{project_id}）", style="Heading1"))
+        body.append(_docx_paragraph(f"프로젝트: {project_name} ({project_id})", style="Heading1"))
         for idx, vuln in enumerate(items, start=1):
             body.extend(
                 [
                     _docx_paragraph(f"{idx}. {vuln.title}", style="Heading2"),
                     _docx_table(
                         [
-                            ["字段", "内容"],
-                            ["严重程度", _SEVERITY_LABELS.get(vuln.severity, vuln.severity)],
-                            ["确认事实", vuln.fact_id],
-                            ["关联事实", ", ".join(vuln.related_fact_ids or [vuln.fact_id])],
-                            ["发现时间", vuln.discovered_at],
-                            ["工作节点", vuln.source_worker or "未记录"],
+                            ["필드", "내용"],
+                            ["심각도", _SEVERITY_LABELS.get(vuln.severity, vuln.severity)],
+                            ["확인된 사실", vuln.fact_id],
+                            ["관련 사실", ", ".join(vuln.related_fact_ids or [vuln.fact_id])],
+                            ["발견 시각", vuln.discovered_at],
+                            ["작업 노드", vuln.source_worker or "기록 없음"],
                         ],
                         header=True,
                     ),
-                    _docx_paragraph("漏洞描述", style="Heading3"),
+                    _docx_paragraph("취약점 설명", style="Heading3"),
                     _docx_paragraph(vuln.description),
-                    _docx_paragraph("关键证据", style="Heading3"),
+                    _docx_paragraph("핵심 증거", style="Heading3"),
                 ]
             )
-            body.append(_docx_table([["证据"]] + [[item] for item in (vuln.evidence or ["未记录"])], header=True))
-            body.append(_docx_paragraph("漏洞证明数据包", style="Heading3"))
+            body.append(_docx_table([["증거"]] + [[item] for item in (vuln.evidence or ["기록 없음"])], header=True))
+            body.append(_docx_paragraph("취약점 입증 데이터 패킷", style="Heading3"))
             packets = vuln.proof_packets or []
             if not packets:
-                body.append(_docx_paragraph("未记录真实请求/响应数据包。"))
+                body.append(_docx_paragraph("실제 요청/응답 데이터 패킷이 기록되지 않았습니다."))
             for packet_index, packet in enumerate(packets, start=1):
-                body.append(_docx_paragraph(f"证明 {packet_index}：{packet.get('title') or '漏洞证明'}", style="Heading4"))
-                body.append(_docx_table([["请求数据包", "响应/回显"], [packet.get("request") or "未记录", packet.get("response") or "未记录"]], header=True))
+                body.append(_docx_paragraph(f"입증 {packet_index}: {packet.get('title') or '취약점 입증'}", style="Heading4"))
+                body.append(_docx_table([["요청 데이터 패킷", "응답/출력"], [packet.get("request") or "기록 없음", packet.get("response") or "기록 없음"]], header=True))
                 if packet.get("note"):
-                    body.append(_docx_paragraph(f"说明：{packet['note']}"))
-            body.append(_docx_paragraph("漏洞浮现过程", style="Heading3"))
+                    body.append(_docx_paragraph(f"설명: {packet['note']}"))
+            body.append(_docx_paragraph("취약점 발견 과정", style="Heading3"))
             body.append(
                 _docx_table(
-                    [["步骤", "类型/ID", "说明"]]
+                    [["단계", "유형/ID", "설명"]]
                     + [
                         [
                             str(step_index),
-                            f"{step.get('label') or step.get('type') or '过程'} {step.get('id') or ''}",
-                            step.get("description") or "无描述",
+                            f"{step.get('label') or step.get('type') or '과정'} {step.get('id') or ''}",
+                            step.get("description") or "설명 없음",
                         ]
                         for step_index, step in enumerate(vuln.process or [], start=1)
                     ],
@@ -1744,7 +2281,7 @@ def _render_docx_export(vulnerabilities: list[Vulnerability]) -> bytes:
                 )
             )
     if not vulnerabilities:
-        body.append(_docx_paragraph("当前范围内没有漏洞。"))
+        body.append(_docx_paragraph("현재 범위에 취약점이 없습니다."))
     document_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
@@ -1797,11 +2334,11 @@ def _describe_export_scope(vulnerabilities: list[Vulnerability], project_id: str
     project_ids = {item.project_id for item in vulnerabilities}
     if project_id and len(project_ids) == 1:
         name = vulnerabilities[0].project_name if vulnerabilities else project_id
-        return f"{name}（{len(vulnerabilities)} 条）", project_id, name
+        return f"{name} ({len(vulnerabilities)}개)", project_id, name
     if len(project_ids) == 1 and vulnerabilities:
         only_name = vulnerabilities[0].project_name
-        return f"{only_name}（{len(vulnerabilities)} 条）", vulnerabilities[0].project_id, only_name
-    return f"全部漏洞（{len(vulnerabilities)} 条）", None, None
+        return f"{only_name} ({len(vulnerabilities)}개)", vulnerabilities[0].project_id, only_name
+    return f"전체 취약점 ({len(vulnerabilities)}개)", None, None
 
 
 def _record_export(
@@ -1844,7 +2381,7 @@ def _record_export(
         pass
     record_audit(
         "vulnerability.export",
-        f"导出漏洞报告（{fmt.upper()}）· {scope}",
+        f"취약점 보고서 내보내기 ({fmt.upper()}) · {scope}",
         target_type="export",
         target_id=filename,
     )
@@ -2002,11 +2539,11 @@ def refresh_vulnerabilities() -> VulnerabilitySummary:
     request_report_sync()
     summary = vulnerabilities_summary()
     total = summary.critical + summary.high + summary.medium + summary.low
-    record_audit("vulnerability.refresh", "刷新漏洞报告汇总", target_type="vulnerability")
+    record_audit("vulnerability.refresh", "취약점 보고서 요약 새로고침", target_type="vulnerability")
     record_notification(
-        "漏洞报告已刷新",
+        "취약점 보고서를 새로고침했습니다",
         level="info",
-        body=f"当前共 {total} 条漏洞，严重 {summary.critical} / 高危 {summary.high}",
+        body=f"현재 취약점 {total}개, 치명적 {summary.critical} / 높음 {summary.high}",
         link="#/vulnerabilities",
     )
     return summary

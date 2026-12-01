@@ -112,6 +112,20 @@ CREATE TABLE IF NOT EXISTS vulnerability_review_status (
     PRIMARY KEY (project_id, identity_key)
 );
 
+CREATE TABLE IF NOT EXISTS vulnerability_identity_material (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    finding_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    severity TEXT NOT NULL CHECK(severity IN ('critical', 'high', 'medium', 'low')),
+    discovered_at TEXT NOT NULL,
+    legacy_order INTEGER NOT NULL,
+    is_pre_v9 INTEGER NOT NULL CHECK(is_pre_v9 IN (0, 1)),
+    cohort_id TEXT,
+    PRIMARY KEY (project_id, finding_id)
+);
+
 CREATE TABLE IF NOT EXISTS report_templates (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -199,6 +213,78 @@ def _ensure_vulnerability_columns(conn) -> None:
             conn.execute(f"ALTER TABLE vulnerabilities ADD COLUMN {name} {ddl}")
 
 
+def _ensure_vulnerability_identity_columns(conn) -> None:
+    existing = {
+        row["name"]
+        for row in conn.execute(
+            "PRAGMA table_info(vulnerability_identity_material)"
+        ).fetchall()
+    }
+    for name, ddl in (
+        ("severity", "TEXT"),
+        ("discovered_at", "TEXT"),
+        ("legacy_order", "INTEGER"),
+        ("is_pre_v9", "INTEGER"),
+        ("cohort_id", "TEXT"),
+    ):
+        if name not in existing:
+            conn.execute(
+                f"ALTER TABLE vulnerability_identity_material ADD COLUMN {name} {ddl}"
+            )
+
+
+def _seed_vulnerability_identity_material(conn) -> None:
+    """Freeze pre-upgrade resolver inputs before raw Finding reprojection."""
+    rows = conn.execute(
+        "SELECT project_id, finding_id, title, description, evidence_json, "
+        "severity, discovered_at FROM vulnerabilities "
+        "WHERE finding_id IS NOT NULL "
+        "ORDER BY project_id, "
+        "CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+        "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 99 END, "
+        "discovered_at DESC, id"
+    ).fetchall()
+    project_orders: dict[str, int] = {}
+    for row in rows:
+        project_id = str(row["project_id"])
+        legacy_order = project_orders.get(project_id, 0)
+        project_orders[project_id] = legacy_order + 1
+        values = (
+            project_id,
+            str(row["finding_id"]),
+            str(row["title"]),
+            str(row["description"]),
+            str(row["evidence_json"]),
+            str(row["severity"]),
+            str(row["discovered_at"]),
+            legacy_order,
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO vulnerability_identity_material "
+            "(project_id, finding_id, title, description, evidence_json, "
+            "severity, discovered_at, legacy_order, is_pre_v9) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+            values,
+        )
+        # Complete databases created by an interrupted pre-release build that
+        # had the identity table but not the frozen resolver columns.
+        conn.execute(
+            "UPDATE vulnerability_identity_material SET "
+            "severity = COALESCE(severity, ?), "
+            "discovered_at = COALESCE(discovered_at, ?), "
+            "legacy_order = COALESCE(legacy_order, ?), "
+            "is_pre_v9 = COALESCE(is_pre_v9, 1) "
+            "WHERE project_id = ? AND finding_id = ?",
+            (
+                values[5],
+                values[6],
+                values[7],
+                values[0],
+                values[1],
+            ),
+        )
+
+
 def _ensure_worker_history_columns(conn) -> None:
     existing = {
         row["name"]
@@ -272,6 +358,38 @@ def _ensure_finding_identity(conn) -> None:
     )
 
 
+def migrate_vulnerability_identity_material_v9(conn) -> None:
+    """Install V9 identity state, freezing old projections before reprojection."""
+    _ensure_vulnerability_columns(conn)
+    _ensure_finding_identity(conn)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS vulnerability_identity_material (
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            finding_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            evidence_json TEXT NOT NULL DEFAULT '[]',
+            severity TEXT NOT NULL CHECK(severity IN ('critical', 'high', 'medium', 'low')),
+            discovered_at TEXT NOT NULL,
+            legacy_order INTEGER NOT NULL,
+            is_pre_v9 INTEGER NOT NULL CHECK(is_pre_v9 IN (0, 1)),
+            cohort_id TEXT,
+            PRIMARY KEY (project_id, finding_id)
+        )
+        """
+    )
+    _ensure_vulnerability_identity_columns(conn)
+    from cairn.server.finding_projection import (
+        migrate_legacy_vulnerabilities,
+        sync_all_findings,
+    )
+
+    migrate_legacy_vulnerabilities(conn)
+    _seed_vulnerability_identity_material(conn)
+    sync_all_findings(conn)
+
+
 def configure_product_db() -> None:
     """Run the product-feature schema DDL on the existing SQLite connection.
 
@@ -284,13 +402,5 @@ def configure_product_db() -> None:
     """
     with db.get_conn() as conn:
         conn.executescript(PRODUCT_SCHEMA)
-        _ensure_vulnerability_columns(conn)
         _ensure_worker_history_columns(conn)
-        _ensure_finding_identity(conn)
-        from cairn.server.finding_projection import (
-            migrate_legacy_vulnerabilities,
-            sync_all_findings,
-        )
-
-        migrate_legacy_vulnerabilities(conn)
-        sync_all_findings(conn)
+        migrate_vulnerability_identity_material_v9(conn)

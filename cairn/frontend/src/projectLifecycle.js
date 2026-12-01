@@ -85,6 +85,10 @@ const EXECUTION_STATUSES = new Set([
   "claimed", "running", "succeeded", "failed", "rejected", "cancelled",
   "expired", "uncertain",
 ]);
+const CLEANUP_RESOLUTIONS = new Set([
+  "trusted_supervisor", "host_reboot_attestation", "unresolved",
+]);
+const INTERRUPTION_POLICIES = new Set(["manual", "operator_retry_on_resume"]);
 const LIFECYCLE_BLOCKERS = new Set(Object.keys(LIFECYCLE_BLOCKER_MESSAGE_KEYS));
 const EXECUTION_BLOCKERS = new Set([
   "active_execution", "uncertain_execution", "cleanup_unconfirmed", "reconciliation_required",
@@ -116,18 +120,31 @@ function executionBlockersAreConsistent(execution) {
   const blockers = new Set(execution.blockers);
   const isActive = execution.status === "claimed" || execution.status === "running";
   const retryRequired = execution.retry_approval_required;
+  const autoRetry = execution.auto_retry_on_resume ?? false;
+  const cleanupResolution = execution.cleanup_resolution
+    ?? (execution.cleanup_confirmed ? "trusted_supervisor" : "unresolved");
   return (
-    blockers.has("active_execution") === isActive
+    execution.cleanup_confirmed === (cleanupResolution === "trusted_supervisor")
+    && blockers.has("active_execution") === isActive
     && blockers.has("uncertain_execution") === (execution.status === "uncertain")
-    && blockers.has("cleanup_unconfirmed") === (!isActive && !execution.cleanup_confirmed)
+    && blockers.has("cleanup_unconfirmed") === (!isActive && cleanupResolution === "unresolved")
     && blockers.has("reconciliation_required") === retryRequired
+    && !(retryRequired && autoRetry)
     && (
-      !retryRequired
+      !(retryRequired || autoRetry)
       || (
         execution.kind === "execute"
         && (execution.status === "cancelled" || execution.status === "expired")
         && isNonEmptyString(execution.step_id)
         && execution.generation <= Number.MAX_SAFE_INTEGER - 2
+        && (
+          !autoRetry
+          || (
+            execution.status === "cancelled"
+            && execution.reason === "project_stopped"
+            && execution.cleanup_confirmed
+          )
+        )
       )
     )
   );
@@ -147,9 +164,17 @@ export function validateProjectLifecyclePayload(value, projectId) {
     && EXECUTION_STATUSES.has(execution.status)
     && (execution.reason === null || typeof execution.reason === "string")
     && typeof execution.cleanup_confirmed === "boolean"
+    && (
+      execution.cleanup_resolution === undefined
+      || CLEANUP_RESOLUTIONS.has(execution.cleanup_resolution)
+    )
     && typeof execution.trace_available === "boolean"
     && hasValidExecutionBlockers(execution.blockers)
     && typeof execution.retry_approval_required === "boolean"
+    && (
+      execution.auto_retry_on_resume === undefined
+      || typeof execution.auto_retry_on_resume === "boolean"
+    )
     && executionBlockersAreConsistent(execution)
   );
   const structurallyValid = (
@@ -161,6 +186,18 @@ export function validateProjectLifecyclePayload(value, projectId) {
     && value.project_epoch >= 0
     && PROGRESS_STATES.has(value.progress_state)
     && typeof value.can_resume === "boolean"
+    && (
+      value.interruption_policy === undefined
+      || value.interruption_policy === null
+      || INTERRUPTION_POLICIES.has(value.interruption_policy)
+    )
+    && (
+      value.auto_retry_candidate_count === undefined
+      || (
+        Number.isSafeInteger(value.auto_retry_candidate_count)
+        && value.auto_retry_candidate_count >= 0
+      )
+    )
     && hasValidBlockers(value.resume_blockers)
     && Array.isArray(value.executions)
     && value.executions.every(validExecution)
@@ -179,6 +216,23 @@ export function validateProjectLifecyclePayload(value, projectId) {
     if (execution.blockers.some((blocker) => !projectBlockers.has(blocker))) {
       throw new Error("invalid project lifecycle response");
     }
+  }
+  const autoRetryCandidateCount = value.auto_retry_candidate_count ?? 0;
+  const projectedAutoRetryCount = value.executions.filter(
+    (execution) => execution.auto_retry_on_resume === true,
+  ).length;
+  if (
+    autoRetryCandidateCount !== projectedAutoRetryCount
+    || (
+      autoRetryCandidateCount > 0
+      && (
+        value.interruption_policy !== "operator_retry_on_resume"
+        || !value.can_resume
+      )
+    )
+    || (value.interruption_policy === "manual" && autoRetryCandidateCount !== 0)
+  ) {
+    throw new Error("invalid project lifecycle response");
   }
   for (const blocker of EXECUTION_BACKED_BLOCKERS) {
     const projectedFromExecution = value.executions.some(
@@ -278,6 +332,9 @@ export function resumeAuthorityRemainsCurrent(reviewed, current) {
     && current?.canResume
     && reviewed.projectId === current.projectId
     && reviewed.projectEpoch === current.projectEpoch
+    && (reviewed.lifecycle.auto_retry_candidate_count ?? 0)
+      === (current.lifecycle.auto_retry_candidate_count ?? 0)
+    && reviewed.lifecycle.interruption_policy === current.lifecycle.interruption_policy
   );
 }
 

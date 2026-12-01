@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
@@ -48,6 +49,24 @@ def _status(
             "X-Rabbit-Expected-Project-Epoch": str(epoch),
         },
         json={"status": status},
+    )
+
+
+def _status_with_policy(
+    client: TestClient,
+    project_id: str,
+    status: str,
+    key: str,
+    epoch: int,
+    policy: str,
+):
+    return client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": key,
+            "X-Rabbit-Expected-Project-Epoch": str(epoch),
+        },
+        json={"status": status, "interruption_policy": policy},
     )
 
 
@@ -184,6 +203,46 @@ def test_stale_epoch_is_rejected_even_for_same_status_without_receipt(client: Te
         "message": "Project status changed; refresh and retry",
     }
     assert _receipt_count(project_id) == 1
+
+
+def test_stop_policy_is_explicit_in_event_while_omission_stays_compatible(
+    client: TestClient,
+) -> None:
+    manual_project, _ = _project(client, "manual-policy-project")
+    opted_project, _ = _project(client, "opted-policy-project")
+
+    manual = _status(client, manual_project, "stopped", "manual-stop", 0)
+    opted = _status_with_policy(
+        client,
+        opted_project,
+        "stopped",
+        "policy-stop",
+        0,
+        "operator_retry_on_resume",
+    )
+    assert manual.status_code == opted.status_code == 200
+    with db.get_conn() as conn:
+        manual_payload = json.loads(conn.execute(
+            "SELECT payload_json FROM events WHERE project_id = ? AND type = 'project.stopped'",
+            (manual_project,),
+        ).fetchone()[0])
+        opted_payload = json.loads(conn.execute(
+            "SELECT payload_json FROM events WHERE project_id = ? AND type = 'project.stopped'",
+            (opted_project,),
+        ).fetchone()[0])
+    assert manual_payload == {"previous_status": "active"}
+    assert opted_payload["previous_status"] == "active"
+    assert opted_payload["interruption_policy"] == "operator_retry_on_resume"
+    assert opted_payload["stopped_epoch"] == 1
+    assert len(opted_payload["status_request_hash"]) == 64
+
+    active_policy = _status_with_policy(
+        client, "missing", "active", "active-policy", 0, "operator_retry_on_resume",
+    )
+    unknown_policy = _status_with_policy(
+        client, "missing", "stopped", "unknown-policy", 0, "unknown",
+    )
+    assert active_policy.status_code == unknown_policy.status_code == 422
 
 
 def test_stop_fences_execution_and_commits_events_receipt_and_headers(client: TestClient) -> None:

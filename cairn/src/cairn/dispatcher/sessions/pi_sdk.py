@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from contextlib import suppress
@@ -21,7 +22,17 @@ from typing import Callable, Sequence
 
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
+from cairn.dispatcher.runtime.linux_supervisor import (
+    LINUX_SUPERVISOR_ID,
+    LinuxSupervisorHandle,
+    LinuxSupervisorStore,
+)
 from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.runtime_terminal import (
+    CleanupAttempt,
+    LegacyCleanupAttempt,
+    validate_cleanup_attempt_token,
+)
 from cairn.dispatcher.tools.dispatcher import ToolDispatcher
 from cairn.dispatcher.tools.domain import (
     ArtifactDraft,
@@ -603,7 +614,28 @@ class _WriteRequest:
 class InteractiveJsonlProcess:
     """One bounded binary JSONL child; it deliberately makes no cleanup-certainty claim."""
 
-    def __init__(self, argv: Sequence[str], cwd: Path, env: dict[str, str]):
+    def __init__(
+        self,
+        argv: Sequence[str],
+        cwd: Path,
+        env: dict[str, str],
+        *,
+        cleanup_attempt: CleanupAttempt | None = None,
+        linux_supervisor_store: LinuxSupervisorStore | None = None,
+    ):
+        if cleanup_attempt is not None:
+            try:
+                validate_cleanup_attempt_token(cleanup_attempt)
+            except ValueError as exc:
+                raise PiSdkBridgeError("invalid_cleanup_attempt") from exc
+        if sys.platform.startswith("linux"):
+            if linux_supervisor_store is not None and not all(
+                callable(getattr(linux_supervisor_store, method, None))
+                for method in ("spec", "launch")
+            ):
+                raise PiSdkBridgeError("invalid_linux_supervisor_store")
+            if (cleanup_attempt is None) != (linux_supervisor_store is None):
+                raise PiSdkBridgeError("incomplete_linux_supervision")
         if not argv or any(type(item) is not str or not item for item in argv):
             raise PiSdkBridgeError("invalid_adapter_argv")
         self.argv = tuple(argv)
@@ -617,6 +649,13 @@ class InteractiveJsonlProcess:
             raise PiSdkBridgeError("cwd_unavailable")
         self.cwd = resolved_cwd
         self.env = dict(env)
+        self._cleanup_attempt = cleanup_attempt
+        self._linux_supervisor_store = linux_supervisor_store
+        self._linux_handle: LinuxSupervisorHandle | None = None
+        self._uses_linux_supervisor = bool(
+            sys.platform.startswith("linux")
+            and cleanup_attempt is not None and linux_supervisor_store is not None
+        )
         self._process: subprocess.Popen[bytes] | None = None
         self._process_group: int | None = None
         self._root_ownership = "owned"
@@ -636,16 +675,69 @@ class InteractiveJsonlProcess:
         self._stdout_eof = False
         self._stderr_eof = False
 
-    def start(self) -> None:
+    def start(self, admission: Callable[[], bool] | None = None) -> None:
         try:
-            self._process = subprocess.Popen(
-                list(self.argv), cwd=self.cwd, env=self.env,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=False, start_new_session=(os.name == "posix"),
+            if self._uses_linux_supervisor:
+                assert self._cleanup_attempt is not None
+                assert self._linux_supervisor_store is not None
+                spec = self._linux_supervisor_store.spec(
+                    self._cleanup_attempt.attempt_id,
+                    self._cleanup_attempt.owner_digest,
+                    _TERM_GRACE_SECONDS,
+                )
+                self._linux_handle = self._linux_supervisor_store.launch(
+                    spec, self.argv, cwd=self.cwd, env=self.env, text=False,
+                )
+                # Final admission is deliberately after helper readiness and before
+                # the only frame that can release the target start gate.
+                if admission is not None and not admission():
+                    record = self._linux_handle.reject_before_start(2.0)
+                    code = (
+                        "sidecar_spawn_failed"
+                        if record is not None and record.state == "prelaunch_rejected"
+                        else "sidecar_start_unknown"
+                    )
+                    self._linux_handle = None
+                    raise PiSdkBridgeError(code)
+                # Linearize only the release write with process-local vetoes. Do
+                # not hold this lock while awaiting the helper acknowledgement.
+                with self._state_lock:
+                    vetoed = self._cancel_reason is not None or self._force
+                    if not vetoed:
+                        self._linux_handle.release_start()
+                if vetoed:
+                    record = self._linux_handle.reject_before_start(2.0)
+                    code = (
+                        "sidecar_spawn_failed"
+                        if record is not None and record.state == "prelaunch_rejected"
+                        else "sidecar_start_unknown"
+                    )
+                    self._linux_handle = None
+                    raise PiSdkBridgeError(code)
+                self._linux_handle.wait_started(5.0)
+                self._process = self._linux_handle.process
+            else:
+                if admission is not None and not admission():
+                    raise PiSdkBridgeError("sidecar_spawn_failed")
+                self._process = subprocess.Popen(
+                    list(self.argv), cwd=self.cwd, env=self.env,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=False, start_new_session=(os.name == "posix"),
+                )
+        except PiSdkBridgeError:
+            raise
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            if self._linux_handle is None:
+                raise PiSdkBridgeError("sidecar_spawn_failed") from None
+            record = self._linux_handle.reject_before_start(2.0)
+            code = (
+                "sidecar_spawn_failed"
+                if record is not None and record.state == "prelaunch_rejected"
+                else "sidecar_start_unknown"
             )
-        except OSError:
-            raise PiSdkBridgeError("sidecar_spawn_failed") from None
-        if os.name == "posix" and self._process.pid != os.getpgrp():
+            raise PiSdkBridgeError(code) from None
+        if (os.name == "posix" and not self._uses_linux_supervisor
+                and self._process.pid != os.getpgrp()):
             self._process_group = self._process.pid
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
@@ -728,6 +820,9 @@ class InteractiveJsonlProcess:
         with suppress(queue.Full):
             self._writes.put_nowait(_WRITE_STOP)
 
+        if self._uses_linux_supervisor:
+            return self._finish_linux(timed_out=timed_out)
+
         exited = self._wait_root(0.25)
         if not exited:
             self._signal_owned_process(force=False)
@@ -769,6 +864,61 @@ class InteractiveJsonlProcess:
             reaped=process.returncode is not None,
             pipes_drained=pipes_drained,
             processes_remaining=None,
+        )
+
+    def _finish_linux(self, *, timed_out: bool) -> ProcessResult:
+        process = self._process
+        handle = self._linux_handle
+        assert process is not None and handle is not None
+        record = handle.wait_record(0.25)
+        if record is None or not record.proves_empty():
+            reason = "force" if self.force_requested else "timeout" if timed_out else "cancel"
+            if self.force_requested:
+                handle.request_kill(reason)
+            else:
+                handle.request_terminate(reason)
+                record = handle.wait_record(_TERM_GRACE_SECONDS)
+                if record is None or not record.proves_empty():
+                    handle.request_kill(reason)
+            if record is None or not record.proves_empty():
+                record = handle.wait_record(_REAP_GRACE_SECONDS)
+        handle.close()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            process.wait(timeout=_REAP_GRACE_SECONDS)
+        self._writer_stop.set()
+        for thread in (self._writer_thread, self._stdout_thread, self._stderr_thread):
+            if thread is not None:
+                thread.join(timeout=1)
+        pipes_drained = bool(
+            self._stdout_thread and not self._stdout_thread.is_alive() and self._stdout_eof
+            and self._stderr_thread and not self._stderr_thread.is_alive() and self._stderr_eof
+        )
+        stderr = ""
+        if self._stderr_bytes:
+            stderr = "sidecar_stderr_suppressed"
+            if self._stderr_truncated:
+                stderr += "_truncated"
+        if self._reader_error:
+            stderr = self._reader_error
+        complete = bool(record is not None and record.proves_empty())
+        return ProcessResult(
+            returncode=(
+                record.target_returncode
+                if complete and record is not None and record.target_returncode is not None
+                else 1
+            ),
+            stdout="",
+            stderr=stderr,
+            timed_out=timed_out,
+            cancelled=self.cancel_reason is not None,
+            cancel_reason=self.cancel_reason,
+            reaped=bool(complete and record is not None and record.root_reaped),
+            pipes_drained=pipes_drained,
+            processes_remaining=0 if complete else None,
+            cleanup_supervisor_id=LINUX_SUPERVISOR_ID if complete else None,
+            cleanup_evidence_sha256=(
+                record.evidence_sha256 if complete and record is not None else None
+            ),
         )
 
     def _wait_root(self, timeout: float) -> bool:
@@ -1180,8 +1330,11 @@ def run_pi_sdk_execute(
     cancellation: TaskCancellation,
     deadline_monotonic: float,
     on_domain_finish: Callable[[str], None],
-    on_process_launch: Callable[[], None] | None = None,
+    on_process_launch: Callable[
+        [], CleanupAttempt | LegacyCleanupAttempt | None
+    ] | None = None,
     adapter_argv: Sequence[str] | None = None,
+    linux_supervisor_store: LinuxSupervisorStore | None = None,
     lease: object | None = None,
 ) -> PiSdkRunResult:
     if worker.type != "pi" or worker.pi_execute_backend != "sdk":
@@ -1218,13 +1371,55 @@ def run_pi_sdk_execute(
         raise PiSdkBridgeError("lease_failed_before_spawn")
     if deadline_monotonic <= time.monotonic():
         raise PiSdkBridgeError("deadline_exceeded")
-    process = InteractiveJsonlProcess(argv, absolute_cwd, child_environment)
-    if on_process_launch is not None:
-        on_process_launch()
-    process.start()
+    launch_attempt = on_process_launch() if on_process_launch is not None else None
+    effective_linux_supervisor_store = linux_supervisor_store
+    if launch_attempt is None:
+        cleanup_attempt = None
+    elif isinstance(launch_attempt, LegacyCleanupAttempt):
+        # Legacy accounting has no execution-bound identity and therefore cannot
+        # authorize a supervision token. A supplied Linux store remains visible to
+        # pair validation rather than silently downgrading the launch.
+        cleanup_attempt = None
+    elif isinstance(launch_attempt, CleanupAttempt):
+        cleanup_attempt = launch_attempt
+        try:
+            validate_cleanup_attempt_token(cleanup_attempt)
+        except ValueError as exc:
+            raise PiSdkBridgeError("invalid_cleanup_attempt") from exc
+    else:
+        raise PiSdkBridgeError("invalid_cleanup_attempt")
+    if sys.platform.startswith("linux"):
+        if effective_linux_supervisor_store is not None and not all(
+            callable(getattr(effective_linux_supervisor_store, method, None))
+            for method in ("spec", "launch")
+        ):
+            raise PiSdkBridgeError("invalid_linux_supervisor_store")
+        if (cleanup_attempt is None) != (effective_linux_supervisor_store is None):
+            raise PiSdkBridgeError("incomplete_linux_supervision")
+    process = InteractiveJsonlProcess(
+        argv,
+        absolute_cwd,
+        child_environment,
+        cleanup_attempt=cleanup_attempt,
+        linux_supervisor_store=effective_linux_supervisor_store,
+    )
+    # Attach authority before helper readiness so a stop racing startup is latched
+    # and observed by the final admission immediately before target release.
     cancellation.attach_process(process)
     if lease is not None:
         lease.attach_process(process)
+    try:
+        process.start(lambda: (
+            not cancellation.is_cancelled
+            and not lease_failed()
+            and not process.force_requested
+            and time.monotonic() < deadline_monotonic
+        ))
+    except BaseException:
+        cancellation.attach_process(None)
+        if lease is not None:
+            lease.attach_process(None)
+        raise
     terminal_outcome: str | None = None
     terminal_validated = False
     protocol_eof_clean = False

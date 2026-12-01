@@ -21,15 +21,18 @@ from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import io
 import json
+import zipfile
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from cairn.server import db
+from cairn.server import db, report_composer_service
 from cairn.server.finding_projection import sync_project_findings
+from cairn.server.product_db import configure_product_db
 
 # ---------------------------------------------------------------------------
 # Fixtures and helpers
@@ -586,16 +589,16 @@ def test_export_markdown_content_and_scope(client, populated):
     assert "text/markdown" in resp.headers["content-type"]
     assert "p1.md" in resp.headers["content-disposition"]
     text = resp.text
-    assert text.startswith("# Alpha - 渗透测试漏洞报告")
-    assert "## 报告概览" in text
-    assert "## 漏洞清单" in text
-    assert "## 项目：Alpha（`p1`）" in text
-    assert "#### 漏洞概述" in text
-    assert "#### 漏洞证明" in text
-    assert "#### 影响结论" in text
-    assert "#### 成因分析" in text
-    assert "#### 修复建议" in text
-    assert "未记录真实请求/响应数据包。" in text
+    assert text.startswith("# Alpha - 침투 테스트 취약점 보고서")
+    assert "## 보고서 개요" in text
+    assert "## 취약점 목록" in text
+    assert "## 프로젝트: Alpha (`p1`)" in text
+    assert "#### 취약점 개요" in text
+    assert "#### 취약점 입증" in text
+    assert "#### 영향 결론" in text
+    assert "#### 원인 분석" in text
+    assert "#### 수정 권고" in text
+    assert "실제 요청/응답 데이터 패킷이 기록되지 않았습니다." in text
     assert "Beta" not in text
 
 
@@ -625,11 +628,128 @@ def test_vulnerability_report_endpoint_returns_structured_template_report(client
     body = resp.json()
     assert body["composer_source"] == "template"
     assert body["project_id"] == "p1"
-    assert body["vulnerability_type"] == "SQL 注入"
+    assert body["vulnerability_type"] == "SQL 주입"
     assert body["attack_surface"]
-    assert any(point["label"] == "命中接口" for point in body["proof_points"])
-    assert "关键输入" in body["vulnerability_proof"] or "关键参数" in body["vulnerability_proof"]
+    assert any(point["label"] == "적중 인터페이스" for point in body["proof_points"])
+    assert "핵심 입력" in body["vulnerability_proof"] or "핵심 매개변수" in body["vulnerability_proof"]
     assert body["remediation"]
+
+
+def test_report_language_is_korean_while_raw_evidence_remains_byte_for_byte(client, temp_db):
+    _insert_project("p1", "언어 회귀")
+    _insert_fact("origin", "p1", "http://example.test/")
+    raw_description = "原始描述 TOKEN-描述-001"
+    raw_evidence = "  原始证据 TOKEN-证据-002\n"
+    raw_request = "  GET /原始路径?命令=id HTTP/1.1\nX-Raw: 原样保留  "
+    raw_response = "HTTP/1.1 200 OK\n\n原始响应 TOKEN-响应-003  "
+    raw_note = "  原始备注 TOKEN-备注-004  "
+    _insert_fact("f1", "p1", raw_description)
+    _insert_finding(
+        "finding-language",
+        "p1",
+        "f1",
+        raw_description,
+        "high",
+        title="原始标题 TOKEN-标题-000",
+        data={
+            "evidence": [raw_evidence],
+            "proof_packets": [
+                {
+                    "title": "原始包标题",
+                    "request": raw_request,
+                    "response": raw_response,
+                    "note": raw_note,
+                }
+            ],
+            "report_enrichment": {
+                "title": "보고서 보강 제목",
+                "description": "보고서용 한국어 설명",
+            },
+        },
+    )
+
+    listed = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()[0]
+    assert listed["title"] == "原始标题 TOKEN-标题-000"
+    assert listed["description"] == raw_description
+    assert raw_evidence in listed["evidence"]
+    assert listed["proof_packets"][0] == {
+        "title": "原始包标题",
+        "request": raw_request,
+        "response": raw_response,
+        "note": raw_note,
+    }
+
+    report = client.get(f"/api/vulnerabilities/{listed['id']}/report").json()
+    assert report["title"] == "보고서 보강 제목"
+    assert "취약점 개요" in "\n".join(
+        report_composer_service.render_narrative_markdown(
+            report_composer_service.VulnerabilityNarrativeReport.model_validate(report)
+        )
+    )
+    assert "漏洞概述" not in "\n".join(
+        report_composer_service.render_narrative_markdown(
+            report_composer_service.VulnerabilityNarrativeReport.model_validate(report)
+        )
+    )
+    assert raw_description in json.dumps(report, ensure_ascii=False)
+
+    markdown = client.get(
+        "/api/vulnerabilities/export", params={"format": "md", "project_id": "p1"}
+    ).text
+    assert "## 보고서 개요" in markdown
+    assert "## 취약점 목록" in markdown
+    assert "#### 취약점 개요" in markdown
+    assert "报告概览" not in markdown
+    assert raw_request in markdown
+    assert raw_response in markdown
+    assert raw_note in markdown
+
+    docx = client.get(
+        "/api/vulnerabilities/export", params={"format": "docx", "project_id": "p1"}
+    ).content
+    with zipfile.ZipFile(io.BytesIO(docx)) as archive:
+        document_xml = archive.read("word/document.xml").decode("utf-8")
+    assert "보고서 개요" in document_xml
+    assert "취약점 목록" in document_xml
+    assert "报告概览" not in document_xml
+    assert "  GET /原始路径?命令=id HTTP/1.1" in document_xml
+    assert "原始响应 TOKEN-响应-003  " in document_xml
+    assert raw_note in document_xml
+
+    pdf = client.get(
+        "/api/vulnerabilities/export", params={"format": "pdf", "project_id": "p1"}
+    ).content
+    assert b"/BaseFont /HYSMyeongJo-Medium" in pdf
+    assert b"/Encoding /UniKS-UCS2-H" in pdf
+    assert "보고서 개요".encode("utf-16-be").hex().upper().encode() in pdf
+    assert "报告概览".encode("utf-16-be").hex().upper().encode() not in pdf
+    assert raw_description.encode("utf-16-be").hex().upper().encode() in pdf
+
+
+def test_model_prompt_is_korean_and_raw_grounding_is_unchanged(client, temp_db, monkeypatch):
+    _insert_project("p1", "모델 프롬프트")
+    _insert_fact("origin", "p1", "http://example.test/")
+    raw = "原始证据 /raw/path?cmd=id"
+    _insert_fact("f1", "p1", raw)
+    _insert_finding("finding-prompt", "p1", "f1", raw, "critical", title="原始标题")
+    target = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()[0]
+    captured = {}
+
+    monkeypatch.setattr(report_composer_service, "_resolve_report_composer_profile", lambda: object())
+
+    def capture(**kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(report_composer_service, "_request_model_json", capture)
+    response = client.get(
+        f"/api/vulnerabilities/{target['id']}/report", params={"use_model": "true"}
+    )
+
+    assert response.status_code == 200
+    assert "한국어" in captured["system"]
+    assert raw in captured["user"]
+    assert "原始标题" in captured["user"]
 
 
 def test_export_pdf_content(client, populated):
@@ -751,6 +871,402 @@ def test_refresh_does_not_materialize_new_facts_with_default_rules(client, temp_
 # ---------------------------------------------------------------------------
 
 
+def test_display_projection_preserves_legacy_public_identity(client, temp_db):
+    _insert_project("p1", "Identity")
+    _insert_fact("f1", "p1", "원본 사실")
+    _insert_finding(
+        "finding-a",
+        "p1",
+        "f1",
+        "原始描述",
+        "high",
+        title="原始标题",
+        data={"report_enrichment": {"title": "Legacy Stable Title"}},
+    )
+
+    # Emulate an Integration2 database before startup migration: the existing
+    # product row contains the report-agent-enriched identity and no frozen row.
+    with db.get_conn() as conn:
+        conn.execute(
+            "DELETE FROM vulnerability_identity_material "
+            "WHERE project_id = 'p1' AND finding_id = 'finding-a'"
+        )
+        conn.execute(
+            "UPDATE vulnerabilities SET title = 'Legacy Stable Title', "
+            "description = 'Legacy description', "
+            "evidence_json = '[\"Legacy confirmation\"]' "
+            "WHERE project_id = 'p1' AND finding_id = 'finding-a'"
+        )
+    configure_product_db()
+
+    before = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    assert before[0]["id"] == "vuln_p1_title_legacy_stable_title"
+    assert before[0]["title"] == "原始标题"
+    assert client.patch(
+        f"/api/vulnerabilities/{before[0]['id']}/status",
+        json={"status": "ignored"},
+    ).status_code == 200
+
+    with db.get_conn() as conn:
+        data = json.loads(conn.execute(
+            "SELECT data_json FROM findings "
+            "WHERE project_id = 'p1' AND id = 'finding-a'"
+        ).fetchone()[0])
+        data["report_enrichment"] = {
+            "title": "한국어 보강 제목",
+            "description": "새 한국어 보고서 설명",
+        }
+        conn.execute(
+            "UPDATE findings SET title = '변경된 원본 제목', data_json = ? "
+            "WHERE project_id = 'p1' AND id = 'finding-a'",
+            (json.dumps(data, ensure_ascii=False),),
+        )
+        sync_project_findings(conn, "p1")
+
+    after = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    assert after[0]["id"] == before[0]["id"]
+    assert after[0]["title"] == "변경된 원본 제목"
+    assert after[0]["status"] == "ignored"
+    with db.get_conn() as conn:
+        frozen = conn.execute(
+            "SELECT title, description FROM vulnerability_identity_material "
+            "WHERE project_id = 'p1' AND finding_id = 'finding-a'"
+        ).fetchone()
+    assert tuple(frozen) == ("Legacy Stable Title", "Legacy description")
+    assert client.get(f"/api/vulnerabilities/{before[0]['id']}/report").status_code == 200
+
+
+def test_upgrade_freezes_legacy_merge_winner_across_localized_refresh(client, temp_db):
+    _insert_project("p1", "Stable winner")
+    _insert_fact("f1", "p1", "첫 번째 사실")
+    _insert_fact("f2", "p1", "두 번째 사실")
+    _insert_finding(
+        "finding-a",
+        "p1",
+        "f1",
+        "RCE on port 8088",
+        "critical",
+        title="원본 A",
+        data={
+            "report_enrichment": {
+                "title": "Legacy winner",
+                "description": "已成功验证远程命令执行 on port 8088",
+            }
+        },
+    )
+    _insert_finding(
+        "finding-b",
+        "p1",
+        "f2",
+        "RCE 已成功验证 on port 8088",
+        "high",
+        title="원본 B",
+        data={
+            "report_enrichment": {
+                "title": "Legacy secondary",
+                "description": "远程命令执行 on port 8088",
+            }
+        },
+    )
+    with db.get_conn() as conn:
+        conn.execute(
+            "DELETE FROM vulnerability_identity_material WHERE project_id = 'p1'"
+        )
+        conn.execute(
+            "UPDATE vulnerabilities SET title = 'Legacy winner', "
+            "description = '已成功验证远程命令执行 on port 8088', "
+            "evidence_json = '[\"已成功验证远程命令执行 on port 8088\"]' "
+            "WHERE project_id = 'p1' AND finding_id = 'finding-a'"
+        )
+        conn.execute(
+            "UPDATE vulnerabilities SET title = 'Legacy secondary', "
+            "description = '远程命令执行 on port 8088', "
+            "evidence_json = '[\"远程命令执行 on port 8088\"]' "
+            "WHERE project_id = 'p1' AND finding_id = 'finding-b'"
+        )
+    configure_product_db()
+
+    before = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    assert len(before) == 1
+    assert (before[0]["fact_id"], before[0]["severity"]) == ("f1", "critical")
+    public_id = before[0]["id"]
+
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, data_json FROM findings WHERE project_id = 'p1' ORDER BY id"
+        ).fetchall()
+        for row in rows:
+            data = json.loads(row["data_json"])
+            data["report_enrichment"] = {
+                "title": f"한국어 {row['id']}",
+                "description": "새 한국어 보고서 설명",
+            }
+            conn.execute(
+                "UPDATE findings SET data_json = ? WHERE project_id = 'p1' AND id = ?",
+                (json.dumps(data, ensure_ascii=False), row["id"]),
+            )
+        sync_project_findings(conn, "p1")
+
+    after = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    assert len(after) == 1
+    assert after[0]["id"] == public_id
+    assert (after[0]["fact_id"], after[0]["severity"]) == ("f1", "critical")
+
+
+def test_unicode_public_identity_collisions_are_disambiguated(client, temp_db):
+    _insert_project("p1", "Unicode identities")
+    _insert_fact("f1", "p1", "첫 번째 사실")
+    _insert_fact("f2", "p1", "두 번째 사실")
+    _insert_fact("f3", "p1", "세 번째 사실")
+    _insert_finding(
+        "finding-a", "p1", "f1", "原始描述甲", "high", title="原始标题甲"
+    )
+    first = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    first_public_id = first[0]["id"]
+    _insert_finding(
+        "finding-b", "p1", "f2", "原始描述乙", "high", title="原始标题乙"
+    )
+    two_findings = client.get(
+        "/api/vulnerabilities", params={"project_id": "p1"}
+    ).json()
+    issued_second = next(
+        item for item in two_findings if item["title"] == "原始标题乙"
+    )
+    assert "~" in issued_second["id"]
+    reserved_suffix = hashlib.sha256(
+        "title:原始标题乙\0finding-b".encode("utf-8")
+    ).hexdigest()[:12]
+    _insert_finding(
+        "finding-c",
+        "p1",
+        "f3",
+        "third identity",
+        "high",
+        title=reserved_suffix,
+    )
+
+    before = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    assert len(before) == 3
+    assert len({item["id"] for item in before}) == 3
+    first_after_collision = next(
+        item for item in before if item["title"] == "原始标题甲"
+    )
+    assert first_after_collision["id"] == first_public_id
+    second = next(item for item in before if item["title"] == "原始标题乙")
+    reserved = next(item for item in before if item["title"] == reserved_suffix)
+    assert second["id"] == issued_second["id"]
+    assert reserved["id"] == f"vuln_p1_title_{reserved_suffix}"
+    assert second["id"] != reserved["id"]
+    updated = client.patch(
+        f"/api/vulnerabilities/{second['id']}/status",
+        json={"status": "ignored"},
+    )
+    assert updated.status_code == 200, updated.text
+    reviewed = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    assert {item["title"]: item["status"] for item in reviewed} == {
+        "原始标题甲": "confirmed",
+        "原始标题乙": "ignored",
+        reserved_suffix: "confirmed",
+    }
+    ignored_view = client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "ignored"},
+    ).json()
+    assert [item["id"] for item in ignored_view] == [second["id"]]
+    report = client.get(f"/api/vulnerabilities/{ignored_view[0]['id']}/report")
+    assert report.status_code == 200, report.text
+    assert report.json()["title"] == "原始标题乙"
+    confirmed = client.patch(
+        f"/api/vulnerabilities/{ignored_view[0]['id']}/status",
+        json={"status": "confirmed"},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    after_confirm = client.get(
+        "/api/vulnerabilities", params={"project_id": "p1"}
+    ).json()
+    assert {item["title"]: item["status"] for item in after_confirm} == {
+        "原始标题甲": "confirmed",
+        "原始标题乙": "confirmed",
+        reserved_suffix: "confirmed",
+    }
+    assert client.patch(
+        f"/api/vulnerabilities/{second['id']}/status",
+        json={"status": "ignored"},
+    ).status_code == 200
+
+    with db.get_conn() as conn:
+        sync_project_findings(conn, "p1")
+    after = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    assert {item["id"] for item in after} == {item["id"] for item in before}
+    assert {item["title"]: item["status"] for item in after} == {
+        "原始标题甲": "confirmed",
+        "原始标题乙": "ignored",
+        reserved_suffix: "confirmed",
+    }
+
+
+def test_later_higher_priority_collision_cannot_retarget_issued_ids(
+    client, temp_db
+):
+    _insert_project("p1", "Stable collision allocation")
+    for fact_id in ("f1", "f2", "f3"):
+        _insert_fact(fact_id, "p1", fact_id)
+    _insert_finding(
+        "finding-a", "p1", "f1", "描述甲", "low", title="标题甲"
+    )
+    _insert_finding(
+        "finding-b", "p1", "f2", "描述乙", "high", title="标题乙"
+    )
+    issued = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    issued_ids = {item["title"]: item["id"] for item in issued}
+    assert len(set(issued_ids.values())) == 2
+
+    _insert_finding(
+        "finding-c", "p1", "f3", "已成功验证，已确认", "critical", title="标题丙"
+    )
+    after = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    after_ids = {item["title"]: item["id"] for item in after}
+    assert after_ids["标题甲"] == issued_ids["标题甲"]
+    assert after_ids["标题乙"] == issued_ids["标题乙"]
+    assert len(set(after_ids.values())) == 3
+    for title, public_id in issued_ids.items():
+        report = client.get(f"/api/vulnerabilities/{public_id}/report")
+        assert report.status_code == 200, report.text
+        assert report.json()["title"] == title
+
+
+def test_cohort_freeze_reloads_findings_committed_after_initial_read(
+    client, temp_db
+):
+    from cairn.server.routers.vulnerabilities import (
+        _merge_vulnerabilities,
+        _row_to_vulnerability,
+        _vulnerability_select,
+    )
+
+    _insert_project("p1", "Cohort race")
+    for fact_id in ("f1", "f2", "f3", "f4"):
+        _insert_fact(fact_id, "p1", fact_id)
+    _insert_finding(
+        "finding-a", "p1", "f1",
+        "RCE confirmed http://example.test/a", "critical", title="Owner A",
+    )
+    _insert_finding(
+        "finding-b", "p1", "f2",
+        "RCE confirmed http://example.test/b", "high", title="Owner B",
+    )
+    assert len(client.get(
+        "/api/vulnerabilities", params={"project_id": "p1"}
+    ).json()) == 2
+
+    _insert_finding(
+        "finding-x", "p1", "f3",
+        "RCE bridge http://example.test/a http://example.test/x",
+        "medium", title="Bridge X",
+    )
+    with db.get_conn() as conn:
+        stale_rows = conn.execute(
+            _vulnerability_select("WHERE v.project_id = ?"), ("p1",)
+        ).fetchall()
+    stale_projection = [_row_to_vulnerability(row) for row in stale_rows]
+
+    # Y commits after the endpoint's initial read but before cohort assignment.
+    _insert_finding(
+        "finding-y", "p1", "f4",
+        "RCE bridge http://example.test/x http://example.test/b",
+        "medium", title="Bridge Y",
+    )
+    merged = _merge_vulnerabilities(stale_projection, project_scope={"p1"})
+    bridge = next(item for item in merged if set(item.related_fact_ids) == {"f3", "f4"})
+    assert len(merged) == 3
+    assert bridge.title in {"Bridge X", "Bridge Y"}
+
+    with db.get_conn() as conn:
+        cohorts = {
+            row["finding_id"]: row["cohort_id"]
+            for row in conn.execute(
+                "SELECT finding_id, cohort_id FROM vulnerability_identity_material "
+                "WHERE project_id = 'p1'"
+            ).fetchall()
+        }
+    assert cohorts["finding-x"] == cohorts["finding-y"]
+    assert cohorts["finding-x"] not in {
+        cohorts["finding-a"],
+        cohorts["finding-b"],
+    }
+
+
+def test_locked_cohort_snapshot_survives_project_delete_before_merge(
+    client, temp_db
+):
+    from cairn.server.routers.vulnerabilities import (
+        _freeze_identity_cohorts,
+        _merge_vulnerabilities,
+    )
+
+    _insert_project("p1", "Deleted after lock")
+    _insert_fact("f1", "p1", "fact")
+    _insert_finding(
+        "finding-a", "p1", "f1", "RCE on port 8088", "high", title="Snapshot"
+    )
+    locked_rows, locked_materials = _freeze_identity_cohorts({"p1"})
+    with db.get_conn() as conn:
+        conn.execute("DELETE FROM projects WHERE id = 'p1'")
+    assert client.get("/api/vulnerabilities", params={"project_id": "p1"}).status_code == 404
+
+    merged = _merge_vulnerabilities(
+        locked_rows,
+        project_scope={"p1"},
+        _cohorts_frozen=True,
+        _identity_materials=locked_materials,
+    )
+    assert len(merged) == 1
+    assert merged[0].title == "Snapshot"
+
+
+def test_upgrade_collision_keeps_legacy_first_resolving_group_unsuffixed(
+    client, temp_db
+):
+    _insert_project("p1", "Legacy collision")
+    _insert_fact("f1", "p1", "older low fact")
+    _insert_fact("f2", "p1", "newer critical fact")
+    _insert_finding(
+        "finding-old", "p1", "f1", "旧描述甲", "low", title="旧标题甲"
+    )
+    _insert_finding(
+        "finding-critical", "p1", "f2", "旧描述乙", "critical", title="旧标题乙"
+    )
+    with db.get_conn() as conn:
+        conn.execute(
+            "DELETE FROM vulnerability_identity_material WHERE project_id = 'p1'"
+        )
+        conn.execute(
+            "UPDATE vulnerabilities SET discovered_at = '2025-01-01T00:00:00Z' "
+            "WHERE project_id = 'p1' AND finding_id = 'finding-old'"
+        )
+        conn.execute(
+            "UPDATE vulnerabilities SET discovered_at = '2026-01-01T00:00:00Z' "
+            "WHERE project_id = 'p1' AND finding_id = 'finding-critical'"
+        )
+    configure_product_db()
+
+    body = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    critical = next(item for item in body if item["title"] == "旧标题乙")
+    older_low = next(item for item in body if item["title"] == "旧标题甲")
+    assert critical["id"] == "vuln_p1_title"
+    assert older_low["id"].startswith("vuln_p1_title~")
+    assert client.get("/api/vulnerabilities/vuln_p1_title/report").json()["title"] == "旧标题乙"
+    assert client.patch(
+        "/api/vulnerabilities/vuln_p1_title/status",
+        json={"status": "ignored"},
+    ).status_code == 200
+    after = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    assert {item["title"]: item["status"] for item in after} == {
+        "旧标题甲": "confirmed",
+        "旧标题乙": "ignored",
+    }
+
+
 def test_same_class_different_services_do_not_merge(client, temp_db):
     """Two RCE findings on different service ports stay separate report items.
 
@@ -776,6 +1292,159 @@ def test_same_class_different_services_do_not_merge(client, temp_db):
     assert len(body) == 2
     titles = {item["title"] for item in body}
     assert titles == {"Fastjson 反序列化 RCE", "JDWP 未授权命令执行"}
+    fastjson = next(item for item in body if item["title"] == "Fastjson 反序列化 RCE")
+    jdwp = next(item for item in body if item["title"] == "JDWP 未授权命令执行")
+
+    assert client.patch(
+        f"/api/vulnerabilities/{fastjson['id']}/status",
+        json={"status": "ignored"},
+    ).status_code == 200
+    assert [item["id"] for item in client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "ignored"},
+    ).json()] == [fastjson["id"]]
+    assert [item["id"] for item in client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "confirmed"},
+    ).json()] == [jdwp["id"]]
+
+    assert client.patch(
+        f"/api/vulnerabilities/{jdwp['id']}/status",
+        json={"status": "ignored"},
+    ).status_code == 200
+    assert client.patch(
+        f"/api/vulnerabilities/{fastjson['id']}/status",
+        json={"status": "confirmed"},
+    ).status_code == 200
+    assert [item["id"] for item in client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "ignored"},
+    ).json()] == [jdwp["id"]]
+    assert [item["id"] for item in client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "confirmed"},
+    ).json()] == [fastjson["id"]]
+
+
+def test_distinct_services_sharing_one_fact_have_exact_review_membership(
+    client, temp_db
+):
+    _insert_project("p1", "Shared source Fact")
+    _insert_fact("f1", "p1", "one discovery produced two separate services")
+    _insert_finding(
+        "finding-a",
+        "p1",
+        "f1",
+        "RCE confirmed on port 8088",
+        "critical",
+        title="Service 8088 RCE",
+    )
+    _insert_finding(
+        "finding-b",
+        "p1",
+        "f1",
+        "RCE confirmed on port 5005",
+        "critical",
+        title="Service 5005 RCE",
+    )
+    body = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    first = next(item for item in body if item["title"] == "Service 8088 RCE")
+    second = next(item for item in body if item["title"] == "Service 5005 RCE")
+
+    assert client.patch(
+        f"/api/vulnerabilities/{first['id']}/status",
+        json={"status": "ignored"},
+    ).status_code == 200
+    ignored = client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "ignored"},
+    ).json()
+    assert [item["id"] for item in ignored] == [first["id"]]
+
+    batch_ignore = client.post(
+        "/api/vulnerabilities/batch/status",
+        json={"ids": [second["id"]], "status": "ignored"},
+    )
+    assert batch_ignore.status_code == 200, batch_ignore.text
+    batch_confirm = client.post(
+        "/api/vulnerabilities/batch/status",
+        json={"ids": [first["id"]], "status": "confirmed"},
+    )
+    assert batch_confirm.status_code == 200, batch_confirm.text
+    confirmed = client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "confirmed"},
+    ).json()
+    still_ignored = client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "ignored"},
+    ).json()
+    assert [item["id"] for item in confirmed] == [first["id"]]
+    assert [item["id"] for item in still_ignored] == [second["id"]]
+
+    exported = client.get(
+        "/api/vulnerabilities/export",
+        params={"format": "json", "project_id": "p1", "status": "ignored"},
+    )
+    assert exported.status_code == 200, exported.text
+    export_body = json.loads(exported.content)
+    assert [item["id"] for item in export_body["vulnerabilities"]] == [second["id"]]
+
+
+def test_legacy_class_wildcard_is_fallback_until_service_is_reviewed(
+    client, temp_db
+):
+    _insert_project("p1", "Legacy review wildcard")
+    _insert_fact("f1", "p1", "service one")
+    _insert_fact("f2", "p1", "service two")
+    _insert_finding(
+        "finding-a",
+        "p1",
+        "f1",
+        "RCE confirmed on port 8088",
+        "critical",
+        title="Service one RCE",
+    )
+    _insert_finding(
+        "finding-b",
+        "p1",
+        "f2",
+        "RCE confirmed on port 5005",
+        "critical",
+        title="Service two RCE",
+    )
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO vulnerability_review_status "
+            "(project_id, identity_key, status, updated_at) "
+            "VALUES ('p1', 'class:remote-command-execution|*', 'ignored', "
+            "'2026-01-01T00:00:00+00:00')"
+        )
+
+    ignored = client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "ignored"},
+    ).json()
+    assert {item["title"] for item in ignored} == {
+        "Service one RCE",
+        "Service two RCE",
+    }
+    first = next(item for item in ignored if item["title"] == "Service one RCE")
+    second = next(item for item in ignored if item["title"] == "Service two RCE")
+    assert client.patch(
+        f"/api/vulnerabilities/{first['id']}/status",
+        json={"status": "confirmed"},
+    ).status_code == 200
+    confirmed = client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "confirmed"},
+    ).json()
+    still_ignored = client.get(
+        "/api/vulnerabilities",
+        params={"project_id": "p1", "status": "ignored"},
+    ).json()
+    assert [item["id"] for item in confirmed] == [first["id"]]
+    assert [item["id"] for item in still_ignored] == [second["id"]]
 
 
 def test_same_service_port_merges_across_host_rewrites(client, temp_db):
@@ -907,7 +1576,7 @@ def test_report_template_prefers_enrichment_and_skips_local_paths(client, temp_d
     body = resp.json()
     assert body["composer_source"] == "template"
     # Enrichment location leads the attack surface.
-    assert body["attack_surface"][0].startswith("位置：http://10.20.30.40:8088/")
+    assert body["attack_surface"][0].startswith("위치: http://10.20.30.40:8088/")
     # Local filesystem paths never appear as attack-surface endpoints.
     assert all("poc.py" not in item for item in body["attack_surface"])
     assert all("poc.py" not in (p["content"]) for p in body["proof_points"])

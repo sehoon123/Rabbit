@@ -729,7 +729,6 @@ V7_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 V8_SCHEMA_VERSION = 8
-LATEST_SCHEMA_VERSION = V8_SCHEMA_VERSION
 V8_SOURCE_ID = "rabbit:events-by-execution:v8"
 V8_MIGRATION_STATEMENTS = (
     """CREATE INDEX events_by_execution
@@ -738,6 +737,19 @@ V8_MIGRATION_STATEMENTS = (
 )
 V8_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V8_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+V9_SCHEMA_VERSION = 9
+LATEST_SCHEMA_VERSION = V9_SCHEMA_VERSION
+V9_SOURCE_ID = "rabbit:vulnerability-public-identity:v9"
+# The executor is intentionally one versioned product migration: it creates
+# identity state, freezes the V8 enriched projection, and only then reprojects
+# raw Finding display fields.
+V9_MIGRATION_STATEMENTS = (
+    "product_db.migrate_vulnerability_identity_material_v9:freeze-before-reproject:v3",
+)
+V9_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V9_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
 
@@ -758,6 +770,7 @@ MIGRATIONS = (
     Migration(V6_SCHEMA_VERSION, V6_SOURCE_ID, V6_MIGRATION_CHECKSUM, "_execute_v6_migration"),
     Migration(V7_SCHEMA_VERSION, V7_SOURCE_ID, V7_MIGRATION_CHECKSUM, "_execute_v7_migration"),
     Migration(V8_SCHEMA_VERSION, V8_SOURCE_ID, V8_MIGRATION_CHECKSUM, "_execute_v8_migration"),
+    Migration(V9_SCHEMA_VERSION, V9_SOURCE_ID, V9_MIGRATION_CHECKSUM, "_execute_v9_migration"),
 )
 
 
@@ -889,6 +902,12 @@ def _execute_v7_migration(conn: sqlite3.Connection) -> None:
 def _execute_v8_migration(conn: sqlite3.Connection) -> None:
     for statement in V8_MIGRATION_STATEMENTS:
         conn.execute(statement)
+
+
+def _execute_v9_migration(conn: sqlite3.Connection) -> None:
+    from cairn.server.product_db import migrate_vulnerability_identity_material_v9
+
+    migrate_vulnerability_identity_material_v9(conn)
 
 
 def _apply_migration(path: Path, migration: Migration) -> None:

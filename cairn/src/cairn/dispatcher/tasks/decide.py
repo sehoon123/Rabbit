@@ -31,12 +31,14 @@ from cairn.dispatcher.prompting import (
     render_prompt,
 )
 from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity
+from cairn.dispatcher.runtime.cleanup_recovery import is_linux_cleanup_payload, verified_cleanup_payload
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.runtime_terminal import (
     begin_cleanup_observation,
+    cleanup_owner_digest,
     cleanup_payload,
     record_cleanup_observation,
     rollback_rejected_cleanup_attempt,
@@ -185,6 +187,23 @@ def _release_result(record: dict, *, terminal: bool, account_failure: bool = Fal
     return "continue" if terminal else "release_pending"
 
 
+def _definitive_authority_rejection(result) -> str | None:
+    if result.uncertain:
+        return None
+    code = _error_code(result)
+    if result.status_code == 403:
+        return code or "forbidden"
+    if result.status_code == 409 and code in {
+        "UNRESOLVED_DECISION_AUTHORITY",
+        "STALE_DECISION_FENCE",
+        "STALE_DECISION_IDENTITY",
+    }:
+        return code
+    if 300 <= result.status_code < 400:
+        return code or "redirect"
+    return None
+
+
 def _authority_pending(
     client: CairnClient,
     store: DecisionRecoveryStore,
@@ -200,12 +219,24 @@ def _authority_pending(
         and state.status in _TERMINAL_DECISION_STATES
         and not state.current
     )
+    authority_code = _definitive_authority_rejection(state_result)
+    definitive_rejection = authority_code is not None
     if terminal:
         record.update(
             status="done",
             authority_attempts=attempts,
             reason=f"authority_terminal:{state.status}",
             retry_after=0,
+        )
+        record.pop("authority_mode", None)
+        record.pop("authority_context", None)
+    elif definitive_rejection:
+        record.update(
+            status="needs_attention",
+            authority_attempts=attempts,
+            reason=f"authority_rejected:{authority_code}",
+            retry_after=0,
+            cleanup_delivery_blocked=True,
         )
         record.pop("authority_mode", None)
         record.pop("authority_context", None)
@@ -222,6 +253,8 @@ def _authority_pending(
             retry_after=time.time() + min(60, 2 ** min(attempts, 6)),
         )
     store.save(record)
+    if definitive_rejection:
+        return "needs_attention"
     return _release_result(record, terminal=True) if terminal and record.get("release_outcome") else (
         "continue" if terminal else "authority_pending"
     )
@@ -425,13 +458,52 @@ def _apply_pending(
     return "needs_attention"
 
 
+def run_decision_cleanup_recovery(
+    client: CairnClient,
+    store: DecisionRecoveryStore,
+    project_id: str,
+    *,
+    linux_store,
+    cleanup_grant,
+) -> str:
+    """Deliver only scanner-authorized cleanup; never replay Decision domain work."""
+    record = store.load(project_id)
+    if (
+        type(record) is not dict
+        or record.get("status") != "cleanup_event_pending"
+        or record.get("cleanup_confirmed") is True
+    ):
+        # Still enter the sender so the attempted grant is irreversibly spent.
+        if cleanup_grant is not None:
+            cleanup_grant.reserve()
+        return "cleanup_waiting"
+    try:
+        identity = store.identity(record)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        cleanup_grant.reserve()
+        return "cleanup_waiting"
+    return _deliver_decision_cleanup(
+        client, store, record, identity,
+        linux_store=linux_store, cleanup_grant=cleanup_grant,
+    )
+
+
 def run_decision_receipt_recovery(
     client: CairnClient,
     store: DecisionRecoveryStore,
     record: dict,
     worker: WorkerConfig | None = None,
+    *,
+    linux_store=None,
+    cleanup_grant=None,
 ) -> str:
     """Replay only a journaled apply/release; never starts worker runtime."""
+    if cleanup_grant is not None:
+        cleanup_outcome = run_decision_cleanup_recovery(
+            client, store, cleanup_grant.project_id,
+            linux_store=linux_store, cleanup_grant=cleanup_grant,
+        )
+        return "continue" if cleanup_outcome == "delivered" else cleanup_outcome
     identity = store.identity(record)
     try:
         if record["status"] == "commit_pending":
@@ -458,7 +530,12 @@ def run_decision_receipt_recovery(
             and record.get("cleanup_confirmed") is not True
         ):
             cleanup_outcome = _deliver_decision_cleanup(
-                client, store, record, identity,
+                client,
+                store,
+                record,
+                identity,
+                linux_store=linux_store,
+                cleanup_grant=cleanup_grant,
             )
             if cleanup_outcome in {"cleanup_pending", "cleanup_waiting"}:
                 return cleanup_outcome
@@ -698,7 +775,12 @@ def _deliver_decision_cleanup(
     store: DecisionRecoveryStore,
     record: dict,
     identity: DecisionIdentity,
+    *,
+    linux_store=None,
+    cleanup_grant=None,
 ) -> str:
+    if cleanup_grant is not None and not cleanup_grant.reserve():
+        return "cleanup_waiting"
     payload = record.get("cleanup_payload")
     if payload is None or record.get("cleanup_confirmed") is True:
         return "delivered"
@@ -708,97 +790,158 @@ def _deliver_decision_cleanup(
         "commit_pending", "release_pending", "authority_pending",
     }:
         return "domain_pending"
-    if not record.get("cleanup_event_key"):
-        record["cleanup_event_key"] = str(uuid.uuid4())
-        store.save(record)
+    guarded_linux_send = is_linux_cleanup_payload(payload)
+    if cleanup_grant is not None and not guarded_linux_send:
+        return "cleanup_waiting"
+    if guarded_linux_send and cleanup_grant is None:
+        return "cleanup_waiting"
 
-    if record.get("status") != "cleanup_event_pending":
+    def persist(updates: dict, *, remove: tuple[str, ...] = ()) -> bool:
+        updated = {**record, **updates}
+        for field in remove:
+            updated.pop(field, None)
+        if guarded_linux_send:
+            if not cleanup_grant.save_if_current(updated):
+                return False
+        else:
+            store.save(updated)
+        record.clear()
+        record.update(updated)
+        return True
+
+    reloaded_identity = identity
+    if guarded_linux_send:
+        try:
+            reloaded_identity = store.identity(record)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            reloaded_identity = None
+    if (verified_cleanup_payload(record, "decide", linux_store, payload) is None
+            or reloaded_identity is None
+            or not identity.same_fence(reloaded_identity)):
+        if not guarded_linux_send:
+            persist({"cleanup_retry_after": time.time() + 5})
+        return "cleanup_waiting"
+    # Lease renewal changes only the mutable expiry. Guarded historical
+    # verification and publication use the exact identity reloaded from disk.
+    identity = reloaded_identity
+    if not record.get("cleanup_event_key"):
+        if guarded_linux_send:
+            return "cleanup_waiting"
+        persist({"cleanup_event_key": str(uuid.uuid4())})
+
+    if record.get("status") != "cleanup_event_pending" or guarded_linux_send:
+        if guarded_linux_send:
+            if not cleanup_grant.revalidate(record):
+                return "cleanup_waiting"
+            # The historical read must not hold recovery namespace locks, but it
+            # also must not run on authority already invalidated after the scan.
+            cleanup_grant.release_send_boundary()
         try:
             state_result = client.get_decision_state(record["project_id"], identity)
         except Exception:
-            record.update(cleanup_retry_after=time.time() + 5)
-            store.save(record)
+            persist({"cleanup_retry_after": time.time() + 5})
             return "cleanup_waiting"
-        state = state_result.data if state_result.ok else None
+        rejection = _definitive_authority_rejection(state_result)
+        if rejection is not None:
+            persist({
+                "status": "needs_attention",
+                "reason": f"cleanup_authority_rejected:{rejection}",
+                "cleanup_retry_after": 0,
+                "retry_after": 0,
+                "last_cleanup_event_status": state_result.status_code,
+                "cleanup_delivery_blocked": True,
+            })
+            return "needs_attention"
+        state = state_result.data if state_result.ok and not state_result.uncertain else None
         if (
             state is None
             or state.current
             or state.status not in _TERMINAL_DECISION_STATES
         ):
-            record.update(cleanup_retry_after=time.time() + 5)
-            store.save(record)
+            persist({"cleanup_retry_after": time.time() + 5})
+            return "cleanup_waiting"
+    if record.get("status") != "cleanup_event_pending":
+        if guarded_linux_send:
             return "cleanup_waiting"
         post_status = (
             record["status"]
             if record.get("status") in {"done", "needs_attention"}
             else "needs_attention"
         )
-        record.update(
-            status="cleanup_event_pending",
-            cleanup_event={
+        persist({
+            "status": "cleanup_event_pending",
+            "cleanup_event": {
                 "runtime_seq": 1,
                 "type": "cleanup_confirmed",
                 "payload": payload,
             },
-            cleanup_post_event_status=post_status,
-            cleanup_retry_after=0,
-            retry_after=0,
-        )
-        store.save(record)
+            "cleanup_post_event_status": post_status,
+            "cleanup_retry_after": 0,
+            "retry_after": 0,
+        })
 
     event = record["cleanup_event"]
+    if verified_cleanup_payload(record, "decide", linux_store, event["payload"]) is None:
+        if not guarded_linux_send:
+            persist({"cleanup_retry_after": time.time() + 5})
+        return "cleanup_waiting"
     try:
-        result = client.record_runtime_event(
-            record["project_id"],
-            identity,
-            event["runtime_seq"],
-            event["type"],
-            event["payload"],
-            record["cleanup_event_key"],
-        )
-    except Exception:
-        record.update(
-            status="cleanup_event_pending",
-            cleanup_retry_after=time.time() + 5,
-            retry_after=time.time() + 5,
-        )
-        store.save(record)
-        return "cleanup_pending"
-    if result.ok:
-        post_status = record["cleanup_post_event_status"]
-        record.update(
-            status=post_status,
-            cleanup_confirmed=True,
-            cleanup_retry_after=0,
-            retry_after=0,
-            last_cleanup_event_status=result.status_code,
-            cleanup_delivery_blocked=False,
-        )
-        record.pop("cleanup_event", None)
-        record.pop("cleanup_post_event_status", None)
-        store.save(record)
-        return "delivered"
-    if result.status_code == 0 or result.uncertain or result.status_code >= 500:
-        record.update(
-            status="cleanup_event_pending",
-            cleanup_retry_after=time.time() + 5,
-            retry_after=time.time() + 5,
-            last_cleanup_event_status=result.status_code,
-        )
-        store.save(record)
-        return "cleanup_pending"
-    record.update(
-        status="needs_attention",
-        reason="cleanup_event_rejected",
-        cleanup_retry_after=0,
-        retry_after=0,
-        last_cleanup_event_status=result.status_code,
-        cleanup_delivery_blocked=True,
-    )
-    record.pop("cleanup_event", None)
-    record.pop("cleanup_post_event_status", None)
-    store.save(record)
-    return "needs_attention"
+        if guarded_linux_send and not cleanup_grant.revalidate(record):
+            return "cleanup_waiting"
+        try:
+            result = client.record_runtime_event(
+                record["project_id"],
+                identity,
+                event["runtime_seq"],
+                event["type"],
+                event["payload"],
+                record["cleanup_event_key"],
+                **({"single_attempt": True} if guarded_linux_send else {}),
+            )
+        except Exception:
+            persist({
+                "status": "cleanup_event_pending",
+                "cleanup_retry_after": time.time() + 5,
+                "retry_after": time.time() + 5,
+            })
+            return "cleanup_pending"
+        if result.ok:
+            persist({
+                "status": record["cleanup_post_event_status"],
+                "cleanup_confirmed": True,
+                "cleanup_retry_after": 0,
+                "retry_after": 0,
+                "last_cleanup_event_status": result.status_code,
+                "cleanup_delivery_blocked": False,
+            }, remove=("cleanup_event", "cleanup_post_event_status"))
+            return "delivered"
+        if (
+            result.status_code == 0 or result.uncertain or result.status_code >= 500
+            or result.status_code == 409
+            and type(result.data) is dict
+            and result.data.get("detail") in {
+                "CLEANUP_EXECUTION_ACTIVE", "Runtime lifecycle event conflict",
+            }
+        ):
+            persist({
+                "status": "cleanup_event_pending",
+                "cleanup_retry_after": time.time() + 5,
+                "retry_after": time.time() + 5,
+                "last_cleanup_event_status": result.status_code,
+            })
+            return "cleanup_pending"
+        persist({
+            "status": "needs_attention",
+            "reason": "cleanup_event_rejected",
+            "cleanup_retry_after": 0,
+            "retry_after": 0,
+            "last_cleanup_event_status": result.status_code,
+            "cleanup_delivery_blocked": True,
+        })
+        return "needs_attention"
+    finally:
+        if guarded_linux_send:
+            cleanup_grant.release_send_boundary()
 
 
 def run_decide_task(
@@ -847,7 +990,10 @@ def run_decide_task(
         record = recovery_store.load(project_id)
         if record is not None:
             try:
-                _deliver_decision_cleanup(client, recovery_store, record, identity)
+                _deliver_decision_cleanup(
+                    client, recovery_store, record, identity,
+                    linux_store=getattr(container_manager, "linux_supervisor_store", None),
+                )
             except Exception:
                 # Durable proof and event identity remain in the journal; the
                 # receipt sweep retries publication without rerunning Decision.
@@ -898,10 +1044,27 @@ def _run_decide_task(
     if record is None or not _same_identity(record, identity):
         return "needs_attention"
     _restore_decision_cleanup_observation(record, runtime_observation)
+    if (
+        isinstance(record.get("cleanup_observation"), dict)
+        and record["cleanup_observation"].get("version") != 2
+        and getattr(container_manager, "linux_supervisor_store", None) is not None
+    ):
+        record.update(
+            status="needs_attention",
+            reason="legacy_cleanup_observation_unresolved",
+            retry_after=0,
+            cleanup_delivery_blocked=True,
+        )
+        recovery_store.save(record)
+        return "needs_attention"
     if record.get("release_key") != release_key or record.get("commit_key") != commit_key:
         record.update(status="needs_attention", reason="recovery_key_changed")
         recovery_store.save(record)
         return "needs_attention"
+    if record["status"] == "done":
+        if record.get("release_outcome") is not None:
+            return _release_result(record, terminal=True)
+        return "success" if record.get("reason") == "plan_committed" else "continue"
     if record["status"] == "release_pending":
         return _release_pending(
             client, recovery_store, record, identity, record["release_outcome"],
@@ -1132,8 +1295,17 @@ def _run_decide_task(
                         record.update(updates)
                         recovery_store.save(record)
 
-                    previous_cleanup_observation = begin_cleanup_observation(
-                        runtime_observation, cleanup_checkpoint,
+                    cleanup_attempt = begin_cleanup_observation(
+                        runtime_observation,
+                        cleanup_checkpoint,
+                        owner_digest=cleanup_owner_digest(
+                            "decide", project_id, record.get("project_instance"),
+                            identity.execution_id, identity.project_epoch,
+                            identity.generation, identity.snapshot_sha256, "decide",
+                        ),
+                        allow_legacy_aggregate=(
+                            getattr(container_manager, "linux_supervisor_store", None) is None
+                        ),
                     )
                     try:
                         result = run_worker_process(
@@ -1150,13 +1322,14 @@ def _run_decide_task(
                             pre_start_admission=admit_process_start,
                             driver=driver,
                             trace_recorder=trace_recorder,
+                            cleanup_attempt=cleanup_attempt,
                         )
                     except WorkerProcessAdmissionError:
                         # Admission was rejected before spawn.  Remove only this
                         # phantom attempt; preserve every earlier observation.
                         rollback_rejected_cleanup_attempt(
                             runtime_observation,
-                            previous_cleanup_observation,
+                            cleanup_attempt,
                             cleanup_checkpoint,
                         )
                         # No provider phase began, so do not create or spool a
@@ -1165,6 +1338,7 @@ def _run_decide_task(
                     record_cleanup_observation(
                         runtime_observation,
                         result,
+                        attempt=cleanup_attempt,
                         attempt_recorded=True,
                     )
                     completed_observation = deepcopy(

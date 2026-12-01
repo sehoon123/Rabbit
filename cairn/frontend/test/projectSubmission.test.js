@@ -5,6 +5,7 @@ import { createTranslator, resolveLocalizedMessage } from "../src/i18n/core.js";
 import {
   PROJECT_REOPEN_DESCRIPTION_SEED,
   buildProjectReopenRequest,
+  buildProjectStatusRequest,
   createProjectStatusController,
   createProjectStatusRefreshRegistry,
   createTextActionDraftController,
@@ -249,6 +250,36 @@ test("project status controller retains the original command across poll, naviga
     },
   });
   assert.equal(controller.getPending("user-a", "project-a"), undefined);
+});
+
+
+test("stopped status binds operator retry policy while active omits it", () => {
+  const stopped = prepareProjectStatusSubmission(
+    null,
+    "user-a",
+    "project-a",
+    "stopped",
+    4,
+    () => "stop-key",
+    "operator_retry_on_resume",
+  );
+  const active = prepareProjectStatusSubmission(
+    null,
+    "user-a",
+    "project-a",
+    "active",
+    5,
+    () => "resume-key",
+  );
+
+  assert.deepEqual(buildProjectStatusRequest(stopped).options.body, {
+    status: "stopped",
+    interruption_policy: "operator_retry_on_resume",
+  });
+  assert.deepEqual(buildProjectStatusRequest(active).options.body, { status: "active" });
+  assert.notEqual(stopped.signature, active.signature);
+  assert.equal(stopped.interruptionPolicy, "operator_retry_on_resume");
+  assert.equal(active.interruptionPolicy, null);
 });
 
 

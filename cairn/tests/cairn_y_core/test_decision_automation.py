@@ -2729,14 +2729,147 @@ def _release_execute(client: TestClient, project_id: str, step_id: str, claim, k
     )
 
 
+def test_fresh_execute_claim_is_rejected_without_mutation_during_active_decision(client) -> None:
+    project_id = _create_project(client, title="active decision execute fence")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "must wait", "creator": "operator"},
+    ).json()
+    decision = _claim(client, project_id, "active-decision-before-execute")
+    assert decision.status_code == 200, decision.text
+    with db.get_conn() as conn:
+        before = (
+            tuple(conn.execute(
+                "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            tuple(conn.execute(
+                "SELECT generation, active_execution_id, worker FROM steps "
+                "WHERE project_id = ? AND id = ?",
+                (project_id, step["id"]),
+            ).fetchone()),
+            conn.execute(
+                "SELECT COUNT(*) FROM executions WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM facts WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+        )
+
+    rejected = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim",
+        headers={"Idempotency-Key": "execute-must-not-cross-active-decision"},
+        json={"worker": "executor"},
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "ACTIVE_DECISION"
+    with db.get_conn() as conn:
+        after = (
+            tuple(conn.execute(
+                "SELECT knowledge_revision, planning_revision, event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            tuple(conn.execute(
+                "SELECT generation, active_execution_id, worker FROM steps "
+                "WHERE project_id = ? AND id = ?",
+                (project_id, step["id"]),
+            ).fetchone()),
+            conn.execute(
+                "SELECT COUNT(*) FROM executions WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM facts WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+        )
+    assert after == before
+
+
+def test_fresh_execute_claim_materializes_expired_decision_under_same_lock(client) -> None:
+    project_id = _create_project(client, title="expired decision execute fence")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "continue", "creator": "operator"},
+    ).json()
+    decision = _claim(client, project_id, "expired-decision-before-execute")
+    assert decision.status_code == 200, decision.text
+    decision_id = decision.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+            "WHERE execution_id = ?",
+            (decision_id,),
+        )
+
+    execute = _claim_execute(
+        client, project_id, step["id"], "execute-after-decision-expiry"
+    )
+
+    with db.get_conn() as conn:
+        expired = conn.execute(
+            "SELECT status, reason FROM executions WHERE execution_id = ?",
+            (decision_id,),
+        ).fetchone()
+        project = conn.execute(
+            "SELECT decide_worker FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        expiry_events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? "
+            "AND execution_id = ? AND type = 'decision.expired'",
+            (project_id, decision_id),
+        ).fetchone()[0]
+    assert tuple(expired) == ("expired", "lease_expired")
+    assert project["decide_worker"] is None
+    assert expiry_events == 1
+    assert execute.headers["X-Rabbit-Execution-Id"] != decision_id
+
+
+def test_decision_claim_preserves_already_running_execute_authority(client) -> None:
+    project_id = _create_project(client, title="execute before decision remains valid")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "already running", "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], "execute-before-decision")
+
+    decision = _claim(client, project_id, "decision-after-execute")
+    assert decision.status_code == 200, decision.text
+    heartbeat = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/heartbeat",
+        headers=_identity_headers(execute, key="execute-heartbeat-during-decision"),
+        json={"worker": "executor"},
+    )
+
+    assert heartbeat.status_code == 200, heartbeat.text
+    assert heartbeat.json()["worker"] == "executor"
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status, generation FROM executions WHERE execution_id = ?",
+            (execute.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()
+        stored_step = conn.execute(
+            "SELECT active_execution_id, generation FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step["id"]),
+        ).fetchone()
+    assert execution["status"] == "running"
+    assert stored_step["active_execution_id"] == execute.headers["X-Rabbit-Execution-Id"]
+    assert stored_step["generation"] == execution["generation"]
+
+
 def test_apply_frontier_uses_live_execute_quarantine_state(client) -> None:
     project_id = _create_project(client, title="quarantined work remains")
     step = client.post(
         f"/projects/{project_id}/steps",
         json={"from": ["origin"], "description": "only work", "priority": 0, "creator": "operator"},
     ).json()
-    decision = _claim(client, project_id, "quarantine-decision")
     execute = _claim_execute(client, project_id, step["id"], "quarantine-execute")
+    decision = _claim(client, project_id, "quarantine-decision")
     assert _release_execute(
         client, project_id, step["id"], execute, "quarantine-release"
     ).status_code == 200
@@ -2754,8 +2887,8 @@ def test_apply_frontier_uses_live_execute_quarantine_state(client) -> None:
         f"/projects/{running_project}/steps",
         json={"from": ["origin"], "description": "running work", "priority": 0, "creator": "operator"},
     ).json()
-    running_decision = _claim(client, running_project, "running-decision")
     _claim_execute(client, running_project, running_step["id"], "running-execute")
+    running_decision = _claim(client, running_project, "running-decision")
     accepted = _apply(
         client,
         running_project,
@@ -2858,7 +2991,7 @@ def test_apply_rejects_missing_frozen_new_step_goal_without_dangling_reference(c
     "step_update",
     [{"priority": 9}, {"action": "abandon"}],
 )
-def test_apply_step_update_is_stale_after_legitimate_execute_claim(
+def test_decision_cannot_update_execute_that_was_running_in_frozen_snapshot(
     client, step_update: dict[str, object],
 ) -> None:
     project_id = _create_project(client, title=f"execute overlap {step_update}")
@@ -2870,8 +3003,8 @@ def test_apply_step_update_is_stale_after_legitimate_execute_claim(
         f"/projects/{project_id}/steps",
         json={"from": ["origin"], "description": "backup frontier", "priority": 0, "creator": "operator"},
     )
-    decision = _claim(client, project_id, f"overlap-{next(iter(step_update))}-decision")
     _claim_execute(client, project_id, step["id"], f"overlap-{next(iter(step_update))}-execute")
+    decision = _claim(client, project_id, f"overlap-{next(iter(step_update))}-decision")
     before = _fresh_apply_state(project_id, decision.headers["X-Rabbit-Execution-Id"])
     rejected = _apply(
         client,
@@ -2881,7 +3014,7 @@ def test_apply_step_update_is_stale_after_legitimate_execute_claim(
         f"overlap-{next(iter(step_update))}-apply",
     )
     assert rejected.status_code == 409, rejected.text
-    assert rejected.json()["detail"]["code"] == "STALE_DECISION_FENCE"
+    assert rejected.json()["detail"]["code"] == "INVALID_PLAN_DELTA"
     assert _fresh_apply_state(project_id, decision.headers["X-Rabbit-Execution-Id"]) == before
 
 
@@ -2898,9 +3031,13 @@ def test_apply_step_update_blocks_partial_execute_overlap(
         f"/projects/{project_id}/steps",
         json={"from": ["origin"], "description": "backup", "priority": 0, "creator": "operator"},
     )
+    execute = (
+        _claim_execute(client, project_id, step["id"], f"partial-{corruption}-execute")
+        if corruption == "claim_event" else None
+    )
     decision = _claim(client, project_id, f"partial-{corruption}-decision")
     if corruption == "claim_event":
-        execute = _claim_execute(client, project_id, step["id"], f"partial-{corruption}-execute")
+        assert execute is not None
         with db.get_conn() as conn:
             conn.execute(
                 "UPDATE events SET payload_json = ? WHERE execution_id = ? "
@@ -2928,7 +3065,9 @@ def test_apply_step_update_blocks_partial_execute_overlap(
         f"partial-{corruption}-apply",
     )
     assert rejected.status_code == 409, rejected.text
-    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    assert rejected.json()["detail"]["code"] == (
+        "INVALID_PLAN_DELTA" if corruption == "claim_event" else "INVALID_PROJECT_HISTORY"
+    )
     assert _fresh_apply_state(project_id, execution_id) == before
 
 
@@ -2943,8 +3082,8 @@ def test_completion_treats_post_freeze_execute_release_as_inert_quarantine(clien
         f"/projects/{project_id}/steps",
         json={"from": ["origin"], "description": "quarantine me", "priority": 0, "creator": "operator"},
     ).json()
-    decision = _claim(client, project_id, "completion-quarantine-decision")
     execute = _claim_execute(client, project_id, step["id"], "completion-quarantine-execute")
+    decision = _claim(client, project_id, "completion-quarantine-decision")
     with db.get_conn() as conn:
         conn.execute(
             "UPDATE events SET payload_json = ? WHERE project_id = ? AND execution_id = ? "
@@ -7643,7 +7782,7 @@ def test_terminal_decision_rejects_stopped_status_without_epoch_transition(clien
 
 
 @pytest.mark.parametrize("terminal", ["release", "expiry"])
-def test_step_update_is_stale_after_committed_execute_lifecycle(
+def test_decision_cannot_update_execute_from_frozen_snapshot_after_lifecycle_change(
     client, monkeypatch, terminal: str,
 ) -> None:
     project_id = _create_project(client, title=f"execute lifecycle {terminal}")
@@ -7655,8 +7794,8 @@ def test_step_update_is_stale_after_committed_execute_lifecycle(
         f"/projects/{project_id}/steps",
         json={"from": ["origin"], "description": "backup", "priority": 0, "creator": "operator"},
     )
-    decision = _claim(client, project_id, f"lifecycle-{terminal}-decision")
     execute = _claim_execute(client, project_id, step["id"], f"lifecycle-{terminal}-execute")
+    decision = _claim(client, project_id, f"lifecycle-{terminal}-decision")
     if terminal == "release":
         assert _release_execute(
             client, project_id, step["id"], execute, f"lifecycle-{terminal}-terminal"
@@ -7672,7 +7811,7 @@ def test_step_update_is_stale_after_committed_execute_lifecycle(
         f"lifecycle-{terminal}-apply",
     )
     assert rejected.status_code == 409, rejected.text
-    assert rejected.json()["detail"]["code"] == "STALE_DECISION_FENCE"
+    assert rejected.json()["detail"]["code"] == "INVALID_PLAN_DELTA"
 
 
 def test_apply_rejects_terminal_decision_reason_swapped_from_release(client) -> None:

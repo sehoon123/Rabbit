@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
+import threading
+import time
+
 import requests
 from click.testing import CliRunner
 import pytest
@@ -16,7 +21,22 @@ from cairn.dispatcher.protocol.client import (
     validate_decision_state_response,
     validate_scheduling_project_response,
 )
+from cairn.dispatcher.runtime.cleanup_delivery import (
+    CleanupDeliveryStore,
+    deliver_cleanup_record,
+)
+from cairn.dispatcher.runtime.cleanup_recovery import reconcile_current_linux_cleanup
+from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorStore
+from cairn.dispatcher.runtime.runtime_terminal import (
+    cleanup_owner_digest,
+    cleanup_payload,
+    reconcile_linux_cleanup_observation,
+)
+from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
 from cairn.dispatcher.scheduler.loop import resolve_runtime_root
+from cairn.dispatcher.tasks.decide import run_decision_receipt_recovery
+from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.dispatcher.runtime.startup_healthcheck import (    StartupHealthcheckResult,
     format_failure_summary,
 )
@@ -34,7 +54,7 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
     second = runner.invoke(main, ["migrate", "--db-path", str(path)])
 
     assert first.exit_code == 0, first.output
-    assert "migration 8 applied" in first.output
+    assert "migration 9 applied" in first.output
     assert second.exit_code == 0, second.output
     assert "already current" in second.output
     with db.get_conn() as conn:
@@ -50,6 +70,7 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
         (db.V6_SCHEMA_VERSION, db.V6_SOURCE_ID, db.V6_MIGRATION_CHECKSUM),
         (db.V7_SCHEMA_VERSION, db.V7_SOURCE_ID, db.V7_MIGRATION_CHECKSUM),
         (db.V8_SCHEMA_VERSION, db.V8_SOURCE_ID, db.V8_MIGRATION_CHECKSUM),
+        (db.V9_SCHEMA_VERSION, db.V9_SOURCE_ID, db.V9_MIGRATION_CHECKSUM),
     ]
 
 
@@ -201,6 +222,31 @@ def test_scheduling_project_client_validates_bounded_step_generation_authority()
         validate_scheduling_project_response(
             detail.model_dump(mode="json", by_alias=True),
             headers,
+            project_id="proj_001",
+        )
+
+
+def test_marked_complete_generation_map_rejects_missing_or_ordinary_only_shape() -> None:
+    quarantined = make_step("s001")
+    quarantined.abandoned = True
+    ordinary = make_step("s002")
+    ordinary.worker = None
+    detail = make_project(steps=[quarantined, ordinary])
+    body = detail.model_dump(mode="json", by_alias=True)
+    base = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": "1",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "1",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": '["s001"]',
+        "X-Rabbit-Scheduling-Decision-Trigger": "none",
+        "X-Rabbit-Scheduling-Step-Generations-Format": "complete-v1",
+    }
+
+    with pytest.raises(ValueError, match="contradictory"):
+        validate_scheduling_project_response(body, base, project_id="proj_001")
+    with pytest.raises(ValueError, match="malformed"):
+        validate_scheduling_project_response(
+            body,
+            base | {"X-Rabbit-Scheduling-Step-Generations": '{"s002":3}'},
             project_id="proj_001",
         )
 
@@ -760,6 +806,754 @@ def test_retry_safe_reconciliation_client_rejects_invalid_expected_epoch(
             note="verified",
             idempotency_key="key",
         )
+
+
+class _RuntimeRedirectAdapter(requests.adapters.BaseAdapter):
+    def __init__(
+        self,
+        status_code: int,
+        payload: object,
+        location: str = "http://attacker.invalid/capture",
+    ) -> None:
+        self.status_code = status_code
+        self.payload = payload
+        self.location = location
+        self.requests: list[requests.PreparedRequest] = []
+
+    def send(self, request, **_kwargs):
+        self.requests.append(request)
+        response = requests.Response()
+        response.status_code = self.status_code
+        response.url = request.url
+        response.request = request
+        response.headers["Location"] = self.location
+        if self.payload is None:
+            response._content = b""
+        else:
+            response.headers["Content-Type"] = "application/json"
+            response._content = json.dumps(self.payload, separators=(",", ":")).encode()
+        response._content_consumed = True
+        return response
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload"),
+    [
+        (409, {"detail": "ordinary conflict"}),
+        (409, {"detail": "CLEANUP_EXECUTION_ACTIVE"}),
+        (307, None),
+    ],
+)
+def test_runtime_event_single_attempt_real_adapter_preserves_location_classification(
+    status_code: int, payload: object,
+) -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=2,
+        generation=3,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    client = CairnClient("http://server/")
+    session = client._session()
+    adapter = _RuntimeRedirectAdapter(status_code, payload)
+    session.mount("http://", adapter)
+
+    result = client.record_runtime_event(
+        "proj_001",
+        identity,
+        1,
+        "cleanup_confirmed",
+        {
+            "supervisor_id": "windows-job-object-v1",
+            "processes_remaining": 0,
+            "reaped": True,
+            "pipes_drained": True,
+            "note": "owned Job is empty",
+        },
+        "stable-cleanup-key",
+        single_attempt=True,
+    )
+
+    assert result.status_code == status_code
+    assert result.uncertain is False
+    assert result.data == payload
+    assert len(adapter.requests) == 1
+    assert adapter.requests[0].method == "POST"
+    assert adapter.requests[0].url.endswith(
+        "/projects/proj_001/executions/00000000-0000-4000-8000-000000000001/events"
+    )
+
+
+def test_decision_state_get_real_adapter_does_not_follow_redirect() -> None:
+    identity = DecisionIdentity.from_headers(_decision_headers())
+    client = CairnClient("http://server/")
+    session = client._session()
+    adapter = _RuntimeRedirectAdapter(307, None)
+    session.mount("http://", adapter)
+
+    result = client.get_decision_state("proj_001", identity)
+
+    assert result.status_code == 307
+    assert result.uncertain is False
+    assert len(adapter.requests) == 1
+    assert adapter.requests[0].method == "GET"
+    assert adapter.requests[0].url.endswith(
+        f"/projects/proj_001/decisions/{identity.execution_id}/state"
+    )
+
+
+def test_decision_state_get_converts_malformed_307_location_without_parsing_it() -> None:
+    identity = DecisionIdentity.from_headers(_decision_headers())
+    client = CairnClient("http://server/")
+    session = client._session()
+    adapter = _RuntimeRedirectAdapter(307, None, location="http://[")
+    session.mount("http://", adapter)
+
+    result = client.get_decision_state("proj_001", identity)
+
+    assert result.status_code == 307
+    assert result.uncertain is False
+    assert len(adapter.requests) == 1
+    assert adapter.requests[0].method == "GET"
+
+
+def test_decision_state_get_treats_non_redirect_location_as_ordinary_response() -> None:
+    identity = DecisionIdentity.from_headers(_decision_headers())
+    client = CairnClient("http://server/")
+    session = client._session()
+    payload = {"detail": "ordinary conflict"}
+    adapter = _RuntimeRedirectAdapter(409, payload, location="http://[")
+    session.mount("http://", adapter)
+
+    result = client.get_decision_state("proj_001", identity)
+
+    assert result.status_code == 409
+    assert result.data == payload
+    assert result.uncertain is False
+    assert len(adapter.requests) == 1
+
+
+_CLEANUP_EXECUTION_ID = "11111111-1111-4111-8111-111111111111"
+_CLEANUP_ATTEMPT_ID = "2" * 32
+
+
+def _cleanup_owner_parts(kind: str) -> list:
+    if kind == "execute":
+        return [
+            "execute", "project", "project-created", "step", "step-created",
+            _CLEANUP_EXECUTION_ID, 1, 1, "execute",
+        ]
+    return [
+        "decide", "project", ["project-created"], _CLEANUP_EXECUTION_ID,
+        1, 1, "5" * 64, "decide",
+    ]
+
+
+def _pending_cleanup_observation(kind: str) -> dict:
+    parts = _cleanup_owner_parts(kind)
+    owner = str(cleanup_owner_digest(*parts))
+    return {
+        "version": 2,
+        "attempts": [{
+            "attempt_id": _CLEANUP_ATTEMPT_ID,
+            "owner_digest": owner,
+            "owner_parts": parts,
+            "state": "pending",
+            "supervisor_id": None,
+            "processes_remaining": None,
+            "reaped": False,
+            "pipes_drained": True,
+            "evidence_sha256": None,
+        }],
+        "process_count": 1,
+        "confirmed_count": 0,
+        "confirmed_empty": False,
+        "pipes_drained": True,
+        "supervisor_id": None,
+    }
+
+
+def _cleanup_sender_record(kind: str) -> dict:
+    observation = _pending_cleanup_observation(kind)
+    if kind == "execute":
+        return {
+            "execution_id": _CLEANUP_EXECUTION_ID,
+            "project_id": "project",
+            "step_id": "step",
+            "instance": ["project-created", "step-created"],
+            "status": "done",
+            "commit_key": "commit-key",
+            "project_epoch": 1,
+            "generation": 1,
+            "lease_expires_at": "2099-01-01T00:00:00Z",
+            "runtime_terminal_recorded": True,
+            "runtime_seq": 1,
+            "runtime_terminal_key": "terminal-key",
+            "runtime_event": {
+                "runtime_seq": 1,
+                "type": "runtime_terminal",
+                "payload": {
+                    "outcome": "settled", "exit_code": None, "reason": None,
+                },
+            },
+            "cleanup_event_key": "stable-cleanup-key",
+            "cleanup_observation": observation,
+            "retry_after": 0,
+        }
+    return {
+        "execution_id": _CLEANUP_EXECUTION_ID,
+        "project_id": "project",
+        "project_instance": ["project-created"],
+        "version": 2,
+        "status": "done",
+        "worker": "decision-worker",
+        "worker_identity": "worker-identity",
+        "trigger": "trigger",
+        "claim_key": "claim-key",
+        "commit_key": "commit-key",
+        "release_key": "release-key",
+        "claim_attempts": 1,
+        "commit_attempts": 1,
+        "release_attempts": 0,
+        "failure_accounted": False,
+        "retry_after": 0,
+        "created_at": 1.0,
+        "project_epoch": 1,
+        "generation": 1,
+        "lease_expires_at": "2099-01-01T00:00:00Z",
+        "knowledge_revision": 2,
+        "planning_revision": 3,
+        "event_seq": 4,
+        "snapshot_sha256": "5" * 64,
+        "cleanup_event_key": "decision-cleanup-key",
+        "cleanup_observation": observation,
+        "cleanup_retry_after": 0,
+    }
+
+
+def _write_cleanup_helper(linux: LinuxSupervisorStore, record: dict) -> None:
+    attempt = record["cleanup_observation"]["attempts"][0]
+    helper = {
+        "version": 1,
+        "attempt_id": _CLEANUP_ATTEMPT_ID,
+        "owner_digest": attempt["owner_digest"],
+        "supervisor_id": "linux-subreaper-v1",
+        "state": "complete",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "helper_pid": 10,
+        "helper_start_ticks": 20,
+        "target_started": True,
+        "target_pid": 11,
+        "target_start_ticks": 21,
+        "target_returncode": 0,
+        "shutdown_reason": "normal_exit",
+        "root_reaped": True,
+        "adopted_reaped": 0,
+        "processes_remaining": 0,
+        "completed_at_unix_ns": 1,
+        "failure": None,
+    }
+    encoded = json.dumps(
+        helper, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode()
+    spec = linux.spec(_CLEANUP_ATTEMPT_ID, attempt["owner_digest"], 1)
+    spec.record_path.write_bytes(encoded)
+    Path(str(spec.record_path) + ".durable").write_text(
+        hashlib.sha256(encoded).hexdigest(), encoding="ascii",
+    )
+
+
+def _cleanup_sender_stores(tmp_path: Path) -> dict:
+    return {
+        "step_store": StepRecoveryStore(tmp_path / "steps"),
+        "decision_store": DecisionRecoveryStore(tmp_path / "decisions"),
+        "linux_store": LinuxSupervisorStore(tmp_path / "linux"),
+        "cleanup_delivery_store": CleanupDeliveryStore(tmp_path / "delivery"),
+    }
+
+
+def _freeze_cleanup_sender_record(record: dict, kind: str, linux: LinuxSupervisorStore) -> None:
+    assert reconcile_linux_cleanup_observation(record["cleanup_observation"], linux)
+    payload = cleanup_payload(record["cleanup_observation"])
+    record.update(
+        status="cleanup_event_pending",
+        cleanup_payload=payload,
+        cleanup_confirmed=False,
+        cleanup_post_event_status="done",
+        retry_after=0,
+        cleanup_event={
+            "runtime_seq": 2 if kind == "execute" else 1,
+            "type": "cleanup_confirmed",
+            "payload": payload,
+        },
+    )
+
+
+def _seed_canonical_cleanup_sender(tmp_path: Path, kind: str) -> tuple[dict, dict, object]:
+    stores = _cleanup_sender_stores(tmp_path)
+    record = _cleanup_sender_record(kind)
+    linux = stores["linux_store"]
+    _write_cleanup_helper(linux, record)
+    _freeze_cleanup_sender_record(record, kind, linux)
+    store = stores["step_store"] if kind == "execute" else stores["decision_store"]
+    key = ("project", "step") if kind == "execute" else ("project",)
+    store.save(record)
+    scan = reconcile_current_linux_cleanup(**stores)
+    return stores, {"store": store, "key": key}, scan.canonical_authorized[
+        _CLEANUP_EXECUTION_ID
+    ]
+
+
+def _seed_archive_cleanup_sender(tmp_path: Path, kind: str) -> tuple[dict, object]:
+    stores = _cleanup_sender_stores(tmp_path)
+    record = _cleanup_sender_record(kind)
+    _write_cleanup_helper(stores["linux_store"], record)
+    archive_store = stores["step_store"] if kind == "execute" else stores["decision_store"]
+    (archive_store.root / "archived-cleanup.json").write_text(
+        json.dumps(record), encoding="utf-8",
+    )
+    imported = reconcile_current_linux_cleanup(**stores)
+    assert not imported.authorized
+    scan = reconcile_current_linux_cleanup(**stores)
+    return stores, scan.authorized[_CLEANUP_EXECUTION_ID]
+
+
+class _CleanupSenderAdapter(requests.adapters.BaseAdapter):
+    def __init__(
+        self,
+        post_status: int,
+        post_payload: object,
+        *,
+        malformed_state_redirect: bool = False,
+    ) -> None:
+        self.post_status = post_status
+        self.post_payload = post_payload
+        self.malformed_state_redirect = malformed_state_redirect
+        self.requests: list[requests.PreparedRequest] = []
+
+    def send(self, request, **_kwargs):
+        self.requests.append(request)
+        response = requests.Response()
+        response.url = request.url
+        response.request = request
+        if request.method == "GET" and self.malformed_state_redirect:
+            response.status_code = 307
+            response.headers["Location"] = "http://["
+            response._content = b""
+        elif request.method == "GET":
+            response.status_code = 200
+            response.headers["Content-Type"] = "application/json"
+            response._content = json.dumps({
+                "project_id": "project",
+                "execution_id": _CLEANUP_EXECUTION_ID,
+                "owner_actor": "service:dispatcher",
+                "project_epoch": 1,
+                "generation": 1,
+                "status": "succeeded",
+                "reason": None,
+                "lease_expires_at": None,
+                "current": False,
+                "project_status": "stopped",
+            }, separators=(",", ":")).encode()
+        else:
+            response.status_code = self.post_status
+            response.headers["Location"] = "http://attacker.invalid/capture"
+            if self.post_payload is None:
+                response._content = b""
+            else:
+                response.headers["Content-Type"] = "application/json"
+                response._content = json.dumps(
+                    self.post_payload, separators=(",", ":"),
+                ).encode()
+        response._content_consumed = True
+        return response
+
+    def close(self):
+        pass
+
+
+def _run_real_cleanup_sender(
+    sender: str, client: CairnClient, stores: dict, lane: dict | None, capability,
+) -> str:
+    if sender == "canonical-execute":
+        return run_runtime_event_task(
+            client,
+            "project",
+            "step",
+            stores["step_store"],
+            linux_store=stores["linux_store"],
+            cleanup_grant=capability,
+        )
+    if sender == "canonical-decision":
+        return run_decision_receipt_recovery(
+            client,
+            stores["decision_store"],
+            stores["decision_store"].load("project"),
+            linux_store=stores["linux_store"],
+            cleanup_grant=capability,
+        )
+    return deliver_cleanup_record(
+        client,
+        stores["cleanup_delivery_store"],
+        _CLEANUP_EXECUTION_ID,
+        capability=capability,
+    )
+
+
+@pytest.mark.parametrize(
+    ("post_status", "post_payload"),
+    [
+        (409, {"detail": "ordinary conflict"}),
+        (307, None),
+        (409, {"detail": "CLEANUP_EXECUTION_ACTIVE"}),
+        (409, {"detail": "Runtime lifecycle event conflict"}),
+    ],
+)
+@pytest.mark.parametrize(
+    ("sender", "kind"),
+    [
+        ("canonical-execute", "execute"),
+        ("canonical-decision", "decide"),
+        ("archive", "execute"),
+    ],
+)
+def test_real_adapter_cleanup_senders_durably_classify_redirects_and_active_defer(
+    tmp_path: Path,
+    sender: str,
+    kind: str,
+    post_status: int,
+    post_payload: object,
+) -> None:
+    if sender == "archive":
+        stores, capability = _seed_archive_cleanup_sender(tmp_path, kind)
+        lane = None
+        before = stores["cleanup_delivery_store"].load(_CLEANUP_EXECUTION_ID)
+    else:
+        stores, lane, capability = _seed_canonical_cleanup_sender(tmp_path, kind)
+        before = lane["store"].load(*lane["key"])
+    frozen_event = json.loads(json.dumps(before["cleanup_event"]))
+    frozen_key = before["cleanup_event_key"]
+    frozen_fence = tuple(before[name] for name in (
+        "execution_id", "project_epoch", "generation", "lease_expires_at",
+    ))
+    adapter = _CleanupSenderAdapter(post_status, post_payload)
+    client = CairnClient("http://server/")
+    client._session().mount("http://", adapter)
+    started = time.time()
+
+    result = _run_real_cleanup_sender(sender, client, stores, lane, capability)
+
+    kept = (
+        stores["cleanup_delivery_store"].load(_CLEANUP_EXECUTION_ID)
+        if sender == "archive"
+        else lane["store"].load(*lane["key"])
+    )
+    assert [request.method for request in adapter.requests] == (
+        ["GET", "POST"] if sender == "canonical-decision" else ["POST"]
+    )
+    posted = adapter.requests[-1]
+    assert json.loads(posted.body) == frozen_event
+    assert posted.headers["Idempotency-Key"] == frozen_key
+    assert posted.headers["X-Rabbit-Execution-Id"] == frozen_fence[0]
+    assert posted.headers["X-Rabbit-Project-Epoch"] == str(frozen_fence[1])
+    assert posted.headers["X-Rabbit-Generation"] == str(frozen_fence[2])
+    assert kept["cleanup_event"] == frozen_event
+    assert kept["cleanup_event_key"] == frozen_key
+    assert tuple(kept[name] for name in (
+        "execution_id", "project_epoch", "generation", "lease_expires_at",
+    )) == frozen_fence
+    if post_payload in (
+        {"detail": "CLEANUP_EXECUTION_ACTIVE"},
+        {"detail": "Runtime lifecycle event conflict"},
+    ):
+        assert result in {"pending", "cleanup_pending"}
+        expected_status = "pending" if sender == "archive" else "cleanup_event_pending"
+        assert kept["status"] == expected_status
+        deadline = kept[
+            "cleanup_retry_after" if sender == "canonical-decision" else "retry_after"
+        ]
+        assert deadline >= started + 4
+    else:
+        assert result == "needs_attention"
+        assert kept["status"] == "needs_attention"
+        if sender != "archive":
+            assert kept["cleanup_delivery_blocked"] is True
+        fresh = reconcile_current_linux_cleanup(**stores)
+        assert _CLEANUP_EXECUTION_ID not in fresh.authorized
+        assert _CLEANUP_EXECUTION_ID not in fresh.canonical_authorized
+
+
+@pytest.mark.parametrize("sender", ["canonical-execute", "archive"])
+def test_legacy_generic_cleanup_conflict_retries_same_frozen_request(
+    tmp_path: Path, sender: str,
+) -> None:
+    if sender == "archive":
+        stores, capability = _seed_archive_cleanup_sender(tmp_path, "execute")
+        lane = None
+        before = stores["cleanup_delivery_store"].load(_CLEANUP_EXECUTION_ID)
+    else:
+        stores, lane, capability = _seed_canonical_cleanup_sender(tmp_path, "execute")
+        before = lane["store"].load(*lane["key"])
+    frozen_event = json.loads(json.dumps(before["cleanup_event"]))
+    frozen_key = before["cleanup_event_key"]
+    first_adapter = _CleanupSenderAdapter(
+        409, {"detail": "Runtime lifecycle event conflict"},
+    )
+    first_client = CairnClient("http://server/")
+    first_client._session().mount("http://", first_adapter)
+
+    assert _run_real_cleanup_sender(
+        sender, first_client, stores, lane, capability,
+    ) == "pending"
+    if sender == "archive":
+        pending = stores["cleanup_delivery_store"].load(_CLEANUP_EXECUTION_ID)
+        pending["retry_after"] = 0
+        stores["cleanup_delivery_store"].save(pending)
+    else:
+        pending = lane["store"].load(*lane["key"])
+        pending["retry_after"] = 0
+        lane["store"].save(pending)
+
+    fresh = reconcile_current_linux_cleanup(**stores)
+    for _ in range(3):
+        grants = (
+            fresh.authorized if sender == "archive" else fresh.canonical_authorized
+        )
+        if _CLEANUP_EXECUTION_ID in grants:
+            break
+        fresh = reconcile_current_linux_cleanup(**stores)
+    capability = grants[_CLEANUP_EXECUTION_ID]
+    success_adapter = _CleanupSenderAdapter(200, {
+        "execution_id": _CLEANUP_EXECUTION_ID,
+        "runtime_seq": 2,
+        "type": "cleanup_confirmed",
+        "event_seq": 2,
+        "cleanup_confirmed": True,
+    })
+    success_client = CairnClient("http://server/")
+    success_client._session().mount("http://", success_adapter)
+
+    assert _run_real_cleanup_sender(
+        sender, success_client, stores, lane, capability,
+    ) == "delivered"
+    retried = success_adapter.requests[-1]
+    assert retried.headers["Idempotency-Key"] == frozen_key
+    assert json.loads(retried.body) == frozen_event
+    assert len(first_adapter.requests) == len(success_adapter.requests) == 1
+
+
+def test_real_adapter_malformed_decision_redirect_blocks_canonical_and_archive_lanes(
+    tmp_path: Path,
+) -> None:
+    for lane_name in ("canonical", "archive"):
+        lane_root = tmp_path / lane_name
+        if lane_name == "canonical":
+            stores, lane, capability = _seed_canonical_cleanup_sender(lane_root, "decide")
+        else:
+            stores, capability = _seed_archive_cleanup_sender(lane_root, "decide")
+            lane = None
+        adapter = _CleanupSenderAdapter(
+            200, {}, malformed_state_redirect=True,
+        )
+        client = CairnClient("http://server/")
+        client._session().mount("http://", adapter)
+
+        assert _run_real_cleanup_sender(
+            "canonical-decision" if lane_name == "canonical" else "archive",
+            client,
+            stores,
+            lane,
+            capability,
+        ) == "needs_attention"
+        kept = (
+            lane["store"].load(*lane["key"])
+            if lane_name == "canonical"
+            else stores["cleanup_delivery_store"].load(_CLEANUP_EXECUTION_ID)
+        )
+        assert kept["status"] == "needs_attention"
+        assert kept["reason"] == "cleanup_authority_rejected:redirect"
+        if lane_name == "canonical":
+            assert kept["cleanup_delivery_blocked"] is True
+        assert [request.method for request in adapter.requests] == ["GET"]
+
+        fresh = reconcile_current_linux_cleanup(**stores)
+        assert _CLEANUP_EXECUTION_ID not in fresh.authorized
+        assert _CLEANUP_EXECUTION_ID not in fresh.canonical_authorized
+        if lane_name == "canonical":
+            assert run_decision_receipt_recovery(
+                client,
+                stores["decision_store"],
+                stores["decision_store"].load("project"),
+                linux_store=stores["linux_store"],
+                cleanup_grant=None,
+            ) == "needs_attention"
+        else:
+            assert deliver_cleanup_record(
+                client,
+                stores["cleanup_delivery_store"],
+                _CLEANUP_EXECUTION_ID,
+                capability=None,
+            ) == "needs_attention"
+        assert [request.method for request in adapter.requests] == ["GET"]
+
+
+def test_execute_exact_state_rejects_non_authoritative_203() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=2,
+        generation=3,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    response = requests.Response()
+    response.status_code = 203
+    response.headers.update({
+        "Content-Type": "application/json",
+        "X-Rabbit-Execution-Id": identity.execution_id,
+        "X-Rabbit-Project-Epoch": "2",
+        "X-Rabbit-Generation": "3",
+    })
+    response._content = json.dumps({
+        "project_id": "project",
+        "step_id": "step",
+        "execution_id": identity.execution_id,
+        "owner_actor": "service:dispatcher",
+        "project_epoch": 2,
+        "generation": 3,
+        "status": "succeeded",
+        "current": False,
+        "project_status": "stopped",
+    }).encode()
+    response._content_consumed = True
+
+    class Session:
+        @staticmethod
+        def get(*_args, **_kwargs):
+            return response
+
+    client = CairnClient("http://server/")
+    client._local.session = Session()
+    result = client.get_execute_execution_state("project", "step", identity)
+
+    assert result.status_code == 203
+    assert result.uncertain is True
+    assert not result.ok
+
+
+def test_guarded_runtime_response_has_absolute_trickle_deadline() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=2,
+        generation=3,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        calls = 0
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            type(self).calls += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            body = b'{"execution_id":"' + identity.execution_id.encode() + b'"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            for byte in body:
+                try:
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+                time.sleep(0.05)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = CairnClient(
+            f"http://127.0.0.1:{server.server_address[1]}", timeout=0.2,
+        )
+        started = time.monotonic()
+        result = client.record_runtime_event(
+            "project", identity, 2, "cleanup_confirmed",
+            {
+                "supervisor_id": "linux-subreaper-v1",
+                "processes_remaining": 0,
+                "reaped": True,
+                "pipes_drained": True,
+                "note": "bounded cleanup",
+            },
+            "stable-cleanup-key",
+            single_attempt=True,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+
+    assert result.uncertain is True
+    assert not result.ok
+    assert Handler.calls == 1
+    assert elapsed < 0.75
+
+
+def test_guarded_runtime_response_size_cap_is_uncertain_and_single_attempt() -> None:
+    identity = ExecuteIdentity(
+        execution_id="00000000-0000-4000-8000-000000000001",
+        project_epoch=2,
+        generation=3,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    class Adapter(requests.adapters.BaseAdapter):
+        def __init__(self):
+            self.calls = 0
+
+        def send(self, request, **_kwargs):
+            self.calls += 1
+            response = requests.Response()
+            response.status_code = 200
+            response.request = request
+            response.url = request.url
+            response.headers.update({
+                "Content-Type": "application/json",
+                "Content-Length": str(64 * 1024 + 1),
+            })
+            response._content = b"{}"
+            response._content_consumed = True
+            return response
+
+        def close(self):
+            pass
+
+    adapter = Adapter()
+    client = CairnClient("http://server/")
+    client._session().mount("http://", adapter)
+    result = client.record_runtime_event(
+        "project", identity, 2, "cleanup_confirmed",
+        {
+            "supervisor_id": "linux-subreaper-v1",
+            "processes_remaining": 0,
+            "reaped": True,
+            "pipes_drained": True,
+            "note": "bounded cleanup",
+        },
+        "stable-cleanup-key",
+        single_attempt=True,
+    )
+
+    assert result.uncertain is True
+    assert not result.ok
+    assert adapter.calls == 1
 
 
 def test_runtime_event_retries_5xx_once_with_same_key_path_headers_and_body() -> None:

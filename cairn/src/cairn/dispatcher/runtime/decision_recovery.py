@@ -11,18 +11,22 @@ import threading
 import time
 import uuid
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from cairn.dispatcher.protocol.client import DecisionIdentity
+from cairn.dispatcher.runtime.cleanup_recovery import cleanup_event_matches
 from cairn.dispatcher.runtime.fs import (
     fsync_directory_if_supported,
+    load_unique_json,
+    read_bounded_regular_file,
+    RecoveryNamespaceLock,
     restrict_private_directory,
 )
+from cairn.dispatcher.runtime.runtime_terminal import validate_cleanup_observation
 from cairn.server.models import (
     PlanDeltaRequest,
     ProjectDetail,
     ProjectMeta,
-    RuntimeLifecycleEventRequest,
 )
 
 
@@ -50,6 +54,7 @@ _NON_RUNNABLE_TRACE_STATUSES = {
     "cleanup_event_pending", "done",
 }
 _MAX_REASON = 512
+_MAX_CHECKPOINT_BYTES = 32 * 1024 * 1024
 _CONTEXT_POLICY = "rabbit:decision-context:full-v1"
 _ALLOWED_FIELDS = {
     "version", "project_id", "project_instance", "status", "worker",
@@ -65,7 +70,6 @@ _ALLOWED_FIELDS = {
     "cleanup_post_event_status", "cleanup_retry_after",
     "cleanup_delivery_blocked", "last_cleanup_event_status",
 }
-_RUNTIME_EVENT_ADAPTER = TypeAdapter(RuntimeLifecycleEventRequest)
 
 
 class DecisionRecoveryStore:
@@ -73,6 +77,8 @@ class DecisionRecoveryStore:
         self.root = root
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         restrict_private_directory(root)
+        self._lock = threading.RLock()
+        self._namespace_lock = RecoveryNamespaceLock(root)
         self._confirmed_save_lock = threading.Lock()
         self._confirmed_saves: dict[str, tuple[object, ...]] = {}
 
@@ -80,15 +86,29 @@ class DecisionRecoveryStore:
         digest = hashlib.sha256(project_id.encode()).hexdigest()
         return self.root / f"{digest}.json"
 
-    def load(self, project_id: str) -> dict | None:
+    def load_with_digest(self, project_id: str) -> tuple[dict | None, str | None]:
+        """Load one validated checkpoint and the digest of those exact bytes."""
         path = self._path(project_id)
-        if not path.exists():
-            return None
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
+            encoded = read_bounded_regular_file(
+                path, minimum=2, maximum=_MAX_CHECKPOINT_BYTES,
+            )
+        except FileNotFoundError:
+            return None, None
+        except (OSError, ValueError):
+            return {
+                "version": 1,
+                "project_id": project_id,
+                "status": "needs_attention",
+                "reason": "checkpoint_unreadable",
+            }, None
+        try:
+            # Preserve the historical strict UTF-8 contract. Passing bytes
+            # directly to json.loads would accept BOM and UTF-16/32 journals.
+            value = load_unique_json(encoded.decode("utf-8"))
             version = self._raw_checkpoint_version(value)
             self._validate(value, project_id, version=version)
-            return value
+            return value, hashlib.sha256(encoded).hexdigest()
         except (
             OSError, ValueError, ValidationError, UnicodeError,
             KeyError, TypeError, OverflowError, RecursionError,
@@ -100,34 +120,75 @@ class DecisionRecoveryStore:
                 "project_id": project_id,
                 "status": "needs_attention",
                 "reason": "checkpoint_unreadable",
-            }
+            }, None
+
+    def load(self, project_id: str) -> dict | None:
+        record, _digest = self.load_with_digest(project_id)
+        return record
 
     def for_project(self, project: ProjectMeta | ProjectDetail) -> dict | None:
         meta = project.project if isinstance(project, ProjectDetail) else project
-        record = self.load(meta.id)
+        record, digest = self.load_with_digest(meta.id)
         instance = [meta.created_at]
-        if record and record.get("project_instance") is not None:
-            if record["project_instance"] != instance:
+        if (
+            record
+            and digest is not None
+            and record.get("reason") != "checkpoint_identity_isolated"
+            and record.get("project_instance") is not None
+            and record["project_instance"] != instance
+        ):
+            with self._lock, self._namespace_lock:
+                current, current_digest = self.load_with_digest(meta.id)
+                if current_digest != digest:
+                    # A CAS miss is another live checkpoint, never evidence of
+                    # absence. Return it so ordinary admission remains fenced.
+                    return current
+                if (
+                    current is None
+                    or current.get("reason") == "checkpoint_identity_isolated"
+                    or current.get("project_instance") == instance
+                ):
+                    return current
                 os.replace(
                     self._path(meta.id),
                     self.root / f"archived-{uuid.uuid4().hex}.json",
                 )
                 self._fsync_directory()
-                return None
+            return None
         return record
 
     def archive(self, project_id: str) -> bool:
         """Preserve a completed Decision checkpoint before its next generation."""
-        path = self._path(project_id)
-        if not path.exists():
-            return False
-        os.replace(path, self.root / f"archived-{uuid.uuid4().hex}.json")
-        self._fsync_directory()
-        with self._confirmed_save_lock:
-            self._confirmed_saves.pop(project_id, None)
-        return True
+        with self._lock, self._namespace_lock:
+            path = self._path(project_id)
+            if not path.exists():
+                return False
+            os.replace(path, self.root / f"archived-{uuid.uuid4().hex}.json")
+            self._fsync_directory()
+            with self._confirmed_save_lock:
+                self._confirmed_saves.pop(project_id, None)
+            return True
 
     def save(self, value: dict) -> None:
+        with self._lock, self._namespace_lock:
+            self._save_locked(value)
+
+    def save_if_digest(self, value: dict, expected_sha256: str) -> bool:
+        """Durably save only while the exact checkpoint bytes remain current."""
+        path = self._path(value.get("project_id"))
+        with self._lock, self._namespace_lock:
+            try:
+                encoded = read_bounded_regular_file(
+                    path, minimum=2, maximum=_MAX_CHECKPOINT_BYTES,
+                )
+            except (OSError, ValueError):
+                return False
+            if hashlib.sha256(encoded).hexdigest() != expected_sha256:
+                return False
+            self._save_locked(value)
+            return True
+
+    def _save_locked(self, value: dict) -> None:
         raw_version = self._raw_checkpoint_version(value)
         self._validate_v2_plain_json_tree(value, raw_version)
         persisted = dict(dict.items(value))
@@ -264,6 +325,8 @@ class DecisionRecoveryStore:
             raise ValueError("invalid cleanup confirmation")
         if type(value.get("cleanup_delivery_blocked", False)) is not bool:
             raise ValueError("invalid cleanup delivery block")
+        if value.get("cleanup_observation") is not None:
+            validate_cleanup_observation(value["cleanup_observation"])
         cleanup_event_key = value.get("cleanup_event_key")
         if cleanup_event_key is not None and (
             not isinstance(cleanup_event_key, str)
@@ -276,15 +339,14 @@ class DecisionRecoveryStore:
             cleanup_retry_after
         ):
             raise ValueError("invalid cleanup retry timestamp")
-        if status == "cleanup_event_pending":
-            event = _RUNTIME_EVENT_ADAPTER.validate_python(
-                value.get("cleanup_event"), strict=True,
-            )
+        if status == "cleanup_event_pending" or (
+            status == "needs_attention" and value.get("cleanup_delivery_blocked") is True
+            and "cleanup_event" in value
+        ):
             if (
-                event.type != "cleanup_confirmed"
-                or event.runtime_seq != 1
-                or value.get("cleanup_confirmed") is True
+                value.get("cleanup_confirmed") is True
                 or not cleanup_event_key
+                or not cleanup_event_matches(value, "decide", value.get("cleanup_event"))
                 or value.get("cleanup_post_event_status") not in {
                     "done", "needs_attention",
                 }

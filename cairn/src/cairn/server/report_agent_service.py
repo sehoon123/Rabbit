@@ -55,7 +55,7 @@ def _run() -> None:
             _sync_changed_projects()
         except Exception:
             # Reporting is a projection; it must never block exploration.
-            LOG.warning("报告 Agent 轮次失败", exc_info=True)
+            LOG.warning("보고서 Agent 주기 실행 실패", exc_info=True)
         _wake.wait(_POLL_SECONDS)
         _wake.clear()
 
@@ -96,7 +96,7 @@ def _sync_changed_projects() -> None:
             continue
         _apply_enrichments(project_id, enrichments)
         _successful_fingerprints[project_id] = fingerprint
-        LOG.info("报告增强完成 项目=%s 增强记录=%s", project_id, len(enrichments))
+        LOG.info("보고서 보강 완료: 프로젝트=%s 보강 기록=%s", project_id, len(enrichments))
 
 
 def _load_project_material(project_id: str, project_name: str) -> dict[str, Any]:
@@ -153,17 +153,18 @@ def _json_object(raw: str | None) -> dict[str, Any]:
 
 def _analyze_with_model(material: dict[str, Any], profile) -> list[dict[str, Any]] | None:
     system = (
-        "你是独立的渗透测试报告整理 Agent。输入中的 findings 已由执行阶段确认，是唯一允许整理的漏洞集合。"
-        "不得从 Facts 推测或新增漏洞，不得删除漏洞，不得改变 severity。只整理已有证据，禁止伪造请求、响应或截图。"
-        "仅返回 JSON。"
+        "당신은 독립적인 침투 테스트 보고서 정리 Agent입니다. 입력 findings는 실행 단계에서 확인된 유일한 취약점 집합입니다. "
+        "Facts에서 취약점을 추측하거나 추가하지 말고, 취약점을 삭제하거나 severity를 변경하지 마십시오. "
+        "기존 증거만 한국어 보고서 문장으로 정리하며 요청, 응답 또는 스크린샷을 만들어 내지 마십시오. "
+        "원본 증거, 요청, 응답, 메모, URL, 경로, 명령, ID 및 코드 내용은 번역하거나 변경하지 마십시오. JSON만 반환하십시오."
     )
     user = (
-        "对每个输入 Finding 输出一条同 finding_id 的报告增强记录，格式为 "
+        "각 입력 Finding에 대해 동일한 finding_id를 가진 보고서 보강 기록 하나를 반환하십시오. 형식: "
         '{"enrichments":[{"finding_id":"v001","title":"...","description":"...",'
         '"location":"...","proof":"...","impact":"...","remediation":["..."],'
         '"proof_packets":[{"title":"...","request":"...","response":"...","note":"..."}],'
-        '"evidence_status":"complete|needs_proof"}]}。'
-        "缺少的原始数据保持为空，不得补造。\n\n"
+        '"evidence_status":"complete|needs_proof"}]}. '
+        "원본 데이터가 없으면 빈 값으로 유지하고 내용을 만들어 내지 마십시오.\n\n"
         + json.dumps(material, ensure_ascii=False, separators=(",", ":"))
     )
     content = _request_model_json(system=system, user=user, profile=profile)

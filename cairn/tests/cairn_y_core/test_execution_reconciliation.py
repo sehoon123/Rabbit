@@ -69,6 +69,16 @@ def _claim(client: TestClient, project_id: str, step_id: str, key: str = "claim"
     return response
 
 
+def _decision_claim(client: TestClient, project_id: str, key: str = "decision-claim"):
+    response = client.post(
+        f"/projects/{project_id}/decisions/claim",
+        headers={"Idempotency-Key": key},
+        json={"worker": "planner", "trigger": "graph_changed"},
+    )
+    assert response.status_code == 200, response.text
+    return response
+
+
 def _status(client: TestClient, project_id: str, status: str, key: str, epoch: int):
     return client.put(
         f"/projects/{project_id}/status",
@@ -77,6 +87,26 @@ def _status(client: TestClient, project_id: str, status: str, key: str, epoch: i
             "X-Rabbit-Expected-Project-Epoch": str(epoch),
         },
         json={"status": status},
+    )
+
+
+def _policy_status(
+    client: TestClient,
+    project_id: str,
+    status: str,
+    key: str,
+    epoch: int,
+):
+    return client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": key,
+            "X-Rabbit-Expected-Project-Epoch": str(epoch),
+        },
+        json={
+            "status": status,
+            "interruption_policy": "operator_retry_on_resume",
+        },
     )
 
 
@@ -91,6 +121,38 @@ def _identity(claim, key: str) -> dict[str, str]:
 
 def _cleanup(client: TestClient, project_id: str, claim, key: str = "cleanup"):
     execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    terminal = client.post(
+        f"/projects/{project_id}/executions/{execution_id}/events",
+        headers=_identity(claim, f"{key}-terminal"),
+        json={"runtime_seq": 1, "type": "runtime_terminal", "payload": {
+            "outcome": "lost", "exit_code": None, "reason": "test execution terminated",
+        }},
+    )
+    assert terminal.status_code == 200, terminal.text
+    return client.post(
+        f"/projects/{project_id}/executions/{execution_id}/events",
+        headers=_identity(claim, key),
+        json={
+            "runtime_seq": 2,
+            "type": "cleanup_confirmed",
+            "payload": {
+                "supervisor_id": "trusted-supervisor",
+                "processes_remaining": 0,
+                "reaped": True,
+                "pipes_drained": True,
+                "note": "authoritative test evidence",
+            },
+        },
+    )
+
+
+def _decision_cleanup(
+    client: TestClient,
+    project_id: str,
+    claim,
+    key: str = "decision-cleanup",
+):
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
     return client.post(
         f"/projects/{project_id}/executions/{execution_id}/events",
         headers=_identity(claim, key),
@@ -102,7 +164,7 @@ def _cleanup(client: TestClient, project_id: str, claim, key: str = "cleanup"):
                 "processes_remaining": 0,
                 "reaped": True,
                 "pipes_drained": True,
-                "note": "authoritative test evidence",
+                "note": "authoritative decision cleanup evidence",
             },
         },
     )
@@ -415,6 +477,249 @@ def test_retry_safe_reconciliation_is_e_only_and_replays_after_resume_and_claim(
     assert [response.status_code for response in stale_writes] == [409, 409, 409]
 
 
+def test_operator_retry_resume_reconciles_multiple_steps_atomically_and_replays(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "aggregate-auto-resume")
+    step_ids = [_step(project_id), _step(project_id)]
+    claims = [
+        _claim(client, project_id, step_id, f"auto-claim-{index}")
+        for index, step_id in enumerate(step_ids)
+    ]
+    stopped = _policy_status(client, project_id, "stopped", "auto-stop", 0)
+    assert stopped.status_code == 200, stopped.text
+    for index, claim in enumerate(claims):
+        cleanup = _cleanup(client, project_id, claim, f"auto-cleanup-{index}")
+        assert cleanup.status_code == 200, cleanup.text
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is True
+    assert lifecycle.json()["interruption_policy"] == "operator_retry_on_resume"
+    assert lifecycle.json()["auto_retry_candidate_count"] == 2
+    assert all(
+        execution["auto_retry_on_resume"]
+        and not execution["retry_approval_required"]
+        for execution in lifecycle.json()["executions"]
+    )
+
+    resumed = _status(client, project_id, "active", "aggregate-resume", 1)
+    replay = _status(client, project_id, "active", "aggregate-resume", 1)
+    assert resumed.status_code == replay.status_code == 200
+    assert resumed.json()["project_epoch"] == 2
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    with db.get_conn() as conn:
+        steps = conn.execute(
+            "SELECT id, generation, reconciliation_required FROM steps "
+            "WHERE project_id = ? ORDER BY id",
+            (project_id,),
+        ).fetchall()
+        events = conn.execute(
+            "SELECT type, execution_id, payload_json FROM events "
+            "WHERE project_id = ? AND type IN ('step.reconciled', 'project.resumed') "
+            "ORDER BY event_seq",
+            (project_id,),
+        ).fetchall()
+    assert [tuple(step) for step in steps] == [
+        (step_id, 3, 0) for step_id in sorted(step_ids)
+    ]
+    assert [event["type"] for event in events] == [
+        "step.reconciled", "step.reconciled", "project.resumed",
+    ]
+    for event, step_id, claim in zip(events[:2], sorted(step_ids), claims, strict=True):
+        payload = json.loads(event["payload_json"])
+        assert payload["source"] == "operator_resume"
+        assert payload["interruption_policy"] == "operator_retry_on_resume"
+        assert payload["step_id"] == step_id
+        assert payload["historical_generation"] == 1
+        assert payload["generation"] == 3
+        assert event["execution_id"] == claim.headers["X-Rabbit-Execution-Id"]
+
+
+def test_auto_retry_projection_waits_for_unrelated_decision_cleanup(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "mixed-cleanup-auto-resume")
+    step_id = _step(project_id)
+    execute_claim = _claim(client, project_id, step_id, "mixed-execute-claim")
+    decision_claim = _decision_claim(client, project_id, "mixed-decision-claim")
+    stopped = _policy_status(client, project_id, "stopped", "mixed-stop", 0)
+    assert stopped.status_code == 200, stopped.text
+    execute_cleanup = _cleanup(
+        client, project_id, execute_claim, "mixed-execute-cleanup"
+    )
+    assert execute_cleanup.status_code == 200, execute_cleanup.text
+
+    blocked = client.get(f"/projects/{project_id}/lifecycle")
+    assert blocked.status_code == 200, blocked.text
+    blocked_body = blocked.json()
+    assert blocked_body["can_resume"] is False
+    assert blocked_body["resume_blockers"] == ["cleanup_unconfirmed"]
+    assert blocked_body["auto_retry_candidate_count"] == 0
+    by_kind = {execution["kind"]: execution for execution in blocked_body["executions"]}
+    assert by_kind["execute"]["auto_retry_on_resume"] is False
+    assert by_kind["execute"]["retry_approval_required"] is False
+    assert by_kind["decide"]["blockers"] == ["cleanup_unconfirmed"]
+    rejected_resume = _status(
+        client, project_id, "active", "mixed-blocked-resume", 1
+    )
+    assert rejected_resume.status_code == 409
+    with db.get_conn() as conn:
+        step = conn.execute(
+            "SELECT generation, reconciliation_required FROM steps "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert tuple(step) == (2, 1)
+
+    decision_cleanup = _decision_cleanup(
+        client, project_id, decision_claim, "mixed-decision-cleanup"
+    )
+    assert decision_cleanup.status_code == 200, decision_cleanup.text
+    ready = client.get(f"/projects/{project_id}/lifecycle")
+    assert ready.status_code == 200, ready.text
+    ready_body = ready.json()
+    assert ready_body["can_resume"] is True
+    assert ready_body["resume_blockers"] == []
+    assert ready_body["auto_retry_candidate_count"] == 1
+    execute = next(
+        execution for execution in ready_body["executions"]
+        if execution["kind"] == "execute"
+    )
+    assert execute["auto_retry_on_resume"] is True
+    assert execute["retry_approval_required"] is False
+
+
+def test_concurrent_distinct_operator_resumes_commit_one_aggregate_transition(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "concurrent-aggregate-auto-resume")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "concurrent-auto-claim")
+    assert _policy_status(
+        client, project_id, "stopped", "concurrent-auto-stop", 0
+    ).status_code == 200
+    assert _cleanup(
+        client, project_id, claim, "concurrent-auto-cleanup"
+    ).status_code == 200
+    barrier = threading.Barrier(2)
+
+    def submit(key: str) -> httpx.Response:
+        barrier.wait(timeout=5)
+        return _status(client, project_id, "active", key, 1)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = [future.result(timeout=10) for future in [
+            pool.submit(submit, "distinct-resume-a"),
+            pool.submit(submit, "distinct-resume-b"),
+        ]]
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT status, project_epoch FROM projects WHERE id = ?", (project_id,),
+        ).fetchone()
+        step = conn.execute(
+            "SELECT generation, reconciliation_required FROM steps "
+            "WHERE project_id = ? AND id = ?", (project_id, step_id),
+        ).fetchone()
+        reconciled_count = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'step.reconciled'",
+            (project_id,),
+        ).fetchone()[0]
+        resume_receipts = conn.execute(
+            "SELECT COUNT(*) FROM receipts WHERE project_id = ? "
+            "AND submission_key IN ('distinct-resume-a', 'distinct-resume-b')",
+            (project_id,),
+        ).fetchone()[0]
+    assert tuple(project) == ("active", 2)
+    assert tuple(step) == (3, 0)
+    assert reconciled_count == 1
+    assert resume_receipts == 1
+
+
+@pytest.mark.parametrize("unsafe_effect", ["fact", "artifact"])
+def test_operator_retry_resume_mixed_unsafe_candidate_mutates_nothing(
+    client: TestClient,
+    unsafe_effect: str,
+) -> None:
+    project_id = _project(client, f"aggregate-auto-blocked-{unsafe_effect}")
+    step_ids = [_step(project_id), _step(project_id)]
+    claims = [
+        _claim(client, project_id, step_id, f"blocked-claim-{index}")
+        for index, step_id in enumerate(step_ids)
+    ]
+    assert _policy_status(client, project_id, "stopped", "blocked-stop", 0).status_code == 200
+    for index, claim in enumerate(claims):
+        assert _cleanup(
+            client, project_id, claim, f"blocked-cleanup-{index}"
+        ).status_code == 200
+    with db.get_conn() as conn:
+        if unsafe_effect == "fact":
+            conn.execute(
+                "INSERT INTO facts (id, project_id, description, producer_step_id, "
+                "producer_execution_id, kind, created_at) VALUES "
+                "('f999', ?, 'unsafe historical effect', ?, ?, 'observation', ?)",
+                (
+                    project_id,
+                    step_ids[1],
+                    claims[1].headers["X-Rabbit-Execution-Id"],
+                    utcnow(),
+                ),
+            )
+        else:
+            content = b"untrusted artifact"
+            conn.execute(
+                "INSERT INTO artifacts (artifact_id, project_id, execution_id, kind, "
+                "media_type, byte_length, sha256, content, redaction, provenance_json, "
+                "created_at) VALUES (?, ?, ?, 'diagnostic', 'text/plain', ?, ?, ?, "
+                "'none', NULL, ?)",
+                (
+                    "art_" + "f" * 32,
+                    project_id,
+                    claims[1].headers["X-Rabbit-Execution-Id"],
+                    len(content),
+                    hashlib.sha256(content).hexdigest(),
+                    content,
+                    utcnow(),
+                ),
+            )
+        before = (
+            tuple(conn.execute(
+                "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            [tuple(row) for row in conn.execute(
+                "SELECT id, generation, reconciliation_required FROM steps "
+                "WHERE project_id = ? ORDER BY id",
+                (project_id,),
+            )],
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle").json()
+    assert lifecycle["can_resume"] is False
+    assert lifecycle["auto_retry_candidate_count"] == 0
+    blocked = _status(client, project_id, "active", "blocked-resume", 1)
+    assert blocked.status_code == 409
+    with db.get_conn() as conn:
+        after = (
+            tuple(conn.execute(
+                "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            [tuple(row) for row in conn.execute(
+                "SELECT id, generation, reconciliation_required FROM steps "
+                "WHERE project_id = ? ORDER BY id",
+                (project_id,),
+            )],
+        )
+        auto_events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'step.reconciled'",
+            (project_id,),
+        ).fetchone()[0]
+    assert after == before
+    assert auto_events == 0
+
+
 def test_session_operator_approves_each_retry_then_resumes_separately(
     client: TestClient,
 ) -> None:
@@ -646,6 +951,8 @@ def test_lifecycle_projection_separates_cleanup_retry_approval_and_resume(
         "project_epoch": 1,
         "progress_state": "attention_required",
         "can_resume": False,
+        "interruption_policy": "manual",
+        "auto_retry_candidate_count": 0,
         "resume_blockers": ["cleanup_unconfirmed", "reconciliation_required"],
         "executions": [{
             "execution_id": execution_id,
@@ -657,9 +964,11 @@ def test_lifecycle_projection_separates_cleanup_retry_approval_and_resume(
             "status": "cancelled",
             "reason": "project_stopped",
             "cleanup_confirmed": False,
+            "cleanup_resolution": "unresolved",
             "trace_available": False,
             "blockers": ["cleanup_unconfirmed", "reconciliation_required"],
             "retry_approval_required": True,
+            "auto_retry_on_resume": False,
         }],
     }
 
@@ -668,6 +977,7 @@ def test_lifecycle_projection_separates_cleanup_retry_approval_and_resume(
     assert cleaned["resume_blockers"] == ["reconciliation_required"]
     assert cleaned["executions"][0]["retry_approval_required"] is True
     assert cleaned["executions"][0]["cleanup_confirmed"] is True
+    assert cleaned["executions"][0]["cleanup_resolution"] == "trusted_supervisor"
 
     assert _reconcile(client, project_id, step_id, claim).status_code == 200
     ready = client.get(f"/projects/{project_id}/lifecycle").json()

@@ -151,14 +151,17 @@ def test_korean_first_model_descriptions_and_critical_controls() -> None:
 
     app = (REPOSITORY_ROOT / "cairn" / "frontend" / "src" / "App.jsx").read_text(encoding="utf-8")
     workspace = app[app.index("function ProjectWorkspace("):app.index("export function GraphCanvas(")]
-    assert "중지" in workspace
+    assert 't("projects.stopAction")' in workspace
     assert 't("lifecycle.resumeAction")' in workspace
+    assert 'pageLoadErrorDescriptor(error, "workspace.loadFailed")' in workspace
+    assert 't("trace.savedHistory")' in app
     korean_locale = (
         REPOSITORY_ROOT / "cairn" / "frontend" / "src" / "i18n" / "locales" / "ko-KR.js"
     ).read_text(encoding="utf-8")
+    assert '"projects.stopAction": "중지"' in korean_locale
     assert '"lifecycle.resumeAction": "수동 재개"' in korean_locale
-    assert "저장된 판단 및 실행 기록" in app
-    assert "프로젝트를 불러오지 못했습니다" in workspace
+    assert '"trace.savedHistory": "저장된 Decide 및 Execute 기록"' in korean_locale
+    assert '"workspace.loadFailed": "프로젝트를 불러오지 못했습니다"' in korean_locale
 
 
 def test_runtime_state_and_credentials_are_not_trackable() -> None:

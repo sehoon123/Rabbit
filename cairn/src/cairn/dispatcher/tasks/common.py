@@ -19,6 +19,11 @@ from cairn.dispatcher.runtime.process import (
     ProcessResult,
     ProcessStartRejected,
 )
+from cairn.dispatcher.runtime.runtime_terminal import (
+    CleanupAttempt,
+    LegacyCleanupAttempt,
+    validate_cleanup_attempt_token,
+)
 
 PROCESS_COMMUNICATE_GRACE_SECONDS = 15
 LOG_PREVIEW_LIMIT = 1200
@@ -178,7 +183,19 @@ def run_worker_process(
     pre_start_admission: Callable[[], bool] | None = None,
     driver=None,
     trace_recorder=None,
+    cleanup_attempt=None,
 ) -> ProcessResult:
+    if cleanup_attempt is None or isinstance(cleanup_attempt, LegacyCleanupAttempt):
+        supervised_cleanup_attempt = None
+    elif isinstance(cleanup_attempt, CleanupAttempt):
+        try:
+            supervised_cleanup_attempt = validate_cleanup_attempt_token(cleanup_attempt)
+        except ValueError as exc:
+            raise TypeError("cleanup_attempt must be a valid CleanupAttempt token") from exc
+    else:
+        raise TypeError(
+            "cleanup_attempt must be None, LegacyCleanupAttempt, or CleanupAttempt"
+        )
     LOG.info(
         "开始执行 容器=%s 工人=%s 阶段=%s 超时=%s秒",
         container_name, worker.name, phase, timeout_seconds,
@@ -192,8 +209,12 @@ def run_worker_process(
         if callable(process_state_factory):
             process_state = process_state_factory(worker)
             process_env.update(process_state.env)
+        process_kwargs = {"timeout_seconds": timeout_seconds}
+        if supervised_cleanup_attempt is not None \
+                and isinstance(container_manager, LocalBackend):
+            process_kwargs["cleanup_attempt"] = supervised_cleanup_attempt
         process = container_manager.build_exec_process(
-            container_name, process_env, argv, timeout_seconds=timeout_seconds,
+            container_name, process_env, argv, **process_kwargs,
         )
         # Attach first so Stop or lease loss is latched even while a Windows
         # bootstrap is waiting for Job assignment and final admission.

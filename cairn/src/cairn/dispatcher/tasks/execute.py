@@ -17,6 +17,7 @@ from cairn.dispatcher.prompting import load_prompt, render_prompt, serialize_gra
 from cairn.dispatcher.runtime.diagnostics import response_failure_reason
 from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
+from cairn.dispatcher.runtime.cleanup_recovery import is_linux_cleanup_payload
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.execution_trace import (
@@ -41,7 +42,9 @@ from cairn.dispatcher.tools import (
     snapshot_task_input_resource,
 )
 from cairn.dispatcher.runtime.runtime_terminal import (
+    CleanupAttempt,
     begin_cleanup_observation,
+    cleanup_owner_digest,
     cleanup_payload,
     record_cleanup_observation,
     report_cleanup_confirmed,
@@ -300,6 +303,91 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
         )
 
 
+def run_execute_commit_replay(
+    client: CairnClient,
+    project_id: str,
+    step_id: str,
+    recovery_store,
+    identity: ExecuteIdentity,
+) -> str:
+    """Replay only one validated, journaled conclude command; never launch work."""
+    record = recovery_store.load(project_id, step_id)
+    if type(record) is not dict or record.get("status") != "commit_pending":
+        return "needs_attention"
+
+    def checkpoint(**updates):
+        record.update(updates)
+        recovery_store.save(record)
+
+    if (
+        record.get("execution_id"), record.get("project_epoch"), record.get("generation")
+    ) != (identity.execution_id, identity.project_epoch, identity.generation):
+        checkpoint(
+            status="needs_attention",
+            reason="task_execution_identity_changed",
+            retry_after=0,
+            acquired_execution_identity={
+                "execution_id": identity.execution_id,
+                "project_epoch": identity.project_epoch,
+                "generation": identity.generation,
+            },
+        )
+        return "needs_attention"
+    if (
+        type(record.get("payload")) is not dict
+        or not isinstance(record.get("worker"), str)
+        or not record["worker"]
+        or not isinstance(record.get("commit_key"), str)
+        or not record["commit_key"]
+    ):
+        checkpoint(status="needs_attention", reason="commit_payload_invalid", retry_after=0)
+        return "needs_attention"
+
+    try:
+        _, data = validate_execute_payload({"accepted": True, "data": record["payload"]})
+    except (TypeError, ValueError):
+        checkpoint(status="needs_attention", reason="commit_payload_invalid", retry_after=0)
+        return "needs_attention"
+    checkpoint(commit_attempts=record.get("commit_attempts", 0) + 1)
+    result = write_conclude_result(
+        client, project_id, step_id, record["worker"], data["description"], identity,
+        record["commit_key"], finding=data.get("finding"), source="commit_replay",
+    )
+    if result == "commit_pending":
+        checkpoint(status="commit_pending", retry_after=time.time() + 5)
+        return result
+    post_status = "done" if result == "success" else "needs_attention"
+    if not record.get("runtime_terminal_recorded"):
+        report_runtime_terminal(
+            client, project_id, identity, record, terminal_payload(result, None),
+            post_status, result, checkpoint,
+        )
+        # Sequence 1 is a hard boundary on every platform.  A later scheduler
+        # tick owns Windows Job sequence 2 just as a later scan owns Linux.
+        return result
+    else:
+        checkpoint(status=post_status, retry_after=0)
+    # Sequence 1 is a hard Linux recovery boundary.  Historical Windows Job
+    # proof remains on its verified backend path.
+    if (
+        record.get("runtime_terminal_recorded")
+        and record.get("cleanup_payload") is not None
+        and not is_linux_cleanup_payload(record["cleanup_payload"])
+        and record.get("cleanup_confirmed") is not True
+        and record.get("status") not in {"runtime_event_pending", "commit_pending"}
+    ):
+        report_cleanup_confirmed(
+            client,
+            project_id,
+            identity,
+            record,
+            record["cleanup_payload"],
+            record["status"],
+            checkpoint,
+        )
+    return result
+
+
 def _run_execute_task(config, client, container_manager, project, export_yaml, step,
                       worker, identity: ExecuteIdentity, release_key: str, commit_key: str,
                       cancellation, *, recovery_store=None, tool_recovery_store=None,
@@ -341,6 +429,40 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
         updated = {**record, **updates}
         recovery_store.save(updated)
         record.update(updates)
+
+    if record is not None and record.get("status") == "commit_pending":
+        journal_identity = (
+            record.get("execution_id"), record.get("project_epoch"), record.get("generation")
+        )
+        if journal_identity != (
+            identity.execution_id, identity.project_epoch, identity.generation
+        ):
+            checkpoint(
+                status="needs_attention",
+                reason="task_execution_identity_changed",
+                retry_after=0,
+                acquired_execution_identity={
+                    "execution_id": identity.execution_id,
+                    "project_epoch": identity.project_epoch,
+                    "generation": identity.generation,
+                },
+            )
+            return "needs_attention"
+        return run_execute_commit_replay(client, pid, step.id, recovery_store, identity)
+
+    if (
+        record is not None
+        and isinstance(record.get("cleanup_observation"), dict)
+        and record["cleanup_observation"].get("version") != 2
+        and getattr(container_manager, "linux_supervisor_store", None) is not None
+    ):
+        checkpoint(
+            status="needs_attention",
+            reason="legacy_cleanup_observation_unresolved",
+            retry_after=0,
+            cleanup_delivery_blocked=True,
+        )
+        return "needs_attention"
 
     if record is not None and not recovery_store.ready(record, identity):
         updates = {
@@ -502,6 +624,7 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
     if (
         record.get("runtime_terminal_recorded")
         and record.get("cleanup_payload") is not None
+        and not is_linux_cleanup_payload(record.get("cleanup_payload"))
         and record.get("cleanup_confirmed") is not True
         and record.get("status") not in {"runtime_event_pending", "commit_pending"}
     ):
@@ -515,6 +638,7 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
                 record["cleanup_payload"],
                 cleanup_post_status,
                 checkpoint,
+                linux_store=getattr(container_manager, "linux_supervisor_store", None),
             )
         except Exception:
             LOG.exception("cleanup_confirmed send failed project=%s step=%s", pid, step.id)
@@ -572,8 +696,15 @@ def _run_pi_sdk_task(
     lease_stopped = False
     domain_finished = False
     process_launch_recorded = False
-    previous_cleanup_observation = None
+    cleanup_attempt = None
+    linux_supervisor_store = getattr(
+        container_manager, "linux_supervisor_store", None,
+    )
     try:
+        if linux_supervisor_store is not None and checkpoint is None:
+            raise WorkerProcessAdmissionError(
+                "managed Linux SDK launch requires a durable recovery checkpoint"
+            )
         if cancellation.is_cancelled or lease.failure is not None:
             raise PiSdkBridgeError("sdk_authority_stopped")
         timeout = config.tasks.execute.timeout
@@ -660,12 +791,22 @@ def _run_pi_sdk_task(
                 # Next lifecycle unit: recover a missing runtime event from this marker after a crash.
                 checkpoint(sdk_domain_finished=True, sdk_outcome_fact_id=fact_id)
 
-        def process_launching() -> None:
-            nonlocal process_launch_recorded, previous_cleanup_observation
-            previous_cleanup_observation = begin_cleanup_observation(
-                runtime_observation, checkpoint,
+        def process_launching():
+            nonlocal process_launch_recorded, cleanup_attempt
+            cleanup_attempt = begin_cleanup_observation(
+                runtime_observation,
+                checkpoint,
+                owner_digest=cleanup_owner_digest(
+                    "execute", project.project.id, project.project.created_at,
+                    step.id, step.created_at, identity.execution_id,
+                    identity.project_epoch, identity.generation, "pi_sdk",
+                ),
+                allow_legacy_aggregate=(
+                    getattr(container_manager, "linux_supervisor_store", None) is None
+                ),
             )
             process_launch_recorded = True
+            return cleanup_attempt if isinstance(cleanup_attempt, CleanupAttempt) else None
 
         result = run_pi_sdk_execute(
             worker=worker,
@@ -677,6 +818,7 @@ def _run_pi_sdk_task(
             on_domain_finish=finished,
             on_process_launch=process_launching,
             lease=lease,
+            linux_supervisor_store=linux_supervisor_store,
         )
         runtime_observation["payload"] = _pi_sdk_runtime_payload(result, cancellation.reason)
         if not process_launch_recorded:
@@ -686,6 +828,7 @@ def _run_pi_sdk_task(
         record_cleanup_observation(
             runtime_observation,
             result.process,
+            attempt=cleanup_attempt,
             attempt_recorded=True,
             checkpoint=checkpoint,
         )
@@ -700,7 +843,7 @@ def _run_pi_sdk_task(
         if exc.code == "sidecar_spawn_failed" and process_launch_recorded:
             rollback_rejected_cleanup_attempt(
                 runtime_observation,
-                previous_cleanup_observation,
+                cleanup_attempt,
                 checkpoint,
             )
             process_launch_recorded = False
@@ -710,6 +853,7 @@ def _run_pi_sdk_task(
             record_cleanup_observation(
                 runtime_observation,
                 exc.result.process,
+                attempt=cleanup_attempt,
                 attempt_recorded=True,
                 checkpoint=checkpoint,
             )
@@ -904,6 +1048,11 @@ def _run_execute_task_once(
                 first = _run_observed_process(
                     container_manager, container_name, worker, execute.argv,
                     phase="execute", timeout=phase_timeout, lease=lease,
+                    owner_digest=cleanup_owner_digest(
+                        "execute", project.project.id, project.project.created_at,
+                        step.id, step.created_at, identity.execution_id,
+                        identity.project_epoch, identity.generation, "execute",
+                    ),
                     cancellation=cancellation,
                     runtime_observation=runtime_observation,
                     checkpoint=checkpoint,
@@ -1132,6 +1281,11 @@ def _try_conclude_fallback(
             result = _run_observed_process(
                 container_manager, container_name, worker, conclude_argv,
                 phase="execute_conclude", timeout=conclude_timeout, lease=lease,
+                owner_digest=cleanup_owner_digest(
+                    "execute", project_id, advisory_project.project.created_at,
+                    step.id, step.created_at, identity.execution_id,
+                    identity.project_epoch, identity.generation, "execute_conclude",
+                ),
                 cancellation=cancellation,
                 runtime_observation=runtime_observation,
                 checkpoint=checkpoint,
@@ -1195,6 +1349,12 @@ def _try_conclude_fallback(
                 container_manager, container_name, worker,
                 driver.build_conclude(worker, process_prompt, session),
                 phase="execute_conclude_format", timeout=remaining,
+                owner_digest=cleanup_owner_digest(
+                    "execute", project_id, advisory_project.project.created_at,
+                    step.id, step.created_at, identity.execution_id,
+                    identity.project_epoch, identity.generation,
+                    "execute_conclude_format", attempt,
+                ),
                 lease=lease, cancellation=cancellation,
                 runtime_observation=runtime_observation,
                 checkpoint=checkpoint,
@@ -1228,10 +1388,21 @@ def _run_observed_process(
     checkpoint,
     driver=None,
     trace_recorder=None,
+    owner_digest=None,
 ):
-    previous = None
+    cleanup_attempt = None
+    linux_store = getattr(container_manager, "linux_supervisor_store", None)
     if runtime_observation is not None:
-        previous = begin_cleanup_observation(runtime_observation, checkpoint)
+        if linux_store is not None and checkpoint is None:
+            raise WorkerProcessAdmissionError(
+                "managed Linux launch requires a durable recovery checkpoint"
+            )
+        cleanup_attempt = begin_cleanup_observation(
+            runtime_observation,
+            checkpoint,
+            owner_digest=owner_digest,
+            allow_legacy_aggregate=linux_store is None,
+        )
     try:
         result = _run_process(
             container_manager,
@@ -1244,17 +1415,19 @@ def _run_observed_process(
             cancellation=cancellation,
             driver=driver,
             trace_recorder=trace_recorder,
+            cleanup_attempt=cleanup_attempt,
         )
     except WorkerProcessAdmissionError:
         if runtime_observation is not None:
             rollback_rejected_cleanup_attempt(
-                runtime_observation, previous, checkpoint,
+                runtime_observation, cleanup_attempt, checkpoint,
             )
         raise
     if runtime_observation is not None:
         record_cleanup_observation(
             runtime_observation,
             result,
+            attempt=cleanup_attempt,
             attempt_recorded=True,
             checkpoint=checkpoint,
         )
@@ -1263,10 +1436,11 @@ def _run_observed_process(
 
 def _run_process(
     container_manager, container_name, worker, argv, *, phase, timeout, lease,
-    cancellation, driver=None, trace_recorder=None,
+    cancellation, driver=None, trace_recorder=None, cleanup_attempt=None,
 ):
     return run_worker_process(
         container_manager, container_name, worker, argv,
         phase=phase, timeout_seconds=timeout, lease=lease, cancellation=cancellation,
         driver=driver, trace_recorder=trace_recorder,
+        cleanup_attempt=cleanup_attempt,
     )

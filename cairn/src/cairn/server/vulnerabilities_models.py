@@ -49,6 +49,9 @@ class Vulnerability(BaseModel):
     source_worker: str | None = None
     source_fact_ids: list[str] = Field(default_factory=list)
     related_fact_ids: list[str] = Field(default_factory=list)
+    # Internal projection ownership for exact status writes. Excluded from wire
+    # responses so the public report contract remains unchanged.
+    member_projection_ids: list[str] = Field(default_factory=list, exclude=True)
     evidence: list[str] = Field(default_factory=list)
     process: list[dict[str, str]] = Field(default_factory=list)
     proof_packets: list[dict[str, str]] = Field(default_factory=list)

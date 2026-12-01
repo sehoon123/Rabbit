@@ -3,9 +3,11 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import replace
 import hashlib
+import json
 import logging
 from concurrent.futures import Future
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -14,12 +16,14 @@ from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.protocol.client import (
     ApiResult,
     DecisionClaim,
+    ExecuteExecutionState,
     ProjectEvidenceHistoryInvalid,
     ProjectEvidenceProjectionTooLarge,
     SchedulingProjectDetail,
     validate_scheduling_project_response,
 )
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.runtime_terminal import cleanup_payload
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop, WorkerSelection
 from cairn.server.models import DecisionState, ProjectDecide, ProjectMeta, ProjectSummary, Step
@@ -369,6 +373,297 @@ def test_scheduling_metadata_unavailable_is_owned_until_valid_read_or_deletion(c
     ]) == 2
 
 
+def test_scheduling_generation_header_covers_complete_reconciliation_sample_and_unclaimed() -> None:
+    quarantined = make_step().model_copy(update={"worker": None})
+    ordinary = make_step().model_copy(update={
+        "id": "s002",
+        "worker": None,
+        "created_at": "2026-01-02T00:00:00Z",
+    })
+    later_ordinary = ordinary.model_copy(update={
+        "id": "s003",
+        "created_at": "2026-01-03T00:00:00Z",
+    })
+    project = make_project(steps=[quarantined, ordinary, later_ordinary])
+    body = project.model_dump(mode="json", by_alias=True)
+    base_headers = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": "2",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "1",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": '["s001"]',
+        "X-Rabbit-Scheduling-Decision-Trigger": "none",
+    }
+
+    old_server = validate_scheduling_project_response(
+        body, base_headers, project_id=project.project.id,
+    )
+    assert old_server.step_generations == {}
+
+    prior_server = validate_scheduling_project_response(
+        body,
+        base_headers | {
+            "X-Rabbit-Scheduling-Step-Generations": '{"s002":0,"s003":0}',
+        },
+        project_id=project.project.id,
+    )
+    assert prior_server.step_generations == {"s002": 0, "s003": 0}
+    assert "s001" not in prior_server.step_generations
+
+    current = validate_scheduling_project_response(
+        body,
+        base_headers | {
+            "X-Rabbit-Scheduling-Step-Generations": '{"s001":2,"s002":0,"s003":0}',
+            "X-Rabbit-Scheduling-Step-Generations-Format": "complete-v1",
+        },
+        project_id=project.project.id,
+    )
+    assert current.step_generations == {"s001": 2, "s002": 0, "s003": 0}
+    assert current.authoritative_ordinary_step_generations == {"s002": 0, "s003": 0}
+    assert old_server.authoritative_ordinary_step_generations == {}
+    assert prior_server.authoritative_ordinary_step_generations == {}
+
+    malformed_values = (
+        '{"s002":0,"s001":2,"s003":0}',  # wrong full-shape order
+        '{"s003":0,"s002":0}',             # wrong prior-shape order
+        '{"s001":2}',                        # incomplete coverage
+        '{"s001":9007199254740992,"s002":0,"s003":0}',
+        '{ "s001":2,"s002":0,"s003":0}',  # noncanonical JSON
+    )
+    for raw in malformed_values:
+        with pytest.raises(ValueError, match="scheduling metadata is malformed"):
+            validate_scheduling_project_response(
+                body,
+                base_headers | {"X-Rabbit-Scheduling-Step-Generations": raw},
+                project_id=project.project.id,
+            )
+
+
+def test_prior_server_generation_shape_cannot_authorize_reconciliation_recovery(
+    tmp_path,
+) -> None:
+    quarantined = make_step().model_copy(update={"worker": None})
+    ordinary = make_step().model_copy(update={
+        "id": "s002",
+        "worker": None,
+        "created_at": "2026-01-02T00:00:00Z",
+    })
+    project = make_project(steps=[quarantined, ordinary])
+    scheduling = validate_scheduling_project_response(
+        project.model_dump(mode="json", by_alias=True),
+        {
+            "X-Rabbit-Scheduling-Unclaimed-Step-Count": "1",
+            "X-Rabbit-Scheduling-Reconciliation-Required-Count": "1",
+            "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": '["s001"]',
+            "X-Rabbit-Scheduling-Decision-Trigger": "none",
+            "X-Rabbit-Scheduling-Step-Generations": '{"s002":1}',
+        },
+        project_id=project.project.id,
+    )
+    assert scheduling.step_generations == {ordinary.id: 1}
+
+    store = StepRecoveryStore(tmp_path / "prior-server-shape")
+    record = _summary_pending_recovery_record(
+        project, quarantined, project_epoch=0,
+    )
+    record.update(
+        cleanup_confirmed=False,
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+
+    prepared = loop._prepare_execute_cleanup_recovery(
+        project, quarantined, record, scheduling,
+    )
+
+    assert prepared["status"] == "summary_pending"
+    assert prepared["cleanup_payload"]["supervisor_id"] == "windows-job-object-v1"
+    assert "runtime_event" not in prepared
+
+
+def test_incomplete_reconciliation_sample_cannot_publish_generation_authority() -> None:
+    steps = [
+        make_step().model_copy(update={
+            "id": f"s{index:03d}",
+            "worker": None,
+            "created_at": f"2026-01-{(index % 28) + 1:02d}T00:00:00Z",
+        })
+        for index in range(1, 66)
+    ]
+    project = make_project(steps=steps)
+    sample = [f"s{index:03d}" for index in range(1, 65)]
+    headers = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": "0",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "65",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": (
+            "[" + ",".join(f'"{step_id}"' for step_id in sample) + "]"
+        ),
+        "X-Rabbit-Scheduling-Decision-Trigger": "none",
+        "X-Rabbit-Scheduling-Step-Generations": '{}',
+    }
+    parsed = validate_scheduling_project_response(
+        project.model_dump(mode="json", by_alias=True),
+        headers,
+        project_id=project.project.id,
+    )
+    assert not parsed.reconciliation_sample_complete
+    assert parsed.step_generations == {}
+
+    with pytest.raises(ValueError, match="scheduling metadata is malformed"):
+        validate_scheduling_project_response(
+            project.model_dump(mode="json", by_alias=True),
+            headers | {"X-Rabbit-Scheduling-Step-Generations": '{"s001":2}'},
+            project_id=project.project.id,
+        )
+
+
+def test_truncated_66_step_sample_cannot_treat_omitted_quarantine_as_ordinary(
+    tmp_path,
+) -> None:
+    steps = [
+        make_step().model_copy(update={
+            "id": f"s{index:03d}",
+            "worker": None,
+            "created_at": f"2026-01-{(index % 28) + 1:02d}T00:00:00Z",
+        })
+        for index in range(1, 67)
+    ]
+    project = make_project(steps=steps)
+    sample = [f"s{index:03d}" for index in range(1, 65)]
+    parsed = validate_scheduling_project_response(
+        project.model_dump(mode="json", by_alias=True),
+        {
+            "X-Rabbit-Scheduling-Unclaimed-Step-Count": "1",
+            "X-Rabbit-Scheduling-Reconciliation-Required-Count": "65",
+            "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": json.dumps(
+                sample, separators=(",", ":"),
+            ),
+            "X-Rabbit-Scheduling-Decision-Trigger": "none",
+            # s066 can be either the one ordinary Step or the omitted quarantine;
+            # the truncated projection cannot prove which interpretation is true.
+            "X-Rabbit-Scheduling-Step-Generations": '{"s066":1}',
+        },
+        project_id=project.project.id,
+    )
+    assert not parsed.reconciliation_sample_complete
+    assert parsed.step_generations == {"s066": 1}
+
+    step = steps[-1]
+    store = StepRecoveryStore(tmp_path / "truncated-66")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        cleanup_confirmed=False,
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+    loop.client = SimpleNamespace(
+        get_execute_execution_state=lambda *_args: ApiResult(
+            200, _historical_execute_state(project, step, record),
+        ),
+    )
+
+    prepared = loop._prepare_execute_cleanup_recovery(project, step, record, parsed)
+
+    assert prepared["status"] == "summary_pending"
+    assert "runtime_event" not in prepared
+
+
+@pytest.mark.parametrize("authoritative", [False, True])
+def test_generation_format_controls_archival_authority_during_full_admission(
+    tmp_path, authoritative,
+) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.project_epoch = 2
+    headers = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": "1",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+        "X-Rabbit-Scheduling-Decision-Trigger": "none",
+        "X-Rabbit-Scheduling-Step-Generations": '{"s001":3}',
+    }
+    if authoritative:
+        headers["X-Rabbit-Scheduling-Step-Generations-Format"] = "complete-v1"
+    scheduling = validate_scheduling_project_response(
+        project.model_dump(mode="json", by_alias=True),
+        headers,
+        project_id=project.project.id,
+    )
+    assert scheduling.step_generations == {step.id: 3}
+    assert scheduling.generation_map_complete is authoritative
+
+    root = tmp_path / ("current-full-admission" if authoritative else "legacy-full-admission")
+    store = StepRecoveryStore(root)
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(generation=1, payload={"outcome_fact_id": "must-remain-canonical"})
+    store.save(record)
+    before = store._path(project.project.id, step.id).read_bytes()
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop.decision_recovery = None
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop._scheduling_views = {}
+    loop._scheduling_ordinary_step_generations = {}
+    loop.container_manager = SimpleNamespace(
+        container_name=lambda _project_id: "container",
+    )
+    loop._project_running_task_count = lambda _project_id: 0
+    loop._project_running_execute_steps = lambda _project_id: set()
+    loop._project_has_running_decide = lambda _project_id: False
+    exported = []
+    dispatched = []
+    loop.client = SimpleNamespace(
+        get_project_for_scheduling=lambda _project_id: scheduling,
+        export_project=lambda project_id: exported.append(project_id) or "graph",
+    )
+    loop._update_project_reconciliation_attention = lambda *_args: None
+    loop._clear_log_state = lambda *_args: None
+    loop._dispatch_execute = lambda *args, **kwargs: dispatched.append((args, kwargs)) or True
+
+    admitted = loop._try_dispatch_project(_summary(
+        project_epoch=2,
+        step_count=1,
+        unclaimed_step_count=1,
+        reconciliation_required_count=0,
+    ))
+
+    assert loop._scheduling_ordinary_step_generations[project.project.id] == (
+        {step.id: 3} if authoritative else {}
+    )
+    if authoritative:
+        assert admitted is True
+        assert exported == [project.project.id]
+        assert len(dispatched) == 1
+        assert store.load(project.project.id, step.id) is None
+        assert len(list(root.glob("archived-*.json"))) == 1
+    else:
+        assert admitted is False
+        assert exported == []
+        assert dispatched == []
+        assert store._path(project.project.id, step.id).read_bytes() == before
+        assert not list(root.glob("archived-*.json"))
+
+
 def test_runtime_event_same_read_warns_and_retries_with_saturated_admission(caplog) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
@@ -382,7 +677,14 @@ def test_runtime_event_same_read_warns_and_retries_with_saturated_admission(capl
     project.steps[0].worker = None
     slot_project = make_project(steps=[])
     slot_project.project.id = "proj_002"
-    record = {"status": "runtime_event_pending"}
+    identity = make_execute_identity()
+    record = {
+        "status": "runtime_event_pending",
+        "execution_id": identity.execution_id,
+        "project_epoch": identity.project_epoch,
+        "generation": identity.generation,
+        "lease_expires_at": identity.lease_expires_at,
+    }
     loop.step_recovery = type(
         "Store", (), {
             "for_step": lambda _self, candidate, *_args: (
@@ -404,15 +706,18 @@ def test_runtime_event_same_read_warns_and_retries_with_saturated_admission(capl
         "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
     )()
     submitted: list[Future[str]] = []
+    submitted_kwargs: list[dict] = []
 
     class Executor:
         @staticmethod
-        def submit(*_args):
+        def submit(*_args, **kwargs):
             future: Future[str] = Future()
             submitted.append(future)
+            submitted_kwargs.append(kwargs)
             return future
 
     loop.executor = Executor()
+    loop._checkpoint_digest_for_record = lambda *_args: "test-digest"
     stale = _summary(
         step_count=1, working_step_count=1, reconciliation_required_count=0,
     )
@@ -426,6 +731,10 @@ def test_runtime_event_same_read_warns_and_retries_with_saturated_admission(capl
         loop._dispatch_available([current, slot_holder])
 
     assert len(submitted) == 2
+    assert submitted_kwargs == [
+        {"expected_digest": "test-digest", "admitted_due_at": 0},
+        {"expected_digest": "test-digest", "admitted_due_at": 0},
+    ]
     assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
     assert "project:proj_001:needs_reconciliation" in loop._log_state
 
@@ -520,7 +829,14 @@ def test_runtime_event_uncertain_retry_preserves_owned_warning_dedup(caplog) -> 
     loop.futures = {}
     loop._log_state = {}
     project = make_project(steps=[make_step()])
-    record = {"status": "runtime_event_pending"}
+    identity = make_execute_identity()
+    record = {
+        "status": "runtime_event_pending",
+        "execution_id": identity.execution_id,
+        "project_epoch": identity.project_epoch,
+        "generation": identity.generation,
+        "lease_expires_at": identity.lease_expires_at,
+    }
     loop.step_recovery = type(
         "Store", (), {
             "for_step": lambda _self, *_args: record,
@@ -543,12 +859,13 @@ def test_runtime_event_uncertain_retry_preserves_owned_warning_dedup(caplog) -> 
 
     class Executor:
         @staticmethod
-        def submit(*_args):
+        def submit(*_args, **_kwargs):
             future: Future[str] = Future()
             submitted.append(future)
             return future
 
     loop.executor = Executor()
+    loop._checkpoint_digest_for_record = lambda *_args: "test-digest"
     summary = _summary(reconciliation_required_count=1)
 
     with caplog.at_level(logging.WARNING):
@@ -624,6 +941,20 @@ def test_knowledge_due_precedes_existing_unclaimed_execute_step() -> None:
     assert DispatcherLoop._decision_trigger(summary) == "knowledge"
 
 
+def _historical_execute_state(project, step, record) -> ExecuteExecutionState:
+    return ExecuteExecutionState(
+        project_id=project.project.id,
+        step_id=step.id,
+        execution_id=record["execution_id"],
+        owner_actor="service:dispatcher",
+        project_epoch=record["project_epoch"],
+        generation=record["generation"],
+        status="expired",
+        current=False,
+        project_status=project.project.status,
+    )
+
+
 def _summary_pending_recovery_record(project, step, *, project_epoch: int) -> dict:
     identity = make_execute_identity()
     worker = make_config().workers[0]
@@ -661,6 +992,7 @@ def test_stopped_summary_recovery_prepares_terminal_and_cleanup_delivery(tmp_pat
     store = StepRecoveryStore(tmp_path / "recovery")
     record = _summary_pending_recovery_record(project, step, project_epoch=0)
     record.update(
+        legacy_note="café",
         cleanup_event_key="cleanup-key",
         cleanup_confirmed=False,
         cleanup_observation={
@@ -672,17 +1004,317 @@ def test_stopped_summary_recovery_prepares_terminal_and_cleanup_delivery(tmp_pat
         },
     )
     store.save(record)
+    checkpoint_path = store._path(project.project.id, step.id)
+    checkpoint_path.write_bytes(checkpoint_path.read_text(encoding="utf-8").encode("cp1252"))
+    assert b"caf\xe9" in checkpoint_path.read_bytes()
+    observations = []
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.step_recovery = store
+    loop.client = SimpleNamespace(
+        get_execute_execution_state=lambda *args: observations.append(args) or ApiResult(
+            200, _historical_execute_state(project, step, record),
+        ),
+    )
 
-    prepared = loop._prepare_stopped_cleanup_recovery(project, record)
+    prepared = loop._prepare_execute_cleanup_recovery(project, step, record, None)
 
+    assert len(observations) == 1
     assert prepared["status"] == "runtime_event_pending"
     assert prepared["post_event_status"] == "needs_attention"
     assert prepared["runtime_event_outcome"] == "failed"
     assert prepared["runtime_event"]["payload"]["outcome"] == "lost"
     assert prepared["cleanup_payload"]["supervisor_id"] == "windows-job-object-v1"
     assert store.load(project.project.id, step.id)["status"] == "runtime_event_pending"
+
+
+def test_stopped_projection_requires_exact_state_to_confirm_still_stopped(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.status = "stopped"
+    project.project.project_epoch = 1
+    store = StepRecoveryStore(tmp_path / "stopped-resumed")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        cleanup_confirmed=False,
+    )
+    store.save(record)
+    resumed = replace(_historical_execute_state(project, step, record), project_status="active")
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+    loop.client = SimpleNamespace(
+        get_execute_execution_state=lambda *_args: ApiResult(200, resumed),
+    )
+
+    prepared = loop._prepare_execute_cleanup_recovery(project, step, record, None)
+
+    assert prepared["status"] == "summary_pending"
+    assert "runtime_event" not in prepared
+    assert store.load(project.project.id, step.id)["status"] == "summary_pending"
+
+
+def test_stopped_abandoned_step_can_publish_event_only_historical_proof(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None, "abandoned": True})
+    project = make_project(steps=[step])
+    project.project.status = "stopped"
+    project.project.project_epoch = 1
+    store = StepRecoveryStore(tmp_path / "stopped-abandoned")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        cleanup_confirmed=False,
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+    loop.client = SimpleNamespace(
+        get_execute_execution_state=lambda *_args: ApiResult(
+            200, _historical_execute_state(project, step, record),
+        ),
+    )
+
+    prepared = loop._prepare_execute_cleanup_recovery(project, step, record, None)
+
+    assert prepared["status"] == "runtime_event_pending"
+    assert prepared["runtime_event"]["payload"]["outcome"] == "lost"
+
+
+def test_active_abandoned_step_remains_blocked_from_event_only_recovery(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None, "abandoned": True})
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / "active-abandoned")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        cleanup_confirmed=False,
+    )
+    store.save(record)
+    scheduling = SchedulingProjectDetail(
+        project, 0, 1, (step.id,), None,
+        {step.id: record["generation"] + 1}, {}, True,
+    )
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+    loop.client = SimpleNamespace(
+        get_execute_execution_state=lambda *_args: pytest.fail(
+            "active abandoned Step must not request historical authority"
+        ),
+    )
+
+    prepared = loop._prepare_execute_cleanup_recovery(
+        project, step, record, scheduling,
+    )
+
+    assert prepared["status"] == "summary_pending"
+    assert "runtime_event" not in prepared
+
+
+def test_historical_state_cas_preserves_concurrent_replacement_checkpoint(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.status = "stopped"
+    project.project.project_epoch = 1
+    store = StepRecoveryStore(tmp_path / "state-cas")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        cleanup_confirmed=False,
+    )
+    store.save(record)
+    replacement = {
+        **record,
+        "execution_id": "00000000-0000-4000-8000-000000000002",
+        "status": "runtime_event_pending",
+        "runtime_event": {
+            "runtime_seq": 1,
+            "type": "runtime_terminal",
+            "payload": {"outcome": "lost", "exit_code": None, "reason": "replacement"},
+        },
+        "post_event_status": "needs_attention",
+        "runtime_event_outcome": "failed",
+    }
+    replacement_bytes = b""
+
+    def replace_during_state_get(*_args):
+        nonlocal replacement_bytes
+        store.save(replacement)
+        replacement_bytes = store._path(project.project.id, step.id).read_bytes()
+        return ApiResult(200, _historical_execute_state(project, step, record))
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+    loop.client = SimpleNamespace(get_execute_execution_state=replace_during_state_get)
+
+    prepared = loop._prepare_execute_cleanup_recovery(project, step, record, None)
+
+    assert store._path(project.project.id, step.id).read_bytes() == replacement_bytes
+    assert prepared is None
+
+
+def test_direct_stopped_recovery_invalidates_replaced_candidate(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.status = "stopped"
+    store = StepRecoveryStore(tmp_path / "direct-stopped-cas")
+    admitted = _summary_pending_recovery_record(project, step, project_epoch=0)
+    store.save(admitted)
+    replacement = {**admitted, "retry_after": time.time() + 3600}
+    store.save(replacement)
+    before = store._path(project.project.id, step.id).read_bytes()
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+
+    prepared = loop._prepare_stopped_cleanup_recovery(project, admitted)
+
+    assert prepared is None
+    assert store._path(project.project.id, step.id).read_bytes() == before
+
+
+def test_checkpoint_digest_rejects_duplicate_member_replacement(tmp_path, monkeypatch) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.status = "stopped"
+    store = StepRecoveryStore(tmp_path / "duplicate-digest")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        cleanup_confirmed=False,
+    )
+    store.save(record)
+    path = store._path(project.project.id, step.id)
+    canonical = path.read_bytes()
+    duplicate = canonical.replace(
+        b'"status": "summary_pending"',
+        b'"status": "running", "status": "summary_pending"',
+        1,
+    )
+    assert duplicate != canonical
+    original_load_with_digest = store.load_with_digest
+
+    def replace_before_digest(project_id, step_id):
+        path.write_bytes(duplicate)
+        return original_load_with_digest(project_id, step_id)
+
+    monkeypatch.setattr(store, "load_with_digest", replace_before_digest)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+    loop.client = SimpleNamespace(
+        get_execute_execution_state=lambda *_args: pytest.fail(
+            "ambiguous replacement must not reach exact execution state"
+        ),
+    )
+
+    prepared = loop._prepare_execute_cleanup_recovery(project, step, record, None)
+
+    assert prepared is None
+    assert path.read_bytes() == duplicate
+
+
+@pytest.mark.parametrize("candidate_kind", ["sdk", "pending"])
+def test_preparation_cas_miss_invalidates_runtime_candidate_for_scan(
+    tmp_path, monkeypatch, candidate_kind,
+) -> None:
+    step = make_step().model_copy(update={"worker": None, "to": None})
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / f"cas-miss-{candidate_kind}")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        cleanup_confirmed=False,
+    )
+    if candidate_kind == "sdk":
+        record.update(
+            status="running",
+            session=None,
+            sdk_domain_finished=True,
+            sdk_outcome_fact_id="f-sdk",
+        )
+    else:
+        record.update(
+            status="runtime_event_pending",
+            runtime_event={
+                "runtime_seq": 1,
+                "type": "runtime_terminal",
+                "payload": {"outcome": "lost", "exit_code": None, "reason": "candidate-a"},
+            },
+            post_event_status="needs_attention",
+            runtime_event_outcome="failed",
+        )
+    store.save(record)
+    replacement = {**record, "retry_after": time.time() + 3600}
+    replacement_bytes = b""
+    original_save_if_digest = store.save_if_digest
+    races = 0
+
+    def replace_then_compare(value, digest):
+        nonlocal replacement_bytes, races
+        races += 1
+        assert races == 1
+        StepRecoveryStore(store.root).save(replacement)
+        replacement_bytes = store._path(project.project.id, step.id).read_bytes()
+        return original_save_if_digest(value, digest)
+
+    monkeypatch.setattr(store, "save_if_digest", replace_then_compare)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+    loop.futures = {}
+    loop._project_running_task_count = lambda _project_id: 0
+    loop._project_running_execute_steps = lambda _project_id: set()
+    loop._project_scheduling_view = lambda _summary: (
+        project,
+        SchedulingProjectDetail(project, 1, 0, (), None),
+        True,
+    )
+    loop.executor = SimpleNamespace(
+        submit=lambda *_args, **_kwargs: pytest.fail("invalidated candidate must not dispatch")
+    )
+
+    assert loop._try_dispatch_runtime_event(_summary(step_count=1)) is False
+    assert races == 1
+    assert store._path(project.project.id, step.id).read_bytes() == replacement_bytes
 
 
 def test_stopped_cleanup_recovery_preserves_backoff_and_definitive_block(tmp_path) -> None:
@@ -723,7 +1355,7 @@ def test_stopped_cleanup_recovery_preserves_backoff_and_definitive_block(tmp_pat
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.step_recovery = store
 
-    pending = loop._prepare_stopped_cleanup_recovery(project, record)
+    pending = loop._prepare_execute_cleanup_recovery(project, step, record, None)
     assert pending["retry_after"] == 12345.0
 
     pending.update(
@@ -732,9 +1364,220 @@ def test_stopped_cleanup_recovery_preserves_backoff_and_definitive_block(tmp_pat
         cleanup_delivery_blocked=True,
         retry_after=0,
     )
-    blocked = loop._prepare_stopped_cleanup_recovery(project, pending)
+    blocked = loop._prepare_execute_cleanup_recovery(project, step, pending, None)
     assert blocked["status"] == "needs_attention"
     assert blocked["cleanup_delivery_blocked"] is True
+
+
+def test_windows_terminal_receipt_queues_cleanup_on_later_tick(tmp_path) -> None:
+    step = make_step()
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / "recovery")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        status="done",
+        runtime_seq=1,
+        runtime_terminal_recorded=True,
+        runtime_event={
+            "runtime_seq": 1,
+            "type": "runtime_terminal",
+            "payload": {"outcome": "success", "exit_code": 0, "reason": None},
+        },
+        post_event_status="done",
+        runtime_event_outcome="success",
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        cleanup_confirmed=False,
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+
+    prepared = loop._prepare_execute_cleanup_recovery(project, step, record, None)
+
+    assert prepared["status"] == "cleanup_event_pending"
+    assert prepared["cleanup_event"]["runtime_seq"] == 2
+    assert prepared["cleanup_event"]["type"] == "cleanup_confirmed"
+    assert prepared["cleanup_post_event_status"] == "done"
+    assert store.load(project.project.id, step.id)["status"] == "cleanup_event_pending"
+
+
+def test_active_execute_proof_imports_before_exact_non_runnable_projection(tmp_path) -> None:
+    step = make_step()
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / "recovery")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        cleanup_observation={
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        cleanup_confirmed=False,
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+
+    # An assigned Step is still runnable, so proof is imported but no lost
+    # terminal is synthesized.
+    assigned = SchedulingProjectDetail(
+        project, 0, 0, (), None, {step.id: record["generation"]},
+        {step.id: record["generation"]},
+    )
+    prepared = loop._prepare_execute_cleanup_recovery(
+        project, step, record, assigned,
+    )
+    assert prepared["status"] == "summary_pending"
+    assert prepared["cleanup_payload"]["supervisor_id"] == "windows-job-object-v1"
+    assert "runtime_event" not in prepared
+
+
+def test_lost_terminal_requires_exact_execution_generation_fence(tmp_path) -> None:
+    observation = {
+        "process_count": 1,
+        "confirmed_count": 1,
+        "confirmed_empty": True,
+        "pipes_drained": True,
+        "supervisor_id": "windows-job-object-v1",
+    }
+    cases = (
+        ("assigned", False, 0, (), {"s001": 1}, "summary_pending"),
+        ("ordinary-current", True, 0, (), {"s001": 1}, "runtime_event_pending"),
+        ("reconciliation-stale", True, 1, ("s001",), {"s001": 1}, "summary_pending"),
+        ("reconciliation-mismatch", True, 1, ("s001",), {"s001": 3}, "summary_pending"),
+        ("reconciliation-missing", True, 1, ("s001",), {}, "summary_pending"),
+        ("reconciliation-exact", True, 1, ("s001",), {"s001": 2}, "runtime_event_pending"),
+        ("old-server", True, 1, ("s001",), {}, "summary_pending"),
+        ("incomplete-sample", True, 65, ("s001",), {"s001": 2}, "summary_pending"),
+    )
+    for name, unassigned, reconciliation_count, sample, generations, expected in cases:
+        step = make_step().model_copy(update={"worker": None if unassigned else "test-worker"})
+        project = make_project(steps=[step])
+        store = StepRecoveryStore(tmp_path / name)
+        record = _summary_pending_recovery_record(project, step, project_epoch=0)
+        record.update(cleanup_observation=observation, cleanup_confirmed=False)
+        store.save(record)
+        loop = DispatcherLoop.__new__(DispatcherLoop)
+        loop.step_recovery = store
+        loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+        loop.client = SimpleNamespace(
+            get_execute_execution_state=lambda *_args: ApiResult(
+                200, _historical_execute_state(project, step, record),
+            ),
+        )
+        authoritative = (
+            {
+                step_id: generation
+                for step_id, generation in generations.items()
+                if step_id not in sample
+            }
+            if reconciliation_count <= 64
+            else {}
+        )
+        scheduling = SchedulingProjectDetail(
+            project, 0, reconciliation_count, sample, None, generations,
+            authoritative,
+            bool(generations) and reconciliation_count <= 64,
+        )
+
+        prepared = loop._prepare_execute_cleanup_recovery(
+            project, step, record, scheduling,
+        )
+        assert prepared["status"] == expected, name
+        assert prepared["cleanup_payload"]["supervisor_id"] == "windows-job-object-v1"
+
+
+def test_execute_epoch_normalization_preserves_isolation_sentinel_bytes(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.project_epoch = 2
+    store = StepRecoveryStore(tmp_path / "isolated")
+    sentinel = {
+        "project_id": project.project.id,
+        "step_id": step.id,
+        "status": "needs_attention",
+        "reason": "checkpoint_identity_isolated",
+        "instance": ["isolated-project", "isolated-step"],
+        "worker": "isolated",
+        "worker_identity": "isolated",
+        "submission_key": "isolated-submission",
+        "release_key": "isolated-release",
+        "commit_key": "isolated-commit",
+        "runtime_seq": 0,
+        "runtime_terminal_recorded": False,
+        "runtime_terminal_key": "isolated-terminal",
+        "claim_attempts": 0,
+        "summary_attempts": 0,
+        "commit_attempts": 0,
+        "created_at": 0,
+        "retry_after": 0,
+        "execution_id": None,
+    }
+    store.save(sentinel)
+    path = store._path(project.project.id, step.id)
+    before = path.read_bytes()
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+
+    normalized = loop._normalize_execute_recovery_epoch(project, step, store.load(
+        project.project.id, step.id,
+    ))
+
+    assert normalized is not None
+    assert normalized["reason"] == "checkpoint_identity_isolated"
+    assert path.read_bytes() == before
+
+
+def test_execute_recovery_archive_cas_miss_preserves_commit_pending_replacement(
+    tmp_path, monkeypatch,
+) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.project_epoch = 2
+    store = StepRecoveryStore(tmp_path / "archive-cas")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(status="needs_attention", reason="cancelled")
+    store.save(record)
+    replacement = {
+        **record,
+        "status": "commit_pending",
+        "payload": {"description": "newer frozen receipt"},
+        "retry_after": 0,
+    }
+    replacement_bytes = b""
+    original_archive = store.archive_if_digest
+
+    def replace_before_archive(project_id, step_id, expected_digest):
+        nonlocal replacement_bytes
+        StepRecoveryStore(store.root).save(replacement)
+        replacement_bytes = store._path(project_id, step_id).read_bytes()
+        return original_archive(project_id, step_id, expected_digest)
+
+    monkeypatch.setattr(store, "archive_if_digest", replace_before_archive)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    loop._scheduling_ordinary_step_generations = {
+        project.project.id: {step.id: record["generation"] + 2},
+    }
+
+    assert loop._step_ready(
+        project.project.id, step.id, project=project, step=step,
+    ) is False
+    assert store._path(project.project.id, step.id).read_bytes() == replacement_bytes
+    assert store.load(project.project.id, step.id)["status"] == "commit_pending"
+    assert not list(store.root.glob("archived-*.json"))
 
 
 def test_execute_recovery_refuses_epoch_that_did_not_cross_stop_and_resume(tmp_path) -> None:
@@ -770,7 +1613,7 @@ def test_execute_recovery_epoch_change_without_step_approval_stays_blocked(tmp_p
     loop.config = make_config()
     loop.step_recovery = store
     loop._log_state = {}
-    loop._scheduling_step_generations = {project.project.id: {step.id: 2}}
+    loop._scheduling_ordinary_step_generations = {project.project.id: {step.id: 2}}
 
     assert loop._step_ready(
         project.project.id, step.id, project=project, step=step,
@@ -807,7 +1650,7 @@ def test_execute_recovery_after_safe_resume_starts_fresh_claim(tmp_path) -> None
     loop.config = make_config()
     loop.step_recovery = store
     loop._log_state = {}
-    loop._scheduling_step_generations = {project.project.id: {step.id: 3}}
+    loop._scheduling_ordinary_step_generations = {project.project.id: {step.id: 3}}
     worker = loop.config.workers[0]
     loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
         worker=worker,
@@ -885,7 +1728,7 @@ def test_safe_resume_archive_reenters_normal_decision_admission(tmp_path) -> Non
     loop._project_running_execute_steps = lambda _project_id: set()
     loop._project_has_running_decide = lambda _project_id: False
     loop._project_scheduling_view = lambda _summary: (project, None, True)
-    loop._scheduling_step_generations = {project.project.id: {step.id: 3}}
+    loop._scheduling_ordinary_step_generations = {project.project.id: {step.id: 3}}
     loop.client = type("Client", (), {})()
     loop._dispatch_execute = lambda *_args, **_kwargs: (_ for _ in ()).throw(
         AssertionError("archived recovery must not claim from the receipt lane")
@@ -927,6 +1770,55 @@ def test_dispatch_execute_refuses_malformed_claim_identity_without_submitting() 
     project = make_project(steps=[make_step()])
 
     assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
+
+
+def test_active_decision_execute_claim_conflict_keeps_stable_retry_journal(tmp_path) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    store = StepRecoveryStore(tmp_path / "execute-active-decision")
+    loop.step_recovery = store
+    loop._normalize_execute_recovery_epoch = lambda _project, _step, record: record
+    loop._step_ready = lambda *_args, **_kwargs: True
+    loop._clear_log_state = lambda _scope: None
+    loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
+        worker=loop.config.workers[0],
+        blocked_busy=[],
+        blocked_unhealthy=[],
+        blocked_rejected=[],
+        blocked_failed=[],
+        blocked_task_type=[],
+    )
+    loop.client = type(
+        "Client",
+        (),
+        {
+            "claim_step": lambda _self, *_args: ApiResult(
+                409,
+                {"detail": {
+                    "code": "ACTIVE_DECISION",
+                    "message": "fresh Execute is fenced",
+                }},
+            ),
+        },
+    )()
+    loop.executor = type(
+        "Executor",
+        (),
+        {"submit": lambda _self, *_args, **_kwargs: pytest.fail(
+            "a rejected claim must not submit Execute"
+        )},
+    )()
+    project = make_project(steps=[make_step().model_copy(update={"worker": None})])
+
+    assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
+
+    record = store.load(project.project.id, project.steps[0].id)
+    assert record["status"] == "claim_pending"
+    assert record["reason"] == "active_decision"
+    assert record["retry_after"] > time.time()
+    assert record["submission_key"]
+    assert "execution_id" not in record
+    assert "release_outcome" not in record
 
 
 def test_existing_execute_continuation_precedes_fresh_decision() -> None:
@@ -971,6 +1863,66 @@ def test_existing_execute_continuation_precedes_fresh_decision() -> None:
     )
     assert loop._try_dispatch_project(summary) is True
     assert dispatched == ["execute"]
+
+
+def test_commit_pending_is_never_epoch_normalized_by_active_fallback() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    project = make_project(steps=[make_step()])
+    record = {"status": "commit_pending", "retry_after": time.time() + 60}
+    loop.step_recovery = SimpleNamespace(
+        for_step=lambda *_args: record,
+        eligible=lambda _record: False,
+    )
+    loop.decision_recovery = None
+    loop._project_scheduling_view = lambda _summary: (project, None, True)
+    loop._normalize_execute_recovery_epoch = lambda *_args: pytest.fail(
+        "ordinary fallback must not epoch-normalize commit_pending"
+    )
+    loop.client = SimpleNamespace(
+        export_project=lambda *_args: pytest.fail(
+            "ordinary fallback must not handle commit_pending"
+        ),
+    )
+    loop.container_manager = SimpleNamespace(container_name=lambda _project_id: "container")
+
+    assert loop._try_dispatch_project(_summary()) is False
+
+
+@pytest.mark.parametrize("payload", [None, {}])
+def test_malformed_commit_pending_is_quarantined_without_dispatch(payload) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._log_state = {}
+    project = make_project(steps=[make_step()])
+    record = {
+        "status": "commit_pending",
+        "step_id": project.steps[0].id,
+        "payload": payload,
+        "retry_after": 0,
+    }
+    saved = []
+    loop.step_recovery = SimpleNamespace(
+        commit_pending_for_project=lambda _project_id: [record],
+        for_step=lambda *_args: record,
+        eligible=lambda _record: pytest.fail("malformed payload must be routed before eligibility"),
+        save=lambda value: saved.append(dict(value)),
+    )
+    loop.client = SimpleNamespace(
+        get_project_without_evidence=lambda _project_id: project,
+    )
+    loop._project_running_task_count = lambda _project_id: 0
+    loop._project_running_execute_steps = lambda _project_id: set()
+    loop._dispatch_execute_commit_replay = lambda *_args: pytest.fail(
+        "malformed payload must not submit"
+    )
+
+    assert loop._try_dispatch_execute_commit_replay(_summary()) is False
+    assert saved[-1]["status"] == "needs_attention"
+    assert saved[-1]["reason"] == "malformed_commit_pending_payload"
 
 
 def test_unreaped_local_decide_future_blocks_new_execute() -> None:
@@ -1092,18 +2044,17 @@ def test_stopped_running_decision_queues_authority_check_outside_scheduler() -> 
     loop._log_state = {}
     identity = make_decision_identity()
     worker = loop.config.workers[0]
+    observation = {
+        "process_count": 1, "confirmed_count": 1, "confirmed_empty": True,
+        "pipes_drained": True, "supervisor_id": "windows-job-object-v1",
+    }
     record = {
         "status": "running",
         "release_key": "release-key",
         "worker": worker.name,
         "worker_identity": worker_identity(worker),
-        "cleanup_payload": {
-            "process_count": 1,
-            "confirmed_count": 1,
-            "confirmed_empty": True,
-            "pipes_drained": True,
-            "supervisor_id": "windows-job-object-v1",
-        },
+        "cleanup_observation": observation,
+        "cleanup_payload": cleanup_payload(observation),
         "cleanup_event_key": "cleanup-key",
         "cleanup_confirmed": False,
         "cleanup_retry_after": 0,
@@ -1136,6 +2087,65 @@ def test_stopped_running_decision_queues_authority_check_outside_scheduler() -> 
     assert saved[-1]["authority_context"] == "running"
     assert submitted[0][0].__name__ == "run_decision_receipt_recovery"
     assert submitted[0][3] is record
+
+
+def test_running_decision_proof_enters_authority_pending_before_deadline_crossing() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._log_state = {}
+    identity = make_decision_identity()
+    worker = loop.config.workers[0]
+    deadline = time.time() + 60
+    record = {
+        "status": "running",
+        "release_key": "release-key",
+        "worker": worker.name,
+        "worker_identity": worker_identity(worker),
+        "cleanup_observation": {
+            "process_count": 1,
+            "confirmed_count": 1,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": "windows-job-object-v1",
+        },
+        "cleanup_confirmed": False,
+        "retry_after": deadline,
+    }
+    saved = []
+
+    class Store:
+        @staticmethod
+        def for_project(_summary):
+            return record
+
+        @staticmethod
+        def eligible(value):
+            return value.get("retry_after", 0) <= time.time()
+
+        @staticmethod
+        def identity(_value):
+            return identity
+
+        @staticmethod
+        def save(value):
+            saved.append(dict(value))
+
+    loop.decision_recovery = Store()
+    submitted = []
+    loop.executor = SimpleNamespace(
+        submit=lambda *args: submitted.append(args) or Future(),
+    )
+    loop.client = object()
+
+    assert loop._try_dispatch_decision_receipt(_summary()) is False
+    assert saved[-1]["status"] == "authority_pending"
+    assert saved[-1]["retry_after"] == deadline
+    assert submitted == []
+
+    record["retry_after"] = 0
+    assert loop._try_dispatch_decision_receipt(_summary()) is True
+    assert submitted[0][0].__name__ == "run_decision_receipt_recovery"
 
 
 def test_stopped_decision_authority_backoff_prevents_receipt_submission() -> None:
@@ -2112,6 +3122,133 @@ def test_active_decide_lease_blocks_new_execute_claims() -> None:
 
     assert loop._try_dispatch_project(summary) is False
 
+def test_canonical_one_slot_filters_due_then_orders_by_deadline(monkeypatch) -> None:
+    from cairn.dispatcher.scheduler import loop as scheduler
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    config = make_config()
+    loop.config = config.model_copy(
+        update={"runtime": config.runtime.model_copy(update={"max_workers": 1})},
+    )
+    loop.futures = {}
+    loop.client = object()
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=object())
+    loop.step_recovery = object()
+    loop.decision_recovery = object()
+    loop.cleanup_delivery = SimpleNamespace(pending=lambda: [])
+    sent = []
+
+    def grant(execution_id, due_at):
+        record = {"project_id": "proj_001", "step_id": execution_id}
+        return SimpleNamespace(
+            execution_id=execution_id,
+            due_at=due_at,
+            kind="execute",
+            project_id="proj_001",
+            step_id=execution_id,
+            store=SimpleNamespace(load=lambda *_args, value=record: value),
+        )
+
+    now = time.time()
+    scans = iter([
+        SimpleNamespace(
+            canonical_authorized={
+                "future": grant("future", now + 100),
+                "later": grant("later", now - 1),
+                "earlier": grant("earlier", now - 2),
+            },
+            authorized={},
+        ),
+        SimpleNamespace(
+            canonical_authorized={"later": grant("later", now - 1)},
+            authorized={},
+        ),
+    ])
+    monkeypatch.setattr(scheduler, "reconcile_current_linux_cleanup", lambda **_kwargs: next(scans))
+    monkeypatch.setattr(
+        scheduler,
+        "run_runtime_cleanup_task",
+        lambda _client, _project_id, step_id, *_args, **_kwargs: sent.append(step_id),
+    )
+
+    assert loop._reconcile_linux_cleanup() is True
+    assert sent == ["earlier"]
+    assert loop._reconcile_linux_cleanup() is True
+    assert sent == ["earlier", "later"]
+
+
+def test_provider_probe_failure_allows_receipt_only_but_blocks_workers(monkeypatch) -> None:
+    from cairn.dispatcher.runtime.startup_healthcheck import StartupHealthcheckResult
+    from cairn.dispatcher.scheduler import loop as scheduler
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.worker_unhealthy_until = {}
+    loop.local_startup_unready_workers = set()
+    loop._internal_api_started = False
+    failure = StartupHealthcheckResult(
+        "test-worker", False, 503, 1, "provider unavailable", "provider",
+    )
+    monkeypatch.setattr(scheduler, "run_startup_healthchecks", lambda *_args, **_kwargs: [failure])
+
+    loop._run_startup_healthchecks(show_commands=False, allow_receipt_only=True)
+    assert loop.local_startup_unready_workers == {"test-worker"}
+    assert loop.worker_unhealthy_until["test-worker"] > time.time()
+
+    strict = DispatcherLoop.__new__(DispatcherLoop)
+    strict.config = make_config()
+    strict.worker_unhealthy_until = {}
+    strict.local_startup_unready_workers = set()
+    strict._internal_api_started = False
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        strict._run_startup_healthchecks(show_commands=False)
+
+
+def test_stop_cancellation_reaches_running_task_before_failed_cleanup_scan(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from cairn.dispatcher.models import RunningTask
+    from cairn.dispatcher.runtime.cancellation import TaskCancellation
+    from cairn.dispatcher.scheduler import loop as scheduler
+
+    running = Future()
+    assert running.set_running_or_notify_cancel()
+    task = RunningTask(
+        "proj_001", "execute", "worker", TaskCancellation(),
+        execution_identity=make_execute_identity(), release_key="release-key", step_id="s001",
+    )
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.futures = {running: task}
+    loop.cleanup_futures = {}
+    loop.config = make_config()
+    loop._settings_checked = True
+    loop.runtime_project_ids = {"proj_001"}
+    loop._inactive_cleanup_done = {}
+    loop.step_recovery = loop.decision_recovery = loop.cleanup_delivery = None
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=object())
+    loop.client = SimpleNamespace(list_projects=lambda: [
+        _summary(status="stopped"), _summary(id="proj_002", unclaimed_step_count=1),
+    ])
+    loop.run_startup_healthchecks = lambda **_kwargs: None
+    loop.close = lambda: None
+    loop._dispatch_available = lambda _: pytest.fail("failed scan must block new dispatch")
+    loop._queue_container_cleanups = lambda _: pytest.fail("failed scan must block container cleanup")
+    scans = []
+
+    def fail_scan(**kwargs):
+        scans.append(kwargs["active_execution_ids"])
+        assert task.cancellation.reason == "stopped"
+        raise OSError("cleanup journal unavailable")
+
+    monkeypatch.setattr(scheduler, "reconcile_current_linux_cleanup", fail_scan)
+    monkeypatch.setattr(scheduler, "deliver_cleanup_record", lambda *_a, **_kw: pytest.fail("failed scan must block outbox delivery"))
+    loop.run(once=True)
+
+    assert scans == [frozenset({task.execution_identity.execution_id})]
+    assert task.cancellation.reason == "stopped"
+    assert running.running()
+
+
 def test_cancel_inactive_tasks_marks_stopped_and_deleted_projects() -> None:
     config = make_config()
     loop = DispatcherLoop.__new__(DispatcherLoop)
@@ -2417,3 +3554,205 @@ def test_decision_claim_projection_failure_retries_same_key_then_succeeds(
     assert saved["claim_key"] == stable_key
     assert not saved.get("reason")
     assert claim_keys == [stable_key, stable_key]
+
+
+def test_grantless_linux_cleanup_does_not_take_runtime_receipt_slot() -> None:
+    first = make_step()
+    second = first.model_copy(update={"id": "s002", "created_at": "2026-01-02T00:00:00Z"})
+    project = make_project(steps=[first, second])
+    identity = make_execute_identity()
+    common = {
+        "project_id": project.project.id,
+        "execution_id": identity.execution_id,
+        "project_epoch": identity.project_epoch,
+        "generation": identity.generation,
+        "lease_expires_at": identity.lease_expires_at,
+        "retry_after": 0,
+    }
+    records = {
+        first.id: {
+            **common, "step_id": first.id, "status": "cleanup_event_pending",
+            "cleanup_payload": {
+                "supervisor_id": "linux-subreaper-v1", "processes_remaining": 0,
+                "reaped": True, "pipes_drained": True, "note": "complete",
+            },
+        },
+        second.id: {
+            **common, "step_id": second.id, "status": "runtime_event_pending",
+            "runtime_event": {
+                "runtime_seq": 1, "type": "runtime_terminal",
+                "payload": {"outcome": "lost", "exit_code": None, "reason": "recovery"},
+            },
+        },
+    }
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._log_state = {}
+    loop.client = object()
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=object())
+    loop._project_running_task_count = lambda _project_id: 0
+    loop._project_running_execute_steps = lambda _project_id: set()
+    loop._project_scheduling_view = lambda _summary: (project, None, True)
+    loop._prepare_execute_cleanup_recovery = lambda _project, step, record, _scheduling: record
+    loop._checkpoint_digest_for_record = lambda *_args: "test-digest"
+    loop.step_recovery = SimpleNamespace(
+        for_step=lambda _project, step: records[step.id],
+        eligible=lambda _record: True,
+        sdk_finish_marker_due=lambda _record: False,
+    )
+    submitted = []
+    loop.executor = SimpleNamespace(
+        submit=lambda *args, **kwargs: submitted.append((args, kwargs)) or Future(),
+    )
+
+    assert loop._try_dispatch_runtime_event(_summary()) is True
+    assert submitted[0][0][3] == second.id
+
+
+def test_cleanup_batch_rescans_after_each_attempt_and_sends_second_candidate(monkeypatch) -> None:
+    from cairn.dispatcher.scheduler import loop as scheduler
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    config = make_config()
+    loop.config = config.model_copy(
+        update={"runtime": config.runtime.model_copy(update={"max_workers": 2})},
+    )
+    loop.futures = {}
+    loop.client = object()
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=object())
+    loop.step_recovery = loop.decision_recovery = object()
+    loop.cleanup_delivery = SimpleNamespace(pending=lambda: [])
+    sent = []
+
+    def grant(execution_id):
+        return SimpleNamespace(
+            execution_id=execution_id, due_at=0, kind="execute",
+            project_id="project", step_id=execution_id,
+        )
+
+    scans = iter([
+        SimpleNamespace(canonical_authorized={"a": grant("a"), "b": grant("b")}, authorized={}),
+        SimpleNamespace(canonical_authorized={"b": grant("b")}, authorized={}),
+    ])
+    monkeypatch.setattr(scheduler, "reconcile_current_linux_cleanup", lambda **_kwargs: next(scans))
+    monkeypatch.setattr(
+        scheduler, "run_runtime_cleanup_task",
+        lambda _client, _project, step_id, *_args, **_kwargs: sent.append(step_id),
+    )
+
+    assert loop._reconcile_linux_cleanup() is True
+    assert sent == ["a", "b"]
+
+
+def test_global_capacity_still_transitions_verified_decision_proof() -> None:
+    from cairn.dispatcher.models import RunningTask
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    config = make_config()
+    loop.config = config.model_copy(
+        update={"runtime": config.runtime.model_copy(update={"max_workers": 1})},
+    )
+    held = Future()
+    loop.futures = {
+        held: RunningTask("other", "container_cleanup", "worker", None),
+    }
+    loop._log_state = {}
+    loop._cleanup_pending = set()
+    loop.project_cursor = 0
+    observation = {
+        "process_count": 1, "confirmed_count": 1, "confirmed_empty": True,
+        "pipes_drained": True, "supervisor_id": "windows-job-object-v1",
+    }
+    deadline = time.time() + 60
+    record = {
+        "status": "running", "cleanup_observation": observation,
+        "cleanup_confirmed": False, "retry_after": deadline,
+    }
+    saved = []
+    loop.decision_recovery = SimpleNamespace(
+        for_project=lambda _summary: record,
+        save=lambda value: saved.append(dict(value)),
+    )
+    loop.step_recovery = None
+    loop.container_manager = SimpleNamespace(linux_supervisor_store=None)
+
+    loop._dispatch_available([_summary(status="stopped")])
+
+    assert saved[-1]["status"] == "authority_pending"
+    assert saved[-1]["retry_after"] == deadline
+
+
+def test_commit_receipt_uses_evidence_free_project_read(tmp_path) -> None:
+    project = make_project(steps=[make_step()])
+    step = project.steps[0]
+    store = StepRecoveryStore(tmp_path / "steps")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        status="commit_pending", payload={"description": "frozen result"},
+        retry_after=0,
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._log_state = {}
+    loop.step_recovery = store
+    loop.client = SimpleNamespace(
+        get_project_without_evidence=lambda _project_id: project,
+        get_project_for_scheduling=lambda *_args: pytest.fail(
+            "receipt replay must not request evidence projection",
+        ),
+    )
+    submitted = []
+    loop.executor = SimpleNamespace(
+        submit=lambda *args, **kwargs: submitted.append((args, kwargs)) or Future(),
+    )
+
+    assert loop._try_dispatch_execute_commit_replay(_summary()) is True
+    assert submitted[0][0][0].__name__ == "run_execute_commit_replay"
+
+
+def test_no_commit_journal_performs_no_project_or_scheduling_read() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop.step_recovery = SimpleNamespace(
+        commit_pending_for_project=lambda _project_id: [],
+    )
+    loop.client = SimpleNamespace(
+        get_project_without_evidence=lambda *_args: pytest.fail(
+            "no project read without a local receipt",
+        ),
+    )
+    loop._project_scheduling_view = lambda *_args: pytest.fail(
+        "commit lane must not request scheduling projection",
+    )
+
+    assert loop._try_dispatch_execute_commit_replay(_summary()) is False
+
+
+def test_local_startup_outage_is_receipt_only_but_healthcheck_only_is_strict() -> None:
+    normal = DispatcherLoop.__new__(DispatcherLoop)
+    config = make_config()
+    normal.config = config.model_copy(
+        update={"runtime": config.runtime.model_copy(update={"execution": "local"})},
+    )
+    normal._startup_healthchecks_checked = False
+    calls = []
+
+    def preflight(*, allow_receipt_only=False):
+        calls.append(allow_receipt_only)
+        if not allow_receipt_only:
+            raise RuntimeError("local unavailable")
+
+    normal._run_local_binary_check = preflight
+    normal.run_startup_healthchecks(allow_receipt_only=True)
+    assert calls == [True]
+
+    strict = DispatcherLoop.__new__(DispatcherLoop)
+    strict.config = normal.config
+    strict._startup_healthchecks_checked = False
+    strict._run_local_binary_check = preflight
+    with pytest.raises(RuntimeError, match="local unavailable"):
+        strict.run_startup_healthchecks(force=True)

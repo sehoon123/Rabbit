@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import time
 
 import pytest
@@ -8,9 +9,16 @@ import requests
 from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.process import ProcessResult
-from cairn.dispatcher.runtime.runtime_terminal import report_cleanup_confirmed
+from cairn.dispatcher.runtime.runtime_terminal import (
+    CleanupAttempt,
+    begin_cleanup_observation,
+    cleanup_owner_digest,
+    cleanup_payload,
+    report_cleanup_confirmed,
+)
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.tasks import decide, execute
+from cairn.dispatcher.tasks.common import WorkerProcessPreLaunchError
 from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.server.models import Fact
 
@@ -243,26 +251,64 @@ def test_restarted_decision_keeps_unobserved_prior_process_in_cleanup_ledger() -
         },
         runtime_observation,
     )
-    decide.begin_cleanup_observation(runtime_observation)
-    decide.record_cleanup_observation(
-        runtime_observation,
-        ProcessResult(
-            0,
-            "",
-            "",
-            False,
-            False,
-            reaped=True,
-            processes_remaining=0,
-            pipes_drained=True,
-            cleanup_supervisor_id="windows-job-object-v1",
-        ),
-        attempt_recorded=True,
+    before = copy.deepcopy(runtime_observation["cleanup_observation"])
+    with pytest.raises(ValueError, match="legacy cleanup observation"):
+        decide.begin_cleanup_observation(runtime_observation)
+    with pytest.raises(ValueError, match="aggregate launch accounting"):
+        decide.record_cleanup_observation(
+            runtime_observation,
+            ProcessResult(
+                0,
+                "",
+                "",
+                False,
+                False,
+                reaped=True,
+                processes_remaining=0,
+                pipes_drained=True,
+                cleanup_supervisor_id="windows-job-object-v1",
+            ),
+            attempt_recorded=True,
+        )
+
+    assert runtime_observation["cleanup_observation"] == before
+    assert runtime_observation["cleanup_observation"]["process_count"] == 1
+    assert runtime_observation["cleanup_observation"]["confirmed_count"] == 0
+    assert decide.cleanup_payload(runtime_observation["cleanup_observation"]) is None
+
+
+def _owned_windows_job_observation():
+    return {
+        "supervisor_id": "windows-job-object-v1",
+        "process_count": 1,
+        "confirmed_count": 1,
+        "confirmed_empty": True,
+        "pipes_drained": True,
+    }
+
+
+def test_v2_result_and_rollback_require_exact_attempt_owner_token() -> None:
+    runtime = {}
+    token = begin_cleanup_observation(runtime, owner_digest="a" * 64)
+    assert isinstance(token, CleanupAttempt)
+    before = copy.deepcopy(runtime["cleanup_observation"])
+    wrong_owner = CleanupAttempt(token.attempt_id, "b" * 64, token.previous_observation)
+    process = ProcessResult(
+        0, "", "", reaped=True, processes_remaining=0, pipes_drained=True,
+        cleanup_supervisor_id="windows-job-object-v1",
     )
 
-    assert runtime_observation["cleanup_observation"]["process_count"] == 2
-    assert runtime_observation["cleanup_observation"]["confirmed_count"] == 1
-    assert decide.cleanup_payload(runtime_observation["cleanup_observation"]) is None
+    with pytest.raises(ValueError, match="does not match"):
+        decide.record_cleanup_observation(
+            runtime, process, attempt=wrong_owner, attempt_recorded=True,
+        )
+    assert runtime["cleanup_observation"] == before
+    with pytest.raises(ValueError, match="exact pending"):
+        decide.rollback_rejected_cleanup_attempt(runtime, wrong_owner)
+    assert runtime["cleanup_observation"] == before
+    with pytest.raises(ValueError, match="requires its exact token"):
+        decide.record_cleanup_observation(runtime, process, attempt_recorded=True)
+    assert runtime["cleanup_observation"] == before
 
 
 def test_terminal_decision_reports_owned_windows_job_cleanup() -> None:
@@ -283,16 +329,12 @@ def test_terminal_decision_reports_owned_windows_job_cleanup() -> None:
         def save(self, _record):
             return None
 
-    cleanup = {
-        "supervisor_id": "windows-job-object-v1",
-        "processes_remaining": 0,
-        "reaped": True,
-        "pipes_drained": True,
-        "note": "all launched processes are absent from their owned Windows Jobs",
-    }
+    observation = _owned_windows_job_observation()
+    cleanup = cleanup_payload(observation)
     record = {
         "project_id": "p1",
         "status": "done",
+        "cleanup_observation": observation,
         "cleanup_payload": cleanup,
         "cleanup_event_key": "stable-cleanup-key",
         "cleanup_confirmed": False,
@@ -312,8 +354,12 @@ def test_terminal_decision_reports_owned_windows_job_cleanup() -> None:
 
 def test_definitive_cleanup_rejection_blocks_automatic_redelivery() -> None:
     identity = make_execute_identity()
+    observation = _owned_windows_job_observation()
+    payload = cleanup_payload(observation)
     record = {
         "status": "done",
+        "cleanup_observation": observation,
+        "cleanup_payload": payload,
         "runtime_seq": 1,
         "runtime_terminal_recorded": True,
         "cleanup_confirmed": False,
@@ -324,14 +370,6 @@ def test_definitive_cleanup_rejection_blocks_automatic_redelivery() -> None:
             "record_runtime_event": lambda _self, *_args: ApiResult(409, {}),
         },
     )()
-    payload = {
-        "supervisor_id": "windows-job-object-v1",
-        "processes_remaining": 0,
-        "reaped": True,
-        "pipes_drained": True,
-        "note": "owned Job is empty",
-    }
-
     result = report_cleanup_confirmed(
         client,
         "proj_001",
@@ -368,16 +406,12 @@ def test_decision_cleanup_response_loss_keeps_stable_durable_event() -> None:
         def save(self, _record):
             return None
 
+    observation = _owned_windows_job_observation()
     record = {
         "project_id": "p1",
         "status": "done",
-        "cleanup_payload": {
-            "supervisor_id": "windows-job-object-v1",
-            "processes_remaining": 0,
-            "reaped": True,
-            "pipes_drained": True,
-            "note": "owned Job is empty",
-        },
+        "cleanup_observation": observation,
+        "cleanup_payload": cleanup_payload(observation),
         "cleanup_event_key": "stable-decision-cleanup",
         "cleanup_confirmed": False,
     }
@@ -1037,3 +1071,126 @@ def test_runtime_event_task_rejects_unreadable_stored_identity_before_send(
     assert record["status"] == "needs_attention"
     assert record["reason"] == "runtime_event_identity_unreadable"
     assert client.runtime_events == []
+
+
+def test_legacy_v1_attempt_is_accounted_but_not_forwarded_to_local_process(
+    monkeypatch, tmp_path,
+) -> None:
+    from cairn.dispatcher.config import LocalConfig
+    from cairn.dispatcher.runtime.local_backend import LocalBackend
+
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path)))
+    backend._linux_supervisor_store = None  # type: ignore[attr-defined]
+    forwarded = []
+    events = []
+
+    class Process:
+        @staticmethod
+        def start(admission=None) -> None:
+            events.append("job_assigned")
+            assert admission is None or admission()
+            events.append("target_released")
+
+        @staticmethod
+        def communicate(timeout=None) -> ProcessResult:
+            return ProcessResult(
+                0, "", "", reaped=True, processes_remaining=0,
+                pipes_drained=True, cleanup_supervisor_id="windows-job-object-v1",
+            )
+
+    def build_process(*_args, **kwargs):
+        forwarded.append(kwargs.get("cleanup_attempt"))
+        return Process()
+
+    backend.build_exec_process = build_process  # type: ignore[method-assign]
+    runtime = {
+        "cleanup_observation": {
+            "process_count": 0,
+            "confirmed_count": 0,
+            "confirmed_empty": True,
+            "pipes_drained": True,
+            "supervisor_id": None,
+        }
+    }
+    checkpoints = []
+
+    def checkpoint(**updates):
+        checkpoints.append(copy.deepcopy(updates))
+
+    result = execute._run_observed_process(
+        backend,
+        str(tmp_path),
+        make_config().workers[0],
+        ["command"],
+        phase="execute",
+        timeout=1,
+        lease=None,
+        cancellation=TaskCancellation(),
+        runtime_observation=runtime,
+        checkpoint=checkpoint,
+        owner_digest="a" * 64,
+    )
+
+    assert result.cleanup_supervisor_id == "windows-job-object-v1"
+    assert forwarded == [None]
+    assert events == ["job_assigned", "target_released"]
+    assert checkpoints[0]["cleanup_observation"]["process_count"] == 1
+    assert runtime["cleanup_observation"]["confirmed_count"] == 1
+    assert cleanup_payload(runtime["cleanup_observation"]) is not None
+
+
+def test_cleanup_checkpoint_failure_precedes_cli_process_construction(
+    monkeypatch,
+) -> None:
+    runtime = {}
+    monkeypatch.setattr(
+        execute,
+        "_run_process",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("checkpoint failure must precede process construction")
+        ),
+    )
+
+    with pytest.raises(OSError, match="checkpoint save failed"):
+        execute._run_observed_process(
+            object(),
+            "container",
+            object(),
+            ["command"],
+            phase="execute",
+            timeout=1,
+            lease=None,
+            cancellation=TaskCancellation(),
+            runtime_observation=runtime,
+            checkpoint=lambda **_updates: (_ for _ in ()).throw(
+                OSError("checkpoint save failed")
+            ),
+            owner_digest="b" * 64,
+        )
+
+
+def test_definitive_prelaunch_failure_rolls_back_only_exact_new_attempt(
+    monkeypatch,
+) -> None:
+    runtime: dict = {}
+    first_owner = cleanup_owner_digest(
+        "execute", "project", "created", "step", "created", "execution", 1, 1, "execute",
+    )
+    begin_cleanup_observation(runtime, owner_digest=first_owner)
+    before = copy.deepcopy(runtime["cleanup_observation"])
+
+    def fail(*_args, **_kwargs):
+        raise WorkerProcessPreLaunchError("definitive prelaunch")
+
+    monkeypatch.setattr(execute, "_run_process", fail)
+    second_owner = cleanup_owner_digest(
+        "execute", "project", "created", "step", "created", "execution", 1, 1, "pi_sdk",
+    )
+    with pytest.raises(WorkerProcessPreLaunchError):
+        execute._run_observed_process(
+            object(), "container", object(), ["command"], phase="execute",
+            timeout=1, lease=object(), cancellation=TaskCancellation(),
+            runtime_observation=runtime, checkpoint=lambda **_kwargs: None,
+            owner_digest=second_owner,
+        )
+    assert runtime["cleanup_observation"] == before

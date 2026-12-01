@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+import hashlib
 import json
 import sqlite3
 from typing import Annotated
@@ -16,8 +18,14 @@ from cairn.server.commands import (
     load_receipt,
     record_receipt,
 )
+from cairn.server.cleanup_recovery import exact_cleanup_attestation
 from cairn.server.db import get_conn
-from cairn.server.execution_traces import execution_trace_artifact_id
+from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
+from cairn.server.execution_traces import (
+    _decode_canonical_trace,
+    _validate_trace_contract,
+    execution_trace_artifact_id,
+)
 from cairn.server.models import (
     CompleteRequest,
     CreateProjectRequest,
@@ -311,18 +319,33 @@ def get_project(project_id: str, response: Response, include_evidence: bool = Tr
         response.headers["X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids"] = (
             scheduling["reconciliation_required_step_ids"]
         )
-        generation_rows = conn.execute(f"""
+        reconciliation_generation_rows = []
+        if (
+            scheduling["reconciliation_required_count"]
+            <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+        ):
+            reconciliation_generation_rows = conn.execute("""
+                SELECT id, generation FROM steps
+                WHERE project_id = ? AND reconciliation_required = 1
+                ORDER BY id
+            """, (project_id,)).fetchall()
+        unclaimed_generation_rows = conn.execute(f"""
             SELECT id, generation FROM steps
             WHERE project_id = ? AND concluded_at IS NULL AND worker IS NULL
               AND abandoned = 0 AND reconciliation_required = 0
             ORDER BY priority DESC, created_at, id
             LIMIT {PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT}
         """, (project_id,)).fetchall()
+        generation_rows = [
+            *reconciliation_generation_rows,
+            *unclaimed_generation_rows,
+        ]
         response.headers["X-Rabbit-Scheduling-Step-Generations"] = json.dumps(
             {row["id"]: row["generation"] for row in generation_rows},
             separators=(",", ":"),
             ensure_ascii=True,
         )
+        response.headers["X-Rabbit-Scheduling-Step-Generations-Format"] = "complete-v1"
         project = conn.execute(
             "SELECT decide_generation, knowledge_revision, acknowledged_knowledge_revision, "
             "acknowledged_decision_event_seq FROM projects WHERE id = ?",
@@ -352,7 +375,26 @@ _LIFECYCLE_BLOCKER_ORDER = (
 _LIFECYCLE_FAILURE_STATUSES = {"failed", "rejected", "cancelled", "expired", "uncertain"}
 
 
-def _lifecycle_resume_blockers(conn: sqlite3.Connection, project_id: str) -> list[str]:
+@dataclass(frozen=True, slots=True)
+class _AutoRetryBinding:
+    step_id: str
+    execution_id: str
+    historical_project_epoch: int
+    historical_generation: int
+    fenced_generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ResumePlan:
+    interruption_policy: str | None
+    blockers: tuple[str, ...]
+    candidates: tuple[_AutoRetryBinding, ...]
+    auto_retry_authorized: bool
+
+
+def _base_lifecycle_resume_blockers(
+    conn: sqlite3.Connection, project_id: str,
+) -> list[str]:
     state = conn.execute(
         "SELECT "
         "EXISTS(SELECT 1 FROM projects WHERE id = ? "
@@ -361,14 +403,235 @@ def _lifecycle_resume_blockers(conn: sqlite3.Connection, project_id: str) -> lis
         "       AND status IN ('claimed', 'running')) AS active_execution, "
         "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
         "       AND status = 'uncertain') AS uncertain_execution, "
-        "EXISTS(SELECT 1 FROM executions WHERE project_id = ? "
-        "       AND status NOT IN ('claimed', 'running') AND cleanup_confirmed = 0) "
-        "       AS cleanup_unconfirmed, "
         "EXISTS(SELECT 1 FROM steps WHERE project_id = ? "
         "       AND reconciliation_required = 1) AS reconciliation_required",
-        (project_id, project_id, project_id, project_id, project_id),
+        (project_id, project_id, project_id, project_id),
     ).fetchone()
-    return [code for code in _LIFECYCLE_BLOCKER_ORDER if state[code]]
+    cleanup_unconfirmed = any(
+        not exact_cleanup_attestation(conn, project_id, row["execution_id"])
+        for row in conn.execute(
+            "SELECT execution_id FROM executions WHERE project_id = ? "
+            "AND status NOT IN ('claimed','running') AND cleanup_confirmed = 0",
+            (project_id,),
+        ).fetchall()
+    )
+    values = dict(state)
+    values["cleanup_unconfirmed"] = cleanup_unconfirmed
+    return [code for code in _LIFECYCLE_BLOCKER_ORDER if values[code]]
+
+
+def _strict_event_payload(row: sqlite3.Row) -> dict[str, object] | None:
+    def reject_duplicate_members(
+        pairs: list[tuple[str, object]],
+    ) -> dict[str, object]:
+        value: dict[str, object] = {}
+        for key, member in pairs:
+            if key in value:
+                raise ValueError("duplicate event payload member")
+            value[key] = member
+        return value
+
+    try:
+        payload = json.loads(
+            row["payload_json"],
+            object_pairs_hook=reject_duplicate_members,
+            parse_constant=lambda _value: (_ for _ in ()).throw(
+                ValueError("non-finite event payload number")
+            ),
+        )
+    except (json.JSONDecodeError, TypeError, UnicodeError, ValueError):
+        return None
+    return payload if type(payload) is dict else None
+
+
+def _current_stop_authority(
+    conn: sqlite3.Connection,
+    project: sqlite3.Row,
+) -> tuple[str | None, sqlite3.Row | None]:
+    if project["status"] != "stopped":
+        return None, None
+    event = conn.execute(
+        "SELECT event_seq, actor_id, created_at, payload_json FROM events "
+        "WHERE project_id = ? AND type = 'project.stopped' "
+        "ORDER BY event_seq DESC LIMIT 1",
+        (project["id"],),
+    ).fetchone()
+    if event is None:
+        return "manual", None
+    payload = _strict_event_payload(event)
+    if payload is None or payload.get("previous_status") != "active":
+        return "manual", event
+    if "interruption_policy" not in payload:
+        return "manual", event
+    if (
+        set(payload) != {
+            "previous_status", "interruption_policy", "stopped_epoch", "status_request_hash",
+        }
+        or payload.get("interruption_policy") != "operator_retry_on_resume"
+        or type(payload.get("stopped_epoch")) is not int
+        or payload["stopped_epoch"] != project["project_epoch"]
+        or type(payload.get("status_request_hash")) is not str
+        or len(payload["status_request_hash"]) != 64
+        or any(character not in "0123456789abcdef" for character in payload["status_request_hash"])
+    ):
+        return "manual", event
+    return "operator_retry_on_resume", event
+
+
+def _execution_has_only_trusted_trace_artifact(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    execution_id: str,
+) -> bool:
+    artifacts = conn.execute(
+        "SELECT artifact_id, kind, media_type, byte_length, sha256, content, redaction, "
+        "provenance_json FROM artifacts WHERE project_id = ? AND execution_id = ?",
+        (project_id, execution_id),
+    ).fetchall()
+    if not artifacts:
+        return True
+    if len(artifacts) != 1:
+        return False
+    artifact = artifacts[0]
+    content = bytes(artifact["content"])
+    try:
+        trace = _decode_canonical_trace(content)
+        _validate_trace_contract(
+            trace, execution_id=execution_id, execution_kind="execute",
+        )
+    except HTTPException:
+        return False
+    return (
+        artifact["artifact_id"] == execution_trace_artifact_id(execution_id)
+        and artifact["kind"] == "diagnostic"
+        and artifact["media_type"] == EXECUTION_TRACE_MEDIA_TYPE
+        and type(artifact["byte_length"]) is int
+        and artifact["byte_length"] == len(content)
+        and artifact["byte_length"] > 0
+        and artifact["sha256"] == hashlib.sha256(content).hexdigest()
+        and artifact["redaction"] == "credentials_removed"
+        and artifact["provenance_json"] is None
+    )
+
+
+def _load_auto_retry_binding(
+    conn: sqlite3.Connection,
+    *,
+    project: sqlite3.Row,
+    step: sqlite3.Row,
+    stop_event: sqlite3.Row,
+) -> _AutoRetryBinding | None:
+    if (
+        step["to_fact_id"] is not None
+        or step["concluded_at"] is not None
+        or step["worker"] is not None
+        or step["active_execution_id"] is not None
+        or step["abandoned"] != 0
+        or step["reconciliation_required"] != 1
+        or type(step["generation"]) is not int
+        or not 1 <= step["generation"] < 2**53 - 1
+    ):
+        return None
+    rows = conn.execute(
+        "SELECT rowid AS execution_rowid, * FROM executions "
+        "WHERE project_id = ? AND step_id = ? AND kind = 'execute' AND generation = ?",
+        (project["id"], step["id"], step["generation"] - 1),
+    ).fetchall()
+    if len(rows) != 1:
+        return None
+    execution = rows[0]
+    latest = conn.execute(
+        "SELECT rowid AS execution_rowid FROM executions "
+        "WHERE project_id = ? AND step_id = ? AND kind = 'execute' "
+        "ORDER BY rowid DESC LIMIT 1",
+        (project["id"], step["id"]),
+    ).fetchone()
+    if (
+        latest is None
+        or latest["execution_rowid"] != execution["execution_rowid"]
+        or execution["status"] != "cancelled"
+        or execution["reason"] != "project_stopped"
+        or execution["cleanup_confirmed"] != 1
+        or execution["project_epoch"] != project["project_epoch"] - 1
+        or execution["finished_at"] != stop_event["created_at"]
+        or execution["revoked_at"] != stop_event["created_at"]
+    ):
+        return None
+    cancellation = conn.execute(
+        "SELECT actor_id, created_at, payload_json FROM events "
+        "WHERE project_id = ? AND execution_id = ? AND type = 'execution.cancelled' "
+        "AND event_seq < ? ORDER BY event_seq DESC LIMIT 1",
+        (project["id"], execution["execution_id"], stop_event["event_seq"]),
+    ).fetchone()
+    expected_cancellation_payload = {
+        "reason": "project_stopped",
+        "step_id": step["id"],
+    }
+    if (
+        cancellation is None
+        or cancellation["actor_id"] != stop_event["actor_id"]
+        or cancellation["created_at"] != stop_event["created_at"]
+        or _strict_event_payload(cancellation) != expected_cancellation_payload
+        or conn.execute(
+            "SELECT 1 FROM facts WHERE project_id = ? AND producer_execution_id = ? LIMIT 1",
+            (project["id"], execution["execution_id"]),
+        ).fetchone() is not None
+        or not _execution_has_only_trusted_trace_artifact(
+            conn,
+            project_id=project["id"],
+            execution_id=execution["execution_id"],
+        )
+    ):
+        return None
+    return _AutoRetryBinding(
+        step_id=step["id"],
+        execution_id=execution["execution_id"],
+        historical_project_epoch=execution["project_epoch"],
+        historical_generation=execution["generation"],
+        fenced_generation=step["generation"],
+    )
+
+
+def _build_resume_plan(
+    conn: sqlite3.Connection,
+    *,
+    project: sqlite3.Row,
+) -> _ResumePlan:
+    blockers = _base_lifecycle_resume_blockers(conn, project["id"])
+    policy, stop_event = _current_stop_authority(conn, project)
+    candidates: list[_AutoRetryBinding] = []
+    reconciliation_steps = conn.execute(
+        "SELECT id, generation, reconciliation_required, to_fact_id, concluded_at, "
+        "worker, active_execution_id, abandoned FROM steps "
+        "WHERE project_id = ? AND reconciliation_required = 1 ORDER BY id",
+        (project["id"],),
+    ).fetchall()
+    if policy == "operator_retry_on_resume" and stop_event is not None:
+        for step in reconciliation_steps:
+            binding = _load_auto_retry_binding(
+                conn, project=project, step=step, stop_event=stop_event,
+            )
+            if binding is not None:
+                candidates.append(binding)
+    all_reconciliation_candidates_safe = (
+        policy == "operator_retry_on_resume"
+        and len(candidates) == len(reconciliation_steps)
+    )
+    if all_reconciliation_candidates_safe:
+        blockers = [code for code in blockers if code != "reconciliation_required"]
+    auto_retry_authorized = all_reconciliation_candidates_safe and not blockers
+    return _ResumePlan(
+        interruption_policy=policy,
+        blockers=tuple(blockers),
+        candidates=tuple(candidates),
+        auto_retry_authorized=auto_retry_authorized,
+    )
+
+
+def _lifecycle_resume_blockers(conn: sqlite3.Connection, project_id: str) -> list[str]:
+    project = get_project_or_404(conn, project_id)
+    return list(_build_resume_plan(conn, project=project).blockers)
 
 
 @router.get(
@@ -396,7 +659,17 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
         ).fetchall()
 
         executions: list[ProjectLifecycleExecution] = []
-        resume_blockers = set(_lifecycle_resume_blockers(conn, project_id))
+        resume_plan = _build_resume_plan(conn, project=project)
+        resume_blockers = set(resume_plan.blockers)
+        safe_policy_candidate_ids = {
+            candidate.execution_id for candidate in resume_plan.candidates
+        } if (
+            resume_plan.interruption_policy == "operator_retry_on_resume"
+            and "reconciliation_required" not in resume_plan.blockers
+        ) else set()
+        auto_retry_execution_ids = (
+            safe_policy_candidate_ids if resume_plan.auto_retry_authorized else set()
+        )
         has_active_execution = "active_execution" in resume_blockers
         passive_active_blockers = {"active_execution"}
         if project["status"] == "active":
@@ -414,12 +687,19 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                 has_active_execution = True
             if row["status"] == "uncertain":
                 blockers.append("uncertain_execution")
+            cleanup_resolution = (
+                "trusted_supervisor" if row["cleanup_confirmed"] == 1
+                else "host_reboot_attestation" if exact_cleanup_attestation(
+                    conn, project_id, row["execution_id"],
+                )
+                else "unresolved"
+            )
             if (
                 row["status"] not in {"claimed", "running"}
-                and row["cleanup_confirmed"] == 0
+                and cleanup_resolution == "unresolved"
             ):
                 blockers.append("cleanup_unconfirmed")
-            retry_approval_required = (
+            manual_retry_candidate = (
                 row["kind"] == "execute"
                 and row["status"] in {"cancelled", "expired"}
                 and row["step_reconciliation_required"] == 1
@@ -430,6 +710,11 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                 and row["step_abandoned"] == 0
                 and row["step_active_execution_id"] is None
                 and row["execution_produced_fact"] == 0
+            )
+            auto_retry_on_resume = row["execution_id"] in auto_retry_execution_ids
+            retry_approval_required = (
+                manual_retry_candidate
+                and row["execution_id"] not in safe_policy_candidate_ids
             )
             if retry_approval_required:
                 blockers.append("reconciliation_required")
@@ -479,9 +764,11 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                 status=row["status"],
                 reason=row["reason"],
                 cleanup_confirmed=bool(row["cleanup_confirmed"]),
+                cleanup_resolution=cleanup_resolution,
                 trace_available=trace_available,
                 blockers=blockers,
                 retry_approval_required=retry_approval_required,
+                auto_retry_on_resume=auto_retry_on_resume,
             ))
 
         ordered_blockers = [
@@ -503,6 +790,10 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             project_epoch=project["project_epoch"],
             progress_state=progress_state,
             can_resume=project["status"] == "stopped" and not ordered_blockers,
+            interruption_policy=resume_plan.interruption_policy,
+            auto_retry_candidate_count=(
+                len(resume_plan.candidates) if resume_plan.auto_retry_authorized else 0
+            ),
             resume_blockers=ordered_blockers,
             executions=executions,
         )
@@ -540,8 +831,8 @@ def _record_lifecycle_event(
     execution_id: str | None,
     actor_id: str,
     created_at: str,
-    payload: dict[str, str],
-) -> None:
+    payload: dict[str, object],
+) -> int:
     conn.execute(
         "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ?",
         (project_id,),
@@ -560,9 +851,10 @@ def _record_lifecycle_event(
             execution_id,
             actor_id,
             created_at,
-            json.dumps(payload, separators=(",", ":")),
+            json.dumps(payload, separators=(",", ":"), sort_keys=True),
         ),
     )
+    return event_seq
 
 
 def _project_epoch_conflict() -> HTTPException:
@@ -576,7 +868,13 @@ def _project_epoch_conflict() -> HTTPException:
 
 
 def _stop_project(
-    conn: sqlite3.Connection, row: sqlite3.Row, actor_id: str, expected_epoch: int
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    actor_id: str,
+    expected_epoch: int,
+    *,
+    interruption_policy: str | None,
+    request_hash: str,
 ) -> None:
     project_id = row["id"]
     now = utcnow()
@@ -646,6 +944,13 @@ def _stop_project(
         (project_id,),
     )
     clear_project_decide(conn, project_id)
+    stop_payload: dict[str, object] = {"previous_status": "active"}
+    if interruption_policy is not None:
+        stop_payload.update({
+            "interruption_policy": interruption_policy,
+            "stopped_epoch": expected_epoch + 1,
+            "status_request_hash": request_hash,
+        })
     _record_lifecycle_event(
         conn,
         project_id=project_id,
@@ -653,7 +958,7 @@ def _stop_project(
         execution_id=None,
         actor_id=actor_id,
         created_at=now,
-        payload={"previous_status": "active"},
+        payload=stop_payload,
     )
     stopped = conn.execute(
         "UPDATE projects SET status = 'stopped' WHERE id = ? AND status = 'active'",
@@ -664,13 +969,60 @@ def _stop_project(
 
 
 def _resume_project(
-    conn: sqlite3.Connection, row: sqlite3.Row, actor_id: str, expected_epoch: int
-) -> None:
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    actor_id: str,
+    expected_epoch: int,
+    *,
+    request_hash: str,
+    submission_key: str,
+) -> int:
     project_id = row["id"]
-    if _lifecycle_resume_blockers(conn, project_id):
+    plan = _build_resume_plan(conn, project=row)
+    if plan.blockers:
         raise HTTPException(409, "Project requires cleanup or reconciliation before resume")
 
     now = utcnow()
+    submission_key_sha256 = hashlib.sha256(submission_key.encode("utf-8")).hexdigest()
+    for candidate in plan.candidates:
+        reconciled = conn.execute(
+            "UPDATE steps SET reconciliation_required = 0, generation = generation + 1 "
+            "WHERE project_id = ? AND id = ? AND generation = ? "
+            "AND reconciliation_required = 1 AND to_fact_id IS NULL "
+            "AND concluded_at IS NULL AND worker IS NULL AND active_execution_id IS NULL "
+            "AND abandoned = 0",
+            (project_id, candidate.step_id, candidate.fenced_generation),
+        )
+        if reconciled.rowcount != 1:
+            raise HTTPException(409, "Project requires cleanup or reconciliation before resume")
+        revisions = conn.execute(
+            "SELECT knowledge_revision, planning_revision FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        _record_lifecycle_event(
+            conn,
+            project_id=project_id,
+            event_type="step.reconciled",
+            execution_id=candidate.execution_id,
+            actor_id=actor_id,
+            created_at=now,
+            payload={
+                "disposition": "retry_safe",
+                "source": "operator_resume",
+                "interruption_policy": "operator_retry_on_resume",
+                "step_id": candidate.step_id,
+                "execution_id": candidate.execution_id,
+                "historical_project_epoch": candidate.historical_project_epoch,
+                "historical_generation": candidate.historical_generation,
+                "generation": candidate.fenced_generation + 1,
+                "stopped_epoch": expected_epoch,
+                "knowledge_revision": revisions["knowledge_revision"],
+                "planning_revision": revisions["planning_revision"],
+                "resume_request_hash": request_hash,
+                "resume_submission_key_sha256": submission_key_sha256,
+            },
+        )
+
     resumed = conn.execute(
         "UPDATE projects SET project_epoch = project_epoch + 1, status = 'active' "
         "WHERE id = ? AND protocol_mode = 'strict_v1' AND status = 'stopped' "
@@ -679,6 +1031,13 @@ def _resume_project(
     )
     if resumed.rowcount != 1:
         raise _project_epoch_conflict()
+    resumed_payload: dict[str, object] = {"previous_status": "stopped"}
+    if plan.interruption_policy == "operator_retry_on_resume":
+        resumed_payload.update({
+            "stopped_epoch": expected_epoch,
+            "auto_retry_count": len(plan.candidates),
+            "status_request_hash": request_hash,
+        })
     _record_lifecycle_event(
         conn,
         project_id=project_id,
@@ -686,8 +1045,9 @@ def _resume_project(
         execution_id=None,
         actor_id=actor_id,
         created_at=now,
-        payload={"previous_status": "stopped"},
+        payload=resumed_payload,
     )
+    return len(plan.candidates)
 
 
 @router.put("/projects/{project_id}/status", response_model=ProjectMeta)
@@ -711,7 +1071,7 @@ def update_project_status(
         request_hash = canonical_request_hash(
             method="PUT",
             path=path,
-            body=body.model_dump(mode="json"),
+            body=body.model_dump(mode="json", exclude_unset=True),
             identity=None,
             expected_planning_revision=None,
             expected_project_epoch=expected_project_epoch,
@@ -749,9 +1109,23 @@ def update_project_status(
 
             if row["status"] != body.status:
                 if body.status == "stopped":
-                    _stop_project(conn, row, actor_id, expected_project_epoch)
+                    _stop_project(
+                        conn,
+                        row,
+                        actor_id,
+                        expected_project_epoch,
+                        interruption_policy=body.interruption_policy,
+                        request_hash=request_hash,
+                    )
                 else:
-                    _resume_project(conn, row, actor_id, expected_project_epoch)
+                    _resume_project(
+                        conn,
+                        row,
+                        actor_id,
+                        expected_project_epoch,
+                        request_hash=request_hash,
+                        submission_key=submission_key,
+                    )
                 row = get_project_or_404(conn, project_id)
 
             result = project_meta_from_row(row)

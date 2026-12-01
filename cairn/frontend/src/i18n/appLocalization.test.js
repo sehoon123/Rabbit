@@ -87,12 +87,23 @@ test("new project and workspace shell use complete bilingual chrome keys", () =>
 
 test("workspace resume confirmation keeps descriptors until render and preserves the reviewed epoch check", () => {
   const resume = sourceRange("  const resumeProject = async () =>", "  const discardApprovalCommand = ");
-  const fields = Object.fromEntries([...resume.matchAll(/(title|message|confirmLabel):\s*\{\s*messageKey:\s*"([\w.]+)"/g)]
+  const staticFields = Object.fromEntries([...resume.matchAll(/(title|confirmLabel):\s*\{\s*messageKey:\s*"([\w.]+)"/g)]
     .map(([, field, messageKey]) => [field, { messageKey }]));
-  assert.deepEqual(Object.keys(fields).sort(), ["confirmLabel", "message", "title"], "resume confirmation fields must be deferred");
+  assert.deepEqual(Object.keys(staticFields).sort(), ["confirmLabel", "title"]);
+  assert.match(
+    resume,
+    /message:\s*\{\s*messageKey:\s*candidateCount\s*>\s*0\s*\?\s*"lifecycle\.resumeAutoRetryConfirmMessage"\s*:\s*"lifecycle\.resumeConfirmMessage"/,
+    "resume message must remain a deferred descriptor for both candidate states",
+  );
+  assert.match(resume, /messageParams:\s*\{\s*count:\s*candidateCount\s*\}/);
+  const descriptors = [
+    ...Object.values(staticFields),
+    { messageKey: "lifecycle.resumeConfirmMessage" },
+    { messageKey: "lifecycle.resumeAutoRetryConfirmMessage", messageParams: { count: 2 } },
+  ];
   const ko = createTranslator("ko-KR");
   const en = createTranslator("en");
-  for (const descriptor of Object.values(fields)) {
+  for (const descriptor of descriptors) {
     assert.notEqual(resolveLocalizedMessage(descriptor, ko), resolveLocalizedMessage(descriptor, en));
   }
   const confirm = resume.indexOf("await confirmAction");

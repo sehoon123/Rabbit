@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 import stat
+import sys
 
 import pytest
 
@@ -31,14 +32,24 @@ from cairn.server.models import (
 )
 from cairn.dispatcher.prompting import operator_context
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
+from cairn.dispatcher.runtime.cleanup_delivery import CleanupDeliveryStore
+from cairn.dispatcher.runtime.cleanup_recovery import reconcile_current_linux_cleanup
 from cairn.dispatcher.runtime.process import (
     ProcessPreLaunchError,
     ProcessResult,
     ProcessStartRejected,
 )
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorStore
 from cairn.dispatcher.runtime.local_backend import LocalBackend
+from cairn.dispatcher.runtime.runtime_terminal import (
+    CleanupAttempt,
+    LegacyCleanupAttempt,
+    cleanup_payload,
+)
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
+from cairn.dispatcher.sessions import pi_sdk
+from cairn.dispatcher.tools import ToolRecoveryStore
 from cairn.dispatcher.workers.adapters.pi import PiDriver
 from cairn.dispatcher.workers.base import DriverResult
 from cairn.dispatcher.workers.health import HealthResult
@@ -186,6 +197,48 @@ def _decision_context(tmp_path, project, config):
     return content, identity, store, record
 
 
+def test_decision_cleanup_checkpoint_failure_precedes_worker_launch(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    original_save = store.save
+
+    def fail_cleanup_checkpoint(value):
+        if value.get("cleanup_observation") is not None:
+            raise OSError("cleanup checkpoint save failed")
+        original_save(value)
+
+    store.save = fail_cleanup_checkpoint  # type: ignore[method-assign]
+    monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: FakeDriver())
+    monkeypatch.setattr(
+        decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease(),
+    )
+    monkeypatch.setattr(
+        decide,
+        "run_worker_process",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("checkpoint failure must precede worker launch")
+        ),
+    )
+
+    with pytest.raises(OSError, match="cleanup checkpoint save failed"):
+        decide.run_decide_task(
+            config,
+            client,
+            FakeContainerManager(),
+            project.project.id,
+            config.workers[0],
+            identity,
+            record["release_key"],
+            record["commit_key"],
+            TaskCancellation(),
+            store,
+        )
+
+
 def test_worker_process_admission_runs_after_lookup_and_before_start() -> None:
     events: list[str] = []
 
@@ -209,6 +262,202 @@ def test_worker_process_admission_runs_after_lookup_and_before_start() -> None:
         )
 
     assert events == ["lookup", "admission"]
+
+
+def test_managed_pi_sdk_without_checkpoint_never_reaches_bridge_or_helper_launch(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    config.workers[0].type = "pi"
+    config.workers[0].pi_execute_backend = "sdk"
+    project = make_project(steps=[make_step()])
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path / "work")))
+    backend._linux_supervisor_store = LinuxSupervisorStore(  # type: ignore[attr-defined]
+        tmp_path / "supervision"
+    )
+    bridge_calls = 0
+
+    def forbidden_bridge(**_kwargs):
+        nonlocal bridge_calls
+        bridge_calls += 1
+        raise AssertionError("checkpoint guard must precede bridge and helper launch")
+
+    monkeypatch.setattr(
+        execute.HeartbeatLease, "for_step", lambda *_a, **_k: FakeLease(),
+    )
+    monkeypatch.setattr(execute, "run_pi_sdk_execute", forbidden_bridge)
+
+    outcome = execute._run_pi_sdk_task(
+        config,
+        FakeClient(project),
+        backend,
+        project,
+        "graph",
+        project.steps[0],
+        config.workers[0],
+        make_execute_identity(),
+        "release-key",
+        TaskCancellation(),
+        recovery=None,
+        checkpoint=None,
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+        tool_recovery_path=None,
+        runtime_observation={},
+    )
+
+    assert outcome == "failed"
+    assert bridge_calls == 0
+    assert not list((tmp_path / "supervision").glob("*.json"))
+
+
+def test_managed_pi_sdk_first_pending_checkpoint_failure_precedes_process_construction(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    worker = config.workers[0]
+    worker.type = "pi"
+    worker.pi_execute_backend = "sdk"
+    worker.env.update(
+        PI_PROVIDER="test-provider", PI_MODEL="test-model", PI_API_KEY="test-key",
+    )
+    project = make_project(steps=[make_step()])
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path / "work")))
+    backend._linux_supervisor_store = LinuxSupervisorStore(  # type: ignore[attr-defined]
+        tmp_path / "supervision"
+    )
+    recovery = StepRecoveryStore(tmp_path / "recovery")
+    original_save = recovery.save
+    pending_save_failures = 0
+    process_constructions = 0
+
+    def fail_first_pending_attempt(value):
+        nonlocal pending_save_failures
+        observation = value.get("cleanup_observation")
+        attempts = observation.get("attempts", []) if isinstance(observation, dict) else []
+        if pending_save_failures == 0 and attempts and attempts[-1].get("state") == "pending":
+            pending_save_failures += 1
+            raise OSError("pending cleanup checkpoint save failed")
+        original_save(value)
+
+    def forbidden_process(*_args, **_kwargs):
+        nonlocal process_constructions
+        process_constructions += 1
+        raise AssertionError("pending save failure must precede process construction")
+
+    recovery.save = fail_first_pending_attempt  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        execute.HeartbeatLease, "for_step", lambda *_a, **_k: FakeLease(),
+    )
+    monkeypatch.setattr(
+        pi_sdk, "default_adapter_argv",
+        lambda: (sys.executable, "unused-managed-sidecar.py"),
+    )
+    monkeypatch.setattr(pi_sdk, "InteractiveJsonlProcess", forbidden_process)
+
+    outcome = execute.run_execute_task(
+        config,
+        FakeClient(project),
+        backend,
+        project,
+        "graph",
+        project.steps[0],
+        worker,
+        make_execute_identity(),
+        "release-key",
+        "commit-key",
+        TaskCancellation(),
+        recovery_store=recovery,
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+    )
+
+    assert outcome == "failed"
+    assert pending_save_failures == 1
+    assert process_constructions == 0
+    assert not list((tmp_path / "supervision").glob("*.json"))
+
+
+def test_pi_sdk_process_boundary_does_not_forward_legacy_accounting_token(
+    monkeypatch, tmp_path,
+) -> None:
+    worker = make_config().workers[0]
+    worker.type = "pi"
+    worker.pi_execute_backend = "sdk"
+    worker.env.update(
+        PI_PROVIDER="test-provider", PI_MODEL="test-model", PI_API_KEY="test-key",
+    )
+    captured = []
+
+    def constructor(*_args, **kwargs):
+        captured.append(kwargs.get("cleanup_attempt"))
+        raise OSError("construction observed")
+
+    monkeypatch.setattr(pi_sdk, "InteractiveJsonlProcess", constructor)
+    legacy = LegacyCleanupAttempt(
+        {
+            "process_count": 0,
+            "confirmed_count": 0,
+            "confirmed_empty": False,
+            "pipes_drained": True,
+            "supervisor_id": None,
+        },
+        1,
+    )
+
+    with pytest.raises(OSError, match="construction observed"):
+        pi_sdk.run_pi_sdk_execute(
+            worker=worker,
+            prompt="prompt",
+            cwd=tmp_path,
+            dispatcher=object(),
+            cancellation=TaskCancellation(),
+            deadline_monotonic=10**20,
+            on_domain_finish=lambda _fact_id: None,
+            on_process_launch=lambda: legacy,  # type: ignore[arg-type]
+            adapter_argv=[sys.executable, "-c", "raise AssertionError('spawned')"],
+        )
+
+    assert captured == [None]
+
+
+def test_worker_process_forwards_only_supervision_cleanup_attempt(tmp_path) -> None:
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path)))
+    forwarded = []
+
+    class Process:
+        @staticmethod
+        def start(admission=None) -> None:
+            assert admission is None or admission()
+
+        @staticmethod
+        def communicate(timeout=None) -> ProcessResult:
+            return ProcessResult(0, "", "")
+
+    def build_process(*_args, **kwargs):
+        forwarded.append(kwargs.get("cleanup_attempt"))
+        return Process()
+
+    backend.build_exec_process = build_process  # type: ignore[method-assign]
+    legacy = LegacyCleanupAttempt(
+        {
+            "process_count": 0,
+            "confirmed_count": 0,
+            "confirmed_empty": False,
+            "pipes_drained": True,
+            "supervisor_id": None,
+        },
+        1,
+    )
+    common.run_worker_process(
+        backend, str(tmp_path), make_config().workers[0], ["command"],
+        phase="execute", timeout_seconds=1, cleanup_attempt=legacy,
+    )
+    actual = CleanupAttempt("1" * 32, "2" * 64, None)
+    common.run_worker_process(
+        backend, str(tmp_path), make_config().workers[0], ["command"],
+        phase="execute", timeout_seconds=1, cleanup_attempt=actual,
+    )
+
+    assert forwarded == [None, actual]
 
 
 def test_worker_process_classifies_definitive_prelaunch_failure() -> None:
@@ -1840,6 +2089,179 @@ def test_decide_final_admission_renews_before_start_and_commit_clears_attempts(
     assert "authority_attempts" not in saved
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="native Linux recovery")
+def test_native_decision_v1_cleanup_recovery_is_durably_quarantined(tmp_path) -> None:
+    config = make_config()
+    config.runtime.execution = "local"
+    project = make_project()
+    client = FakeClient(project)
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path / "work")))
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    legacy = {
+        "process_count": 1,
+        "confirmed_count": 0,
+        "confirmed_empty": False,
+        "pipes_drained": True,
+        "supervisor_id": None,
+    }
+    record.update(cleanup_observation=legacy, cleanup_payload=None)
+    store.save(record)
+
+    for _ in range(2):
+        assert decide.run_decide_task(
+            config, client, backend, project.project.id, config.workers[0], identity,
+            record["release_key"], record["commit_key"], TaskCancellation(), store,
+        ) == "needs_attention"
+    saved = DecisionRecoveryStore(store.root).load(project.project.id)
+    assert saved["status"] == "needs_attention"
+    assert saved["reason"] == "legacy_cleanup_observation_unresolved"
+    assert saved["cleanup_observation"] == legacy
+    assert saved["cleanup_delivery_blocked"] is True
+    assert not client.applied_plans
+    assert not client.released_decisions
+    assert not client.runtime_events
+    supervision = backend.private_root / "linux-supervision"
+    assert not supervision.exists() or not list(supervision.iterdir())
+
+
+def test_live_decision_renewed_lease_publishes_linux_cleanup_before_return(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    project = make_project()
+    linux = LinuxSupervisorStore(tmp_path / "linux")
+    calls = []
+
+    class Client(FakeClient):
+        def get_decision_state(self, project_id, used_identity):
+            calls.append(("state", used_identity))
+            return ApiResult(200, DecisionState(
+                project_id=project_id,
+                execution_id=used_identity.execution_id,
+                owner_actor="service:dispatcher",
+                project_epoch=used_identity.project_epoch,
+                generation=used_identity.generation,
+                status="succeeded",
+                reason=None,
+                lease_expires_at=used_identity.lease_expires_at,
+                current=False,
+                project_status="active",
+            ))
+
+        def record_runtime_event(
+            self, project_id, used_identity, runtime_seq, type, payload,
+            idempotency_key, *, single_attempt=False,
+        ):
+            calls.append(("post", used_identity, runtime_seq, type, idempotency_key, single_attempt))
+            return ApiResult(200)
+
+    client = Client(project)
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    setup = replace(identity, lease_expires_at="2097-01-01T00:00:00Z")
+    final = replace(identity, lease_expires_at="2098-01-01T00:00:00Z")
+    renewals = iter([setup, final])
+
+    def heartbeat(*_args, **_kwargs):
+        renewed = next(renewals)
+        return ApiResult(200, {}, headers={
+            **renewed.request_headers(),
+            "X-Rabbit-Lease-Expires-At": renewed.lease_expires_at,
+            "X-Rabbit-Knowledge-Revision": str(renewed.knowledge_revision),
+            "X-Rabbit-Planning-Revision": str(renewed.planning_revision),
+            "X-Rabbit-Event-Seq": str(renewed.event_seq),
+            "X-Rabbit-Snapshot-SHA256": renewed.snapshot_sha256,
+        })
+
+    client.heartbeat_decision = heartbeat  # type: ignore[method-assign]
+
+    def run_model(*_args, cleanup_attempt, pre_start_admission, **_kwargs):
+        assert pre_start_admission()
+        spec = linux.spec(cleanup_attempt.attempt_id, cleanup_attempt.owner_digest, 1)
+        evidence = {
+            "version": 1,
+            "attempt_id": cleanup_attempt.attempt_id,
+            "owner_digest": cleanup_attempt.owner_digest,
+            "supervisor_id": "linux-subreaper-v1",
+            "state": "complete",
+            "boot_id": "11111111-1111-4111-8111-111111111111",
+            "helper_pid": 10,
+            "helper_start_ticks": 20,
+            "target_started": True,
+            "target_pid": 11,
+            "target_start_ticks": 21,
+            "target_returncode": 0,
+            "shutdown_reason": "normal_exit",
+            "root_reaped": True,
+            "adopted_reaped": 0,
+            "processes_remaining": 0,
+            "completed_at_unix_ns": 1,
+            "failure": None,
+        }
+        encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+        digest = hashlib.sha256(encoded).hexdigest()
+        spec.record_path.write_bytes(encoded)
+        Path(str(spec.record_path) + ".durable").write_text(digest, encoding="ascii")
+        return ProcessResult(
+            0,
+            '{"accepted":true,"data":{"steps":[{"from":["f001"],"description":"next"}]}}',
+            "",
+            reaped=True,
+            processes_remaining=0,
+            pipes_drained=True,
+            cleanup_supervisor_id="linux-subreaper-v1",
+            cleanup_evidence_sha256=digest,
+        )
+
+    class Containers(FakeContainerManager):
+        linux_supervisor_store = linux
+
+    monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: FakeDriver())
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease())
+    monkeypatch.setattr(decide, "run_worker_process", run_model)
+
+    assert decide.run_decide_task(
+        config, client, Containers(), project.project.id, config.workers[0], identity,
+        record["release_key"], record["commit_key"], TaskCancellation(), store,
+    ) == "success"
+    assert calls == []
+
+    # Live completion persists proof only.  The first complete scheduler scan
+    # imports and freezes the exact request without authorizing publication; a
+    # later complete scan supplies the sole ephemeral Linux send grant.
+    step_store = StepRecoveryStore(tmp_path / "steps")
+    delivery = CleanupDeliveryStore(tmp_path / "delivery")
+    imported = reconcile_current_linux_cleanup(
+        step_store=step_store,
+        decision_store=store,
+        linux_store=linux,
+        cleanup_delivery_store=delivery,
+    )
+    saved = store.load(project.project.id)
+    assert saved["execution_id"] not in imported.canonical_authorized
+    assert calls == []
+
+    authorized = reconcile_current_linux_cleanup(
+        step_store=step_store,
+        decision_store=store,
+        linux_store=linux,
+        cleanup_delivery_store=delivery,
+    )
+    assert decide.run_decision_receipt_recovery(
+        client,
+        store,
+        saved,
+        linux_store=linux,
+        cleanup_grant=authorized.canonical_authorized[saved["execution_id"]],
+    ) == "continue"
+    assert calls == [
+        ("state", final),
+        ("post", final, 1, "cleanup_confirmed", store.load(project.project.id)["cleanup_event_key"], True),
+    ]
+    saved = store.load(project.project.id)
+    assert saved["status"] == "done"
+    assert saved["cleanup_confirmed"] is True
+
+
 @pytest.mark.parametrize(
     ("veto", "expected_outcome", "expected_release_outcome", "failure_accounted"),
     [
@@ -3145,6 +3567,14 @@ def test_release_conflict_enters_authority_only_rechecks_until_terminal(tmp_path
     assert release_calls == 3
 
 
+def _windows_job_cleanup_fields():
+    observation = {
+        "process_count": 1, "confirmed_count": 1, "confirmed_empty": True,
+        "pipes_drained": True, "supervisor_id": "windows-job-object-v1",
+    }
+    return {"cleanup_observation": observation, "cleanup_payload": cleanup_payload(observation)}
+
+
 @pytest.mark.parametrize("state_kind", ["unresolved", "nonterminal"])
 def test_stopped_decision_cleanup_waits_for_exact_terminal_authority(
     tmp_path, state_kind,
@@ -3157,16 +3587,10 @@ def test_stopped_decision_cleanup_waits_for_exact_terminal_authority(
         status="authority_pending",
         authority_mode="state_recheck",
         authority_context="running",
-        cleanup_payload={
-            "processes_remaining": 0,
-            "reaped": True,
-            "pipes_drained": True,
-            "supervisor_id": "windows-job-object-v1",
-            "note": "owned Job is empty",
-        },
         cleanup_event_key="cleanup-key",
         cleanup_confirmed=False,
         cleanup_retry_after=0,
+        **_windows_job_cleanup_fields(),
     )
     store.save(record)
     authority_calls = []
@@ -3216,16 +3640,10 @@ def test_stopped_decision_terminal_authority_publishes_cleanup_without_worker(tm
         status="authority_pending",
         authority_mode="state_recheck",
         authority_context="running",
-        cleanup_payload={
-            "processes_remaining": 0,
-            "reaped": True,
-            "pipes_drained": True,
-            "supervisor_id": "windows-job-object-v1",
-            "note": "owned Job is empty",
-        },
         cleanup_event_key="cleanup-key",
         cleanup_confirmed=False,
         cleanup_retry_after=0,
+        **_windows_job_cleanup_fields(),
     )
     store.save(record)
     terminal = DecisionState(
@@ -3377,28 +3795,40 @@ def test_decide_precommit_container_exception_durably_releases(monkeypatch, tmp_
     assert client.released_decisions[0][3] == record["release_key"]
 
 
-def test_decide_parse_failure_releases_exact_identity_and_stable_key(monkeypatch, tmp_path) -> None:
+def test_decide_parse_failure_releases_once_without_creating_facts(monkeypatch, tmp_path) -> None:
     config = make_config()
     project = make_project()
     client = FakeClient(project)
     snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
+    original_facts = [fact.model_dump(mode="json") for fact in project.facts]
     monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: FakeDriver())
     monkeypatch.setattr(decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease())
     monkeypatch.setattr(
         decide, "run_worker_process", lambda *_a, **_k: ProcessResult(0, "{broken", ""),
     )
 
-    outcome = decide.run_decide_task(
+    first = decide.run_decide_task(
+        config, client, FakeContainerManager(), project.project.id,
+        config.workers[0], identity, record["release_key"], record["commit_key"],
+        TaskCancellation(), store,
+    )
+    second = decide.run_decide_task(
         config, client, FakeContainerManager(), project.project.id,
         config.workers[0], identity, record["release_key"], record["commit_key"],
         TaskCancellation(), store,
     )
 
-    assert outcome == "failed"
+    assert first == "failed"
+    assert second == "continue"
     assert client.released_decisions == [
         (project.project.id, config.workers[0].name, identity, record["release_key"])
     ]
-    assert store.load(project.project.id)["status"] == "done"
+    assert client.applied_plans == []
+    assert [fact.model_dump(mode="json") for fact in project.facts] == original_facts
+    saved = store.load(project.project.id)
+    assert saved["status"] == "done"
+    assert saved["release_key"] == record["release_key"]
+    assert saved["failure_accounted"] is True
 
 
 @pytest.mark.parametrize(

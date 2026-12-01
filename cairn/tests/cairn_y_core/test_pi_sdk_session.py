@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 from concurrent.futures import Future
 from contextlib import suppress
 import hashlib
@@ -21,8 +22,11 @@ from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime import startup_healthcheck
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
+from cairn.dispatcher.runtime.cleanup_delivery import CleanupDeliveryStore
+from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.runtime_terminal import CleanupAttempt, LegacyCleanupAttempt
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.sessions import pi_sdk
@@ -86,6 +90,24 @@ def _protocol(server: TestClient, monkeypatch) -> CairnClient:
     monkeypatch.setattr(protocol, "_request_json", request)
     monkeypatch.setattr(protocol, "_session", lambda: Session())
     return protocol
+
+
+def _run_cleanup_scheduler_sweep(
+    tmp_path: Path,
+    config: DispatchConfig,
+    client: CairnClient,
+    backend: LocalBackend,
+    recovery_store: StepRecoveryStore,
+) -> bool:
+    scheduler = DispatcherLoop.__new__(DispatcherLoop)
+    scheduler.config = config
+    scheduler.client = client
+    scheduler.container_manager = backend
+    scheduler.step_recovery = recovery_store
+    scheduler.decision_recovery = DecisionRecoveryStore(tmp_path / "decision-recovery")
+    scheduler.cleanup_delivery = CleanupDeliveryStore(tmp_path / "cleanup-delivery")
+    scheduler.futures = {}
+    return scheduler._reconcile_linux_cleanup()
 
 
 def _worker() -> WorkerConfig:
@@ -189,7 +211,9 @@ def test_execute_sdk_branch_preserves_finish_and_null_unknown_exit(
     outcome = execute.run_execute_task(
         config, client, LocalBackend(config.local), project, "facts: []", project.steps[0],
         config.workers[0], make_execute_identity(), "release-key", "unused-conclude-key",
-        TaskCancellation(), tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+        TaskCancellation(),
+        recovery_store=StepRecoveryStore(tmp_path / "execute-recovery"),
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
     )
     assert outcome == "success"
     assert lease.started and lease.stopped
@@ -234,7 +258,9 @@ def test_execute_sdk_near_prompt_limit_preserves_task_and_execution_suffix(
     outcome = execute.run_execute_task(
         config, FakeClient(project), LocalBackend(config.local), project, "facts: []",
         step, config.workers[0], make_execute_identity(), "release-key", "conclude-key",
-        TaskCancellation(), tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+        TaskCancellation(),
+        recovery_store=StepRecoveryStore(tmp_path / "prompt-limit-recovery"),
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
     )
 
     assert outcome == "success"
@@ -308,6 +334,7 @@ def test_execute_sdk_prompt_replaces_workflow_before_untrusted_graph_and_step_te
         "release-key",
         "unused-conclude-key",
         TaskCancellation(),
+        recovery_store=StepRecoveryStore(tmp_path / "prompt-recovery"),
         tool_recovery_store=ToolRecoveryStore(tmp_path / "prompt-tools.sqlite"),
     )
 
@@ -364,6 +391,7 @@ def test_execute_sdk_rejects_symlinked_project_root_before_session(
         "release-key",
         "unused-conclude-key",
         TaskCancellation(),
+        recovery_store=StepRecoveryStore(tmp_path / "symlink-recovery"),
         tool_recovery_store=ToolRecoveryStore(tmp_path / "symlink-tools.sqlite"),
     )
 
@@ -430,7 +458,9 @@ def test_execute_sdk_wrapper_preserves_finish_with_forced_terminal_evidence(
     outcome = execute.run_execute_task(
         config, client, LocalBackend(config.local), project, "facts: []", project.steps[0],
         config.workers[0], make_execute_identity(), "release-key", "unused-conclude-key",
-        TaskCancellation(), tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+        TaskCancellation(),
+        recovery_store=StepRecoveryStore(tmp_path / "forced-terminal-recovery"),
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
     )
 
     assert outcome == "success"
@@ -1629,7 +1659,9 @@ def test_confirmed_finish_survives_inflight_heartbeat_409_and_bridge_failure(
     outcome = execute.run_execute_task(
         config, client, LocalBackend(config.local), project, "facts: []", project.steps[0],
         config.workers[0], make_execute_identity(), "release-key", "unused-conclude-key",
-        TaskCancellation(), tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+        TaskCancellation(),
+        recovery_store=StepRecoveryStore(tmp_path / "heartbeat-recovery"),
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
     )
 
     assert outcome == "success"
@@ -1639,9 +1671,12 @@ def test_confirmed_finish_survives_inflight_heartbeat_409_and_bridge_failure(
     }
 
 
+@pytest.mark.parametrize("loss", ["runtime_terminal", "cleanup_confirmed"])
 def test_real_execute_wrapper_checkpoints_finish_and_runtime_event(
-    server: TestClient, monkeypatch, tmp_path,
+    server: TestClient, monkeypatch, tmp_path, loss,
 ) -> None:
+    if loss == "cleanup_confirmed" and not sys.platform.startswith("linux"):
+        pytest.skip("native Linux cleanup evidence required")
     created = server.post(
         "/projects", headers={"Idempotency-Key": "wrapper-project"},
         json={"title": "sdk", "origin": "origin", "goal": "finish"},
@@ -1658,14 +1693,29 @@ def test_real_execute_wrapper_checkpoints_finish_and_runtime_event(
     identity = ExecuteIdentity.from_headers(claimed.headers)
     protocol = _protocol(server, monkeypatch)
     request = protocol._request_json
-    runtime_event_sends = 0
+    event_sends = []
+    finish_sends = []
+    cleanup_requests_before_response = []
+    recovery: StepRecoveryStore | None = None
+    drop = True
 
     def commit_event_then_drop(method, path, json, headers, **kwargs):
-        nonlocal runtime_event_sends
+        if method == "POST" and json.get("type") == "cleanup_confirmed":
+            assert recovery is not None
+            cleanup_requests_before_response.append((
+                copy.deepcopy(json), dict(headers),
+                copy.deepcopy(recovery.load(project_id, step_id)),
+            ))
         result = request(method, path, json, headers, **kwargs)
-        if "/executions/" in path and path.endswith("/events"):
-            runtime_event_sends += 1
-            return ApiResult(0, text="response lost", uncertain=True)
+        if method == "POST" and path.endswith("/finish"):
+            finish_sends.append((copy.deepcopy(json), result.status_code))
+        if method == "POST" and "/executions/" in path and path.endswith("/events"):
+            assert result.ok, result.text
+            event_sends.append((
+                copy.deepcopy(json), headers["Idempotency-Key"], dict(result.headers),
+            ))
+            if drop and json["type"] == loss:
+                return ApiResult(0, text="response lost", uncertain=True)
         return result
 
     monkeypatch.setattr(protocol, "_request_json", commit_event_then_drop)
@@ -1689,47 +1739,187 @@ def test_real_execute_wrapper_checkpoints_finish_and_runtime_event(
         encoding="utf-8",
     )
     real_run = execute.run_pi_sdk_execute
-    monkeypatch.setattr(
-        execute, "run_pi_sdk_execute",
-        lambda **kwargs: real_run(**kwargs, adapter_argv=adapter),
-    )
+    launches = []
+
+    def run_sidecar(**kwargs):
+        launches.append(adapter)
+        return real_run(**kwargs, adapter_argv=adapter)
+
+    monkeypatch.setattr(execute, "run_pi_sdk_execute", run_sidecar)
     recovery = StepRecoveryStore(tmp_path / "step-recovery")
+    backend = LocalBackend(config.local)
 
     outcome = execute.run_execute_task(
-        config, protocol, LocalBackend(config.local), project, "facts: []", step,
+        config, protocol, backend, project, "facts: []", step,
         config.workers[0], identity, "wrapper-release", "unused-commit",
         TaskCancellation(), recovery_store=recovery,
         tool_recovery_store=ToolRecoveryStore(tmp_path / "wrapper-tools.sqlite"),
     )
 
+    recovery = StepRecoveryStore(recovery.root)  # Restart from the actual saved request.
     record = recovery.load(project_id, step_id)
     assert outcome == "success"
-    assert record is not None and record["status"] == "runtime_event_pending"
-    assert record["sdk_domain_finished"] is True
-    assert record["runtime_terminal_recorded"] is False
-    assert runtime_event_sends == 2
-    monkeypatch.setattr(protocol, "_request_json", request)
-    record["retry_after"] = 0
-    recovery.save(record)
-    assert run_runtime_event_task(protocol, project_id, step_id, recovery) == "delivered"
-    replayed = recovery.load(project_id, step_id)
-    assert replayed is not None and replayed["status"] == "done"
+    assert record is not None and record["sdk_domain_finished"] is True
+    terminal_lost = loss == "runtime_terminal"
+    terminal_event = copy.deepcopy(record["runtime_event"])
+    terminal_key = record["runtime_terminal_key"]
+    assert record["status"] == ("runtime_event_pending" if terminal_lost else "done")
+    assert record["runtime_terminal_recorded"] is not terminal_lost
+    assert record["cleanup_confirmed"] is False
+    assert sum(body["type"] == "cleanup_confirmed" for body, _, _ in event_sends) == 0
+    terminal_sends = [
+        (body, sent_key, headers)
+        for body, sent_key, headers in event_sends
+        if body["type"] == "runtime_terminal"
+    ]
+    assert len(terminal_sends) == (2 if terminal_lost else 1)
+    assert all((body, sent_key) == (terminal_event, terminal_key) for body, sent_key, _ in terminal_sends)
+
+    restarted_backend = LocalBackend(config.local)
+    if terminal_lost:
+        drop = False
+        assert run_runtime_event_task(
+            protocol, project_id, step_id, recovery,
+            linux_store=restarted_backend.linux_supervisor_store,
+        ) == "delivered"
+        sequence_one = recovery.load(project_id, step_id)
+        assert sequence_one is not None and sequence_one["status"] == "done"
+        assert sequence_one["runtime_terminal_recorded"] is True
+        assert sequence_one["cleanup_confirmed"] is False
+        assert sum(body["type"] == "cleanup_confirmed" for body, _, _ in event_sends) == 0
+        terminal_sends = [
+            (body, sent_key, headers)
+            for body, sent_key, headers in event_sends
+            if body["type"] == "runtime_terminal"
+        ]
+        assert len(terminal_sends) == 3
+        assert all((body, sent_key) == (terminal_event, terminal_key)
+                   for body, sent_key, _ in terminal_sends)
+        assert terminal_sends[-1][2]["x-rabbit-receipt-replayed"].lower() == "true"
+
+    linux = sys.platform.startswith("linux")
+    if linux:
+        # Sweep 1 freezes/imports the helper proof. It must not POST from the
+        # same inventory scan that changed the canonical checkpoint.
+        assert _run_cleanup_scheduler_sweep(
+            tmp_path, config, protocol, restarted_backend, recovery,
+        ) is True
+        after_first_sweep = recovery.load(project_id, step_id)
+        assert after_first_sweep is not None
+        assert after_first_sweep["status"] == "cleanup_event_pending"
+        assert after_first_sweep["cleanup_confirmed"] is False
+        cleanup_event = copy.deepcopy(after_first_sweep["cleanup_event"])
+        cleanup_key = after_first_sweep["cleanup_event_key"]
+        cleanup_sends = [
+            (body, sent_key, headers)
+            for body, sent_key, headers in event_sends
+            if body["type"] == "cleanup_confirmed"
+        ]
+        assert cleanup_sends == []
+        assert cleanup_requests_before_response == []
+
+        # Sweep 2 uses a later complete scan and sends exactly the frozen seq-2 body.
+        assert _run_cleanup_scheduler_sweep(
+            tmp_path, config, protocol, restarted_backend, recovery,
+        ) is True
+        cleanup_sends = [
+            (body, sent_key, headers)
+            for body, sent_key, headers in event_sends
+            if body["type"] == "cleanup_confirmed"
+        ]
+        assert len(cleanup_sends) == 1
+        assert (cleanup_sends[0][0], cleanup_sends[0][1]) == (cleanup_event, cleanup_key)
+        sent_body, sent_headers, pending_before_response = cleanup_requests_before_response[0]
+        assert sent_body == cleanup_event
+        assert sent_headers["Idempotency-Key"] == cleanup_key
+        assert sent_headers["X-Rabbit-Execution-Id"] == identity.execution_id
+        assert sent_headers["X-Rabbit-Project-Epoch"] == str(identity.project_epoch)
+        assert sent_headers["X-Rabbit-Generation"] == str(identity.generation)
+        assert pending_before_response["status"] == "cleanup_event_pending"
+        assert pending_before_response["cleanup_event"] == cleanup_event
+        assert pending_before_response["cleanup_event_key"] == cleanup_key
+        assert pending_before_response["cleanup_confirmed"] is False
+
+        if loss == "cleanup_confirmed":
+            recovery = StepRecoveryStore(recovery.root)
+            response_lost = recovery.load(project_id, step_id)
+            assert response_lost is not None
+            assert response_lost["status"] == "cleanup_event_pending"
+            assert response_lost["cleanup_confirmed"] is False
+            retry_deadline = response_lost["retry_after"]
+            assert retry_deadline > time.time()
+            drop = False
+            # A sweep before the persisted deadline cannot resend.
+            assert _run_cleanup_scheduler_sweep(
+                tmp_path, config, protocol, restarted_backend, recovery,
+            ) is True
+            assert len(cleanup_requests_before_response) == 1
+            # Advance beyond the exact persisted deadline before retrying.
+            monkeypatch.setattr(time, "time", lambda: retry_deadline + 0.01)
+            assert _run_cleanup_scheduler_sweep(
+                tmp_path, config, protocol, restarted_backend, recovery,
+            ) is True
+            cleanup_sends = [
+                (body, sent_key, headers)
+                for body, sent_key, headers in event_sends
+                if body["type"] == "cleanup_confirmed"
+            ]
+            assert len(cleanup_sends) == 2
+            assert cleanup_sends[-1][2]["x-rabbit-receipt-replayed"].lower() == "true"
+            assert len(cleanup_requests_before_response) == 2
+            first_body, first_headers, first_pending = cleanup_requests_before_response[0]
+            second_body, second_headers, second_pending = cleanup_requests_before_response[1]
+            assert second_body == first_body == cleanup_event
+            assert second_headers["Idempotency-Key"] == first_headers["Idempotency-Key"] == cleanup_key
+            for header, expected in (
+                ("X-Rabbit-Execution-Id", identity.execution_id),
+                ("X-Rabbit-Project-Epoch", str(identity.project_epoch)),
+                ("X-Rabbit-Generation", str(identity.generation)),
+            ):
+                assert second_headers[header] == first_headers[header] == expected
+            for pending in (first_pending, second_pending):
+                assert pending["status"] == "cleanup_event_pending"
+                assert pending["cleanup_event"] == cleanup_event
+                assert pending["cleanup_event_key"] == cleanup_key
+                assert pending["execution_id"] == identity.execution_id
+                assert pending["project_epoch"] == identity.project_epoch
+                assert pending["generation"] == identity.generation
+                assert pending["cleanup_confirmed"] is False
+
+        replayed = recovery.load(project_id, step_id)
+        assert replayed is not None and replayed["status"] == "done"
+        assert replayed["cleanup_confirmed"] is True
+        assert all((body, sent_key) == (cleanup_event, cleanup_key)
+                   for body, sent_key, _ in cleanup_sends)
+        cleanup_request_count = len(cleanup_sends)
+        assert _run_cleanup_scheduler_sweep(
+            tmp_path, config, protocol, restarted_backend, recovery,
+        ) is True
+        assert sum(body["type"] == "cleanup_confirmed" for body, _, _ in event_sends) \
+            == cleanup_request_count
+    else:
+        replayed = recovery.load(project_id, step_id)
+        assert replayed is not None and replayed["status"] == "done"
+        assert replayed["cleanup_confirmed"] is False
+
     assert replayed["runtime_terminal_recorded"] is True
+    assert len(launches) == len(finish_sends) == 1
     with db.get_conn() as conn:
         events = conn.execute(
-            "SELECT payload_json FROM events WHERE project_id = ? AND type = 'runtime_terminal'",
+            "SELECT type,payload_json FROM events WHERE project_id = ? "
+            "AND type IN ('runtime_terminal', 'cleanup_confirmed') ORDER BY event_seq",
             (project_id,),
         ).fetchall()
         execution = conn.execute(
             "SELECT status, cleanup_confirmed FROM executions WHERE execution_id = ?",
             (identity.execution_id,),
         ).fetchone()
-    assert len(events) == 1
+    assert [row["type"] for row in events] == ["runtime_terminal"] + (["cleanup_confirmed"] if linux else [])
     payload = json.loads(events[0]["payload_json"])["payload"]
     assert payload["outcome"] == "failed"
     assert payload["reason"] == "frame_after_terminal"
     assert payload["exit_code"] is not None
-    assert tuple(execution) == ("succeeded", 0)
+    assert tuple(execution) == ("succeeded", int(linux))
     protocol.close()
 
 
@@ -1845,14 +2035,19 @@ def test_finish_marker_cut_recovers_only_one_lost_runtime_event(
     loop._log_state = {}
     loop._scheduling_views = {}
     summary = next(item for item in protocol.list_projects() if item.id == project_id)
+    admitted_record, admitted_digest = recovery.load_with_digest(project_id, step_id)
+    assert admitted_record is not None and admitted_digest is not None
 
     assert loop._try_dispatch_runtime_event(summary)
     args, kwargs = loop.executor.calls[0]
     assert args[0] is run_runtime_event_task
     assert args[5].project.status == project_status
-    assert kwargs == {}
+    assert kwargs == {
+        "expected_digest": admitted_digest,
+        "admitted_due_at": admitted_record.get("retry_after", 0),
+    }
     assert loop._try_dispatch_runtime_event(summary) is False
-    assert args[0](*args[1:]) == "pending"
+    assert args[0](*args[1:], **kwargs) == "pending"
     pending = recovery.load(project_id, step_id)
     assert pending is not None and pending["status"] == "runtime_event_pending"
     assert pending["runtime_event"]["payload"] == {
@@ -1958,6 +2153,7 @@ def test_finish_commit_with_both_responses_lost_preserves_domain_authority(
         config, protocol, LocalBackend(config.local), project, "facts: []", step,
         config.workers[0], identity, "finish-drop-release", "unused-commit",
         TaskCancellation(),
+        recovery_store=StepRecoveryStore(tmp_path / "finish-drop-recovery"),
         tool_recovery_store=ToolRecoveryStore(tmp_path / "finish-drop-tools.sqlite"),
     )
 
@@ -2059,3 +2255,187 @@ time.sleep(2)'''
         "exit_code": result.process.returncode,
         "reason": "tool_call_after_authority_closed",
     }
+
+
+def test_public_sdk_rejects_invalid_cleanup_token_before_process_construction(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    constructed = False
+
+    def forbidden_process(*_args, **_kwargs):
+        nonlocal constructed
+        constructed = True
+        raise AssertionError("process construction must not occur")
+
+    monkeypatch.setattr(pi_sdk, "InteractiveJsonlProcess", forbidden_process)
+    with pytest.raises(PiSdkBridgeError, match="^invalid_cleanup_attempt$"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            on_process_launch=lambda: object(),
+            adapter_argv=(sys.executable, "unused-sidecar.py"),
+        )
+    assert constructed is False
+
+
+def test_public_sdk_rejects_invalid_supervisor_store_before_process_construction(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    constructed = False
+
+    def forbidden_process(*_args, **_kwargs):
+        nonlocal constructed
+        constructed = True
+        raise AssertionError("process construction must not occur")
+
+    monkeypatch.setattr(pi_sdk.sys, "platform", "linux")
+    monkeypatch.setattr(pi_sdk, "InteractiveJsonlProcess", forbidden_process)
+    with pytest.raises(PiSdkBridgeError, match="^invalid_linux_supervisor_store$"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            on_process_launch=lambda: CleanupAttempt("1" * 32, "2" * 64, None),
+            adapter_argv=(sys.executable, "unused-sidecar.py"),
+            linux_supervisor_store=object(),
+        )
+    assert constructed is False
+
+
+@pytest.mark.parametrize(
+    ("store", "error"),
+    [
+        (object(), "invalid_linux_supervisor_store"),
+        (type("StructuralStore", (), {"spec": lambda *_args: None, "launch": lambda *_args: None})(),
+         "incomplete_linux_supervision"),
+    ],
+)
+def test_public_sdk_legacy_accounting_rejects_any_supplied_linux_store(
+    monkeypatch, tmp_path: Path, store, error: str,
+) -> None:
+    constructed = False
+
+    def forbidden_process(*_args, **_kwargs):
+        nonlocal constructed
+        constructed = True
+        raise AssertionError("process construction must not occur")
+
+    monkeypatch.setattr(pi_sdk.sys, "platform", "linux")
+    monkeypatch.setattr(pi_sdk, "InteractiveJsonlProcess", forbidden_process)
+    with pytest.raises(PiSdkBridgeError, match=f"^{error}$"):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            on_process_launch=lambda: LegacyCleanupAttempt({}, 1),
+            adapter_argv=(sys.executable, "unused-sidecar.py"),
+            linux_supervisor_store=store,
+        )
+    assert constructed is False
+
+
+def test_public_sdk_legacy_accounting_without_store_remains_standalone(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class ConstructionObserved(Exception):
+        pass
+
+    def capture_process(*_args, **kwargs):
+        captured.update(kwargs)
+        raise ConstructionObserved
+
+    monkeypatch.setattr(pi_sdk.sys, "platform", "linux")
+    monkeypatch.setattr(pi_sdk, "InteractiveJsonlProcess", capture_process)
+    with pytest.raises(ConstructionObserved):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            on_process_launch=lambda: LegacyCleanupAttempt({}, 1),
+            adapter_argv=(sys.executable, "unused-sidecar.py"),
+        )
+    assert captured["cleanup_attempt"] is None
+    assert captured["linux_supervisor_store"] is None
+
+
+def test_public_sdk_valid_v2_attempt_and_store_reach_process_construction(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    captured: dict[str, object] = {}
+    attempt = CleanupAttempt("1" * 32, "2" * 64, None)
+
+    class Store:
+        spec = staticmethod(lambda *_args: None)
+        launch = staticmethod(lambda *_args, **_kwargs: None)
+
+    class ConstructionObserved(Exception):
+        pass
+
+    def capture_process(*_args, **kwargs):
+        captured.update(kwargs)
+        raise ConstructionObserved
+
+    store = Store()
+    monkeypatch.setattr(pi_sdk.sys, "platform", "linux")
+    monkeypatch.setattr(pi_sdk, "InteractiveJsonlProcess", capture_process)
+    with pytest.raises(ConstructionObserved):
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=TaskCancellation(),
+            deadline_monotonic=time.monotonic() + 5,
+            on_domain_finish=lambda _fact: None,
+            on_process_launch=lambda: attempt,
+            adapter_argv=(sys.executable, "unused-sidecar.py"),
+            linux_supervisor_store=store,
+        )
+    assert captured["cleanup_attempt"] is attempt
+    assert captured["linux_supervisor_store"] is store
+
+
+def test_final_process_local_cancel_veto_linearizes_before_start_release(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    class Rejected:
+        state = "prelaunch_rejected"
+
+    class Handle:
+        released = False
+
+        def release_start(self):
+            self.released = True
+
+        def reject_before_start(self, _timeout):
+            return Rejected()
+
+    handle = Handle()
+
+    class Store:
+        @staticmethod
+        def spec(*_args):
+            return object()
+
+        @staticmethod
+        def launch(*_args, **_kwargs):
+            return handle
+
+    monkeypatch.setattr(pi_sdk.sys, "platform", "linux")
+    process = InteractiveJsonlProcess(
+        (sys.executable, "sidecar.py"), tmp_path, {},
+        cleanup_attempt=CleanupAttempt("1" * 32, "2" * 64, None),
+        linux_supervisor_store=Store(),
+    )
+
+    def cancel_after_final_admission() -> bool:
+        process.cancel("operator_update")
+        return True
+
+    with pytest.raises(PiSdkBridgeError, match="sidecar_spawn_failed"):
+        process.start(cancel_after_final_admission)
+    assert handle.released is False

@@ -18,6 +18,7 @@ from pathlib import Path
 import requests
 
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
+from cairn.dispatcher.contracts import validate_execute_payload
 from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
@@ -25,6 +26,7 @@ from cairn.dispatcher.protocol.client import (
     CairnClient,
     DecisionClaim,
     DecisionIdentity,
+    ExecuteExecutionState,
     ExecuteIdentity,
     ProjectEvidenceProjectionUnavailable,
     ProtocolError,
@@ -34,6 +36,15 @@ from cairn.dispatcher.protocol.client import (
 )
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
+from cairn.dispatcher.runtime.cleanup_delivery import (
+    CleanupDeliveryStore,
+    deliver_cleanup_record,
+)
+from cairn.dispatcher.runtime.cleanup_recovery import (
+    is_linux_cleanup_payload,
+    reconcile_current_linux_cleanup,
+    verified_cleanup_payload,
+)
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.local_process import LocalProcess
@@ -46,9 +57,18 @@ from cairn.dispatcher.runtime.startup_healthcheck import (
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.workers.registry import get_driver
-from cairn.dispatcher.tasks.decide import run_decide_task, run_decision_receipt_recovery
-from cairn.dispatcher.tasks.execute import run_diagnostic_trace_sweep, run_execute_task
+from cairn.dispatcher.tasks.decide import (
+    run_decide_task,
+    run_decision_cleanup_recovery,
+    run_decision_receipt_recovery,
+)
+from cairn.dispatcher.tasks.execute import (
+    run_diagnostic_trace_sweep,
+    run_execute_commit_replay,
+    run_execute_task,
+)
 from cairn.dispatcher.tasks.runtime_event import (
+    run_runtime_cleanup_task,
     run_runtime_event_task,
     sdk_finish_marker_project_reason,
 )
@@ -107,10 +127,15 @@ class DispatcherLoop:
             runtime_root / "step-recovery" / namespace)
         self.decision_recovery = DecisionRecoveryStore(
             runtime_root / "decision-recovery" / namespace)
+        self.cleanup_delivery = CleanupDeliveryStore(
+            runtime_root / "cleanup-delivery" / namespace)
         # A path is inert; SDK executions create their own isolated store lazily.
         self.tool_recovery_root = runtime_root / "tool-recovery" / namespace
         if self.config.runtime.execution == "local":
-            self.container_manager = LocalBackend(self.config.local or LocalConfig())
+            self.container_manager = LocalBackend(
+                self.config.local or LocalConfig(),
+                supervisor_root=runtime_root / "linux-supervision" / namespace,
+            )
         else:
             assert self.config.container is not None
             self.container_manager = ContainerManager(self.config.container)
@@ -302,7 +327,7 @@ class DispatcherLoop:
 
     def run(self, once: bool = False) -> None:
         try:
-            self.run_startup_healthchecks()
+            self.run_startup_healthchecks(allow_receipt_only=True)
             while True:
                 try:
                     if not self._settings_checked:
@@ -314,6 +339,11 @@ class DispatcherLoop:
                     summaries = self.client.list_projects()
                     self._refresh_runtime_projects(summaries)
                     self._cancel_inactive_tasks(summaries)
+                    if not self._reconcile_linux_cleanup():
+                        if once:
+                            break
+                        time.sleep(self.config.runtime.interval)
+                        continue
                     self._queue_container_cleanups(summaries)
                     self._dispatch_available(summaries)
                     # Diagnostics use a separate bounded executor after authority
@@ -334,36 +364,136 @@ class DispatcherLoop:
         finally:
             self.close()
 
+    def _reconcile_linux_cleanup(self) -> bool:
+        linux_store = getattr(getattr(self, "container_manager", None), "linux_supervisor_store", None)
+        if linux_store is None:
+            return True
+        active_execution_ids = frozenset(
+            identity.execution_id
+            for task in self.futures.values()
+            if (identity := task.execution_identity) is not None
+        )
+
+        def scan_once():
+            return reconcile_current_linux_cleanup(
+                step_store=self.step_recovery,
+                decision_store=self.decision_recovery,
+                linux_store=linux_store,
+                cleanup_delivery_store=self.cleanup_delivery,
+                active_execution_ids=active_execution_ids,
+            )
+
+        try:
+            scan = scan_once()
+        except Exception:
+            LOG.exception("Linux cleanup reconciliation failed; skipping dispatch")
+            return False
+
+        attempted: set[str] = set()
+        budget = max(1, self.config.runtime.max_workers)
+        while len(attempted) < budget:
+            now = time.time()
+            archive_records = {
+                record["execution_id"]: record
+                for record in self.cleanup_delivery.pending()
+                if record["execution_id"] in scan.authorized
+                and record["retry_after"] <= now
+                and record["execution_id"] not in attempted
+            }
+            candidates = [
+                (grant.due_at, execution_id, "canonical", grant)
+                for execution_id, grant in scan.canonical_authorized.items()
+                if grant.due_at <= now and execution_id not in attempted
+            ]
+            candidates.extend(
+                (record["retry_after"], execution_id, "archive", scan.authorized[execution_id])
+                for execution_id, record in archive_records.items()
+            )
+            if not candidates:
+                break
+            _due, execution_id, lane, authority = min(
+                candidates, key=lambda item: (item[0], item[1], item[2]),
+            )
+            attempted.add(execution_id)
+            try:
+                if lane == "archive":
+                    deliver_cleanup_record(
+                        self.client, self.cleanup_delivery, execution_id,
+                        capability=authority,
+                    )
+                elif authority.kind == "execute":
+                    run_runtime_cleanup_task(
+                        self.client, authority.project_id, authority.step_id,
+                        self.step_recovery, linux_store=linux_store,
+                        cleanup_grant=authority,
+                    )
+                else:
+                    run_decision_cleanup_recovery(
+                        self.client, self.decision_recovery, authority.project_id,
+                        linux_store=linux_store, cleanup_grant=authority,
+                    )
+            except Exception:
+                LOG.exception(
+                    "Linux cleanup delivery failed execution=%s lane=%s",
+                    execution_id, lane,
+                )
+            if len(attempted) >= budget:
+                break
+            try:
+                # Every attempt may change a journal or outbox represented in all
+                # other grants.  Refresh exact authority before considering more.
+                scan = scan_once()
+            except Exception:
+                LOG.exception("Linux cleanup rescan failed; skipping remaining delivery")
+                return False
+        return True
+
     def run_startup_healthchecks_only(self) -> None:
         try:
             self.run_startup_healthchecks(show_commands=True, force=True)
         finally:
             self.close()
 
-    def run_startup_healthchecks(self, *, show_commands: bool = False, force: bool = False) -> None:
+    def run_startup_healthchecks(
+        self,
+        *,
+        show_commands: bool = False,
+        force: bool = False,
+        allow_receipt_only: bool = False,
+    ) -> None:
         if self._startup_healthchecks_checked:
             return
         if self.config.runtime.execution == "local":
-            self._run_local_binary_check()
+            self._run_local_binary_check(allow_receipt_only=allow_receipt_only)
             self._startup_healthchecks_checked = True
             return
         if not force and self.config.runtime.worker_healthcheck == "disabled":
             LOG.info("跳过启动健康检查 runtime.worker_healthcheck=disabled")
             self._startup_healthchecks_checked = True
             return
-        self._run_startup_healthchecks(show_commands=show_commands)
+        self._run_startup_healthchecks(
+            show_commands=show_commands,
+            allow_receipt_only=allow_receipt_only,
+        )
         self._startup_healthchecks_checked = True
 
-    def _run_local_binary_check(self) -> None:
+    def _run_local_binary_check(self, *, allow_receipt_only: bool = False) -> None:
         config_lock = getattr(self, "_config_lock", None)
         with config_lock if config_lock is not None else nullcontext():
-            self._run_local_binary_check_with_stable_config()
+            if allow_receipt_only:
+                self._run_local_binary_check_with_stable_config(
+                    allow_receipt_only=True,
+                )
+            else:
+                self._run_local_binary_check_with_stable_config()
 
     @staticmethod
     def _startup_probe_requires_attempt_state() -> bool:
         return os.name == "nt"
 
-    def _run_local_binary_check_with_stable_config(self) -> None:
+    def _run_local_binary_check_with_stable_config(
+        self, *, allow_receipt_only: bool = False,
+    ) -> None:
         cli_workers: list[tuple[WorkerConfig, tuple[str, ...]]] = []
         sdk_workers: list[WorkerConfig] = []
         available: list[str] = []
@@ -485,11 +615,15 @@ class DispatcherLoop:
                 )
         self.local_startup_unready_workers = unready_workers
         if not available:
-            raise RuntimeError(
+            message = (
                 "local execution: none of the configured worker CLIs/SDK backends are available ("
                 + ", ".join(sorted(unavailable))
                 + "). Install them and make sure each runs directly from your shell, then retry."
             )
+            if not allow_receipt_only:
+                raise RuntimeError(message)
+            LOG.error("%s Continuing in receipt-only mode.", message)
+            return
         if unavailable:
             LOG.warning("[!] 不可用 CLI，对应工人已禁用: %s", ", ".join(sorted(unavailable)))
         LOG.warning(
@@ -560,12 +694,35 @@ class DispatcherLoop:
         self, summaries: list[ProjectSummary],
     ) -> None:
         self._scheduling_views = {}
-        self._scheduling_step_generations: dict[str, dict[str, int]] = {}
+        self._scheduling_ordinary_step_generations: dict[str, dict[str, int]] = {}
         self._update_reconciliation_attention(summaries)
+        if getattr(self, "decision_recovery", None) is not None:
+            for summary in summaries:
+                self._transition_decision_cleanup_proof(summary)
         if len(self.futures) >= self.config.runtime.max_workers:
             self._log_changed("dispatch/global", logging.INFO,
                               "跳过调度 max_workers 已满 运行任务=%s", len(self.futures))
             return
+        step_store = getattr(self, "step_recovery", None)
+        inspect_commits = getattr(step_store, "commit_pending_for_project", None)
+        has_local_commits = bool(
+            callable(inspect_commits)
+            and any(inspect_commits(summary.id) for summary in summaries)
+        )
+        if has_local_commits:
+            # Keep one fair order for this phase and traverse it repeatedly.
+            # A held replay excludes only its Step, allowing another eligible
+            # receipt (including from the same project) to use remaining slots.
+            commit_order = self._ordered_projects(summaries)
+            while len(self.futures) < self.config.runtime.max_workers:
+                admitted = False
+                for summary in commit_order:
+                    if self._try_dispatch_execute_commit_replay(summary):
+                        admitted = True
+                        if len(self.futures) >= self.config.runtime.max_workers:
+                            return
+                if not admitted:
+                    break
         decision_store = getattr(self, "decision_recovery", None)
         if decision_store is not None:
             for summary in self._ordered_projects(summaries):
@@ -693,52 +850,107 @@ class DispatcherLoop:
         self.project_cursor += 1
         return [by_id[project_id] for project_id in ordered_ids]
 
-    def _try_dispatch_decision_receipt(self, summary: ProjectSummary) -> bool:
+    def _try_dispatch_execute_commit_replay(self, summary: ProjectSummary) -> bool:
+        """Admit frozen conclude receipt recovery before lifecycle/backend gates."""
+        inspect = getattr(self.step_recovery, "commit_pending_for_project", None)
+        if not callable(inspect):
+            return False
+        pending = inspect(summary.id)
+        if not pending:
+            return False
+        try:
+            # Receipt replay needs only the ordinary project/Step instance,
+            # never scheduling metadata or an evidence projection.
+            project = self.client.get_project_without_evidence(summary.id)
+        except Exception:
+            LOG.exception("commit receipt project read failed project=%s", summary.id)
+            return False
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
             return False
+        running_step_ids = self._project_running_execute_steps(summary.id)
+        pending_by_step = {
+            record.get("step_id"): record for record in pending
+            if type(record) is dict
+        }
+        due: list[tuple[Step, dict]] = []
+        for step in project.steps:
+            if step.id in running_step_ids:
+                continue
+            record = (
+                self.step_recovery.for_step(project, step)
+                if step.id in pending_by_step
+                else None
+            )
+            if type(record) is not dict or record.get("status") != "commit_pending":
+                continue
+            try:
+                validate_execute_payload({"accepted": True, "data": record.get("payload")})
+            except (TypeError, ValueError):
+                record.update(
+                    status="needs_attention",
+                    reason="malformed_commit_pending_payload",
+                    retry_after=0,
+                )
+                self.step_recovery.save(record)
+                continue
+            if self.step_recovery.eligible(record):
+                due.append((step, record))
+        if not due:
+            return False
+        due.sort(key=lambda item: (
+            item[1].get("retry_after", 0),
+            -item[0].priority,
+            item[0].created_at,
+            item[0].id,
+        ))
+        step, record = due[0]
+        return self._dispatch_execute_commit_replay(summary.id, step.id, record)
+
+    def _transition_decision_cleanup_proof(self, summary: ProjectSummary) -> dict | None:
         store = self.decision_recovery
         record = store.for_project(summary)
         if record is None or self._project_has_running_decide(summary.id):
-            return False
-        stored_cleanup_observation = record.get("cleanup_observation")
-        derived_cleanup = cleanup_payload(
-            stored_cleanup_observation
-            if isinstance(stored_cleanup_observation, dict)
-            else None
+            return record
+        linux_store = getattr(getattr(self, "container_manager", None), "linux_supervisor_store", None)
+        derived_cleanup = verified_cleanup_payload(
+            record, "decide", linux_store, cleanup_payload(record.get("cleanup_observation")),
         )
-        cleanup_checkpoint_changed = False
-        if (
-            derived_cleanup is not None
-            and record.get("cleanup_payload") != derived_cleanup
-        ):
-            record["cleanup_payload"] = derived_cleanup
-            cleanup_checkpoint_changed = True
-        if record.get("cleanup_payload") is not None and not record.get(
-            "cleanup_event_key"
-        ):
-            record["cleanup_event_key"] = str(uuid.uuid4())
-            cleanup_checkpoint_changed = True
-        if cleanup_checkpoint_changed:
-            store.save(record)
+        changed = False
+        if record.get("cleanup_event") is None:
+            if derived_cleanup is not None and record.get("cleanup_payload") != derived_cleanup:
+                record["cleanup_payload"] = derived_cleanup
+                changed = True
+            if record.get("cleanup_payload") is not None and not record.get("cleanup_event_key"):
+                record["cleanup_event_key"] = str(uuid.uuid4())
+                changed = True
         if (
             record.get("status") == "running"
-            and record.get("cleanup_payload") is not None
-            and summary.status != "active"
+            and verified_cleanup_payload(
+                record, "decide", linux_store, record.get("cleanup_payload"),
+            ) is not None
         ):
-            # Stop prevents normal Decision worker recovery. Convert the journal
-            # to receipt-only authority recovery under the scheduler lock, then
-            # perform the potentially slow exact-state read in the executor.
-            if not store.eligible(record):
-                return False
+            # This local transition consumes no executor capacity and preserves
+            # the existing deadline verbatim.
             record.update(
                 status="authority_pending",
                 authority_mode="state_recheck",
                 authority_context="running",
                 authority_attempts=record.get("authority_attempts", 0),
                 reason="stopped_authority_recheck",
-                retry_after=0,
             )
+            changed = True
+        if changed:
             store.save(record)
+        return record
+
+    def _try_dispatch_decision_receipt(self, summary: ProjectSummary) -> bool:
+        store = self.decision_recovery
+        record = self._transition_decision_cleanup_proof(summary)
+        if record is None or self._project_has_running_decide(summary.id):
+            return False
+        if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
+            return False
+        linux_store = getattr(getattr(self, "container_manager", None), "linux_supervisor_store", None)
         domain_status = record.get("status") in {
             "commit_pending", "release_pending", "authority_pending",
         }
@@ -749,6 +961,7 @@ class DispatcherLoop:
             and record.get("cleanup_confirmed") is not True
             and record.get("cleanup_delivery_blocked") is not True
             and record.get("cleanup_retry_after", 0) <= time.time()
+            and not is_linux_cleanup_payload(record.get("cleanup_payload"))
         )
         if domain_status and not domain_pending:
             return False
@@ -777,6 +990,7 @@ class DispatcherLoop:
                 store,
                 record,
                 configured_worker,
+                **({"linux_store": linux_store} if linux_store is not None else {}),
             )
         except Exception:
             LOG.exception("提交 Decision receipt 恢复失败 项目=%s", summary.id)
@@ -836,10 +1050,12 @@ class DispatcherLoop:
                 self._clear_log_state(f"project:{summary.id}:scheduling_metadata_invalid")
                 self._update_project_reconciliation_attention(summary, scheduling)
                 generation_views = getattr(
-                    self, "_scheduling_step_generations", None,
+                    self, "_scheduling_ordinary_step_generations", None,
                 )
                 if generation_views is not None:
-                    generation_views[summary.id] = scheduling.step_generations
+                    generation_views[summary.id] = dict(
+                        scheduling.authoritative_ordinary_step_generations
+                    )
                 view = (scheduling.project, scheduling, True)
         if views is not None and (view is None or not view[2]):
             views[summary.id] = view
@@ -885,60 +1101,237 @@ class DispatcherLoop:
             # Diagnostics must not stop or back off authority scheduling.
             LOG.exception("execution trace 진단 sweep 실패")
 
-    def _prepare_stopped_cleanup_recovery(
+    @staticmethod
+    def _checkpoint_digest_for_record(
+        store: StepRecoveryStore, record: dict,
+    ) -> str | None:
+        """Bind a mutation to one bounded, store-validated checkpoint read."""
+        try:
+            stored, digest = store.load_with_digest(
+                record["project_id"], record["step_id"],
+            )
+        except (KeyError, OSError, TypeError, ValueError, UnicodeError):
+            return None
+        expected = {**record, "version": 1}
+        if digest is None or stored != expected:
+            return None
+        return digest
+
+    @staticmethod
+    def _save_checkpoint_if_current(
+        store: StepRecoveryStore,
+        value: dict,
+        expected_digest: str | None,
+    ) -> str | None:
+        if expected_digest is None:
+            return None
+        encoded = store.encoded_checkpoint(value)
+        if not store.save_if_digest(value, expected_digest):
+            return None
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _prepare_execute_cleanup_recovery(
         self,
         project: ProjectDetail,
+        step: Step,
         record: dict,
-    ) -> dict:
-        if project.project.status != "stopped":
-            return record
-        if (
-            record.get("cleanup_delivery_blocked") is True
-            or record.get("runtime_delivery_blocked") is True
-        ):
-            return record
-        confirmed_cleanup = cleanup_payload(record.get("cleanup_observation"))
+        scheduling: SchedulingProjectDetail | None,
+    ) -> dict | None:
+        linux_store = getattr(getattr(self, "container_manager", None), "linux_supervisor_store", None)
+        confirmed_cleanup = verified_cleanup_payload(
+            record, "execute", linux_store, cleanup_payload(record.get("cleanup_observation")),
+        )
         if confirmed_cleanup is None or record.get("cleanup_confirmed") is True:
             return record
+
+        original_record = dict(record)
+        expected_digest = self._checkpoint_digest_for_record(
+            self.step_recovery, original_record,
+        )
+        if expected_digest is None:
+            return None
+
+        # Import verified helper proof regardless of current server liveness.
+        # Proof alone never creates a synthetic terminal event or changes a
+        # commit-owned phase.
         updates: dict[str, object] = {
             "cleanup_payload": confirmed_cleanup,
             "cleanup_event_key": record.get("cleanup_event_key") or uuid.uuid4().hex,
         }
-        if record.get("status") in {"runtime_event_pending", "cleanup_event_pending"}:
-            # Preserve transport backoff for an already-pending receipt.
-            record.update(updates)
-            self.step_recovery.save(record)
+        if any(record.get(key) != value for key, value in updates.items()):
+            prepared = {**record, **updates}
+            written_digest = self._save_checkpoint_if_current(
+                self.step_recovery, prepared, expected_digest,
+            )
+            if written_digest is None:
+                return None
+            record = prepared
+            expected_digest = written_digest
+        if (
+            record.get("cleanup_delivery_blocked") is True
+            or record.get("runtime_delivery_blocked") is True
+            or record.get("status") in {"cleanup_event_pending", "commit_pending"}
+            or StepRecoveryStore.sdk_finish_marker(record)
+        ):
             return record
-        updates["retry_after"] = 0
+        if record.get("status") == "runtime_event_pending":
+            # Preserve transport backoff for an already-pending receipt.
+            return record
+
         if record.get("runtime_terminal_recorded") is True:
+            # Sequence 2 is always a later-tick event-only transition. Linux is
+            # materialized only by its complete scanner; other platforms can be
+            # frozen here without selecting a worker or provider.
+            if is_linux_cleanup_payload(confirmed_cleanup):
+                return record
             updates.update(
                 status="cleanup_event_pending",
+                retry_after=0,
                 cleanup_event={
                     "runtime_seq": record["runtime_seq"] + 1,
                     "type": "cleanup_confirmed",
                     "payload": confirmed_cleanup,
                 },
-                cleanup_post_event_status="needs_attention",
+                cleanup_post_event_status=(
+                    "done" if record.get("status") == "done" else "needs_attention"
+                ),
             )
-        else:
-            updates.update(
-                status="runtime_event_pending",
-                runtime_event={
-                    "runtime_seq": record["runtime_seq"] + 1,
-                    "type": "runtime_terminal",
-                    "payload": {
-                        "outcome": "lost",
-                        "exit_code": None,
-                        "reason": "runtime_observation_recovered_after_project_stop",
-                    },
+            prepared = {**record, **updates}
+            if self._save_checkpoint_if_current(
+                self.step_recovery, prepared, expected_digest,
+            ) is None:
+                return None
+            return prepared
+
+        record_generation = record.get("generation")
+        reconciliation_generation_fenced = (
+            scheduling is not None
+            and scheduling.generation_map_complete
+            and step.id in scheduling.reconciliation_required_step_ids
+            and type(record_generation) is int
+            and scheduling.step_generations.get(step.id) == record_generation + 1
+        )
+        ordinary_unclaimed_generation_current = (
+            scheduling is not None
+            and step.id in scheduling.authoritative_ordinary_step_generations
+            and type(record_generation) is int
+            and scheduling.authoritative_ordinary_step_generations.get(step.id)
+            == record_generation
+        )
+        stopped_projection = project.project.status == "stopped"
+        exact_non_runnable_projection = (
+            step.worker is None
+            and step.to is None
+            and step.concluded_at is None
+            and (stopped_projection or not step.abandoned)
+            and (
+                stopped_projection
+                or reconciliation_generation_fenced
+                or ordinary_unclaimed_generation_current
+            )
+        )
+        if not exact_non_runnable_projection:
+            return record
+
+        try:
+            identity = ExecuteIdentity.from_headers({
+                "X-Rabbit-Execution-Id": record["execution_id"],
+                "X-Rabbit-Project-Epoch": str(record["project_epoch"]),
+                "X-Rabbit-Generation": str(record["generation"]),
+                "X-Rabbit-Lease-Expires-At": record["lease_expires_at"],
+            })
+            observe = getattr(self.client, "get_execute_execution_state", None)
+            if not callable(observe):
+                return record
+            observation = observe(project.project.id, step.id, identity)
+        except (KeyError, TypeError, ValueError):
+            return record
+        state = observation.data if observation.ok and not observation.uncertain else None
+        if (
+            not isinstance(state, ExecuteExecutionState)
+            or state.project_id != project.project.id
+            or state.step_id != step.id
+            or state.execution_id != identity.execution_id
+            or state.project_epoch != identity.project_epoch
+            or state.generation != identity.generation
+            or not state.historical_non_runnable
+            or (stopped_projection and state.project_status != "stopped")
+        ):
+            return record
+
+        updates.update(
+            status="runtime_event_pending",
+            retry_after=0,
+            runtime_event={
+                "runtime_seq": record["runtime_seq"] + 1,
+                "type": "runtime_terminal",
+                "payload": {
+                    "outcome": "lost",
+                    "exit_code": None,
+                    "reason": "runtime_observation_recovered_after_non_runnable_projection",
                 },
-                post_event_status="needs_attention",
-                runtime_event_outcome="failed",
-                last_outcome="failed",
+            },
+            post_event_status="needs_attention",
+            runtime_event_outcome="failed",
+            last_outcome="failed",
+        )
+        prepared = {**record, **updates}
+        if self._save_checkpoint_if_current(
+            self.step_recovery, prepared, expected_digest,
+        ) is None:
+            return None
+        return prepared
+
+    def _prepare_stopped_cleanup_recovery(
+        self,
+        project: ProjectDetail,
+        record: dict,
+    ) -> dict | None:
+        """Compatibility seam for direct stopped-project recovery callers."""
+        if self._checkpoint_digest_for_record(self.step_recovery, record) is None:
+            return None
+        step = next(
+            (candidate for candidate in project.steps if candidate.id == record.get("step_id")),
+            None,
+        )
+        if step is None:
+            return record
+        prepared = self._prepare_execute_cleanup_recovery(
+            project, step, record, None,
+        )
+        if prepared is None:
+            return None
+        if self._checkpoint_digest_for_record(self.step_recovery, prepared) is None:
+            return None
+        if (
+            project.project.status == "stopped"
+            and prepared.get("runtime_terminal_recorded") is True
+            and prepared.get("cleanup_confirmed") is not True
+            and prepared.get("status") not in {"cleanup_event_pending", "commit_pending"}
+            and is_linux_cleanup_payload(prepared.get("cleanup_payload"))
+        ):
+            expected_digest = self._checkpoint_digest_for_record(
+                self.step_recovery, prepared,
             )
-        record.update(updates)
-        self.step_recovery.save(record)
-        return record
+            transitioned = {
+                **prepared,
+                "status": "cleanup_event_pending",
+                "retry_after": 0,
+                "cleanup_event": {
+                    "runtime_seq": prepared["runtime_seq"] + 1,
+                    "type": "cleanup_confirmed",
+                    "payload": prepared["cleanup_payload"],
+                },
+                "cleanup_post_event_status": (
+                    "done" if prepared.get("status") == "done" else "needs_attention"
+                ),
+            }
+            if self._save_checkpoint_if_current(
+                self.step_recovery, transitioned, expected_digest,
+            ):
+                return transitioned
+            return None
+        return prepared
 
     def _try_dispatch_runtime_event(self, summary: ProjectSummary) -> bool:
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
@@ -946,44 +1339,79 @@ class DispatcherLoop:
         view = self._project_scheduling_view(summary)
         if view is None:
             return False
-        project, _scheduling, _metadata_available = view
+        project, scheduling, _metadata_available = view
         running_step_ids = self._project_running_execute_steps(summary.id)
         store = self.step_recovery
-        pending_steps: list[tuple[Step, bool]] = []
+        pending_steps: list[tuple[Step, bool, dict, str, float | int]] = []
         for step in project.steps:
             if step.id in running_step_ids:
                 continue
             record = store.for_step(project, step)
             if record is None:
                 continue
-            record = self._prepare_stopped_cleanup_recovery(project, record)
+            record = self._prepare_execute_cleanup_recovery(
+                project, step, record, scheduling,
+            )
+            if record is None:
+                continue
+            expected_digest = self._checkpoint_digest_for_record(store, record)
+            if expected_digest is None:
+                continue
             if (
                 record.get("status") in {"runtime_event_pending", "cleanup_event_pending"}
+                and not (
+                    record.get("status") == "cleanup_event_pending"
+                    and (
+                        record.get("cleanup_delivery_blocked") is True
+                        or is_linux_cleanup_payload(record.get("cleanup_payload"))
+                    )
+                )
                 and store.eligible(record)
             ):
-                pending_steps.append((step, False))
+                pending_steps.append((
+                    step, False, record, expected_digest,
+                    record.get("retry_after", 0),
+                ))
                 continue
             if not store.sdk_finish_marker_due(record):
                 continue
             reason = sdk_finish_marker_project_reason(project, step, record)
             if reason is not None:
-                store.save({
+                store.save_if_digest({
                     **record,
                     "status": "needs_attention",
                     "reason": reason,
                     "retry_after": 0,
-                })
+                }, expected_digest)
                 continue
-            pending_steps.append((step, True))
+            pending_steps.append((
+                step, True, record, expected_digest,
+                record.get("retry_after", 0),
+            ))
         if not pending_steps:
             return False
         pending_steps.sort(key=lambda item: (-item[0].priority, item[0].created_at))
-        step, marker = pending_steps[0]
+        step, marker, record, expected_digest, admitted_due_at = pending_steps[0]
+        linux_store = getattr(getattr(self, "container_manager", None), "linux_supervisor_store", None)
         try:
             args = (self.client, project.project.id, step.id, store)
             if marker:
                 args += (project,)
-            future = self.executor.submit(run_runtime_event_task, *args)
+            identity = ExecuteIdentity.from_headers({
+                "X-Rabbit-Execution-Id": record["execution_id"],
+                "X-Rabbit-Project-Epoch": str(record["project_epoch"]),
+                "X-Rabbit-Generation": str(record["generation"]),
+                "X-Rabbit-Lease-Expires-At": record["lease_expires_at"],
+            })
+            task_kwargs = {
+                "expected_digest": expected_digest,
+                "admitted_due_at": admitted_due_at,
+            }
+            if linux_store is not None:
+                task_kwargs["linux_store"] = linux_store
+            future = self.executor.submit(
+                run_runtime_event_task, *args, **task_kwargs,
+            )
         except Exception:
             LOG.exception(
                 "提交 runtime_terminal 恢复任务失败 项目=%s 步骤=%s",
@@ -996,6 +1424,7 @@ class DispatcherLoop:
             "runtime_event",
             None,
             None,
+            execution_identity=identity,
             step_id=step.id,
             intent_id=step.id,
         )
@@ -1040,9 +1469,7 @@ class DispatcherLoop:
                 if step.id in running_step_ids:
                     continue
                 step_record = store.for_step(project, step)
-                if step_record is None or step_record.get("status") not in {
-                    "summary_pending", "commit_pending",
-                }:
+                if step_record is None or step_record.get("status") != "summary_pending":
                     continue
                 step_record = self._normalize_execute_recovery_epoch(
                     project, step, step_record,
@@ -1051,8 +1478,9 @@ class DispatcherLoop:
                     recovery_steps.append(step)
             if recovery_steps:
                 recovery_steps.sort(key=lambda s: (-s.priority, s.created_at))
+                selected = recovery_steps[0]
                 export_yaml = self.client.export_project(summary.id)
-                return self._dispatch_execute(project, export_yaml, recovery_steps[0])
+                return self._dispatch_execute(project, export_yaml, selected)
 
         pending_decision = decision_record and decision_record.get("status") in {
             "claim_pending", "snapshot_pending", "running",
@@ -1564,11 +1992,47 @@ class DispatcherLoop:
 
     # ── Execute dispatch ───────────────────────────────────────────────
 
+    def _dispatch_execute_commit_replay(
+        self, project_id: str, step_id: str, record: dict,
+    ) -> bool:
+        try:
+            identity = ExecuteIdentity(
+                execution_id=record["execution_id"],
+                project_epoch=record["project_epoch"],
+                generation=record["generation"],
+                lease_expires_at=record["lease_expires_at"],
+            )
+            future = self.executor.submit(
+                run_execute_commit_replay,
+                self.client,
+                project_id,
+                step_id,
+                self.step_recovery,
+                identity,
+            )
+        except (KeyError, TypeError, ValueError):
+            record.update(status="needs_attention", reason="recovery_authority_incomplete")
+            self.step_recovery.save(record)
+            return False
+        self.futures[future] = RunningTask(
+            project_id,
+            "execute_commit_replay",
+            None,
+            None,
+            execution_identity=identity,
+            step_id=step_id,
+            intent_id=step_id,
+        )
+        self._clear_project_log_state(project_id)
+        return True
+
     def _dispatch_execute(self, project: ProjectDetail, export_yaml: str, step: Step) -> bool:
         store = getattr(self, "step_recovery", None)
         record = store.for_step(project, step) if store else None
         if store:
             record = self._normalize_execute_recovery_epoch(project, step, record)
+            if record and record.get("reason") == "checkpoint_changed_during_normalization":
+                return False
             if not self._step_ready(
                 project.project.id, step.id, project=project, step=step,
             ):
@@ -1685,6 +2149,8 @@ class DispatcherLoop:
         )
         if not claim.ok:
             uncertain = claim.status_code == 0 or claim.uncertain or claim.status_code >= 500
+            detail = claim.data.get("detail", claim.data) if isinstance(claim.data, dict) else None
+            code = detail.get("code") if isinstance(detail, dict) else None
             if uncertain:
                 delay = (
                     0
@@ -1696,6 +2162,14 @@ class DispatcherLoop:
                     reason="claim_outcome_uncertain",
                     last_claim_status=claim.status_code,
                     retry_after=time.time() + delay,
+                )
+            elif claim.status_code == 409 and code == "ACTIVE_DECISION":
+                record.update(
+                    status="claim_pending",
+                    reason="active_decision",
+                    last_claim_status=claim.status_code,
+                    retry_after=time.time()
+                    + min(60, 2 ** min(record.get("claim_attempts", 1), 5)),
                 )
             else:
                 record.update(
@@ -1805,15 +2279,14 @@ class DispatcherLoop:
     def _step_generation_for_recovery(
         self, project_id: str, step: Step,
     ) -> int | None:
-        generation_views = getattr(self, "_scheduling_step_generations", None)
+        generation_views = getattr(
+            self, "_scheduling_ordinary_step_generations", None,
+        )
         if isinstance(generation_views, dict):
             generation = generation_views.get(project_id, {}).get(step.id)
             if type(generation) is int:
                 return generation
-        # Unit-level callers may provide the authority as a non-serialized
-        # model-copy field; production uses the bounded scheduling header.
-        generation = getattr(step, "generation", None)
-        return generation if type(generation) is int else None
+        return None
 
     def _normalize_execute_recovery_epoch(
         self,
@@ -1823,6 +2296,10 @@ class DispatcherLoop:
     ) -> dict | None:
         if record is None:
             return None
+        # Isolation sentinels are non-rolling admission fences. They deliberately
+        # carry no claim epoch and must remain byte-exact until explicit repair.
+        if record.get("reason") == "checkpoint_identity_isolated":
+            return record
         store = self.step_recovery
         current_epoch = project.project.project_epoch
         pre_claim = record.get("execution_id") is None
@@ -1834,12 +2311,36 @@ class DispatcherLoop:
         if observed_epoch is None and pre_claim and record.get("status") == "claim_pending":
             # Pre-upgrade claims never launched a process without a server identity.
             # Bind them to the epoch in which they are first retried after upgrade.
-            record["claim_project_epoch"] = current_epoch
-            store.save(record)
-            return record
+            expected_digest = self._checkpoint_digest_for_record(store, record)
+            if expected_digest is None:
+                return {
+                    **record,
+                    "status": "needs_attention",
+                    "reason": "checkpoint_changed_during_normalization",
+                    "retry_after": 0,
+                }
+            updated = {**record, "claim_project_epoch": current_epoch}
+            if self._save_checkpoint_if_current(
+                store, updated, expected_digest,
+            ) is None:
+                return {
+                    **record,
+                    "status": "needs_attention",
+                    "reason": "checkpoint_changed_during_normalization",
+                    "retry_after": 0,
+                }
+            return updated
         if type(observed_epoch) is int and observed_epoch == current_epoch:
             return record
 
+        expected_digest = self._checkpoint_digest_for_record(store, record)
+        if expected_digest is None:
+            return {
+                **record,
+                "status": "needs_attention",
+                "reason": "checkpoint_changed_during_normalization",
+                "retry_after": 0,
+            }
         step_generation = self._step_generation_for_recovery(
             project.project.id, step,
         )
@@ -1883,28 +2384,58 @@ class DispatcherLoop:
             # Explicit retry-safe approval advanced the Step generation.  Keep
             # any frozen payload only in the archived checkpoint as evidence;
             # it must never be replayed under this fresh authority.
-            store.archive(project.project.id, step.id)
-            LOG.info(
-                "安全恢复后重新领取步骤 项目=%s 步骤=%s 旧epoch=%s 新epoch=%s",
-                project.project.id, step.id, observed_epoch, current_epoch,
+            archive_result = store.archive_if_digest(
+                project.project.id, step.id, expected_digest,
             )
-            return None
+            if archive_result == "archived":
+                LOG.info(
+                    "安全恢复后重新领取步骤 项目=%s 步骤=%s 旧epoch=%s 新epoch=%s",
+                    project.project.id, step.id, observed_epoch, current_epoch,
+                )
+                return None
+            if archive_result == "absent":
+                return None
+            return {
+                **record,
+                "status": "needs_attention",
+                "reason": "checkpoint_changed_during_normalization",
+                "retry_after": 0,
+            }
 
-        record.update(status="needs_attention", reason="stale_project_epoch", retry_after=0)
-        store.save(record)
+        updated = {
+            **record,
+            "status": "needs_attention",
+            "reason": "stale_project_epoch",
+            "retry_after": 0,
+        }
+        if self._save_checkpoint_if_current(
+            store, updated, expected_digest,
+        ) is None:
+            return {
+                **record,
+                "status": "needs_attention",
+                "reason": "checkpoint_changed_during_normalization",
+                "retry_after": 0,
+            }
         LOG.error(
             "步骤恢复epoch过期，禁止继续旧进程 项目=%s 步骤=%s 记录epoch=%s 当前epoch=%s",
             project.project.id, step.id, observed_epoch, current_epoch,
         )
-        return record
+        return updated
 
     def _step_ready(self, project_id: str, step_id: str, *, project=None, step=None) -> bool:
         store = getattr(self, "step_recovery", None)
         if store is None:
             return True
         record = store.for_step(project, step) if project is not None else store.load(project_id, step_id)
+        if record and record.get("status") == "commit_pending":
+            # Commit replay is scheduler-wide phase-owned work and must never be
+            # normalized or admitted by ordinary active-project fallback.
+            return False
         if project is not None and step is not None:
             record = self._normalize_execute_recovery_epoch(project, step, record)
+        if record and record.get("reason") == "checkpoint_changed_during_normalization":
+            return False
         if record and record.get("status") in {
             "runtime_event_pending", "cleanup_event_pending",
         }:
@@ -1925,7 +2456,7 @@ class DispatcherLoop:
             task.step_id
             for task in self.futures.values()
             if task.project_id == project_id
-            and task.task_type in {"execute", "runtime_event"}
+            and task.task_type in {"execute", "execute_commit_replay", "runtime_event"}
             and task.step_id is not None
         }
 
@@ -2215,15 +2746,27 @@ class DispatcherLoop:
                 continue
             LOG.info("服务器设置验证通过 %s=%s秒 interval=%s秒", name, value, interval)
 
-    def _run_startup_healthchecks(self, *, show_commands: bool) -> None:
+    def _run_startup_healthchecks(
+        self,
+        *,
+        show_commands: bool,
+        allow_receipt_only: bool = False,
+    ) -> None:
         results = run_startup_healthchecks(self.config, show_commands=show_commands)
         if any(result.ok for result in results):
             return
         now = time.time()
+        failed_workers = {result.worker_name for result in results if not result.ok}
+        self.local_startup_unready_workers = set(
+            getattr(self, "local_startup_unready_workers", set()),
+        ) | failed_workers
         for result in results:
             if not result.ok:
                 self.worker_unhealthy_until[result.worker_name] = now + UNHEALTHY_RETRY_AFTER_SECONDS
         message = format_failure_summary(results)
+        if allow_receipt_only:
+            LOG.warning("%s; continuing receipt-only recovery", message)
+            return
         if getattr(self, "_internal_api_started", False):
             LOG.warning("%s; dispatcher remains online for config repair", message)
             return

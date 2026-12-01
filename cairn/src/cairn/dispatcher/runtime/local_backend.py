@@ -15,7 +15,9 @@ from cairn.dispatcher.runtime.fs import (
     restrict_private_directory,
     restrict_private_file_descriptor,
 )
+from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorStore
 from cairn.dispatcher.runtime.local_process import LocalProcess
+from cairn.dispatcher.runtime.runtime_terminal import CleanupAttempt
 
 LOG = logging.getLogger(__name__)
 
@@ -50,7 +52,7 @@ class LocalBackend:
             "optional_commands": {name: shutil.which(name) is not None for name in ("convert", "magick")},
         }
 
-    def __init__(self, config: LocalConfig):
+    def __init__(self, config: LocalConfig, *, supervisor_root: Path | None = None):
         self._config = config
         root = config.workspace_root
         self._root = Path(root).expanduser() if root else Path.cwd()
@@ -62,6 +64,10 @@ class LocalBackend:
         )
         self._private_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         restrict_private_directory(self._private_root)
+        self._linux_supervisor_store = (
+            LinuxSupervisorStore(supervisor_root or self._private_root / "linux-supervision")
+            if sys.platform.startswith("linux") else None
+        )
 
     @property
     def workspace_root(self) -> Path:
@@ -70,6 +76,10 @@ class LocalBackend:
     @property
     def private_root(self) -> Path:
         return self._private_root
+
+    @property
+    def linux_supervisor_store(self) -> LinuxSupervisorStore | None:
+        return self._linux_supervisor_store
 
     def close(self) -> None:
         return None
@@ -98,13 +108,19 @@ class LocalBackend:
         command: list[str],
         timeout_seconds: int | None = None,
         kill_after_seconds: int = 5,
+        cleanup_attempt: CleanupAttempt | None = None,
     ) -> LocalProcess:
+        supervised = cleanup_attempt is not None
         return LocalProcess(
             command,
             cwd=container_name,
             env=self.worker_environment(env),
             timeout_seconds=timeout_seconds,
             term_grace_seconds=kill_after_seconds,
+            cleanup_attempt=cleanup_attempt if supervised else None,
+            linux_supervisor_store=(
+                self._linux_supervisor_store if supervised else None
+            ),
         )
 
     def write_text_file(self, container_name: str, path: str, content: str) -> None:

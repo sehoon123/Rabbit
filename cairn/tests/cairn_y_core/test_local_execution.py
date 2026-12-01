@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -15,9 +16,18 @@ import yaml
 from pydantic import ValidationError
 
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
+from cairn.dispatcher.protocol.client import ApiResult
+from cairn.dispatcher.runtime.cleanup_delivery import CleanupDeliveryStore
+from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.local_backend import LocalBackend
+from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorHandle
 from cairn.dispatcher.runtime.local_process import LocalProcess
-from cairn.dispatcher.runtime.step_recovery import worker_identity
+from cairn.dispatcher.runtime.runtime_terminal import (
+    LegacyCleanupAttempt,
+    cleanup_owner_digest,
+    cleanup_payload,
+)
+from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.runtime import startup_healthcheck
 from cairn.dispatcher.scheduler import loop as loop_module
 from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError
@@ -1523,6 +1533,61 @@ def test_pi_attempt_acl_failure_rolls_back_exclusive_child(
     assert list(attempts_root.iterdir()) == []
 
 
+def test_run_worker_process_rejects_invalid_cleanup_value_before_process_construction(
+    tmp_path: Path,
+) -> None:
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path)))
+    workdir = backend.ensure_running("p1")
+    constructed = False
+
+    def forbidden_build(*_args, **_kwargs):
+        nonlocal constructed
+        constructed = True
+        raise AssertionError("process construction must not occur")
+
+    backend.build_exec_process = forbidden_build  # type: ignore[method-assign]
+    with pytest.raises(
+        TypeError,
+        match="cleanup_attempt must be None, LegacyCleanupAttempt, or CleanupAttempt",
+    ):
+        common.run_worker_process(
+            backend, workdir, _bare_worker("mock"), [sys.executable, "-c", "pass"],
+            phase="execute", timeout_seconds=5, cleanup_attempt=object(),
+        )
+    assert constructed is False
+
+
+def test_run_worker_process_legacy_accounting_omits_supervision_token(
+    tmp_path: Path,
+) -> None:
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path)))
+    workdir = backend.ensure_running("p1")
+    received: dict[str, object] = {}
+
+    class Process:
+        @staticmethod
+        def start(_admission):
+            return None
+
+        @staticmethod
+        def communicate(timeout):
+            assert timeout == common.communicate_timeout(5)
+            return common.ProcessResult(0, "", "")
+
+    def build(*_args, **kwargs):
+        received.update(kwargs)
+        return Process()
+
+    backend.build_exec_process = build  # type: ignore[method-assign]
+    result = common.run_worker_process(
+        backend, workdir, _bare_worker("mock"), [sys.executable, "-c", "pass"],
+        phase="execute", timeout_seconds=5,
+        cleanup_attempt=LegacyCleanupAttempt({}, 1),
+    )
+    assert result.returncode == 0
+    assert "cleanup_attempt" not in received
+
+
 def test_transient_credentials_survive_unconfirmed_post_start_failure(tmp_path: Path) -> None:
     credential_path = tmp_path / "models.json"
     credential_path.write_text("secret", encoding="utf-8")
@@ -1617,6 +1682,25 @@ def _install_fake_cli(tmp_path: Path, monkeypatch, name: str, body: str) -> None
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
 
+def _run_cleanup_scheduler_sweep(
+    tmp_path: Path,
+    config: DispatchConfig,
+    client,
+    backend: LocalBackend,
+    recovery_store: StepRecoveryStore,
+) -> bool:
+    scheduler = loop_module.DispatcherLoop.__new__(loop_module.DispatcherLoop)
+    scheduler.config = config
+    scheduler.client = client
+    scheduler.container_manager = backend
+    scheduler.step_recovery = recovery_store
+    scheduler.decision_recovery = DecisionRecoveryStore(tmp_path / "decision-recovery")
+    scheduler.cleanup_delivery = CleanupDeliveryStore(tmp_path / "cleanup-delivery")
+    scheduler.futures = {}
+    return scheduler._reconcile_linux_cleanup()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="shell-based CLI fixture requires POSIX")
 def test_explore_runs_real_local_cli_end_to_end(tmp_path: Path, monkeypatch) -> None:
     # A fake `claude` on PATH stands in for the real CLI: the whole local path is exercised
     # for real — driver argv -> LocalBackend -> LocalProcess subprocess -> stdout parsing.
@@ -1630,9 +1714,45 @@ def test_explore_runs_real_local_cli_end_to_end(tmp_path: Path, monkeypatch) -> 
 
     config = _local_config_for_worker("test-worker", "claudecode")
     backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path / "work")))
+    recovery_store = StepRecoveryStore(tmp_path / "recovery")
     step = make_step()
     project = make_project(steps=[make_step()])
     client = FakeClient(project)
+    identity = make_execute_identity()
+    runtime_events = []
+
+    def record_runtime_event(
+        project_id, used_identity, runtime_seq, event_type, payload,
+        idempotency_key, *, single_attempt=False,
+    ):
+        runtime_events.append({
+            "project_id": project_id,
+            "identity": used_identity,
+            "runtime_seq": runtime_seq,
+            "type": event_type,
+            "payload": copy.deepcopy(payload),
+            "key": idempotency_key,
+            "single_attempt": single_attempt,
+        })
+        return ApiResult(200)
+
+    client.record_runtime_event = record_runtime_event  # type: ignore[method-assign]
+    released_attempts = []
+    if sys.platform.startswith("linux"):
+        original_release_start = LinuxSupervisorHandle.release_start
+
+        def release_start(handle):
+            journal = recovery_store.load(project.project.id, step.id)
+            attempts = journal["cleanup_observation"]["attempts"]
+            assert len(attempts) == 1
+            pending = attempts[0]
+            assert pending["state"] == "pending"
+            assert pending["attempt_id"] == handle.spec.attempt_id
+            assert pending["owner_digest"] == handle.spec.owner_digest
+            released_attempts.append((pending["attempt_id"], pending["owner_digest"]))
+            return original_release_start(handle)
+
+        monkeypatch.setattr(LinuxSupervisorHandle, "release_start", release_start)
 
     outcome = execute.run_execute_task(
         config,
@@ -1642,10 +1762,11 @@ def test_explore_runs_real_local_cli_end_to_end(tmp_path: Path, monkeypatch) -> 
         "facts:\n- id: f001\n",
         step,
         config.workers[0],
-        make_execute_identity(),
+        identity,
         "release-key",
         "commit-key",
         TaskCancellation(),
+        recovery_store=recovery_store,
     )
 
     assert outcome == "success"
@@ -1654,7 +1775,146 @@ def test_explore_runs_real_local_cli_end_to_end(tmp_path: Path, monkeypatch) -> 
     snapshot_root = tmp_path / "prompts"
     assert not snapshot_root.exists()
     assert backend.private_root == tmp_path / "work" / ".cairn-private"
-    assert list(backend.private_root.iterdir()) == []
+    private_entries = list(backend.private_root.iterdir())
+    if sys.platform.startswith("linux"):
+        supervision = backend.private_root / "linux-supervision"
+        assert private_entries == [supervision]
+        assert not supervision.is_symlink() and supervision.is_dir()
+        retained = set(supervision.iterdir())
+        # A journaled supervised run must retain both exact helper evidence and
+        # its durable marker; an empty directory is not acceptable proof.
+        record, = supervision.glob("*.json")
+        marker = record.with_suffix(".json.durable")
+        assert retained == {record, marker}
+        owner = cleanup_owner_digest(
+            "execute", project.project.id, project.project.created_at,
+            step.id, step.created_at, identity.execution_id,
+            identity.project_epoch, identity.generation, "execute",
+        )
+        store = backend.linux_supervisor_store
+        journal = recovery_store.load(project.project.id, step.id)
+        attempts = journal["cleanup_observation"]["attempts"]
+        assert len(released_attempts) == 1
+        assert [attempt["attempt_id"] for attempt in attempts] == [record.stem]
+        assert released_attempts == [(record.stem, attempts[0]["owner_digest"])]
+        assert attempts[0]["owner_digest"] == str(owner)
+        evidence = store.load_complete(
+            record.stem,
+            attempts[0]["owner_digest"],
+            evidence_sha256=attempts[0]["evidence_sha256"],
+        ) if store is not None else None
+        assert evidence is not None
+        assert attempts[0]["state"] == "complete"
+        assert attempts[0]["supervisor_id"] == "linux-subreaper-v1"
+        assert journal["status"] == "done" and journal["cleanup_confirmed"] is False
+        assert runtime_events == [{
+            "project_id": project.project.id, "identity": identity,
+            "runtime_seq": 1, "type": "runtime_terminal",
+            "payload": journal["runtime_event"]["payload"],
+            "key": journal["runtime_terminal_key"], "single_attempt": False,
+        }]
+
+        # The first scan imports/freezes helper proof but cannot publish from
+        # the same inventory snapshot.
+        assert _run_cleanup_scheduler_sweep(
+            tmp_path, config, client, backend, recovery_store,
+        ) is True
+        frozen = recovery_store.load(project.project.id, step.id)
+        assert frozen["status"] == "cleanup_event_pending"
+        assert frozen["cleanup_confirmed"] is False
+        assert runtime_events == [runtime_events[0]]
+
+        # A later complete scan publishes the exact frozen sequence-2 request.
+        assert _run_cleanup_scheduler_sweep(
+            tmp_path, config, client, backend, recovery_store,
+        ) is True
+        reconciled = recovery_store.load(project.project.id, step.id)
+        assert reconciled["status"] == "done" and reconciled["cleanup_confirmed"] is True
+        frozen_cleanup = {
+            "project_id": project.project.id, "identity": identity,
+            "runtime_seq": 2, "type": "cleanup_confirmed",
+            "payload": frozen["cleanup_event"]["payload"],
+            "key": frozen["cleanup_event_key"], "single_attempt": True,
+        }
+        assert reconciled["cleanup_event"] == frozen["cleanup_event"]
+        assert runtime_events == [runtime_events[0], frozen_cleanup]
+        assert _run_cleanup_scheduler_sweep(
+            tmp_path, config, client, backend, recovery_store,
+        ) is True
+        assert runtime_events == [runtime_events[0], frozen_cleanup]
+    else:
+        assert private_entries == []
+        journal = recovery_store.load(project.project.id, step.id)
+        assert journal["status"] == "done" and journal["cleanup_confirmed"] is False
+        assert runtime_events == [{
+            "project_id": project.project.id, "identity": identity,
+            "runtime_seq": 1, "type": "runtime_terminal",
+            "payload": journal["runtime_event"]["payload"],
+            "key": journal["runtime_terminal_key"], "single_attempt": False,
+        }]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="native Linux recovery")
+def test_legacy_v1_cleanup_recovery_quarantines_without_native_launch(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    marker = tmp_path / "launched"
+    _install_fake_cli(tmp_path, monkeypatch, "claude", f"touch {shlex.quote(str(marker))}")
+    monkeypatch.setattr(common, "GRAPH_SNAPSHOT_ROOT", str(tmp_path / "prompts"))
+    config = _local_config_for_worker("test-worker", "claudecode")
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path / "work")))
+    recovery_store = StepRecoveryStore(tmp_path / "recovery")
+    step = make_step()
+    project = make_project(steps=[step])
+    identity = make_execute_identity()
+    legacy = {
+        "process_count": 1,
+        "confirmed_count": 1,
+        "confirmed_empty": True,
+        "pipes_drained": True,
+        "supervisor_id": "linux-subreaper-v1",
+    }
+    recovery_store.save({
+        "project_id": project.project.id,
+        "step_id": step.id,
+        "status": "running",
+        "instance": [project.project.created_at, step.created_at],
+        "execution_id": identity.execution_id,
+        "project_epoch": identity.project_epoch,
+        "generation": identity.generation,
+        "lease_expires_at": identity.lease_expires_at,
+        "worker": config.workers[0].name,
+        "worker_identity": worker_identity(config.workers[0]),
+        "release_key": "release-key",
+        "commit_key": "commit-key",
+        "runtime_seq": 0,
+        "runtime_terminal_recorded": False,
+        "runtime_terminal_key": "terminal-key",
+        "cleanup_confirmed": False,
+        "cleanup_event_key": "cleanup-key",
+        "cleanup_observation": legacy,
+        "cleanup_payload": cleanup_payload(legacy),
+        "session": None,
+        "graph_yaml": "facts: []",
+        "summary_attempts": 0,
+        "commit_attempts": 0,
+        "created_at": time.time(),
+    })
+    client = FakeClient(project)
+
+    for _ in range(2):
+        assert execute.run_execute_task(
+            config, client, backend, project, "facts: []", step, config.workers[0],
+            identity, "release-key", "commit-key", TaskCancellation(),
+            recovery_store=recovery_store,
+        ) == "needs_attention"
+    saved = recovery_store.load(project.project.id, step.id)
+    assert saved["reason"] == "legacy_cleanup_observation_unresolved"
+    assert saved["cleanup_observation"] == legacy
+    assert saved["cleanup_delivery_blocked"] is True
+    assert not marker.exists()
+    supervision = backend.private_root / "linux-supervision"
+    assert not supervision.exists() or not list(supervision.iterdir())
 
 
 def test_explore_local_cli_rejection_releases_intent(tmp_path: Path, monkeypatch) -> None:
@@ -1668,6 +1928,7 @@ def test_explore_local_cli_rejection_releases_intent(tmp_path: Path, monkeypatch
 
     config = _local_config_for_worker("test-worker", "claudecode")
     backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path / "work")))
+    recovery_store = StepRecoveryStore(tmp_path / "recovery")
     step = make_step()
     project = make_project(steps=[make_step()])
     client = FakeClient(project)
@@ -1684,8 +1945,11 @@ def test_explore_local_cli_rejection_releases_intent(tmp_path: Path, monkeypatch
         "release-key",
         "commit-key",
         TaskCancellation(),
+        recovery_store=recovery_store,
     )
 
+    checkpoint = recovery_store.load(project.project.id, step.id)
+    assert checkpoint is not None and checkpoint["execution_id"] is not None
     assert outcome == "rejected"
     assert client.concluded == []
     assert client.released == [("proj_001", "s001", "test-worker")]

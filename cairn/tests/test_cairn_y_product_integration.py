@@ -188,8 +188,39 @@ def test_report_agent_only_enriches_existing_findings_and_projection_is_stable(t
             conn.execute("SELECT data_json FROM findings WHERE id = ?", (native["id"],)).fetchone()[0]
         )
     assert finding_count == 1
-    assert dict(row) == {"title": "polished title", "severity": "low"}
+    # 보고서 보강은 원본 Finding의 제품 프로젝션을 덮어쓰지 않는다.
+    assert dict(row) == {"title": "native title", "severity": "low"}
     assert data["report_enrichment"]["title"] == "polished title"
+
+
+def test_report_agent_prompts_for_korean_narrative_without_translating_raw_material(monkeypatch):
+    material = {
+        "project": {"id": "p1", "name": "Rabbit"},
+        "facts": [{"id": "f1", "description": "原始证据保持不变"}],
+        "steps": [],
+        "findings": [
+            {
+                "id": "finding-1",
+                "title": "原始标题",
+                "description": "原始描述",
+                "severity": "high",
+                "data": {},
+            }
+        ],
+        "evidence_artifacts": [],
+    }
+    captured = {}
+
+    def capture(**kwargs):
+        captured.update(kwargs)
+        return '{"enrichments":[]}'
+
+    monkeypatch.setattr(report_agent_service, "_request_model_json", capture)
+
+    assert report_agent_service._analyze_with_model(material, object()) == []
+    assert "한국어" in captured["system"]
+    assert "原始证据保持不变" in captured["user"]
+    assert "原始标题" in captured["user"]
 
 
 def test_legacy_project_rejects_and_skips_report_enrichment(temp_db, monkeypatch):

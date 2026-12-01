@@ -8,9 +8,20 @@ import pytest
 
 from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.runtime_terminal import cleanup_payload
 from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from conftest import make_config, make_project
+
+
+def _owned_windows_job_observation():
+    return {
+        "supervisor_id": "windows-job-object-v1",
+        "process_count": 1,
+        "confirmed_count": 1,
+        "confirmed_empty": True,
+        "pipes_drained": True,
+    }
 
 
 def _record(store, project):
@@ -62,19 +73,46 @@ def test_decision_recovery_persists_strict_states_and_stable_keys(tmp_path) -> N
     assert not list(store.root.glob(".decision-*"))
 
 
+def test_decision_instance_rollover_cas_miss_preserves_isolation_sentinel(
+    tmp_path, monkeypatch,
+) -> None:
+    from cairn.dispatcher.runtime.cleanup_recovery import _canonical_admission_fence
+
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    old = make_project()
+    record, _identity, _content = _record(store, old)
+    store.save(record)
+    replacement = _canonical_admission_fence(record, "decide")
+    new = old.model_copy(deep=True)
+    new.project.created_at = "2027-01-01T00:00:00Z"
+    real_load = store.load_with_digest
+    calls = 0
+
+    def publish_sentinel_after_validated_read(project_id):
+        nonlocal calls
+        calls += 1
+        loaded = real_load(project_id)
+        if calls == 1:
+            store.save(replacement)
+        return loaded
+
+    monkeypatch.setattr(store, "load_with_digest", publish_sentinel_after_validated_read)
+    projected = store.for_project(new)
+
+    assert projected == replacement
+    assert store.load(old.project.id) == replacement
+    assert not list(store.root.glob("archived-*.json"))
+
+
 def test_decision_cleanup_pending_event_is_durable_and_strict(tmp_path) -> None:
     store = DecisionRecoveryStore(tmp_path / "decisions")
     project = make_project()
     record, identity, content = _record(store, project)
-    cleanup = {
-        "supervisor_id": "windows-job-object-v1",
-        "processes_remaining": 0,
-        "reaped": True,
-        "pipes_drained": True,
-        "note": "owned Job is empty",
-    }
+    observation = _owned_windows_job_observation()
+    cleanup = cleanup_payload(observation)
     record.update(
         status="cleanup_event_pending",
+        cleanup_observation=observation,
         execution_id=identity.execution_id,
         project_epoch=identity.project_epoch,
         generation=identity.generation,
@@ -105,6 +143,32 @@ def test_decision_cleanup_pending_event_is_durable_and_strict(tmp_path) -> None:
     assert loaded["cleanup_event"]["payload"] == cleanup
 
 
+@pytest.mark.parametrize("race", ["current", "stale", "unreadable"])
+def test_decision_recovery_save_if_digest_is_atomic_and_preserves_races(tmp_path, race) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record, _identity, _content = _record(store, project)
+    store.save(record)
+    path = store._path(project.project.id)
+    expected = hashlib.sha256(path.read_bytes()).hexdigest()
+    updated = dict(record, retry_after=9)
+
+    if race == "stale":
+        replacement = dict(record, retry_after=7)
+        store.save(replacement)
+        before = path.read_bytes()
+        assert store.save_if_digest(updated, expected) is False
+        assert path.read_bytes() == before
+    elif race == "unreadable":
+        path.write_text("{broken", encoding="utf-8")
+        before = path.read_bytes()
+        assert store.save_if_digest(updated, expected) is False
+        assert path.read_bytes() == before
+    else:
+        assert store.save_if_digest(updated, expected) is True
+        assert store.load(project.project.id)["retry_after"] == 9
+
+
 def test_decision_recovery_corruption_fails_closed_and_preserves_evidence(tmp_path) -> None:
     store = DecisionRecoveryStore(tmp_path / "decisions")
     project = make_project()
@@ -118,6 +182,24 @@ def test_decision_recovery_corruption_fails_closed_and_preserves_evidence(tmp_pa
         "status": "needs_attention",
         "reason": "checkpoint_unreadable",
     }
+    assert path.read_bytes() == before
+
+
+def test_decision_recovery_rejects_duplicate_json_members_without_rewriting(tmp_path) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record, _identity, _content = _record(store, project)
+    store.save(record)
+    path = store._path(project.project.id)
+    ambiguous = path.read_text(encoding="utf-8").replace(
+        '"project_id"', '"project_id":"other","project_id"', 1,
+    )
+    path.write_text(ambiguous, encoding="utf-8")
+    before = path.read_bytes()
+
+    loaded = store.load(project.project.id)
+
+    assert loaded["reason"] == "checkpoint_unreadable"
     assert path.read_bytes() == before
 
 
@@ -543,15 +625,11 @@ def test_cleanup_pending_preserves_unresolved_plan_without_replaying_it(tmp_path
         pinned=True,
         plan_delta=True,
     )
-    cleanup = {
-        "supervisor_id": "windows-job-object-v1",
-        "processes_remaining": 0,
-        "reaped": True,
-        "pipes_drained": True,
-        "note": "owned Job is empty",
-    }
+    observation = _owned_windows_job_observation()
+    cleanup = cleanup_payload(observation)
     record.update(
         status="cleanup_event_pending",
+        cleanup_observation=observation,
         cleanup_payload=cleanup,
         cleanup_confirmed=False,
         cleanup_event={

@@ -177,9 +177,9 @@ Apply 的失败 detail 使用有界 code 区分 stale fence/identity、invalid P
 
 旧 `/decide/*` 和 `/reason/*` 是兼容 display lease，不是自动化 PlanDelta 路径；它们仍可用，但不能与 active automated Decision 重叠。Dispatcher 已切换到 stored snapshot/atomic apply，并以 journal receipt recovery 为最高优先级。
 
-Decision success/release/expiry 都不会写 `cleanup_confirmed`。在可信 supervisor/operator 提供 cleanup evidence 前，terminal Decision 的 Project stop/resume rollout 仍被阻塞；协议没有自动确认或绕过路径。
+Decision success/release/expiry 都不会写 `cleanup_confirmed`。只有可信 supervisor lifecycle event 可将该位设为 1；operator host-reboot recovery 永远保持该位为 0，并以独立的 exact `cleanup.recovery_attested` event 解除 cleanup lifecycle blocker。Lifecycle 响应用 `cleanup_resolution=trusted_supervisor|host_reboot_attestation|unresolved` 明示两种 basis；协议没有隐式确认或绕过路径。
 
-`POST /projects/{project_id}/steps/{step_id}/reconcile` 是 macOS 上已验证的 bounded Server contract，只接受 `service:dispatcher` internal host、`Idempotency-Key`、historical execution ID/epoch/generation、current stopped Project expected epoch，以及 strict exact body `{"disposition":"retry_safe","note":"..."}`（note 1..4096 字符）。Receipt miss 必须在一个 `BEGIN IMMEDIATE` 中证明 strict stopped Project、exact cancelled/expired Execute owner tuple、`cleanup_confirmed=1`、open/unclaimed/no-outcome quarantined Step、current generation 为 historical+1，且 historical execution 未产生 Fact。成功只清除 `reconciliation_required`、再增加一次 Step generation、只增加 E、写一条 bounded `step.reconciled` 与 receipt；K/P、Fact/Finding、finish/claim/resume/cleanup 均不改变。Same-key replay 在 later resume/claim 和更高 Project epoch 后仍先 exact-validate original event/body/meta 并返回原响应；new key、stale/mismatch、missing cleanup、uncertain/succeeded/existing Fact 都用无 successor disclosure 的 conflict 拒绝。已有 receipt/event 无法精确验证时返回独立的 `reconciliation_receipt_unverifiable` code，client 必须保留原 key，不得当作 fresh command 的 definitive rejection。Session-authenticated `POST /projects/{project_id}/steps/{step_id}/retry-approval` 还要求 operator 审阅的 `X-Rabbit-Execution-Id` 与 `X-Rabbit-Generation`；strict receipt lookup、reviewed tuple binding 和 receipt-miss fresh eligibility 全部在同一个 `BEGIN IMMEDIATE` 中完成，不能由 Step ID 代选另一个 execution，也不能让 concurrent commit 或 malformed TEXT/BLOB receipt identity 绕过 replay validation。DB-derived historical epoch 必须在 I-JSON safe integer 范围内；超界 binding 走 receipt-aware unverifiable 路径，不能在 strict receipt lookup 前以普通 `422` 结束。UI 的 fresh approval 和 Resume 仍只在 exact stopped authority 下开放；已保留的 historical receipt command 则可在同 Project 的 current validated active/stopped/completed view 下原样重放，避免 completion 使 committed receipt 永久不可达。这里的 current validated view 要求 Project detail 与 lifecycle 都成功来自 latest request generation；旧 detail 只可继续显示，pending/failed refresh 不能授予 mutation authority。Strict client method 只供显式 trusted orchestration 使用，scheduler 与 cleanup 路径不调用它；automatic resume/reclaim、late-success authority、cleanup producer、Windows native contract 均不在此范围。
+`POST /projects/{project_id}/steps/{step_id}/reconcile` 是 macOS 上已验证的 bounded Server contract，只接受 `service:dispatcher` internal host、`Idempotency-Key`、historical execution ID/epoch/generation、current stopped Project expected epoch，以及 strict exact body `{"disposition":"retry_safe","note":"..."}`（note 1..4096 字符）。Receipt miss 必须在一个 `BEGIN IMMEDIATE` 中证明 strict stopped Project、exact cancelled/expired Execute owner tuple、可信 `cleanup_confirmed=1` 或该 execution 的 exact `cleanup.recovery_attested`、open/unclaimed/no-outcome quarantined Step、current generation 为 historical+1，且 historical execution 未产生 Fact。成功只清除 `reconciliation_required`、再增加一次 Step generation、只增加 E、写一条 bounded `step.reconciled` 与 receipt；K/P、Fact/Finding、finish/claim/resume/cleanup 均不改变。Same-key replay 在 later resume/claim 和更高 Project epoch 后仍先 exact-validate original event/body/meta 并返回原响应；new key、stale/mismatch、missing cleanup、uncertain/succeeded/existing Fact 都用无 successor disclosure 的 conflict 拒绝。已有 receipt/event 无法精确验证时返回独立的 `reconciliation_receipt_unverifiable` code，client 必须保留原 key，不得当作 fresh command 的 definitive rejection。Session-authenticated `POST /projects/{project_id}/steps/{step_id}/retry-approval` 还要求 operator 审阅的 `X-Rabbit-Execution-Id` 与 `X-Rabbit-Generation`；strict receipt lookup、reviewed tuple binding 和 receipt-miss fresh eligibility 全部在同一个 `BEGIN IMMEDIATE` 中完成，不能由 Step ID 代选另一个 execution，也不能让 concurrent commit 或 malformed TEXT/BLOB receipt identity 绕过 replay validation。DB-derived historical epoch 必须在 I-JSON safe integer 范围内；超界 binding 走 receipt-aware unverifiable 路径，不能在 strict receipt lookup 前以普通 `422` 结束。UI 的 fresh approval 和 Resume 仍只在 exact stopped authority 下开放；已保留的 historical receipt command 则可在同 Project 的 current validated active/stopped/completed view 下原样重放，避免 completion 使 committed receipt 永久不可达。这里的 current validated view 要求 Project detail 与 lifecycle 都成功来自 latest request generation；旧 detail 只可继续显示，pending/failed refresh 不能授予 mutation authority。Strict client method 只供显式 trusted orchestration 使用，scheduler 与 cleanup 路径不调用它；automatic resume/reclaim、late-success authority、cleanup producer、Windows native contract 均不在此范围。
 
 保留的 Step/intent/Goal/完成/reopen 写接口在语义状态变化时，于原事务内只增加一次 planning revision 并写一条有界 planning event；无变化 PATCH 不增加 revision。可变 ID 审计元数据保留精确总数和排序后的前 32 个 ID，graph relation 仍保存命令请求的全部 source。Reopen 因创建 Fact 还增加一次 knowledge revision。Event authority 来自已认证 actor，request 中的 `creator`/`worker` 仍只是显示字段。Project list 额外返回 current K/P/E、acknowledged K/E、decide generation、服务端计算的 `decision_event_pending`、非负 `reconciliation_required_count` 与 sorted first-64 `reconciliation_required_step_ids`；count-only legacy response 可省略 sample，positive omitted sample 被标记为 incomplete，显式空/乱序/重复/数量不一致 sample 仍拒绝。`unclaimed_step_count` 排除 quarantined Steps。普通 ProjectDetail body 不增加字段；同一 GET 事务在 materialize expiry 并构建 detail 后返回 strict scheduler-only reconciliation/unclaimed headers、按调度顺序 bounded first-64 open/unclaimed Step generation map，以及 current `none|initial|knowledge|event` Decision trigger，Dispatcher 将它们与 body 一起验证并用于该候选的过滤、Stop/approval/Resume 后旧 checkpoint 归档和同 poll attention。全部 scheduling headers 缺失表示滚动升级中的旧 Server：保留已验证 detail 供 recovery 使用、告警并 fail closed fresh claims；部分缺失或 malformed 仍是协议错误。Truncated quarantine count 只可由 sorted sample cutoff 之后的 eligible/abandoned Steps 解释；cutoff 之前或相等的未采样 eligible Steps 必须计入 unclaimed，candidate quarantine 和余下的 abandoned quarantine 都必须精确落入各自 post-cutoff 容量。Fresh Execute 对 incomplete sample 一律 fail closed；只有 complete sample 的 unclaimed work 才 suppress attention，generic project log reset 不清除 `needs_reconciliation` 或 `scheduling_metadata_unavailable`；valid scheduling read 清除后者，Project deletion 清除两者。不存在 acknowledged P 字段。Relevant event 精确为 `goal.created`、`goal.updated`、`step.finished`、`decision.released`、`decision.expired`、`decision.continue_required`。Goal PATCH 只在 description/priority 语义变化时记录 `goal.updated`；PlanDelta 直接写图且不记录 operator Goal event。`decision.claimed/applied/incomplete/cancelled`、其他 planning CRUD、Artifact/telemetry/replay 与 Execute release/expiry 的 `execution.*` event 均不触发 Decision；不得把原始 E 不等式当作调度条件。Execute release/expiry 仍保留 quarantine，协议不自动重放 uncertain effect 或创建替代 claim/Fact。Network-denied focused protocol/scheduler/automation/runtime-event/recovery 验证为 `259 passed`；full `cairn/tests` 为 `833 passed` 加保留的 parser/oracle known failure `1 failed`, `0 skipped`；changed Python compile/diff/clean checks 通过。GPT-6.2 Sol final closure review 将该 bounded Goal wakeup/reconciliation slice 判定为 `accepted`。
 
@@ -236,3 +236,42 @@ Rabbit 协议坚持三条原则：
 2. 发现和结论分离：Finding 是 Execute 的原生输出，漏洞视图只做投影，不发明发现。
 3. 协作和推理分离：Server 维护一致性，Worker 执行判断和推理。
 4. 结果和过程同等重要：最终报告必须能回到图上解释它是如何产生的。
+
+## Linux local cleanup evidence and historical recovery
+
+New Linux local attempts run below one external `PR_SET_CHILD_SUBREAPER` helper per
+attempt. The target is not released until its attempt journal is durable and final
+admission succeeds. `cleanup_confirmed` is emitted only when every referenced attempt
+has a matching, strict, fsynced helper record proving root reap, `ECHILD`, and an empty
+direct-child list. PID or process-group absence, helper exit, and pipe EOF are not
+cleanup proof. Pipe drain remains an independent transport observation. Windows keeps
+the existing `windows-job-object-v1` Job Object proof; macOS and legacy Linux records
+remain unconfirmed. A hard `SIGKILL` of the sole unprivileged per-attempt subreaper
+before proof publication leaves cleanup unknown. Resume stays blocked, and only the
+explicit post-reboot recovery procedure below can resolve the historical blocker.
+The protocol does not infer cleanup from the helper's disappearance.
+
+The completion marker is published only after the complete record's rename and
+its directory fsync succeed. A matching marker is therefore a witness to that
+successful fsync, even if the helper dies after publishing the marker but before
+its final directory fsync. The final fsync makes the marker itself durable; a
+reported failure removes the proof. A live dispatcher also requires the helper's
+completion notification and exit before accepting the record.
+
+The local backend trusts workers running under the dispatcher OS identity not to
+tamper with user-owned journals or supervision files. Private permissions protect
+against other OS users, not against a worker sharing that identity. For isolation
+from adversarial workers, use a container boundary or a different OS identity.
+Helper `SIGKILL` does not kill or reap its descendants; the dispatcher withholds
+proof under that failure and does not treat it as successful cleanup.
+
+A stopped deployment may inventory historical blockers with
+`cairn recover-linux-cleanup scan --db-path PATH`. The scan is read-only. One legacy
+execution may be resolved only after an actual Linux host reboot with
+`cairn recover-linux-cleanup attest`, an explicit execution/project/operator,
+idempotency key, note, observed boot ID, and `--confirm-host-boundary`. The transaction
+keeps `executions.cleanup_confirmed=0` and appends `cleanup.recovery_attested` with a
+`linux_host_reboot` basis. Lifecycle and retry approval consult that exact event separately.
+It never claims reaping or a supervisor, never changes
+`reconciliation_required`, and never retries, resumes, applies, commits, or replays a
+provider action. Every historical blocker must be handled separately.

@@ -5,7 +5,8 @@ import time
 
 import pytest
 
-from cairn.dispatcher.protocol.client import ExecuteIdentity
+from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity
+from cairn.dispatcher.runtime import fs as runtime_fs
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.tasks.execute import run_execute_task
@@ -58,6 +59,136 @@ def test_claim_pending_round_trips_without_execution_identity(tmp_path) -> None:
     assert loaded["commit_key"] == "stable-commit-key"
     assert "execution_id" not in loaded
     assert StepRecoveryStore.eligible(loaded)
+
+
+def test_step_recovery_rejects_duplicate_json_members_without_rewriting(tmp_path) -> None:
+    store = StepRecoveryStore(tmp_path / "recovery")
+    store.save({
+        "project_id": "proj_001",
+        "step_id": "s001",
+        "status": "claim_pending",
+        "instance": ["project-created", "step-created"],
+        "worker": "worker-a",
+        "worker_identity": "identity-hash",
+        "submission_key": "submission-key",
+        "release_key": "release-key",
+        "commit_key": "commit-key",
+        "created_at": time.time(),
+        "runtime_seq": 0,
+        "runtime_terminal_recorded": False,
+        "runtime_terminal_key": "terminal-key",
+    })
+    path = store._path("proj_001", "s001")
+    assert store.load("proj_001", "s001")["status"] == "claim_pending"
+    ambiguous = path.read_text(encoding="utf-8").replace(
+        '"project_id"', '"project_id":"other","project_id"', 1,
+    )
+    path.write_text(ambiguous, encoding="utf-8")
+    before = path.read_bytes()
+
+    loaded = store.load("proj_001", "s001")
+
+    assert loaded["reason"] == "checkpoint_unreadable"
+    assert path.read_bytes() == before
+
+
+def test_step_recovery_utf8_write_and_cp1252_legacy_read_preserve_bytes(tmp_path) -> None:
+    store = StepRecoveryStore(tmp_path / "recovery")
+    record = {
+        "project_id": "proj_001", "step_id": "s001", "status": "claim_pending",
+        "instance": ["project-created", "step-created"], "worker": "café",
+        "worker_identity": "identity-hash", "submission_key": "submission-key",
+        "release_key": "release-key", "commit_key": "commit-key",
+        "created_at": time.time(), "runtime_seq": 0,
+        "runtime_terminal_recorded": False, "runtime_terminal_key": "terminal-key",
+    }
+    store.save(record)
+    path = store._path("proj_001", "s001")
+    assert b"caf\xc3\xa9" in path.read_bytes()
+    path.write_bytes(path.read_text(encoding="utf-8").encode("cp1252"))
+    before = path.read_bytes()
+
+    loaded = store.load("proj_001", "s001")
+
+    assert loaded["worker"] == "café"
+    assert path.read_bytes() == before
+
+
+class _TrackedRecoveryBytes(bytes):
+    attempts: list[str]
+
+    def __new__(cls, value: bytes):
+        instance = super().__new__(cls, value)
+        instance.attempts = []
+        return instance
+
+    def decode(self, encoding="utf-8", errors="strict"):
+        self.attempts.append(encoding)
+        return super().decode(encoding, errors)
+
+
+def test_legacy_codec_aliases_are_deduplicated_by_codec_identity(monkeypatch) -> None:
+    class AlwaysUndecodable(_TrackedRecoveryBytes):
+        def decode(self, encoding="utf-8", errors="strict"):
+            self.attempts.append(encoding)
+            raise UnicodeDecodeError(encoding, self, 0, 1, "test failure")
+
+    encoded = AlwaysUndecodable(b"x")
+    monkeypatch.setattr(
+        runtime_fs.locale, "getpreferredencoding", lambda _setlocale: "windows-1252",
+    )
+
+    with pytest.raises(UnicodeDecodeError):
+        runtime_fs.decode_recovery_json(
+            encoded,
+            allow_legacy_execute_codec=True,
+            reject_nonfinite=False,
+        )
+    assert encoded.attempts == ["utf-8", "cp1252"]
+
+
+@pytest.mark.parametrize("preferred", ["ascii", "cp932"])
+def test_legacy_codec_fallback_uses_cp1252_only_after_decode_failure(
+    monkeypatch, preferred,
+) -> None:
+    encoded = _TrackedRecoveryBytes(b'{"worker":"\x82"}')
+    monkeypatch.setattr(
+        runtime_fs.locale, "getpreferredencoding", lambda _setlocale: preferred,
+    )
+
+    assert runtime_fs.decode_recovery_json(
+        encoded,
+        allow_legacy_execute_codec=True,
+        reject_nonfinite=False,
+    ) == {"worker": "‚"}
+    assert encoded.attempts == ["utf-8", preferred, "cp1252"]
+
+
+def test_successfully_decoded_invalid_json_has_no_codec_or_parse_fallback(
+    monkeypatch,
+) -> None:
+    encoded = _TrackedRecoveryBytes(b'{"duplicate":1,"duplicate":2}')
+    monkeypatch.setattr(
+        runtime_fs.locale, "getpreferredencoding", lambda _setlocale: "cp932",
+    )
+    parses = 0
+    real_load = runtime_fs.load_unique_json
+
+    def observe_parse(source, *, reject_nonfinite):
+        nonlocal parses
+        parses += 1
+        return real_load(source, reject_nonfinite=reject_nonfinite)
+
+    monkeypatch.setattr(runtime_fs, "load_unique_json", observe_parse)
+
+    with pytest.raises(ValueError, match="duplicate JSON object member"):
+        runtime_fs.decode_recovery_json(
+            encoded,
+            allow_legacy_execute_codec=True,
+            reject_nonfinite=False,
+        )
+    assert encoded.attempts == ["utf-8"]
+    assert parses == 1
 
 
 def test_ready_recovery_record_refuses_different_current_execution_identity(tmp_path) -> None:
@@ -123,6 +254,53 @@ def _sdk_marker(store: StepRecoveryStore) -> dict:
     return record
 
 
+def test_step_instance_rollover_does_not_archive_replacement_isolation_sentinel(
+    tmp_path, monkeypatch,
+) -> None:
+    store = StepRecoveryStore(tmp_path / "recovery")
+    project = make_project(steps=[make_step()])
+    step = project.steps[0]
+    old = {
+        "project_id": project.project.id,
+        "step_id": step.id,
+        "status": "claim_pending",
+        "instance": ["old-project", "old-step"],
+        "worker": "worker-a",
+        "worker_identity": "identity-a",
+        "submission_key": "submission-a",
+        "release_key": "release-a",
+        "commit_key": "commit-a",
+        "runtime_seq": 0,
+        "runtime_terminal_recorded": False,
+        "runtime_terminal_key": "terminal-a",
+        "created_at": 0,
+        "retry_after": 0,
+    }
+    store.save(old)
+    sentinel = {
+        **old,
+        "instance": ["isolated-project", "isolated-step"],
+        "status": "needs_attention",
+        "reason": "checkpoint_identity_isolated",
+        "execution_id": None,
+    }
+    original_archive = store.archive_if_digest
+
+    def replace_before_archive(project_id, step_id, expected_digest):
+        StepRecoveryStore(store.root).save(sentinel)
+        return original_archive(project_id, step_id, expected_digest)
+
+    monkeypatch.setattr(store, "archive_if_digest", replace_before_archive)
+
+    loaded = store.for_step(project, step)
+    sentinel_bytes = store.encoded_checkpoint(sentinel)
+
+    assert loaded is not None
+    assert loaded["reason"] == "checkpoint_identity_isolated"
+    assert store._path(project.project.id, step.id).read_bytes() == sentinel_bytes
+    assert not list(store.root.glob("archived-*.json"))
+
+
 def _set_sdk_marker_phase(store: StepRecoveryStore, record: dict, phase: str) -> dict:
     record = {
         key: value for key, value in record.items()
@@ -155,6 +333,65 @@ def _set_sdk_marker_phase(store: StepRecoveryStore, record: dict, phase: str) ->
         record.update(runtime_seq=1, runtime_terminal_recorded=True)
     store.save(record)
     return record
+
+
+@pytest.mark.parametrize("candidate_kind", ["sdk", "pending"])
+@pytest.mark.parametrize("replacement_time", ["before_entry", "during_post"])
+def test_runtime_event_worker_never_sends_or_overwrites_replacement_checkpoint(
+    tmp_path, candidate_kind: str, replacement_time: str,
+) -> None:
+    store = StepRecoveryStore(tmp_path / f"{candidate_kind}-{replacement_time}")
+    record = _sdk_marker(store)
+    if candidate_kind == "pending":
+        record = _set_sdk_marker_phase(store, record, "runtime_event_pending")
+    admitted_record, admitted_digest = store.load_with_digest(
+        record["project_id"], record["step_id"],
+    )
+    assert admitted_record is not None and admitted_digest is not None
+    admitted_due_at = admitted_record.get("retry_after", 0)
+    replacement = {**admitted_record, "retry_after": time.time() + 3600}
+    posts = 0
+    replacement_bytes = b""
+
+    if replacement_time == "before_entry":
+        store.save(replacement)
+        replacement_bytes = store._path(record["project_id"], record["step_id"]).read_bytes()
+
+    class Client:
+        @staticmethod
+        def record_runtime_event(*_args, **_kwargs):
+            nonlocal posts, replacement_bytes
+            posts += 1
+            current = store.load(record["project_id"], record["step_id"])
+            assert current is not None
+            replacement_during_post = {
+                **current,
+                "retry_after": time.time() + 3600,
+            }
+            store.save(replacement_during_post)
+            replacement_bytes = store._path(
+                record["project_id"], record["step_id"],
+            ).read_bytes()
+            return ApiResult(200, {})
+
+    step = make_step().model_copy(update={"to": "f-sdk"})
+    project = make_project(steps=[step])
+    project.facts.append(Fact(
+        id="f-sdk",
+        description="finished",
+        producer_execution_id=record["execution_id"],
+        producer_step_id=step.id,
+    ))
+    outcome = run_runtime_event_task(
+        Client(), record["project_id"], record["step_id"], store,
+        project if candidate_kind == "sdk" else None,
+        expected_digest=admitted_digest,
+        admitted_due_at=admitted_due_at,
+    )
+
+    assert outcome == "pending"
+    assert posts == (0 if replacement_time == "before_entry" else 1)
+    assert store._path(record["project_id"], record["step_id"]).read_bytes() == replacement_bytes
 
 
 @pytest.mark.parametrize(
