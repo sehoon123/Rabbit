@@ -44,7 +44,7 @@ Origin
 - **Server**：唯一状态真相源，维护 Project、Goal、Step、Fact 和 Finding。
 - **Dispatcher**：负责项目生命周期、串行 Decide、并行 Execute、Worker 调度、租约、心跳和超时。
 - **Pi Worker**：通用执行单元；当前运行配置只注册 Pi，不保留第二套执行内核。现有 Pi CLI 仍是运行 baseline。
-- **Node Pi SDK boundary**：`cairn/pi-sdk` 的 Pi 1.6.0 自包含 JSONL/custom-tool offline contract 已通过 GPT-6.2 Sol final acceptance review；尚未接入 Python Execute，provider/evaluator/cleanup/Windows 均为 `not_run`。
+- **Node Pi SDK boundary**：`cairn/pi-sdk` 已接入本地 Execute-only Python bridge。Decide 与默认执行路径仍使用 Pi CLI；SDK 路径固定 Pi 1.6.0，支持内置模型和经过双重校验的 Commandcode OpenAI-compatible 配置。cleanup certainty 与 Windows Job Objects 尚未实现。
 - **Fact**：执行阶段确认的客观结果；Step 无论成功、失败还是未发现问题，最终都收敛为 Fact。
 - **Finding**：Execute 原生输出的结构化发现，是报告系统唯一允许使用的发现来源。
 - **Vulnerability**：Finding 面向界面和导出格式的投影，不是第二套漏洞数据源。
@@ -57,7 +57,7 @@ flowchart LR
     UI["Rabbit Web UI / React"] --> Server["Server / FastAPI"]
     Server --> DB[("SQLite")]
     Dispatcher["Dispatcher"] --> Server
-    Dispatcher --> Worker["Pi Worker Containers"]
+    Dispatcher --> Worker["Pi CLI Worker / local Pi SDK Execute"]
     Worker --> Dispatcher
     Worker --> Scope["Project Context / Scope Guard"]
     Scope -. optional egress proxy .-> Target["Authorized Project Scope"]

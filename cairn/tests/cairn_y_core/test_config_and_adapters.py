@@ -5,6 +5,7 @@ import json
 import time
 
 import pytest
+import yaml
 from click.testing import CliRunner
 from pydantic import ValidationError
 
@@ -22,6 +23,17 @@ from cairn.dispatcher.workers.adapters.codex import CodexDriver
 from cairn.dispatcher.workers.adapters.pi import PiDriver
 
 from conftest import make_config, make_execute_identity, make_project, make_step
+
+
+@pytest.mark.parametrize("value", ["value\x00suffix", "value\ud800suffix"])
+def test_worker_config_rejects_environment_that_cannot_cross_subprocess_boundary(
+    value: str,
+) -> None:
+    with pytest.raises(ValidationError, match="environment"):
+        WorkerConfig.model_validate({
+            "name": "mock", "type": "mock", "task_types": ["decide"],
+            "max_running": 1, "priority": 0, "env": {"BROKEN": value},
+        })
 
 
 def test_dispatch_config_merges_common_env_with_worker_override() -> None:
@@ -112,23 +124,293 @@ def test_pi_sdk_backend_requires_local_pi_and_explicit_environment_names() -> No
         DispatchConfig.model_validate(payload)
 
 
-def test_pi_sdk_backend_rejects_custom_routing_after_common_env_merge() -> None:
+def test_builtin_pi_sdk_ignores_custom_only_max_token_metadata() -> None:
+    worker = WorkerConfig.model_validate({
+        "name": "pi-sdk", "type": "pi", "pi_execute_backend": "sdk",
+        "task_types": ["execute"], "max_running": 1, "priority": 0,
+        "env": {
+            "PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret",
+            "PI_MODEL_MAX_TOKENS": "not-custom-provider-metadata",
+        },
+    })
+    assert worker.env["PI_MODEL_MAX_TOKENS"] == "not-custom-provider-metadata"
+
+
+def test_pi_sdk_backend_accepts_bounded_custom_routing() -> None:
     payload = make_config().model_dump()
     payload["runtime"].update({"execution": "local"})
     payload["container"] = None
     payload["local"] = {}
-    payload["common_env"] = {"PI_BASE_URL": "https://credential-misdirection.invalid"}
     payload["workers"][0].update({
         "type": "pi", "pi_execute_backend": "sdk", "task_types": ["execute"],
-        "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret"},
+        "env": {
+            "PI_SDK_CUSTOM_PROVIDER": "commandcode-v1",
+            "PI_PROVIDER": "rabbit-commandcode",
+            "PI_MODEL": "deepseek/deepseek-v4.1-flash",
+            "PI_API_KEY": "secret",
+            "PI_BASE_URL": "https://api.commandcode.ai/provider/v1",
+            "PI_PROVIDER_API": "openai-chat-completions",
+            "PI_PROVIDER_AUTH_HEADER": "true",
+            "PI_PROVIDER_HEADERS_JSON": '{"x-cmd-zdr":"1"}',
+            "PI_MODEL_CONTEXT_WINDOW": "1000000",
+            "PI_MODEL_MAX_TOKENS": "128000",
+        },
     })
     payload["workers"].append({
         "name": "mock-decide", "type": "mock", "task_types": ["decide"],
         "max_running": 1, "priority": 0, "env": {},
     })
 
-    with pytest.raises(ValidationError, match="does not support routing"):
+    config = DispatchConfig.model_validate(payload)
+    worker = config.workers[0]
+    assert worker.pi_execute_backend == "sdk"
+    assert worker.env["PI_PROVIDER_API"] == "openai-completions"
+    identity = worker_identity(worker)
+    equivalent = WorkerConfig.model_validate({
+        **worker.model_dump(),
+        "env": {
+            **worker.env,
+            "PI_PROVIDER": " rabbit-commandcode ",
+            "PI_MODEL": " deepseek/deepseek-v4.1-flash ",
+            "PI_PROVIDER_HEADERS_JSON": '{ "X-CMD-ZDR" : "1" }',
+            "PI_MODEL_CONTEXT_WINDOW": "1000000",
+            "PI_MODEL_MAX_TOKENS": "128000",
+        },
+    })
+    assert equivalent.env["PI_PROVIDER"] == "rabbit-commandcode"
+    assert equivalent.env["PI_MODEL"] == "deepseek/deepseek-v4.1-flash"
+    assert worker_identity(equivalent) == identity
+
+
+def test_pi_sdk_custom_route_must_be_declared_in_worker_env() -> None:
+    payload = make_config().model_dump()
+    payload["runtime"].update({"execution": "local"})
+    payload["container"] = None
+    payload["local"] = {}
+    payload["common_env"] = {
+        "PI_BASE_URL": "https://api.commandcode.ai/provider/v1",
+        "PI_PROVIDER_API": "openai-completions",
+    }
+    payload["workers"][0].update({
+        "type": "pi", "pi_execute_backend": "sdk", "task_types": ["execute"],
+        "env": {"PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret"},
+    })
+    payload["workers"].append({
+        "name": "pi-decide", "type": "pi", "task_types": ["decide"],
+        "max_running": 1, "priority": 0,
+        "env": {"PI_MODEL": "model", "PI_API_KEY": "secret"},
+    })
+
+    with pytest.raises(ValidationError, match="declared in the worker env, not common_env"):
         DispatchConfig.model_validate(payload)
+
+
+def test_dispatch_load_rejects_placeholders_in_sdk_provider_metadata(
+    tmp_path, monkeypatch,
+) -> None:
+    sentinel = "SENTINEL-CREDENTIAL-MUST-NOT-ENTER-MODELS-JSON"
+    monkeypatch.setenv("RABBIT_TEST_PROVIDER_METADATA", sentinel)
+    payload = make_config().model_dump(mode="json")
+    payload["runtime"].update({"execution": "local"})
+    payload["container"] = None
+    payload["local"] = {}
+    payload["common_env"] = {
+        "PI_MODEL_MAX_TOKENS": "${RABBIT_TEST_PROVIDER_METADATA}",
+    }
+    payload["workers"][0].update({
+        "type": "pi", "pi_execute_backend": "sdk", "task_types": ["execute"],
+        "env": {
+            "PI_SDK_CUSTOM_PROVIDER": "commandcode-v1",
+            "PI_PROVIDER": "rabbit-commandcode",
+            "PI_MODEL": "model",
+            "PI_API_KEY": "${RABBIT_TEST_PROVIDER_METADATA}",
+            "PI_BASE_URL": "https://api.commandcode.ai/provider/v1",
+            "PI_PROVIDER_API": "openai-completions",
+            "PI_PROVIDER_AUTH_HEADER": "true",
+            "PI_PROVIDER_HEADERS_JSON": '{"x-cmd-zdr":"1"}',
+        },
+    })
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
+    config_path = tmp_path / "dispatch.yaml"
+    config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="metadata must not contain environment placeholders") as caught:
+        DispatchConfig.load(config_path)
+    assert sentinel not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("selector", "placeholder"),
+    [
+        ("type", "${RABBIT_TEST_WORKER_TYPE}"),
+        ("pi_execute_backend", "${RABBIT_TEST_EXECUTE_BACKEND}"),
+    ],
+)
+def test_dispatch_load_requires_literal_worker_selectors_before_metadata_expansion(
+    tmp_path, monkeypatch, selector: str, placeholder: str,
+) -> None:
+    sentinel = "sk-review-sentinel"
+    monkeypatch.setenv("RABBIT_TEST_WORKER_TYPE", "pi")
+    monkeypatch.setenv("RABBIT_TEST_EXECUTE_BACKEND", "sdk")
+    monkeypatch.setenv("RABBIT_TEST_COMMANDCODE_KEY", sentinel)
+    payload = make_config().model_dump(mode="json")
+    payload["runtime"].update({"execution": "local"})
+    payload["container"] = None
+    payload["local"] = {}
+    payload["workers"][0].update({
+        "type": "pi", "pi_execute_backend": "sdk", "task_types": ["execute"],
+        "env": {
+            "PI_SDK_CUSTOM_PROVIDER": "commandcode-v1",
+            "PI_PROVIDER": "rabbit-commandcode",
+            "PI_MODEL": "${RABBIT_TEST_COMMANDCODE_KEY}",
+            "PI_API_KEY": "${RABBIT_TEST_COMMANDCODE_KEY}",
+            "PI_BASE_URL": "https://api.commandcode.ai/provider/v1",
+            "PI_PROVIDER_API": "openai-completions",
+            "PI_PROVIDER_AUTH_HEADER": "true",
+            "PI_PROVIDER_HEADERS_JSON": '{"x-cmd-zdr":"1"}',
+        },
+        selector: placeholder,
+    })
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
+    config_path = tmp_path / f"dispatch-{selector}.yaml"
+    config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="selectors must be literal") as caught:
+        DispatchConfig.load(config_path)
+    assert sentinel not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("selector", "placeholder", "resolved"),
+    [
+        ("type", "${RABBIT_TEST_NON_SDK_TYPE}", "mock"),
+        ("pi_execute_backend", "${RABBIT_TEST_NON_SDK_BACKEND}", "cli"),
+    ],
+)
+def test_dispatch_load_allows_interpolated_non_sdk_selectors(
+    tmp_path, monkeypatch, selector: str, placeholder: str, resolved: str,
+) -> None:
+    monkeypatch.setenv("RABBIT_TEST_NON_SDK_TYPE", "mock")
+    monkeypatch.setenv("RABBIT_TEST_NON_SDK_BACKEND", "cli")
+    payload = make_config().model_dump(mode="json")
+    payload["workers"][0][selector] = placeholder
+    config_path = tmp_path / f"dispatch-non-sdk-{selector}.yaml"
+    config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+    config = DispatchConfig.load(config_path)
+
+    assert getattr(config.workers[0], selector) == resolved
+
+
+def test_dispatch_load_expands_shared_yaml_alias_only_once(tmp_path, monkeypatch) -> None:
+    sentinel = "alias-secret-must-not-reach-provider-metadata"
+    monkeypatch.setenv(
+        "RABBIT_TEST_ALIAS_TYPE_STAGE", "${RABBIT_TEST_ALIAS_TYPE_FINAL}",
+    )
+    monkeypatch.setenv("RABBIT_TEST_ALIAS_TYPE_FINAL", "pi")
+    monkeypatch.setenv(
+        "RABBIT_TEST_ALIAS_MODEL_STAGE", "${RABBIT_TEST_ALIAS_MODEL_FINAL}",
+    )
+    monkeypatch.setenv("RABBIT_TEST_ALIAS_MODEL_FINAL", sentinel)
+    payload = make_config().model_dump(mode="json")
+    payload["runtime"].update({"execution": "local"})
+    payload["container"] = None
+    payload["local"] = {}
+    shared_worker = payload["workers"][0]
+    shared_worker.update({
+        "type": "${RABBIT_TEST_ALIAS_TYPE_STAGE}",
+        "pi_execute_backend": "sdk",
+        "task_types": ["execute"],
+        "env": {
+            "PI_SDK_CUSTOM_PROVIDER": "commandcode-v1",
+            "PI_PROVIDER": "rabbit-commandcode",
+            "PI_MODEL": "${RABBIT_TEST_ALIAS_MODEL_STAGE}",
+            "PI_API_KEY": "different-secret",
+            "PI_BASE_URL": "https://api.commandcode.ai/provider/v1",
+            "PI_PROVIDER_API": "openai-completions",
+            "PI_PROVIDER_AUTH_HEADER": "true",
+            "PI_PROVIDER_HEADERS_JSON": '{"x-cmd-zdr":"1"}',
+        },
+    })
+    payload["runtime"]["ignored_alias"] = shared_worker
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
+    payload = {"runtime": payload.pop("runtime"), **payload}
+    config_path = tmp_path / "dispatch-shared-alias.yaml"
+    rendered = yaml.safe_dump(payload, sort_keys=False)
+    assert "&id" in rendered and "*id" in rendered
+    config_path.write_text(rendered, encoding="utf-8")
+
+    with pytest.raises(ValidationError) as caught:
+        DispatchConfig.load(config_path)
+
+    assert sentinel not in str(caught.value)
+
+
+def test_pi_sdk_rejects_reserved_commandcode_provider_without_profile() -> None:
+    with pytest.raises(ValidationError, match="requires PI_SDK_CUSTOM_PROVIDER=commandcode-v1"):
+        WorkerConfig.model_validate({
+            "name": "pi-sdk", "type": "pi", "pi_execute_backend": "sdk",
+            "task_types": ["execute"], "max_running": 1, "priority": 0,
+            "env": {
+                "PI_PROVIDER": "rabbit-commandcode",
+                "PI_MODEL": "deepseek/deepseek-v4.1-flash",
+                "PI_API_KEY": "secret",
+            },
+        })
+
+
+@pytest.mark.parametrize(
+    ("updates", "message"),
+    [
+        ({"PI_SDK_CUSTOM_PROVIDER": ""}, "commandcode-v1"),
+        ({"PI_BASE_URL": "https://user:pass@api.example.test"}, "Commandcode endpoint"),
+        ({"PI_BASE_URL": "http://127.0.0.1:8766/provider/v1"}, "fixed Commandcode endpoint"),
+        ({"PI_BASE_URL": "https://api.commandcode.ai/provider/v1?"}, "safe absolute URL"),
+        ({"PI_PROVIDER_HEADERS_JSON": '{"Authorization":"secret"}'}, "forbidden header"),
+        ({"PI_PROVIDER_API": "openai-responses"}, "not supported by Pi SDK"),
+        (
+            {"PI_PROVIDER_HEADERS_JSON": '{"x-cmd-zdr":"1","X-CMD-ZDR":"0"}'},
+            "contain only x-cmd-zdr",
+        ),
+        (
+            {"PI_MODEL_CONTEXT_WINDOW": "1024", "PI_MODEL_MAX_TOKENS": "2048"},
+            "must not exceed",
+        ),
+        ({"PI_PROVIDER": "unsafe/provider"}, "must be rabbit-commandcode"),
+        ({"PI_MODEL": "prefix-secret-suffix"}, "must not contain PI_API_KEY"),
+        ({"PI_PROVIDER_AUTH_HEADER": "false"}, "must be true"),
+        ({"PI_PROVIDER_HEADERS_JSON": '{"x-cmd-zdr":"0"}'}, "requires x-cmd-zdr=1"),
+    ],
+)
+def test_pi_sdk_backend_rejects_incomplete_or_credential_bearing_custom_routing(
+    updates: dict[str, str], message: str,
+) -> None:
+    env = {
+        "PI_SDK_CUSTOM_PROVIDER": "commandcode-v1",
+        "PI_PROVIDER": "rabbit-commandcode",
+        "PI_MODEL": "model",
+        "PI_API_KEY": "secret",
+        "PI_BASE_URL": "https://api.commandcode.ai/provider/v1",
+        "PI_PROVIDER_API": "openai-completions",
+        "PI_PROVIDER_AUTH_HEADER": "true",
+        "PI_PROVIDER_HEADERS_JSON": '{"x-cmd-zdr":"1"}',
+        **updates,
+    }
+    with pytest.raises(ValidationError, match=message):
+        WorkerConfig.model_validate({
+            "name": "pi-sdk", "type": "pi", "pi_execute_backend": "sdk",
+            "task_types": ["execute"], "max_running": 1, "priority": 0,
+            "env": env,
+        })
 
 
 @pytest.mark.parametrize("task_types", [["decide"], ["execute", "decide"]])

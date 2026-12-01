@@ -18,7 +18,11 @@ import uuid
 
 from pydantic import TypeAdapter, ValidationError
 
-from cairn.dispatcher.config import parse_pi_cli_command_json
+from cairn.dispatcher.config import (
+    parse_pi_cli_command_json,
+    validate_pi_sdk_worker_environment,
+    validate_worker_environment,
+)
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.runtime.cleanup_recovery import cleanup_event_matches
 from cairn.dispatcher.runtime.fs import (
@@ -471,21 +475,37 @@ class StepRecoveryStore:
 def worker_identity(worker) -> str:
     # Preserve the pre-SDK digest exactly when the shell-free command override is
     # absent so existing CLI journals remain eligible.
-    legacy = [worker.name, worker.type, {k: worker.env.get(k) for k in
+    env = validate_worker_environment(
+        getattr(worker, "name", "<unknown>"), getattr(worker, "env", None),
+    )
+    legacy = [worker.name, worker.type, {k: env.get(k) for k in
               ('PI_MODEL', 'PI_BASE_URL', 'PI_PROVIDER_API', 'PI_CLI')}]
-    configured_command = worker.env.get("PI_CLI_COMMAND_JSON", "").strip()
+    configured_command_value = env.get("PI_CLI_COMMAND_JSON", "")
+    if type(configured_command_value) is not str:
+        raise ValueError("PI_CLI_COMMAND_JSON must be a string")
+    configured_command = configured_command_value.strip()
+    provider_config = None
+    if worker.type == "pi" and worker.pi_execute_backend == "sdk":
+        provider_config = validate_pi_sdk_worker_environment(worker.name, env)
     if worker.type == "pi" and worker.pi_execute_backend == "cli" and configured_command:
         identity = [
             "pi-cli-command-v1",
             worker.name,
             worker.type,
-            {key: worker.env.get(key) for key in (
+            {key: env.get(key) for key in (
                 "PI_MODEL", "PI_BASE_URL", "PI_PROVIDER_API",
             )},
             list(parse_pi_cli_command_json(configured_command)),
         ]
     elif worker.type != "pi" or worker.pi_execute_backend == "cli":
         identity = legacy
+    elif provider_config is not None:
+        identity = [
+            "pi-sdk-custom-provider-v1",
+            worker.name,
+            worker.type,
+            provider_config,
+        ]
     else:
-        identity = ["pi-sdk-v1", legacy, worker.env.get("PI_PROVIDER")]
+        identity = ["pi-sdk-v1", legacy, env.get("PI_PROVIDER")]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()

@@ -482,14 +482,40 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
             }
         checkpoint(**updates)
         return "needs_attention"
-    if record is not None and record.get("worker_identity") != worker_identity(worker):
+    try:
+        task_worker_identity = worker_identity(worker)
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        task_worker_identity = None
+    if record is not None and record.get("worker_identity") != task_worker_identity:
+        mismatch_status = (
+            "summary_pending"
+            if record.get("status") == "summary_pending"
+            else "needs_attention"
+        )
+        updates = {
+            "status": mismatch_status,
+            "reason": "worker_identity_changed",
+            "retry_after": 0,
+        }
         if not record.get("payload") and not record.get("session"):
-            best_effort_release(client, pid, step.id, worker.name, identity, release_key)
-        return "needs_attention" if record.get("status") != "summary_pending" else "summary_pending"
+            release = best_effort_release(
+                client, pid, step.id, worker.name, identity, release_key,
+            )
+            updates["release_outcome"] = {
+                "status_code": release.status_code,
+                "uncertain": release.uncertain,
+            }
+        checkpoint(**updates)
+        return mismatch_status
     if record is not None and record.get("commit_key") != commit_key:
         checkpoint(status="needs_attention", reason="commit_key_changed")
         return "needs_attention"
     if record is None:
+        if task_worker_identity is None:
+            best_effort_release(
+                client, pid, step.id, worker.name, identity, release_key,
+            )
+            return "needs_attention"
         record = {
             "project_id": pid,
             "step_id": step.id,
@@ -500,7 +526,7 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
             "generation": identity.generation,
             "lease_expires_at": identity.lease_expires_at,
             "worker": worker.name,
-            "worker_identity": worker_identity(worker),
+            "worker_identity": task_worker_identity,
             "release_key": release_key,
             "commit_key": commit_key,
             "runtime_seq": 0,

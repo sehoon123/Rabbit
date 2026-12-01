@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import errno
 from pathlib import Path
 import threading
 
+import anyio
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 import yaml
 
@@ -82,7 +85,10 @@ def _client(
     tmp_path, config: DispatchConfig, *, loop_class: type[_Loop] = _Loop,
 ) -> tuple[TestClient, _Loop]:
     path = tmp_path / "dispatch.yaml"
-    path.write_text("workers: []\n", encoding="utf-8")
+    path.write_text(
+        yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )
     loop = loop_class(path, config)
     return TestClient(create_internal_app(loop)), loop
 
@@ -234,6 +240,299 @@ def test_internal_worker_config_preserves_masked_secret_on_update(tmp_path):
     assert worker.env["ANTHROPIC_AUTH_TOKEN"] == "secret-token"
     assert "removed" not in loop.worker_unhealthy_until
     assert loop.worker_rejected_until == {}
+
+
+@pytest.mark.parametrize("raw_worker_name", ["pi-sdk", "${SDK_WORKER_NAME}"])
+def test_internal_worker_config_preserves_sdk_api_key_binding_on_priority_update(
+    tmp_path, monkeypatch, raw_worker_name,
+):
+    credential = "commandcode-credential-without-name-marker"
+    server_credential = "http://server.invalid/resolved-credential-regression-value"
+    model = "deepseek/deepseek-v4.1-flash"
+    monkeypatch.setenv("COMMANDCODE_CREDENTIAL", credential)
+    monkeypatch.setenv("RABBIT_SERVER_URL_TOKEN", server_credential)
+    monkeypatch.setenv("SDK_WORKER_NAME", "pi-sdk")
+    monkeypatch.setenv("UNRELATED_TOKEN", model)
+    payload = _sdk_config(tmp_path).model_dump(mode="json")
+    payload["server"] = "${RABBIT_SERVER_URL_TOKEN}"
+    payload["workers"][1]["name"] = raw_worker_name
+    payload["workers"][1]["env"] = {
+        "PI_SDK_CUSTOM_PROVIDER": "commandcode-v1",
+        "PI_PROVIDER": "rabbit-commandcode",
+        "PI_MODEL": model,
+        "PI_API_KEY": "${COMMANDCODE_CREDENTIAL}",
+        "PI_BASE_URL": "https://api.commandcode.ai/provider/v1",
+        "PI_PROVIDER_API": "openai-completions",
+        "PI_PROVIDER_AUTH_HEADER": "true",
+        "PI_PROVIDER_HEADERS_JSON": '{"x-cmd-zdr":"1"}',
+    }
+    config_path = tmp_path / "dispatch.yaml"
+    config_path.write_text(
+        yaml.safe_dump(payload, sort_keys=False), encoding="utf-8",
+    )
+    loop = _Loop(config_path, DispatchConfig.load(config_path))
+    client = TestClient(create_internal_app(loop))
+    body = client.get("/internal/workers/config").json()
+    body["workers"][1]["priority"] = 1
+
+    response = client.put("/internal/workers/config", json=body)
+
+    assert response.status_code == 200, response.text
+    saved_text = config_path.read_text(encoding="utf-8")
+    saved = yaml.safe_load(saved_text)
+    assert saved["workers"][1]["name"] == raw_worker_name
+    assert saved["workers"][1]["env"]["PI_API_KEY"] == "${COMMANDCODE_CREDENTIAL}"
+    assert saved["workers"][1]["env"]["PI_MODEL"] == model
+    assert saved["server"] == "${RABBIT_SERVER_URL_TOKEN}"
+    assert credential not in saved_text
+    assert server_credential not in saved_text
+    reloaded = DispatchConfig.load(config_path)
+    assert reloaded.server == server_credential
+    assert reloaded.workers[1].name == "pi-sdk"
+    assert reloaded.workers[1].env["PI_MODEL"] == model
+
+
+def test_internal_worker_config_preserves_raw_null_environment(tmp_path) -> None:
+    path = tmp_path / "dispatch.yaml"
+    raw_config = _config([{
+        "name": "mock-both", "type": "mock", "enabled": True,
+        "task_types": ["decide", "execute"], "max_running": 1,
+        "priority": 0, "env": {},
+    }]).model_dump(mode="json")
+    raw_config["workers"][0]["env"] = None
+    path.write_text(yaml.safe_dump(raw_config, sort_keys=False), encoding="utf-8")
+    config = DispatchConfig.load(path)
+    loop = _Loop(path, config)
+    client = TestClient(create_internal_app(loop))
+    body = client.get("/internal/workers/config").json()
+    body["workers"][0]["priority"] = 3
+
+    response = client.put("/internal/workers/config", json=body)
+
+    assert response.status_code == 200
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["workers"][0]["env"] is None
+    assert saved["workers"][0]["priority"] == 3
+    assert DispatchConfig.load(path).workers[0].priority == 3
+
+
+def test_internal_worker_config_rejects_stale_raw_document_that_diverges_from_apply(
+    tmp_path,
+) -> None:
+    workers = [
+        {
+            "name": "mock-a", "type": "mock", "enabled": True,
+            "task_types": ["decide", "execute"], "max_running": 1,
+            "priority": 0, "env": {},
+        },
+        {
+            "name": "mock-b", "type": "mock", "enabled": True,
+            "task_types": ["decide"], "max_running": 1,
+            "priority": 1, "env": {},
+        },
+    ]
+    path = tmp_path / "dispatch.yaml"
+    config = _config(workers)
+    raw_config = config.model_dump(mode="json")
+    raw_config["workers"][1]["enabled"] = False
+    path.write_text(yaml.safe_dump(raw_config, sort_keys=False), encoding="utf-8")
+    loop = _Loop(path, config)
+    client = TestClient(create_internal_app(loop))
+    body = client.get("/internal/workers/config").json()
+    body["workers"][0]["task_types"] = ["decide"]
+    body["workers"][1]["task_types"] = ["decide", "execute"]
+
+    response = client.put("/internal/workers/config", json=body)
+
+    assert response.status_code == 500
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["workers"][0]["task_types"] == ["decide", "execute"]
+    assert saved["workers"][1]["enabled"] is False
+    assert loop.config.workers[0].task_types == ["decide", "execute"]
+
+
+def test_internal_worker_config_rejects_stale_host_priority_edit(tmp_path) -> None:
+    config = _config([{
+        "name": "mock-both", "type": "mock", "enabled": True,
+        "task_types": ["decide", "execute"], "max_running": 1,
+        "priority": 0, "env": {},
+    }])
+    path = tmp_path / "dispatch.yaml"
+    raw_config = config.model_dump(mode="json")
+    raw_config["workers"][0]["priority"] = 9
+    path.write_text(yaml.safe_dump(raw_config, sort_keys=False), encoding="utf-8")
+    loop = _Loop(path, config)
+    client = TestClient(create_internal_app(loop))
+    body = client.get("/internal/workers/config").json()
+    body["workers"][0]["priority"] = 2
+
+    response = client.put("/internal/workers/config", json=body)
+
+    assert response.status_code == 500
+    assert DispatchConfig.load(path).workers[0].priority == 9
+    assert loop.config.workers[0].priority == 0
+    assert list(tmp_path.glob(".dispatch.yaml.*.tmp")) == []
+
+
+def test_internal_worker_config_serializes_concurrent_settings_writes(tmp_path) -> None:
+    client, loop = _client(tmp_path, _config([{
+        "name": "mock-both", "type": "mock", "enabled": True,
+        "task_types": ["decide", "execute"], "max_running": 1,
+        "priority": 0, "env": {},
+    }]))
+    bodies = []
+    for priority in (1, 2):
+        body = client.get("/internal/workers/config").json()
+        body["workers"][0]["priority"] = priority
+        bodies.append(body)
+
+    async def update_both():
+        transport = httpx.ASGITransport(app=client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+            return await asyncio.gather(*[
+                async_client.put("/internal/workers/config", json=body)
+                for body in bodies
+            ])
+
+    responses = asyncio.run(update_both())
+
+    assert sorted(response.status_code for response in responses) == [200, 200]
+    saved = DispatchConfig.load(loop.config_path)
+    assert saved.workers[0].priority == loop.config.workers[0].priority
+    assert saved.workers[0].priority in {1, 2}
+    assert list(tmp_path.glob(".dispatch.yaml.*.tmp")) == []
+
+
+def test_internal_worker_config_async_lock_works_with_one_thread_token(tmp_path) -> None:
+    client, loop = _client(tmp_path, _config([{
+        "name": "mock-both", "type": "mock", "enabled": True,
+        "task_types": ["decide", "execute"], "max_running": 1,
+        "priority": 0, "env": {},
+    }]))
+    bodies = []
+    for priority in (1, 2):
+        body = client.get("/internal/workers/config").json()
+        body["workers"][0]["priority"] = priority
+        bodies.append(body)
+
+    async def update_both():
+        transport = httpx.ASGITransport(app=client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+            limiter = anyio.to_thread.current_default_thread_limiter()
+            original_tokens = limiter.total_tokens
+            limiter.total_tokens = 1
+            try:
+                return await asyncio.wait_for(
+                    asyncio.gather(*[
+                        async_client.put("/internal/workers/config", json=body)
+                        for body in bodies
+                    ]),
+                    timeout=5,
+                )
+            finally:
+                limiter.total_tokens = original_tokens
+
+    responses = asyncio.run(update_both())
+
+    assert sorted(response.status_code for response in responses) == [200, 200]
+    saved = DispatchConfig.load(loop.config_path)
+    assert saved.workers[0].priority == loop.config.workers[0].priority
+    assert saved.workers[0].priority in {1, 2}
+
+
+def test_internal_worker_config_cancellation_holds_lock_until_transaction_finishes(
+    tmp_path, monkeypatch,
+) -> None:
+    client, loop = _client(tmp_path, _config([{
+        "name": "mock-both", "type": "mock", "enabled": True,
+        "task_types": ["decide", "execute"], "max_running": 1,
+        "priority": 0, "env": {},
+    }]))
+    bodies = []
+    for priority in (1, 2):
+        body = client.get("/internal/workers/config").json()
+        body["workers"][0]["priority"] = priority
+        bodies.append(body)
+    first_at_replace = threading.Event()
+    release_first = threading.Event()
+    original_replace = Path.replace
+
+    def pause_first_replace(self, target):
+        staged = yaml.safe_load(self.read_text(encoding="utf-8"))
+        if staged["workers"][0]["priority"] == 1:
+            first_at_replace.set()
+            if not release_first.wait(timeout=5):
+                raise TimeoutError("cancelled transaction was not released")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", pause_first_replace)
+
+    async def run_cancelled_update():
+        transport = httpx.ASGITransport(app=client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+            first = asyncio.create_task(
+                async_client.put("/internal/workers/config", json=bodies[0]),
+            )
+            for _ in range(200):
+                if first_at_replace.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert first_at_replace.is_set()
+            first.cancel()
+            second = asyncio.create_task(
+                async_client.put("/internal/workers/config", json=bodies[1]),
+            )
+            await asyncio.sleep(0.05)
+            assert not first.done()
+            assert not second.done()
+            release_first.set()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            return await asyncio.wait_for(second, timeout=5)
+
+    try:
+        response = asyncio.run(run_cancelled_update())
+    finally:
+        release_first.set()
+
+    assert response.status_code == 200
+    saved = DispatchConfig.load(loop.config_path)
+    assert saved.workers[0].priority == 2
+    assert loop.config.workers[0].priority == 2
+    assert list(tmp_path.glob(".dispatch.yaml.*.tmp")) == []
+
+
+def test_internal_worker_config_preserves_shared_environment_alias(tmp_path) -> None:
+    shared_env = {"SHARED_VALUE": "same"}
+    raw_config = _config([
+        {
+            "name": "mock-a", "type": "mock", "enabled": True,
+            "task_types": ["decide", "execute"], "max_running": 1,
+            "priority": 0, "env": {},
+        },
+        {
+            "name": "mock-b", "type": "mock", "enabled": True,
+            "task_types": ["decide"], "max_running": 1,
+            "priority": 1, "env": {},
+        },
+    ]).model_dump(mode="json")
+    raw_config["workers"][0]["env"] = shared_env
+    raw_config["workers"][1]["env"] = shared_env
+    path = tmp_path / "dispatch.yaml"
+    path.write_text(yaml.safe_dump(raw_config, sort_keys=False), encoding="utf-8")
+    config = DispatchConfig.load(path)
+    loop = _Loop(path, config)
+    client = TestClient(create_internal_app(loop))
+    body = client.get("/internal/workers/config").json()
+    body["workers"][0]["priority"] = 2
+
+    response = client.put("/internal/workers/config", json=body)
+
+    assert response.status_code == 200
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["workers"][0]["env"] is saved["workers"][1]["env"]
+    assert saved["workers"][0]["priority"] == 2
+    assert DispatchConfig.load(path).workers[0].priority == 2
 
 
 def test_internal_worker_config_rejects_session_authored_launch_environment(tmp_path):
@@ -625,13 +924,16 @@ def test_write_dispatch_config_falls_back_when_bind_mount_replace_is_busy(
         ]
     )
     path = tmp_path / "dispatch.yaml"
-    path.write_text("workers: []\n", encoding="utf-8")
+    path.write_text(
+        yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )
     loop = _Loop(path, config)
 
     original_replace = Path.replace
 
     def busy_replace(self, target):
-        if self.name == ".dispatch.yaml.tmp":
+        if self.name.startswith(".dispatch.yaml.") and self.name.endswith(".tmp"):
             raise OSError(errno.EBUSY, "Device or resource busy")
         return original_replace(self, target)
 
@@ -641,4 +943,4 @@ def test_write_dispatch_config_falls_back_when_bind_mount_replace_is_busy(
 
     text = path.read_text(encoding="utf-8")
     assert "mock-1" in text
-    assert not (tmp_path / ".dispatch.yaml.tmp").exists()
+    assert list(tmp_path.glob(".dispatch.yaml.*.tmp")) == []

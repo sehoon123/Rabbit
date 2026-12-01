@@ -1,6 +1,6 @@
-# Local execution example — workers run directly on the dispatcher host and reuse the
-# machine's already-configured claude / codex / pi CLIs. No API keys, base URLs or models
-# are configured here; each CLI uses its own host configuration and credentials.
+# Local execution example. CLI workers reuse the host's configured claude, codex, or pi
+# credentials. An optional Pi SDK Execute worker instead reads its API key from an
+# environment placeholder and keeps the key out of this file.
 #
 # Usage:
 #   cp dispatch.local.example.yaml dispatch.yaml
@@ -53,7 +53,7 @@ local:
 #   http_proxy: "http://127.0.0.1:7897"
 #   all_proxy: "http://127.0.0.1:7897"
 
-# No API keys needed — the host CLIs are used as-is. Per-worker `env:` overrides common_env.
+# CLI workers need no keys here. Per-worker `env:` overrides common_env.
 workers:
   - name: "local-claude"
     type: "claudecode"
@@ -73,9 +73,10 @@ workers:
   #   max_running: 1
   #   priority: 2
 
-  # Execute-only Pi SDK adapter. It requires `npm ci --ignore-scripts --no-audit
-  # --no-fund` in cairn/pi-sdk and an exact built-in Pi 1.6.0 provider/model.
-  # Decide requires a separate Pi CLI worker/profile, such as local-pi above.
+  # Execute-only Pi SDK adapter. Run `npm ci --ignore-scripts --no-audit
+  # --no-fund` in cairn/pi-sdk first. Decide requires a separate Pi CLI worker,
+  # such as local-pi above. This explicit profile uses Commandcode's fixed route.
+  # Keep every field here in this worker env; only PI_API_KEY may be a placeholder.
   # - name: "local-pi-sdk"
   #   type: "pi"
   #   pi_execute_backend: sdk
@@ -83,6 +84,13 @@ workers:
   #   max_running: 1
   #   priority: 3
   #   env:
-  #     PI_PROVIDER: "anthropic"
-  #     PI_MODEL: "explicit-built-in-model-id"
-  #     PI_API_KEY: "${PI_API_KEY}"
+  #     PI_SDK_CUSTOM_PROVIDER: "commandcode-v1"
+  #     PI_PROVIDER: "rabbit-commandcode" # isolated from Pi's built-in provider namespace
+  #     PI_MODEL: "deepseek/deepseek-v4.1-flash"
+  #     PI_API_KEY: "${COMMANDCODE_API_KEY}"
+  #     PI_BASE_URL: "https://api.commandcode.ai/provider/v1"
+  #     PI_PROVIDER_API: "openai-completions"
+  #     PI_PROVIDER_AUTH_HEADER: "true"
+  #     PI_PROVIDER_HEADERS_JSON: '{"x-cmd-zdr":"1"}'
+  #     PI_MODEL_CONTEXT_WINDOW: "1000000"
+  #     PI_MODEL_MAX_TOKENS: "128000"

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from typing import Callable, Sequence
 
-from cairn.dispatcher.config import WorkerConfig
+from cairn.dispatcher.config import WorkerConfig, validate_pi_sdk_worker_environment
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.linux_supervisor import (
     LINUX_SUPERVISOR_ID,
@@ -84,7 +84,7 @@ _ADAPTER_ERROR_CODES = frozenset(
         "invalid_budget", "invalid_cancel_keys", "invalid_cancel_reason", "invalid_capture_result", "invalid_content_base64",
         "invalid_cwd", "invalid_diagnostic", "invalid_fact", "invalid_finish_result", "invalid_json",
         "invalid_keys", "invalid_message_type", "invalid_model", "invalid_pi_tool_call_id",
-        "invalid_prompt", "invalid_provider", "invalid_publish_existing_result", "invalid_publish_result", "invalid_read_result",
+        "invalid_prompt", "invalid_provider", "invalid_provider_config", "invalid_publish_existing_result", "invalid_publish_result", "invalid_read_result",
         "invalid_registry_digest", "invalid_request_id", "invalid_run_id", "invalid_start_keys",
         "invalid_step", "invalid_system_prompt", "invalid_terminate", "invalid_tool_arguments",
         "invalid_tool_description", "invalid_tool_keys", "invalid_tool_name", "invalid_tool_result_keys",
@@ -92,7 +92,8 @@ _ADAPTER_ERROR_CODES = frozenset(
         "model_not_found", "output_closed", "output_drain_timeout", "output_error",
         "output_frame_too_large", "output_queue_too_large", "output_write_aborted",
         "partial_frame_at_eof", "pi_package_unavailable", "pi_version_mismatch", "protocol_error",
-        "publish_artifact_mismatch", "read_artifact_mismatch", "read_content_mismatch",
+        "provider_destination_mismatch", "provider_redirect", "publish_artifact_mismatch",
+        "read_artifact_mismatch", "read_content_mismatch",
         "registry_digest_mismatch", "session_stopped", "teardown_timeout", "tool_call_aborted",
         "tool_schema_mismatch", "total_input_too_large", "total_output_too_large", "unknown_request_id",
         "unknown_tool", "unsupported_version",
@@ -101,9 +102,10 @@ _ADAPTER_ERROR_CODES = frozenset(
 _TERMINAL_OUTCOMES = frozenset(
     {
         "domain_finished", "session_ended", "cancelled", "deadline_exceeded",
-        "provider_error", "protocol_error", "input_error", "unexpected_eof",
+        "provider_destination_mismatch", "provider_error", "provider_redirect",
+        "protocol_error", "input_error", "unexpected_eof",
         "eof_before_start", "startup_error", "session_failed", "missing_api_key",
-        "model_not_found", "session_stopped",
+        "model_not_found", "invalid_provider_config", "session_stopped",
     }
 )
 _SUCCESS_TERMINALS = frozenset({"domain_finished", "session_ended"})
@@ -460,14 +462,28 @@ def encode_tool_result(result: ToolResult, request_id: int) -> dict[str, object]
 def build_child_environment(worker: WorkerConfig) -> dict[str, str]:
     if worker.type != "pi" or worker.pi_execute_backend != "sdk":
         raise PiSdkBridgeError("invalid_sdk_worker")
-    api_key = worker.env.get("PI_API_KEY", "")
-    if not api_key:
+    env = worker.env
+    if type(env) is not dict:
         raise PiSdkBridgeError("missing_sdk_environment")
+    api_key = env.get("PI_API_KEY", "")
+    if type(api_key) is not str or not api_key:
+        raise PiSdkBridgeError("missing_sdk_environment")
+    try:
+        provider_config = validate_pi_sdk_worker_environment(worker.name, env)
+    except (KeyError, TypeError, ValueError):
+        raise PiSdkBridgeError("invalid_provider_config") from None
     child: dict[str, str] = {"PI_API_KEY": api_key}
     for key in _ENV_ALLOWLIST:
-        value = worker.env.get(key, os.environ.get(key))
+        value = env.get(key, os.environ.get(key))
         if value:
             child[key] = value
+    if provider_config is not None:
+        child["PI_SDK_PROVIDER_CONFIG_JSON"] = json.dumps(
+            provider_config,
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
     return child
 
 
@@ -1343,9 +1359,6 @@ def run_pi_sdk_execute(
     model = worker.env.get("PI_MODEL", "")
     if not provider or not model or not worker.env.get("PI_API_KEY"):
         raise PiSdkBridgeError("missing_sdk_environment")
-    if any(worker.env.get(key, "").strip() for key in ("PI_BASE_URL", "PI_PROVIDER_API")):
-        raise PiSdkBridgeError("unsupported_sdk_routing")
-
     def lease_failed() -> bool:
         return lease is not None and getattr(lease, "failure", None) is not None
 

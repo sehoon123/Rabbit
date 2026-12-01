@@ -28,20 +28,29 @@ Both are inert unless this internal API is explicitly enabled.
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import errno
 import logging
 import os
 import secrets
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
-from cairn.dispatcher.config import DispatchConfig, WorkerConfig
+from cairn.dispatcher.config import (
+    DispatchConfig,
+    WorkerConfig,
+    _expand_env_placeholders,
+)
 from cairn.dispatcher.runtime import startup_healthcheck as startup_healthcheck_runtime
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -270,75 +279,137 @@ def _config_for_worker_test(
     return config, validated_worker
 
 
-def _remask_secrets(obj: Any) -> None:
-    """Replace real secret values with ${VAR} placeholders before writing YAML.
+_EDITABLE_WORKER_FIELDS = ("enabled", "task_types", "max_running", "priority")
 
-    At startup the dispatcher expands ${VAR} in dispatch.yaml to real values
-    (from its own environment, populated via docker `env_file: .env`). The
-    in-memory DispatchConfig therefore carries real secrets. When the
-    internal API writes the config back to dispatch.yaml (e.g. after a worker
-    edit from the UI), we must walk every env value and, if it matches a
-    known secret env var of this process, substitute it back to ${VAR_NAME}
-    so secrets never persist on disk in the YAML file.
-    """
-    # Build value -> "${VAR}" map from this process's environment, but only
-    # for entries that look like secrets (long, non-empty).
-    reverse_map: dict[str, str] = {}
-    for name, value in os.environ.items():
-        if not value or len(value) < 12:
+
+def _raw_config_with_worker_updates(
+    loop: "DispatcherLoop", config: DispatchConfig,
+) -> tuple[dict[str, Any], bytes]:
+    """Overlay validated UI worker changes onto raw YAML without expanding host fields."""
+    path = loop.config_path
+    try:
+        baseline_bytes = path.read_bytes()
+        raw_data = yaml.safe_load(baseline_bytes.decode("utf-8")) or {}
+        expanded_data = _expand_env_placeholders(raw_data)
+    except (OSError, UnicodeError, yaml.YAMLError, RecursionError) as exc:
+        raise ValueError("cannot preserve raw dispatcher config") from exc
+    baseline_config = DispatchConfig.from_raw_data(raw_data)
+    if (
+        type(raw_data) is not dict
+        or type(expanded_data) is not dict
+        or type(raw_data.get("workers")) is not list
+        or type(expanded_data.get("workers")) is not list
+        or len(raw_data["workers"]) != len(expanded_data["workers"])
+    ):
+        raise ValueError("cannot preserve raw dispatcher config")
+    lock = getattr(loop, "_config_lock", None)
+    if lock is None:
+        current = loop.config.model_copy(deep=True)
+    else:
+        with lock:
+            current = loop.config.model_copy(deep=True)
+    current_data = current.model_dump(mode="json")
+    updated_data = config.model_dump(mode="json")
+    if baseline_config.model_dump(mode="json") != current_data:
+        raise ValueError("dispatcher config changed outside settings transaction")
+    if {
+        key: value for key, value in current_data.items() if key != "workers"
+    } != {
+        key: value for key, value in updated_data.items() if key != "workers"
+    }:
+        raise ValueError("non-worker settings changed during worker settings write")
+
+    current_workers = {worker.name: worker for worker in current.workers}
+    updated_workers = {worker.name: worker for worker in config.workers}
+    if (
+        len(current_workers) != len(current.workers)
+        or len(updated_workers) != len(config.workers)
+        or list(current_workers) != list(updated_workers)
+    ):
+        raise ValueError("worker identities changed during worker settings write")
+    raw_indexes: dict[str, list[int]] = {}
+    for index, expanded_worker in enumerate(expanded_data["workers"]):
+        if type(expanded_worker) is not dict or type(expanded_worker.get("name")) is not str:
             continue
-        # Only treat as secret if the var name looks like a key/token secret.
-        upper = name.upper()
-        if not any(tag in upper for tag in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
-            continue
-        reverse_map.setdefault(value, "${" + name + "}")
+        raw_indexes.setdefault(expanded_worker["name"], []).append(index)
 
-    def _walk(node: Any) -> None:
-        if isinstance(node, dict):
-            for key, value in list(node.items()):
-                if isinstance(value, str) and value in reverse_map:
-                    node[key] = reverse_map[value]
-                elif isinstance(value, (dict, list)):
-                    _walk(value)
-        elif isinstance(node, list):
-            for i, value in enumerate(node):
-                if isinstance(value, str) and value in reverse_map:
-                    node[i] = reverse_map[value]
-                elif isinstance(value, (dict, list)):
-                    _walk(value)
-
-    if reverse_map:
-        _walk(obj)
+    output = copy.deepcopy(raw_data)
+    output_workers = list(output["workers"])
+    for name, current_worker in current_workers.items():
+        indexes = raw_indexes.get(name, [])
+        updated_worker = updated_workers[name]
+        if len(indexes) != 1:
+            raise ValueError("cannot match raw worker settings")
+        index = indexes[0]
+        raw_worker = raw_data["workers"][index]
+        expanded_worker = expanded_data["workers"][index]
+        if (
+            type(raw_worker) is not dict
+            or type(raw_worker.get("name")) is not str
+            or type(raw_worker.get("type")) is not str
+            or expanded_worker.get("type") != current_worker.type
+            or expanded_worker.get("pi_execute_backend", "cli")
+            != current_worker.pi_execute_backend
+            or updated_worker.type != current_worker.type
+            or updated_worker.pi_execute_backend != current_worker.pi_execute_backend
+            or updated_worker.env != current_worker.env
+        ):
+            raise ValueError("host-owned worker settings changed")
+        changed_fields = [
+            field for field in _EDITABLE_WORKER_FIELDS
+            if getattr(updated_worker, field) != getattr(current_worker, field)
+        ]
+        if changed_fields:
+            worker_output = copy.copy(output_workers[index])
+            for field in changed_fields:
+                worker_output[field] = copy.deepcopy(getattr(updated_worker, field))
+            output_workers[index] = worker_output
+    output["workers"] = output_workers
+    return output, baseline_bytes
 
 
 def _write_dispatch_config(loop: "DispatcherLoop", config: DispatchConfig) -> None:
     path = loop.config_path
-    data = config.model_dump(mode="json")
-    # Re-mask secrets: the in-memory config has ${VAR} placeholders expanded
-    # to real values (loaded at startup). When writing back to the YAML file
-    # we must substitute real values back to their ${VAR} placeholders so
-    # secrets never land in dispatch.yaml on disk. We map every secret env
-    # var of the dispatcher process back to its placeholder name.
-    _remask_secrets(data)
+    data, baseline_bytes = _raw_config_with_worker_updates(loop, config)
     text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-    tmp_path = path.with_name(f".{path.name}.tmp")
-    tmp_path.write_text(text, encoding="utf-8")
+    tmp_path: Path | None = None
     try:
-        tmp_path.replace(path)
-    except OSError as exc:
-        if exc.errno != errno.EBUSY:
-            raise
-        # Docker single-file bind mounts cannot be replaced by rename(2). Fall
-        # back to rewriting the mounted file in place while preserving the same
-        # validation-before-apply flow used by the normal atomic path.
-        with path.open("w", encoding="utf-8") as handle:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        reloaded = DispatchConfig.load(tmp_path)
+        if reloaded.model_dump(mode="json") != config.model_dump(mode="json"):
+            raise ValueError("raw dispatcher config changed during settings write")
+        if path.read_bytes() != baseline_bytes:
+            raise ValueError("dispatcher config changed during settings write")
         try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            LOG.debug("failed to remove temporary dispatcher config %s", tmp_path)
+            tmp_path.replace(path)
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                raise
+            # Docker single-file bind mounts cannot be replaced by rename(2).
+            # Recheck the baseline before rewriting the mounted file in place.
+            if path.read_bytes() != baseline_bytes:
+                raise ValueError("dispatcher config changed during settings write") from exc
+            with path.open("w", encoding="utf-8") as output:
+                output.write(text)
+                output.flush()
+                os.fsync(output.fileno())
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                LOG.debug("failed to remove temporary dispatcher config %s", tmp_path)
 
 
 def _validation_detail(exc: Exception) -> dict[str, str]:
@@ -568,6 +639,7 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
             raise HTTPException(status_code=401, detail="Internal authentication required")
 
     protected = [Depends(require_internal_token)]
+    settings_transaction_lock = asyncio.Lock()
 
     @app.get("/internal/health")
     def health() -> dict[str, Any]:
@@ -583,8 +655,7 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
     def worker_config() -> dict[str, Any]:
         return _workers_config_payload(loop)
 
-    @app.put(WORKER_CONFIG_PATH, dependencies=protected)
-    def update_worker_config(payload: dict[str, Any]) -> dict[str, Any]:
+    def apply_worker_config_update(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             workers = _validate_worker_payloads(loop, payload)
             config = _config_with_workers(loop, workers)
@@ -622,6 +693,29 @@ def create_internal_app(loop: "DispatcherLoop", *, internal_token: str | None = 
         else:  # pragma: no cover - compatibility fallback for older loops
             loop.config = config
         return _workers_config_payload(loop)
+
+    @app.put(WORKER_CONFIG_PATH, dependencies=protected)
+    async def update_worker_config(payload: dict[str, Any]) -> dict[str, Any]:
+        async with settings_transaction_lock:
+            transaction = asyncio.create_task(
+                run_in_threadpool(apply_worker_config_update, payload),
+            )
+            cancellation: asyncio.CancelledError | None = None
+            while True:
+                try:
+                    result = await asyncio.shield(transaction)
+                    break
+                except asyncio.CancelledError as exc:
+                    if transaction.cancelled():
+                        raise
+                    cancellation = exc
+                except BaseException:
+                    if cancellation is not None:
+                        raise cancellation
+                    raise
+            if cancellation is not None:
+                raise cancellation
+            return result
 
     @app.post(WORKER_TEST_PATH, dependencies=protected)
     def test_worker(payload: dict[str, Any]) -> dict[str, Any]:

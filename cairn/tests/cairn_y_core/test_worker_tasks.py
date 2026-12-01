@@ -197,6 +197,30 @@ def _decision_context(tmp_path, project, config):
     return content, identity, store, record
 
 
+@pytest.mark.parametrize("invalid_env", [None, {1: "invalid"}])
+def test_decide_task_entry_invalid_worker_checkpoints_without_launch(
+    tmp_path, invalid_env,
+) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    worker = config.workers[0]
+    worker.env = invalid_env
+
+    outcome = decide.run_decide_task(
+        config, client, FakeContainerManager(), project.project.id, worker,
+        identity, record["release_key"], record["commit_key"],
+        TaskCancellation(), store,
+    )
+
+    assert outcome == "needs_attention"
+    saved = store.load(project.project.id)
+    assert saved is not None
+    assert saved["status"] == "needs_attention"
+    assert saved["reason"] == "worker_identity_changed"
+
+
 def test_decision_cleanup_checkpoint_failure_precedes_worker_launch(
     monkeypatch, tmp_path,
 ) -> None:
@@ -2969,6 +2993,74 @@ def test_execute_conclude_fallback_preserves_finding(monkeypatch) -> None:
 
     assert outcome == "success"
     assert client.concluded == [("proj_001", "s001", "test-worker", "confirmed")]
+
+
+@pytest.mark.parametrize("mutation", ["nul", "null_env", "non_string_key"])
+def test_execute_task_entry_invalid_sdk_worker_releases_accepted_claim(
+    tmp_path, mutation: str,
+) -> None:
+    config = make_config()
+    worker = config.workers[0]
+    worker.type = "pi"
+    worker.pi_execute_backend = "sdk"
+    worker.task_types = ["execute"]
+    worker.env = {
+        "PI_PROVIDER": "anthropic",
+        "PI_MODEL": "model",
+        "PI_API_KEY": "secret",
+    }
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    identity = make_execute_identity()
+    store = StepRecoveryStore(tmp_path / "recovery")
+    store.save({
+        "project_id": project.project.id,
+        "step_id": step.id,
+        "status": "running",
+        "instance": [project.project.created_at, step.created_at],
+        "worker": worker.name,
+        "worker_identity": worker_identity(worker),
+        "submission_key": "submission-key",
+        "release_key": "release-key",
+        "commit_key": "commit-key",
+        "runtime_seq": 0,
+        "runtime_terminal_recorded": False,
+        "runtime_terminal_key": "terminal-key",
+        "cleanup_confirmed": False,
+        "cleanup_event_key": "cleanup-key",
+        "claim_attempts": 1,
+        "summary_attempts": 0,
+        "commit_attempts": 0,
+        "created_at": 0,
+        "retry_after": 0,
+        "execution_id": identity.execution_id,
+        "project_epoch": identity.project_epoch,
+        "generation": identity.generation,
+        "lease_expires_at": identity.lease_expires_at,
+        "session": None,
+        "graph_yaml": "graph",
+    })
+    if mutation == "nul":
+        worker.env = {**worker.env, "PI_API_KEY": "secret\x00mutated"}
+    elif mutation == "null_env":
+        worker.env = None
+    else:
+        worker.env = {1: "invalid"}
+
+    outcome = execute.run_execute_task(
+        config, client, FakeContainerManager(), project, "graph", step, worker,
+        identity, "release-key", "commit-key", TaskCancellation(),
+        recovery_store=store,
+    )
+
+    assert outcome == "needs_attention"
+    assert client.released == [(project.project.id, step.id, worker.name)]
+    saved = store.load(project.project.id, step.id)
+    assert saved is not None
+    assert saved["status"] == "needs_attention"
+    assert saved["reason"] == "worker_identity_changed"
+    assert saved["release_outcome"]["status_code"] == 200
 
 
 def test_execute_healthcheck_failure_releases_claim(monkeypatch) -> None:

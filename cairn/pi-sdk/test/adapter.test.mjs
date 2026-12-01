@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -18,11 +19,13 @@ import {
   ToolBroker,
   canonicalizeMediaType,
   createEmptyResourceLoader,
+  createPinnedProviderFetch,
   createSessionOptions,
   createToolDefinitions,
   installDomainFinishHook,
   isolateExecutable,
   normalizePiEvent,
+  parseSdkProviderConfig,
   runAdapter,
   runSession,
   stablePiToolCallId,
@@ -34,6 +37,28 @@ const fixture = JSON.parse(await readFile(new URL("./fixtures/start.json", impor
 const ARTIFACT_ID = `art_${"0".repeat(32)}`;
 const CONTENT = Buffer.from("evidence");
 const SHA = createHash("sha256").update(CONTENT).digest("hex");
+const CUSTOM_PROVIDER = Object.freeze({
+  name: "rabbit-commandcode",
+  baseUrl: "https://api.commandcode.ai/provider/v1",
+  api: "openai-completions",
+  authHeader: true,
+  headers: { "x-cmd-zdr": "1" },
+  models: [{
+    id: "deepseek/deepseek-v4.1-flash",
+    name: "deepseek/deepseek-v4.1-flash",
+    reasoning: false,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    compat: {
+      supportsStore: false,
+      supportsDeveloperRole: false,
+      supportsReasoningEffort: false,
+      maxTokensField: "max_tokens",
+    },
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
+  }],
+});
 
 function errorCode(fn, code) {
   assert.throws(fn, (error) => error instanceof ProtocolError && error.code === code);
@@ -85,7 +110,7 @@ function fakeSdk(sessionFactory, hooks = {}) {
   let options;
   const sdk = {
     ModelRuntime: { async create(value) {
-      hooks.created?.(value);
+      await hooks.created?.(value);
       return {
         async setRuntimeApiKey() { hooks.keySet?.(); },
         getModel(provider, id) { return { provider, id }; },
@@ -98,6 +123,7 @@ function fakeSdk(sessionFactory, hooks = {}) {
       options = value;
       const session = sessionFactory(() => options);
       session.agent ??= { finishTurn: undefined };
+      session.agent.streamFunction ??= async () => {};
       return { session };
     },
   };
@@ -127,6 +153,32 @@ function waitForExit(child, timeoutMs = 10_000) {
     }),
     new Promise((_, reject) => setTimeout(() => reject(new Error("child did not exit")), timeoutMs).unref()),
   ]);
+}
+
+function spawnLoopbackAdapter(env) {
+  return spawn(process.execPath, [
+    "--input-type=module",
+    "--eval",
+    "import { isolateExecutable, runAdapter } from './adapter.mjs'; const output = isolateExecutable(); try { await runAdapter({ output, testOnlyAllowLoopbackProvider: true }); } catch { process.exitCode = 1; }",
+  ], {
+    cwd: new URL("..", import.meta.url),
+    stdio: ["pipe", "pipe", "pipe"],
+    env,
+  });
+}
+
+async function listen(server) {
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.equal(typeof address, "object");
+  return `http://127.0.0.1:${address.port}`;
+}
+
+async function closeServer(server) {
+  await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
 }
 
 async function offlineAnthropicModel() {
@@ -190,6 +242,107 @@ test("generated fixture is the exact relative-budget registry boundary", () => {
   const changed = structuredClone(fixture);
   changed.tools[0].description += " changed";
   errorCode(() => validateStart(changed), "tool_schema_mismatch");
+});
+
+test("custom provider config is credential-free, bounded, and bound to the requested model", () => {
+  const start = {
+    ...fixture,
+    provider: "rabbit-commandcode",
+    model: "deepseek/deepseek-v4.1-flash",
+  };
+  assert.equal(parseSdkProviderConfig(undefined, fixture), null);
+  errorCode(() => parseSdkProviderConfig(undefined, start), "invalid_provider_config");
+  assert.deepEqual(parseSdkProviderConfig(JSON.stringify(CUSTOM_PROVIDER), start), CUSTOM_PROVIDER);
+  const loopback = { ...CUSTOM_PROVIDER, baseUrl: "http://127.0.0.1:8766/provider/v1" };
+  errorCode(() => parseSdkProviderConfig(JSON.stringify(loopback), start), "invalid_provider_config");
+  assert.deepEqual(
+    parseSdkProviderConfig(JSON.stringify(loopback), start, { testOnlyAllowLoopback: true }),
+    loopback,
+  );
+  for (const baseUrl of [
+    "http://@127.0.0.1:8766/provider/v1",
+    "http://127.0.0.1:8766//provider/v1",
+    "http://localhost:8766/provider/v1",
+  ]) {
+    errorCode(() => parseSdkProviderConfig(
+      JSON.stringify({ ...CUSTOM_PROVIDER, baseUrl }), start, { testOnlyAllowLoopback: true },
+    ), "invalid_provider_config");
+  }
+  errorCode(() => parseSdkProviderConfig(JSON.stringify({ ...CUSTOM_PROVIDER, apiKey: "secret" }), start), "invalid_provider_config");
+  errorCode(() => parseSdkProviderConfig(JSON.stringify({
+    ...CUSTOM_PROVIDER,
+    baseUrl: "http://remote.example.test",
+  }), start), "invalid_provider_config");
+  errorCode(() => parseSdkProviderConfig(JSON.stringify({
+    ...CUSTOM_PROVIDER,
+    headers: { Authorization: "secret" },
+  }), start), "invalid_provider_config");
+  errorCode(() => parseSdkProviderConfig(JSON.stringify({
+    ...CUSTOM_PROVIDER,
+    models: [{ ...CUSTOM_PROVIDER.models[0], id: "other-model" }],
+  }), start), "invalid_provider_config");
+  errorCode(() => parseSdkProviderConfig(JSON.stringify({
+    ...CUSTOM_PROVIDER,
+    headers: { "x-cmd-zdr": "1", "X-CMD-ZDR": "0" },
+  }), start), "invalid_provider_config");
+  errorCode(() => parseSdkProviderConfig(JSON.stringify({
+    ...CUSTOM_PROVIDER, authHeader: false,
+  }), start), "invalid_provider_config");
+  errorCode(() => parseSdkProviderConfig(JSON.stringify({
+    ...CUSTOM_PROVIDER, headers: { "x-cmd-zdr": "0" },
+  }), start), "invalid_provider_config");
+  errorCode(() => parseSdkProviderConfig(JSON.stringify({
+    ...CUSTOM_PROVIDER, baseUrl: `${CUSTOM_PROVIDER.baseUrl}?`,
+  }), start), "invalid_provider_config");
+  errorCode(() => parseSdkProviderConfig(JSON.stringify({
+    ...CUSTOM_PROVIDER, name: "anthropic",
+  }), { ...start, provider: "anthropic" }), "invalid_provider_config");
+  const credentialModel = "sk-review-sentinel";
+  const credentialProvider = structuredClone(CUSTOM_PROVIDER);
+  credentialProvider.models[0].id = credentialModel;
+  credentialProvider.models[0].name = credentialModel;
+  errorCode(() => parseSdkProviderConfig(
+    JSON.stringify(credentialProvider),
+    { ...start, model: credentialModel },
+    { apiKey: credentialModel },
+  ), "invalid_provider_config");
+  errorCode(() => parseSdkProviderConfig(JSON.stringify({
+    ...CUSTOM_PROVIDER,
+    models: [{
+      ...CUSTOM_PROVIDER.models[0],
+      compat: { ...CUSTOM_PROVIDER.models[0].compat, supportsStore: true },
+    }],
+  }), start), "invalid_provider_config");
+  errorCode(() => parseSdkProviderConfig('{"name":"a","name":"b"}', start), "invalid_provider_config");
+});
+
+test("provider fetch pins the exact endpoint and refuses redirects before replay", async () => {
+  let redirectedRequests = 0;
+  const destination = createServer((_request, response) => {
+    redirectedRequests += 1;
+    response.writeHead(200).end("unexpected");
+  });
+  const destinationUrl = await listen(destination);
+  const origin = createServer((_request, response) => {
+    response.writeHead(307, { location: `${destinationUrl}/stolen` }).end();
+  });
+  const originUrl = await listen(origin);
+  try {
+    const pinnedFetch = createPinnedProviderFetch(`${originUrl}/provider/v1`);
+    await assert.rejects(
+      pinnedFetch(`${originUrl}/provider/v1/chat/completions`, {
+        method: "POST", body: "credential-bearing request",
+      }),
+      (error) => error instanceof ProtocolError && error.code === "provider_redirect",
+    );
+    assert.equal(redirectedRequests, 0);
+    await assert.rejects(
+      pinnedFetch(`${originUrl}/other/chat/completions`, { method: "POST" }),
+      (error) => error instanceof ProtocolError && error.code === "provider_destination_mismatch",
+    );
+  } finally {
+    await Promise.all([closeServer(origin), closeServer(destination)]);
+  }
 });
 
 test("result matrix matches Python normalization, registration keys, partials, and zero-byte reads", () => {
@@ -398,6 +551,36 @@ test("installed Pi 1.6.0 accepts the clean configuration offline", async () => {
     await rm(privateDir, { recursive: true, force: true });
   }
 });
+
+test("installed Pi 1.6.0 loads the credential-free Commandcode provider offline", async () => {
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const privateDir = await mkdtemp(join(tmpdir(), "rabbit-pi-custom-provider-"));
+  try {
+    const modelsPath = join(privateDir, "models.json");
+    await writeFile(
+      modelsPath,
+      JSON.stringify({ providers: { "rabbit-commandcode": CUSTOM_PROVIDER } }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    const runtime = await sdk.ModelRuntime.create({
+      authPath: join(privateDir, "auth.json"),
+      modelsPath,
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    });
+    assert.equal(runtime.getError(), undefined);
+    await runtime.setRuntimeApiKey("rabbit-commandcode", "offline-placeholder");
+    const model = runtime.getModel("rabbit-commandcode", "deepseek/deepseek-v4.1-flash");
+    assert.equal(model?.baseUrl, "https://api.commandcode.ai/provider/v1");
+    assert.equal(model?.api, "openai-completions");
+    assert.equal(model?.contextWindow, 1_000_000);
+    assert.equal(model?.maxTokens, 128_000);
+    assert.deepEqual(model?.compat, CUSTOM_PROVIDER.models[0].compat);
+  } finally {
+    await rm(privateDir, { recursive: true, force: true });
+  }
+});
+
 
 test("real Pi loop fences finish before or after a sequential sibling and makes no provider follow-up", { timeout: 10_000 }, async () => {
   const sdk = await import("@earendil-works/pi-coding-agent");
@@ -874,8 +1057,212 @@ test("terminal output cap and terminal drain timeout reject successful outcomes"
   assert.equal(timedOutput.destroyed, true);
 });
 
+test("session temp directory is removed even when synchronous teardown throws", async () => {
+  let sessionDir;
+  const sdk = fakeSdk(() => ({
+    subscribe() { return () => {}; },
+    async prompt() {},
+    async abort() {},
+    dispose() { throw new Error("dispose failed"); },
+  }), { created: ({ authPath }) => { sessionDir = dirname(authPath); } });
+  await assert.rejects(runSession(fixture, {
+    sdk,
+    apiKey: "secret",
+    broker: new ToolBroker(async () => {}),
+    send: async () => {},
+    sessionAbortController: new AbortController(),
+  }), /dispose failed/);
+  await assert.rejects(stat(sessionDir), (error) => error.code === "ENOENT");
+});
+
+test("custom provider config reaches only a private ephemeral models file", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let loaded;
+  let mode;
+  const sdk = fakeSdk(() => ({
+    subscribe() { return () => {}; }, async prompt() {}, async abort() {}, dispose() {},
+  }), { created: async ({ modelsPath }) => {
+    loaded = JSON.parse(await readFile(modelsPath, "utf8"));
+    mode = (await stat(modelsPath)).mode & 0o777;
+  } });
+  const start = {
+    ...fixture,
+    provider: "rabbit-commandcode",
+    model: "deepseek/deepseek-v4.1-flash",
+  };
+  const completion = runAdapter({
+    input,
+    output,
+    env: {
+      PI_API_KEY: "secret",
+      PI_SDK_PROVIDER_CONFIG_JSON: JSON.stringify(CUSTOM_PROVIDER),
+    },
+    sdkLoader: async () => sdk,
+  });
+  input.write(`${JSON.stringify(start)}\n`);
+  await completion;
+  assert.deepEqual(loaded, { providers: { "rabbit-commandcode": CUSTOM_PROVIDER } });
+  assert.equal(mode, 0o600);
+  assert.ok(!JSON.stringify(loaded).includes("secret"));
+});
+
+test("test-only executable harness sends the real SDK wire shape and cleans secrets", async () => {
+  const requests = [];
+  const providerServer = createServer((request, response) => {
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      requests.push({
+        method: request.method,
+        url: request.url,
+        headers: request.headers,
+        body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+      });
+      const common = {
+        id: "chatcmpl-rabbit-test", object: "chat.completion.chunk",
+        created: 1_700_000_000, model: "deepseek/deepseek-v4.1-flash",
+      };
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write(`data: ${JSON.stringify({
+        ...common,
+        choices: [{ index: 0, delta: { role: "assistant", content: "done" }, finish_reason: null }],
+      })}\n\n`);
+      response.write(`data: ${JSON.stringify({
+        ...common,
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
+      })}\n\n`);
+      response.end("data: [DONE]\n\n");
+    });
+  });
+  const providerUrl = await listen(providerServer);
+  const privateTmp = await mkdtemp(join(tmpdir(), "rabbit-pi-wire-test-"));
+  const provider = structuredClone(CUSTOM_PROVIDER);
+  provider.baseUrl = `${providerUrl}/provider/v1`;
+  const child = spawnLoopbackAdapter({
+    ...process.env,
+    TMPDIR: privateTmp,
+    PI_API_KEY: "wire-secret",
+    PI_SDK_PROVIDER_CONFIG_JSON: JSON.stringify(provider),
+  });
+  const records = collectJsonl(child.stdout);
+  const stderr = [];
+  child.stderr.on("data", (chunk) => stderr.push(chunk));
+  child.stdin.write(`${JSON.stringify({
+    ...fixture,
+    provider: "rabbit-commandcode",
+    model: "deepseek/deepseek-v4.1-flash",
+    budget_ms: 10_000,
+  })}\n`);
+  try {
+    const exited = await waitForExit(child);
+    assert.equal(exited.code, 0);
+    assert.equal(exited.signal, null);
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    assert.equal(request.method, "POST");
+    assert.equal(request.url, "/provider/v1/chat/completions");
+    assert.equal(request.headers.authorization, "Bearer wire-secret");
+    assert.equal(request.headers["x-cmd-zdr"], "1");
+    assert.equal(request.body.model, "deepseek/deepseek-v4.1-flash");
+    assert.equal(request.body.stream, true);
+    assert.equal(request.body.stream_options.include_usage, true);
+    assert.ok(Array.isArray(request.body.messages) && request.body.messages.length > 0);
+    assert.deepEqual(request.body.tools.map((tool) => tool.function.name), TOOL_NAMES);
+    assert.equal(Number.isSafeInteger(request.body.max_tokens), true);
+    assert.equal("max_completion_tokens" in request.body, false);
+    assert.equal("store" in request.body, false);
+    assert.equal("reasoning_effort" in request.body, false);
+    assert.deepEqual(records.at(-1), {
+      v: 1, type: "terminal", outcome: "session_ended", exit_code: 0,
+    });
+    const stdoutJson = JSON.stringify(records);
+    assert.equal(stdoutJson.includes("wire-secret"), false);
+    assert.equal(Buffer.concat(stderr).length, 0);
+    assert.deepEqual(await readdir(privateTmp), []);
+  } finally {
+    child.kill("SIGKILL");
+    await closeServer(providerServer);
+    await rm(privateTmp, { recursive: true, force: true });
+  }
+});
+
+test("test-only executable real SDK refuses same-origin and cross-origin redirects", async () => {
+  let initialRequests = 0;
+  let sameOriginReplayRequests = 0;
+  let crossOriginReplayRequests = 0;
+  let redirectLocation;
+  const destination = createServer((request, response) => {
+    request.resume();
+    crossOriginReplayRequests += 1;
+    response.writeHead(200).end("unexpected");
+  });
+  const destinationUrl = await listen(destination);
+  const origin = createServer((request, response) => {
+    request.resume();
+    if (request.url === "/provider/v1/chat/completions") {
+      initialRequests += 1;
+      response.writeHead(307, { location: redirectLocation }).end();
+      return;
+    }
+    sameOriginReplayRequests += 1;
+    response.writeHead(200).end("unexpected");
+  });
+  const originUrl = await listen(origin);
+  const provider = structuredClone(CUSTOM_PROVIDER);
+  provider.baseUrl = `${originUrl}/provider/v1`;
+  const start = {
+    ...fixture,
+    provider: "rabbit-commandcode",
+    model: "deepseek/deepseek-v4.1-flash",
+    budget_ms: 10_000,
+  };
+
+  async function runRedirect(location) {
+    redirectLocation = location;
+    const child = spawnLoopbackAdapter({
+      ...process.env,
+      PI_API_KEY: "redirect-secret",
+      PI_SDK_PROVIDER_CONFIG_JSON: JSON.stringify(provider),
+    });
+    const records = collectJsonl(child.stdout);
+    const stderr = [];
+    child.stderr.on("data", (chunk) => stderr.push(chunk));
+    child.stdin.write(`${JSON.stringify(start)}\n`);
+    try {
+      const exited = await waitForExit(child);
+      assert.equal(exited.code, 1);
+      assert.deepEqual(records.at(-1), {
+        v: 1, type: "terminal", outcome: "provider_error", exit_code: 1,
+      });
+      assert.equal(JSON.stringify(records).includes("redirect-secret"), false);
+      assert.equal(Buffer.concat(stderr).length, 0);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  }
+
+  try {
+    await runRedirect(`${originUrl}/alternate`);
+    await runRedirect(`${destinationUrl}/stolen`);
+    assert.equal(initialRequests, 2);
+    assert.equal(sameOriginReplayRequests, 0);
+    assert.equal(crossOriginReplayRequests, 0);
+  } finally {
+    await Promise.all([closeServer(origin), closeServer(destination)]);
+  }
+});
+
 test("executable environment allowlist removes provider logs, headers, and ambient credentials", () => {
-  const env = { PI_API_KEY: "keep", PATH: "/bin", OPENAI_LOG: "debug", OPENAI_CUSTOM_HEADERS: "secret", AWS_SECRET_ACCESS_KEY: "secret" };
+  const env = {
+    PI_API_KEY: "keep",
+    PI_SDK_PROVIDER_CONFIG_JSON: JSON.stringify(CUSTOM_PROVIDER),
+    PATH: "/bin",
+    OPENAI_LOG: "debug",
+    OPENAI_CUSTOM_HEADERS: "secret",
+    AWS_SECRET_ACCESS_KEY: "secret",
+  };
   const stdout = new PassThrough();
   const stderr = new PassThrough();
   const protocol = isolateExecutable({ env, stdout, stderr });
@@ -884,7 +1271,11 @@ test("executable environment allowlist removes provider logs, headers, and ambie
   stdout.write("suppressed");
   stderr.write("suppressed");
   protocol.write(Buffer.from("protocol"));
-  assert.deepEqual(env, { PI_API_KEY: "keep", PATH: "/bin" });
+  assert.deepEqual(env, {
+    PI_API_KEY: "keep",
+    PI_SDK_PROVIDER_CONFIG_JSON: JSON.stringify(CUSTOM_PROVIDER),
+    PATH: "/bin",
+  });
   assert.ok(EXECUTABLE_ENV_ALLOWLIST.includes("NODE_EXTRA_CA_CERTS"));
   assert.equal(stdout.read().toString(), "protocol");
   assert.equal(stderr.readableLength, 0);

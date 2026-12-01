@@ -1193,6 +1193,64 @@ def test_local_startup_deduplicates_sdk_preflight_and_skips_disabled(
     assert "/opt/pi-cli" in report
 
 
+@pytest.mark.parametrize(
+    "mutation", [
+        "env_mapping", "missing_key", "blank_key", "sdk_cli_command",
+        "pi_cli_type", "nul_api_key", "surrogate_env",
+    ],
+)
+def test_local_startup_quarantines_mutated_sdk_worker_and_probes_healthy_peer(
+    monkeypatch,
+    mutation: str,
+) -> None:
+    config = _local_sdk_config()
+    healthy = config.workers[1].model_copy(
+        update={"name": "healthy-sdk", "env": dict(config.workers[1].env)},
+    )
+    malformed = healthy.model_copy(update={"name": "malformed-sdk"})
+    if mutation == "env_mapping":
+        malformed.env = None
+    elif mutation == "missing_key":
+        malformed.env = {
+            key: value for key, value in malformed.env.items() if key != "PI_API_KEY"
+        }
+    elif mutation == "blank_key":
+        malformed.env = {**malformed.env, "PI_API_KEY": " \t "}
+    elif mutation == "sdk_cli_command":
+        malformed.env = {**malformed.env, "PI_CLI_COMMAND_JSON": '["pi"]'}
+    elif mutation == "pi_cli_type":
+        malformed.env = {**malformed.env, "PI_CLI": 1}
+    elif mutation == "nul_api_key":
+        malformed.env = {**malformed.env, "PI_API_KEY": "secret\x00suffix"}
+    else:
+        malformed.env = {**malformed.env, "HOME": "invalid\ud800home"}
+    config.workers = [config.workers[0], malformed, healthy]
+    sdk_calls = 0
+
+    def adapter_argv():
+        nonlocal sdk_calls
+        sdk_calls += 1
+        return "/usr/bin/node", "/app/adapter.mjs"
+
+    monkeypatch.setattr(startup_healthcheck, "default_adapter_argv", adapter_argv)
+    monkeypatch.setattr(
+        loop_module.DispatcherLoop,
+        "_probe_local_cli",
+        staticmethod(lambda binary, **_kwargs: ((binary,), True, True)),
+    )
+    loop = _bare_loop(config)
+
+    loop._run_local_binary_check()
+
+    assert sdk_calls == 1
+    assert loop.local_startup_unready_workers == {"malformed-sdk"}
+    assert loop._local_ready_sdk is True
+    assert loop._local_ready_worker_signatures == {
+        loop._local_probe_signature(healthy),
+        loop._local_probe_signature(config.workers[0]),
+    }
+
+
 # --------------------------------------------------------------------------- drivers
 
 

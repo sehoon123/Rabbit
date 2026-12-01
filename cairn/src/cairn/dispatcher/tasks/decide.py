@@ -55,6 +55,7 @@ from cairn.dispatcher.runtime.fs import (
     restrict_private_file_descriptor,
 )
 from cairn.dispatcher.runtime.local_backend import LocalBackend
+from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.tasks.common import (
     cancel_reason,
     did_timeout,
@@ -1059,6 +1060,18 @@ def _run_decide_task(
         return "needs_attention"
     if record.get("release_key") != release_key or record.get("commit_key") != commit_key:
         record.update(status="needs_attention", reason="recovery_key_changed")
+        recovery_store.save(record)
+        return "needs_attention"
+    try:
+        task_worker_identity = worker_identity(worker)
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        task_worker_identity = None
+    if record.get("worker_identity") != task_worker_identity:
+        record.update(
+            status="needs_attention",
+            reason="worker_identity_changed",
+            retry_after=0,
+        )
         recovery_store.save(record)
         return "needs_attention"
     if record["status"] == "done":

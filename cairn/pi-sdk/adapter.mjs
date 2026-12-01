@@ -2,7 +2,7 @@
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -21,7 +21,8 @@ export const MAX_OUTPUT_QUEUE_BYTES = 16 * 1024 * 1024;
 export const MAX_RUN_SECONDS = 60 * 60;
 export const DEFAULT_DRAIN_GRACE_MS = 1_000;
 export const EXECUTABLE_ENV_ALLOWLIST = Object.freeze([
-  "PI_API_KEY", "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TZ",
+  "PI_API_KEY", "PI_SDK_PROVIDER_CONFIG_JSON",
+  "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TZ",
   "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
   "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 ]);
@@ -31,6 +32,13 @@ const SUCCESS_OUTCOMES = new Set(["domain_finished", "session_ended"]);
 const STOP_CATEGORIES = Object.freeze({
   stop: "stop", toolUse: "tool_use", length: "length", error: "error", aborted: "aborted",
 });
+const MAX_PROVIDER_CONFIG_BYTES = 64 * 1024;
+const PROVIDER_APIS = new Set(["openai-completions"]);
+const ALLOWED_PROVIDER_HEADERS = new Set(["x-cmd-zdr"]);
+const PROVIDER_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]"]);
+const COMMANDCODE_PROVIDER = "rabbit-commandcode";
+const COMMANDCODE_BASE_URL = "https://api.commandcode.ai/provider/v1";
 
 export class ProtocolError extends Error {
   constructor(code) {
@@ -222,6 +230,105 @@ export function validateStart(value, { registry = REGISTRY } = {}) {
   }
   if (value.tool_registry_sha256 !== registry.sha256) fail("registry_digest_mismatch");
   return value;
+}
+
+export function parseSdkProviderConfig(raw, start, {
+  testOnlyAllowLoopback = false, apiKey,
+} = {}) {
+  if (raw === undefined || raw === "") {
+    if (start?.provider === COMMANDCODE_PROVIDER) fail("invalid_provider_config");
+    return null;
+  }
+  try {
+    boundedString(raw, 2, MAX_PROVIDER_CONFIG_BYTES, "invalid_provider_config");
+    rejectDuplicateJsonMembers(raw);
+    const provider = JSON.parse(raw);
+    exactKeys(provider, ["name", "baseUrl", "api", "authHeader", "headers", "models"], "invalid_provider_config");
+    if (provider.name !== COMMANDCODE_PROVIDER || provider.name !== start.provider) {
+      fail("invalid_provider_config");
+    }
+    boundedString(provider.baseUrl, 1, 2048, "invalid_provider_config");
+    if (!/^[\x21-\x7e]+$/u.test(provider.baseUrl)
+      || ["\\", "?", "#"].some((character) => provider.baseUrl.includes(character))) {
+      fail("invalid_provider_config");
+    }
+    let baseUrl;
+    try { baseUrl = new URL(provider.baseUrl); } catch { fail("invalid_provider_config"); }
+    const testLoopback = testOnlyAllowLoopback
+      && baseUrl?.protocol === "http:"
+      && LOOPBACK_HOSTS.has(baseUrl.hostname.toLowerCase())
+      && baseUrl.pathname === "/provider/v1"
+      && provider.baseUrl === baseUrl.href;
+    if (!baseUrl || baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash
+      || (provider.baseUrl !== COMMANDCODE_BASE_URL && !testLoopback)) {
+      fail("invalid_provider_config");
+    }
+    if (!PROVIDER_APIS.has(provider.api) || provider.authHeader !== true) {
+      fail("invalid_provider_config");
+    }
+    if (!isRecord(provider.headers) || Object.keys(provider.headers).length !== 1) {
+      fail("invalid_provider_config");
+    }
+    const seenHeaderNames = new Set();
+    for (const [name, value] of Object.entries(provider.headers)) {
+      const normalizedName = name.toLowerCase();
+      if (!PROVIDER_HEADER_NAME.test(name) || !ALLOWED_PROVIDER_HEADERS.has(normalizedName)
+        || seenHeaderNames.has(normalizedName) || value !== "1") {
+        fail("invalid_provider_config");
+      }
+      seenHeaderNames.add(normalizedName);
+    }
+    if (!Array.isArray(provider.models) || provider.models.length !== 1) fail("invalid_provider_config");
+    const model = provider.models[0];
+    exactKeys(model, [
+      "id", "name", "reasoning", "input", "cost", "compat", "contextWindow", "maxTokens",
+    ], "invalid_provider_config");
+    if (model.id !== start.model || model.name !== start.model
+      || !/^[A-Za-z0-9._:/-]{1,512}$/.test(model.id) || model.reasoning !== false
+      || !Array.isArray(model.input) || model.input.length !== 1 || model.input[0] !== "text"
+      || (typeof apiKey === "string" && apiKey.trim() && model.id.includes(apiKey.trim()))) {
+      fail("invalid_provider_config");
+    }
+    exactKeys(model.cost, ["input", "output", "cacheRead", "cacheWrite"], "invalid_provider_config");
+    if (Object.values(model.cost).some((value) => value !== 0)) fail("invalid_provider_config");
+    exactKeys(model.compat, [
+      "supportsStore", "supportsDeveloperRole", "supportsReasoningEffort", "maxTokensField",
+    ], "invalid_provider_config");
+    if (model.compat.supportsStore !== false || model.compat.supportsDeveloperRole !== false
+      || model.compat.supportsReasoningEffort !== false || model.compat.maxTokensField !== "max_tokens") {
+      fail("invalid_provider_config");
+    }
+    if (!Number.isSafeInteger(model.contextWindow) || model.contextWindow < 1
+      || !Number.isSafeInteger(model.maxTokens) || model.maxTokens < 1
+      || model.maxTokens > model.contextWindow) {
+      fail("invalid_provider_config");
+    }
+    return provider;
+  } catch {
+    fail("invalid_provider_config");
+  }
+}
+
+export function createPinnedProviderFetch(baseUrl, fetchImpl = globalThis.fetch) {
+  if (typeof fetchImpl !== "function") fail("invalid_provider_config");
+  let configured;
+  try { configured = new URL(baseUrl); } catch { fail("invalid_provider_config"); }
+  const basePath = configured.pathname.replace(/\/+$/u, "");
+  const expected = new URL(configured.href);
+  expected.pathname = `${basePath}/chat/completions`;
+  const expectedUrl = expected.href;
+  return async (input, init = {}) => {
+    const rawUrl = typeof input === "string" || input instanceof URL ? input : input?.url;
+    let target;
+    try { target = new URL(rawUrl); } catch { fail("provider_destination_mismatch"); }
+    if (target.href !== expectedUrl) fail("provider_destination_mismatch");
+    const response = await fetchImpl(input, { ...init, redirect: "manual" });
+    if (response.status >= 300 && response.status < 400) fail("provider_redirect");
+    if (response.redirected || (response.url && response.url !== expectedUrl)) {
+      fail("provider_redirect");
+    }
+    return response;
+  };
 }
 
 export function validateCancel(value) {
@@ -608,9 +715,15 @@ export function installDomainFinishHook(session, broker) {
 }
 
 export async function runSession(start, {
-  sdk, apiKey, broker, send, sessionAbortController, onSession = () => {}, isStopped = () => false,
+  sdk, apiKey, providerConfigJson, broker, send, sessionAbortController,
+  onSession = () => {}, isStopped = () => false,
+  testOnlyAllowLoopbackProvider = false,
 }) {
   if (typeof apiKey !== "string" || !apiKey) fail("missing_api_key");
+  const providerConfig = parseSdkProviderConfig(providerConfigJson, start, {
+    testOnlyAllowLoopback: testOnlyAllowLoopbackProvider,
+    apiKey,
+  });
   const throwIfStopped = () => {
     if (isStopped() || sessionAbortController.signal.aborted) fail("session_stopped");
   };
@@ -622,10 +735,19 @@ export async function runSession(start, {
   let providerFailed = false;
   try {
     throwIfStopped();
+    const modelsPath = providerConfig ? join(privateDir, "models.json") : null;
+    if (modelsPath) {
+      await writeFile(
+        modelsPath,
+        JSON.stringify({ providers: { [start.provider]: providerConfig } }),
+        { encoding: "utf8", mode: 0o600, flag: "wx" },
+      );
+    }
     const modelRuntime = await sdk.ModelRuntime.create({
-      authPath: join(privateDir, "auth.json"), modelsPath: null,
+      authPath: join(privateDir, "auth.json"), modelsPath,
       allowModelNetwork: false, refreshOnCreate: false, signal: sessionAbortController.signal,
     });
+    if (modelRuntime.getError?.()) fail("invalid_provider_config");
     throwIfStopped();
     await modelRuntime.setRuntimeApiKey(start.provider, apiKey, { signal: sessionAbortController.signal });
     throwIfStopped();
@@ -634,6 +756,14 @@ export async function runSession(start, {
     const options = createSessionOptions(start, sdk, broker, sessionAbortController.signal, modelRuntime, model, privateDir);
     const created = await sdk.createAgentSession(options);
     session = created.session;
+    if (providerConfig) {
+      const originalStreamFunction = session.agent?.streamFunction;
+      if (typeof originalStreamFunction !== "function") fail("invalid_provider_config");
+      const pinnedFetch = createPinnedProviderFetch(providerConfig.baseUrl);
+      session.agent.streamFunction = (requestModel, context, requestOptions = {}) => (
+        originalStreamFunction(requestModel, context, { ...requestOptions, fetch: pinnedFetch })
+      );
+    }
     restoreFinishTurn = installDomainFinishHook(session, broker);
     onSession(session);
     throwIfStopped();
@@ -650,10 +780,19 @@ export async function runSession(start, {
     await session.prompt(start.prompt);
     return providerFailed ? "provider_error" : broker.domainFinished ? "domain_finished" : "session_ended";
   } finally {
-    unsubscribe();
-    restoreFinishTurn();
-    session?.dispose();
-    await rm(privateDir, { recursive: true, force: true });
+    try {
+      try {
+        unsubscribe();
+      } finally {
+        try {
+          restoreFinishTurn();
+        } finally {
+          session?.dispose();
+        }
+      }
+    } finally {
+      await rm(privateDir, { recursive: true, force: true });
+    }
   }
 }
 
@@ -808,6 +947,7 @@ export function runAdapter({
   sdkLoader = loadSdk,
   writerOptions = {},
   drainGraceMs = DEFAULT_DRAIN_GRACE_MS,
+  testOnlyAllowLoopbackProvider = false,
 } = {}) {
   const decoder = new JsonlDecoder();
   const sessionAbortController = new AbortController();
@@ -923,7 +1063,9 @@ export function runAdapter({
       sessionPromise = Promise.resolve()
         .then(() => sdkLoader())
         .then((sdk) => runSession(start, {
-          sdk, apiKey: env.PI_API_KEY, broker, send, sessionAbortController,
+          sdk, apiKey: env.PI_API_KEY,
+          providerConfigJson: env.PI_SDK_PROVIDER_CONFIG_JSON,
+          broker, send, sessionAbortController, testOnlyAllowLoopbackProvider,
           onSession: (value) => { activeSession = value; }, isStopped: () => stopped,
         }));
       sessionPromise.then(

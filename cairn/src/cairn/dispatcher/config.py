@@ -7,6 +7,7 @@ import re
 from importlib import resources
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -21,6 +22,30 @@ LocalCompletedAction = Literal["keep", "remove"]
 PiExecuteBackend = Literal["cli", "sdk"]
 
 _HOST_OS_NAME = os.name
+_PI_SDK_CUSTOM_PROVIDER_ENV = "PI_SDK_CUSTOM_PROVIDER"
+_PI_SDK_COMMANDCODE_PROFILE = "commandcode-v1"
+_PI_SDK_COMMANDCODE_PROVIDER = "rabbit-commandcode"
+_PI_SDK_COMMANDCODE_BASE_URL = "https://api.commandcode.ai/provider/v1"
+_PI_SDK_ROUTE_KEYS = (
+    _PI_SDK_CUSTOM_PROVIDER_ENV,
+    "PI_BASE_URL",
+    "PI_PROVIDER_API",
+    "PI_PROVIDER_AUTH_HEADER",
+    "PI_PROVIDER_HEADERS_JSON",
+)
+_PI_SDK_REQUIRED_OWN_ENV_KEYS = (
+    _PI_SDK_CUSTOM_PROVIDER_ENV,
+    "PI_PROVIDER",
+    "PI_MODEL",
+    "PI_API_KEY",
+    "PI_BASE_URL",
+    "PI_PROVIDER_API",
+    "PI_PROVIDER_AUTH_HEADER",
+    "PI_PROVIDER_HEADERS_JSON",
+)
+_PI_SDK_METADATA_ENV_KEYS = tuple(
+    key for key in _PI_SDK_REQUIRED_OWN_ENV_KEYS if key != "PI_API_KEY"
+) + ("PI_MODEL_CONTEXT_WINDOW", "PI_MODEL_MAX_TOKENS")
 
 WORKER_ENV_KEYS: dict[WorkerType, tuple[str, ...]] = {
     "claudecode": (
@@ -214,9 +239,16 @@ class WorkerConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_env(self) -> "WorkerConfig":
+        validate_worker_environment(self.name, self.env)
         if self.type != "pi" and self.pi_execute_backend != "cli":
             raise ValueError("pi_execute_backend is supported only for Pi workers")
         if self.type == "pi":
+            provider_api = self.env.get("PI_PROVIDER_API")
+            if provider_api in {"openai", "openai-chat-completions"}:
+                # Pi's custom-provider schema calls the Chat Completions
+                # adapter ``openai-completions``.  Accept common operator
+                # spellings but keep one canonical value at runtime.
+                self.env = {**self.env, "PI_PROVIDER_API": "openai-completions"}
             if self.pi_execute_backend == "sdk":
                 if self.task_types != ["execute"]:
                     raise ValueError(
@@ -231,25 +263,12 @@ class WorkerConfig(BaseModel):
                     raise ValueError(
                         f"worker {self.name} missing Pi SDK env names: {', '.join(missing)}"
                     )
-                unsupported = [
-                    key for key in ("PI_BASE_URL", "PI_PROVIDER_API")
-                    if self.env.get(key, "").strip()
-                ]
-                if unsupported:
-                    raise ValueError(
-                        f"worker {self.name} Pi SDK Execute does not support routing env names: "
-                        f"{', '.join(unsupported)}"
-                    )
-                if self.env.get("PI_CLI_COMMAND_JSON", "").strip():
-                    raise ValueError(
-                        f"worker {self.name} Pi SDK Execute does not support PI_CLI_COMMAND_JSON"
-                    )
-            provider_api = self.env.get("PI_PROVIDER_API")
-            if provider_api in {"openai", "openai-chat-completions"}:
-                # Pi's custom-provider schema calls the Chat Completions
-                # adapter ``openai-completions``.  Accept common operator
-                # spellings but keep one canonical value at runtime.
-                self.env = {**self.env, "PI_PROVIDER_API": "openai-completions"}
+                self.env = {
+                    **self.env,
+                    "PI_PROVIDER": self.env["PI_PROVIDER"].strip(),
+                    "PI_MODEL": self.env["PI_MODEL"].strip(),
+                }
+                validate_pi_sdk_worker_environment(self.name, self.env)
             _validate_optional_positive_int_env(self.name, self.env, "PI_MODEL_CONTEXT_WINDOW")
             command_json = self.env.get("PI_CLI_COMMAND_JSON", "").strip()
             if command_json:
@@ -294,6 +313,10 @@ class DispatchConfig(BaseModel):
             if not isinstance(worker_env, dict):
                 merged_workers.append(worker)
                 continue
+            if worker.get("type") == "pi" and worker.get("pi_execute_backend", "cli") == "sdk":
+                _validate_pi_sdk_env_provenance(
+                    str(worker.get("name", "<unnamed>")), common_env, worker_env,
+                )
             worker_copy = dict(worker)
             worker_copy["env"] = {**common_env, **worker_env}
             merged_workers.append(worker_copy)
@@ -351,16 +374,353 @@ class DispatchConfig(BaseModel):
         return self
 
     @classmethod
-    def load(cls, path: Path) -> "DispatchConfig":
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        _expand_env_placeholders(data)
+    def from_raw_data(cls, raw_data: Any) -> "DispatchConfig":
+        """Validate one already-parsed raw document with the exact load semantics."""
+        raw_data = raw_data or {}
+        data = _expand_env_placeholders(raw_data)
+        _reject_pi_sdk_metadata_placeholders(raw_data, data)
         config = cls.model_validate(data)
         validate_prompt_resources(config.runtime.prompt_group)
         return config
 
+    @classmethod
+    def load(cls, path: Path) -> "DispatchConfig":
+        raw_data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return cls.from_raw_data(raw_data)
+
 
 _ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\$\{[^{}]*\}")
+_PI_SDK_PROVIDER_APIS = frozenset({"openai-completions"})
+_PI_SDK_ALLOWED_HEADERS = frozenset({"x-cmd-zdr"})
+_PI_SDK_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_PI_SDK_PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_PI_SDK_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,512}$")
+
+
+def _validate_pi_sdk_env_provenance(
+    worker_name: str,
+    common_env: dict[str, Any],
+    worker_env: dict[str, Any],
+) -> None:
+    inherited_route_keys = [
+        key for key in _PI_SDK_ROUTE_KEYS
+        if key not in worker_env and str(common_env.get(key, "")).strip()
+    ]
+    if inherited_route_keys:
+        raise ValueError(
+            f"worker {worker_name} Pi SDK custom routing must be declared in the "
+            f"worker env, not common_env: {', '.join(inherited_route_keys)}"
+        )
+    own_route_keys = [
+        key for key in _PI_SDK_ROUTE_KEYS
+        if str(worker_env.get(key, "")).strip()
+    ]
+    if not own_route_keys:
+        return
+    profile = str(worker_env.get(_PI_SDK_CUSTOM_PROVIDER_ENV, "")).strip()
+    if profile != _PI_SDK_COMMANDCODE_PROFILE:
+        raise ValueError(
+            f"worker {worker_name} Pi SDK custom routing requires "
+            f"{_PI_SDK_CUSTOM_PROVIDER_ENV}={_PI_SDK_COMMANDCODE_PROFILE}"
+        )
+    missing = [
+        key for key in _PI_SDK_REQUIRED_OWN_ENV_KEYS
+        if not str(worker_env.get(key, "")).strip()
+    ]
+    if missing:
+        raise ValueError(
+            f"worker {worker_name} Pi SDK custom routing requires worker env names: "
+            f"{', '.join(missing)}"
+        )
+
+
+def _reject_pi_sdk_metadata_placeholders(raw_data: Any, data: Any) -> None:
+    if (
+        type(raw_data) is not dict
+        or type(raw_data.get("workers")) is not list
+        or type(data) is not dict
+        or type(data.get("workers")) is not list
+    ):
+        return
+    common_env = raw_data.get("common_env", {})
+    if type(common_env) is not dict:
+        common_env = {}
+    for index, raw_worker in enumerate(raw_data["workers"]):
+        if type(raw_worker) is not dict or index >= len(data["workers"]):
+            continue
+        worker = data["workers"][index]
+        if type(worker) is not dict:
+            continue
+        if (
+            worker.get("type") != "pi"
+            or worker.get("pi_execute_backend", "cli") != "sdk"
+        ):
+            continue
+        selector_placeholders = [
+            key for key in ("type", "pi_execute_backend")
+            if _ENV_PLACEHOLDER_RE.search(str(raw_worker.get(key, ""))) is not None
+        ]
+        if selector_placeholders:
+            name = str(raw_worker.get("name", "<unnamed>"))
+            raise ValueError(
+                f"worker {name} selectors must be literal: "
+                f"{', '.join(selector_placeholders)}"
+            )
+        if type(raw_worker.get("env")) is not dict:
+            continue
+        env = {**common_env, **raw_worker["env"]}
+        if not any(str(env.get(key, "")).strip() for key in _PI_SDK_ROUTE_KEYS):
+            continue
+        placeholders = [
+            key for key in _PI_SDK_METADATA_ENV_KEYS
+            if _ENV_PLACEHOLDER_RE.search(str(env.get(key, ""))) is not None
+        ]
+        if placeholders:
+            name = str(raw_worker.get("name", "<unnamed>"))
+            raise ValueError(
+                f"worker {name} Pi SDK custom provider metadata must not contain "
+                f"environment placeholders: {', '.join(placeholders)}"
+            )
+
+
+def _pi_sdk_env_value(worker_name: str, env: dict[str, Any], key: str) -> str:
+    value = env.get(key, "")
+    if type(value) is not str:
+        raise ValueError(f"worker {worker_name} env {key} must be a string")
+    return value.strip()
+
+
+def validate_worker_environment(worker_name: str, env: Any) -> dict[str, str]:
+    """Reject environment state that cannot cross a subprocess boundary."""
+    if type(env) is not dict:
+        raise ValueError(f"worker {worker_name} env must be a mapping")
+    for key, value in env.items():
+        if (
+            type(key) is not str
+            or not key
+            or "=" in key
+            or "\x00" in key
+            or type(value) is not str
+            or "\x00" in value
+        ):
+            raise ValueError(f"worker {worker_name} has an invalid environment")
+        try:
+            key.encode("utf-8", errors="strict")
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"worker {worker_name} has a non-UTF-8 environment"
+            ) from exc
+    return env
+
+
+def validate_pi_sdk_worker_environment(
+    worker_name: str, env: Any,
+) -> dict[str, Any] | None:
+    """Validate all mutable SDK worker environment state before admission."""
+    env = validate_worker_environment(worker_name, env)
+    configured_command = env.get("PI_CLI_COMMAND_JSON", "").strip()
+    if configured_command:
+        raise ValueError(
+            f"worker {worker_name} Pi SDK Execute does not support PI_CLI_COMMAND_JSON"
+        )
+    for key in ("PI_PROVIDER", "PI_MODEL"):
+        value = env.get(key)
+        if (
+            type(value) is not str
+            or not value
+            or value != value.strip()
+            or _UNRESOLVED_PLACEHOLDER_RE.search(value) is not None
+        ):
+            raise ValueError(f"worker {worker_name} env {key} must be canonical")
+    api_key = env.get("PI_API_KEY")
+    if (
+        type(api_key) is not str
+        or not api_key
+        or _UNRESOLVED_PLACEHOLDER_RE.search(api_key) is not None
+        or any(ord(character) < 0x21 or ord(character) > 0x7e for character in api_key)
+    ):
+        raise ValueError(f"worker {worker_name} PI_API_KEY must be printable ASCII")
+    return build_pi_sdk_provider_config(worker_name, env)
+
+
+def build_pi_sdk_provider_config(
+    worker_name: str, env: dict[str, str],
+) -> dict[str, Any] | None:
+    """Validate and build a credential-free Pi SDK custom-provider document."""
+    route_values = {
+        key: _pi_sdk_env_value(worker_name, env, key) for key in _PI_SDK_ROUTE_KEYS
+    }
+    if not any(route_values.values()):
+        if _pi_sdk_env_value(worker_name, env, "PI_PROVIDER") == _PI_SDK_COMMANDCODE_PROVIDER:
+            raise ValueError(
+                f"worker {worker_name} {_PI_SDK_COMMANDCODE_PROVIDER} requires "
+                f"{_PI_SDK_CUSTOM_PROVIDER_ENV}={_PI_SDK_COMMANDCODE_PROFILE}"
+            )
+        return None
+    if route_values[_PI_SDK_CUSTOM_PROVIDER_ENV] != _PI_SDK_COMMANDCODE_PROFILE:
+        raise ValueError(
+            f"worker {worker_name} Pi SDK custom routing requires "
+            f"{_PI_SDK_CUSTOM_PROVIDER_ENV}={_PI_SDK_COMMANDCODE_PROFILE}"
+        )
+    missing = [
+        key for key in _PI_SDK_REQUIRED_OWN_ENV_KEYS
+        if not _pi_sdk_env_value(worker_name, env, key)
+    ]
+    if missing:
+        raise ValueError(
+            f"worker {worker_name} Pi SDK custom routing requires env names: "
+            f"{', '.join(missing)}"
+        )
+    if any(
+        _UNRESOLVED_PLACEHOLDER_RE.search(
+            _pi_sdk_env_value(worker_name, env, key),
+        ) is not None
+        for key in _PI_SDK_METADATA_ENV_KEYS
+    ):
+        raise ValueError(
+            f"worker {worker_name} Pi SDK custom routing has unresolved metadata placeholders"
+        )
+
+    base_url = route_values["PI_BASE_URL"]
+    if (
+        len(base_url.encode("utf-8")) > 2048
+        or any(ord(character) < 0x21 or ord(character) > 0x7e for character in base_url)
+        or any(character in base_url for character in ("\\", "?", "#"))
+    ):
+        raise ValueError(f"worker {worker_name} PI_BASE_URL must be a safe absolute URL")
+    try:
+        parsed_url = urlsplit(base_url)
+        _ = parsed_url.port
+    except ValueError as exc:
+        raise ValueError(
+            f"worker {worker_name} PI_BASE_URL must be a safe absolute URL"
+        ) from exc
+    if (
+        not parsed_url.hostname
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or parsed_url.query
+        or parsed_url.fragment
+        or base_url != _PI_SDK_COMMANDCODE_BASE_URL
+    ):
+        raise ValueError(
+            f"worker {worker_name} PI_BASE_URL must be the fixed Commandcode endpoint"
+        )
+
+    provider_api = route_values["PI_PROVIDER_API"]
+    if provider_api not in _PI_SDK_PROVIDER_APIS:
+        raise ValueError(
+            f"worker {worker_name} PI_PROVIDER_API is not supported by Pi SDK"
+        )
+
+    auth_header_value = route_values["PI_PROVIDER_AUTH_HEADER"].lower()
+    if auth_header_value != "true":
+        raise ValueError(
+            f"worker {worker_name} PI_PROVIDER_AUTH_HEADER must be true"
+        )
+    auth_header = True
+
+    headers_json = route_values["PI_PROVIDER_HEADERS_JSON"]
+    if len(headers_json.encode("utf-8")) > 8192:
+        raise ValueError(
+            f"worker {worker_name} PI_PROVIDER_HEADERS_JSON is too large"
+        )
+
+    def reject_duplicate_headers(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        parsed: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in parsed:
+                raise ValueError(f"duplicate header name: {key}")
+            parsed[key] = value
+        return parsed
+
+    try:
+        headers = json.loads(headers_json, object_pairs_hook=reject_duplicate_headers)
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+        raise ValueError(
+            f"worker {worker_name} PI_PROVIDER_HEADERS_JSON must be a unique-key JSON object"
+        ) from exc
+    if type(headers) is not dict or len(headers) != 1:
+        raise ValueError(
+            f"worker {worker_name} PI_PROVIDER_HEADERS_JSON must contain only x-cmd-zdr"
+        )
+    seen_header_names: set[str] = set()
+    for name, value in headers.items():
+        normalized_name = name.lower() if type(name) is str else ""
+        if (
+            type(name) is not str
+            or _PI_SDK_HEADER_NAME_RE.fullmatch(name) is None
+            or normalized_name not in _PI_SDK_ALLOWED_HEADERS
+            or normalized_name in seen_header_names
+        ):
+            raise ValueError(
+                f"worker {worker_name} PI_PROVIDER_HEADERS_JSON contains a forbidden header"
+            )
+        seen_header_names.add(normalized_name)
+        if value != "1":
+            raise ValueError(
+                f"worker {worker_name} PI_PROVIDER_HEADERS_JSON requires x-cmd-zdr=1"
+            )
+    headers = {"x-cmd-zdr": "1"}
+
+    context_window = _positive_int_env(
+        worker_name, env, "PI_MODEL_CONTEXT_WINDOW", default=128_000,
+    )
+    max_tokens = _positive_int_env(
+        worker_name, env, "PI_MODEL_MAX_TOKENS", default=16_384,
+    )
+    if context_window > 2**53 - 1 or max_tokens > 2**53 - 1:
+        raise ValueError(f"worker {worker_name} Pi SDK model limits are too large")
+    if max_tokens > context_window:
+        raise ValueError(
+            f"worker {worker_name} PI_MODEL_MAX_TOKENS must not exceed PI_MODEL_CONTEXT_WINDOW"
+        )
+    for key in ("PI_PROVIDER", "PI_MODEL"):
+        raw_value = env.get(key)
+        if type(raw_value) is not str or raw_value != raw_value.strip():
+            raise ValueError(
+                f"worker {worker_name} env {key} must be canonical"
+            )
+    provider = _pi_sdk_env_value(worker_name, env, "PI_PROVIDER")
+    model = _pi_sdk_env_value(worker_name, env, "PI_MODEL")
+    api_key = _pi_sdk_env_value(worker_name, env, "PI_API_KEY")
+    if api_key in model:
+        raise ValueError(
+            f"worker {worker_name} PI_MODEL must not contain PI_API_KEY"
+        )
+    if (
+        provider != _PI_SDK_COMMANDCODE_PROVIDER
+        or _PI_SDK_PROVIDER_NAME_RE.fullmatch(provider) is None
+    ):
+        raise ValueError(
+            f"worker {worker_name} PI_PROVIDER must be {_PI_SDK_COMMANDCODE_PROVIDER}"
+        )
+    if _PI_SDK_MODEL_ID_RE.fullmatch(model) is None:
+        raise ValueError(f"worker {worker_name} PI_MODEL is not a safe model ID")
+    return {
+        "name": provider,
+        "baseUrl": base_url,
+        "api": provider_api,
+        "authHeader": auth_header,
+        "headers": headers,
+        "models": [{
+            "id": model,
+            "name": model,
+            "reasoning": False,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "compat": {
+                "supportsStore": False,
+                "supportsDeveloperRole": False,
+                "supportsReasoningEffort": False,
+                "maxTokensField": "max_tokens",
+            },
+            "contextWindow": context_window,
+            "maxTokens": max_tokens,
+        }],
+    }
 
 
 def _validate_pi_cli_routing(worker_name: str, env: dict[str, str]) -> None:
@@ -383,13 +743,9 @@ def _validate_pi_cli_routing(worker_name: str, env: dict[str, str]) -> None:
 
 def _expand_env_placeholders(value: Any) -> Any:
     if isinstance(value, dict):
-        for key, item in value.items():
-            value[key] = _expand_env_placeholders(item)
-        return value
+        return {key: _expand_env_placeholders(item) for key, item in value.items()}
     if isinstance(value, list):
-        for index, item in enumerate(value):
-            value[index] = _expand_env_placeholders(item)
-        return value
+        return [_expand_env_placeholders(item) for item in value]
     if isinstance(value, str):
         return _ENV_PLACEHOLDER_RE.sub(
             lambda match: os.environ.get(match.group(1), match.group(0)), value
@@ -431,16 +787,27 @@ def parse_pi_cli_command_json(value: str) -> tuple[str, ...]:
     return tuple(parsed)
 
 
-def _validate_optional_positive_int_env(worker_name: str, env: dict[str, str], key: str) -> None:
+def _positive_int_env(
+    worker_name: str, env: dict[str, str], key: str, *, default: int,
+) -> int:
     value = env.get(key)
-    if value is None or not value.strip():
-        return
+    if value is None:
+        return default
+    if type(value) is not str:
+        raise ValueError(f"worker {worker_name} env {key} must be a string")
+    if not value.strip():
+        return default
     try:
         parsed = int(value)
     except ValueError as exc:
         raise ValueError(f"worker {worker_name} env {key} must be an integer") from exc
     if parsed <= 0:
         raise ValueError(f"worker {worker_name} env {key} must be greater than 0")
+    return parsed
+
+
+def _validate_optional_positive_int_env(worker_name: str, env: dict[str, str], key: str) -> None:
+    _positive_int_env(worker_name, env, key, default=1)
 
 
 def validate_prompt_resources(prompt_group: str) -> None:

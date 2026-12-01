@@ -478,10 +478,24 @@ class TraceRecorder:
     def __init__(self, worker: WorkerConfig):
         self._enabled = worker.type == "pi" and worker.pi_execute_backend == "cli"
         self._worker_name = worker.name
+        self._secrets: tuple[str, ...] = ()
+        self._redaction_placeholder = _secret_safe_placeholder(())
+        self._phases: list[dict[str, Any]] = []
+        self._tool_count = 0
+        self._phases_truncated = False
+        self._field_truncated = False
+        if not self._enabled:
+            return
+        env = getattr(worker, "env", None)
+        if type(env) is not dict:
+            return
         known_secrets = {
             value
-            for key, value in worker.env.items()
-            if _is_secret_key(key) and isinstance(value, str) and value
+            for key, value in env.items()
+            if isinstance(key, str)
+            and _is_secret_key(key)
+            and isinstance(value, str)
+            and value
         }
         known_secrets.update(
             value
@@ -490,10 +504,6 @@ class TraceRecorder:
         )
         self._secrets = tuple(sorted(known_secrets, key=len, reverse=True))
         self._redaction_placeholder = _secret_safe_placeholder(self._secrets)
-        self._phases: list[dict[str, Any]] = []
-        self._tool_count = 0
-        self._phases_truncated = False
-        self._field_truncated = False
 
     @property
     def enabled(self) -> bool:

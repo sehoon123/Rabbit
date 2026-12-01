@@ -253,7 +253,11 @@ class DispatcherLoop:
 
     @staticmethod
     def _local_probe_signature(worker: WorkerConfig) -> str:
-        prefix = get_driver(worker.type, "local").local_probe_prefix(worker)
+        prefix = (
+            ()
+            if worker.type == "pi" and worker.pi_execute_backend == "sdk"
+            else get_driver(worker.type, "local").local_probe_prefix(worker)
+        )
         encoded = json.dumps(
             [
                 worker.name,
@@ -515,11 +519,24 @@ class DispatcherLoop:
         if sdk_workers:
             sdk_groups: dict[str, list[WorkerConfig]] = {}
             for worker in sdk_workers:
-                context_key = json.dumps(
-                    sorted(worker.env.items()),
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
+                try:
+                    worker_identity(worker)
+                    context_key = json.dumps(
+                        sorted(worker.env.items()),
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                    unready_workers.add(worker.name)
+                    unavailable.append(
+                        f"pi-sdk/{worker.name}: invalid worker configuration"
+                    )
+                    LOG.error(
+                        "[-] %-8s 无效 worker 配置 (worker: %s)",
+                        "pi-sdk",
+                        worker.name,
+                    )
+                    continue
                 sdk_groups.setdefault(context_key, []).append(worker)
             for group in sdk_groups.values():
                 result = run_single_startup_healthcheck(self.config, None, group[0])
@@ -972,9 +989,18 @@ class DispatcherLoop:
             None,
         )
         cleanup_only = cleanup_due and not domain_pending
-        if not cleanup_only and record["status"] != "authority_pending" and (
-            configured_worker is None
-            or worker_identity(configured_worker) != record.get("worker_identity")
+        identity_changed = configured_worker is None
+        if not identity_changed:
+            try:
+                identity_changed = (
+                    worker_identity(configured_worker) != record.get("worker_identity")
+                )
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                identity_changed = True
+        if (
+            not cleanup_only
+            and record["status"] != "authority_pending"
+            and identity_changed
         ):
             record.update(
                 status="needs_attention",
@@ -1620,15 +1646,41 @@ class DispatcherLoop:
         selection = self._select_worker(
             project.project.id, "decide", preferred_worker=preferred,
         )
-        worker = selection.worker
-        if worker is None:
+        live_worker = selection.worker
+        if live_worker is None:
+            if (
+                record is not None
+                and preferred is not None
+                and f"{preferred}(invalid-config)" in selection.blocked_unhealthy
+            ):
+                record.update(
+                    status="needs_attention",
+                    reason="worker_identity_changed",
+                    retry_after=0,
+                )
+                store.save(record)
+            return False
+        try:
+            worker = live_worker.model_copy(deep=True)
+            current_worker_identity = worker_identity(worker)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            LOG.error(
+                "拒绝无效 Decision worker 配置 worker=%s",
+                getattr(live_worker, "name", "<unknown>"),
+            )
+            if record is not None:
+                record.update(
+                    status="needs_attention",
+                    reason="worker_identity_changed",
+                    retry_after=0,
+                )
+                store.save(record)
             return False
         try:
             resolved_local_command = self._frozen_local_pi_command(worker)
         except RuntimeError as exc:
             LOG.error("拒绝未探测的本地 Pi Decision worker=%s error=%s", worker.name, exc)
             return False
-        current_worker_identity = worker_identity(worker)
         if record and record.get("worker_identity") != current_worker_identity:
             record.update(status="needs_attention", reason="worker_identity_changed")
             store.save(record)
@@ -2039,15 +2091,34 @@ class DispatcherLoop:
                 return False
         preferred = record.get("worker") if record else None
         selection = self._select_worker(project.project.id, "execute", preferred_worker=preferred)
-        worker = selection.worker
-        if worker is None:
+        live_worker = selection.worker
+        if live_worker is None:
+            if (
+                record is not None
+                and preferred is not None
+                and f"{preferred}(invalid-config)" in selection.blocked_unhealthy
+            ):
+                record.update(
+                    status="needs_attention",
+                    reason="worker_identity_changed",
+                    retry_after=0,
+                )
+                store.save(record)
+            return False
+        try:
+            worker = live_worker.model_copy(deep=True)
+            current_worker_identity = worker_identity(worker)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            LOG.error(
+                "拒绝无效 Execute worker 配置 worker=%s",
+                getattr(live_worker, "name", "<unknown>"),
+            )
             return False
         try:
             resolved_local_command = self._frozen_local_pi_command(worker)
         except RuntimeError as exc:
             LOG.error("拒绝未探测的本地 Pi Execute worker=%s error=%s", worker.name, exc)
             return False
-        current_worker_identity = worker_identity(worker)
         if record and record.get("worker_identity") != current_worker_identity:
             record.update(status="needs_attention", reason="worker_identity_changed")
             store.save(record)
@@ -2490,6 +2561,11 @@ class DispatcherLoop:
                 continue
             if task_type not in worker.task_types:
                 blocked_task_type.append(worker.name)
+                continue
+            try:
+                worker_identity(worker)
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                blocked_unhealthy.append(f"{worker.name}(invalid-config)")
                 continue
             if worker.name in startup_unready:
                 blocked_unhealthy.append(f"{worker.name}(startup)")

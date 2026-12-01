@@ -131,6 +131,22 @@ def _worker() -> WorkerConfig:
     )
 
 
+def _custom_worker() -> WorkerConfig:
+    payload = _worker().model_dump()
+    payload["env"].update({
+        "PI_SDK_CUSTOM_PROVIDER": "commandcode-v1",
+        "PI_PROVIDER": "rabbit-commandcode",
+        "PI_MODEL": "deepseek/deepseek-v4.1-flash",
+        "PI_BASE_URL": "https://api.commandcode.ai/provider/v1",
+        "PI_PROVIDER_API": "openai-completions",
+        "PI_PROVIDER_AUTH_HEADER": "true",
+        "PI_PROVIDER_HEADERS_JSON": '{"x-cmd-zdr":"1"}',
+        "PI_MODEL_CONTEXT_WINDOW": "1000000",
+        "PI_MODEL_MAX_TOKENS": "128000",
+    })
+    return WorkerConfig.model_validate(payload)
+
+
 def _fake_sidecar(path: Path, *, digest: str = DEFAULT_TOOL_REGISTRY.sha256, finish: bool = True) -> tuple[str, ...]:
     program = f'''import json, os, sys
 
@@ -496,6 +512,52 @@ def test_call_identity_decode_result_and_environment_are_strict(monkeypatch) -> 
     assert "CAIRN_INTERNAL_TOKEN" not in child
     assert "AWS_SECRET_ACCESS_KEY" not in child
     assert "NODE_OPTIONS" not in child
+
+    custom_child = build_child_environment(_custom_worker())
+    provider = json.loads(custom_child["PI_SDK_PROVIDER_CONFIG_JSON"])
+    assert provider == {
+        "api": "openai-completions",
+        "authHeader": True,
+        "baseUrl": "https://api.commandcode.ai/provider/v1",
+        "headers": {"x-cmd-zdr": "1"},
+        "models": [{
+            "contextWindow": 1000000,
+            "compat": {
+                "maxTokensField": "max_tokens",
+                "supportsDeveloperRole": False,
+                "supportsReasoningEffort": False,
+                "supportsStore": False,
+            },
+            "cost": {"cacheRead": 0, "cacheWrite": 0, "input": 0, "output": 0},
+            "id": "deepseek/deepseek-v4.1-flash",
+            "input": ["text"],
+            "maxTokens": 128000,
+            "name": "deepseek/deepseek-v4.1-flash",
+            "reasoning": False,
+        }],
+        "name": "rabbit-commandcode",
+    }
+    assert "sdk-secret-value" not in custom_child["PI_SDK_PROVIDER_CONFIG_JSON"]
+    assert "PI_BASE_URL" not in custom_child
+    assert "PI_PROVIDER_API" not in custom_child
+
+    for malformed in ("https://api.commandcode.ai/provider/v1#", None, 7):
+        invalid = _custom_worker()
+        invalid.env = {**invalid.env, "PI_BASE_URL": malformed}
+        with pytest.raises(PiSdkBridgeError, match="invalid_provider_config") as caught:
+            build_child_environment(invalid)
+        assert caught.value.runtime_terminal_payload == {
+            "outcome": "failed", "exit_code": None, "reason": "invalid_provider_config",
+        }
+
+    for updates in (
+        {"PI_API_KEY": "secret\x00suffix"},
+        {"HOME": "invalid\ud800home"},
+    ):
+        invalid = _worker()
+        invalid.env = {**invalid.env, **updates}
+        with pytest.raises(PiSdkBridgeError, match="invalid_provider_config"):
+            build_child_environment(invalid)
 
 
 def test_fake_sidecar_commits_one_fact_finishes_and_next_decision_sees_provenance(

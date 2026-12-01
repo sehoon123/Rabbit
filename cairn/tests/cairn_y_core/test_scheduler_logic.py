@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.protocol.client import (
     ApiResult,
@@ -1772,6 +1773,197 @@ def test_dispatch_execute_refuses_malformed_claim_identity_without_submitting() 
     assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "route_value", "env_mapping", "missing_key", "missing_profile",
+        "provider_whitespace", "model_whitespace", "sdk_cli_command",
+        "pi_cli_type", "nul_api_key", "surrogate_env",
+    ],
+)
+def test_dispatch_execute_rejects_mutated_sdk_routing_without_stopping_scheduler(
+    mutation: str,
+) -> None:
+    worker = WorkerConfig.model_validate({
+        "name": "pi-sdk", "type": "pi", "pi_execute_backend": "sdk",
+        "task_types": ["execute"], "max_running": 1, "priority": 0,
+        "env": {
+            "PI_SDK_CUSTOM_PROVIDER": "commandcode-v1",
+            "PI_PROVIDER": "rabbit-commandcode",
+            "PI_MODEL": "deepseek/deepseek-v4.1-flash",
+            "PI_API_KEY": "secret",
+            "PI_BASE_URL": "https://api.commandcode.ai/provider/v1",
+            "PI_PROVIDER_API": "openai-completions",
+            "PI_PROVIDER_AUTH_HEADER": "true",
+            "PI_PROVIDER_HEADERS_JSON": '{"x-cmd-zdr":"1"}',
+        },
+    })
+    if mutation == "route_value":
+        worker.env = {**worker.env, "PI_BASE_URL": None}
+    elif mutation == "env_mapping":
+        worker.env = None
+    elif mutation == "missing_key":
+        worker.env = {key: value for key, value in worker.env.items() if key != "PI_API_KEY"}
+    elif mutation == "missing_profile":
+        worker.env = {
+            key: worker.env[key] for key in ("PI_PROVIDER", "PI_MODEL", "PI_API_KEY")
+        }
+    elif mutation == "provider_whitespace":
+        worker.env = {**worker.env, "PI_PROVIDER": " rabbit-commandcode "}
+    elif mutation == "model_whitespace":
+        worker.env = {**worker.env, "PI_MODEL": " deepseek/deepseek-v4.1-flash "}
+    elif mutation == "sdk_cli_command":
+        worker.env = {**worker.env, "PI_CLI_COMMAND_JSON": '["pi"]'}
+    elif mutation == "pi_cli_type":
+        worker.env = {**worker.env, "PI_CLI": 1}
+    elif mutation == "nul_api_key":
+        worker.env = {**worker.env, "PI_API_KEY": "secret\x00suffix"}
+    else:
+        worker.env = {**worker.env, "HOME": "invalid\ud800home"}
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = None
+    loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
+        worker=worker,
+        blocked_busy=[], blocked_unhealthy=[], blocked_rejected=[],
+        blocked_failed=[], blocked_task_type=[],
+    )
+    loop.client = type(
+        "Client",
+        (),
+        {"claim_step": lambda _self, *_args: pytest.fail(
+            "invalid worker must be rejected before claiming"
+        )},
+    )()
+    project = make_project(steps=[make_step()])
+
+    assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
+
+
+def test_dispatch_execute_submits_validated_sdk_snapshot_when_live_worker_mutates_during_claim() -> None:
+    live_worker = WorkerConfig.model_validate({
+        "name": "pi-sdk", "type": "pi", "pi_execute_backend": "sdk",
+        "task_types": ["execute"], "max_running": 1, "priority": 0,
+        "env": {
+            "PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret",
+        },
+    })
+    expected_identity = worker_identity(live_worker)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config().model_copy(update={"workers": [live_worker]})
+    loop.step_recovery = None
+    loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
+        worker=live_worker,
+        blocked_busy=[], blocked_unhealthy=[], blocked_rejected=[],
+        blocked_failed=[], blocked_task_type=[],
+    )
+    identity = make_execute_identity()
+
+    class Client:
+        @staticmethod
+        def claim_step(*_args):
+            live_worker.env = {**live_worker.env, "PI_API_KEY": "secret\x00mutated"}
+            return ApiResult(
+                200, {}, headers=identity.request_headers()
+                | {"X-Rabbit-Lease-Expires-At": identity.lease_expires_at},
+            )
+
+    loop.client = Client()
+    submitted = []
+    loop.executor = type(
+        "Executor", (), {
+            "submit": lambda _self, *args, **_kwargs: submitted.append((args, _kwargs))
+            or Future(),
+        },
+    )()
+    loop.container_manager = object()
+    loop.futures = {}
+    loop.runtime_project_ids = set()
+    loop._clear_log_state = lambda _scope: None
+    loop._clear_project_log_state = lambda _project_id: None
+    project = make_project(steps=[make_step()])
+
+    assert loop._dispatch_execute(project, "graph", project.steps[0]) is True
+
+    task_worker = submitted[0][0][7]
+    assert task_worker is not live_worker
+    assert task_worker.env["PI_API_KEY"] == "secret"
+    assert worker_identity(task_worker) == expected_identity
+    with pytest.raises(ValueError):
+        worker_identity(live_worker)
+
+
+@pytest.mark.parametrize(
+    "mutation", [
+        "env_mapping", "missing_key", "blank_key", "missing_profile", "sdk_cli_command",
+        "pi_cli_type", "nul_api_key", "surrogate_env",
+    ],
+)
+def test_dispatch_execute_skips_mutated_sdk_worker_and_claims_with_healthy_worker(
+    mutation: str,
+) -> None:
+    malformed = WorkerConfig.model_validate({
+        "name": "malformed-sdk", "type": "pi", "pi_execute_backend": "sdk",
+        "task_types": ["execute"], "max_running": 1, "priority": 0,
+        "env": {
+            "PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret",
+        },
+    })
+    healthy = malformed.model_copy(
+        update={"name": "healthy-sdk", "priority": 1, "env": dict(malformed.env)},
+    )
+    if mutation == "env_mapping":
+        malformed.env = None
+    elif mutation == "missing_key":
+        malformed.env = {
+            key: value for key, value in malformed.env.items() if key != "PI_API_KEY"
+        }
+    elif mutation == "blank_key":
+        malformed.env = {**malformed.env, "PI_API_KEY": " \t "}
+    elif mutation == "missing_profile":
+        malformed.env = {
+            **malformed.env,
+            "PI_PROVIDER": "rabbit-commandcode",
+            "PI_MODEL": "deepseek/deepseek-v4.1-flash",
+        }
+    elif mutation == "sdk_cli_command":
+        malformed.env = {**malformed.env, "PI_CLI_COMMAND_JSON": '["pi"]'}
+    elif mutation == "pi_cli_type":
+        malformed.env = {**malformed.env, "PI_CLI": 1}
+    elif mutation == "nul_api_key":
+        malformed.env = {**malformed.env, "PI_API_KEY": "secret\x00suffix"}
+    else:
+        malformed.env = {**malformed.env, "HOME": "invalid\ud800home"}
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config().model_copy(
+        update={"workers": [malformed, healthy]},
+    )
+    loop.step_recovery = None
+    loop.futures = {}
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
+    loop.local_startup_unready_workers = set()
+    loop._log_state = {}
+    claimed_by: list[str] = []
+
+    class Client:
+        def claim_step(self, _project_id, _step_id, worker_name, _submission_key):
+            claimed_by.append(worker_name)
+            return ApiResult(409, {"detail": {"code": "CLAIM_CONFLICT"}})
+
+    loop.client = Client()
+    project = make_project(steps=[make_step()])
+
+    pinned = loop._select_worker(
+        project.project.id, "execute", preferred_worker="malformed-sdk",
+    )
+    assert pinned.worker is None
+    assert pinned.blocked_unhealthy == ["malformed-sdk(invalid-config)"]
+    assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
+    assert claimed_by == ["healthy-sdk"]
+
+
 def test_active_decision_execute_claim_conflict_keeps_stable_retry_journal(tmp_path) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
@@ -1995,6 +2187,83 @@ def test_project_decision_receipt_or_authority_recovery_is_admitted_without_work
     assert loop._try_dispatch_decision_receipt(_summary(status=project_status)) is True
     assert submitted[0][0].__name__ == "run_decision_receipt_recovery"
     assert next(iter(loop.futures.values())).worker_name == worker.name
+
+
+def test_invalid_replacement_sdk_worker_quarantines_decision_receipt_and_allows_healthy_work() -> None:
+    malformed = WorkerConfig.model_validate({
+        "name": "former-cli", "type": "pi", "pi_execute_backend": "sdk",
+        "task_types": ["execute"], "max_running": 1, "priority": 0,
+        "env": {
+            "PI_PROVIDER": "anthropic", "PI_MODEL": "model", "PI_API_KEY": "secret",
+        },
+    })
+    malformed.env = {**malformed.env, "PI_CLI_COMMAND_JSON": '["pi"]'}
+    healthy = WorkerConfig.model_validate({
+        "name": "healthy", "type": "mock", "task_types": ["execute"],
+        "max_running": 1, "priority": 1, "env": {},
+    })
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config().model_copy(update={"workers": [malformed, healthy]})
+    loop.futures = {}
+    loop._log_state = {}
+    loop._project_has_running_decide = lambda _project_id: False
+    loop._project_running_task_count = lambda _project_id: 0
+    record = {
+        "status": "release_pending", "release_key": "release-key",
+        "worker": malformed.name, "worker_identity": "former-cli-identity",
+    }
+    saved = []
+    loop.decision_recovery = type(
+        "Store", (), {
+            "for_project": lambda _self, _summary: record,
+            "eligible": staticmethod(lambda _record: True),
+            "save": lambda _self, value: saved.append(dict(value)),
+        },
+    )()
+    loop.executor = type(
+        "Executor", (), {
+            "submit": lambda _self, *_args: pytest.fail(
+                "invalid replacement worker must not run receipt recovery"
+            ),
+        },
+    )()
+    loop.container_manager = None
+
+    assert loop._try_dispatch_decision_receipt(_summary()) is False
+    assert saved[-1]["status"] == "needs_attention"
+    assert saved[-1]["reason"] == "worker_identity_changed"
+
+    loop.local_startup_unready_workers = set()
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
+    selection = loop._select_worker("proj_001", "execute")
+    assert selection.worker is healthy
+    assert selection.blocked_unhealthy == ["former-cli(invalid-config)"]
+
+
+def test_decide_selection_quarantines_mutated_worker_and_uses_healthy_peer() -> None:
+    malformed = WorkerConfig.model_validate({
+        "name": "malformed-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
+    malformed.env = {"BROKEN": "value\x00suffix"}
+    healthy = WorkerConfig.model_validate({
+        "name": "healthy-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 1, "env": {},
+    })
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config().model_copy(update={"workers": [malformed, healthy]})
+    loop.futures = {}
+    loop.local_startup_unready_workers = set()
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
+
+    selection = loop._select_worker("proj_001", "decide")
+
+    assert selection.worker is healthy
+    assert selection.blocked_unhealthy == ["malformed-decide(invalid-config)"]
 
 
 def test_running_decision_cleanup_waits_for_domain_authority_recovery() -> None:
@@ -2814,7 +3083,7 @@ def test_running_v2_pin_quarantine_precedes_terminal_authority_after_save_cut(
     assert authority_calls == []
 
 
-@pytest.mark.parametrize("worker_state", ["removed", "identity_changed"])
+@pytest.mark.parametrize("worker_state", ["removed", "identity_changed", "invalid_config"])
 def test_legacy_running_requires_journaled_worker_before_authority_heartbeat(
     tmp_path, worker_state,
 ) -> None:
@@ -2842,6 +3111,8 @@ def test_legacy_running_requires_journaled_worker_before_authority_heartbeat(
     if worker_state == "identity_changed":
         record["worker_identity"] = "stale-worker-identity"
     store.save(record)
+    if worker_state == "invalid_config":
+        worker.env = {**worker.env, "BROKEN": "value\x00suffix"}
     if worker_state == "removed":
         loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
             worker=None,
