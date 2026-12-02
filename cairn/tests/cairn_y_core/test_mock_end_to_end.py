@@ -43,7 +43,7 @@ from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.server import app as server_app_module
 from cairn.server import automation, cleanup_recovery, db, executions, report_agent_service, services
 from cairn.server.app import app
-from cairn.server.models import DecisionState, Fact, ProjectDetail, ProjectMeta, ProjectSummary, Settings, Step
+from cairn.server.models import DecisionState, Fact, PlanDeltaRequest, ProjectDetail, ProjectMeta, ProjectSummary, Settings, Step
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
 
@@ -1344,6 +1344,81 @@ def test_mock_scheduler_runs_decide_execute_decide_complete_chain(http_client: T
         ).fetchone()[0]
     assert runtime_terminal_count == 1
     assert cleanup_event_count == cleanup_confirmed_count == 0
+
+
+def test_execute_completion_mid_decide_rejects_new_step_with_stale_decision_fence(
+    http_client: TestClient,
+) -> None:
+    client = InProcessClient(http_client)
+    project_id = _create_project(http_client)
+    created = client.create_step(project_id, ["origin"], "Count fixture rows", "operator")
+    assert created.ok, created.text
+    step_id = created.data["id"]
+    execute = client.claim_step(project_id, step_id, "counter", "claim-count")
+    assert execute.ok, execute.text
+    decision = client.claim_decision(project_id, "planner", "initial", "claim-plan")
+    assert decision.ok and isinstance(decision.data, DecisionClaim), decision.text
+    frozen = decision.data.identity
+    plan = PlanDeltaRequest.model_validate({
+        "basis": frozen.basis(),
+        "steps": [{"client_key": "sum", "from": ["origin"], "description": "Sum fixture rows"}],
+    })
+
+    # The proposed Step only references the frozen origin, not the new Fact.
+    concluded = client.conclude_step(
+        project_id, step_id, "counter", "Counted two rows",
+        ExecuteIdentity.from_headers(execute.headers), "commit-count",
+    )
+    assert concluded.ok, concluded.text
+    [summary] = client.list_projects()
+    assert summary.planning_revision > frozen.planning_revision
+
+    applied = client.apply_plan(project_id, frozen, plan, "apply-plan")
+    assert applied.status_code == 409, applied.text
+    assert applied.data["detail"]["code"] == "STALE_DECISION_FENCE"
+    [only_step] = client.get_project(project_id).steps
+    assert only_step.id == step_id and only_step.to is not None
+
+
+def test_mock_scheduler_defers_knowledge_decide_until_ready_queue_needs_top_up(
+    http_client: TestClient,
+) -> None:
+    client = InProcessClient(http_client)
+    loop = _loop(
+        _config(
+            decide=_phase("steps", all_outcomes=_DECIDE_OUTCOMES),
+            execute=_phase("fact", all_outcomes=_EXECUTE_OUTCOMES),
+        ),
+        client,
+        LocalContainerManager(),
+    )
+    project_id = _create_project(http_client)
+
+    try:
+        _dispatch_and_wait(loop)  # Initial Decide adds one Step.
+        for description in ("Count fixture rows", "Summarize fixture columns"):
+            created = client.create_step(project_id, ["origin"], description, "operator")
+            assert created.ok, created.text
+
+        _dispatch_and_wait(loop)  # First Execute creates the pending knowledge.
+        [covered] = client.list_projects()
+        assert covered.decide_generation == 1
+        assert covered.knowledge_revision > covered.acknowledged_knowledge_revision
+        assert covered.unclaimed_step_count == 2  # One Execute slot + one spare.
+
+        _dispatch_and_wait(loop)  # At the threshold, choose Execute, not Decide.
+        [low] = client.list_projects()
+        assert low.decide_generation == covered.decide_generation
+        assert low.knowledge_revision > covered.knowledge_revision
+        assert low.unclaimed_step_count == 1
+
+        _dispatch_and_wait(loop)  # Below the threshold, plan a replacement Step.
+        [replenished] = client.list_projects()
+        assert replenished.decide_generation == low.decide_generation + 1
+        assert replenished.acknowledged_knowledge_revision == low.knowledge_revision
+        assert replenished.unclaimed_step_count == 2
+    finally:
+        loop.close()
 
 
 def test_config_rejects_missing_decide_activity_worker() -> None:

@@ -16,6 +16,7 @@ import requests
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICY, derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import SELECTED_DECISION_CONTEXT_POLICY
+from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
     ApiResult,
     DecisionClaim,
@@ -29,7 +30,11 @@ from cairn.dispatcher.protocol.client import (
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.runtime_terminal import cleanup_payload
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
-from cairn.dispatcher.scheduler.loop import DispatcherLoop, WorkerSelection
+from cairn.dispatcher.scheduler.loop import (
+    DECIDE_MAX_KNOWLEDGE_WAIT_SECONDS,
+    DispatcherLoop,
+    WorkerSelection,
+)
 from cairn.server.models import DecisionState, ProjectDecide, ProjectMeta, ProjectSummary, Step
 
 from conftest import (
@@ -1374,14 +1379,156 @@ def test_choose_worker_prefers_priority_then_lower_running_count() -> None:
     assert ordered[0].name == "w3"
 
 
-def test_knowledge_due_precedes_existing_unclaimed_execute_step() -> None:
-    summary = _summary(
-        knowledge_revision=2,
-        acknowledged_knowledge_revision=1,
-        step_count=1,
-        unclaimed_step_count=1,
+def _decision_queue_loop(
+    ready_count: int, *, trigger: str = "knowledge",
+) -> tuple[DispatcherLoop, list[str]]:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()  # One Execute worker slot, two scheduler slots.
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
+    loop.runtime_project_ids = set()
+    loop.project_cursor = 0
+    loop.container_manager = SimpleNamespace(container_name=lambda project_id: project_id)
+    steps = [
+        make_step(f"s{index:03d}").model_copy(update={"worker": None})
+        for index in range(1, ready_count + 1)
+    ]
+    project = make_project(steps=steps)
+    generations = {step.id: 0 for step in steps}
+    scheduling = SchedulingProjectDetail(
+        project, ready_count, 0, (), trigger, generations, generations, True,
     )
-    assert DispatcherLoop._decision_trigger(summary) == "knowledge"
+    loop.client = SimpleNamespace(
+        get_project_for_scheduling=lambda _id: scheduling,
+        export_project=lambda _id: "graph",
+    )
+    dispatched: list[str] = []
+
+    def dispatch_decision(_project, summary, reason, **_kwargs) -> bool:
+        dispatched.append(reason)
+        loop.runtime_project_ids.add(summary.id)
+        return True
+
+    loop._dispatch_decision = dispatch_decision
+    loop._dispatch_execute = lambda *_args, **_kwargs: dispatched.append("execute") or True
+    return loop, dispatched
+
+
+@pytest.mark.parametrize(("execute_slots", "ready_count", "dispatched_task"), [
+    (1, 1, "knowledge"), (1, 2, "execute"), (1, 3, "execute"),
+    (2, 2, "knowledge"), (2, 3, "execute"),
+])
+def test_knowledge_decide_uses_available_execute_capacity_plus_margin(
+    execute_slots, ready_count, dispatched_task,
+) -> None:
+    loop, dispatched = _decision_queue_loop(ready_count)
+    loop.config.workers[0].max_running = execute_slots
+    summary = _summary(
+        knowledge_revision=2, acknowledged_knowledge_revision=1,
+        step_count=ready_count, unclaimed_step_count=ready_count,
+    )
+    loop._observe_decision_knowledge([summary])
+
+    assert loop._try_dispatch_project(summary)
+    assert dispatched == [dispatched_task]
+
+
+def test_knowledge_decide_counts_only_claimable_ready_steps() -> None:
+    loop, dispatched = _decision_queue_loop(1)
+    summary = _summary(knowledge_revision=2, step_count=2, unclaimed_step_count=1)
+    scheduling = loop.client.get_project_for_scheduling(summary.id)
+    # Looks unclaimed in the body but has no authoritative claimable generation.
+    scheduling.project.steps.append(make_step("s002").model_copy(update={"worker": None}))
+    loop._observe_decision_knowledge([summary])
+
+    assert loop._try_dispatch_project(summary)
+    assert dispatched == ["knowledge"]
+
+
+def test_knowledge_decide_dispatches_on_next_idle_pass_with_empty_queue() -> None:
+    loop, dispatched = _decision_queue_loop(0)
+
+    loop._dispatch_available([_summary(knowledge_revision=1)])
+
+    assert dispatched == ["knowledge"]
+
+
+@pytest.mark.parametrize(("trigger", "summary_changes"), [
+    ("initial", {"decide_generation": 0, "knowledge_revision": 1}),
+    ("event", {"event_seq": 1, "decision_event_pending": True}),
+])
+def test_initial_and_event_decide_are_not_deferred_by_ready_work(
+    trigger, summary_changes,
+) -> None:
+    loop, dispatched = _decision_queue_loop(2, trigger=trigger)
+    summary = _summary(step_count=2, unclaimed_step_count=2, **summary_changes)
+    loop._observe_decision_knowledge([summary])
+
+    assert loop._try_dispatch_project(summary)
+    assert dispatched == [trigger]
+
+
+def test_observed_hint_replans_promptly_with_sufficient_ready_work() -> None:
+    loop, dispatched = _decision_queue_loop(2)
+    pending = _summary(knowledge_revision=2, step_count=2, unclaimed_step_count=2)
+    loop._observe_decision_knowledge([pending])
+    assert loop._try_dispatch_project(pending)
+    assert dispatched == ["execute"]
+
+    hint = pending.model_copy(update={"knowledge_revision": 3, "hint_count": 1})
+    loop._observe_decision_knowledge([hint])
+    # Hint priority survives a pass where a Decide could not be admitted.
+    newer = hint.model_copy(update={"knowledge_revision": 4})
+    loop._observe_decision_knowledge([newer])
+    assert loop._try_dispatch_project(newer)
+    assert dispatched == ["execute", "knowledge"]
+
+
+def test_pending_knowledge_forces_decide_at_max_wait_without_reset(monkeypatch, caplog) -> None:
+    now = 0.0
+    monkeypatch.setattr("cairn.dispatcher.scheduler.loop.time.monotonic", lambda: now)
+    loop, dispatched = _decision_queue_loop(2)
+    pending = _summary(
+        knowledge_revision=2, acknowledged_knowledge_revision=1,
+        step_count=2, unclaimed_step_count=2,
+    )
+    for _ in range(loop.config.runtime.max_workers):
+        loop.futures[Future()] = RunningTask("other", "runtime_event", None, None)
+    loop._dispatch_available([pending])  # Observe the gap even when all slots are full.
+    assert dispatched == []
+    loop.futures.clear()
+
+    with caplog.at_level(logging.INFO):
+        now = DECIDE_MAX_KNOWLEDGE_WAIT_SECONDS - 1
+        newer = pending.model_copy(update={
+            "knowledge_revision": 3, "planning_revision": 5, "event_seq": 7,
+            "decide_generation": 2, "decision_event_pending": True,
+        })
+        loop._observe_decision_knowledge([newer])
+        assert loop._try_dispatch_project(newer)
+        loop._clear_project_log_state(newer.id)  # Normal Execute activity must not reset dedup.
+        assert loop._try_dispatch_project(newer)
+        assert dispatched == ["execute", "execute"]
+
+        now += 1
+        loop._observe_decision_knowledge([newer])
+        assert loop._try_dispatch_project(newer)
+        assert loop._try_dispatch_project(newer)
+        assert dispatched == ["execute", "execute", "knowledge", "knowledge"]
+        assert caplog.text.count("Decide deferred: sufficient ready work") == 1
+        assert caplog.text.count("Decide forced: max staleness") == 1
+
+        acknowledged = newer.model_copy(update={
+            "acknowledged_knowledge_revision": 3, "knowledge_revision": 4,
+        })
+        loop._observe_decision_knowledge([acknowledged])
+        assert loop._try_dispatch_project(acknowledged)
+        assert dispatched[-1] == "execute"
+        assert caplog.text.count("Decide deferred: sufficient ready work") == 2
 
 
 def _historical_execute_state(project, step, record) -> ExecuteExecutionState:

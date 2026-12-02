@@ -142,10 +142,10 @@ def write_graph_snapshot_reference(
 
 def _decision_context_reference(directory: PurePath) -> str:
     return (
-        f"Start with the bounded Decide context:\n{directory / DECISION_CONTEXT_FILENAME}\n"
-        f"For summaries and excluded counts, use the index:\n{directory / DECISION_INDEX_FILENAME}\n"
-        f"Read indexed evidence as needed in the annex:\n{directory / DECISION_ANNEX_FILENAME}\n"
-        "Omission is not absence; other graph records are not staged."
+        f"Read bounded Decide context:\n{directory / DECISION_CONTEXT_FILENAME}\n"
+        f"Index (summaries and exclusions):\n{directory / DECISION_INDEX_FILENAME}\n"
+        f"Annex (reread indexed Facts, including truncated selections):\n{directory / DECISION_ANNEX_FILENAME}\n"
+        "Unstaged records and text are unavailable; omission is not absence."
     )
 
 

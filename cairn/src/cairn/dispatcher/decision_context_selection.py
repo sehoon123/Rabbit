@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import chain
 import json
 from typing import Any, TYPE_CHECKING
 
@@ -30,6 +31,8 @@ DECISION_INDEX_FILENAME = "decision-index.json"
 _MAX_PREMISE_DEPTH = 2
 _RECENT_FACTS = 8
 _MAX_FACT_EXCERPT_BYTES = 1024
+# Oversized originals can use at most this many serialized bytes per partial annex row.
+_MAX_PARTIAL_ANNEX_FACT_ROW_UTF8_BYTES = 12 * 1024
 _MAX_STEP_EXCERPT_BYTES = 512
 _MAX_SUB_GOAL_EXCERPT_BYTES = 512
 _MAX_SIGNAL_EXCERPT_BYTES = 192
@@ -152,16 +155,19 @@ def build_selected_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionC
     )
     ranked = _rank_facts(snapshot.facts, urgent_ids, depth_by_fact)
     excluded_kinds = Counter(fact.kind for fact in ranked)
-    annex_candidates: list[Fact] = []
+    truncated_selected_facts: list[Fact] = []
+    unselected_facts: list[Fact] = []
     for fact in ranked:
         row = _fact_row(fact, steps_by_id, assessments, full_text=False)
         cost = _list_item_size(selected_facts, row)
         if context_size + cost > MAX_DECISION_CONTEXT_UTF8_BYTES:
-            annex_candidates.append(fact)
+            unselected_facts.append(fact)
             continue
         selected_facts.append(row)
         context_size += cost
         excluded_kinds[fact.kind] -= 1
+        if row.get("description_truncated"):
+            truncated_selected_facts.append(fact)
 
     annex_facts: list[dict[str, Any]] = []
     annex_index: list[dict[str, Any]] = []
@@ -178,28 +184,49 @@ def build_selected_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionC
             "condition_head_records": len(evidence.condition_heads) if evidence else 0,
             "condition_transitions": len(evidence.condition_history) if isinstance(evidence, EvidenceViewV2) else 0,
         },
-        "advisory": "Only the listed annex Facts are available for reread; other omitted records are not staged.",
+        "advisory": (
+            "Only Facts listed in annex_facts are available in the annex. Rereads of truncated selections "
+            "are marked reread_of_selected. Annex descriptions marked description_truncated are prefixes. "
+            "Unstaged text and records are unavailable; omission is not absence."
+        ),
     }
     # Excluded counts only shrink as rows are admitted, so this reserves their largest encoding.
-    retrieval_size = len(_json_bytes(annex)) + len(_json_bytes(index))
-    if retrieval_size > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
+    retrieval_base_size = len(_json_bytes(annex)) + len(_json_bytes(index))
+    if retrieval_base_size > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
         raise DecisionContextBudgetError("required Decide index exceeds its UTF-8 byte budget")
-    for fact in annex_candidates:
-        if len(fact.description.encode("utf-8")) > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
-            continue
-        row = _fact_row(fact, steps_by_id, assessments, full_text=True)
+    retrieval_size = retrieval_base_size
+    annex_candidates = chain(
+        ((fact, True) for fact in truncated_selected_facts),
+        ((fact, False) for fact in unselected_facts),
+    )
+    for fact, reread_of_selected in annex_candidates:
         summary = {
             "fact_id": fact.id,
             "kind": fact.kind,
             **_excerpt("summary", fact.description, _MAX_INDEX_EXCERPT_BYTES),
         }
-        cost = _list_item_size(annex_facts, row) + _list_item_size(annex_index, summary)
-        if retrieval_size + cost > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
+        if reread_of_selected:
+            summary["reread_of_selected"] = True
+        summary_size = len(_json_bytes(summary))
+        entry_overhead = summary_size + 2 * bool(annex_facts)  # One comma in each list.
+        remaining_budget = MAX_DECISION_RETRIEVAL_UTF8_BYTES - retrieval_size - entry_overhead
+        if remaining_budget <= 0:
+            continue
+        row = _fact_row(fact, steps_by_id, assessments, full_text=True)
+        if reread_of_selected:
+            row["reread_of_selected"] = True
+        row_size = _fit_annex_fact_row(
+            row,
+            standalone_budget=MAX_DECISION_RETRIEVAL_UTF8_BYTES - retrieval_base_size - summary_size,
+            remaining_budget=remaining_budget,
+        )
+        if row_size is None:
             continue
         annex_facts.append(row)
         annex_index.append(summary)
-        retrieval_size += cost
-        excluded_kinds[fact.kind] -= 1
+        retrieval_size += row_size + entry_overhead
+        if not reread_of_selected:
+            excluded_kinds[fact.kind] -= 1
     artifact_ids = dict.fromkeys(
         artifact_id for row in [*selected_facts, *annex_facts] for artifact_id in row["artifact_ids"]
     )
@@ -338,10 +365,7 @@ def _fact_row(
     row = fact.model_dump(mode="json")
     if not full_text:
         row.update(_excerpt("description", fact.description, _MAX_FACT_EXCERPT_BYTES))
-        for field in ("source_fact_ids", "artifact_ids"):
-            if len(row[field]) > _MAX_INLINE_FACT_REFS:
-                row[f"{field}_omitted"] = len(row[field]) - _MAX_INLINE_FACT_REFS
-                row[field] = row[field][:_MAX_INLINE_FACT_REFS]
+        _limit_inline_fact_refs(row)
     assessment = assessments.get(fact.id)
     if assessment is not None:
         assessment_row: dict[str, Any] = {"status": assessment.status, "reason_codes": assessment.reason_codes}
@@ -358,6 +382,53 @@ def _fact_row(
     if fact.producer_step_id is not None and (step := steps.get(fact.producer_step_id)) is not None:
         row["producer_question"] = _excerpt("description", step.description, _MAX_STEP_EXCERPT_BYTES)
     return row
+
+
+def _limit_inline_fact_refs(row: dict[str, Any]) -> None:
+    for field in ("source_fact_ids", "artifact_ids"):
+        if len(row[field]) > _MAX_INLINE_FACT_REFS:
+            row[f"{field}_omitted"] = len(row[field]) - _MAX_INLINE_FACT_REFS
+            row[field] = row[field][:_MAX_INLINE_FACT_REFS]
+
+
+def _fit_annex_fact_row(
+    row: dict[str, Any], *, standalone_budget: int, remaining_budget: int,
+) -> int | None:
+    description = row["description"]
+    original_bytes = len(description.encode("utf-8"))
+    if original_bytes <= standalone_budget:
+        size = len(_json_bytes(row))
+        if size <= standalone_budget:
+            return size if size <= remaining_budget else None
+
+    limit = min(remaining_budget, _MAX_PARTIAL_ANNEX_FACT_ROW_UTF8_BYTES)
+    partial: dict[str, Any] = {"description_truncated": True, "description_original_utf8_bytes": original_bytes}
+
+    def size_at(length: int) -> int:
+        prefix = description[:length]
+        partial["description"] = prefix
+        partial["description_omitted_utf8_bytes"] = original_bytes - len(prefix.encode("utf-8"))
+        return len(_json_bytes(row | partial))
+
+    if size_at(0) > limit:
+        # Keep room for the description when provenance alone exhausts the row budget.
+        _limit_inline_fact_refs(row)
+        if original_bytes <= remaining_budget and (size := len(_json_bytes(row))) <= remaining_budget:
+            return size
+        if size_at(0) > limit:
+            return None
+
+    # Search character prefixes, but budget the actual serialized bytes (including JSON escapes).
+    low, high = 0, min(len(description), limit)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if size_at(mid) <= limit:
+            low = mid
+        else:
+            high = mid - 1
+    size = size_at(low)
+    row.update(partial)
+    return size
 
 
 def _json_bytes(value: Any) -> bytes:

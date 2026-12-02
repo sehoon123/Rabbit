@@ -17,7 +17,9 @@ from cairn.dispatcher.decision_context_selection import (
     MAX_DECISION_PACKAGE_UTF8_BYTES,
     MAX_DECISION_RETRIEVAL_UTF8_BYTES,
     SELECTED_DECISION_CONTEXT_POLICY,
+    _MAX_PARTIAL_ANNEX_FACT_ROW_UTF8_BYTES,
     DecisionContextBudgetError,
+    build_selected_decision_context,
 )
 from cairn.dispatcher.prompting import load_prompt
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -69,30 +71,114 @@ def _assert_read_budget(files: dict[str, bytes]) -> None:
 def test_selected_context_byte_budgets_at_scale(count: int) -> None:
     assert len(_FACT_TEXT.encode("utf-8")) == 1_000
     project = _scaled_project(count)
+    truncated_fact = project.facts[2]
+    truncated_fact.description += " Final fixture condition: review status READY."
     _, _, pin = _pin(project)
     package = pin.model_package()
+    assert build_selected_decision_context(pin.frozen).files() == package.files()
     _, _, repeated = _pin(project)
-    assert repeated.model_package().files() == package.files()
     assert repeated.matches(pin.policy, pin.sha256)
     assert json.loads(pin.canonical_bytes) == {name: content.decode() for name, content in package.files()}
     _assert_read_budget(dict(package.files()))
-    print(f"{count:,} x 1,000-byte Facts: context={len(package.context):,}, "
-          f"annex={len(package.annex):,}, index={len(package.index):,}, "
-          f"total={len(package.context) + len(package.annex) + len(package.index):,} bytes")
+    print(
+        f"{count:,} synthetic Facts (1,000-byte baseline, one truncated selection): "
+        f"context={len(package.context):,}, annex={len(package.annex):,}, index={len(package.index):,}, "
+        f"total={len(package.context) + len(package.annex) + len(package.index):,} bytes"
+    )
 
     selected = json.loads(package.context)
     annex = json.loads(package.annex)
     index = json.loads(package.index)
     selected_ids = {row["id"] for row in selected["facts"]}
     annex_ids = {row["id"] for row in annex["facts"]}
-    assert selected_ids.isdisjoint(annex_ids)
+    assert selected_ids & annex_ids == {truncated_fact.id}
     assert len(selected_ids) == len(selected["facts"])
     assert len(annex_ids) == len(annex["facts"])
     assert {"origin", "fact-0000", "fact-0001", f"fact-{count - 1:04d}"} <= selected_ids
-    assert annex_ids and all(row["description"] == _FACT_TEXT for row in annex["facts"])
+    reread, *unselected = annex["facts"]
+    assert reread["id"] == truncated_fact.id
+    assert reread["description"] == truncated_fact.description
+    assert reread["reread_of_selected"] is True
+    assert "description_truncated" not in reread
+    assert unselected and all(row["description"] == _FACT_TEXT for row in unselected)
+    assert index["annex_facts"][0]["reread_of_selected"] is True
     assert [row["fact_id"] for row in index["annex_facts"]] == [row["id"] for row in annex["facts"]]
     assert index["excluded"]["facts_by_kind"] == {"observation": count + 1 - len(selected_ids | annex_ids)}
     assert "fact-0017" not in package.index.decode("utf-8")
+    assert "Unstaged text and records are unavailable; omission is not absence." in index["advisory"]
+
+
+def test_truncated_selected_fact_takes_annex_budget_before_unselected_facts() -> None:
+    project = _scaled_project(100)
+    _, _, baseline = _pin(project)
+    assert json.loads(baseline.model_package().annex)["facts"]  # Unselected Facts could otherwise fit.
+
+    fact = project.facts[2]
+    fact.description = "x" * 15_000
+    _, _, pin = _pin(project)
+    package = pin.model_package()
+    _assert_read_budget(dict(package.files()))
+    [reread] = json.loads(package.annex)["facts"]
+    assert reread["id"] == fact.id
+    assert reread["reread_of_selected"] is True
+    assert reread["description"] == fact.description
+    assert "description_truncated" not in reread
+
+
+@pytest.mark.parametrize(("description", "competing_fact"), [
+    ("가" * 6_000, False),
+    ('\x00"\\가' * 2_200, True),
+], ids=["oversized-utf8", "escaped-text-in-remaining-budget"])
+def test_oversized_annex_fact_stages_largest_prefix_with_original_and_omitted_lengths(
+    description: str, competing_fact: bool,
+) -> None:
+    project = make_project()
+    fact = project.facts[1]
+    fact.description = description
+    if competing_fact:
+        project.facts.append(Fact(id="f002", description="x" * 9_000))
+        project.goals[0].from_ = ["f002"]
+    _, _, pin = _pin(project)
+    package = pin.model_package()
+    _assert_read_budget(dict(package.files()))
+    rows = json.loads(package.annex)["facts"]
+    assert [row["id"] for row in rows] == (["f002", fact.id] if competing_fact else [fact.id])
+    partial = rows[-1]
+    prefix = partial["description"]
+    original_bytes = len(description.encode("utf-8"))
+    assert description.startswith(prefix)
+    assert 1_024 < len(prefix.encode("utf-8")) < original_bytes
+    assert partial["reread_of_selected"] is True
+    assert partial["description_truncated"] is True
+    assert partial["description_original_utf8_bytes"] == original_bytes
+    assert partial["description_omitted_utf8_bytes"] == original_bytes - len(prefix.encode("utf-8"))
+
+    def size(row: dict) -> int:
+        return len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    next_prefix = description[:len(prefix) + 1]
+    extended = {**partial, "description": next_prefix,
+                "description_omitted_utf8_bytes": original_bytes - len(next_prefix.encode("utf-8"))}
+    remaining = MAX_DECISION_RETRIEVAL_UTF8_BYTES - len(package.annex) - len(package.index)
+    limit = min(_MAX_PARTIAL_ANNEX_FACT_ROW_UTF8_BYTES, size(partial) + remaining)
+    assert size(partial) <= limit < size(extended)
+
+
+def test_oversized_annex_fact_retains_text_when_provenance_alone_would_exceed_cap() -> None:
+    project = _scaled_project(1_500)
+    fact = project.facts[2]
+    fact.description = "가" * 6_000
+    fact.source_fact_ids = [item.id for item in project.facts[3:]]
+    _, _, pin = _pin(project)
+    package = pin.model_package()
+    _assert_read_budget(dict(package.files()))
+    reread = json.loads(package.annex)["facts"][0]
+    assert reread["id"] == fact.id
+    assert reread["reread_of_selected"] is True
+    assert reread["description_truncated"] is True
+    assert len(reread["description"].encode("utf-8")) > 1_024
+    assert reread["source_fact_ids"] == fact.source_fact_ids[:4]
+    assert reread["source_fact_ids_omitted"] == len(fact.source_fact_ids) - 4
 
 
 def _add_evidence_correction(project: ProjectDetail) -> None:

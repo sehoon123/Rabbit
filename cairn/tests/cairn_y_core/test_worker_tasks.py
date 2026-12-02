@@ -616,6 +616,9 @@ def test_decide_recovers_versioned_pin_stages_bounded_context_and_applies_one_pl
 ) -> None:
     config = make_config()
     project = _add_evidence(make_project())
+    tail_identifier = "[fixture-revision: POLAR-LARCH-042]"
+    frozen_description = "가" * 400 + " " + tail_identifier
+    project.facts[1].description = frozen_description
     client = FakeClient(project)
     containers = FakeContainerManager()
     driver = FakeDriver()
@@ -656,20 +659,30 @@ def test_decide_recovers_versioned_pin_stages_bounded_context_and_applies_one_pl
     assert set(paths) == {DECISION_CONTEXT_FILENAME, DECISION_ANNEX_FILENAME, DECISION_INDEX_FILENAME}
     assert len({Path(path).parent for path in paths.values()}) == 1
     assert all(path.startswith("/tmp/cairn-prompts/decide-") for path in paths.values())
-    _, _, content = containers.writes[0]
-    selected = json.loads(content)
+    contents = {Path(path).name: content for _, path, content in containers.writes}
+    selected = json.loads(contents[DECISION_CONTEXT_FILENAME])
     assert selected["policy"] == SELECTED_DECISION_CONTEXT_POLICY
     assert selected["project"]["title"] == "test"
     assert selected["evidence"]["policy"] == "rabbit:evidence-current-use:v1"
-    assert "use the clue" not in content
+    [excerpt] = [row for row in selected["facts"] if row["id"] == "f001"]
+    assert excerpt["description_truncated"] is True
+    assert excerpt["description"] == "가" * 341
+    assert tail_identifier not in contents[DECISION_CONTEXT_FILENAME]
+    assert tail_identifier in contents[DECISION_ANNEX_FILENAME]
+    [reread] = json.loads(contents[DECISION_ANNEX_FILENAME])["facts"]
+    assert reread["id"] == "f001"
+    assert reread["description"] == frozen_description
+    assert reread["reread_of_selected"] is True
+    assert "use the clue" not in contents[DECISION_CONTEXT_FILENAME]
     [prompt] = driver.execute_prompts
     assert prompt.startswith("# Project hints\n")
     assert prompt.count("use the clue") == 1
     assert "live hint mutation" not in prompt
-    assert "live fact mutation" not in content
+    assert all("live fact mutation" not in content for content in contents.values())
     assert all(path in prompt for path in paths.values())
     assert "snapshot.json" not in prompt
     assert "read the entire file" not in prompt
+    assert "reread indexed Facts, including truncated selections" in prompt
     assert "omission is not absence" in prompt.lower()
     assert "Only when a diagnostic or exploratory question genuinely compares explanations" in prompt
     assert "do not invent hypotheses" in prompt

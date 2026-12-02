@@ -100,6 +100,8 @@ UNHEALTHY_RETRY_AFTER_SECONDS = 5
 REJECTED_RETRY_AFTER_SECONDS = 5
 FAILED_RETRY_BASE_SECONDS = 5
 FAILED_RETRY_MAX_SECONDS = 300
+DECIDE_READY_STEP_MARGIN = 1
+DECIDE_MAX_KNOWLEDGE_WAIT_SECONDS = 120
 
 
 def _quarantine_decision_context(
@@ -126,6 +128,16 @@ class WorkerSelection:
     blocked_rejected: list[str]
     blocked_failed: list[str]
     blocked_task_type: list[str]
+    available_slots: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionKnowledgeObservation:
+    created_at: str
+    acknowledged_revision: int
+    pending_since: float | None
+    hint_count: int
+    hint_revision_upper_bound: int
 
 
 class DispatcherLoop:
@@ -179,6 +191,7 @@ class DispatcherLoop:
         }
         self.task_history: deque[dict[str, object]] | None = None
         self._log_state: dict[str, tuple[int, str, tuple[object, ...]]] = {}
+        self._decision_knowledge: dict[str, DecisionKnowledgeObservation] = {}
         self._scheduling_views: dict[
             str, tuple[ProjectDetail, SchedulingProjectDetail | None, bool] | None
         ] = {}
@@ -778,6 +791,8 @@ class DispatcherLoop:
             return
         self._scheduling_views = {}
         self._scheduling_ordinary_step_generations: dict[str, dict[str, int]] = {}
+        # Observe pending knowledge even when capacity or recovery prevents admission.
+        self._observe_decision_knowledge(summaries)
         self._update_reconciliation_attention(summaries)
         if getattr(self, "decision_recovery", None) is not None:
             for summary in summaries:
@@ -1818,19 +1833,72 @@ class DispatcherLoop:
             if scheduling is not None
             else self._decision_trigger(summary)
         )
+        knowledge = getattr(self, "_decision_knowledge", {}).get(summary.id)
         if decide_trigger is not None:
             if self._project_has_running_decide(project.project.id):
                 return False
             if project.project.decide is not None:
                 return False
-            return self._dispatch_decision(
-                project, summary, decide_trigger, record=decision_record,
+            reasons = decide_trigger.split(",")
+            hint_pending = (
+                knowledge is not None
+                and knowledge.hint_revision_upper_bound > knowledge.acknowledged_revision
             )
+            if "initial" in reasons or "knowledge" not in reasons or hint_pending:
+                return self._dispatch_decision(
+                    project, summary, decide_trigger, record=decision_record,
+                )
 
         if scheduling is not None:
             scheduling, fresh_admission_available = (
                 self._extend_scheduling_admission(summary, scheduling)
             )
+
+        def claimable_steps() -> list[Step]:
+            return [
+                s for s in project.steps
+                if reconciliation_sample_complete
+                and s.id not in quarantined_step_ids
+                and fresh_claim_admitted(s.id)
+                and s.to is None and s.worker is None
+                and s.concluded_at is None
+                and s.id not in running_step_ids
+                and not s.abandoned
+                and (store is None or self._step_ready(
+                    project.project.id, s.id, project=project, step=s
+                ))
+            ]
+
+        unclaimed_steps: list[Step] | None = None
+        if decide_trigger is not None:
+            unclaimed_steps = claimable_steps()
+            sufficient = bool(unclaimed_steps) and len(unclaimed_steps) >= (
+                self._available_execute_slots(summary.id) + DECIDE_READY_STEP_MARGIN
+            )
+            if not sufficient:
+                return self._dispatch_decision(
+                    project, summary, decide_trigger, record=decision_record,
+                )
+            scope = f"project:{summary.id}:decision_queue_policy"
+            if (
+                knowledge is not None and knowledge.pending_since is not None
+                and time.monotonic() - knowledge.pending_since >= DECIDE_MAX_KNOWLEDGE_WAIT_SECONDS
+            ):
+                dispatched = self._dispatch_decision(
+                    project, summary, decide_trigger, record=decision_record,
+                )
+                if dispatched:
+                    self._log_changed(
+                        scope, logging.INFO,
+                        "Decide forced: max staleness project=%s max_wait_seconds=%s",
+                        summary.id, DECIDE_MAX_KNOWLEDGE_WAIT_SECONDS,
+                    )
+                return dispatched
+            self._log_changed(
+                scope, logging.INFO,
+                "Decide deferred: sufficient ready work project=%s", summary.id,
+            )
+
         claim_receipt_replay_available = bool(
             scheduling is not None
             and scheduling.claim_receipt_replay_supported
@@ -1920,19 +1988,8 @@ class DispatcherLoop:
 
         # Unclaimed steps → Execute. Both the server display and an unreaped
         # local Decide future are admission barriers for a new claim.
-        unclaimed_steps = [
-            s for s in project.steps
-            if reconciliation_sample_complete
-            and s.id not in quarantined_step_ids
-            and fresh_claim_admitted(s.id)
-            and s.to is None and s.worker is None
-            and s.concluded_at is None
-            and s.id not in running_step_ids
-            and not s.abandoned
-            and (store is None or self._step_ready(
-                project.project.id, s.id, project=project, step=s
-            ))
-        ]
+        if unclaimed_steps is None:
+            unclaimed_steps = claimable_steps()
         if unclaimed_steps:
             if project.project.decide is not None or self._project_has_running_decide(summary.id):
                 return False
@@ -2437,6 +2494,40 @@ class DispatcherLoop:
             task.project_id == project_id and task.task_type in {"decide", "decision_receipt"}
             for task in self.futures.values()
         )
+
+    def _observe_decision_knowledge(self, summaries: list[ProjectSummary]) -> None:
+        previous = getattr(self, "_decision_knowledge", {})
+        observations: dict[str, DecisionKnowledgeObservation] = {}
+        now = time.monotonic()
+        for summary in summaries:
+            last = previous.get(summary.id)
+            if last is not None and last.created_at != summary.created_at:
+                last = None
+            acknowledged = summary.acknowledged_knowledge_revision
+            pending_since = None
+            hint_revision_upper_bound = 0
+            if summary.knowledge_revision > acknowledged:
+                # New facts and unrelated events do not move the deadline.
+                if last is not None and last.acknowledged_revision == acknowledged:
+                    pending_since = last.pending_since
+                if pending_since is None:
+                    pending_since = now
+                    self._clear_log_state(f"project:{summary.id}:decision_queue_policy")
+                if last is not None:
+                    hint_revision_upper_bound = last.hint_revision_upper_bound
+                    # Hints are append-only, but their revisions are not exposed.
+                    # Acknowledge the observed tip before dropping hint priority.
+                    if summary.hint_count > last.hint_count:
+                        hint_revision_upper_bound = summary.knowledge_revision
+            else:
+                self._clear_log_state(f"project:{summary.id}:decision_queue_policy")
+            observations[summary.id] = DecisionKnowledgeObservation(
+                summary.created_at, acknowledged, pending_since,
+                summary.hint_count, hint_revision_upper_bound,
+            )
+        for project_id in previous.keys() - observations.keys():
+            self._clear_log_state(f"project:{project_id}:decision_queue_policy")
+        self._decision_knowledge = observations
 
     @staticmethod
     def _decision_trigger(summary: ProjectSummary) -> str | None:
@@ -3184,6 +3275,17 @@ class DispatcherLoop:
             blocked_busy=blocked_busy, blocked_unhealthy=blocked_unhealthy,
             blocked_rejected=blocked_rejected, blocked_failed=blocked_failed,
             blocked_task_type=blocked_task_type,
+            available_slots=sum(
+                worker.max_running - running_counts.get(worker.name, 0)
+                for worker in candidates
+            ),
+        )
+
+    def _available_execute_slots(self, project_id: str) -> int:
+        return min(
+            self.config.runtime.max_workers - len(self.futures),
+            self.config.runtime.max_project_workers - self._project_running_task_count(project_id),
+            self._select_worker(project_id, "execute").available_slots,
         )
 
     def _worker_counts(self) -> dict[str, int]:
@@ -3414,6 +3516,7 @@ class DispatcherLoop:
         owned_scopes = {
             f"{prefix}needs_reconciliation",
             f"{prefix}scheduling_metadata_unavailable",
+            f"{prefix}decision_queue_policy",
         }
         for scope in list(self._log_state):
             if scope.startswith(prefix) and scope not in owned_scopes:
