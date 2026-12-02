@@ -10,6 +10,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
 import pytest
 import requests
 
@@ -19,8 +20,10 @@ from cairn.dispatcher.decision_context_selection import SELECTED_DECISION_CONTEX
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
     ApiResult,
+    CairnClient,
     DecisionClaim,
     ExecuteExecutionState,
+    ExecuteIdentity,
     ProjectEvidenceHistoryInvalid,
     ProjectEvidenceProjectionTooLarge,
     SchedulingMetadataUnavailable,
@@ -35,11 +38,14 @@ from cairn.dispatcher.scheduler.loop import (
     DispatcherLoop,
     WorkerSelection,
 )
-from cairn.server.models import DecisionState, ProjectDecide, ProjectMeta, ProjectSummary, Step
+from cairn.server import db
+from cairn.server.app import app
+from cairn.server.models import DecisionState, ProjectDecide, ProjectDetail, ProjectMeta, ProjectSummary, Step
 
 from conftest import (
     FakeClient,
     FakeContainerManager,
+    configure_authenticated_test_client,
     make_config,
     make_decision_identity,
     make_execute_identity,
@@ -1572,6 +1578,102 @@ def _summary_pending_recovery_record(project, step, *, project_epoch: int) -> di
         "retry_after": 0,
         "session": "old-provider-session",
     }
+
+
+def test_execute_summary_pending_server_cancelled_is_admitted_only_once(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(tmp_path / "cairn.db")
+    headers = configure_authenticated_test_client(monkeypatch)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    heartbeats: list[int] = []
+    outcomes: list[str] = []
+
+    with TestClient(app, headers=headers) as http:
+        def request(method, url, *, json, headers, allow_redirects, **_kwargs):
+            response = http.request(method, url, json=json, headers=headers, follow_redirects=allow_redirects)
+            if url.endswith("/heartbeat"):
+                heartbeats.append(response.status_code)
+            return response
+
+        client = CairnClient("http://testserver")
+        monkeypatch.setattr(client, "_session", lambda: SimpleNamespace(request=request))
+        created = http.post(
+            "/projects", headers={"Idempotency-Key": "project"},
+            json={"title": "test", "origin": "start", "goal": "finish"},
+        )
+        assert created.status_code == 201, created.text
+        pid = created.json()["project"]["id"]
+        created = http.post(f"/projects/{pid}/steps", json={
+            "from": ["origin"], "description": "test", "creator": "decider",
+        })
+        assert created.status_code == 201, created.text
+        sid = created.json()["id"]
+        config = make_config()
+        worker = config.workers[0]
+        worker.type = "pi"
+        claim = client.claim_step(pid, sid, worker.name, "claim", expected_project_epoch=0)
+        assert claim.ok, claim.text
+        identity = ExecuteIdentity.from_headers(claim.headers)
+        cancelled = client.release_step(pid, sid, worker.name, identity, "server-fence")
+        assert cancelled.ok, cancelled.text
+        with db.get_conn() as conn:
+            assert conn.execute(
+                "SELECT status FROM executions WHERE execution_id = ?", (identity.execution_id,),
+            ).fetchone()["status"] == "cancelled"
+        project = ProjectDetail.model_validate(http.get(f"/projects/{pid}").json())
+        step = next(item for item in project.steps if item.id == sid)
+        record = _summary_pending_recovery_record(project, step, project_epoch=identity.project_epoch)
+        cleanup = {
+            "process_count": 1, "confirmed_count": 0, "confirmed_empty": False,
+            "pipes_drained": False, "supervisor_id": None,
+        }
+        record.update(
+            execution_id=identity.execution_id,
+            generation=identity.generation,
+            lease_expires_at=identity.lease_expires_at,
+            worker_identity=worker_identity(worker),
+            graph_yaml="graph",
+            summary_attempts=0,
+            cleanup_observation=cleanup,
+        )
+        store = StepRecoveryStore(tmp_path / "steps")
+        store.save(record)
+
+        class InlineExecutor:
+            def submit(self, function, *args, **kwargs):
+                outcome = function(*args, **kwargs)
+                outcomes.append(outcome)
+                future = Future()
+                future.set_result(outcome)
+                return future
+
+        loop = DispatcherLoop.__new__(DispatcherLoop)
+        loop.config = config
+        loop.client = client
+        loop.step_recovery = store
+        loop.futures = {}
+        loop.runtime_project_ids = set()
+        loop._log_state = {}
+        loop.executor = InlineExecutor()
+        loop.container_manager = SimpleNamespace(
+            ensure_running=lambda *_: pytest.fail("fenced summary must not start a worker"),
+        )
+        loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(worker, [], [], [], [], [])
+        for _ in range(4):
+            loop._dispatch_execute(project, "graph", step, fresh_claim_allowed=False)
+            loop.futures.clear()
+            now += 301
+
+    assert heartbeats == [409]
+    assert outcomes == ["needs_attention"]
+    saved = store.load(pid, sid)
+    assert saved["status"] == "needs_attention"
+    assert saved["reason"] == "recovery_authority_lost"
+    assert saved["summary_attempts"] == 1
+    assert saved["retry_after"] == 0
+    assert saved["cleanup_observation"] == cleanup
+    assert saved["release_outcome"] == {"status_code": 409, "uncertain": False}
 
 
 def test_stopped_summary_recovery_prepares_terminal_and_cleanup_delivery(tmp_path) -> None:
@@ -3643,11 +3745,81 @@ def test_task_admission_rejects_lease_expired_during_pin_persistence(
         project, _summary(decision_event_pending=True), "event", record=record,
     ) is True
     assert heartbeat_calls == 2
-    assert outcomes == ["heartbeat_pending"]
+    assert outcomes == ["needs_attention"]
     saved = store.load(project.project.id)
-    assert saved["status"] == "running"
-    assert saved["reason"] == "admission_heartbeat_unresolved:409"
+    assert saved["status"] == "needs_attention"
+    assert saved["reason"] == "decision_recovery_authority_lost"
     assert saved["authority_attempts"] == 1
+
+
+@pytest.mark.parametrize("checkpoint_status", ["snapshot_pending", "running"])
+@pytest.mark.parametrize(
+    ("heartbeat", "expected_attempts", "expected_reason"),
+    [
+        (ApiResult(409), 1, "decision_recovery_authority_lost"),
+        (ApiResult(503), 3, "decision_recovery_attempts_exhausted"),
+    ],
+    ids=["fenced", "transient"],
+)
+def test_scheduler_decision_admission_heartbeat_quarantines_without_submitting(
+    tmp_path, monkeypatch, checkpoint_status, heartbeat, expected_attempts, expected_reason,
+) -> None:
+    project = make_project()
+    pid = project.project.id
+    snapshot = project.model_dump_json(by_alias=True).encode()
+    identity = replace(make_decision_identity(), snapshot_sha256=hashlib.sha256(snapshot).hexdigest())
+    loop, store, worker, state = _decision_dispatch_loop(tmp_path, project, identity)
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        status=checkpoint_status,
+        execution_id=identity.execution_id,
+        project_epoch=identity.project_epoch,
+        generation=identity.generation,
+        lease_expires_at=identity.lease_expires_at,
+        knowledge_revision=identity.knowledge_revision,
+        planning_revision=identity.planning_revision,
+        event_seq=identity.event_seq,
+        snapshot_sha256=identity.snapshot_sha256,
+    )
+    if checkpoint_status == "running":
+        pin = derive_decision_context_pin(
+            snapshot, identity, project_id=pid, project_created_at=project.project.created_at,
+        )
+        record.update(snapshot_json=snapshot.decode(), context_policy=pin.policy, context_sha256=pin.sha256)
+    store.save(record)
+    calls = []
+    loop.client = SimpleNamespace(
+        get_project=lambda _project_id: project,
+        get_decision_state=lambda *_args: ApiResult(200, state),
+        heartbeat_decision=lambda *args: calls.append(args) or heartbeat,
+    )
+    loop.container_manager = SimpleNamespace(container_name=lambda project_id: project_id)
+    loop._cleanup_pending = set()
+    loop.executor = SimpleNamespace(
+        submit=lambda *_: pytest.fail("no worker should be submitted after a failed heartbeat"),
+    )
+    summary = _summary(decision_event_pending=True)
+    now = 10.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    saved = []
+    for _ in range(4):
+        assert not loop._try_dispatch_project(summary)
+        saved.append(DecisionRecoveryStore(store.root).load(pid))
+        if saved[-1]["retry_after"] > now:
+            calls_before_deadline = len(calls)
+            assert not loop._try_dispatch_project(summary)
+            assert len(calls) == calls_before_deadline
+        now += 60
+
+    assert calls == [(pid, worker.name, identity)] * expected_attempts
+    for attempt, checkpoint in enumerate(saved[:expected_attempts - 1], start=1):
+        assert checkpoint["status"] == checkpoint_status
+        assert checkpoint["authority_attempts"] == attempt
+        assert checkpoint["retry_after"] == 10.0 + 60 * (attempt - 1) + 2 ** attempt
+    assert saved[-1]["status"] == "needs_attention"
+    assert saved[-1]["reason"] == expected_reason
+    assert saved[-1]["authority_attempts"] == expected_attempts
+    assert saved[-1]["retry_after"] == 0
 
 
 @pytest.mark.parametrize("policy", [DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY])
@@ -3693,7 +3865,7 @@ def test_scheduler_recovers_versioned_pins_and_preserves_admission_failures(tmp_
             nonlocal heartbeat_calls
             heartbeat_calls += 1
             if heartbeat_calls % 2 == 0:
-                return ApiResult(409, text="admission rejected")
+                return ApiResult(503, text="admission unavailable")
             return ApiResult(200, {}, headers=_decision_headers(identity))
 
     loop.client = Client()
@@ -3728,7 +3900,7 @@ def test_scheduler_recovers_versioned_pins_and_preserves_admission_failures(tmp_
 
     assert heartbeat_calls == 6
     assert outcomes == ["heartbeat_pending", "heartbeat_pending", "needs_attention"]
-    assert store.load(project.project.id)["reason"] == "admission_heartbeat_unresolved:409"
+    assert store.load(project.project.id)["reason"] == "decision_recovery_attempts_exhausted"
 
 
 def test_legacy_snapshot_pending_upgrades_without_refetch(tmp_path) -> None:

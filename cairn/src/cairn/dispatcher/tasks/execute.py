@@ -19,7 +19,7 @@ from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.cleanup_recovery import is_linux_cleanup_payload
 from cairn.dispatcher.runtime.containers import ContainerManager
-from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
+from cairn.dispatcher.runtime.heartbeat import HeartbeatLease, is_definitive_heartbeat_rejection
 from cairn.dispatcher.runtime.execution_trace import (
     TraceRecorder,
     flush_trace_best_effort,
@@ -29,7 +29,7 @@ from cairn.dispatcher.runtime.execution_trace import (
     trace_spool_restored_sealed,
     TraceSpool,
 )
-from cairn.dispatcher.runtime.step_recovery import worker_identity
+from cairn.dispatcher.runtime.step_recovery import execute_recovery_retry_delay, worker_identity
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.sessions.pi_sdk import (
     PI_SDK_PROMPT_MAX_UTF8_BYTES,
@@ -74,6 +74,8 @@ LOG = logging.getLogger(__name__)
 
 MAX_TRACE_SWEEP_ATTEMPTS_PER_KIND = 2
 _TRACE_KINDS = ("execute", "decide")
+_SUMMARY_ADMISSION_RETRY = "summary_admission_retry"
+_RECOVERY_AUTHORITY_LOST = "recovery_authority_lost"
 
 
 def run_diagnostic_trace_sweep(
@@ -566,6 +568,7 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
         }
         recovery_store.save(record)  # Before any environment action.
 
+    prior_summary_attempts = record.get("summary_attempts", 0)
     try:
         result = _run_execute_task_once(
             config,
@@ -594,6 +597,44 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
         else:
             best_effort_release(client, pid, step.id, worker.name, identity, release_key)
             result = "failed"
+
+    if result in {_SUMMARY_ADMISSION_RETRY, _RECOVERY_AUTHORITY_LOST}:
+        # The pre-launch gate may have failed after the summary attempt was saved.
+        attempts = max(prior_summary_attempts + 1, record.get("summary_attempts", 0))
+        reason = None
+        if result == _RECOVERY_AUTHORITY_LOST:
+            reason = result
+        elif attempts >= config.tasks.execute.recovery_attempts:
+            reason = "recovery_attempts_exhausted"
+        if reason is None:
+            # Releasing here would fence the identity that the next cycle needs.
+            delay = execute_recovery_retry_delay(attempts)
+            checkpoint(
+                status="summary_pending", summary_attempts=attempts,
+                retry_after=time.time() + delay, last_outcome="failed",
+            )
+            LOG.info(
+                "步骤恢复状态 项目=%s 步骤=%s 状态=summary_pending 尝试=%s 重试=%ss 不重新执行原动作",
+                pid, step.id, attempts, delay,
+            )
+            return "summary_pending"
+        # Keep the previous cleanup evidence and fence retries before best-effort release.
+        checkpoint(
+            status="needs_attention", reason=reason, summary_attempts=attempts,
+            retry_after=0, last_outcome="failed",
+        )
+        try:
+            release = best_effort_release(client, pid, step.id, worker.name, identity, release_key)
+            release_outcome = {"status_code": release.status_code, "uncertain": release.uncertain}
+        except Exception:
+            LOG.exception("步骤恢复释放失败 项目=%s 步骤=%s", pid, step.id)
+            release_outcome = {"status_code": 0, "uncertain": True}
+        checkpoint(release_outcome=release_outcome)
+        LOG.error(
+            "步骤恢复需要人工检查 项目=%s 步骤=%s 原因=%s 尝试=%s",
+            pid, step.id, reason, attempts,
+        )
+        return "needs_attention"
 
     cleanup_observation = runtime_observation.get("cleanup_observation")
     if cleanup_observation is not None:
@@ -628,7 +669,7 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
         result != "commit_pending" and attempts >= config.tasks.execute.recovery_attempts
     ):
         pending = "needs_attention"
-    delay = min(300, 5 * (2 ** min(attempts, 6)))
+    delay = execute_recovery_retry_delay(attempts)
 
     if pending == "summary_pending":
         checkpoint(
@@ -952,6 +993,14 @@ def _run_pi_sdk_task(
         if not lease_stopped:
             lease.stop()
 
+
+def _summary_admission_failure(lease: HeartbeatLease) -> str:
+    failure = lease.failure
+    if failure is not None and is_definitive_heartbeat_rejection(failure):
+        return _RECOVERY_AUTHORITY_LOST
+    return _SUMMARY_ADMISSION_RETRY
+
+
 def _run_execute_task_once(
     config: DispatchConfig,
     client: CairnClient,
@@ -999,8 +1048,13 @@ def _run_execute_task_once(
         identity,
         config.runtime.interval,
     )
+    recovering_summary = bool(
+        recovery and recovery.get("status") == "summary_pending" and recovery.get("session")
+    )
     # A replayed receipt was current before the running checkpoint CAS, not necessarily now.
     if cancellation.is_cancelled or not lease.admit() or cancellation.is_cancelled:
+        if recovering_summary and not cancellation.is_cancelled:
+            return _summary_admission_failure(lease)
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
 
@@ -1030,7 +1084,7 @@ def _run_execute_task_once(
                 export_yaml, project, recovery["session"],
                 lease, cancellation, config.tasks.execute.conclude_timeout,
                 task_started=task_started, checkpoint=checkpoint, recovery=recovery,
-                runtime_observation=runtime_observation,
+                recovering_summary=recovering_summary, runtime_observation=runtime_observation,
                 trace_recorder=trace_recorder)
 
         if task_healthcheck_enabled(config):
@@ -1188,6 +1242,8 @@ def _run_execute_task_once(
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "failed"
     except WorkerProcessAdmissionError:
+        if recovering_summary and lease.failure is not None and not cancellation.is_cancelled:
+            return _summary_admission_failure(lease)
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
     except Exception:
@@ -1254,7 +1310,7 @@ def _try_conclude_fallback(
     identity: ExecuteIdentity, release_key: str, commit_key: str, driver,
     project_id, step, export_yaml, advisory_project, session, lease, cancellation, conclude_timeout,
     *, task_started=None, checkpoint=None, recovery=None, interruption_reason=None,
-    runtime_observation=None, trace_recorder=None,
+    recovering_summary=False, runtime_observation=None, trace_recorder=None,
 ) -> str:
     reason = interruption_reason or (recovery or {}).get("interruption_reason", "unknown_interruption")
     if checkpoint:
@@ -1267,6 +1323,8 @@ def _try_conclude_fallback(
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "failed"
     if lease.failure is not None or cancellation.is_cancelled:
+        if recovering_summary and not cancellation.is_cancelled:
+            return _summary_admission_failure(lease)
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
 

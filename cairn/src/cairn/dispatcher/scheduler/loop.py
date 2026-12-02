@@ -50,7 +50,10 @@ from cairn.dispatcher.runtime.cleanup_recovery import (
     reconcile_current_linux_cleanup,
     verified_cleanup_payload,
 )
-from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.decision_recovery import (
+    DecisionRecoveryStore,
+    persist_decision_admission_failure,
+)
 from cairn.dispatcher.runtime.fs import local_dispatcher_lock
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.local_process import LocalProcess
@@ -2307,15 +2310,20 @@ class DispatcherLoop:
                     )
                 store.save(record)
                 return False
-            heartbeat = self.client.heartbeat_decision(
-                project.project.id, worker.name, identity,
-            )
-            if not heartbeat.ok:
-                record.update(
-                    reason=f"authority_heartbeat_unresolved:{heartbeat.status_code}",
-                    retry_after=time.time() + 2,
+            try:
+                heartbeat = self.client.heartbeat_decision(
+                    project.project.id, worker.name, identity,
                 )
-                store.save(record)
+            except Exception as exc:
+                persist_decision_admission_failure(
+                    store, record, reason=f"authority_heartbeat_exception:{type(exc).__name__}",
+                )
+                return False
+            if not heartbeat.ok:
+                persist_decision_admission_failure(
+                    store, record, reason=f"authority_heartbeat_unresolved:{heartbeat.status_code}",
+                    heartbeat=heartbeat,
+                )
                 return False
             try:
                 refreshed = DecisionIdentity.from_headers(heartbeat.headers)

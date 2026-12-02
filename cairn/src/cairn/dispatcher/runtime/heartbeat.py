@@ -25,6 +25,12 @@ HEARTBEAT_FAILURE_GRACE_MULTIPLIER = 2
 class HeartbeatFailure:
     status_code: int | None
     text: str
+    uncertain: bool = False
+
+
+def is_definitive_heartbeat_rejection(result: ApiResult | HeartbeatFailure) -> bool:
+    """Only a certain rejection proves the exact execution cannot be renewed."""
+    return not result.uncertain and result.status_code in {403, 409}
 
 
 class HeartbeatLease:
@@ -151,7 +157,7 @@ class HeartbeatLease:
         if result is None:
             return False
         if not result.ok or result.status_code != 200:
-            self._fail(result.status_code or None, result.text)
+            self._fail(result.status_code or None, result.text, uncertain=result.uncertain)
             return False
         return self.failure is None
 
@@ -174,7 +180,7 @@ class HeartbeatLease:
             if result.ok:
                 continue
             if result.status_code in (403, 409):
-                self._fail(result.status_code, result.text)
+                self._fail(result.status_code, result.text, uncertain=result.uncertain)
                 return
             elapsed = time.monotonic() - self._last_success_at
             grace_seconds = max(float(self._interval), float(self._interval * HEARTBEAT_FAILURE_GRACE_MULTIPLIER))
@@ -184,10 +190,10 @@ class HeartbeatLease:
             )
             if elapsed < grace_seconds:
                 continue
-            self._fail(result.status_code or None, result.text)
+            self._fail(result.status_code or None, result.text, uncertain=result.uncertain)
             return
 
-    def _fail(self, status_code: int | None, text: str) -> None:
+    def _fail(self, status_code: int | None, text: str, *, uncertain: bool = False) -> None:
         with self._lock:
             if self._failure is not None:
                 return
@@ -199,7 +205,7 @@ class HeartbeatLease:
                     process.kill()
                 except Exception:
                     LOG.exception("Failed to forward heartbeat lease failure to process")
-            self._failure = HeartbeatFailure(status_code, text)
+            self._failure = HeartbeatFailure(status_code, text, uncertain=uncertain)
         LOG.warning(
             "心跳失败 scope=%s 工人=%s 状态=%s",
             self._scope, self._worker_name, status_code,

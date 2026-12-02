@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -1876,15 +1877,16 @@ def test_decide_context_quarantine_save_failure_never_releases(
 
 
 @pytest.mark.parametrize(
-    ("admission", "expected_outcome", "expected_status"),
+    ("admission", "expected_outcome", "expected_reason"),
     [
-        ("rejected", "heartbeat_pending", "running"),
-        ("malformed", "needs_attention", "needs_attention"),
-        ("fence_changed", "needs_attention", "needs_attention"),
+        ("rejected", "needs_attention", "decision_recovery_authority_lost"),
+        ("uncertain", "heartbeat_pending", "admission_heartbeat_unresolved:409"),
+        ("malformed", "needs_attention", "admission_heartbeat_malformed"),
+        ("fence_changed", "needs_attention", "admission_heartbeat_fence_changed"),
     ],
 )
 def test_decide_admission_heartbeat_failure_starts_no_worker(
-    monkeypatch, tmp_path, admission, expected_outcome, expected_status,
+    monkeypatch, tmp_path, admission, expected_outcome, expected_reason,
 ) -> None:
     config = make_config()
     project = make_project()
@@ -1893,8 +1895,8 @@ def test_decide_admission_heartbeat_failure_starts_no_worker(
     _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
 
     def heartbeat(*_args, **_kwargs):
-        if admission == "rejected":
-            return ApiResult(409, text="expired")
+        if admission in {"rejected", "uncertain"}:
+            return ApiResult(409, text="expired", uncertain=admission == "uncertain")
         if admission == "malformed":
             return ApiResult(200, {}, headers={})
         headers = {
@@ -1929,8 +1931,10 @@ def test_decide_admission_heartbeat_failure_starts_no_worker(
         record["release_key"], record["commit_key"], TaskCancellation(), store,
     ) == expected_outcome
     saved = store.load(project.project.id)
-    assert saved["status"] == expected_status
-    assert saved["reason"].startswith("admission_heartbeat_")
+    assert saved["status"] == ("running" if expected_outcome == "heartbeat_pending" else "needs_attention")
+    assert saved["reason"] == expected_reason
+    if admission in {"rejected", "uncertain"}:
+        assert saved["authority_attempts"] == 1
     assert client.released_decisions == []
     assert containers.writes == []
 
@@ -1947,7 +1951,7 @@ def test_decide_admission_heartbeat_failure_starts_no_worker(
             "2099-01-01T00:00:00Z", "running", 1, "heartbeat_pending",
         ),
         (
-            "during_lease_save", 2, "admission_lease_expired_after_save",
+            "during_lease_save", 2, "decision_recovery_attempts_exhausted",
             "2030-01-01T00:00:00Z", "needs_attention", 3, "needs_attention",
         ),
     ],
@@ -2696,13 +2700,13 @@ def test_decide_final_admission_failure_builds_but_never_starts_process(
     assert decide.run_decide_task(
         config, client, containers, project.project.id, config.workers[0], identity,
         record["release_key"], record["commit_key"], TaskCancellation(), store,
-    ) == "heartbeat_pending"
+    ) == "needs_attention"
     saved = store.load(project.project.id)
     assert heartbeat_calls == 2
     assert containers.process_built
     assert not process.started
     assert saved["authority_attempts"] == 1
-    assert saved["reason"] == "admission_heartbeat_unresolved:409"
+    assert saved["reason"] == "decision_recovery_authority_lost"
     assert saved.get("cleanup_observation") is None
     assert saved.get("cleanup_payload") is None
 
@@ -3187,6 +3191,153 @@ def test_execute_healthcheck_failure_releases_claim(monkeypatch) -> None:
     assert containers.writes == []
 
 
+def _execute_summary_recovery(tmp_path):
+    config = make_config()
+    worker = config.workers[0]
+    worker.type = "pi"
+    step = make_step()
+    project = make_project(steps=[step])
+    identity = make_execute_identity()
+    store = StepRecoveryStore(tmp_path / "steps")
+    record = {
+        "project_id": project.project.id,
+        "step_id": step.id,
+        "status": "summary_pending",
+        "instance": [project.project.created_at, step.created_at],
+        "worker": worker.name,
+        "worker_identity": worker_identity(worker),
+        "release_key": "release-key",
+        "commit_key": "commit-key",
+        "runtime_seq": 0,
+        "runtime_terminal_recorded": False,
+        "runtime_terminal_key": "terminal-key",
+        "summary_attempts": 0,
+        "execution_id": identity.execution_id,
+        "project_epoch": identity.project_epoch,
+        "generation": identity.generation,
+        "lease_expires_at": identity.lease_expires_at,
+        "session": "saved-session",
+        "graph_yaml": "graph",
+    }
+    store.save(record)
+    return config, project, identity, store, record
+
+
+@pytest.mark.parametrize(
+    "heartbeat",
+    [ApiResult(0), ApiResult(503), ApiResult(409, uncertain=True), ApiResult(403, uncertain=True)],
+    ids=["transport", "503", "uncertain-409", "uncertain-403"],
+)
+def test_execute_summary_admission_retry_persists_backoff_and_exhausts_attempts(
+    monkeypatch, tmp_path, heartbeat,
+) -> None:
+    config, project, identity, store, record = _execute_summary_recovery(tmp_path)
+    config.tasks.execute.recovery_attempts = 4
+    pid, step = project.project.id, project.steps[0]
+    worker = config.workers[0]
+    client = FakeClient(project)
+    calls = []
+    monkeypatch.setattr(client, "step_heartbeat", lambda *args: calls.append(args) or heartbeat)
+    containers = SimpleNamespace(
+        ensure_running=lambda *_: pytest.fail("failed admission must not start a worker"),
+    )
+    now = 10.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    for attempt in range(1, config.tasks.execute.recovery_attempts + 1):
+        assert store.eligible(store.load(pid, step.id))
+        outcome = execute.run_execute_task(
+            config, client, containers, project, "graph", step, worker, identity,
+            record["release_key"], record["commit_key"], TaskCancellation(), recovery_store=store,
+        )
+        store = StepRecoveryStore(store.root)
+        saved = store.load(pid, step.id)
+        assert calls == [(pid, step.id, worker.name, identity)] * attempt
+        assert saved["summary_attempts"] == attempt
+        if attempt < config.tasks.execute.recovery_attempts:
+            assert saved["status"] == outcome == "summary_pending"
+            assert saved["retry_after"] == now + 5 * 2 ** attempt
+            assert not store.eligible(saved)
+            assert client.released == []
+            now = saved["retry_after"]
+        else:
+            assert saved["status"] == outcome == "needs_attention"
+            assert saved["reason"] == "recovery_attempts_exhausted"
+            assert saved["retry_after"] == 0
+            assert not store.eligible(saved)
+
+    assert client.released == [(pid, step.id, worker.name)]
+    assert saved["release_outcome"] == {"status_code": 200, "uncertain": False}
+    assert client.concluded == []
+
+
+@pytest.mark.parametrize("final_heartbeat_status", [200, 403, 409])
+def test_execute_summary_recovery_runs_only_the_saved_session(
+    monkeypatch, tmp_path, final_heartbeat_status,
+) -> None:
+    config, project, identity, store, record = _execute_summary_recovery(tmp_path)
+    pid, step = project.project.id, project.steps[0]
+    worker = config.workers[0]
+    client = FakeClient(project)
+    driver = FakeDriver()
+    calls = []
+
+    def heartbeat(*args):
+        calls.append(args)
+        if final_heartbeat_status != 200 and len(calls) == 2:
+            return ApiResult(final_heartbeat_status)
+        return FakeClient.step_heartbeat(client, *args)
+
+    monkeypatch.setattr(client, "step_heartbeat", heartbeat)
+    monkeypatch.setattr(execute, "get_driver", lambda *_: driver)
+    launched = []
+
+    def build_conclude(worker, prompt, session):
+        assert session == record["session"]
+        return FakeDriver.build_conclude(driver, worker, prompt, session)
+
+    monkeypatch.setattr(driver, "build_conclude", build_conclude)
+
+    class SummaryProcess:
+        def start(self, admission) -> None:
+            if not admission():
+                raise ProcessStartRejected("admission rejected")
+            launched.append("conclude")
+
+        def communicate(self, *, timeout):
+            return ProcessResult(0, '{"accepted":true,"data":{"description":"saved result"}}', "")
+
+        def kill(self) -> None:
+            pass
+
+    class Containers(FakeContainerManager):
+        def build_exec_process(self, _name, _env, argv, **_kwargs):
+            assert argv == ["conclude"]
+            return SummaryProcess()
+
+    outcome = execute.run_execute_task(
+        config, client, Containers(), project, "graph", step, worker, identity,
+        record["release_key"], record["commit_key"], TaskCancellation(), recovery_store=store,
+    )
+    saved = store.load(pid, step.id)
+    assert calls == [(pid, step.id, worker.name, identity)] * 2
+    assert driver.execute_prompts == []
+    assert saved["summary_attempts"] == 1
+    if final_heartbeat_status != 200:
+        assert outcome == "needs_attention"
+        assert saved["status"] == "needs_attention"
+        assert saved["reason"] == "recovery_authority_lost"
+        assert saved.get("cleanup_observation") is None
+        assert launched == []
+        assert client.concluded == []
+    else:
+        assert outcome == "success"
+        assert saved["status"] == "done"
+        assert launched == ["conclude"]
+        assert client.concluded == [(pid, step.id, worker.name, "saved result")]
+        assert client.released == []
+
+
 @pytest.mark.parametrize("first_status", [0, 503])
 @pytest.mark.parametrize("metadata", [{}, {
     "test_result": "inconclusive", "test": {
@@ -3255,9 +3406,10 @@ def test_commit_pending_restart_reuses_key_and_payload_without_action_replay(
     store.save(record)
 
     def action_replay(*_args, **_kwargs):
-        raise AssertionError("process action must not run during commit replay")
+        pytest.fail("heartbeat and process action must not run during commit replay")
 
     monkeypatch.setattr(execute, "_run_process", action_replay)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", action_replay)
     second = execute.run_execute_task(
         config, client, containers, project, "new graph", step, config.workers[0],
         identity, "release-key", "durable-commit-key", TaskCancellation(),

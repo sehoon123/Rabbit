@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import uuid
 from pydantic import ValidationError
 
 from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICIES
-from cairn.dispatcher.protocol.client import DecisionIdentity
+from cairn.dispatcher.protocol.client import ApiResult, DecisionIdentity
 from cairn.dispatcher.runtime.cleanup_recovery import cleanup_event_matches
 from cairn.dispatcher.runtime.fs import (
     fsync_directory_if_supported,
@@ -23,6 +24,7 @@ from cairn.dispatcher.runtime.fs import (
     RecoveryNamespaceLock,
     restrict_private_directory,
 )
+from cairn.dispatcher.runtime.heartbeat import is_definitive_heartbeat_rejection
 from cairn.dispatcher.runtime.runtime_terminal import validate_cleanup_observation
 from cairn.server.models import (
     PlanDeltaRequest,
@@ -30,6 +32,9 @@ from cairn.server.models import (
     ProjectMeta,
 )
 
+
+LOG = logging.getLogger(__name__)
+_DECISION_ADMISSION_ATTEMPT_LIMIT = 3
 
 _STATUSES = {
     "claim_pending",
@@ -70,6 +75,33 @@ _ALLOWED_FIELDS = {
     "cleanup_post_event_status", "cleanup_retry_after",
     "cleanup_delivery_blocked", "last_cleanup_event_status",
 }
+
+
+def persist_decision_admission_failure(
+    store: DecisionRecoveryStore,
+    record: dict,
+    *,
+    reason: str,
+    heartbeat: ApiResult | None = None,
+) -> None:
+    attempts = record.get("authority_attempts", 0) + 1
+    authority_lost = heartbeat is not None and is_definitive_heartbeat_rejection(heartbeat)
+    exhausted = attempts >= _DECISION_ADMISSION_ATTEMPT_LIMIT
+    quarantine = authority_lost or exhausted
+    if authority_lost:
+        reason = "decision_recovery_authority_lost"
+    elif exhausted:
+        reason = "decision_recovery_attempts_exhausted"
+    record.update(
+        status="needs_attention" if quarantine else record["status"],
+        authority_attempts=attempts,
+        reason=reason,
+        retry_after=0 if quarantine else time.time() + min(60, 2 ** min(attempts, 6)),
+    )
+    try:
+        store.save(record)
+    except Exception:
+        LOG.exception("保存 Decision admission recovery 状态失败 项目=%s", record["project_id"])
 
 
 class DecisionRecoveryStore:

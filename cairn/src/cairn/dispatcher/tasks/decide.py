@@ -22,7 +22,10 @@ from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity
 from cairn.dispatcher.runtime.cleanup_recovery import is_linux_cleanup_payload, verified_cleanup_payload
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
-from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.decision_recovery import (
+    DecisionRecoveryStore,
+    persist_decision_admission_failure,
+)
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.runtime_terminal import (
     begin_cleanup_observation,
@@ -582,29 +585,6 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _persist_admission_recovery(
-    store: DecisionRecoveryStore,
-    record: dict,
-    *,
-    reason: str,
-) -> None:
-    attempts = record.get("authority_attempts", 0) + 1
-    quarantine = attempts >= 3
-    record.update(
-        status="needs_attention" if quarantine else "running",
-        authority_attempts=attempts,
-        reason=reason,
-        retry_after=0 if quarantine else time.time() + min(60, 2 ** min(attempts, 6)),
-    )
-    try:
-        store.save(record)
-    except Exception:
-        LOG.exception(
-            "保存 Decision admission recovery 状态失败 项目=%s",
-            record["project_id"],
-        )
-
-
 def _admit_running_decision(
     client: CairnClient,
     store: DecisionRecoveryStore,
@@ -624,7 +604,7 @@ def _admit_running_decision(
         failure_reason = f"admission_heartbeat_unresolved:{heartbeat.status_code}"
 
     if heartbeat is None or not heartbeat.ok:
-        _persist_admission_recovery(store, record, reason=failure_reason)
+        persist_decision_admission_failure(store, record, reason=failure_reason, heartbeat=heartbeat)
         return None
 
     try:
@@ -635,7 +615,7 @@ def _admit_running_decision(
         if refreshed.same_fence(identity):
             lease_expiry = _canonical_lease_expiry_utc(refreshed.lease_expires_at)
             if lease_expiry <= _utc_now():
-                _persist_admission_recovery(
+                persist_decision_admission_failure(
                     store, record, reason="admission_heartbeat_expired",
                 )
                 return None
@@ -653,7 +633,7 @@ def _admit_running_decision(
                 )
                 return None
             if lease_expiry <= _utc_now():
-                _persist_admission_recovery(
+                persist_decision_admission_failure(
                     store, record, reason="admission_lease_expired_after_save",
                 )
                 return None
@@ -1125,7 +1105,7 @@ def _run_decide_task(
                     client, recovery_store, record, identity, "heartbeat_failed",
                 )
             if _canonical_lease_expiry_utc(identity.lease_expires_at) <= _utc_now():
-                _persist_admission_recovery(
+                persist_decision_admission_failure(
                     recovery_store,
                     record,
                     reason="admission_lease_expired_during_setup",

@@ -49,6 +49,10 @@ _SDK_FINISH_PRE_EVENT_ATTENTION_REASONS = {
 }
 
 
+def execute_recovery_retry_delay(attempts: int) -> int:
+    return min(300, 5 * (2 ** min(attempts, 6)))
+
+
 class StepRecoveryStore:
     def __init__(self, root: Path):
         self.root = root
