@@ -512,6 +512,22 @@ def validate_execute_command_headers(
     return revisions, returned
 
 
+def validate_execute_heartbeat_response(
+    data: Any, headers: Mapping[str, str], *, step_id: str, worker: str, identity: ExecuteIdentity,
+) -> ExecuteIdentity:
+    if not isinstance(data, dict) or set(data) != {field.alias or name for name, field in Step.model_fields.items()}:
+        raise ValueError("Execute heartbeat Step fields are malformed")
+    step = Step.model_validate(data, strict=True)
+    _, renewed = validate_execute_command_headers(headers, identity)
+    if (
+        step.id != step_id or step.worker != worker or step.to is not None
+        or step.concluded_at is not None or step.abandoned or step.last_heartbeat_at is None
+        or _parse_canonical_timestamp(step.last_heartbeat_at) >= renewed.lease_expires_at
+    ):
+        raise ValueError("Execute heartbeat does not match the active Step")
+    return renewed
+
+
 def validate_reconcile_step_response(
     data: Any,
     headers: Mapping[str, str],
@@ -1942,20 +1958,14 @@ class CairnClient:
         path = f"/projects/{project_id}/steps/{step_id}/claim"
         if receipt_only:
             path += "/receipt"
-        result = self._request_json(
-            "POST",
-            path,
-            json={"worker": worker},
-            headers=headers,
-        )
-        if result.status_code == 0:
-            result = self._request_json(
-                "POST",
-                path,
-                json={"worker": worker},
-                headers=headers,
-            )
-        return result
+
+        def request() -> ApiResult:
+            if receipt_only:
+                return self._post_without_redirects(path, json={"worker": worker}, headers=headers)
+            return self._request_json("POST", path, json={"worker": worker}, headers=headers)
+
+        result = request()
+        return request() if result.status_code == 0 else result
 
     def claim_step(
         self,
@@ -2003,8 +2013,7 @@ class CairnClient:
     ) -> ApiResult:
         headers = identity.request_headers()
         headers["Idempotency-Key"] = idempotency_key or uuid.uuid4().hex
-        return self._request_json(
-            "POST",
+        return self._post_without_redirects(
             f"/projects/{project_id}/steps/{step_id}/heartbeat",
             json={"worker": worker},
             headers=headers,
@@ -2328,6 +2337,19 @@ class CairnClient:
                                   json={"from": from_ids, "description": description, "worker": worker})
 
     # ── HTTP helpers ───────────────────────────────────────────────────
+
+    def _post_without_redirects(
+        self, path: str, *, json: dict[str, Any], headers: Mapping[str, str],
+    ) -> ApiResult:
+        try:
+            return self._request_json(
+                "POST", path, json=json, headers=headers,
+                allow_redirects=False, reconciliation_redirect_policy=True,
+            )
+        except ProtocolError as exc:
+            if 300 <= exc.status_code < 400:
+                return ApiResult(exc.status_code, text="Redirected authority response")
+            raise
 
     def _request_json(
         self,

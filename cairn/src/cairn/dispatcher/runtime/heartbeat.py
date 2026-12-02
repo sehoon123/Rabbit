@@ -5,12 +5,14 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from cairn.dispatcher.protocol.client import (
     ApiResult,
     CairnClient,
     DecisionIdentity,
     ExecuteIdentity,
+    validate_execute_heartbeat_response,
 )
 from cairn.dispatcher.runtime.process import ExecProcess
 
@@ -54,8 +56,23 @@ class HeartbeatLease:
         identity: ExecuteIdentity,
         interval: int,
     ) -> "HeartbeatLease":
+        def heartbeat() -> ApiResult:
+            # The direct project-scoped POST and globally unique execution fence
+            # bind the project; the returned Step binds the remaining claim fields.
+            result = client.step_heartbeat(project_id, step_id, worker_name, identity)
+            if result.ok:
+                try:
+                    renewed = validate_execute_heartbeat_response(
+                        result.data, result.headers, step_id=step_id, worker=worker_name, identity=identity,
+                    )
+                    if result.status_code != 200 or datetime.fromisoformat(renewed.lease_expires_at) <= datetime.now(timezone.utc):
+                        raise ValueError("no current heartbeat renewal")
+                except ValueError:
+                    return ApiResult(result.status_code, text="Invalid Execute heartbeat response", uncertain=True)
+            return result
+
         return cls(
-            heartbeat=lambda: client.step_heartbeat(project_id, step_id, worker_name, identity),
+            heartbeat=heartbeat,
             scope=f"project={project_id} step={step_id}",
             worker_name=worker_name,
             interval=interval,

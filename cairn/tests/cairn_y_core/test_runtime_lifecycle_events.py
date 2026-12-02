@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorStore
 from cairn.dispatcher.runtime.local_process import LocalProcess
 from cairn.dispatcher.runtime.runtime_terminal import CleanupAttempt
-from cairn.server import db
+from cairn.server import cleanup_recovery, db
 from cairn.server.app import app
 from cairn.server.models import ProjectSummary, RuntimeLifecycleEventRequest
 from cairn.server.routers import runtime_events
@@ -208,6 +209,90 @@ def test_completion_cancels_execute_and_preserves_unconfirmed_cleanup(client, by
     assert client.post(f"{root}/reopen", json=reopen).status_code == 200
 
 
+@pytest.mark.parametrize("operation", ["complete", "stop"])
+@pytest.mark.parametrize("damage", ["cleared", "foreign", "missing-step", "older-generation"])
+def test_project_cancellation_rolls_back_on_inconsistent_execute_step(client, operation, damage):
+    project_id = _project(client)
+    root = f"/projects/{project_id}"
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "inconsistent-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        if damage == "missing-step":
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("DELETE FROM steps WHERE project_id=? AND id=?", (project_id, step_id))
+        else:
+            conn.execute(
+                "UPDATE steps SET active_execution_id=?, generation=generation-? WHERE project_id=? AND id=?",
+                ("foreign" if damage == "foreign" else None, int(damage == "older-generation"), project_id, step_id),
+            )
+    before = client.get(root).json()
+    before_runtime = _runtime_storage_state(project_id, execution_id)
+    with pytest.raises(RuntimeError, match="during cancellation"):
+        if operation == "complete":
+            client.post(f"{root}/complete", json={"from": ["origin"], "description": "done", "worker": "operator"})
+        else:
+            _status(client, project_id, "stopped", "inconsistent-stop", 0)
+    assert client.get(root).json() == before
+    assert _runtime_storage_state(project_id, execution_id) == before_runtime
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT 1 FROM receipts WHERE submission_key='inconsistent-stop'").fetchone() is None
+
+
+@pytest.mark.parametrize("successor_id", ["successor", None])
+def test_project_cancellation_preserves_a_fenced_successor_step(client, successor_id):
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "successor-claim")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET generation=generation+1, active_execution_id=?, worker='next' "
+            "WHERE project_id=? AND id=?", (successor_id, project_id, step_id),
+        )
+        before = tuple(conn.execute("SELECT * FROM steps WHERE project_id=? AND id=?", (project_id, step_id)).fetchone())
+    assert _status(client, project_id, "stopped", "successor-stop", 0).status_code == 200
+    with db.get_conn() as conn:
+        assert tuple(conn.execute("SELECT * FROM steps WHERE project_id=? AND id=?", (project_id, step_id)).fetchone()) == before
+        assert conn.execute(
+            "SELECT status FROM executions WHERE execution_id=?", (claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()[0] == "cancelled"
+
+
+@pytest.mark.parametrize("live_sibling", [False, True])
+def test_completed_project_reopens_only_after_exact_offline_attestation(client, monkeypatch, live_sibling):
+    project_id = _project(client)
+    root = f"/projects/{project_id}"
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "attest-completed-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    complete = client.post(f"{root}/complete", json={"from": ["origin"], "description": "done", "worker": "operator"})
+    assert complete.status_code == 200, complete.text
+    reopen = {"description": "more", "creator": "operator"}
+    assert client.post(f"{root}/reopen", json=reopen).status_code == 409
+    with db.get_conn() as conn:
+        finished_at = conn.execute("SELECT finished_at FROM executions WHERE execution_id=?", (execution_id,)).fetchone()[0]
+        if live_sibling:
+            conn.execute(
+                "INSERT INTO executions(execution_id,project_id,kind,worker,owner_actor,project_epoch,generation,status) "
+                "VALUES ('00000000-0000-4000-8000-000000000001',?,'decide','planner','service:dispatcher',0,1,'claimed')",
+                (project_id,),
+            )
+    boot = cleanup_recovery.HostBoot("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", datetime.fromisoformat(finished_at) + timedelta(seconds=1))
+    monkeypatch.setattr(cleanup_recovery, "current_linux_boot", lambda: boot)
+    monkeypatch.setattr(cleanup_recovery, "utcnow", lambda: boot.booted_at.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    params = dict(execution_id=execution_id, expected_project_id=project_id, expected_boot_id=boot.boot_id,
+                  operator_id="operator:test", idempotency_key="attest-completed", note="host boundary verified", confirm_host_boundary=True)
+    if live_sibling:
+        with pytest.raises(cleanup_recovery.CleanupRecoveryError, match="project has an active execution"):
+            cleanup_recovery.attest_host_reboot(**params)
+        return
+    attested = cleanup_recovery.attest_host_reboot(**params)
+    assert attested["cleanup_confirmed"] is False
+    assert attested["cleanup_resolution"] == "host_reboot_attestation"
+    assert cleanup_recovery.attest_host_reboot(**params) == attested
+    assert client.post(f"{root}/reopen", json=reopen).status_code == 200
+
+
 def test_never_launched_decision_release_already_blocks_resume_without_cleanup(
     client: TestClient,
 ) -> None:
@@ -247,8 +332,9 @@ def test_never_launched_decision_release_already_blocks_resume_without_cleanup(
 
 
 @pytest.mark.parametrize("by_goal", [False, True], ids=["project-complete", "goal-complete"])
-def test_complete_rolls_back_when_goal_completed_event_is_not_written(
-    client: TestClient, by_goal: bool,
+@pytest.mark.parametrize("mutation", ["ignore", "rewrite-actor"])
+def test_complete_rolls_back_when_goal_completed_event_is_not_exactly_written(
+    client: TestClient, by_goal: bool, mutation: str,
 ) -> None:
     project_id = _project(client)
     step_id = _step(project_id)
@@ -275,6 +361,9 @@ def test_complete_rolls_back_when_goal_completed_event_is_not_written(
         conn.execute(
             "CREATE TRIGGER ignore_goal_completed BEFORE INSERT ON events "
             "WHEN NEW.type = 'goal.completed' BEGIN SELECT RAISE(IGNORE); END"
+            if mutation == "ignore" else
+            "CREATE TRIGGER rewrite_goal_completed AFTER INSERT ON events WHEN NEW.type='goal.completed' "
+            "BEGIN UPDATE events SET actor_id='other' WHERE project_id=NEW.project_id AND event_seq=NEW.event_seq; END"
         )
 
     with pytest.raises(RuntimeError, match="Planning event insert was not uniquely persisted"):
@@ -307,7 +396,8 @@ def test_stop_rolls_back_when_execution_fence_is_not_written(client):
     assert (project["status"], project["project_epoch"]) == ("active", 0)
 
 
-def test_stop_rolls_back_when_cancellation_event_is_not_written(client: TestClient) -> None:
+@pytest.mark.parametrize("mutation", ["ignore", "rewrite-payload"])
+def test_stop_rolls_back_when_cancellation_event_is_not_exactly_written(client: TestClient, mutation) -> None:
     project_id = _project(client)
     step_id = _step(project_id)
     claim = _claim(client, project_id, step_id, "stop-event-claim")
@@ -317,6 +407,9 @@ def test_stop_rolls_back_when_cancellation_event_is_not_written(client: TestClie
         conn.execute(
             "CREATE TRIGGER ignore_cancelled_event BEFORE INSERT ON events "
             "WHEN NEW.type = 'execution.cancelled' BEGIN SELECT RAISE(IGNORE); END"
+            if mutation == "ignore" else
+            "CREATE TRIGGER rewrite_cancelled AFTER INSERT ON events WHEN NEW.type='execution.cancelled' "
+            "BEGIN UPDATE events SET payload_json='{}' WHERE project_id=NEW.project_id AND event_seq=NEW.event_seq; END"
         )
 
     with pytest.raises(RuntimeError, match="Decision event insert was not uniquely persisted"):

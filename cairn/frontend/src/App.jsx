@@ -107,6 +107,7 @@ import {
   hasCurrentProjectDetail,
   isDefinitiveRetryApprovalError,
   isRetryApprovalReceiptUnverifiable,
+  lifecycleMatchesProjectView,
   lifecycleProgressMeta,
   needsInactiveReconciliationFollowUp,
   projectBecameInactive,
@@ -437,9 +438,9 @@ export default function App() {
     return request;
   }, [authController]);
 
-  const publishStatusRefresh = useCallback((snapshot, projectId) => {
+  const publishStatusRefresh = useCallback((snapshot, projectId, options) => {
     if (!authController.isCurrent(snapshot)) return;
-    statusRefreshRegistry.publish(snapshot.actorId, projectId);
+    statusRefreshRegistry.publish(snapshot.actorId, projectId, options);
   }, [authController, statusRefreshRegistry]);
 
   const submitProjectStatus = useCallback(async (command) => {
@@ -459,7 +460,7 @@ export default function App() {
       );
       if (outcome.started && authController.isCurrent(snapshot)) {
         setToast(projectStatusUpdatedToast());
-        publishStatusRefresh(snapshot, command.projectId);
+        publishStatusRefresh(snapshot, command.projectId, { confirmed: true });
       }
       return outcome.started;
     } catch (error) {
@@ -520,6 +521,7 @@ export default function App() {
             statusController={statusController}
             retryApprovalController={retryApprovalController}
             submitProjectStatus={submitProjectStatus}
+            publishStatusRefresh={publishStatusRefresh}
             statusRefreshSequence={statusRefreshRegistry.getProjectSequence(user.id, route.projectId)}
             runAction={runAction}
             setToast={setToast}
@@ -539,7 +541,7 @@ export default function App() {
             authController={authController}
             statusController={statusController}
             submitProjectStatus={submitProjectStatus}
-            statusRefreshSequence={statusRefreshRegistry.getActorSequence(user.id)}
+            statusRefreshRegistry={statusRefreshRegistry}
             runAction={runAction}
             setToast={setToast}
             confirmAction={confirmAction}
@@ -1629,7 +1631,7 @@ function ProjectsPage({
   authController,
   statusController,
   submitProjectStatus,
-  statusRefreshSequence,
+  statusRefreshRegistry,
   runAction,
   setToast,
   confirmAction,
@@ -1648,7 +1650,9 @@ function ProjectsPage({
   const [page, setPage] = useState(1);
   const projectViewGeneration = useRef(0);
   const [projectReadGate] = useState(createSerialReadGate);
+  const statusRefreshSequence = statusRefreshRegistry.getActorSequence(actorId);
   const lastStatusRefreshSequence = useRef(statusRefreshSequence);
+  const listConfirmationSequence = useRef(null);
 
   const load = useCallback(({ silent = false } = {}) => {
     const snapshot = authController.capture();
@@ -1665,10 +1669,13 @@ function ProjectsPage({
         setCampaignLoadingByProjectId({});
       }
       try {
+        // A GET already in flight at confirmation can update the cards, but not authorize them.
+        const confirmationAtIssue = statusRefreshRegistry.getActorConfirmationSequence(actorId);
         const nextProjects = await requestProjectRead("/projects");
         if (isCurrentRequest()) {
           projectsRef.current = nextProjects;
           setProjects(nextProjects);
+          listConfirmationSequence.current = confirmationAtIssue;
         }
       } catch (error) {
         if (!silent && isCurrentRequest()) {
@@ -1678,7 +1685,7 @@ function ProjectsPage({
         if (isCurrentRequest()) setLoading(false);
       }
     });
-  }, [actorId, authController, projectReadGate, setToast]);
+  }, [actorId, authController, projectReadGate, setToast, statusRefreshRegistry]);
 
   useEffect(() => {
     load();
@@ -1796,6 +1803,10 @@ function ProjectsPage({
     { key: "stopped", label: t("projects.stopped"), tone: "warning" },
   ];
 
+  const listActionBlocked = (project) =>
+    listConfirmationSequence.current !== statusRefreshRegistry.getActorConfirmationSequence(actorId)
+    || projectCleanupPending(project);
+
   const deleteProject = async (project) => {
     const ok = await confirmAction({
       title: { messageKey: "projects.deleteTitle" },
@@ -1805,7 +1816,7 @@ function ProjectsPage({
     });
     if (!ok) return;
     const currentProject = projectsRef.current.find((candidate) => candidate.id === project.id);
-    if (!currentProject || projectCleanupPending(currentProject)) {
+    if (!currentProject || listActionBlocked(currentProject)) {
       setToast({
         type: "danger",
         messageKey: currentProject ? "lifecycle.unsettledActionBlocked" : "workspace.unavailable",
@@ -1859,12 +1870,12 @@ function ProjectsPage({
   const submitReopen = async (description) => {
     if (!reopenTarget) return;
     const currentProject = projectsRef.current.find((candidate) => candidate.id === reopenTarget.id);
-    if (!currentProject || currentProject.status !== "completed") {
-      setToast({ type: "danger", messageKey: "common.operationFailed" });
+    if (listActionBlocked(currentProject)) {
+      setToast({ type: "danger", messageKey: "lifecycle.unsettledActionBlocked" });
       return;
     }
-    if (projectCleanupPending(currentProject)) {
-      setToast({ type: "danger", messageKey: "lifecycle.unsettledActionBlocked" });
+    if (!currentProject || currentProject.status !== "completed") {
+      setToast({ type: "danger", messageKey: "common.operationFailed" });
       return;
     }
     const request = buildProjectReopenRequest(currentProject.id, description);
@@ -2643,6 +2654,7 @@ function ProjectWorkspace({
   statusController,
   retryApprovalController,
   submitProjectStatus,
+  publishStatusRefresh,
   statusRefreshSequence,
   runAction,
   setToast,
@@ -2671,6 +2683,7 @@ function ProjectWorkspace({
   const [modal, setModal] = useState(null);
   const [layout, setLayout] = useState("dagre_tb");
   const stopStatusPoll = useRef(null);
+  const [pollRecoveryGeneration, setPollRecoveryGeneration] = useState(0);
   const [workspaceReadGate] = useState(createSerialReadGate);
   const [overviewReadGate] = useState(createSerialReadGate);
   const [executionTraceReadGate] = useState(createSerialReadGate);
@@ -2683,6 +2696,7 @@ function ProjectWorkspace({
   const lastStatusRefreshSequence = useRef(statusRefreshSequence);
   const currentProjectId = useRef(projectId);
   const previousTraceRefreshStatus = useRef(null);
+  const settledLifecycleRef = useRef(null);
   const lifecycleAuthorityRef = useRef(null);
   const lifecycleViewAuthorityRef = useRef(null);
   const retryDeclineAuthorityRef = useRef(null);
@@ -2691,9 +2705,16 @@ function ProjectWorkspace({
   const statusSubmissionInFlight = statusController.isInFlight(actorId, projectId);
 
   const clearLifecycleAuthorities = useCallback(() => {
+    settledLifecycleRef.current = null;
     lifecycleAuthorityRef.current = null;
     lifecycleViewAuthorityRef.current = null;
     retryDeclineAuthorityRef.current = null;
+  }, []);
+
+  const acceptLifecycleRead = useCallback((value, generation) => {
+    const settled = completeLifecycleRequest(value, generation);
+    settledLifecycleRef.current = settled;
+    setLifecycleRequestState(settled);
   }, []);
 
   const loadOverview = useCallback(() => {
@@ -2731,31 +2752,33 @@ function ProjectWorkspace({
       && currentProjectId.current === requestedProjectId
       && snapshot.actorId === actorId
       && authController.isCurrent(snapshot);
+    if (!isCurrentView()) return Promise.resolve();
+    // Fence older responses and submissions now, even if this read has to wait its turn.
+    const generation = ++detailRequestGeneration.current;
+    const isCurrentRequest = () => isCurrentView() && detailRequestGeneration.current === generation;
+    clearLifecycleAuthorities();
+    setDetailRequestState((current) => beginProjectDetailRequest(current, generation));
+    setLifecycleRequestState((current) => beginLifecycleRequest(
+      preserveLifecycle ? current : INITIAL_LIFECYCLE_REQUEST_STATE,
+      generation,
+    ));
     return workspaceReadGate.run(async () => {
-      if (!isCurrentView()) return;
-      const generation = ++detailRequestGeneration.current;
-      const isCurrentRequest = () => isCurrentView() && detailRequestGeneration.current === generation;
-      clearLifecycleAuthorities();
-      setDetailRequestState((current) => beginProjectDetailRequest(current, generation));
-      setLifecycleRequestState((current) => beginLifecycleRequest(
-        preserveLifecycle ? current : INITIAL_LIFECYCLE_REQUEST_STATE,
-        generation,
-      ));
+      if (!isCurrentRequest()) return;
       const requests = projectWorkspaceRequests(requestProjectRead, requestedProjectId);
       if (refreshOverview) void loadOverview();
       const lifecycleRead = requests.lifecycle
         .then((value) => {
-          if (isCurrentRequest()) {
-            setLifecycleRequestState(completeLifecycleRequest(value, generation));
-          }
+          if (isCurrentRequest()) acceptLifecycleRead(value, generation);
+          return value;
         })
         .catch((error) => {
           if (isCurrentRequest()) {
             setLifecycleRequestState(failLifecycleRequest(error, generation));
           }
         });
+      let projectDetail;
       try {
-        const projectDetail = await requests.detail;
+        projectDetail = await requests.detail;
         if (isCurrentRequest()) {
           setDetailRequestState(completeProjectDetailRequest(projectDetail, generation));
           const currentProject = projectDetail?.project;
@@ -2775,9 +2798,16 @@ function ProjectWorkspace({
       } finally {
         if (finishLoading && isCurrentRequest()) setLoading(false);
       }
-      await lifecycleRead;
+      const currentLifecycle = await lifecycleRead;
+      if (
+        !silent && isCurrentRequest()
+        && !lifecycleMatchesProjectView(projectDetail?.project, currentLifecycle)
+      ) {
+        // Background reads belong to the existing (possibly bounded) poll, not a new timer.
+        setPollRecoveryGeneration(generation);
+      }
     });
-  }, [actorId, authController, clearLifecycleAuthorities, loadOverview, projectId, setToast, workspaceReadGate]);
+  }, [acceptLifecycleRead, actorId, authController, clearLifecycleAuthorities, loadOverview, projectId, setToast, workspaceReadGate]);
 
   const loadExecutionTraces = useCallback(() => {
     const requestedProjectId = projectId;
@@ -2835,28 +2865,28 @@ function ProjectWorkspace({
   const refreshInactiveLifecycle = useCallback(() => {
     const snapshot = authController.capture();
     const viewGeneration = workspaceViewGeneration.current;
+    const generation = detailRequestGeneration.current;
     return workspaceReadGate.run(async () => {
-      const generation = detailRequestGeneration.current;
       const isCurrentRequest = () => workspaceViewGeneration.current === viewGeneration
         && currentProjectId.current === projectId
         && snapshot.actorId === actorId && authController.isCurrent(snapshot)
         && detailRequestGeneration.current === generation;
       if (!isCurrentRequest()) return null;
+      clearLifecycleAuthorities();
+      setLifecycleRequestState((current) => beginLifecycleRequest(current, generation));
       try {
         const value = await requestProjectLifecycle(requestProjectRead, projectId);
         if (!isCurrentRequest()) return null;
-        clearLifecycleAuthorities();
-        setLifecycleRequestState(completeLifecycleRequest(value, generation));
+        acceptLifecycleRead(value, generation);
         return value;
       } catch (error) {
         if (isCurrentRequest()) {
-          clearLifecycleAuthorities();
           setLifecycleRequestState(failLifecycleRequest(error, generation));
         }
         return null;
       }
     });
-  }, [actorId, authController, clearLifecycleAuthorities, projectId, workspaceReadGate]);
+  }, [acceptLifecycleRead, actorId, authController, clearLifecycleAuthorities, projectId, workspaceReadGate]);
 
   const viewedStatus = detail?.project?.status;
   const viewedEpoch = detail?.project?.project_epoch;
@@ -2912,8 +2942,8 @@ function ProjectWorkspace({
       stop();
       if (stopStatusPoll.current === stop) stopStatusPoll.current = null;
     };
-  }, [detailUnavailable, load, loading, loadExecutionTraces, pendingStatusSubmission, projectId,
-    refreshInactiveLifecycle, viewedStatus, viewedEpoch, viewedProjectId, workspaceReadGate]);
+  }, [detailUnavailable, load, loading, loadExecutionTraces, pendingStatusSubmission, pollRecoveryGeneration,
+    projectId, refreshInactiveLifecycle, viewedStatus, viewedEpoch, viewedProjectId, workspaceReadGate]);
 
   useEffect(() => {
     const currentStatus = viewedStatus || null;
@@ -2932,15 +2962,17 @@ function ProjectWorkspace({
   useEffect(() => clearLifecycleAuthorities, [clearLifecycleAuthorities, projectId]);
 
   const project = detail?.project;
+  // A render retaining the old panel must not republish its authority after a read begins.
+  const lifecycleForSubmission = lifecycleRequestState === settledLifecycleRef.current ? lifecycleRequestState : null;
   const lifecycleViewAuthority = projectLifecycleViewAuthority(
     detailRequestState,
-    lifecycleRequestState,
+    lifecycleForSubmission,
     projectId,
     detailRequestGeneration.current,
   );
   const lifecycleAuthority = projectLifecycleAuthority(
     detailRequestState,
-    lifecycleRequestState,
+    lifecycleForSubmission,
     projectId,
     detailRequestGeneration.current,
   );
@@ -2948,7 +2980,7 @@ function ProjectWorkspace({
   lifecycleAuthorityRef.current = lifecycleAuthority;
   const currentRetryDeclineAuthority = (execution) => retryDeclineAuthority(
     detailRequestState,
-    lifecycleRequestState,
+    lifecycleForSubmission,
     projectId,
     execution,
     detailRequestGeneration.current,
@@ -3157,6 +3189,18 @@ function ProjectWorkspace({
       setTab("logs");
     }
     window.setTimeout(() => document.querySelector(".inspector")?.scrollIntoView({ behavior: "smooth" }), 0);
+  };
+
+  const completeProject = async (description) => {
+    const snapshot = authController.capture();
+    await runAction({ messageKey: "workspace.completed" }, () =>
+      apiRequest(`/projects/${project.id}/complete`, {
+        method: "POST",
+        body: { from: selectedFactIds, worker: HUMAN_WORKER, description },
+      }),
+    );
+    setModal(null);
+    publishStatusRefresh(snapshot, project.id, { confirmed: true });
   };
 
   const validateExecutionAction = (targetProjectId) => {
@@ -3469,16 +3513,7 @@ function ProjectWorkspace({
           title={t("workspace.completeTitle")}
           label={t("workspace.completeDescription")}
           onClose={() => setModal(null)}
-          onSubmit={async (description) => {
-            await runAction({ messageKey: "workspace.completed" }, () =>
-              apiRequest(`/projects/${project.id}/complete`, {
-                method: "POST",
-                body: { from: selectedFactIds, worker: HUMAN_WORKER, description },
-              }),
-            );
-            setModal(null);
-            await load();
-          }}
+          onSubmit={completeProject}
         />
       )}
       {modal === "reopen" && (

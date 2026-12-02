@@ -103,6 +103,8 @@ def record_planning_change(
         "planning_revision": int(row["planning_revision"]),
         "event_seq": int(row["event_seq"]),
     }
+    if created_at is None:
+        created_at = utcnow()
     conn.execute(
         "INSERT INTO events "
         "(project_id, event_seq, type, execution_id, actor_id, created_at, payload_json) "
@@ -112,15 +114,15 @@ def record_planning_change(
             revisions["event_seq"],
             event_type,
             actor_id,
-            created_at if created_at is not None else utcnow(),
+            created_at,
             payload_json,
         ),
     )
     inserted = conn.execute(
-        "SELECT COUNT(*) FROM events WHERE project_id = ? AND event_seq = ? AND type = ?",
-        (project_id, revisions["event_seq"], event_type),
+        "SELECT type, execution_id, actor_id, created_at, payload_json FROM events "
+        "WHERE project_id = ? AND event_seq = ?", (project_id, revisions["event_seq"]),
     ).fetchone()
-    if inserted is None or inserted[0] != 1:
+    if inserted is None or tuple(inserted) != (event_type, None, actor_id, created_at, payload_json):
         raise RuntimeError("Planning event insert was not uniquely persisted")
     return revisions
 

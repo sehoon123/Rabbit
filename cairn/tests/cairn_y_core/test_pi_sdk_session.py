@@ -1360,6 +1360,27 @@ time.sleep(2)'''
     protocol.close()
 
 
+def test_sdk_shutdown_remains_attached_during_finish(tmp_path, monkeypatch) -> None:
+    cancellation = TaskCancellation()
+    finish = pi_sdk.InteractiveJsonlProcess.finish
+
+    def cancel_during_finish(process, **kwargs):
+        cancellation.cancel("dispatcher_shutdown")
+        assert process.cancel_reason == "dispatcher_shutdown"
+        return finish(process, **kwargs)
+
+    monkeypatch.setattr(pi_sdk.InteractiveJsonlProcess, "finish", cancel_during_finish)
+    with pytest.raises(PiSdkBridgeError, match="unexpected_eof") as failure:
+        run_pi_sdk_execute(
+            worker=_worker(), prompt="prompt", cwd=tmp_path,
+            dispatcher=_no_tool_dispatcher(), cancellation=cancellation,
+            deadline_monotonic=time.monotonic() + 5, on_domain_finish=lambda _fact: None,
+            adapter_argv=_protocol_only_sidecar(tmp_path / "finish.py", "sys.exit(3)"),
+        )
+    assert failure.value.result.process.cancel_reason == "dispatcher_shutdown"
+    assert cancellation._process is None
+
+
 def test_provider_failure_keeps_terminal_and_process_runtime_evidence(tmp_path) -> None:
     body = (
         'send({"v":1,"type":"event","event":"session_started"})\n'
@@ -1694,7 +1715,8 @@ def test_default_node_argv_rejects_noncanonical_registry_with_valid_digest(
         pi_sdk.default_adapter_argv()
 
 
-def test_execute_sdk_rechecks_claim_at_sidecar_admission(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("failure", ["conflict", "malformed", "expired"])
+def test_execute_sdk_rechecks_claim_at_sidecar_admission(monkeypatch, tmp_path, failure) -> None:
     payload = make_config().model_dump()
     payload["runtime"]["execution"] = "local"
     payload["container"] = None
@@ -1711,11 +1733,20 @@ def test_execute_sdk_rechecks_claim_at_sidecar_admission(monkeypatch, tmp_path) 
     identity = make_execute_identity()
     client = FakeClient(project)
     heartbeats = []
+    renew = client.step_heartbeat
 
     def heartbeat(*args):
         assert args == (project.project.id, step.id, worker.name, identity)
         heartbeats.append(args)
-        return ApiResult(200 if len(heartbeats) == 1 else 409)
+        result = renew(*args)
+        if len(heartbeats) == 2:
+            if failure == "conflict":
+                return ApiResult(409)
+            if failure == "malformed":
+                del result.headers["X-Rabbit-Project-Epoch"]
+            else:
+                result.headers["X-Rabbit-Lease-Expires-At"] = "2000-01-01T00:00:00Z"
+        return result
 
     monkeypatch.setattr(client, "step_heartbeat", heartbeat)
     monkeypatch.setattr(pi_sdk, "default_adapter_argv", lambda: ("unused-sidecar",))

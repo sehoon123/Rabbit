@@ -157,11 +157,13 @@ class DecisionRecoveryStore:
             return None
         return record
 
-    def archive(self, project_id: str) -> bool:
-        """Preserve a completed Decision checkpoint before its next generation."""
+    def archive(self, project_id: str, *, expected_record: dict | None = None) -> bool:
+        """Preserve a resolved Decision checkpoint before its next generation."""
         with self._lock, self._namespace_lock:
             path = self._path(project_id)
             if not path.exists():
+                return False
+            if expected_record is not None and self.load(project_id) != expected_record:
                 return False
             os.replace(path, self.root / f"archived-{uuid.uuid4().hex}.json")
             self._fsync_directory()

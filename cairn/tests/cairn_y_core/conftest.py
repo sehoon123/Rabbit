@@ -306,13 +306,18 @@ class FakeClient:
         })
 
     def step_heartbeat(
-        self,
-        _project_id: str,
-        _step_id: str,
-        _worker: str,
-        _identity: ExecuteIdentity,
+        self, project_id: str, step_id: str, worker: str, identity: ExecuteIdentity,
     ) -> ApiResult:
-        return ApiResult(200, {})
+        step = next((step for step in self.project.steps if step.id == step_id), None)
+        if self.project.project.id != project_id or step is None:
+            return ApiResult(404)
+        body = step.model_dump(mode="json", by_alias=True)
+        body.update(worker=worker, last_heartbeat_at=step.created_at)
+        return ApiResult(200, body, headers={
+            **identity.request_headers(), "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,
+            "X-Rabbit-Knowledge-Revision": "0", "X-Rabbit-Planning-Revision": "0",
+            "X-Rabbit-Event-Seq": "1", "X-Rabbit-Receipt-Replayed": "false",
+        })
 
     heartbeat = step_heartbeat
 

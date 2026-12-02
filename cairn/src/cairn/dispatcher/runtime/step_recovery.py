@@ -24,7 +24,7 @@ from cairn.dispatcher.config import (
     validate_worker_environment,
 )
 from cairn.dispatcher.protocol.client import ExecuteIdentity
-from cairn.dispatcher.runtime.cleanup_recovery import cleanup_event_matches
+from cairn.dispatcher.runtime.cleanup_recovery import cleanup_event_matches, has_cleanup_evidence
 from cairn.dispatcher.runtime.fs import (
     decode_recovery_json,
     fsync_directory_if_supported,
@@ -268,12 +268,14 @@ class StepRecoveryStore:
                 or type(value['project_epoch']) is not int
                 or type(value['generation']) is not int
                 or type(value.get('graph_yaml')) is not str
-                or len(value['submission_key']) > 128 or len(value['release_key']) > 128
-                or runtime_seq != 0 or value['runtime_terminal_recorded']
-                or value.get('cleanup_confirmed') is True
+                or any(len(value[key]) > 128 for key in ('submission_key', 'release_key', 'commit_key'))
+                or ('cleanup_event_key' in value and (
+                    type(value['cleanup_event_key']) is not str or not 1 <= len(value['cleanup_event_key']) <= 128
+                ))
+                or runtime_seq != 0 or value['runtime_terminal_recorded'] or has_cleanup_evidence(value)
+                or value.get('summary_attempts', 0) != 0 or value.get('commit_attempts', 0) != 0
                 or any(value.get(field) is not None for field in (
-                    'session', 'payload', 'cleanup_observation', 'cleanup_payload',
-                    'runtime_event', 'cleanup_event',
+                    'session', 'payload', 'runtime_event', 'post_event_status', 'runtime_event_outcome', 'last_outcome',
                 ))
             ):
                 raise ValueError('invalid pre-launch submission')

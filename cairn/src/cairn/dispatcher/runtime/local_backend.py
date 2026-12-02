@@ -52,8 +52,12 @@ class LocalBackend:
             "optional_commands": {name: shutil.which(name) is not None for name in ("convert", "magick")},
         }
 
-    def __init__(self, config: LocalConfig, *, supervisor_root: Path | None = None):
+    def __init__(
+        self, config: LocalConfig, *, supervisor_root: Path | None = None,
+        shutdown_grace_seconds: float | None = None,
+    ):
         self._config = config
+        self._shutdown_grace_seconds = shutdown_grace_seconds
         root = config.workspace_root
         self._root = Path(root).expanduser() if root else Path.cwd()
         private_root = config.private_root
@@ -117,6 +121,7 @@ class LocalBackend:
             env=self.worker_environment(env),
             timeout_seconds=timeout_seconds,
             term_grace_seconds=kill_after_seconds,
+            shutdown_grace_seconds=self._shutdown_grace_seconds,
             cleanup_attempt=cleanup_attempt if supervised else None,
             linux_supervisor_store=(
                 self._linux_supervisor_store if supervised else None

@@ -1409,7 +1409,7 @@ def test_click_attest_invocation_records_exact_replayable_attestation(
     assert scan_cleanup_candidates() == []
 
 
-@pytest.mark.parametrize("corruption", ["non_integer_version", "invalid_json"])
+@pytest.mark.parametrize("corruption", ["non_integer_version", "invalid_json", "payload_json", "actor_id", "created_at", "submission_key", "oversized"])
 def test_malformed_attestation_event_is_unresolved_even_with_committed_receipt(
     temp_db, monkeypatch, corruption,
 ) -> None:
@@ -1430,15 +1430,27 @@ def test_malformed_attestation_event_is_unresolved_even_with_committed_receipt(
         ).fetchone()
         payload = json.loads(row["payload_json"])
         payload["version"] = True
-        conn.execute(
-            "UPDATE events SET payload_json=? WHERE project_id='p1' AND event_seq=?",
-            ("{" if corruption == "invalid_json" else json.dumps(payload), row["event_seq"]),
-        )
+        if corruption in {"payload_json", "actor_id", "created_at"}:
+            conn.execute(f"UPDATE events SET {corruption}=CAST(x'FF' AS TEXT) WHERE project_id='p1' AND event_seq=?", (row["event_seq"],))
+        elif corruption == "submission_key":
+            conn.execute("UPDATE receipts SET submission_key=CAST(x'FF' AS TEXT) WHERE submission_key='key'")
+        elif corruption == "oversized":
+            conn.execute("UPDATE events SET payload_json=payload_json || ? WHERE project_id='p1'", (" " * 65536,))
+        else:
+            conn.execute(
+                "UPDATE events SET payload_json=? WHERE project_id='p1' AND event_seq=?",
+                ("{" if corruption == "invalid_json" else json.dumps(payload), row["event_seq"]),
+            )
         # Leave no other Resume blocker to hide an accepted attestation.
         conn.execute("UPDATE steps SET reconciliation_required=0 WHERE project_id='p1'")
     assert [item["execution_id"] for item in scan_cleanup_candidates()] == [EXECUTION_ID]
     headers = configure_authenticated_test_client(monkeypatch)
     with TestClient(app, headers=headers) as client:
+        other = client.post("/projects", headers={"Idempotency-Key": "other"}, json={"title": "other", "origin": "start", "goal": "finish"})
+        assert other.status_code == 201, other.text
+        listed = client.get("/projects")
+        assert listed.status_code == 200, listed.text
+        assert {p["id"]: p["execution_cleanup_pending"] for p in listed.json()} == {"p1": True, other.json()["project"]["id"]: False}
         lifecycle = client.get("/projects/p1/lifecycle")
         assert lifecycle.status_code == 200
         assert lifecycle.json()["executions"][0]["cleanup_resolution"] == "unresolved"

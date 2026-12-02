@@ -609,6 +609,7 @@ def test_claim_step_retries_transport_once_with_same_key_and_copies_headers() ->
     assert len(session.calls) == 2
     assert all(call["headers"] == expected_headers for call in session.calls)
     assert all(url.endswith("/claim/receipt") for url in session.urls[-2:])
+    assert all(call["allow_redirects"] is False for call in session.calls)
 
 
 def test_claim_step_returns_uncertain_for_malformed_success_json() -> None:

@@ -1063,7 +1063,10 @@ def _run_decide_task(
     _restore_decision_cleanup_observation(record, runtime_observation)
     observation = record.get("cleanup_observation")
     linux_store = getattr(container_manager, "linux_supervisor_store", None)
-    if isinstance(observation, dict) and observation.get("version") != 2 and linux_store is not None:
+    if (
+        isinstance(observation, dict) and observation.get("version") != 2 and linux_store is not None
+        and not (record["status"] == "running" and cancellation.is_cancelled)
+    ):
         record.update(
             status="needs_attention",
             reason="legacy_cleanup_observation_unresolved",
@@ -1112,22 +1115,6 @@ def _run_decide_task(
             record.update(status="needs_attention", reason="legacy_context_unpinned")
             recovery_store.save(record)
             return "needs_attention"
-        if config.runtime.execution == "local":
-            if prior_decision_cleanup_unconfirmed(record, linux_store):
-                record.update(
-                    status="needs_attention", reason="prior_decision_cleanup_unconfirmed", retry_after=0,
-                )
-                recovery_store.save(record)
-                return "needs_attention"
-            if (
-                observation and observation.get("process_count")
-                and not decision_cleanup_verification_available(linux_store)
-            ):
-                LOG.warning(
-                    "Decision cleanup cannot be verified on this platform; continuing project=%s execution=%s",
-                    project_id, identity.execution_id,
-                )
-
         snapshot_bytes = record["snapshot_json"].encode("utf-8")
         try:
             context_pin = derive_decision_context_pin(
@@ -1153,6 +1140,21 @@ def _run_decide_task(
 
         if cancellation.is_cancelled:
             return _release_pending(client, recovery_store, record, identity, "cancelled")
+        if config.runtime.execution == "local":
+            if prior_decision_cleanup_unconfirmed(record, linux_store):
+                record.update(
+                    status="needs_attention", reason="prior_decision_cleanup_unconfirmed", retry_after=0,
+                )
+                recovery_store.save(record)
+                return "needs_attention"
+            if (
+                observation and observation.get("process_count")
+                and not decision_cleanup_verification_available(linux_store)
+            ):
+                LOG.warning(
+                    "Decision cleanup cannot be verified on this platform; continuing project=%s execution=%s",
+                    project_id, identity.execution_id,
+                )
         refreshed_identity = _admit_running_decision(
             client, recovery_store, record, identity,
         )

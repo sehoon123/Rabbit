@@ -51,7 +51,7 @@ test("project workspace renders authoritative blocked lifecycle and separate ret
   assert.match(appSource, /preserveLifecycle \? current : INITIAL_LIFECYCLE_REQUEST_STATE/);
   assert.match(
     appSource,
-    /projectLifecycleAuthority\([\s\S]*detailRequestState,[\s\S]*lifecycleRequestState,[\s\S]*detailRequestGeneration\.current/,
+    /projectLifecycleAuthority\([\s\S]*detailRequestState,[\s\S]*lifecycleForSubmission,[\s\S]*detailRequestGeneration\.current/,
   );
   assert.match(appSource, /currentAuthority = lifecycleAuthorityRef\.current/);
   assert.match(appSource, /resumeAuthorityRemainsCurrent\(reviewedAuthority, currentAuthority\)/);
@@ -90,7 +90,7 @@ test("project workspace renders authoritative blocked lifecycle and separate ret
   assert.match(appSource, /const authority = lifecycleViewAuthorityRef\.current/);
   assert.match(
     appSource,
-    /projectLifecycleViewAuthority\([\s\S]*detailRequestState,[\s\S]*lifecycleRequestState,[\s\S]*detailRequestGeneration\.current/,
+    /projectLifecycleViewAuthority\([\s\S]*detailRequestState,[\s\S]*lifecycleForSubmission,[\s\S]*detailRequestGeneration\.current/,
   );
   assert.doesNotMatch(appSource, /authority\.projectEpoch !== renderedCommand\.expectedEpoch/);
   assert.match(appSource, /retryPendingApproval/);
@@ -174,6 +174,7 @@ for (const [name, rejectTimeline] of [
       useCallback: (callback) => callback,
       useEffect: (effect) => t.after(effect()),
       clearLifecycleAuthorities() {},
+      acceptLifecycleRead() {},
       loadExecutionTraces() {},
       setDetailRequestState() {},
       setLifecycleRequestState() {},
@@ -247,8 +248,9 @@ test("stopped and completed card Delete and completed Reopen check the latest cl
     projectsSource.indexOf("const deleteProject ="), projectsSource.indexOf("const stopProject ="),
   );
   assert.match(listReopen, /projectsRef\.current\.find\(\(candidate\) => candidate\.id === reopenTarget\.id\)/);
-  assert.match(listReopen, /if \(projectCleanupPending\(currentProject\)\)[\s\S]*?return;[\s\S]*?buildProjectReopenRequest/);
-  assert.match(listDelete, /await confirmAction\([\s\S]*?projectsRef\.current\.find\([\s\S]*?projectCleanupPending\(currentProject\)[\s\S]*?return;[\s\S]*?await executeAuthFencedDelete/);
+  assert.match(projectsSource, /const listActionBlocked = \(project\) =>[\s\S]*?\|\| projectCleanupPending\(project\)/);
+  assert.match(listReopen, /if \(listActionBlocked\(currentProject\)\)[\s\S]*?return;[\s\S]*?buildProjectReopenRequest/);
+  assert.match(listDelete, /await confirmAction\([\s\S]*?projectsRef\.current\.find\([\s\S]*?listActionBlocked\(currentProject\)[\s\S]*?return;[\s\S]*?await executeAuthFencedDelete/);
   assert.match(cardSource, /const cleanupPending = projectCleanupPending\(project\);/);
   assert.match(cardSource, /t\("lifecycle\.unsettledActionBlocked"\)/);
   assert.equal(cardSource.match(/onClick=\{on(?:Reopen|Delete)\}\s*disabled=\{cleanupPending\}\s*title=\{cleanupBlockedTitle\}/g)?.length, 4);

@@ -148,11 +148,13 @@ function projectStatusRegistryKey(actorId, projectId) {
 export function createProjectStatusRefreshRegistry(onChange = () => {}) {
   let sequence = 0;
   const latestByActor = new Map();
+  const latestConfirmationByActor = new Map();
   const latestByActorProject = new Map();
 
-  const publish = (actorId, projectId) => {
+  const publish = (actorId, projectId, { confirmed = false } = {}) => {
     sequence += 1;
     latestByActor.set(actorId, sequence);
+    if (confirmed) latestConfirmationByActor.set(actorId, sequence);
     latestByActorProject.set(projectStatusRegistryKey(actorId, projectId), sequence);
     onChange();
     return sequence;
@@ -160,6 +162,7 @@ export function createProjectStatusRefreshRegistry(onChange = () => {}) {
 
   return {
     getActorSequence: (actorId) => latestByActor.get(actorId) || 0,
+    getActorConfirmationSequence: (actorId) => latestConfirmationByActor.get(actorId) || 0,
     getProjectSequence: (actorId, projectId) =>
       latestByActorProject.get(projectStatusRegistryKey(actorId, projectId)) || 0,
     publish,

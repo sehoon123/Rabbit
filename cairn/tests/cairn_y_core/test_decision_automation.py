@@ -3112,6 +3112,9 @@ def test_reopened_historical_quarantine_does_not_block_fresh_decision(client) ->
         pytest.param(True, True, "batch-actor", id="changed-batch-actor"),
         pytest.param(True, True, "batch-timestamp", id="changed-batch-timestamp"),
         pytest.param(True, True, "batch-type", id="intervening-unrelated-event"),
+        pytest.param(True, True, "batch-kind", id="decision-as-execute"),
+        pytest.param(True, True, "batch-step", id="unexpected-decision-step"),
+        pytest.param(True, True, "batch-duplicate", id="duplicate-decision-member"),
     ],
 )
 def test_reopened_execute_cancellation_binds_final_goal_completed_in_same_second(
@@ -3139,6 +3142,16 @@ def test_reopened_execute_cancellation_binds_final_goal_completed_in_same_second
     completion_second = utcnow()
     monkeypatch.setattr(goals_router, "utcnow", lambda: completion_second)
     completed_goal_ids = [child.json()["id"], goal_id]
+    if tamper == "batch-duplicate":
+        record_event = automation._record_decision_event
+
+        def duplicate_decision_cancelled(conn, **kwargs):
+            seq = record_event(conn, **kwargs)
+            if kwargs["event_type"] == "decision.cancelled":
+                record_event(conn, **kwargs)
+            return seq
+
+        monkeypatch.setattr(automation, "_record_decision_event", duplicate_decision_cancelled)
     with _operator_client() as operator:
         for completed_goal_id in completed_goal_ids:
             completed = operator.post(
@@ -3176,7 +3189,7 @@ def test_reopened_execute_cancellation_binds_final_goal_completed_in_same_second
             (project_id,),
         ).fetchall()
     assert [event["type"] for event in batch] == (
-        ["execution.cancelled", "decision.cancelled"] if cancel_decision else ["execution.cancelled"]
+        ["execution.cancelled"] + ["decision.cancelled"] * (int(cancel_decision) + int(tamper == "batch-duplicate"))
     )
     assert completions[1]["event_seq"] == batch[-1]["event_seq"] + 1
     assert [event["created_at"] for event in completions] == [completion_second] * len(completed_goal_ids)
@@ -3185,7 +3198,7 @@ def test_reopened_execute_cancellation_binds_final_goal_completed_in_same_second
     decision = _claim(client, project_id, "same-second-decision")
     assert decision.status_code == 200, decision.text
 
-    if tamper is not None:
+    if tamper not in {None, "batch-duplicate"}:
         with db.get_conn() as conn:
             if tamper == "delete-completion":
                 updated = conn.execute(
@@ -3198,6 +3211,8 @@ def test_reopened_execute_cancellation_binds_final_goal_completed_in_same_second
                     "batch-actor": ("actor_id", "user:mismatched", batch[-1]["event_seq"]),
                     "batch-timestamp": ("created_at", "2000-01-01T00:00:00Z", batch[-1]["event_seq"]),
                     "batch-type": ("type", "goal.updated", batch[-1]["event_seq"]),
+                    "batch-kind": ("type", "execution.cancelled", batch[-1]["event_seq"]),
+                    "batch-step": ("payload_json", json.dumps({"reason": "project_completed", "step_id": step.json()["id"]}), batch[-1]["event_seq"]),
                 }[tamper]
                 updated = conn.execute(
                     f"UPDATE events SET {column} = ? WHERE project_id = ? AND event_seq = ?",

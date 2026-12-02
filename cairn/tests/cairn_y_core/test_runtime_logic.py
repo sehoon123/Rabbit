@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+import json
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from cairn.dispatcher.config import ContainerConfig
+from cairn.dispatcher.config import ContainerConfig, DispatchConfig, LocalConfig
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -171,6 +173,79 @@ def test_dispatcher_close_cancels_before_waiting_for_worker(force_needed) -> Non
     assert process.cancelled == ["dispatcher_shutdown"]
     assert process.kill_count == int(force_needed)
     loop.client.close.assert_called_once()
+
+
+@pytest.mark.parametrize("reason,expected_grace", [("dispatcher_shutdown", 30), ("stopped", 5)])
+@pytest.mark.parametrize("supervised", [False, True], ids=["local-process", "subreaper"])
+def test_local_worker_term_deadline_uses_shutdown_grace_only_on_close(
+    tmp_path, monkeypatch, reason, expected_grace, supervised,
+):
+    from cairn.dispatcher.runtime import linux_subreaper_helper, local_process
+    from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorHandle
+    from cairn.dispatcher.scheduler import loop as scheduler
+
+    config = make_config()
+    config.runtime.execution = "local"
+    config.runtime.shutdown_grace_seconds = 30
+    config.local = LocalConfig(workspace_root=str(tmp_path / "work"))
+    monkeypatch.setattr(DispatchConfig, "load", lambda _path: config)
+    monkeypatch.setenv("CAIRN_RUNTIME_ROOT", str(tmp_path / "runtime"))
+    loop = DispatcherLoop(tmp_path / "config.yaml")
+    process = loop.container_manager.build_exec_process(str(tmp_path), {}, ["unused"])
+    clock = [0.0]
+    signals = []
+    child = process._process = Mock(returncode=None)
+    process._platform_name = "posix"
+    process._uses_linux_supervisor = supervised
+    monkeypatch.setattr(local_process, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def signal_child(force):
+        signals.append(("KILL" if force else "TERM", clock[0]))
+        if force:
+            child.returncode = 1
+        return True
+
+    def tick(_timeout):
+        clock[0] += 1
+        return child.returncode is not None
+
+    if supervised:
+        def receive_control_frame(encoded):
+            command = linux_subreaper_helper._termination_command(json.loads(encoded), default_grace=5)
+            assert command is not None
+            _reason, helper_grace, force = command
+            if not force:
+                assert helper_grace == expected_grace
+            signal_child(force)
+
+        control = Mock()
+        control.sendall.side_effect = receive_control_frame
+        handle = process._linux_handle = LinuxSupervisorHandle(Mock(), child, control)
+        monkeypatch.setattr(handle, "wait_record", lambda _timeout: None)
+        child.poll.side_effect = lambda: child.returncode
+        monkeypatch.setattr(process._request_event, "wait", tick)
+    else:
+        monkeypatch.setattr(process, "_signal_owned_process", signal_child)
+        monkeypatch.setattr(process, "_wait_root_slice", tick)
+    cancellation = TaskCancellation()
+    cancellation.attach_process(process)
+    task = RunningTask("project", "test", "worker", cancellation)
+    if reason == "dispatcher_shutdown":
+        future = Future()
+        loop.futures[future] = task
+
+        def finish_while_waiting(pending, timeout):
+            assert timeout == expected_grace
+            future.set_result(process.communicate(None))
+            return pending, set()
+
+        monkeypatch.setattr(scheduler, "wait", finish_while_waiting)
+        loop.close()
+    else:
+        loop._cancel_task(task, reason)
+        process.communicate(None)
+        loop.close()
+    assert signals == [("TERM", 0.0), ("KILL", expected_grace)]
 
 
 def test_heartbeat_callback_exception_kills_attached_process() -> None:

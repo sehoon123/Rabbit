@@ -279,6 +279,23 @@ def _reap_available(root_pid: int, root_status: int | None) -> tuple[int | None,
     return root_status, adopted, reached_echild
 
 
+def _termination_command(frame: dict[str, object], default_grace: float) -> tuple[str, float, bool] | None:
+    reason = frame.get("reason")
+    kind = frame.get("type")
+    if (type(frame.get("v")) is not int or frame["v"] != 1 or kind not in ("terminate", "kill")
+            or type(reason) is not str or reason not in REASONS):
+        return None
+    if set(frame) == {"v", "type", "reason"}:
+        return reason, default_grace, kind == "kill"
+    # Only an owned shutdown cancellation may override the helper's normal TERM timer.
+    grace = frame.get("shutdown_grace_seconds")
+    if (set(frame) == {"v", "type", "reason", "shutdown_grace_seconds"}
+            and kind == "terminate" and reason == "cancel" and type(grace) in (int, float)
+            and 0 <= grace <= 60):
+        return reason, float(grace), False
+    return None
+
+
 def _clean_tree(
     control: socket.socket,
     frames: Frames,
@@ -350,19 +367,8 @@ def _clean_tree(
             frame = None
             kill_phase = True
         if frame is not None:
-            if frame == {"v": 1, "type": "kill", "reason": "force"}:
-                kill_phase = True
-            elif (
-                set(frame) == {"v", "type", "reason"}
-                and frame.get("v") == 1 and frame.get("type") == "kill"
-                and isinstance(frame.get("reason"), str) and frame["reason"] in REASONS
-            ):
-                kill_phase = True
-            elif not (
-                set(frame) == {"v", "type", "reason"}
-                and frame.get("v") == 1 and frame.get("type") == "terminate"
-                and isinstance(frame.get("reason"), str) and frame["reason"] in REASONS
-            ):
+            command = _termination_command(frame, grace)
+            if command is None or command[2]:
                 kill_phase = True
         time.sleep(0.005)
 
@@ -473,21 +479,17 @@ def main() -> int:
                 )
             if frame is None:
                 continue
-            if not (
-                set(frame) == {"v", "type", "reason"}
-                and frame.get("v") == 1
-                and frame.get("type") in ("terminate", "kill")
-                and isinstance(frame.get("reason"), str) and frame["reason"] in REASONS
-            ):
+            command = _termination_command(frame, arguments.term_grace)
+            if command is None:
                 return _clean_tree(
                     control, frames, arguments.record_path, record, process.pid,
                     root_status, "connection_lost", arguments.term_grace, False,
                     evidence_writable=evidence_writable,
                 )
-            reason = str(frame["reason"])
+            reason, grace, immediate_kill = command
             return _clean_tree(
                 control, frames, arguments.record_path, record, process.pid,
-                root_status, reason, arguments.term_grace, frame["type"] == "kill",
+                root_status, reason, grace, immediate_kill,
                 evidence_writable=evidence_writable,
             )
     except BaseException as exc:

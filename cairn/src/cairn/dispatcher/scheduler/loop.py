@@ -148,6 +148,7 @@ class DispatcherLoop:
             self.container_manager = LocalBackend(
                 self.config.local or LocalConfig(),
                 supervisor_root=runtime_root / "linux-supervision" / namespace,
+                shutdown_grace_seconds=self.config.runtime.shutdown_grace_seconds,
             )
         else:
             assert self.config.container is not None
@@ -1781,12 +1782,21 @@ class DispatcherLoop:
                 )
             return False
         if decision_record and decision_record.get("status") == "needs_attention":
-            self._log_changed(
-                f"decision-recovery:{summary.id}", logging.ERROR,
-                "决策恢复需要人工检查 项目=%s 原因=%s",
-                summary.id, decision_record.get("reason"),
-            )
-            return False
+            if (
+                decision_record.get("reason") == "prior_decision_cleanup_unconfirmed"
+                and not decision_record.get("cleanup_delivery_blocked")
+                and not self._project_has_running_decide(summary.id)
+                and self._decision_cleanup_attested(summary.id, decision_record)
+                and decision_store.archive(summary.id, expected_record=decision_record)
+            ):
+                decision_record = None
+            else:
+                self._log_changed(
+                    f"decision-recovery:{summary.id}", logging.ERROR,
+                    "决策恢复需要人工检查 项目=%s 原因=%s",
+                    summary.id, decision_record.get("reason"),
+                )
+                return False
         if (
             decision_record
             and decision_record.get("cleanup_payload") is not None
@@ -1973,10 +1983,11 @@ class DispatcherLoop:
             isinstance(state, DecisionState)
             and state.project_id == project_id
             and state.execution_id == identity.execution_id
+            and state.owner_actor == "service:dispatcher"
             and state.project_epoch == identity.project_epoch
             and state.generation == identity.generation
             and not state.current
-            and state.status not in {"claimed", "running", "uncertain"}
+            and state.status in {"succeeded", "failed", "rejected", "cancelled", "expired"}
             and state.cleanup_resolution == "host_reboot_attestation"
         )
 
@@ -2480,30 +2491,52 @@ class DispatcherLoop:
             record["project_id"], record["step_id"], record["worker"], record["submission_key"],
         )
         expected_epoch = record["claim_project_epoch"]
-        receipt = replay_claim(*args, expected_project_epoch=expected_epoch)
-        detail = receipt.data.get("detail") if isinstance(receipt.data, dict) else None
-        if not (
-            receipt.status_code == 409 and not receipt.uncertain
-            and isinstance(detail, dict) and detail.get("code") == "IDEMPOTENCY_CONFLICT"
-        ):
-            return receipt
 
-        # Pre-fence claims used the same key but a hash without the epoch. Only
-        # the receipt-only endpoint may retry that request shape.
-        receipt = replay_claim(*args)
+        def defer_read() -> None:
+            record["retry_after"] = time.time() + max(2, self.config.runtime.interval + 1)
+            self.step_recovery.save(record)
+
         try:
-            identity = ExecuteIdentity.from_headers(receipt.headers)
-            step = Step.model_validate(receipt.data, strict=True)
+            receipt = replay_claim(*args, expected_project_epoch=expected_epoch)
+            detail = receipt.data.get("detail") if isinstance(receipt.data, dict) else None
+            legacy = (
+                receipt.status_code == 409 and not receipt.uncertain
+                and isinstance(detail, dict) and detail.get("code") == "IDEMPOTENCY_CONFLICT"
+            )
+            if legacy:
+                # The old request hash omitted the epoch. Retry only the receipt read.
+                receipt = replay_claim(*args)
+        except (requests.RequestException, ConnectionError, TimeoutError):
+            defer_read()
+            return None
+
+        if (
+            receipt.uncertain or receipt.status_code in {0, 408, 425, 429} or receipt.status_code >= 500
+            or 300 <= receipt.status_code < 400
+            or receipt.ok and (
+                receipt.status_code != 200 or receipt.headers.get("X-Rabbit-Receipt-Replayed") != "true"
+            )
+        ):
+            defer_read()
+            return None
+        if not legacy:
+            return receipt
+        if receipt.ok:
+            try:
+                identity = ExecuteIdentity.from_headers(receipt.headers)
+                step = Step.model_validate(receipt.data, strict=True)
+            except ValueError:
+                defer_read()
+                return None
             if (
-                receipt.ok and receipt.status_code == 200
-                and receipt.headers.get("X-Rabbit-Receipt-Replayed") == "true"
-                and identity.project_epoch == expected_epoch
+                identity.project_epoch == expected_epoch
                 and (expected_identity is None or identity == expected_identity)
                 and step.id == record["step_id"] and step.worker == record["worker"]
             ):
                 return receipt
-        except ValueError:
-            pass
+        elif not 400 <= receipt.status_code < 500:
+            defer_read()
+            return None
         record.update(status="needs_attention", reason="legacy_claim_receipt_mismatch", retry_after=0)
         self.step_recovery.save(record)
         return None

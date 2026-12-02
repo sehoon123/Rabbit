@@ -84,6 +84,8 @@ class LocalProcess:
         platform_name: str | None = None,
         cleanup_attempt: CleanupAttempt | None = None,
         linux_supervisor_store: LinuxSupervisorStore | None = None,
+        *,
+        shutdown_grace_seconds: float | None = None,
     ):
         if cleanup_attempt is not None:
             try:
@@ -108,6 +110,7 @@ class LocalProcess:
         self._cwd = cwd
         self._timeout_seconds = timeout_seconds
         self._term_grace = max(1.0, float(term_grace_seconds))
+        self._shutdown_grace_seconds = shutdown_grace_seconds
         self._platform_name = selected_platform
         self._cleanup_attempt = cleanup_attempt
         self._linux_supervisor_store = linux_supervisor_store
@@ -353,7 +356,7 @@ class LocalProcess:
             now = time.monotonic()
             with self._request_lock:
                 force_requested = self._force_requested
-                cancel_requested = self._cancel_reason is not None
+                cancel_reason = self._cancel_reason
 
             if shutdown_kind is None:
                 if force_requested:
@@ -361,10 +364,10 @@ class LocalProcess:
                     self._signal_owned_process(force=True)
                     kill_sent = True
                     reap_deadline = now + FORCE_KILL_REAP_TIMEOUT_SECONDS
-                elif cancel_requested:
+                elif cancel_reason is not None:
                     shutdown_kind = "cancel"
                     self._signal_owned_process(force=False)
-                    escalation_deadline = now + self._term_grace
+                    escalation_deadline = now + self._cancel_grace_seconds(cancel_reason)
                 elif wait_deadline is not None and now >= wait_deadline:
                     shutdown_kind = "timeout"
                     self._timed_out = self._signal_owned_process(force=False)
@@ -447,9 +450,13 @@ class LocalProcess:
                 kill_sent = True
                 give_up_deadline = now + FORCE_KILL_REAP_TIMEOUT_SECONDS
             elif cancel_reason is not None and not terminate_sent:
-                handle.request_terminate("cancel")
+                grace = self._cancel_grace_seconds(cancel_reason)
+                if cancel_reason == "dispatcher_shutdown" and self._shutdown_grace_seconds is not None:
+                    handle.request_terminate("cancel", shutdown_grace_seconds=grace)
+                else:
+                    handle.request_terminate("cancel")
                 terminate_sent = True
-                escalation_deadline = now + self._term_grace
+                escalation_deadline = now + grace
             elif wait_deadline is not None and now >= wait_deadline and not terminate_sent:
                 self._timed_out = True
                 handle.request_terminate("timeout")
@@ -503,6 +510,11 @@ class LocalProcess:
                 return
             self._force_requested = True
         self._request_event.set()
+
+    def _cancel_grace_seconds(self, reason: str) -> float:
+        if reason == "dispatcher_shutdown" and self._shutdown_grace_seconds is not None:
+            return self._shutdown_grace_seconds
+        return self._term_grace
 
     def cancel(self, reason: str) -> None:
         with self._request_lock:

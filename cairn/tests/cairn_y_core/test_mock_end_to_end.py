@@ -17,20 +17,25 @@ import uuid
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 import pytest
+import requests
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
-    ApiResult, DecisionClaim, DecisionIdentity, ExecuteIdentity, SchedulingProjectDetail,
+    ApiResult, CairnClient, DecisionClaim, DecisionIdentity, ExecuteIdentity, SchedulingProjectDetail,
     validate_decision_project_response, validate_decision_state_response,
     validate_plan_commit_response, validate_scheduling_project_response,
 )
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
+from cairn.dispatcher.runtime.cleanup_delivery import CleanupDeliveryStore
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
+from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorStore
 from cairn.dispatcher.runtime.process import ProcessResult, ProcessStartRejected
-from cairn.dispatcher.runtime.runtime_terminal import WINDOWS_JOB_CLEANUP_SUPERVISOR
+from cairn.dispatcher.runtime.runtime_terminal import (
+    WINDOWS_JOB_CLEANUP_SUPERVISOR, begin_cleanup_observation, cleanup_owner_digest,
+)
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.tasks.decide import run_decide_task, run_decision_receipt_recovery
@@ -1632,6 +1637,13 @@ def _pinned_decision_record(client, store, project, worker, identity):
     return record
 
 
+def _begin_prior_decision_attempt(record):
+    begin_cleanup_observation(record, owner_digest=cleanup_owner_digest(
+        "decide", record["project_id"], record["project_instance"], record["execution_id"],
+        record["project_epoch"], record["generation"], record["snapshot_sha256"], "decide",
+    ))
+
+
 @pytest.mark.parametrize("task_kind", ["decide", "execute"])
 def test_restart_after_shutdown_at_final_claim_gate_launches_same_execution_with_cleanup(
     http_client: TestClient, tmp_path, monkeypatch, task_kind: str,
@@ -1776,6 +1788,32 @@ def test_execute_submit_pending_recovery_requires_current_matching_claim(
     ]
 
 
+@pytest.mark.parametrize("field", ["cleanup_delivery_blocked", "cleanup_retry_after", "last_cleanup_event_status",
+                                   "commit_key", "release_key", "submission_key", "runtime_terminal_key", "cleanup_event_key", None])
+def test_submit_pending_requires_pristine_delivery_and_wire_bounded_keys(http_client, tmp_path, field):
+    client = InProcessClient(http_client)
+    project_id, step_id = _seed_open_execute_step(client, http_client)
+    loop = _prepare_execute_loop(client, tmp_path / "steps")
+    assert loop._try_dispatch_project(client.list_projects()[0])
+    pending = loop.step_recovery.load(project_id, step_id)
+    if field is None:
+        pending["commit_key"] = pending["cleanup_event_key"] = "x" * 128
+    else:
+        pending[field] = {"cleanup_delivery_blocked": True, "cleanup_retry_after": 1,
+                          "last_cleanup_event_status": 409}.get(field, "x" * 129)
+    loop.step_recovery.save(pending)
+    restarted = _prepare_execute_loop(client, loop.step_recovery.root)
+    if field is not None:
+        assert restarted.step_recovery.load(project_id, step_id)["reason"] == "checkpoint_unreadable"
+        assert not restarted._try_dispatch_project(client.list_projects()[0])
+        assert not restarted.executor.calls
+    else:
+        assert restarted.step_recovery.load(project_id, step_id) == pending
+        assert restarted._try_dispatch_project(client.list_projects()[0])
+        [(args, kwargs)] = restarted.executor.calls
+        assert args[0](*args[1:], **kwargs) == "success"
+
+
 def test_execute_submit_pending_cannot_launch_if_running_checkpoint_save_fails(
     http_client: TestClient, tmp_path, monkeypatch,
 ) -> None:
@@ -1896,7 +1934,105 @@ def test_execute_submit_pending_rechecks_claim_after_cas_and_at_process_admissio
     assert tuple(execution) == (("succeeded", None) if lease_loss == "none" else ("expired", "lease_expired"))
 
 
-@pytest.mark.parametrize("receipt_damage", [None, "epoch", "identity", "unreadable"])
+@pytest.mark.parametrize("damage", [
+    "missing-fence", "wrong-fence", "expired", "step", "worker", "html", "missing-field", "extra-field", "heartbeat-time", None,
+])
+def test_execute_final_heartbeat_requires_current_bound_response(http_client, tmp_path, monkeypatch, damage):
+    client = InProcessClient(http_client)
+    project_id, step_id = _seed_open_execute_step(client, http_client)
+    loop = _prepare_execute_loop(client, tmp_path / "steps")
+    loop.config.runtime.interval = 60
+    assert loop._try_dispatch_project(client.list_projects()[0])
+    [(args, kwargs)] = loop.executor.calls
+    heartbeat = client.step_heartbeat
+    start = LocalProcess.start
+    launches = []
+    responses = []
+
+    def final_heartbeat(*authority):
+        result = heartbeat(*authority)
+        assert result.status_code == 200
+        responses.append(result)
+        if len(responses) == 2:
+            if damage == "missing-fence":
+                del result.headers["X-Rabbit-Execution-Id"]
+            elif damage == "wrong-fence":
+                result.headers["X-Rabbit-Generation"] = str(args[8].generation + 1)
+            elif damage == "expired":
+                # A well-formed renewal that was current when written, not when delivered.
+                result.data.update(created_at="1999-01-01T00:00:00Z", last_heartbeat_at="2000-01-01T00:00:00Z")
+                result.headers["X-Rabbit-Lease-Expires-At"] = "2000-01-01T00:01:00Z"
+            elif damage in {"step", "worker"}:
+                result.data["id" if damage == "step" else "worker"] = "not-the-claim"
+            elif damage == "html":
+                return ApiResult(200, text="<html>OK</html>", headers={"Content-Type": "text/html"})
+            elif damage == "missing-field":
+                del result.data["abandoned"]
+            elif damage == "extra-field":
+                result.data["project_id"] = "another-project"
+            elif damage == "heartbeat-time":
+                result.data["last_heartbeat_at"] = "not-a-timestamp"
+        return result
+
+    def observe_launch(process, admission):
+        start(process, admission)
+        launches.append(process)
+
+    monkeypatch.setattr(client, "step_heartbeat", final_heartbeat)
+    monkeypatch.setattr(LocalProcess, "start", observe_launch)
+    outcome = args[0](*args[1:], **kwargs)
+    assert len(responses) == 2
+    assert len(launches) == (1 if damage is None else 0)
+    assert outcome == ("success" if damage is None else "failed")
+
+
+@pytest.mark.parametrize("command", ["fenced-receipt", "headerless-receipt", "heartbeat"])
+def test_redirected_authority_post_never_reaches_fresh_claim(http_client, command):
+    project_id, step_id = _seed_open_execute_step(InProcessClient(http_client), http_client)
+    path = f"/projects/{project_id}/steps/{step_id}/claim"
+    calls = []
+
+    class Adapter(requests.adapters.BaseAdapter):
+        def send(self, request, **_kwargs):
+            calls.append(request.path_url)
+            response = requests.Response()
+            response.url = request.url
+            response.request = request
+            if request.path_url == path:
+                created = http_client.post(path, json=json.loads(request.body), headers=dict(request.headers))
+                response.status_code = created.status_code
+                response._content = created.content
+                response.headers.update(created.headers)
+            else:
+                response.status_code = 307
+                response._content = b""
+                response.headers["Location"] = path
+            response._content_consumed = True
+            return response
+
+        def close(self):
+            pass
+
+    protocol = CairnClient("http://testserver")
+    protocol._session().mount("http://", Adapter())
+    try:
+        if command == "heartbeat":
+            identity = ExecuteIdentity(str(uuid.uuid4()), 0, 1, "2099-01-01T00:00:00Z")
+            result = protocol.step_heartbeat(project_id, step_id, "worker", identity)
+        else:
+            result = protocol.replay_step_claim_receipt(
+                project_id, step_id, "worker", "same-key",
+                expected_project_epoch=0 if command == "fenced-receipt" else None,
+            )
+    finally:
+        protocol.close()
+    assert not result.ok and result.status_code == 307
+    assert calls == [path.removesuffix("claim") + "heartbeat" if command == "heartbeat" else path + "/receipt"]
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM executions WHERE project_id=?", (project_id,)).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("receipt_damage", [None, "epoch", "identity", "unreadable", "503", "transport", "uncertain", "429", "forbidden", "redirect"])
 def test_execute_submit_pending_replays_legacy_claim_only_through_receipt_endpoint(
     http_client: TestClient, tmp_path, receipt_damage: str | None,
 ) -> None:
@@ -1933,6 +2069,12 @@ def test_execute_submit_pending_replays_legacy_claim_only_through_receipt_endpoi
                 result.headers["X-Rabbit-Execution-Id"] = str(uuid.uuid4())
             elif receipt_damage == "unreadable":
                 del result.headers["X-Rabbit-Generation"]
+            elif receipt_damage in {"503", "429", "forbidden", "redirect"}:
+                return ApiResult({"503": 503, "429": 429, "forbidden": 403, "redirect": 307}[receipt_damage])
+            elif receipt_damage == "transport":
+                raise requests.ConnectionError("receipt unavailable")
+            elif receipt_damage == "uncertain":
+                result.uncertain = True
             return result
 
     client = Client(http_client)
@@ -1940,6 +2082,17 @@ def test_execute_submit_pending_replays_legacy_claim_only_through_receipt_endpoi
     admitted = restarted._try_dispatch_project(client.list_projects()[0])
 
     assert claim_requests == [("0", 409), (None, 200)]
+    if receipt_damage in {"503", "transport", "uncertain", "unreadable", "429", "redirect"}:
+        assert admitted is False and restarted.executor.calls == []
+        saved = restarted.step_recovery.load(project_id, step_id)
+        assert saved["retry_after"] > time.time()
+        assert saved == {**pending, "retry_after": saved["retry_after"]}
+        assert not restarted._try_dispatch_project(client.list_projects()[0])
+        assert len(claim_requests) == 2
+        restarted.step_recovery.save({**saved, "retry_after": 0})
+        receipt_damage = None
+        admitted = restarted._try_dispatch_project(client.list_projects()[0])
+        assert claim_requests == [("0", 409), (None, 200)] * 2
     if receipt_damage is None:
         assert admitted is True
         [(args, kwargs)] = restarted.executor.calls
@@ -2015,14 +2168,16 @@ def test_fresh_execute_claim_rechecks_project_epoch_after_stop_resume(
 
 
 @pytest.mark.parametrize("cleanup_state", ["attested", "tampered", "unresolved", "unavailable"])
-def test_legacy_done_decision_only_archives_with_exact_host_reboot_attestation(
-    http_client: TestClient, tmp_path, monkeypatch, cleanup_state: str,
+@pytest.mark.parametrize("checkpoint", ["done", "prior-attempt", "unrelated"])
+def test_decision_quarantine_and_done_require_exact_host_reboot_attestation(
+    http_client: TestClient, tmp_path, monkeypatch, cleanup_state: str, checkpoint: str,
 ) -> None:
     client = InProcessClient(http_client)
     loop = _prepare_execute_loop(client, tmp_path / "steps")
     loop.config.runtime.execution = "local"
-    loop.container_manager.linux_supervisor_store = object()
+    loop.container_manager.linux_supervisor_store = LinuxSupervisorStore(tmp_path / "linux")
     loop.decision_recovery = DecisionRecoveryStore(tmp_path / "decisions")
+    loop.cleanup_delivery = CleanupDeliveryStore(tmp_path / "delivery")
     project_id = _create_project(http_client)
     worker = loop.config.workers[0]
     claimed = client.claim_decision(project_id, worker.name, "initial", "previous-decision")
@@ -2038,6 +2193,21 @@ def test_legacy_done_decision_only_archives_with_exact_host_reboot_attestation(
             "pipes_drained": True, "supervisor_id": None,
         },
     )
+    if checkpoint != "done":
+        record.pop("release_outcome")
+        record.pop("cleanup_observation")
+        _begin_prior_decision_attempt(record)
+        record.update(status="running", reason="")
+        loop.decision_recovery.save(record)
+        # Task entry is what parks a restarted exact record, before any new launch.
+        assert run_decide_task(
+            loop.config, client, loop.container_manager, project_id, worker, identity,
+            record["release_key"], record["commit_key"], TaskCancellation(), loop.decision_recovery,
+        ) == "needs_attention"
+        record = loop.decision_recovery.load(project_id)
+        assert record["reason"] == "prior_decision_cleanup_unconfirmed"
+        if checkpoint == "unrelated":
+            record["reason"] = "worker_identity_changed"
     loop.decision_recovery.save(record)
 
     if cleanup_state in {"attested", "tampered"}:
@@ -2074,9 +2244,10 @@ def test_legacy_done_decision_only_archives_with_exact_host_reboot_attestation(
     elif cleanup_state == "unavailable":
         monkeypatch.setattr(client, "get_decision_state", lambda *_args: ApiResult(503))
 
+    assert loop._reconcile_linux_cleanup()
     admitted = loop._try_dispatch_project(client.list_projects()[0])
 
-    if cleanup_state == "attested":
+    if cleanup_state == "attested" and checkpoint != "unrelated":
         assert admitted is True
         [(args, _kwargs)] = loop.executor.calls
         assert args[0] is run_decide_task and args[6].execution_id != identity.execution_id
@@ -2096,7 +2267,7 @@ def test_legacy_done_decision_only_archives_with_exact_host_reboot_attestation(
     assert prior["cleanup_confirmed"] == 0
 
 
-@pytest.mark.parametrize("task_kind", ["decide", "execute"])
+@pytest.mark.parametrize("task_kind", ["decide", "decide-prior-attempt", "decide-prior-legacy", "execute"])
 @pytest.mark.parametrize("expired", [False, True], ids=["unrenewed", "expired"])
 def test_cancelled_task_releases_before_heartbeat_and_backend_setup(
     http_client: TestClient, tmp_path, monkeypatch, task_kind: str, expired: bool,
@@ -2123,12 +2294,22 @@ def test_cancelled_task_releases_before_heartbeat_and_backend_setup(
     client = Client(http_client)
     loop = _prepare_execute_loop(client, tmp_path / "steps")
     worker = loop.config.workers[0]
-    if task_kind == "decide":
+    if task_kind.startswith("decide"):
         project_id = _create_project(http_client)
         claimed = client.claim_decision(project_id, worker.name, "initial", "cancelled-decision")
         assert claimed.ok, claimed.text
         identity = claimed.data.identity
         record = _pinned_decision_record(client, loop.decision_recovery, claimed.data.project, worker, identity)
+        if task_kind.startswith("decide-prior"):
+            loop.config.runtime.execution = "local"
+            loop.container_manager.linux_supervisor_store = LinuxSupervisorStore(tmp_path / "linux")
+            if task_kind == "decide-prior-attempt":
+                _begin_prior_decision_attempt(record)
+            else:
+                record["cleanup_observation"] = {
+                    "process_count": 1, "confirmed_count": 0, "confirmed_empty": False,
+                    "pipes_drained": False, "supervisor_id": None,
+                }
         loop.decision_recovery.save(record)
         cancellation = TaskCancellation()
         args = (
@@ -2174,7 +2355,7 @@ def test_cancelled_task_releases_before_heartbeat_and_backend_setup(
         "expired" if expired else "cancelled",
         "lease_expired" if expired else "dispatcher_release", None, 0,
     )
-    if task_kind == "decide":
+    if task_kind.startswith("decide"):
         saved = loop.decision_recovery.load(project_id)
         assert saved["status"] == "done"
         assert saved["reason"] == ("authority_terminal:expired" if expired else "release_confirmed")
@@ -2183,7 +2364,11 @@ def test_cancelled_task_releases_before_heartbeat_and_backend_setup(
         saved = loop.step_recovery.load(project_id, step_id)
         assert saved["status"] == "needs_attention"
         assert saved["last_outcome"] == "cancelled" and saved["runtime_terminal_recorded"] is True
-    assert saved.get("cleanup_observation") is None
+    if task_kind.startswith("decide-prior"):
+        assert saved["cleanup_observation"] == record["cleanup_observation"]
+        assert saved["cleanup_confirmed"] is False
+    else:
+        assert saved.get("cleanup_observation") is None
 
 
 @pytest.mark.parametrize("claim_kind", ["decide", "execute"])

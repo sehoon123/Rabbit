@@ -79,6 +79,14 @@ def _attestation_request_hash(execution_id: str, project_id: str, boot_id: str, 
     ).hexdigest()
 
 
+def _attestation_text_column(name: str, maximum_bytes: int) -> str:
+    # Empty bytes cannot be a valid identity, timestamp, key or JSON envelope.
+    return (
+        f"CASE WHEN typeof({name}) = 'text' AND length(CAST({name} AS BLOB)) <= {maximum_bytes} "
+        f"THEN CAST({name} AS BLOB) ELSE x'' END AS {name}"
+    )
+
+
 def exact_cleanup_attestation(
     conn, project_id: str, execution_id: str, *, replay_receipt: StoredReceipt | None = None,
 ) -> bool:
@@ -97,18 +105,21 @@ def exact_cleanup_attestation(
     scope = f"cleanup-recovery:{execution_id}"
     path = f"offline://cleanup-recovery/{execution_id}"
     events = conn.execute(
-        "SELECT event_seq,actor_id,created_at,payload_json FROM events WHERE project_id = ? "
-        "AND execution_id = ? AND type = 'cleanup.recovery_attested' ORDER BY event_seq",
+        f"SELECT event_seq, {_attestation_text_column('actor_id', 4 * 256)}, "
+        f"{_attestation_text_column('created_at', 20)}, {_attestation_text_column('payload_json', 32 * 1024)} "
+        "FROM events WHERE project_id = ? AND execution_id = ? AND typeof(event_seq) = 'integer' "
+        "AND type = 'cleanup.recovery_attested' ORDER BY event_seq",
         (project_id, execution_id),
-    ).fetchall()
+    )
     expected_fields = {
         "version", "basis", "execution_id", "execution_finished_at",
         "observed_boot_id", "booted_at", "observed_at", "attestation", "note",
     }
     for event in events:
-        actor = event["actor_id"]
         try:
-            payload = strict_json_loads(event["payload_json"])
+            actor = event["actor_id"].decode("utf-8")
+            created_at = event["created_at"].decode("utf-8")
+            payload = strict_json_loads(event["payload_json"].decode("utf-8"))
         except (TypeError, ValueError, RecursionError):
             continue
         if (
@@ -121,7 +132,7 @@ def exact_cleanup_attestation(
             or not _canonical_uuid(payload["observed_boot_id"])
             or type(actor) is not str or not actor.strip() or len(actor) > 256
             or type(payload["note"]) is not str or not payload["note"].strip() or len(payload["note"]) > 4096
-            or payload["observed_at"] != event["created_at"]
+            or payload["observed_at"] != created_at
         ):
             continue
         booted, observed = _parse_utc(payload["booted_at"]), _parse_utc(payload["observed_at"])
@@ -140,15 +151,16 @@ def exact_cleanup_attestation(
         else:
             receipts = []
             keys = conn.execute(
-                "SELECT submission_key FROM receipts WHERE scope_key = ? AND project_id = ? "
+                f"SELECT {_attestation_text_column('submission_key', 4 * 128)} "
+                "FROM receipts WHERE scope_key = ? AND project_id = ? "
                 "AND actor_id = ? AND execution_id = ? AND request_hash = ?",
                 (scope, project_id, actor, execution_id, request_hash),
             )
             for row in keys:
-                key = row["submission_key"]
-                if type(key) is not str or not key.strip() or len(key) > 128:
-                    continue
                 try:
+                    key = row["submission_key"].decode("utf-8")
+                    if not key.strip() or len(key) > 128:
+                        continue
                     receipt = load_receipt(
                         conn, scope_key=scope, actor_id=actor, submission_key=key,
                         request_hash=request_hash, strict_stored_json=True,
@@ -1125,8 +1137,8 @@ def attest_host_reboot(
         ).fetchone()
         if execution is None or execution["project_id"] != expected_project_id:
             raise CleanupRecoveryError("selected execution does not match the expected project")
-        if execution["project_status"] != "stopped":
-            raise CleanupRecoveryError("project must be stopped")
+        if execution["project_status"] not in {"stopped", "completed"}:
+            raise CleanupRecoveryError("project must be stopped or completed")
         if execution["status"] not in _TERMINAL or execution["status"] == "uncertain":
             raise CleanupRecoveryError("execution must be terminal and non-uncertain")
         if execution["cleanup_confirmed"] != 0:
@@ -1147,8 +1159,8 @@ def attest_host_reboot(
         # Host-reboot attestation is a distinct lifecycle resolution basis. It must
         # never impersonate supervisor proof by mutating executions.cleanup_confirmed.
         conn.execute(
-            "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ? AND status = 'stopped'",
-            (expected_project_id,),
+            "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ? AND status = ?",
+            (expected_project_id, execution["project_status"]),
         )
         project = conn.execute(
             "SELECT event_seq FROM projects WHERE id = ?", (expected_project_id,),

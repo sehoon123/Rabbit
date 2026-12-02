@@ -500,11 +500,10 @@ def _record_decision_event(
         ),
     )
     inserted = conn.execute(
-        "SELECT COUNT(*) FROM events WHERE project_id = ? AND event_seq = ? "
-        "AND execution_id = ? AND type = ?",
-        (project_id, event_seq, execution_id, event_type),
+        "SELECT type, execution_id, actor_id, created_at, payload_json FROM events "
+        "WHERE project_id = ? AND event_seq = ?", (project_id, event_seq),
     ).fetchone()
-    if inserted is None or inserted[0] != 1:
+    if inserted is None or tuple(inserted) != (event_type, execution_id, actor_id, created_at, payload_json):
         raise RuntimeError("Decision event insert was not uniquely persisted")
     return event_seq
 
@@ -1460,6 +1459,16 @@ def cancel_project_executions(
         "WHERE project_id = ? AND status IN ('claimed', 'running') ORDER BY rowid",
         (project_id,),
     ).fetchall()
+    # A pointerless Step is a compatibility claim only if no live Execute owns it.
+    # Check before revocation so this update cannot alter a fenced successor.
+    conn.execute(
+        "UPDATE steps SET worker = NULL, last_heartbeat_at = NULL "
+        "WHERE project_id = ? AND active_execution_id IS NULL "
+        "AND to_fact_id IS NULL AND concluded_at IS NULL AND NOT EXISTS ("
+        "SELECT 1 FROM executions e WHERE e.project_id = steps.project_id AND e.step_id = steps.id "
+        "AND e.kind = 'execute' AND e.status IN ('claimed', 'running'))",
+        (project_id,),
+    )
     for execution in executions:
         execution_id = execution["execution_id"]
         terminal = conn.execute(
@@ -1476,7 +1485,11 @@ def cancel_project_executions(
                 "SELECT generation, active_execution_id FROM steps WHERE id = ? AND project_id = ?",
                 (step_id, project_id),
             ).fetchone()
-            if step is not None and step["active_execution_id"] == execution_id:
+            if step is None:
+                raise RuntimeError("missing active execution Step during cancellation")
+            if type(step["generation"]) is not int or type(execution["generation"]) is not int:
+                raise RuntimeError("invalid active execution generation during cancellation")
+            if step["active_execution_id"] == execution_id:
                 if step["generation"] != execution["generation"]:
                     raise RuntimeError("active execution generation mismatch during cancellation")
                 fenced = conn.execute(
@@ -1487,6 +1500,8 @@ def cancel_project_executions(
                 )
                 if fenced.rowcount != 1:
                     raise RuntimeError("active execution pointer changed during cancellation")
+            elif step["generation"] <= execution["generation"]:
+                raise RuntimeError("active execution pointer mismatch during cancellation")
         _record_decision_event(
             conn,
             project_id=project_id,
@@ -1497,13 +1512,6 @@ def cancel_project_executions(
             created_at=now,
             payload={"reason": reason, **({"step_id": step_id} if step_id else {})},
         )
-    # Compatibility claims have no execution tuple to revoke.
-    conn.execute(
-        "UPDATE steps SET worker = NULL, last_heartbeat_at = NULL "
-        "WHERE project_id = ? AND active_execution_id IS NULL "
-        "AND to_fact_id IS NULL AND concluded_at IS NULL",
-        (project_id,),
-    )
     clear_project_decide(conn, project_id)
 
 
@@ -3336,6 +3344,7 @@ def _validate_execute_lifecycle_drift(
         # Complete records its Goal immediately after the contiguous cancellation
         # batch. Do not skip a missing or malformed event to find another completion.
         expected_seq = terminal["event_seq"] + 1
+        seen_execution_ids = {execution_id}
         try:
             for event in following_events:
                 if (
@@ -3349,12 +3358,24 @@ def _validate_execute_lifecycle_drift(
                 if event_type not in {"execution.cancelled", "decision.cancelled"}:
                     break
                 member = strict_json_loads(_apply_replay_text(event, "payload_json"))
-                if (
-                    not event_execution_id
-                    or type(member) is not dict
-                    or member.get("reason") != "project_completed"
-                ):
+                if not event_execution_id or event_execution_id in seen_execution_ids:
                     return False
+                kind = "decide" if event_type == "decision.cancelled" else "execute"
+                member_step = None
+                expected_payload = {"reason": "project_completed"}
+                if kind == "execute":
+                    member_step = member.get("step_id") if type(member) is dict else None
+                    if type(member_step) is not str or not member_step:
+                        return False
+                    expected_payload["step_id"] = member_step
+                if member != expected_payload or conn.execute(
+                    "SELECT 1 FROM executions WHERE project_id = ? AND execution_id = ? "
+                    "AND kind = ? AND step_id IS ? AND status = 'cancelled' AND reason = 'project_completed' "
+                    "AND finished_at = ? AND revoked_at = ?",
+                    (project_id, event_execution_id, kind, member_step, finished_at, finished_at),
+                ).fetchone() is None:
+                    return False
+                seen_execution_ids.add(event_execution_id)
                 expected_seq += 1
             else:
                 return False

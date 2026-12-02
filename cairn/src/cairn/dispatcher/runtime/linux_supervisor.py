@@ -299,9 +299,12 @@ class LinuxSupervisorHandle:
         self.close()
         return record
 
-    def request_terminate(self, reason: str) -> bool:
+    def request_terminate(self, reason: str, *, shutdown_grace_seconds: float | None = None) -> bool:
+        frame: dict[str, object] = {"v": 1, "type": "terminate", "reason": reason}
+        if shutdown_grace_seconds is not None:
+            frame["shutdown_grace_seconds"] = shutdown_grace_seconds
         try:
-            self._send({"v": 1, "type": "terminate", "reason": reason})
+            self._send(frame)
             return True
         except (OSError, ValueError):
             return False

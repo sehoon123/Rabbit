@@ -907,7 +907,7 @@ def _has_cleanup_delivery_state(raw: dict) -> bool:
             or raw.get("cleanup_payload") is not None or raw.get("last_cleanup_event_status") is not None)
 
 
-def _has_cleanup_evidence(raw: dict) -> bool:
+def has_cleanup_evidence(raw: dict) -> bool:
     return raw.get("cleanup_observation") is not None or _has_cleanup_delivery_state(raw)
 
 
@@ -1147,7 +1147,7 @@ def _materialize_delivery_records(
             continue
         execution_id = raw.get("execution_id")
         valid_execution_id = _strict_execution_id(execution_id)
-        cleanup_evidence = _has_cleanup_evidence(raw)
+        cleanup_evidence = has_cleanup_evidence(raw)
         owner_execution_ids = (
             _cleanup_owner_execution_ids(raw, kind) if cleanup_evidence else set()
         )

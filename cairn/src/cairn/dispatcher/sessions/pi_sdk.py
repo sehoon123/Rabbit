@@ -1712,10 +1712,12 @@ def run_pi_sdk_execute(
         admission_closed = True
         process.kill()
     finally:
-        cancellation.attach_process(None)
-        if lease is not None:
-            lease.attach_process(None)
-        result = process.finish(timed_out=timed_out)
+        try:
+            result = process.finish(timed_out=timed_out)
+        finally:
+            cancellation.attach_process(None)
+            if lease is not None:
+                lease.attach_process(None)
     usage = _materialize_usage(usage_totals, usage_integral)
     run_result = PiSdkRunResult(
         agent_settled=agent_settled,
