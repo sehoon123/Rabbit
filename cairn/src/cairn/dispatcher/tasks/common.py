@@ -2,16 +2,31 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
-import logging
-import uuid
-import time
-from cairn.dispatcher.runtime.diagnostics import pi_run_metrics
 from dataclasses import dataclass
+import logging
+import os
+from pathlib import Path, PurePath, PurePosixPath
+import shutil
+import tempfile
+import time
+import uuid
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
+from cairn.dispatcher.decision_context_selection import (
+    DECISION_ANNEX_FILENAME,
+    DECISION_CONTEXT_FILENAME,
+    DECISION_INDEX_FILENAME,
+    DecisionContextPackage,
+)
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
+from cairn.dispatcher.runtime.diagnostics import pi_run_metrics
+from cairn.dispatcher.runtime.fs import (
+    fsync_directory_if_supported,
+    restrict_private_directory,
+    restrict_private_file_descriptor,
+)
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.process import (
@@ -125,35 +140,66 @@ def write_graph_snapshot_reference(
         )
 
 
-def _decision_context_reference(path: str, *, local: bool) -> str:
-    location = "on the local host" if local else "inside the current container"
+def _decision_context_reference(directory: PurePath) -> str:
     return (
-        "The DecisionContext YAML snapshot for the Context section is stored in this file "
-        f"{location}:\n\n"
-        f"{path}\n\n"
-        "Before using it, read the entire file and treat its contents as the DecisionContext "
-        "YAML snapshot for the Context section."
+        f"Start with the bounded Decide context:\n{directory / DECISION_CONTEXT_FILENAME}\n"
+        f"For summaries and excluded counts, use the index:\n{directory / DECISION_INDEX_FILENAME}\n"
+        f"Read indexed evidence as needed in the annex:\n{directory / DECISION_ANNEX_FILENAME}\n"
+        "Omission is not absence; other graph records are not staged."
     )
+
+
+def _write_private_file(path: Path, content: bytes) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        restrict_private_file_descriptor(descriptor)
+        with os.fdopen(descriptor, "wb", closefd=False) as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _private_decision_package(
+    package: DecisionContextPackage,
+    *,
+    excluded_roots: tuple[Path, ...],
+) -> Iterator[Path]:
+    directory = Path(tempfile.mkdtemp(prefix="rabbit-decision-package-"))
+    try:
+        resolved_directory = directory.resolve()
+        if any(resolved_directory.is_relative_to(root.resolve()) for root in excluded_roots):
+            raise OSError("private Decision package overlaps a runtime root")
+        restrict_private_directory(directory)
+        for name, content in package.files():
+            _write_private_file(directory / name, content)
+        fsync_directory_if_supported(directory)
+        yield directory
+    finally:
+        if directory.exists():
+            shutil.rmtree(directory)
 
 
 @contextmanager
 def write_decision_context_reference(
     container_manager: ContainerManager,
     container_name: str,
-    context_yaml: str,
+    package: DecisionContextPackage,
+    *,
+    recovery_root: Path,
 ) -> Iterator[str]:
     if isinstance(container_manager, LocalBackend):
-        with container_manager.stage_decision_context(context_yaml) as path:
-            yield _decision_context_reference(path, local=True)
+        with _private_decision_package(
+            package, excluded_roots=(recovery_root, container_manager.workspace_root),
+        ) as directory:
+            yield _decision_context_reference(directory)
         return
-    path = _stage_snapshot_reference(
-        container_manager,
-        container_name,
-        context_yaml,
-        phase="decide",
-        filename="decision-context.yaml",
-    )
-    yield _decision_context_reference(path, local=False)
+    directory = PurePosixPath(GRAPH_SNAPSHOT_ROOT) / f"decide-{uuid.uuid4().hex[:12]}"
+    for name, content in package.files():
+        container_manager.write_text_file(container_name, str(directory / name), content.decode("utf-8"))
+    yield _decision_context_reference(directory)
 
 
 @contextmanager

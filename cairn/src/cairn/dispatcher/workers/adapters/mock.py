@@ -35,11 +35,11 @@ if phase=="decide":
     if len(prompt.get("fact_ids") or []) < 2:
         weights.pop("conflict_candidate",None)
 def _rule_matches(rule, prompt):
-    fact_ids = prompt.get("fact_ids") or []
+    fact_count = prompt.get("fact_count", len(prompt.get("fact_ids") or []))
     open_steps = prompt.get("open_steps") or []
-    if "fact_ids_gte" in rule and len(fact_ids) < rule["fact_ids_gte"]:
+    if "fact_ids_gte" in rule and fact_count < rule["fact_ids_gte"]:
         return False
-    if "fact_ids_lte" in rule and len(fact_ids) > rule["fact_ids_lte"]:
+    if "fact_ids_lte" in rule and fact_count > rule["fact_ids_lte"]:
         return False
     if "open_steps_empty" in rule and (len(open_steps) == 0) != rule["open_steps_empty"]:
         return False

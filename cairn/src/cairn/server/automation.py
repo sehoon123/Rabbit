@@ -39,9 +39,10 @@ from cairn.server.event_storage import (
     model_child_event_seqs_for_execution as _model_child_event_seqs_for_execution,
 )
 from cairn.server.heartbeat_authority import (
+    MAX_DECISION_HEARTBEAT_TIP_BYTES,
     HeartbeatChainTip,
     decode_execution_heartbeat_storage,
-    encode_execution_heartbeat_storage,
+    encode_decision_heartbeat_tip,
     heartbeat_member_digest,
 )
 from cairn.server.models import (
@@ -833,6 +834,7 @@ def _validate_fresh_claim_commitment(
         raise ValueError("claim snapshot commitment is unavailable")
     snapshot_bytes, _stored_tip = decode_execution_heartbeat_storage(
         snapshot_rows[0]["snapshot"].decode("utf-8"), allow_legacy_snapshot=True,
+        decision_heartbeat_tip_json=row["decision_heartbeat_tip_json"],
     )
     if snapshot_bytes is None or len(snapshot_bytes) > _MAX_SNAPSHOT_BYTES:
         raise ValueError("claim snapshot commitment is unavailable")
@@ -939,6 +941,7 @@ def _validate_current_decision_lease(
     ).fetchall()
     snapshot_bytes, stored_tip = decode_execution_heartbeat_storage(
         row["input_snapshot_json"], allow_legacy_snapshot=True,
+        decision_heartbeat_tip_json=row["decision_heartbeat_tip_json"],
     )
     if snapshot_bytes is None or hashlib.sha256(snapshot_bytes).hexdigest() != row["input_snapshot_sha256"]:
         raise ValueError("Decision snapshot changed while validating heartbeat authority")
@@ -1347,6 +1350,7 @@ def claim_decision(
             "input_snapshot_sha256": snapshot_sha256, "lease_expires_at": lease_expires_at,
             "started_at": None, "finished_at": None, "cleanup_confirmed": 0,
             "revoked_at": None, "reason": None, "outcome": None,
+            "decision_heartbeat_tip_json": None,
         }
         recorded_event_seq = _record_decision_event(
             conn,
@@ -1555,6 +1559,7 @@ def get_decision_snapshot(
         try:
             snapshot, _tip = decode_execution_heartbeat_storage(
                 row["input_snapshot_json"], allow_legacy_snapshot=True,
+                decision_heartbeat_tip_json=row["decision_heartbeat_tip_json"],
             )
         except (RecursionError, TypeError, UnicodeError, ValueError) as exc:
             raise HTTPException(409, "Decision snapshot is unavailable") from exc
@@ -1722,7 +1727,7 @@ def heartbeat_decision(
             "lease_expires_at = ? WHERE execution_id = ? AND project_id = ? "
             "AND kind = 'decide' AND status IN ('claimed', 'running') "
             "AND owner_actor = ? AND project_epoch = ? AND generation = ? "
-            "AND revoked_at IS NULL AND lease_expires_at > ?",
+            "AND revoked_at IS NULL AND lease_expires_at > ? AND lease_expires_at = ?",
             (
                 now,
                 lease_expires_at,
@@ -1732,6 +1737,7 @@ def heartbeat_decision(
                 project_epoch,
                 generation,
                 now,
+                previous_lease_expires_at,
             ),
         )
         display = conn.execute(
@@ -1776,24 +1782,17 @@ def heartbeat_decision(
             "prior_chain_sha256": committed_execution["_latest_chain_digest"],
         }
         chain_digest = heartbeat_member_digest(chain_member)
-        snapshot_bytes, _previous_tip = decode_execution_heartbeat_storage(
-            pre_execution["input_snapshot_json"], allow_legacy_snapshot=True,
-        )
-        heartbeat_storage = encode_execution_heartbeat_storage(
-            snapshot_bytes=snapshot_bytes,
-            tip=HeartbeatChainTip(
-                chain_sha256=chain_digest, created_at=now,
-                lease_expires_at=lease_expires_at,
-            ),
-        )
+        tip_json = encode_decision_heartbeat_tip(HeartbeatChainTip(
+            chain_sha256=chain_digest, created_at=now, lease_expires_at=lease_expires_at,
+        ))
         stored_tip = conn.execute(
-            "UPDATE executions SET input_snapshot_json = ? WHERE execution_id = ? "
-            "AND input_snapshot_json = ?",
-            (heartbeat_storage, execution_id, pre_execution["input_snapshot_json"]),
+            "UPDATE executions SET decision_heartbeat_tip_json = ? WHERE execution_id = ? "
+            "AND decision_heartbeat_tip_json IS ? AND lease_expires_at = ?",
+            (tip_json, execution_id, pre_execution["decision_heartbeat_tip_json"], lease_expires_at),
         )
         if stored_tip.rowcount != 1:
             raise _invalid_receipt("heartbeat")
-        expected_execution_storage["input_snapshot_json"] = heartbeat_storage
+        expected_execution_storage["decision_heartbeat_tip_json"] = tip_json
         try:
             record_receipt(
                 conn,
@@ -2140,6 +2139,9 @@ def _parse_stored_snapshot(row: sqlite3.Row | dict[str, Any]) -> ProjectDetail:
     try:
         content, _tip = decode_execution_heartbeat_storage(
             snapshot_json, allow_legacy_snapshot=True,
+            decision_heartbeat_tip_json=(
+                row["decision_heartbeat_tip_json"] if "decision_heartbeat_tip_json" in row.keys() else None
+            ),
         )
     except (RecursionError, TypeError, UnicodeError, ValueError) as exc:
         raise HTTPException(409, "Decision snapshot is invalid") from exc
@@ -5543,6 +5545,7 @@ _APPLY_REPLAY_EXECUTION_COLUMNS = _apply_replay_storage_columns(
     ("input_planning_revision", 16),
     ("input_event_seq", 16),
     ("input_snapshot_json", 9 * 1024 * 1024),
+    ("decision_heartbeat_tip_json", MAX_DECISION_HEARTBEAT_TIP_BYTES),
     ("input_snapshot_sha256", 64),
     ("lease_expires_at", 20),
     ("finished_at", 20),
@@ -5592,7 +5595,7 @@ def _load_apply_replay_execution(
     }
     decoded.update({
         name: _apply_replay_text(stored, name, nullable=True)
-        for name in ("finished_at", "revoked_at", "reason", "outcome")
+        for name in ("finished_at", "revoked_at", "reason", "outcome", "decision_heartbeat_tip_json")
     })
     decoded.update({
         name: _apply_replay_integer(stored, name)

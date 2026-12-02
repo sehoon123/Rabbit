@@ -1,0 +1,282 @@
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+
+import pytest
+
+from cairn.dispatcher.config import LocalConfig
+from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICY, derive_decision_context_pin
+from cairn.dispatcher.decision_context_selection import (
+    DECISION_ANNEX_FILENAME,
+    DECISION_CONTEXT_FILENAME,
+    DECISION_INDEX_FILENAME,
+    MAX_DECISION_CONTEXT_UTF8_BYTES,
+    MAX_DECISION_PACKAGE_UTF8_BYTES,
+    MAX_DECISION_RETRIEVAL_UTF8_BYTES,
+    SELECTED_DECISION_CONTEXT_POLICY,
+    DecisionContextBudgetError,
+)
+from cairn.dispatcher.prompting import load_prompt
+from cairn.dispatcher.runtime.cancellation import TaskCancellation
+from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.local_backend import LocalBackend
+from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.step_recovery import worker_identity
+from cairn.dispatcher.tasks import decide
+from cairn.server.models import EvidenceViewV2, Fact, ProjectDetail
+
+from conftest import FakeClient, FakeDriver, FakeLease, make_config, make_decision_identity, make_project, make_step
+
+
+_FACT_TEXT = "가" * 333 + "!"
+_CREATED_AT = "2026-01-01T00:00:00Z"
+
+
+def _scaled_project(count: int) -> ProjectDetail:
+    project = make_project()
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    project.facts[1:] = [
+        Fact(id=f"fact-{index:04d}", description=_FACT_TEXT,
+             created_at=(start + timedelta(seconds=index)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        for index in range(count)
+    ]
+    project.facts[2].source_fact_ids = ["fact-0000"]
+    project.goals[0].from_ = ["fact-0001"]
+    return project
+
+
+def _pin(project: ProjectDetail, *, policy: str = SELECTED_DECISION_CONTEXT_POLICY):
+    snapshot = project.model_dump_json(by_alias=True).encode("utf-8")
+    identity = replace(make_decision_identity(), snapshot_sha256=hashlib.sha256(snapshot).hexdigest())
+    pin = derive_decision_context_pin(
+        snapshot, identity, project_id=project.project.id,
+        project_created_at=project.project.created_at, policy=policy,
+    )
+    return snapshot, identity, pin
+
+
+def _assert_read_budget(files: dict[str, bytes]) -> None:
+    assert set(files) == {DECISION_CONTEXT_FILENAME, DECISION_ANNEX_FILENAME, DECISION_INDEX_FILENAME}
+    assert len(files[DECISION_CONTEXT_FILENAME]) <= MAX_DECISION_CONTEXT_UTF8_BYTES
+    assert len(files[DECISION_ANNEX_FILENAME]) + len(files[DECISION_INDEX_FILENAME]) <= MAX_DECISION_RETRIEVAL_UTF8_BYTES
+    assert sum(map(len, files.values())) <= MAX_DECISION_PACKAGE_UTF8_BYTES
+
+
+@pytest.mark.parametrize("count", [100, 1_000, 3_000])
+def test_selected_context_byte_budgets_at_scale(count: int) -> None:
+    assert len(_FACT_TEXT.encode("utf-8")) == 1_000
+    project = _scaled_project(count)
+    _, _, pin = _pin(project)
+    package = pin.model_package()
+    _, _, repeated = _pin(project)
+    assert repeated.model_package().files() == package.files()
+    assert repeated.matches(pin.policy, pin.sha256)
+    assert json.loads(pin.canonical_bytes) == {name: content.decode() for name, content in package.files()}
+    _assert_read_budget(dict(package.files()))
+    print(f"{count:,} x 1,000-byte Facts: context={len(package.context):,}, "
+          f"annex={len(package.annex):,}, index={len(package.index):,}, "
+          f"total={len(package.context) + len(package.annex) + len(package.index):,} bytes")
+
+    selected = json.loads(package.context)
+    annex = json.loads(package.annex)
+    index = json.loads(package.index)
+    selected_ids = {row["id"] for row in selected["facts"]}
+    annex_ids = {row["id"] for row in annex["facts"]}
+    assert selected_ids.isdisjoint(annex_ids)
+    assert len(selected_ids) == len(selected["facts"])
+    assert len(annex_ids) == len(annex["facts"])
+    assert {"origin", "fact-0000", "fact-0001", f"fact-{count - 1:04d}"} <= selected_ids
+    assert annex_ids and all(row["description"] == _FACT_TEXT for row in annex["facts"])
+    assert [row["fact_id"] for row in index["annex_facts"]] == [row["id"] for row in annex["facts"]]
+    assert index["excluded"]["facts_by_kind"] == {"observation": count + 1 - len(selected_ids | annex_ids)}
+    assert "fact-0017" not in package.index.decode("utf-8")
+
+
+def _add_evidence_correction(project: ProjectDetail) -> None:
+    corrected, replacement, failure = project.facts[3:6]
+    corrected.kind = "negative_result"
+    replacement.description = "The reviewed fixture is available after the correction."
+    failure.kind = "execution_error"
+    failure.description = "Fixture validation remains blocked under the old condition."
+    bound_ref = {"scope_id": "ecs_" + "a" * 32, "generation": 1}
+    current_ref = {**bound_ref, "generation": 2}
+    operator = {"actor_id": "user:test", "actor_kind": "operator", "created_at": _CREATED_AT}
+    bound_audit = {**operator, "event_type": "evidence.condition.bound", "event_seq": 1}
+    fact_assessments = []
+    for fact in sorted(project.facts, key=lambda item: item.id):
+        row = {"fact_id": fact.id, "status": "condition_unrecorded", "reason_codes": ["condition_never_bound"]}
+        if fact.id == corrected.id:
+            row.update(status="superseded", reason_codes=["superseded", "condition_never_bound"],
+                       review={"reason_code": "superseded", "root_fact_id": fact.id, "path_fact_ids": [fact.id]})
+        elif fact.id == failure.id:
+            row.update(status="needs_review", reason_codes=["bound_generation_stale"], bound_ref=bound_ref,
+                       current_ref=current_ref, assertion_event=bound_audit,
+                       review={"reason_code": "stale_binding", "root_fact_id": fact.id, "path_fact_ids": [fact.id]})
+        fact_assessments.append(row)
+    project.evidence = EvidenceViewV2.model_validate({
+        "policy": "rabbit:evidence-current-use:v2",
+        "condition_heads": [{
+            "condition_ref": current_ref,
+            "scope_label": "Fixture validation scope",
+            "version_event": {**operator, "event_type": "evidence.condition.advanced", "event_seq": 2},
+        }],
+        "condition_history": [
+            {"command": "bind", "event_seq": 1, "fact_id": failure.id,
+             "condition_ref": bound_ref, "creates_scope": True, "expected_assertion_event_seq": None},
+            {"command": "advance", "event_seq": 2, "condition_ref": current_ref},
+        ],
+        "fact_assessments": fact_assessments,
+        "step_reviews": [],
+        "relations": [{
+            "command": "supersedes", "replaced_fact_id": corrected.id, "replacement_fact_id": replacement.id,
+            "evidence_ref": {"kind": "fact", "fact_id": replacement.id},
+            "reason": "Operator verified the corrected fixture.",
+            "audit": {**operator, "event_type": "evidence.relation.supersedes",
+                      "authority": "operator_correction", "event_seq": 3},
+        }],
+    }, strict=True)
+
+
+def test_large_staged_package_preserves_open_steps_constraints_and_frozen_candidate_authority(
+    monkeypatch, tmp_path,
+) -> None:
+    project = _scaled_project(3_000)
+    _add_evidence_correction(project)
+    project.hints[0].content = "Only use the approved fixture. Do not use production data."
+    completed_goal_id = "g-completed"
+    project.goals.append(project.goals[0].model_copy(update={"id": completed_goal_id, "status": "completed"}))
+    inactive_open = make_step("s-inactive-open").model_copy(update={
+        "goal_id": completed_goal_id, "worker": None, "description": _FACT_TEXT,
+    })
+    project.steps = [
+        make_step("s-closed").model_copy(update={"to": "fact-0001", "concluded_at": _CREATED_AT}),
+        make_step("s-abandoned").model_copy(update={"abandoned": True}),
+        make_step("s-reconciliation"),
+        inactive_open,
+    ]
+    project.reconciliation_required_step_ids = ["s-reconciliation"]
+    for step in project.steps:
+        step.from_ = ["fact-0001"]
+    project.facts[18].artifact_ids = ["artifact-omitted"]
+    project.facts[18].description = "Unstaged historical evidence. " + _FACT_TEXT
+    snapshot, identity, pin = _pin(project)
+    config = make_config()
+    config.runtime.execution = "local"
+    config.container = None
+    config.local = LocalConfig(workspace_root=str(tmp_path / "workspace"))
+    backend = LocalBackend(config.local)
+    client = FakeClient(project)
+    driver = FakeDriver()
+    worker = config.workers[0]
+    store = DecisionRecoveryStore(tmp_path / "recovery")
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(asdict(identity), status="running", context_policy=pin.policy, context_sha256=pin.sha256,
+                  snapshot_json=snapshot.decode("utf-8"))
+    store.save(record)
+    package_directories = []
+
+    def run_with_package(*_args, **_kwargs):
+        [prompt] = driver.execute_prompts
+        assert prompt.count(project.hints[0].content) == 1
+        match = re.search(r"^(.+/decision-context\.json)$", prompt, re.MULTILINE)
+        assert match is not None
+        directory = Path(match.group(1)).parent
+        package_directories.append(directory)
+        files = {path.name: path.read_bytes() for path in directory.iterdir()}
+        assert files == dict(pin.model_package().files())
+        _assert_read_budget(files)
+        assert all(str(directory / name) in prompt for name in files)
+        assert project.hints[0].content.encode() not in b"".join(files.values())
+        for omitted in (b"fact-0017", b"fact-0018", b"artifact-omitted", b"Unstaged historical evidence"):
+            assert omitted not in b"".join(files.values())
+
+        context = json.loads(files[DECISION_CONTEXT_FILENAME])
+        assert context["progress"]["open"] == context["progress"]["pending"] == 1
+        assert context["progress"]["working"] == 0
+        assert context["progress"]["reconciliation_required"] == 1
+        assert [(row["goal_id"], row["status"], row["open"]) for row in context["progress"]["goals"]] == [
+            (completed_goal_id, "completed", 1), ("g001", "active", 0),
+        ]
+        assert [row["id"] for row in context["open_steps"]] == [inactive_open.id]
+        assert context["open_steps"][0]["description_truncated"] is True
+        assert context["unresolved_failures"] == [{
+            "fact_id": "fact-0004", "kind": "execution_error", "condition_reason": "bound_generation_stale",
+            "description": "Fixture validation remains blocked under the old condition.",
+        }]
+        assert context["evidence"]["relations"][0]["reason"] == "Operator verified the corrected fixture."
+        assert context["evidence"]["unresolved_conditions"] == [
+            {"fact_id": "fact-0004", "reason_code": "bound_generation_stale"},
+        ]
+        assert {"fact-0002", "fact-0003", "fact-0004"} <= {row["id"] for row in context["facts"]}
+        # No ordinary mutations: an open Step must still authorize the no-op.
+        return ProcessResult(0, json.dumps({"accepted": True, "data": {"conflict_candidates": [
+            {"fact_ids": ["fact-0017", "origin"], "evidence_ref": {"kind": "fact", "fact_id": "fact-0018"},
+             "reason": "Check historical fixture notes."},
+            {"fact_ids": ["fact-0018", "origin"], "evidence_ref": {"kind": "artifact", "artifact_id": "artifact-omitted"},
+             "reason": "Check the archived fixture."},
+        ]}}), "")
+
+    monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease())
+    monkeypatch.setattr(decide, "run_worker_process", run_with_package)
+    assert decide.run_decide_task(
+        config, client, backend, project.project.id, worker, identity,
+        record["release_key"], record["commit_key"], TaskCancellation(), store,
+    ) == "success"
+    [directory] = package_directories
+    assert not directory.exists()
+    [(_, _, delta, _)] = client.applied_plans
+    assert delta.no_op.kind == "work_remains"
+    assert [item.fact_ids for item in delta.conflict_candidates] == [
+        ["fact-0017", "origin"], ["fact-0018", "origin"],
+    ]
+    assert delta.candidate_model.driver == "mock"
+    assert store.load(project.project.id)["snapshot_json"].encode("utf-8") == snapshot
+
+
+@pytest.mark.parametrize("component", ["origin", "top-level goals", "global progress overview", "open steps", "unresolved failures"])
+def test_required_context_component_over_budget_names_failure(component: str) -> None:
+    project = make_project()
+    huge = "가" * MAX_DECISION_CONTEXT_UTF8_BYTES
+    if component == "origin":
+        project.facts[0].description = huge
+    elif component == "top-level goals":
+        project.goals[0].description = huge
+    elif component == "global progress overview":
+        project.goals.extend(project.goals[0].model_copy(update={
+            "id": f"subgoal-{index}", "parent_goal_id": "g001", "description": _FACT_TEXT,
+        }) for index in range(100))
+    elif component == "open steps":
+        project.steps = [
+            make_step(f"step-{index}").model_copy(update={"description": _FACT_TEXT}) for index in range(100)
+        ]
+    else:
+        project.facts.extend(Fact(id=f"failure-{index}", kind="execution_error", description=_FACT_TEXT)
+                             for index in range(200))
+    with pytest.raises(DecisionContextBudgetError, match=f"required Decide {component}.*UTF-8 bytes"):
+        _pin(project)
+
+
+def test_full_v1_pin_remains_byte_compatible_and_uses_selected_read_package() -> None:
+    project = make_project()
+    _, _, old = _pin(project, policy=DECISION_CONTEXT_POLICY)
+    _, _, new = _pin(project)
+    # Digest from e26d17c using the same frozen snapshot and Decision identity.
+    assert old.sha256 == "5573c156c529f1965e84ba95d0b74ffa26c9f35424aa14d199e52873e9198060"
+    assert not old.matches(new.policy, new.sha256)
+    assert not new.matches(old.policy, old.sha256)
+    assert old.model_package().files() == new.model_package().files()
+
+
+def test_mock_inline_decide_keeps_frozen_fact_count_without_shipping_all_ids() -> None:
+    project = _scaled_project(3_000)
+    _, _, pin = _pin(project)
+    prompt = decide._mock_decide_prompt(load_prompt("mock", "decide.md"), pin.model_package(), pin.frozen, 3)
+    assert len(prompt.encode("utf-8")) <= MAX_DECISION_CONTEXT_UTF8_BYTES
+    value = json.loads(prompt)
+    assert value["fact_count"] == 3_001
+    assert "fact-0017" not in value["fact_ids"]
+    assert value["fact_ids"][-1] == "fact-2999"

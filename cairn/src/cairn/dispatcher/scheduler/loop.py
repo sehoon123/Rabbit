@@ -21,6 +21,10 @@ import requests
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
 from cairn.dispatcher.contracts import validate_execute_payload
 from cairn.dispatcher.decision_context import derive_decision_context_pin
+from cairn.dispatcher.decision_context_selection import (
+    SELECTED_DECISION_CONTEXT_POLICY,
+    DecisionContextBudgetError,
+)
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
     ApiResult,
@@ -2183,12 +2187,14 @@ class DispatcherLoop:
                     identity,
                     project_id=project.project.id,
                     project_created_at=record["project_instance"][0],
+                    policy=record["context_policy"],
                 )
             except Exception as exc:
+                detail = str(exc) if isinstance(exc, DecisionContextBudgetError) else type(exc).__name__
                 _quarantine_decision_context(
                     store,
                     record,
-                    reason=f"context_rebuild_failed:{type(exc).__name__}",
+                    reason=f"context_rebuild_failed:{detail}",
                 )
                 return False
             if not context_pin.matches(
@@ -2338,13 +2344,17 @@ class DispatcherLoop:
                     identity,
                     project_id=project.project.id,
                     project_created_at=record["project_instance"][0],
+                    policy=SELECTED_DECISION_CONTEXT_POLICY,
                 )
             except Exception as exc:
+                detail = str(exc) if isinstance(exc, DecisionContextBudgetError) else type(exc).__name__
+                if isinstance(exc, DecisionContextBudgetError):
+                    LOG.warning("Decide context does not fit project=%s: %s", project.project.id, detail)
                 record.update(
                     version=2,
                     status="release_pending",
                     release_outcome="snapshot_rejected",
-                    reason=f"snapshot_rejected:{type(exc).__name__}",
+                    reason=f"snapshot_rejected:{detail}",
                     retry_after=0,
                 )
                 store.save(record)

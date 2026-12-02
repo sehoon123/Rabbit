@@ -8,8 +8,10 @@ from pydantic import ValidationError
 from cairn.dispatcher.output_parser import extract_json_object
 from cairn.server.models import (
     ArtifactEvidenceRef,
+    EvidenceViewV2,
     FactEvidenceRef,
     ModelConflictCandidate,
+    ProjectDetail,
 )
 
 if TYPE_CHECKING:
@@ -186,12 +188,23 @@ def _validate_conflict_candidates(
 
 
 def validate_frozen_candidate_authority(
-    context: DecisionContext,
+    snapshot: ProjectDetail | DecisionContext,
     candidates: tuple[ModelConflictCandidate, ...],
 ) -> None:
-    """Validate proposal references only against the frozen DecisionContext."""
-    fact_ids = {fact.id for fact in context.graph.facts}
-    artifact_ids = {artifact.artifact_id for artifact in context.index.artifacts}
+    """Validate proposal references against the full frozen graph, never the read surface."""
+    if not candidates:
+        return
+    if isinstance(snapshot, ProjectDetail):
+        fact_ids = {fact.id for fact in snapshot.facts}
+        artifact_ids = {artifact_id for fact in snapshot.facts for artifact_id in fact.artifact_ids}
+        if isinstance(snapshot.evidence, EvidenceViewV2):
+            artifact_ids.update(
+                row.evidence_ref.artifact_id for row in snapshot.evidence.relations
+                if isinstance(row.evidence_ref, ArtifactEvidenceRef)
+            )
+    else:
+        fact_ids = {fact.id for fact in snapshot.graph.facts}
+        artifact_ids = {artifact.artifact_id for artifact in snapshot.index.artifacts}
     for candidate in candidates:
         if any(fact_id not in fact_ids for fact_id in candidate.fact_ids):
             raise ValueError("invalid conflict candidate references")

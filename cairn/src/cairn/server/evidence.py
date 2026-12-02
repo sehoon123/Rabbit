@@ -21,7 +21,9 @@ from cairn.server.commands import (
 )
 from cairn.server.db import V5_MARKED_PARENT_EVENTS_PREDICATE, get_conn
 from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
-from cairn.server.heartbeat_authority import decode_execution_heartbeat_storage
+from cairn.server.heartbeat_authority import (
+    MAX_DECISION_HEARTBEAT_TIP_BYTES, decode_execution_heartbeat_storage,
+)
 from cairn.server.event_storage import (
     has_event_storage_alias,
     model_child_event_seqs_for_execution,
@@ -571,7 +573,8 @@ def _load_frozen_snapshot(
         "length(CAST(input_snapshot_json AS BLOB)) AS snapshot_byte_length, "
         "typeof(input_snapshot_sha256) AS digest_type, "
         "CASE WHEN length(CAST(input_snapshot_sha256 AS BLOB)) <= 64 "
-        "THEN CAST(input_snapshot_sha256 AS BLOB) ELSE 0 END AS digest_bytes "
+        "THEN CAST(input_snapshot_sha256 AS BLOB) ELSE 0 END AS digest_bytes, "
+        f"{_bounded_storage_column('decision_heartbeat_tip_json', MAX_DECISION_HEARTBEAT_TIP_BYTES)} "
         "FROM executions WHERE project_id = ? AND execution_id = ? AND kind = 'decide'",
         (project_id, execution_id),
     ).fetchone()
@@ -600,6 +603,7 @@ def _load_frozen_snapshot(
             raise ValueError("model evidence execution snapshot length is invalid")
         snapshot_bytes, _tip = decode_execution_heartbeat_storage(
             stored_bytes.decode("utf-8"), allow_legacy_snapshot=True,
+            decision_heartbeat_tip_json=_stored_text(metadata, "decision_heartbeat_tip_json", nullable=True),
         )
         if (
             snapshot_bytes is None

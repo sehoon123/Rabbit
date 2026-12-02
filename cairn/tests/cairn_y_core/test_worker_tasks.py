@@ -18,9 +18,15 @@ import pytest
 from cairn.dispatcher.config import LocalConfig
 from cairn.dispatcher.execute_context import COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
 from cairn.dispatcher.decision_context import (
-    build_decision_context,
-    canonical_decision_context_bytes,
-    format_decision_context_yaml,
+    DECISION_CONTEXT_POLICY,
+    DecisionContextPin,
+    derive_decision_context_pin,
+)
+from cairn.dispatcher.decision_context_selection import (
+    DECISION_ANNEX_FILENAME,
+    DECISION_CONTEXT_FILENAME,
+    DECISION_INDEX_FILENAME,
+    SELECTED_DECISION_CONTEXT_POLICY,
 )
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import ApiResult, DecisionIdentity, ProtocolError
@@ -158,7 +164,7 @@ def _add_relation_evidence(project):
     return project
 
 
-def _decision_context(tmp_path, project, config):
+def _decision_context(tmp_path, project, config, *, policy=SELECTED_DECISION_CONTEXT_POLICY):
     content = project.model_dump_json(by_alias=True).encode()
     identity = DecisionIdentity(
         execution_id="00000000-0000-4000-8000-000000000002",
@@ -175,13 +181,13 @@ def _decision_context(tmp_path, project, config):
         project.project, config.workers[0], "initial",
         worker_identity(config.workers[0]),
     )
-    context = build_decision_context(
+    pin = derive_decision_context_pin(
         content,
         identity,
         project_id=project.project.id,
         project_created_at=project.project.created_at,
+        policy=policy,
     )
-    context_bytes = canonical_decision_context_bytes(context)
     record.update(
         status="running",
         execution_id=identity.execution_id,
@@ -193,8 +199,8 @@ def _decision_context(tmp_path, project, config):
         event_seq=identity.event_seq,
         snapshot_sha256=identity.snapshot_sha256,
         snapshot_json=content.decode(),
-        context_policy=context.policy,
-        context_sha256=hashlib.sha256(context_bytes).hexdigest(),
+        context_policy=pin.policy,
+        context_sha256=pin.sha256,
     )
     store.save(record)
     return content, identity, store, record
@@ -578,37 +584,43 @@ def test_conclude_response_classification_preserves_uncertain_commands(
     assert client.released == []
 
 
-def test_decide_yaml_omits_only_frozen_condition_history(tmp_path) -> None:
+def test_decide_package_excludes_frozen_condition_history(tmp_path) -> None:
     config = make_config()
     project = _add_relation_evidence(make_project())
+    project.facts[1].artifact_ids = ["visible-artifact"]
     snapshot_bytes, identity, _, _ = _decision_context(tmp_path, project, config)
 
     assert b'"condition_history":[' in snapshot_bytes
     assert b'"condition_history":[]' not in snapshot_bytes
     assert b'"command":"bind"' in snapshot_bytes
-    context = build_decision_context(
+    pin = derive_decision_context_pin(
         snapshot_bytes,
         identity,
         project_id=project.project.id,
         project_created_at=project.project.created_at,
+        policy=SELECTED_DECISION_CONTEXT_POLICY,
     )
-    yaml_text = format_decision_context_yaml(context)
-    hints_text = operator_context(context)
-    assert "condition_history" not in yaml_text
+    hints_text = operator_context(pin.frozen.detail)
+    for _, content in pin.model_package().files():
+        assert b'"condition_history"' not in content
     assert "condition_history" not in hints_text
     assert "frozen witness" not in hints_text
-    assert "relations:" in yaml_text
-    assert "condition_never_bound" in yaml_text
+    assert b'"relations":' in pin.model_package().context
+    assert b"condition_never_bound" in pin.model_package().context
+    assert json.loads(pin.model_package().index)["artifacts"] == [{"artifact_id": "visible-artifact"}]
 
 
-def test_decide_writes_stored_snapshot_and_applies_one_atomic_plan(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("policy", [DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY])
+def test_decide_recovers_versioned_pin_stages_bounded_context_and_applies_one_plan(
+    monkeypatch, tmp_path, policy,
+) -> None:
     config = make_config()
     project = _add_evidence(make_project())
     client = FakeClient(project)
     containers = FakeContainerManager()
     driver = FakeDriver()
     lease = FakeLease()
-    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
+    _, identity, store, record = _decision_context(tmp_path, project, config, policy=policy)
     client.project.hints[0].content = "live hint mutation {max_steps} 유니코드"
     client.project.facts[1].description = "live fact mutation"
 
@@ -637,24 +649,28 @@ def test_decide_writes_stored_snapshot_and_applies_one_atomic_plan(monkeypatch, 
     assert delta.steps[0].description == "next step"
     assert client.released_decisions == []
     assert lease.started and lease.stopped
-    assert len(containers.writes) == 1
-    container_name, path, content = containers.writes[0]
-    assert container_name == "container-proj_001"
-    assert path.startswith("/tmp/cairn-prompts/decide-")
-    assert path.endswith("/decision-context.yaml")
-    assert "title: test" in content
-    assert "evidence:" in content
-    assert "rabbit:evidence-current-use:v1" in content
+    assert store.load(project.project.id)["context_policy"] == policy
+    assert len(containers.writes) == 3
+    assert {name for name, _, _ in containers.writes} == {"container-proj_001"}
+    paths = {Path(path).name: path for _, path, _ in containers.writes}
+    assert set(paths) == {DECISION_CONTEXT_FILENAME, DECISION_ANNEX_FILENAME, DECISION_INDEX_FILENAME}
+    assert len({Path(path).parent for path in paths.values()}) == 1
+    assert all(path.startswith("/tmp/cairn-prompts/decide-") for path in paths.values())
+    _, _, content = containers.writes[0]
+    selected = json.loads(content)
+    assert selected["policy"] == SELECTED_DECISION_CONTEXT_POLICY
+    assert selected["project"]["title"] == "test"
+    assert selected["evidence"]["policy"] == "rabbit:evidence-current-use:v1"
     assert "use the clue" not in content
-    assert "h001" in content
     [prompt] = driver.execute_prompts
     assert prompt.startswith("# Project hints\n")
     assert prompt.count("use the clue") == 1
     assert "live hint mutation" not in prompt
     assert "live fact mutation" not in content
-    assert "decision-context.yaml" in prompt
+    assert all(path in prompt for path in paths.values())
     assert "snapshot.json" not in prompt
-    assert "decision-context.json" not in prompt
+    assert "read the entire file" not in prompt
+    assert "omission is not absence" in prompt.lower()
     assert "Only when a diagnostic or exploratory question genuinely compares explanations" in prompt
     assert "do not invent hypotheses" in prompt
     assert "neither an execution limitation nor a missing observation refutes the expectation" in prompt
@@ -1503,23 +1519,22 @@ def test_decide_package_is_exact_fsynced_alive_during_run_and_cleaned(
     monkeypatch, tmp_path,
 ) -> None:
     config = make_config()
+    config.runtime.execution = "local"
+    config.container = None
+    config.local = LocalConfig(workspace_root=str(tmp_path / "workspace"))
+    backend = LocalBackend(config.local)
     project = make_project()
     client = FakeClient(project)
-    containers = FakeContainerManager()
     driver = FakeDriver()
-    snapshot_bytes, identity, store, record = _decision_context(
-        tmp_path, project, config,
+    snapshot_bytes, identity, store, record = _decision_context(tmp_path, project, config)
+    pin = derive_decision_context_pin(
+        snapshot_bytes, identity, project_id=project.project.id,
+        project_created_at=project.project.created_at, policy=SELECTED_DECISION_CONTEXT_POLICY,
     )
-    context = build_decision_context(
-        snapshot_bytes,
-        identity,
-        project_id=project.project.id,
-        project_created_at=project.project.created_at,
-    )
-    expected_context_bytes = canonical_decision_context_bytes(context)
+    expected_files = dict(pin.model_package().files())
     package_path = tmp_path / "package-parent" / "rabbit-decision-package-fixed"
     fsynced_kinds: list[str] = []
-    original_fsync = decide.os.fsync
+    original_fsync = common.os.fsync
 
     def make_package(*, prefix: str) -> str:
         assert prefix == "rabbit-decision-package-"
@@ -1527,27 +1542,24 @@ def test_decide_package_is_exact_fsynced_alive_during_run_and_cleaned(
         return str(package_path)
 
     def observe_fsync(descriptor: int) -> None:
-        mode = decide.os.fstat(descriptor).st_mode
+        mode = common.os.fstat(descriptor).st_mode
         fsynced_kinds.append(
             "directory" if stat.S_ISDIR(mode) else "file" if stat.S_ISREG(mode) else "other"
         )
         original_fsync(descriptor)
 
-    def run_while_package_exists(*args, **_kwargs) -> ProcessResult:
+    def run_while_package_exists(*_args, **_kwargs) -> ProcessResult:
         assert package_path.stat().st_mode & 0o777 == 0o700
-        snapshot_path = package_path / "snapshot.json"
-        context_path = package_path / "decision-context.json"
-        assert snapshot_path.read_bytes() == snapshot_bytes
-        assert context_path.read_bytes() == expected_context_bytes
-        assert snapshot_path.stat().st_mode & 0o777 == 0o600
-        assert context_path.stat().st_mode & 0o777 == 0o600
-        # The package is durable before the launch attempt; the final file and
-        # directory sync durably record that cleanup observation has begun.
-        assert fsynced_kinds[-5:] == [
-            "file", "file", "directory", "file", "directory",
+        assert {path.name for path in package_path.iterdir()} == set(expected_files)
+        for name, content in expected_files.items():
+            path = package_path / name
+            assert path.read_bytes() == content
+            assert path.stat().st_mode & 0o777 == 0o600
+            assert str(path) in driver.execute_prompts[0]
+        # Stage all three files before the cleanup-observation checkpoint.
+        assert fsynced_kinds[-6:] == [
+            "file", "file", "file", "directory", "file", "directory",
         ]
-        assert str(package_path) not in args[3]
-        assert str(package_path) not in driver.execute_prompts[0]
         return ProcessResult(
             0,
             '{"accepted":true,"data":{"steps":[{"from":["f001"],"description":"next"}]}}',
@@ -1558,12 +1570,12 @@ def test_decide_package_is_exact_fsynced_alive_during_run_and_cleaned(
     monkeypatch.setattr(
         decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease(),
     )
-    monkeypatch.setattr(decide.tempfile, "mkdtemp", make_package)
-    monkeypatch.setattr(decide.os, "fsync", observe_fsync)
+    monkeypatch.setattr(common.tempfile, "mkdtemp", make_package)
+    monkeypatch.setattr(common.os, "fsync", observe_fsync)
     monkeypatch.setattr(decide, "run_worker_process", run_while_package_exists)
 
     assert decide.run_decide_task(
-        config, client, containers, project.project.id, config.workers[0], identity,
+        config, client, backend, project.project.id, config.workers[0], identity,
         record["release_key"], record["commit_key"], TaskCancellation(), store,
     ) == "success"
     assert not package_path.exists()
@@ -1594,7 +1606,7 @@ def test_decide_package_rejects_effective_local_workspace_root(
     monkeypatch.setattr(
         decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease(),
     )
-    monkeypatch.setattr(decide.tempfile, "mkdtemp", make_overlapping_package)
+    monkeypatch.setattr(common.tempfile, "mkdtemp", make_overlapping_package)
     monkeypatch.setattr(
         decide,
         "run_worker_process",
@@ -1629,20 +1641,18 @@ def test_local_decide_context_is_private_and_attempt_scoped(
     snapshot_bytes, identity, store, record = _decision_context(
         tmp_path, project, config,
     )
-    context = build_decision_context(
-        snapshot_bytes,
-        identity,
-        project_id=project.project.id,
-        project_created_at=project.project.created_at,
+    pin = derive_decision_context_pin(
+        snapshot_bytes, identity, project_id=project.project.id,
+        project_created_at=project.project.created_at, policy=SELECTED_DECISION_CONTEXT_POLICY,
     )
-    expected_yaml = format_decision_context_yaml(context).strip()
+    expected_files = dict(pin.model_package().files())
     observed_paths = []
 
     class PathDriver(FakeDriver):
         def build_decide(self, worker, prompt, session):
             self.execute_prompts.append(prompt)
             match = re.search(
-                r"(/[^\n]+/decision-context\.yaml)", prompt,
+                r"(/[^\n]+/decision-context\.json)", prompt,
             )
             assert match is not None
             path = match.group(1)
@@ -1655,9 +1665,12 @@ def test_local_decide_context_is_private_and_attempt_scoped(
         observed_paths.append(path)
         target = Path(path)
         assert target.parent.stat().st_mode & 0o777 == 0o700
-        assert target.stat().st_mode & 0o777 == 0o600
-        assert target.read_text(encoding="utf-8") == expected_yaml
-        assert path in driver.execute_prompts[0]
+        assert {item.name for item in target.parent.iterdir()} == set(expected_files)
+        for name, content in expected_files.items():
+            item = target.parent / name
+            assert item.stat().st_mode & 0o777 == 0o600
+            assert item.read_bytes() == content
+            assert str(item) in driver.execute_prompts[0]
         if mode == "error":
             raise RuntimeError("provider exploded")
         if mode == "cancel":
@@ -1708,6 +1721,7 @@ def test_decide_mock_prompt_remains_one_raw_json_document(monkeypatch, tmp_path)
     payload = json.loads(driver.execute_prompts[0])
     assert payload["phase"] == "decide"
     assert payload["fact_ids"] == ["origin", "f001"]
+    assert payload["fact_count"] == 2
     assert [step["id"] for step in payload["open_steps"]] == ["s001"]
     assert "Project hints" not in driver.execute_prompts[0]
 
@@ -1716,15 +1730,18 @@ def test_decide_private_package_failure_releases_without_worker(
     monkeypatch, tmp_path,
 ) -> None:
     config = make_config()
+    config.runtime.execution = "local"
+    config.container = None
+    config.local = LocalConfig(workspace_root=str(tmp_path / "workspace"))
+    backend = LocalBackend(config.local)
     project = make_project()
     client = FakeClient(project)
-    containers = FakeContainerManager()
     driver = FakeDriver()
     _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
     monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: driver)
     monkeypatch.setattr(decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease())
     monkeypatch.setattr(
-        decide,
+        common,
         "_write_private_file",
         lambda *_a, **_k: (_ for _ in ()).throw(OSError("fsync failed")),
     )
@@ -1737,15 +1754,14 @@ def test_decide_private_package_failure_releases_without_worker(
     )
 
     assert decide.run_decide_task(
-        config, client, containers, project.project.id, config.workers[0], identity,
+        config, client, backend, project.project.id, config.workers[0], identity,
         record["release_key"], record["commit_key"], TaskCancellation(), store,
     ) == "failed"
-    assert containers.writes == []
     assert driver.execute_prompts == []
     assert client.released_decisions
 
 
-def test_decide_cancellation_after_yaml_staging_starts_no_worker(
+def test_decide_cancellation_during_package_staging_starts_no_worker(
     monkeypatch, tmp_path,
 ) -> None:
     config = make_config()
@@ -1775,7 +1791,7 @@ def test_decide_cancellation_after_yaml_staging_starts_no_worker(
         config, client, containers, project.project.id, config.workers[0], identity,
         record["release_key"], record["commit_key"], cancellation, store,
     ) == "cancelled"
-    assert len(containers.writes) == 1
+    assert len(containers.writes) == 3
     assert driver.execute_prompts == []
     assert client.released_decisions
 
@@ -2735,9 +2751,9 @@ def test_decide_lookup_latched_lease_failure_never_starts_process(
     assert saved["reason"] == "release_confirmed"
 
 
-@pytest.mark.parametrize("expiry_stage", ["package", "yaml"])
-def test_decide_setup_expiry_persists_recovery_and_launches_nothing(
-    monkeypatch, tmp_path, expiry_stage,
+@pytest.mark.parametrize("backend_kind", ["local", "container"])
+def test_decide_staging_expiry_persists_recovery_and_launches_nothing(
+    monkeypatch, tmp_path, backend_kind,
 ) -> None:
     config = make_config()
     project = make_project()
@@ -2748,10 +2764,15 @@ def test_decide_setup_expiry_persists_recovery_and_launches_nothing(
         def write_text_file(self, container_name: str, path: str, content: str) -> None:
             nonlocal expired
             super().write_text_file(container_name, path, content)
-            if expiry_stage == "yaml":
-                expired = True
+            expired = True
 
-    containers = ExpiringContainers()
+    if backend_kind == "local":
+        config.runtime.execution = "local"
+        config.container = None
+        config.local = LocalConfig(workspace_root=str(tmp_path / "workspace"))
+        backend = LocalBackend(config.local)
+    else:
+        backend = ExpiringContainers()
     driver = FakeDriver()
     lease = FakeLease()
     _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
@@ -2773,17 +2794,14 @@ def test_decide_setup_expiry_persists_recovery_and_launches_nothing(
         "_utc_now",
         lambda: datetime(2031 if expired else 2029, 1, 1, tzinfo=timezone.utc),
     )
-    original_write_private_file = decide._write_private_file
-    package_writes = 0
+    original_write_private_file = common._write_private_file
 
     def expire_during_package(path, content):
-        nonlocal expired, package_writes
+        nonlocal expired
         original_write_private_file(path, content)
-        package_writes += 1
-        if expiry_stage == "package" and package_writes == 2:
-            expired = True
+        expired = True
 
-    monkeypatch.setattr(decide, "_write_private_file", expire_during_package)
+    monkeypatch.setattr(common, "_write_private_file", expire_during_package)
     monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: driver)
     monkeypatch.setattr(
         decide.HeartbeatLease, "for_decision", lambda *_a, **_k: lease,
@@ -2797,7 +2815,7 @@ def test_decide_setup_expiry_persists_recovery_and_launches_nothing(
     )
 
     assert decide.run_decide_task(
-        config, client, containers, project.project.id, config.workers[0], identity,
+        config, client, backend, project.project.id, config.workers[0], identity,
         record["release_key"], record["commit_key"], TaskCancellation(), store,
     ) == "heartbeat_pending"
     saved = store.load(project.project.id)
@@ -2805,10 +2823,8 @@ def test_decide_setup_expiry_persists_recovery_and_launches_nothing(
     assert saved["reason"] == "admission_lease_expired_during_setup"
     assert saved["authority_attempts"] == 1
     assert driver.execute_prompts == []
-    if expiry_stage == "package":
-        assert containers.writes == []
-    else:
-        assert len(containers.writes) == 1
+    if isinstance(backend, ExpiringContainers):
+        assert len(backend.writes) == 3
     assert client.applied_plans == []
     assert client.released_decisions == []
     assert lease.started and lease.stopped
@@ -2820,9 +2836,8 @@ def test_decide_setup_expiry_persists_recovery_and_launches_nothing(
         ("ensure_running", "health"),
         ("health", "template"),
         ("template", "package"),
-        ("package", "yaml_format"),
-        ("yaml_format", "yaml_stage"),
-        ("yaml_stage", "session"),
+        ("package", "stage_files"),
+        ("stage_files", "session"),
         ("session", "command"),
         ("command", "launch"),
     ],
@@ -2851,7 +2866,7 @@ def test_decide_checks_expiry_after_each_blocking_setup_boundary(
 
         def write_text_file(self, container_name: str, path: str, content: str) -> None:
             super().write_text_file(container_name, path, content)
-            mark("yaml_stage")
+            mark("stage_files")
 
     class Driver(FakeDriver):
         def check_health(self, worker, *, timeout):
@@ -2895,25 +2910,14 @@ def test_decide_checks_expiry_after_each_blocking_setup_boundary(
         return value
 
     monkeypatch.setattr(decide, "load_prompt", load_template)
-    original_write_private_file = decide._write_private_file
-    package_writes = 0
+    original_model_package = DecisionContextPin.model_package
 
-    def write_package(path, content):
-        nonlocal package_writes
-        original_write_private_file(path, content)
-        package_writes += 1
-        if package_writes == 2:
-            mark("package")
-
-    monkeypatch.setattr(decide, "_write_private_file", write_package)
-    original_format = decide.format_decision_context_yaml
-
-    def format_context(context):
-        value = original_format(context)
-        mark("yaml_format")
+    def model_package(pin):
+        value = original_model_package(pin)
+        mark("package")
         return value
 
-    monkeypatch.setattr(decide, "format_decision_context_yaml", format_context)
+    monkeypatch.setattr(DecisionContextPin, "model_package", model_package)
     monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: driver)
     monkeypatch.setattr(
         decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease(),

@@ -14,7 +14,8 @@ import pytest
 import requests
 
 from cairn.dispatcher.config import WorkerConfig
-from cairn.dispatcher.decision_context import derive_decision_context_pin
+from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICY, derive_decision_context_pin
+from cairn.dispatcher.decision_context_selection import SELECTED_DECISION_CONTEXT_POLICY
 from cairn.dispatcher.protocol.client import (
     ApiResult,
     DecisionClaim,
@@ -3377,6 +3378,7 @@ def test_snapshot_checkpoint_survives_pin_save_cut_without_second_get(
         identity,
         project_id=project.project.id,
         project_created_at=project.project.created_at,
+        policy=SELECTED_DECISION_CONTEXT_POLICY,
     )
     submissions = 0
 
@@ -3501,7 +3503,8 @@ def test_task_admission_rejects_lease_expired_during_pin_persistence(
     assert saved["authority_attempts"] == 1
 
 
-def test_scheduler_preserves_admission_failures_across_three_ticks(tmp_path) -> None:
+@pytest.mark.parametrize("policy", [DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY])
+def test_scheduler_recovers_versioned_pins_and_preserves_admission_failures(tmp_path, policy) -> None:
     project = make_project()
     snapshot_bytes = project.model_dump_json(by_alias=True).encode()
     identity = replace(
@@ -3515,6 +3518,7 @@ def test_scheduler_preserves_admission_failures_across_three_ticks(tmp_path) -> 
         identity,
         project_id=project.project.id,
         project_created_at=project.project.created_at,
+        policy=policy,
     )
     record = store.new_record(project.project, worker, "event", worker_identity(worker))
     record.update(
@@ -3628,7 +3632,7 @@ def test_legacy_snapshot_pending_upgrades_without_refetch(tmp_path) -> None:
     assert saved["version"] == 2
     assert saved["snapshot_json"].encode() == snapshot_bytes
     assert saved["status"] == "running"
-    assert saved["context_policy"] == "rabbit:decision-context:full-v1"
+    assert saved["context_policy"] == SELECTED_DECISION_CONTEXT_POLICY
     assert submitted
 
 

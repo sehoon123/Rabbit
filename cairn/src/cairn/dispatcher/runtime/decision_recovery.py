@@ -13,6 +13,7 @@ import uuid
 
 from pydantic import ValidationError
 
+from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICIES
 from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.dispatcher.runtime.cleanup_recovery import cleanup_event_matches
 from cairn.dispatcher.runtime.fs import (
@@ -55,7 +56,6 @@ _NON_RUNNABLE_TRACE_STATUSES = {
 }
 _MAX_REASON = 512
 _MAX_CHECKPOINT_BYTES = 32 * 1024 * 1024
-_CONTEXT_POLICY = "rabbit:decision-context:full-v1"
 _ALLOWED_FIELDS = {
     "version", "project_id", "project_instance", "status", "worker",
     "worker_identity", "trigger", "claim_key", "commit_key", "release_key",
@@ -400,7 +400,7 @@ class DecisionRecoveryStore:
             raise ValueError("Decision context fields must be an atomic pair")
         elif has_context_policy:
             context_sha256 = value["context_sha256"]
-            if value["context_policy"] != _CONTEXT_POLICY:
+            if value["context_policy"] not in DECISION_CONTEXT_POLICIES:
                 raise ValueError("invalid Decision context policy")
             if (
                 not isinstance(context_sha256, str)

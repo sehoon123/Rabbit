@@ -39,6 +39,13 @@ def _remigrate_current_fixture_from_v9(monkeypatch: pytest.MonkeyPatch) -> None:
     assert path is not None
     with db.get_conn() as conn:
         conn.execute(
+            "ALTER TABLE executions DROP COLUMN decision_heartbeat_tip_json"
+        )
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE version = ?",
+            (db.V11_SCHEMA_VERSION,),
+        )
+        conn.execute(
             "ALTER TABLE projects DROP COLUMN authority_commitment_cutover_project_epoch"
         )
         conn.execute(

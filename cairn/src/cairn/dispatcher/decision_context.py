@@ -10,6 +10,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 import rfc8785
 import yaml
 
+from cairn.dispatcher.decision_context_selection import (
+    SELECTED_DECISION_CONTEXT_POLICY,
+    DecisionContextPackage,
+    build_selected_decision_context,
+)
 from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.server.models import (
     ArtifactEvidenceRef,
@@ -32,6 +37,8 @@ from cairn.server.models import (
 
 
 DECISION_CONTEXT_POLICY = "rabbit:decision-context:full-v1"
+DECISION_CONTEXT_POLICIES = frozenset({DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY})
+DecisionContextPolicy = Literal["rabbit:decision-context:full-v1", "rabbit:decision-context:selected-v1"]
 _IJSON_MAX_INTEGER = 2**53 - 1
 _YAML_ESCAPED_BREAKS = frozenset(("\u0085", "\u2028", "\u2029"))
 FailureConditionReason = ConditionReasonCode | Literal["condition_unrecorded"]
@@ -146,14 +153,28 @@ class DecisionContext(_StrictContextModel):
 
 
 @dataclass(frozen=True, slots=True)
+class FrozenDecisionSnapshot:
+    reference: SnapshotRef
+    detail: ProjectDetail
+    open_steps: tuple[Step, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class DecisionContextPin:
-    context: DecisionContext
+    frozen: FrozenDecisionSnapshot
+    context: DecisionContext | DecisionContextPackage
     canonical_bytes: bytes
-    policy: Literal["rabbit:decision-context:full-v1"]
+    policy: DecisionContextPolicy
     sha256: str
 
     def matches(self, policy: object, sha256: object) -> bool:
         return policy == self.policy and sha256 == self.sha256
+
+    def model_package(self) -> DecisionContextPackage:
+        if isinstance(self.context, DecisionContextPackage):
+            return self.context
+        # The full-v1 pin is accepted for recovery, never for worker staging.
+        return build_selected_decision_context(self.frozen)
 
 
 def _require_unique_ids(rows: list[Any], collection: str) -> None:
@@ -216,13 +237,13 @@ def _copy_evidence(
     )
 
 
-def build_decision_context(
+def _load_frozen_decision_snapshot(
     snapshot_bytes: bytes,
     identity: DecisionIdentity,
     *,
     project_id: str,
     project_created_at: str,
-) -> DecisionContext:
+) -> FrozenDecisionSnapshot:
     if not isinstance(snapshot_bytes, bytes):
         raise TypeError("snapshot_bytes must be bytes")
     snapshot_sha256 = hashlib.sha256(snapshot_bytes).hexdigest()
@@ -247,6 +268,49 @@ def build_decision_context(
     for rows, name in collections:
         _require_unique_ids(rows, name)
 
+    reconciliation_required = set(snapshot.reconciliation_required_step_ids)
+    open_steps = sorted(
+        (
+            step for step in snapshot.steps
+            if step.id not in reconciliation_required
+            and step.to is None
+            and step.concluded_at is None
+            and not step.abandoned
+        ),
+        key=lambda step: step.id,
+    )
+    return FrozenDecisionSnapshot(
+        reference=SnapshotRef(
+            project_id=project_id,
+            project_created_at=project_created_at,
+            execution_id=identity.execution_id,
+            project_epoch=identity.project_epoch,
+            generation=identity.generation,
+            knowledge_revision=identity.knowledge_revision,
+            planning_revision=identity.planning_revision,
+            event_seq=identity.event_seq,
+            snapshot_sha256=snapshot_sha256,
+        ),
+        detail=snapshot,
+        open_steps=tuple(open_steps),
+    )
+
+
+def build_decision_context(
+    snapshot_bytes: bytes,
+    identity: DecisionIdentity,
+    *,
+    project_id: str,
+    project_created_at: str,
+) -> DecisionContext:
+    """Reconstruct the original full-v1 context for legacy consumers."""
+    return _build_full_decision_context(_load_frozen_decision_snapshot(
+        snapshot_bytes, identity, project_id=project_id, project_created_at=project_created_at,
+    ))
+
+
+def _build_full_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionContext:
+    snapshot = frozen.detail
     goals = sorted(
         (row.model_copy(deep=True) for row in snapshot.goals),
         key=lambda row: row.id,
@@ -278,16 +342,9 @@ def build_decision_context(
         if goal.status == "active"
     ]
 
-    reconciliation_required_step_ids = set(snapshot.reconciliation_required_step_ids)
     open_step_ids: dict[str | None, list[str]] = defaultdict(list)
-    for step in steps:
-        if (
-            step.id not in reconciliation_required_step_ids
-            and step.to is None
-            and step.concluded_at is None
-            and not step.abandoned
-        ):
-            open_step_ids[step.goal_id].append(step.id)
+    for step in frozen.open_steps:
+        open_step_ids[step.goal_id].append(step.id)
     open_steps_by_goal = [
         OpenStepGroup(goal_id=goal_id, step_ids=sorted(open_step_ids[goal_id]))
         for goal_id in sorted(
@@ -353,17 +410,7 @@ def build_decision_context(
 
     return DecisionContext(
         policy=DECISION_CONTEXT_POLICY,
-        snapshot=SnapshotRef(
-            project_id=project_id,
-            project_created_at=project_created_at,
-            execution_id=identity.execution_id,
-            project_epoch=identity.project_epoch,
-            generation=identity.generation,
-            knowledge_revision=identity.knowledge_revision,
-            planning_revision=identity.planning_revision,
-            event_seq=identity.event_seq,
-            snapshot_sha256=snapshot_sha256,
-        ),
+        snapshot=frozen.reference,
         hints=hints,
         focus=Focus(
             active_goals=active_goals,
@@ -397,18 +444,32 @@ def derive_decision_context_pin(
     *,
     project_id: str,
     project_created_at: str,
+    policy: DecisionContextPolicy = DECISION_CONTEXT_POLICY,
 ) -> DecisionContextPin:
-    context = build_decision_context(
+    """Derive the requested policy's pin; new claims explicitly select selected-v1."""
+    if policy not in DECISION_CONTEXT_POLICIES:
+        raise ValueError("unsupported Decision context policy")
+    frozen = _load_frozen_decision_snapshot(
         snapshot_bytes,
         identity,
         project_id=project_id,
         project_created_at=project_created_at,
     )
-    canonical_bytes = canonical_decision_context_bytes(context)
+    context: DecisionContext | DecisionContextPackage
+    if policy == DECISION_CONTEXT_POLICY:
+        context = _build_full_decision_context(frozen)
+        canonical_bytes = canonical_decision_context_bytes(context)
+    else:
+        context = build_selected_decision_context(frozen)
+        # Bind all three exact model-facing files, not just the primary context.
+        canonical_bytes = rfc8785.dumps({
+            name: content.decode("utf-8") for name, content in context.files()
+        })
     return DecisionContextPin(
+        frozen=frozen,
         context=context,
         canonical_bytes=canonical_bytes,
-        policy=context.policy,
+        policy=policy,
         sha256=hashlib.sha256(canonical_bytes).hexdigest(),
     )
 

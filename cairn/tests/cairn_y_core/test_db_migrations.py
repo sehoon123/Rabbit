@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import uuid
 
 import pytest
 
 from cairn.server import automation, db
 from cairn.server.finding_projection import sync_project_findings
+from cairn.server.models import DecideClaimRequest, HeartbeatRequest
 
 
 def test_migrate_adds_bootstrap_enabled_to_legacy_projects_table(tmp_path, monkeypatch) -> None:
@@ -226,8 +228,8 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v10_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
-    assert db.V10_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 10
+def test_fresh_migration_records_ordered_v1_through_v11_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+    assert db.V11_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 11
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -273,7 +275,11 @@ def test_fresh_migration_records_ordered_v1_through_v10_and_reapply_is_noop(tmp_
     assert db.V10_MIGRATION_CHECKSUM == (
         "5a93779537dc87ea683d98e55f95096edfeb16db371ca8da2b776cf81275160d"
     )
-    path = tmp_path / "v10.db"
+    assert db.V11_SOURCE_ID == "rabbit:decision-heartbeat-tip:v11"
+    assert db.V11_MIGRATION_CHECKSUM == (
+        "d0394725bc20bdab6bf19dfbe75a61b8c8f987127b61bdeb1b4a99f529151d14"
+    )
+    path = tmp_path / "v11.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -286,7 +292,7 @@ def test_fresh_migration_records_ordered_v1_through_v10_and_reapply_is_noop(tmp_
         ).fetchall()
         columns = {
             table: {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-            for table in ("projects", "steps", "facts", "findings")
+            for table in ("projects", "steps", "facts", "findings", "executions")
         }
 
     assert {
@@ -302,6 +308,7 @@ def test_fresh_migration_records_ordered_v1_through_v10_and_reapply_is_noop(tmp_
         "authority_commitment_cutover_project_epoch",
     } <= columns["projects"]
     assert {"generation", "active_execution_id", "reconciliation_required"} <= columns["steps"]
+    assert "decision_heartbeat_tip_json" in columns["executions"]
     assert {"producer_step_id", "producer_execution_id", "kind", "created_at"} <= columns["facts"]
     assert {"verification_status", "verification_basis", "latest_verification_event_seq"} <= columns["findings"]
     assert [(row["version"], row["source_commit"], row["migration_checksum"]) for row in first] == [
@@ -315,6 +322,7 @@ def test_fresh_migration_records_ordered_v1_through_v10_and_reapply_is_noop(tmp_
         (db.V8_SCHEMA_VERSION, db.V8_SOURCE_ID, db.V8_MIGRATION_CHECKSUM),
         (db.V9_SCHEMA_VERSION, db.V9_SOURCE_ID, db.V9_MIGRATION_CHECKSUM),
         (db.V10_SCHEMA_VERSION, db.V10_SOURCE_ID, db.V10_MIGRATION_CHECKSUM),
+        (db.V11_SCHEMA_VERSION, db.V11_SOURCE_ID, db.V11_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -328,6 +336,94 @@ def test_fresh_migration_records_ordered_v1_through_v10_and_reapply_is_noop(tmp_
         ).fetchall()
     assert [dict(row) for row in second] == [dict(row) for row in first]
     assert [tuple(row) for row in schema_after] == [tuple(row) for row in schema_before]
+
+
+def test_v11_split_rolls_back_and_replays_exact_v10_decision_receipts(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "v10-heartbeat.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path) is True
+    execution_id = "00000000-0000-4000-8000-000000000001"
+    monkeypatch.setattr(automation.uuid, "uuid4", lambda: uuid.UUID(execution_id))
+    times = iter((
+        ("2026-01-01T00:00:01Z", "2026-01-01T00:00:16Z"),
+        ("2026-01-01T00:00:03Z", "2026-01-01T00:00:18Z"),
+        ("2026-01-01T00:00:05Z", "2026-01-01T00:00:20Z"),
+    ))
+    monkeypatch.setattr(automation, "_now_and_expiry", lambda _: next(times))
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) VALUES ('p', 'Café', '2026-01-01T00:00:00Z')"
+        )
+
+    def claim():
+        return automation.claim_decision(
+            project_id="p", actor_id="test", submission_key="claim",
+            body=DecideClaimRequest(worker="planner", trigger="manual"),
+        )
+
+    def heartbeat(key):
+        return automation.heartbeat_decision(
+            project_id="p", actor_id="test", execution_id=execution_id, project_epoch=0,
+            generation=1, submission_key=key, body=HeartbeatRequest(worker="planner"),
+        )
+
+    issued_claim = claim()
+    issued_beat = heartbeat("beat")
+    receipts_query = "SELECT * FROM receipts ORDER BY rowid"
+    storage_query = "SELECT input_snapshot_json, decision_heartbeat_tip_json FROM executions"
+    with db.get_conn() as conn:
+        snapshot, tip = conn.execute(storage_query).fetchone()
+        envelope = automation.canonical_json_bytes({
+            "version": 1, "snapshot": json.loads(snapshot), "heartbeat_chain": json.loads(tip),
+        })
+        receipts = [dict(row) for row in conn.execute(receipts_query)]
+        # Recorded from e26d17c's V10 writer with these inputs (including the
+        # original receipt body/meta JSON strings), not just a codec roundtrip.
+        assert hashlib.sha256(envelope).hexdigest() == (
+            "9749f2c2cce0959e14e7b1601e5a649ec9eceaf31375381b9560972d18215476"
+        )
+        assert hashlib.sha256(automation.canonical_json_bytes(receipts)).hexdigest() == (
+            "83b12e5d60e10e3cde06040107470eff968f577377809609800a0bdf4a46bbda"
+        )
+        conn.execute("UPDATE executions SET input_snapshot_json = ?, decision_heartbeat_tip_json = NULL", (envelope.decode(),))
+
+    def assert_replay(original, replay):
+        assert replay.replayed and replay.project == original.project and replay.metadata == original.metadata
+
+    assert_replay(issued_beat, heartbeat("beat"))  # Embedded-only reader.
+    with db.get_conn() as conn:
+        conn.execute("ALTER TABLE executions DROP COLUMN decision_heartbeat_tip_json")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 11")
+    monkeypatch.setattr(db, "_db_path", None)
+    with pytest.raises(db.SchemaMigrationError, match="migration 11 is pending"):
+        db.configure(path)
+
+    real_executor = db._execute_v11_migration
+
+    def fail_after_backfill(conn):
+        real_executor(conn)
+        assert tuple(conn.execute(storage_query).fetchone()) == (snapshot, tip)
+        raise RuntimeError("injected failure after splitting V10 envelope")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v11_migration", fail_after_backfill)
+        with pytest.raises(RuntimeError, match="after splitting V10 envelope"):
+            db.migrate(path)
+    assert db._db_path is None
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (10,)
+        assert "decision_heartbeat_tip_json" not in {r[1] for r in conn.execute("PRAGMA table_info(executions)")}
+        assert conn.execute("SELECT CAST(input_snapshot_json AS BLOB) FROM executions").fetchone() == (envelope,)
+
+    assert db.migrate(path) is True
+    assert db.migrate(path) is False
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(storage_query).fetchone()) == (snapshot, tip)
+        assert [dict(row) for row in conn.execute(receipts_query)] == receipts
+    assert_replay(issued_claim, claim())
+    assert_replay(issued_beat, heartbeat("beat"))
+    assert not heartbeat("after-migration").replayed
+    assert_replay(issued_beat, heartbeat("beat"))  # Historical replay after extending the migrated chain.
 
 
 def _leave_exact_v9_database(path, monkeypatch) -> None:
@@ -436,7 +532,7 @@ def _leave_exact_v1_database(path, monkeypatch) -> None:
     assert db._db_path is None
 
 
-def test_v1_prefix_upgrade_applies_v2_through_v10_and_preserves_data(tmp_path, monkeypatch) -> None:
+def test_v1_prefix_upgrade_applies_v2_through_v11_and_preserves_data(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v1-upgrade.db"
     _leave_exact_v1_database(path, monkeypatch)
     with sqlite3.connect(path) as conn:
@@ -474,7 +570,7 @@ def test_v1_prefix_upgrade_applies_v2_through_v10_and_preserves_data(tmp_path, m
 
     assert v1_after == v1_before
     assert versions == [
-        (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,),
+        (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,),
     ]
     assert project == ("proj_old", "preserved")
     assert facts == [("f001", "old fact"), ("origin", "old origin")]
@@ -545,7 +641,7 @@ def _leave_exact_v2_database(path, monkeypatch) -> None:
     assert db._db_path is None
 
 
-def test_v2_prefix_upgrade_applies_v3_through_v10_and_preserves_prefix(tmp_path, monkeypatch) -> None:
+def test_v2_prefix_upgrade_applies_v3_through_v11_and_preserves_prefix(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v2-prefix.db"
     _leave_exact_v2_database(path, monkeypatch)
     with sqlite3.connect(path) as conn:
@@ -584,7 +680,7 @@ def test_v2_prefix_upgrade_applies_v3_through_v10_and_preserves_prefix(tmp_path,
         ).fetchone()[0]
     assert prefix_after == prefix_before
     assert versions == [
-        (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,),
+        (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,),
     ]
     assert fact == ("unchanged",)
     assert project_after == project_before
@@ -1312,7 +1408,8 @@ def test_v8_failure_rolls_back_index_and_rerun_succeeds(tmp_path, monkeypatch) -
 
 
 def _rewind_to_v8_schema(conn: sqlite3.Connection) -> None:
-    conn.execute("DELETE FROM schema_migrations WHERE version IN (9, 10)")
+    conn.execute("ALTER TABLE executions DROP COLUMN decision_heartbeat_tip_json")
+    conn.execute("DELETE FROM schema_migrations WHERE version IN (9, 10, 11)")
     conn.execute(
         "ALTER TABLE projects DROP COLUMN authority_commitment_cutover_project_epoch"
     )
@@ -2108,6 +2205,8 @@ def test_migration_history_corruption_fails_closed(tmp_path, monkeypatch) -> Non
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 9", "wrong-v9", "source identifier"),
         ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 10", "9" * 64, "checksum"),
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 10", "wrong-v10", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 11", "a" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 11", "wrong-v11", "source identifier"),
     ]
     for statement, value, message in corruptions:
         copy = tmp_path / f"corrupt-{value[:8]}-{message.replace(' ', '-')}.db"
@@ -2134,7 +2233,7 @@ def test_migration_history_gap_unknown_and_duplicate_fail_closed(tmp_path, monke
     with sqlite3.connect(gap) as conn:
         conn.execute("DELETE FROM schema_migrations WHERE version = 1")
     with sqlite3.connect(unknown) as conn:
-        conn.execute("UPDATE schema_migrations SET version = 11 WHERE version = 10")
+        conn.execute("UPDATE schema_migrations SET version = 12 WHERE version = 11")
     with sqlite3.connect(duplicate) as conn:
         rows = conn.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
         conn.execute("DROP TABLE schema_migrations")

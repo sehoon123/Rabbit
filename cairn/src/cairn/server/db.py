@@ -752,7 +752,6 @@ V9_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 V10_SCHEMA_VERSION = 10
-LATEST_SCHEMA_VERSION = V10_SCHEMA_VERSION
 V10_SOURCE_ID = "rabbit:authority-commitment-event-cutover:v10"
 V10_MIGRATION_STATEMENTS = (
     "preflight:project-event-sequence-integrity:v1",
@@ -778,6 +777,30 @@ V10_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 
+V11_SCHEMA_VERSION = 11
+LATEST_SCHEMA_VERSION = V11_SCHEMA_VERSION
+V11_SOURCE_ID = "rabbit:decision-heartbeat-tip:v11"
+V11_MIGRATION_STATEMENTS = (
+    "ALTER TABLE executions ADD COLUMN decision_heartbeat_tip_json TEXT "
+    "CHECK(decision_heartbeat_tip_json IS NULL OR (kind = 'decide' "
+    "AND typeof(decision_heartbeat_tip_json) = 'text' "
+    "AND length(CAST(decision_heartbeat_tip_json AS BLOB)) BETWEEN 1 AND 256))",
+    # RFC 8785 sorts heartbeat_chain first in every valid V1 envelope. Leave
+    # plain snapshots (and the Execute-specific null-snapshot envelopes) alone.
+    """SELECT rowid AS execution_rowid, input_snapshot_sha256,
+              CASE WHEN typeof(input_snapshot_json) = 'text'
+                     AND length(CAST(input_snapshot_json AS BLOB)) <= 9437184
+                   THEN CAST(input_snapshot_json AS BLOB) END AS envelope
+       FROM executions WHERE kind = 'decide'
+         AND input_snapshot_json GLOB '{"heartbeat_chain":*' ORDER BY rowid""",
+    "UPDATE executions SET input_snapshot_json = ?, decision_heartbeat_tip_json = ? "
+    "WHERE rowid = ?",
+)
+V11_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V11_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -797,6 +820,7 @@ MIGRATIONS = (
     Migration(V8_SCHEMA_VERSION, V8_SOURCE_ID, V8_MIGRATION_CHECKSUM, "_execute_v8_migration"),
     Migration(V9_SCHEMA_VERSION, V9_SOURCE_ID, V9_MIGRATION_CHECKSUM, "_execute_v9_migration"),
     Migration(V10_SCHEMA_VERSION, V10_SOURCE_ID, V10_MIGRATION_CHECKSUM, "_execute_v10_migration"),
+    Migration(V11_SCHEMA_VERSION, V11_SOURCE_ID, V11_MIGRATION_CHECKSUM, "_execute_v11_migration"),
 )
 
 
@@ -953,6 +977,35 @@ def _execute_v10_migration(conn: sqlite3.Connection) -> None:
         )
     for statement in V10_MIGRATION_STATEMENTS[1:]:
         conn.execute(statement)
+
+
+def _execute_v11_migration(conn: sqlite3.Connection) -> None:
+    from cairn.server.heartbeat_authority import (
+        decode_execution_heartbeat_storage, encode_decision_heartbeat_tip,
+    )
+
+    add_column, legacy_envelopes, store_split = V11_MIGRATION_STATEMENTS
+    conn.execute(add_column)
+    for row in conn.execute(legacy_envelopes):
+        try:
+            if type(row["envelope"]) is not bytes:
+                raise ValueError("invalid envelope storage")
+            snapshot, tip = decode_execution_heartbeat_storage(
+                row["envelope"].decode("utf-8"), allow_legacy_snapshot=True,
+            )
+            if (
+                snapshot is None or tip is None or len(snapshot) > 8 * 1024 * 1024
+                or hashlib.sha256(snapshot).hexdigest() != row["input_snapshot_sha256"]
+            ):
+                raise ValueError("invalid embedded snapshot commitment")
+            tip_json = encode_decision_heartbeat_tip(tip)
+        except (RecursionError, TypeError, UnicodeError, ValueError) as exc:
+            raise SchemaMigrationError(
+                f"invalid Decision heartbeat envelope in execution row {row['execution_rowid']}"
+            ) from exc
+        updated = conn.execute(store_split, (snapshot.decode("utf-8"), tip_json, row["execution_rowid"]))
+        if updated.rowcount != 1:
+            raise SchemaMigrationError("Decision heartbeat envelope was not migrated")
 
 
 def _apply_migration(path: Path, migration: Migration) -> None:

@@ -1,36 +1,23 @@
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
+import json
 import logging
-import os
-from pathlib import Path
-import shutil
 import sys
-import tempfile
 import time
 import uuid
-from collections.abc import Iterator
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
-from cairn.dispatcher.decision_context import (
-    DecisionContext,
-    derive_decision_context_pin,
-    format_decision_context_yaml,
-)
+from cairn.dispatcher.decision_context import FrozenDecisionSnapshot, derive_decision_context_pin
+from cairn.dispatcher.decision_context_selection import DecisionContextBudgetError, DecisionContextPackage
 from cairn.dispatcher.contracts import (
     parse_json_output,
     validate_decide_payload,
     validate_frozen_candidate_authority,
 )
-from cairn.dispatcher.prompting import (
-    format_fact_ids,
-    format_open_steps,
-    load_prompt,
-    operator_context,
-    render_prompt,
-)
+from cairn.dispatcher.prompting import load_prompt, operator_context, render_prompt
 from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity
 from cairn.dispatcher.runtime.cleanup_recovery import is_linux_cleanup_payload, verified_cleanup_payload
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -50,12 +37,6 @@ from cairn.dispatcher.runtime.execution_trace import (
     prepare_trace_spool_best_effort,
     trace_spool_restored_sealed,
 )
-from cairn.dispatcher.runtime.fs import (
-    fsync_directory_if_supported,
-    restrict_private_directory,
-    restrict_private_file_descriptor,
-)
-from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.tasks.common import (
     cancel_reason,
@@ -348,7 +329,7 @@ def _validate_candidate_commit_against_frozen_relations(
     delta: PlanDeltaRequest,
     commit: PlanCommit,
 ) -> None:
-    """Bind each candidate result to the exact relation visible to the model."""
+    """Bind each candidate result to the exact relation in the frozen snapshot."""
     if not delta.conflict_candidates:
         return
     snapshot = ProjectDetail.model_validate_json(record["snapshot_json"], strict=True)
@@ -568,44 +549,6 @@ def run_decision_receipt_recovery(
             )
 
 
-def _write_private_file(path: Path, content: bytes) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        restrict_private_file_descriptor(descriptor)
-        with os.fdopen(descriptor, "wb", closefd=False) as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-    finally:
-        os.close(descriptor)
-
-
-@contextmanager
-def _private_decision_package(
-    snapshot_bytes: bytes,
-    context_bytes: bytes,
-    *,
-    excluded_roots: tuple[Path, ...] = (),
-) -> Iterator[None]:
-    directory = Path(tempfile.mkdtemp(prefix="rabbit-decision-package-"))
-    try:
-        resolved_directory = directory.resolve()
-        if any(
-            resolved_directory == root.resolve()
-            or resolved_directory.is_relative_to(root.resolve())
-            for root in excluded_roots
-        ):
-            raise OSError("private Decision package overlaps a runtime root")
-        restrict_private_directory(directory)
-        _write_private_file(directory / "snapshot.json", snapshot_bytes)
-        _write_private_file(directory / "decision-context.json", context_bytes)
-        fsync_directory_if_supported(directory)
-        yield
-    finally:
-        if directory.exists():
-            shutil.rmtree(directory)
-
-
 def _quarantine_context_failure(
     store: DecisionRecoveryStore,
     record: dict,
@@ -728,24 +671,23 @@ def _admit_running_decision(
     return None
 
 
-def _open_step_records(context: DecisionContext) -> list[dict[str, object]]:
-    open_ids = {
-        step_id
-        for group in context.focus.open_steps_by_goal
-        for step_id in group.step_ids
+def _mock_decide_prompt(
+    template: str,
+    package: DecisionContextPackage,
+    frozen: FrozenDecisionSnapshot,
+    max_steps: int,
+) -> str:
+    context = json.loads(package.context)
+    values = {
+        "max_steps": max_steps,
+        "fact_count": len(frozen.detail.facts),
+        "fact_ids": sorted((row["id"] for row in context["facts"]), key=lambda value: (value != "origin", value)),
+        "active_goal_ids": sorted(goal.id for goal in frozen.detail.goals if goal.status == "active"),
+        "open_steps": context["open_steps"],
     }
-    return [
-        {
-            "id": step.id,
-            "from": step.from_,
-            "description": step.description,
-            "goal_id": step.goal_id,
-            "priority": step.priority,
-            "worker": step.worker,
-        }
-        for step in context.graph.steps
-        if step.id in open_ids
-    ]
+    return render_prompt(template, {
+        key: json.dumps(value, ensure_ascii=False, separators=(",", ":")) for key, value in values.items()
+    })
 
 
 def _decision_trace_can_seal(
@@ -1122,12 +1064,14 @@ def _run_decide_task(
                 identity,
                 project_id=project_id,
                 project_created_at=record["project_instance"][0],
+                policy=record["context_policy"],
             )
         except Exception as exc:
+            detail = str(exc) if isinstance(exc, DecisionContextBudgetError) else type(exc).__name__
             return _quarantine_context_failure(
                 recovery_store,
                 record,
-                reason=f"context_rebuild_failed:{type(exc).__name__}",
+                reason=f"context_rebuild_failed:{detail}",
             )
         if not context_pin.matches(
             record.get("context_policy"), record.get("context_sha256")
@@ -1226,179 +1170,149 @@ def _run_decide_task(
                 client, recovery_store, record, identity, "unhealthy",
             )
 
-        context = context_pin.context
-        open_steps = _open_step_records(context)
+        frozen = context_pin.frozen
         max_steps = config.tasks.decide.max_steps if config.tasks.decide else 3
         template = load_prompt(config.runtime.prompt_group, "decide.md")
         stopped = stop_setup_if_unavailable()
         if stopped is not None:
             return stopped
+        try:
+            package = context_pin.model_package()
+        except DecisionContextBudgetError as exc:
+            return _quarantine_context_failure(
+                recovery_store, record, reason=f"context_rebuild_failed:{exc}",
+            )
+        stopped = stop_setup_if_unavailable()
+        if stopped is not None:
+            return stopped
 
-        excluded_package_roots = [recovery_store.root]
-        if isinstance(container_manager, LocalBackend):
-            excluded_package_roots.append(container_manager.workspace_root)
-        with _private_decision_package(
-            snapshot_bytes,
-            context_pin.canonical_bytes,
-            excluded_roots=tuple(excluded_package_roots),
-        ):
+        mock_prompt = config.runtime.prompt_group == "mock"
+        context_reference_scope = nullcontext("") if mock_prompt else write_decision_context_reference(
+            container_manager, container_name, package, recovery_root=recovery_store.root,
+        )
+        with context_reference_scope as context_reference:
             stopped = stop_setup_if_unavailable()
             if stopped is not None:
                 return stopped
-
-            if config.runtime.prompt_group == "mock":
-                context_reference_scope = nullcontext(None)
+            if mock_prompt:
+                prompt = _mock_decide_prompt(template, package, frozen, max_steps)
             else:
-                context_yaml = format_decision_context_yaml(context).strip()
-                stopped = stop_setup_if_unavailable()
-                if stopped is not None:
-                    return stopped
-                context_reference_scope = write_decision_context_reference(
-                    container_manager,
-                    container_name,
-                    context_yaml,
+                prompt = operator_context(frozen.detail) + render_prompt(
+                    template,
+                    {"decision_context_ref": context_reference, "max_steps": str(max_steps)},
                 )
-            with context_reference_scope as context_reference:
+
+            stopped = stop_setup_if_unavailable()
+            if stopped is not None:
+                return stopped
+            session = driver.prepare_session()
+            stopped = stop_setup_if_unavailable()
+            if stopped is not None:
+                return stopped
+            pre_start_outcome: str | None = None
+
+            def admit_process_start() -> bool:
+                nonlocal identity, pre_start_outcome
+                if cancellation.is_cancelled:
+                    pre_start_outcome = _release_pending(
+                        client, recovery_store, record, identity, "cancelled",
+                    )
+                    return False
+                if lease.failure is not None:
+                    pre_start_outcome = _release_pending(
+                        client, recovery_store, record, identity, "heartbeat_failed",
+                    )
+                    return False
+                final_identity = _admit_running_decision(
+                    client, recovery_store, record, identity,
+                )
+                if final_identity is None:
+                    pre_start_outcome = (
+                        "needs_attention"
+                        if record.get("status") == "needs_attention"
+                        else "heartbeat_pending"
+                    )
+                    return False
+                identity = final_identity
+                if cancellation.is_cancelled:
+                    pre_start_outcome = _release_pending(
+                        client, recovery_store, record, identity, "cancelled",
+                    )
+                    return False
+                if lease.failure is not None:
+                    pre_start_outcome = _release_pending(
+                        client, recovery_store, record, identity, "heartbeat_failed",
+                    )
+                    return False
+                return True
+
+            with stage_worker_prompt(container_manager, worker, prompt) as process_prompt:
+                command = driver.build_decide(worker, process_prompt, session)
                 stopped = stop_setup_if_unavailable()
                 if stopped is not None:
                     return stopped
-                if config.runtime.prompt_group == "mock":
-                    prompt = render_prompt(
-                        template,
-                        {
-                            "fact_ids": format_fact_ids(
-                                [fact.id for fact in context.graph.facts]
-                            ),
-                            "active_goal_ids": format_fact_ids(
-                                [goal.goal_id for goal in context.focus.active_goals]
-                            ),
-                            "open_steps": format_open_steps(open_steps),
-                            "max_steps": str(max_steps),
-                        },
-                    )
-                else:
-                    stopped = stop_setup_if_unavailable()
-                    if stopped is not None:
-                        return stopped
-                    prompt = operator_context(context) + render_prompt(
-                        template,
-                        {
-                            "decision_context_ref": context_reference,
-                            "max_steps": str(max_steps),
-                        },
-                    )
-
-                stopped = stop_setup_if_unavailable()
-                if stopped is not None:
-                    return stopped
-                session = driver.prepare_session()
-                stopped = stop_setup_if_unavailable()
-                if stopped is not None:
-                    return stopped
-                pre_start_outcome: str | None = None
-
-                def admit_process_start() -> bool:
-                    nonlocal identity, pre_start_outcome
-                    if cancellation.is_cancelled:
-                        pre_start_outcome = _release_pending(
-                            client, recovery_store, record, identity, "cancelled",
-                        )
-                        return False
-                    if lease.failure is not None:
-                        pre_start_outcome = _release_pending(
-                            client, recovery_store, record, identity, "heartbeat_failed",
-                        )
-                        return False
-                    final_identity = _admit_running_decision(
-                        client, recovery_store, record, identity,
-                    )
-                    if final_identity is None:
-                        pre_start_outcome = (
-                            "needs_attention"
-                            if record.get("status") == "needs_attention"
-                            else "heartbeat_pending"
-                        )
-                        return False
-                    identity = final_identity
-                    if cancellation.is_cancelled:
-                        pre_start_outcome = _release_pending(
-                            client, recovery_store, record, identity, "cancelled",
-                        )
-                        return False
-                    if lease.failure is not None:
-                        pre_start_outcome = _release_pending(
-                            client, recovery_store, record, identity, "heartbeat_failed",
-                        )
-                        return False
-                    return True
-
-                with stage_worker_prompt(container_manager, worker, prompt) as process_prompt:
-                    command = driver.build_decide(worker, process_prompt, session)
-                    stopped = stop_setup_if_unavailable()
-                    if stopped is not None:
-                        return stopped
-                    def cleanup_checkpoint(**updates) -> None:
-                        record.update(updates)
-                        recovery_store.save(record)
-
-                    cleanup_attempt = begin_cleanup_observation(
-                        runtime_observation,
-                        cleanup_checkpoint,
-                        owner_digest=cleanup_owner_digest(
-                            "decide", project_id, record.get("project_instance"),
-                            identity.execution_id, identity.project_epoch,
-                            identity.generation, identity.snapshot_sha256, "decide",
-                        ),
-                        allow_legacy_aggregate=linux_store is None,
-                    )
-                    try:
-                        result = run_worker_process(
-                            container_manager,
-                            container_name,
-                            worker,
-                            command.argv,
-                            phase="decide",
-                            timeout_seconds=(
-                                config.tasks.decide.timeout if config.tasks.decide else 300
-                            ),
-                            lease=lease,
-                            cancellation=cancellation,
-                            pre_start_admission=admit_process_start,
-                            driver=driver,
-                            trace_recorder=trace_recorder,
-                            cleanup_attempt=cleanup_attempt,
-                        )
-                    except WorkerProcessAdmissionError:
-                        # Admission was rejected before spawn.  Remove only this
-                        # phantom attempt; preserve every earlier observation.
-                        rollback_rejected_cleanup_attempt(
-                            runtime_observation,
-                            cleanup_attempt,
-                            cleanup_checkpoint,
-                        )
-                        # No provider phase began, so do not create or spool a
-                        # diagnostic artifact for retryable admission recovery.
-                        return pre_start_outcome or "heartbeat_pending"
-                    record_cleanup_observation(
-                        runtime_observation,
-                        result,
-                        attempt=cleanup_attempt,
-                        attempt_recorded=True,
-                    )
-                    completed_observation = deepcopy(
-                        runtime_observation["cleanup_observation"],
-                    )
-                    confirmed_cleanup = cleanup_payload(completed_observation)
-                    cleanup_updates: dict[str, object] = {
-                        "cleanup_observation": completed_observation,
-                        "cleanup_payload": confirmed_cleanup,
-                    }
-                    if confirmed_cleanup is not None and not record.get(
-                        "cleanup_event_key"
-                    ):
-                        cleanup_updates["cleanup_event_key"] = str(uuid.uuid4())
-                    record.update(cleanup_updates)
+                def cleanup_checkpoint(**updates) -> None:
+                    record.update(updates)
                     recovery_store.save(record)
+
+                cleanup_attempt = begin_cleanup_observation(
+                    runtime_observation,
+                    cleanup_checkpoint,
+                    owner_digest=cleanup_owner_digest(
+                        "decide", project_id, record.get("project_instance"),
+                        identity.execution_id, identity.project_epoch,
+                        identity.generation, identity.snapshot_sha256, "decide",
+                    ),
+                    allow_legacy_aggregate=linux_store is None,
+                )
+                try:
+                    result = run_worker_process(
+                        container_manager,
+                        container_name,
+                        worker,
+                        command.argv,
+                        phase="decide",
+                        timeout_seconds=(
+                            config.tasks.decide.timeout if config.tasks.decide else 300
+                        ),
+                        lease=lease,
+                        cancellation=cancellation,
+                        pre_start_admission=admit_process_start,
+                        driver=driver,
+                        trace_recorder=trace_recorder,
+                        cleanup_attempt=cleanup_attempt,
+                    )
+                except WorkerProcessAdmissionError:
+                    # Admission was rejected before spawn.  Remove only this
+                    # phantom attempt; preserve every earlier observation.
+                    rollback_rejected_cleanup_attempt(
+                        runtime_observation,
+                        cleanup_attempt,
+                        cleanup_checkpoint,
+                    )
+                    # No provider phase began, so do not create or spool a
+                    # diagnostic artifact for retryable admission recovery.
+                    return pre_start_outcome or "heartbeat_pending"
+                record_cleanup_observation(
+                    runtime_observation,
+                    result,
+                    attempt=cleanup_attempt,
+                    attempt_recorded=True,
+                )
+                completed_observation = deepcopy(
+                    runtime_observation["cleanup_observation"],
+                )
+                confirmed_cleanup = cleanup_payload(completed_observation)
+                cleanup_updates: dict[str, object] = {
+                    "cleanup_observation": completed_observation,
+                    "cleanup_payload": confirmed_cleanup,
+                }
+                if confirmed_cleanup is not None and not record.get(
+                    "cleanup_event_key"
+                ):
+                    cleanup_updates["cleanup_event_key"] = str(uuid.uuid4())
+                record.update(cleanup_updates)
+                recovery_store.save(record)
 
         cancelled = cancel_reason(result, cancellation)
         if cancelled is not None:
@@ -1420,7 +1334,7 @@ def _run_decide_task(
                 driver.extract_response_text(result.stdout, result.stderr)
             )
             parsed = validate_decide_payload(
-                payload, open_steps_empty=not open_steps, max_steps=max_steps,
+                payload, open_steps_empty=not frozen.open_steps, max_steps=max_steps,
             )
             kind, data = parsed
             if kind == "rejected":
@@ -1428,7 +1342,7 @@ def _run_decide_task(
                     client, recovery_store, record, identity, "rejected",
                 )
             validate_frozen_candidate_authority(
-                context, parsed.conflict_candidates,
+                frozen.detail, parsed.conflict_candidates,
             )
             candidate_model = (
                 derive_candidate_model_source(worker, driver)

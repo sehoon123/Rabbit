@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 import asyncio
 import hashlib
 import json
@@ -78,9 +79,10 @@ def _remigrate_current_fixture_from_v9(monkeypatch: pytest.MonkeyPatch) -> None:
         conn.execute(
             "ALTER TABLE projects DROP COLUMN authority_commitment_cutover_event_seq"
         )
+        conn.execute("ALTER TABLE executions DROP COLUMN decision_heartbeat_tip_json")
         conn.execute(
-            "DELETE FROM schema_migrations WHERE version = ?",
-            (db.V10_SCHEMA_VERSION,),
+            "DELETE FROM schema_migrations WHERE version IN (?, ?)",
+            (db.V10_SCHEMA_VERSION, db.V11_SCHEMA_VERSION),
         )
     monkeypatch.setattr(db, "_db_path", None)
     assert db.migrate(path) is True
@@ -1034,6 +1036,63 @@ def test_automation_requires_internal_host_authority(client) -> None:
         json={"worker": "planner", "trigger": "initial"},
     )
     assert response.status_code == 403
+
+
+def test_decision_heartbeat_writes_only_small_mutable_state(
+    client, monkeypatch, record_property,
+) -> None:
+    project_id = _create_project(client, title="large frozen snapshot")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE facts SET description = ? WHERE project_id = ? AND id = 'origin'",
+            ("x" * (1024 * 1024), project_id),
+        )
+    claim = _claim(client, project_id)
+    assert claim.status_code == 200, claim.text
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    snapshot_query = "SELECT CAST(input_snapshot_json AS BLOB) FROM executions WHERE execution_id = ?"
+    with db.get_conn() as conn:
+        frozen = conn.execute(snapshot_query, (execution_id,)).fetchone()[0]
+    assert len(frozen) > 1024 * 1024
+
+    # SQLite's trace includes the bound values. This catches snapshot-sized
+    # parameters in WHERE clauses as well as writes of unchanged snapshot bytes.
+    updates: list[tuple[int, bool, bool]] = []
+
+    def trace(sql: str) -> None:
+        if sql.upper().startswith("UPDATE EXECUTIONS "):
+            updates.append((
+                len(sql.encode()), "input_snapshot_json" in sql,
+                "decision_heartbeat_tip_json" in sql,
+            ))
+
+    @contextmanager
+    def trace_heartbeat_writes():
+        with db.get_conn() as conn:
+            conn.set_trace_callback(trace)
+            yield conn
+
+    monkeypatch.setattr(automation, "get_conn", trace_heartbeat_writes)
+    for i in range(3):
+        response = client.post(
+            f"/projects/{project_id}/decisions/{execution_id}/heartbeat",
+            headers=_identity_headers(claim, key=f"small-write-{i}"), json={"worker": "planner"},
+        )
+        assert response.status_code == 200, response.text
+    largest_update = max(size for size, _, _ in updates)
+    record_property("snapshot_bytes", len(frozen))
+    record_property("largest_execution_update_sql_bytes", largest_update)
+    assert largest_update < 1024
+    assert not any(writes_snapshot for _, writes_snapshot, _ in updates)
+    assert sum(writes_tip for _, _, writes_tip in updates) == 3
+    with db.get_conn() as conn:
+        assert conn.execute(snapshot_query, (execution_id,)).fetchone()[0] == frozen
+        tip = conn.execute(
+            "SELECT decision_heartbeat_tip_json FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()[0]
+    assert 0 < len(tip.encode()) <= 256
+    assert json.loads(tip)["lease_expires_at"] == response.headers["X-Rabbit-Lease-Expires-At"]
 
 
 def test_heartbeat_replay_does_not_extend_twice(client) -> None:
@@ -9580,6 +9639,57 @@ def test_decision_heartbeat_rejects_uncommitted_extended_lease(client) -> None:
     )
     assert response.status_code == 409, response.text
     assert response.json()["detail"] == "Decision heartbeat receipt is invalid"
+
+
+@pytest.mark.parametrize("tamper", ["middle_receipt", "split_tip", "competing_embedded_tip"])
+def test_decision_heartbeat_rejects_tampered_chain_before_renewal_and_replay(client, tamper) -> None:
+    project_id = _create_project(client, title="committed history")
+    claim = _claim(client, project_id)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    path = f"/projects/{project_id}/decisions/{execution_id}/heartbeat"
+
+    def beat(key):
+        return client.post(path, headers=_identity_headers(claim, key=key), json={"worker": "planner"})
+
+    for key in ("first", "middle", "last"):
+        response = beat(key)
+        assert response.status_code == 200, response.text
+    with db.get_conn() as conn:
+        if tamper == "middle_receipt":
+            # Still a valid ProjectMeta; only the committed digest distinguishes it.
+            conn.execute(
+                "UPDATE receipts SET response_body_json = json_set(response_body_json, '$.title', 'changed') "
+                "WHERE execution_id = ? AND submission_key = 'middle'", (execution_id,),
+            )
+        else:
+            snapshot, tip = conn.execute(
+                "SELECT input_snapshot_json, decision_heartbeat_tip_json FROM executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            tip = json.loads(tip)
+            if tamper == "split_tip":
+                tip["chain_sha256"] = "0" * 64
+                conn.execute(
+                    "UPDATE executions SET decision_heartbeat_tip_json = ? WHERE execution_id = ?",
+                    (automation.canonical_json_bytes(tip).decode(), execution_id),
+                )
+            else:
+                envelope = {"version": 1, "heartbeat_chain": tip, "snapshot": json.loads(snapshot)}
+                conn.execute(
+                    "UPDATE executions SET input_snapshot_json = ? WHERE execution_id = ?",
+                    (automation.canonical_json_bytes(envelope).decode(), execution_id),
+                )
+        state_query = "SELECT * FROM executions WHERE execution_id = ?"
+        before = tuple(conn.execute(state_query, (execution_id,)).fetchone())
+    for key in ("fresh", "last"):
+        rejected = beat(key)
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["detail"] == "Decision heartbeat receipt is invalid"
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(state_query, (execution_id,)).fetchone()) == before
+        assert conn.execute(
+            "SELECT 1 FROM receipts WHERE execution_id = ? AND submission_key = 'fresh'", (execution_id,),
+        ).fetchone() is None
 
 
 def test_decision_multi_heartbeat_chain_preserves_historical_replay(client) -> None:

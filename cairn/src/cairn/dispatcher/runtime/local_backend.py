@@ -163,16 +163,6 @@ class LocalBackend:
                 shutil.rmtree(directory)
 
     @contextmanager
-    def stage_decision_context(self, content: str) -> Iterator[str]:
-        """Stage one private local Decide context for exactly one task attempt."""
-        with self._stage_private_text(
-            content,
-            prefix="decide-context-",
-            filename="decision-context.yaml",
-        ) as path:
-            yield path
-
-    @contextmanager
     def stage_worker_prompt(self, content: str) -> Iterator[str]:
         """Stage one private prompt so local CLIs avoid OS command-line limits."""
         with self._stage_private_text(
