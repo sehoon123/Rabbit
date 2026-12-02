@@ -9,13 +9,21 @@ import rfc8785
 
 from cairn.project_context_files import ensure_project_context_file
 from cairn.server.automation import (
+    _STATUS_EVENT_TIMESTAMP_PROJECTION,
+    _decode_bounded_status_event,
+    _status_retry_authority_digest,
+    _validate_project_status_transition_receipt,
     expire_decision_executions,
     terminalize_decisions_for_project_completion,
 )
 from cairn.server.commands import (
+    AUTHORITY_RECEIPT_JSON_CODEC,
     IdempotencyConflict,
+    ReceiptJsonTooLarge,
+    ReceiptStorageError,
     canonical_request_hash,
     load_receipt,
+    receipt_authority_digest,
     record_receipt,
 )
 from cairn.server.cleanup_recovery import exact_cleanup_attestation
@@ -76,19 +84,61 @@ from cairn.server.services import (
 router = APIRouter(tags=["projects"])
 
 
+def _project_summary_decide(row: sqlite3.Row):
+    if (
+        row["has_nonterminal_decision_execution"]
+        and not row["has_current_decision_execution"]
+    ):
+        return None
+    return project_decide_from_row(row)
+
+
 @router.get("/projects", response_model=list[ProjectSummary])
 def list_projects():
     with get_conn() as conn:
         expire_workers(conn)
         expire_decision_executions(conn)
         expire_decide_leases(conn)
+        now = utcnow()
         relevant_placeholders = ",".join("?" for _ in RELEVANT_DECISION_EVENT_TYPES)
         rows = conn.execute(f"""
             SELECT p.*,
                 (SELECT COUNT(*) FROM facts WHERE project_id = p.id) AS fact_count,
                 (SELECT COUNT(*) FROM steps WHERE project_id = p.id) AS step_count,
-                (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND concluded_at IS NULL AND worker IS NOT NULL AND abandoned = 0) AS working_step_count,
-                (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND concluded_at IS NULL AND worker IS NULL AND abandoned = 0 AND reconciliation_required = 0) AS unclaimed_step_count,
+                (SELECT COUNT(*) FROM steps s
+                 WHERE s.project_id = p.id AND s.to_fact_id IS NULL
+                   AND s.concluded_at IS NULL AND s.abandoned = 0
+                   AND EXISTS(
+                       SELECT 1 FROM executions ex
+                       WHERE ex.project_id = s.project_id AND ex.step_id = s.id
+                         AND ex.kind = 'execute'
+                         AND ex.execution_id = s.active_execution_id
+                         AND ex.generation = s.generation
+                         AND ex.project_epoch = p.project_epoch
+                         AND ex.worker = s.worker
+                         AND ex.status IN ('claimed', 'running')
+                         AND ex.revoked_at IS NULL
+                         AND ex.lease_expires_at IS NOT NULL
+                         AND ex.lease_expires_at > ?
+                   )) AS working_step_count,
+                EXISTS(
+                    SELECT 1 FROM executions ex
+                    WHERE ex.project_id = p.id AND ex.kind = 'decide'
+                      AND ex.status IN ('claimed', 'running')
+                ) AS has_nonterminal_decision_execution,
+                EXISTS(
+                    SELECT 1 FROM executions ex
+                    WHERE ex.project_id = p.id AND ex.kind = 'decide'
+                      AND p.status = 'active'
+                      AND ex.status IN ('claimed', 'running')
+                      AND ex.project_epoch = p.project_epoch
+                      AND ex.generation = p.decide_generation
+                      AND ex.worker = p.decide_worker
+                      AND ex.revoked_at IS NULL
+                      AND ex.lease_expires_at IS NOT NULL
+                      AND ex.lease_expires_at > ?
+                ) AS has_current_decision_execution,
+                (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND concluded_at IS NULL AND worker IS NULL AND active_execution_id IS NULL AND abandoned = 0 AND reconciliation_required = 0) AS unclaimed_step_count,
                 (SELECT COUNT(*) FROM goals WHERE project_id = p.id) AS goal_count,
                 (SELECT COUNT(*) FROM findings WHERE project_id = p.id) AS finding_count,
                 (SELECT COUNT(*) FROM hints WHERE project_id = p.id) AS hint_count,
@@ -107,7 +157,7 @@ def list_projects():
                 )) AS decision_event_pending
             FROM projects p
             ORDER BY p.created_at
-        """, RELEVANT_DECISION_EVENT_TYPES).fetchall()
+        """, (now, now, *RELEVANT_DECISION_EVENT_TYPES)).fetchall()
         return [
             ProjectSummary(
                 id=row["id"],
@@ -116,7 +166,7 @@ def list_projects():
                 project_epoch=row["project_epoch"],
                 bootstrap_enabled=bool(row["bootstrap_enabled"]),
                 created_at=row["created_at"],
-                decide=project_decide_from_row(row),
+                decide=_project_summary_decide(row),
                 fact_count=row["fact_count"],
                 intent_count=row["step_count"],  # backward compat
                 working_intent_count=row["working_step_count"],
@@ -283,8 +333,44 @@ def create_project(
     return result
 
 
+def _parse_scheduling_page_query(value: str | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if (
+        not value
+        or not value.isascii()
+        or not value.isdecimal()
+        or (len(value) > 1 and value.startswith("0"))
+    ):
+        raise HTTPException(422, f"{name} must be a canonical non-negative integer")
+    parsed = int(value)
+    if parsed > 2**53 - 1:
+        raise HTTPException(422, f"{name} exceeds the I-JSON integer range")
+    return parsed
+
+
 @router.get("/projects/{project_id}", response_model=ProjectDetail)
-def get_project(project_id: str, response: Response, include_evidence: bool = True):
+def get_project(
+    project_id: str,
+    response: Response,
+    include_evidence: bool = True,
+    scheduling_step_offset: str | None = None,
+    scheduling_step_event_seq: str | None = None,
+):
+    page_offset = _parse_scheduling_page_query(
+        scheduling_step_offset, "scheduling_step_offset",
+    )
+    requested_event_seq = _parse_scheduling_page_query(
+        scheduling_step_event_seq, "scheduling_step_event_seq",
+    )
+    if scheduling_step_offset is None and requested_event_seq is not None:
+        raise HTTPException(422, "scheduling_step_event_seq requires scheduling_step_offset")
+    page_offset = page_offset or 0
+    if page_offset > 0 and requested_event_seq is None:
+        raise HTTPException(422, "A continuation page requires its scheduling Event fence")
+    if page_offset % PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT != 0:
+        raise HTTPException(422, "Scheduling continuation offset is not page-aligned")
+
     with get_conn() as conn:
         expire_workers(conn, project_id)
         expire_decision_executions(conn, project_id)
@@ -295,7 +381,8 @@ def get_project(project_id: str, response: Response, include_evidence: bool = Tr
         scheduling = conn.execute(f"""
             SELECT
                 COUNT(*) FILTER (
-                    WHERE concluded_at IS NULL AND worker IS NULL AND abandoned = 0
+                    WHERE concluded_at IS NULL AND worker IS NULL
+                      AND active_execution_id IS NULL AND abandoned = 0
                       AND reconciliation_required = 0
                 ) AS unclaimed_step_count,
                 COUNT(*) FILTER (
@@ -310,8 +397,11 @@ def get_project(project_id: str, response: Response, include_evidence: bool = Tr
             FROM steps
             WHERE project_id = ?
         """, (project_id, project_id)).fetchone()
+        unclaimed_step_count = scheduling["unclaimed_step_count"]
+        if page_offset > 0 and page_offset >= unclaimed_step_count:
+            raise HTTPException(409, "Scheduling continuation is no longer current")
         response.headers["X-Rabbit-Scheduling-Unclaimed-Step-Count"] = str(
-            scheduling["unclaimed_step_count"]
+            unclaimed_step_count
         )
         response.headers["X-Rabbit-Scheduling-Reconciliation-Required-Count"] = str(
             scheduling["reconciliation_required_count"]
@@ -329,13 +419,16 @@ def get_project(project_id: str, response: Response, include_evidence: bool = Tr
                 WHERE project_id = ? AND reconciliation_required = 1
                 ORDER BY id
             """, (project_id,)).fetchall()
-        unclaimed_generation_rows = conn.execute(f"""
+        unclaimed_generation_rows = conn.execute("""
             SELECT id, generation FROM steps
             WHERE project_id = ? AND concluded_at IS NULL AND worker IS NULL
-              AND abandoned = 0 AND reconciliation_required = 0
+              AND active_execution_id IS NULL AND abandoned = 0
+              AND reconciliation_required = 0
             ORDER BY priority DESC, created_at, id
-            LIMIT {PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT}
-        """, (project_id,)).fetchall()
+            LIMIT ? OFFSET ?
+        """, (
+            project_id, PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT, page_offset,
+        )).fetchall()
         generation_rows = [
             *reconciliation_generation_rows,
             *unclaimed_generation_rows,
@@ -345,12 +438,26 @@ def get_project(project_id: str, response: Response, include_evidence: bool = Tr
             separators=(",", ":"),
             ensure_ascii=True,
         )
-        response.headers["X-Rabbit-Scheduling-Step-Generations-Format"] = "complete-v1"
+        response.headers["X-Rabbit-Scheduling-Step-Generations-Format"] = "claimable-v2"
+        response.headers["X-Rabbit-Scheduling-Claim-Receipt-Replay"] = "route-v1"
         project = conn.execute(
             "SELECT decide_generation, knowledge_revision, acknowledged_knowledge_revision, "
-            "acknowledged_decision_event_seq FROM projects WHERE id = ?",
+            "acknowledged_decision_event_seq, event_seq FROM projects WHERE id = ?",
             (project_id,),
         ).fetchone()
+        snapshot_event_seq = project["event_seq"]
+        if (
+            requested_event_seq is not None
+            and requested_event_seq != snapshot_event_seq
+        ):
+            raise HTTPException(409, "Scheduling continuation is no longer current")
+        response.headers["X-Rabbit-Scheduling-Step-Page-Offset"] = str(page_offset)
+        response.headers["X-Rabbit-Scheduling-Step-Snapshot-Event-Seq"] = str(
+            snapshot_event_seq
+        )
+        next_offset = page_offset + len(unclaimed_generation_rows)
+        if next_offset < unclaimed_step_count:
+            response.headers["X-Rabbit-Scheduling-Step-Next-Offset"] = str(next_offset)
         if project["decide_generation"] == 0:
             decision_trigger = "initial"
         elif project["knowledge_revision"] > project["acknowledged_knowledge_revision"]:
@@ -439,43 +546,107 @@ def _strict_event_payload(row: sqlite3.Row) -> dict[str, object] | None:
                 ValueError("non-finite event payload number")
             ),
         )
-    except (json.JSONDecodeError, TypeError, UnicodeError, ValueError):
+    except (json.JSONDecodeError, RecursionError, TypeError, UnicodeError, ValueError):
         return None
     return payload if type(payload) is dict else None
+
+
+def _has_status_transition_commitment(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    target_status: str,
+    request_hash: str,
+) -> bool:
+    event_type = "project.stopped" if target_status == "stopped" else "project.resumed"
+    return conn.execute(
+        "SELECT 1 FROM events WHERE project_id = ? AND type = ? "
+        "AND typeof(payload_json) = 'text' AND instr(payload_json, ?) > 0 LIMIT 1",
+        (project_id, event_type, request_hash),
+    ).fetchone() is not None
 
 
 def _current_stop_authority(
     conn: sqlite3.Connection,
     project: sqlite3.Row,
-) -> tuple[str | None, sqlite3.Row | None]:
+) -> tuple[str | None, sqlite3.Row | dict[str, object] | None]:
     if project["status"] != "stopped":
         return None, None
+    cutover = project["authority_commitment_cutover_event_seq"]
+    cutover_status = project["authority_commitment_cutover_status"]
+    cutover_epoch = project["authority_commitment_cutover_project_epoch"]
+    event_seq = project["event_seq"]
+    project_epoch = project["project_epoch"]
+    cutover_stop_is_current = (
+        type(cutover) is int
+        and type(cutover_epoch) is int
+        and type(event_seq) is int
+        and type(project_epoch) is int
+        and cutover_status == "stopped"
+        and project_epoch == cutover_epoch
+        and 0 <= cutover <= event_seq <= 2**53 - 1
+        and 0 <= cutover_epoch <= 2**53 - 1
+    )
     event = conn.execute(
-        "SELECT event_seq, actor_id, created_at, payload_json FROM events "
-        "WHERE project_id = ? AND type = 'project.stopped' "
+        "SELECT event_seq, type, "
+        f"{_STATUS_EVENT_TIMESTAMP_PROJECTION} "
+        "FROM events WHERE project_id = ? AND type IN "
+        "('project.stopped', 'project.resumed', 'project.reopened') "
         "ORDER BY event_seq DESC LIMIT 1",
         (project["id"],),
     ).fetchone()
     if event is None:
-        return "manual", None
-    payload = _strict_event_payload(event)
-    if payload is None or payload.get("previous_status") != "active":
-        return "manual", event
-    if "interruption_policy" not in payload:
-        return "manual", event
+        if not cutover_stop_is_current:
+            return None, None
+        if event_seq <= cutover:
+            return "manual", None
+        post_cutover = conn.execute(
+            "SELECT COUNT(*) AS event_count FROM events WHERE project_id = ? "
+            "AND event_seq > ? AND event_seq <= ?",
+            (project["id"], cutover, event_seq),
+        ).fetchone()
+        if (
+            post_cutover is not None
+            and type(post_cutover["event_count"]) is int
+            and post_cutover["event_count"] == event_seq - cutover
+        ):
+            return "manual", None
+        return None, None
+    event = _decode_bounded_status_event(event)
+    if event["type"] != "project.stopped":
+        return None, event
     if (
-        set(payload) != {
-            "previous_status", "interruption_policy", "stopped_epoch", "status_request_hash",
-        }
-        or payload.get("interruption_policy") != "operator_retry_on_resume"
-        or type(payload.get("stopped_epoch")) is not int
-        or payload["stopped_epoch"] != project["project_epoch"]
-        or type(payload.get("status_request_hash")) is not str
-        or len(payload["status_request_hash"]) != 64
-        or any(character not in "0123456789abcdef" for character in payload["status_request_hash"])
+        type(event["event_seq"]) is not int
+        or type(event_seq) is not int
+        or not 1 <= event["event_seq"] <= event_seq <= 2**53 - 1
+        or type(cutover) is not int
+        or (
+            event["event_seq"] <= cutover
+            and not cutover_stop_is_current
+        )
     ):
-        return "manual", event
-    return "operator_retry_on_resume", event
+        return None, event
+    payload = _strict_event_payload(event)
+    if (
+        payload is None
+        or type(project_epoch) is not int
+        or project_epoch < 1
+        or not _validate_project_status_transition_receipt(
+            conn,
+            project_id=project["id"],
+            event=dict(event),
+            payload=payload,
+            target_status="stopped",
+            expected_previous_epoch=project_epoch - 1,
+        )
+    ):
+        return None, event
+    if (
+        payload.get("transition_kind") == "operator_retry_on_resume"
+        or payload.get("interruption_policy") == "operator_retry_on_resume"
+    ):
+        return "operator_retry_on_resume", event
+    return "manual", event
 
 
 def _execution_has_only_trusted_trace_artifact(
@@ -520,7 +691,7 @@ def _load_auto_retry_binding(
     *,
     project: sqlite3.Row,
     step: sqlite3.Row,
-    stop_event: sqlite3.Row,
+    stop_event: sqlite3.Row | dict[str, object],
 ) -> _AutoRetryBinding | None:
     if (
         step["to_fact_id"] is not None
@@ -600,6 +771,11 @@ def _build_resume_plan(
 ) -> _ResumePlan:
     blockers = _base_lifecycle_resume_blockers(conn, project["id"])
     policy, stop_event = _current_stop_authority(conn, project)
+    if project["status"] == "stopped" and policy is None:
+        blocker_set = {*blockers, "legacy_protocol"}
+        blockers = [
+            code for code in _LIFECYCLE_BLOCKER_ORDER if code in blocker_set
+        ]
     candidates: list[_AutoRetryBinding] = []
     reconciliation_steps = conn.execute(
         "SELECT id, generation, reconciliation_required, to_fact_id, concluded_at, "
@@ -640,7 +816,10 @@ def _lifecycle_resume_blockers(conn: sqlite3.Connection, project_id: str) -> lis
 )
 def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
     with get_conn() as conn:
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
+        expire_workers(conn, project_id)
+        expire_decision_executions(conn, project_id)
+        expire_decide_leases(conn, project_id)
         project = get_project_or_404(conn, project_id)
         rows = conn.execute(
             "SELECT e.*, s.description AS step_description, "
@@ -670,7 +849,32 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
         auto_retry_execution_ids = (
             safe_policy_candidate_ids if resume_plan.auto_retry_authorized else set()
         )
-        has_active_execution = "active_execution" in resume_blockers
+        has_stored_active_execution = "active_execution" in resume_blockers
+        now = utcnow()
+        nonterminal_decision_rows = [
+            row for row in rows
+            if row["kind"] == "decide" and row["status"] in {"claimed", "running"}
+        ]
+        has_claimed_decision_row = bool(nonterminal_decision_rows)
+        has_current_decision_execution = any(
+            type(row["lease_expires_at"]) is str
+            and row["lease_expires_at"] > now
+            and row["revoked_at"] is None
+            and row["project_epoch"] == project["project_epoch"]
+            and row["generation"] == project["decide_generation"]
+            and row["worker"] == project["decide_worker"]
+            and project["status"] == "active"
+            for row in nonterminal_decision_rows
+        )
+        compatibility_decision_lease = (
+            project["status"] == "active"
+            and project["decide_worker"] is not None
+            and not has_claimed_decision_row
+        )
+        current_decision_work = (
+            has_current_decision_execution or compatibility_decision_lease
+        )
+        has_current_execution = current_decision_work
         decision_trigger_pending = (
             project["decide_generation"] == 0
             or project["knowledge_revision"]
@@ -682,13 +886,21 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             )
         )
         runnable_or_working_step = conn.execute(
-            "SELECT 1 FROM steps WHERE project_id = ? AND to_fact_id IS NULL "
-            "AND concluded_at IS NULL AND abandoned = 0 AND (worker IS NOT NULL "
-            "OR (worker IS NULL AND reconciliation_required = 0)) LIMIT 1",
-            (project_id,),
+            "SELECT 1 FROM steps s WHERE s.project_id = ? AND s.to_fact_id IS NULL "
+            "AND s.concluded_at IS NULL AND s.abandoned = 0 AND ("
+            "(s.worker IS NULL AND s.active_execution_id IS NULL "
+            "AND s.reconciliation_required = 0) OR EXISTS("
+            "SELECT 1 FROM executions ex WHERE ex.project_id = s.project_id "
+            "AND ex.step_id = s.id AND ex.kind = 'execute' "
+            "AND ex.execution_id = s.active_execution_id "
+            "AND ex.generation = s.generation AND ex.project_epoch = ? "
+            "AND ex.worker = s.worker AND ex.status IN ('claimed', 'running') "
+            "AND ex.revoked_at IS NULL AND ex.lease_expires_at IS NOT NULL "
+            "AND ex.lease_expires_at > ?)) LIMIT 1",
+            (project_id, project["project_epoch"], now),
         ).fetchone() is not None
         legitimate_active_work = project["status"] == "active" and (
-            project["decide_worker"] is not None
+            current_decision_work
             or decision_trigger_pending
             or runnable_or_working_step
         )
@@ -700,15 +912,43 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             passive_active_blockers.add("cleanup_unconfirmed")
             if legitimate_active_work:
                 passive_active_blockers.add("reconciliation_required")
-        attention_required = bool(resume_blockers - passive_active_blockers) or (
-            has_active_execution and project["status"] != "active"
+        attention_required = (
+            bool(resume_blockers - passive_active_blockers)
+            or (has_stored_active_execution and project["status"] != "active")
+            or (project["status"] == "active" and not legitimate_active_work)
         )
         latest_open_step_execution: set[str] = set()
         for row in rows:
             blockers: list[str] = []
             if row["status"] in {"claimed", "running"}:
                 blockers.append("active_execution")
-                has_active_execution = True
+                lease_current = (
+                    type(row["lease_expires_at"]) is str
+                    and row["lease_expires_at"] > now
+                    and row["revoked_at"] is None
+                    and row["project_epoch"] == project["project_epoch"]
+                    and project["status"] == "active"
+                )
+                if row["kind"] == "decide":
+                    current_authority = (
+                        lease_current
+                        and row["generation"] == project["decide_generation"]
+                        and row["worker"] == project["decide_worker"]
+                    )
+                else:
+                    current_authority = (
+                        lease_current
+                        and row["kind"] == "execute"
+                        and row["step_active_execution_id"] == row["execution_id"]
+                        and row["step_generation"] == row["generation"]
+                        and row["step_worker"] == row["worker"]
+                        and row["step_to_fact_id"] is None
+                        and row["step_concluded_at"] is None
+                        and row["step_abandoned"] == 0
+                        and row["step_reconciliation_required"] == 0
+                    )
+                if current_authority:
+                    has_current_execution = True
             if row["status"] == "uncertain":
                 blockers.append("uncertain_execution")
             cleanup_resolution = (
@@ -818,7 +1058,7 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             progress_state = "completed"
         elif project["status"] == "stopped":
             progress_state = "stopped"
-        elif has_active_execution:
+        elif has_current_execution:
             progress_state = "running"
         else:
             progress_state = "ready"
@@ -983,13 +1223,15 @@ def _stop_project(
         (project_id,),
     )
     clear_project_decide(conn, project_id)
-    stop_payload: dict[str, object] = {"previous_status": "active"}
+    transition_kind = interruption_policy or "manual"
+    stop_payload: dict[str, object] = {
+        "previous_status": "active",
+        "transition_kind": transition_kind,
+        "stopped_epoch": expected_epoch + 1,
+        "status_request_hash": request_hash,
+    }
     if interruption_policy is not None:
-        stop_payload.update({
-            "interruption_policy": interruption_policy,
-            "stopped_epoch": expected_epoch + 1,
-            "status_request_hash": request_hash,
-        })
+        stop_payload["interruption_policy"] = interruption_policy
     _record_lifecycle_event(
         conn,
         project_id=project_id,
@@ -1023,6 +1265,7 @@ def _resume_project(
 
     now = utcnow()
     submission_key_sha256 = hashlib.sha256(submission_key.encode("utf-8")).hexdigest()
+    retry_authority: list[dict[str, object]] = []
     for candidate in plan.candidates:
         reconciled = conn.execute(
             "UPDATE steps SET reconciliation_required = 0, generation = generation + 1 "
@@ -1038,29 +1281,37 @@ def _resume_project(
             "SELECT knowledge_revision, planning_revision FROM projects WHERE id = ?",
             (project_id,),
         ).fetchone()
-        _record_lifecycle_event(
+        retry_payload: dict[str, object] = {
+            "disposition": "retry_safe",
+            "source": "operator_resume",
+            "interruption_policy": "operator_retry_on_resume",
+            "step_id": candidate.step_id,
+            "execution_id": candidate.execution_id,
+            "historical_project_epoch": candidate.historical_project_epoch,
+            "historical_generation": candidate.historical_generation,
+            "generation": candidate.fenced_generation + 1,
+            "stopped_epoch": expected_epoch,
+            "knowledge_revision": revisions["knowledge_revision"],
+            "planning_revision": revisions["planning_revision"],
+            "resume_request_hash": request_hash,
+            "resume_submission_key_sha256": submission_key_sha256,
+        }
+        retry_event_seq = _record_lifecycle_event(
             conn,
             project_id=project_id,
             event_type="step.reconciled",
             execution_id=candidate.execution_id,
             actor_id=actor_id,
             created_at=now,
-            payload={
-                "disposition": "retry_safe",
-                "source": "operator_resume",
-                "interruption_policy": "operator_retry_on_resume",
-                "step_id": candidate.step_id,
-                "execution_id": candidate.execution_id,
-                "historical_project_epoch": candidate.historical_project_epoch,
-                "historical_generation": candidate.historical_generation,
-                "generation": candidate.fenced_generation + 1,
-                "stopped_epoch": expected_epoch,
-                "knowledge_revision": revisions["knowledge_revision"],
-                "planning_revision": revisions["planning_revision"],
-                "resume_request_hash": request_hash,
-                "resume_submission_key_sha256": submission_key_sha256,
-            },
+            payload=retry_payload,
         )
+        retry_authority.append({
+            "event_seq": retry_event_seq,
+            "execution_id": candidate.execution_id,
+            "actor_id": actor_id,
+            "created_at": now,
+            "payload": retry_payload,
+        })
 
     resumed = conn.execute(
         "UPDATE projects SET project_epoch = project_epoch + 1, status = 'active' "
@@ -1070,12 +1321,18 @@ def _resume_project(
     )
     if resumed.rowcount != 1:
         raise _project_epoch_conflict()
-    resumed_payload: dict[str, object] = {"previous_status": "stopped"}
+    transition_kind = plan.interruption_policy or "manual"
+    resumed_payload: dict[str, object] = {
+        "previous_status": "stopped",
+        "transition_kind": transition_kind,
+        "stopped_epoch": expected_epoch,
+        "status_request_hash": request_hash,
+    }
     if plan.interruption_policy == "operator_retry_on_resume":
         resumed_payload.update({
-            "stopped_epoch": expected_epoch,
+            "interruption_policy": plan.interruption_policy,
             "auto_retry_count": len(plan.candidates),
-            "status_request_hash": request_hash,
+            "retry_authority_sha256": _status_retry_authority_digest(retry_authority),
         })
     _record_lifecycle_event(
         conn,
@@ -1129,16 +1386,103 @@ def update_project_status(
                 actor_id=actor_id,
                 submission_key=submission_key,
                 request_hash=request_hash,
+                strict_stored_json=True,
+                json_codec=AUTHORITY_RECEIPT_JSON_CODEC,
             )
         except IdempotencyConflict as exc:
             raise HTTPException(
                 409,
                 {"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
             ) from exc
+        except (
+            ReceiptStorageError, RecursionError, TypeError, UnicodeError,
+            ValueError, json.JSONDecodeError,
+        ) as exc:
+            raise HTTPException(409, "Project status receipt is invalid") from exc
 
         if receipt is not None:
-            result = ProjectMeta.model_validate(receipt.response_body)
-            metadata = receipt.response_meta
+            try:
+                result = ProjectMeta.model_validate(receipt.response_body, strict=True)
+                metadata = receipt.response_meta
+                metadata_keys = {
+                    "project_epoch", "knowledge_revision", "planning_revision", "event_seq",
+                }
+                common_receipt_valid = (
+                    receipt.scope_key == f"project:{project_id}"
+                    and receipt.project_id == project_id
+                    and receipt.actor_id == actor_id
+                    and receipt.submission_key == submission_key
+                    and receipt.request_hash == request_hash
+                    and receipt.method == "PUT"
+                    and receipt.path == path
+                    and receipt.execution_id is None
+                    and type(receipt.status_code) is int
+                    and receipt.status_code == 200
+                    and receipt.response_body == result.model_dump(mode="json")
+                    and result.id == project_id
+                    and result.status == body.status
+                    and type(metadata) is dict
+                    and set(metadata) == metadata_keys
+                    and all(
+                        type(metadata.get(field)) is int
+                        and 0 <= metadata[field] <= 2**53 - 1
+                        for field in metadata_keys
+                    )
+                    and metadata["project_epoch"] == result.project_epoch
+                )
+                transitioned = result.project_epoch == expected_project_epoch + 1
+                no_op = (
+                    result.project_epoch == expected_project_epoch
+                    and row["project_epoch"] == expected_project_epoch
+                    and row["status"] == body.status
+                    and metadata["knowledge_revision"] <= row["knowledge_revision"]
+                    and metadata["planning_revision"] <= row["planning_revision"]
+                    and metadata["event_seq"] <= row["event_seq"]
+                    and not _has_status_transition_commitment(
+                        conn,
+                        project_id=project_id,
+                        target_status=body.status,
+                        request_hash=request_hash,
+                    )
+                )
+                transition_valid = False
+                if common_receipt_valid and transitioned:
+                    event_type = (
+                        "project.stopped" if body.status == "stopped" else "project.resumed"
+                    )
+                    event_row = conn.execute(
+                        "SELECT event_seq, type, "
+                        f"{_STATUS_EVENT_TIMESTAMP_PROJECTION} "
+                        "FROM events WHERE project_id = ? "
+                        "AND event_seq = ? AND type = ?",
+                        (project_id, metadata["event_seq"], event_type),
+                    ).fetchone()
+                    event = (
+                        _decode_bounded_status_event(event_row)
+                        if event_row is not None else None
+                    )
+                    payload = _strict_event_payload(event) if event is not None else None
+                    expected_kind = None
+                    if body.status == "stopped":
+                        expected_kind = body.interruption_policy or "manual"
+                    transition_valid = (
+                        event is not None
+                        and payload is not None
+                        and _validate_project_status_transition_receipt(
+                            conn,
+                            project_id=project_id,
+                            event=dict(event),
+                            payload=payload,
+                            target_status=body.status,
+                            expected_previous_epoch=expected_project_epoch,
+                            receipt=receipt,
+                            expected_kind=expected_kind,
+                        )
+                    )
+                if not common_receipt_valid or not (no_op or transition_valid):
+                    raise ValueError("status receipt does not match its transition")
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HTTPException(409, "Project status receipt is invalid") from exc
             replayed = True
         else:
             if row["project_epoch"] != expected_project_epoch:
@@ -1146,7 +1490,8 @@ def update_project_status(
             if row["status"] == "completed":
                 raise HTTPException(409, "Completed projects cannot change status")
 
-            if row["status"] != body.status:
+            transitioned = row["status"] != body.status
+            if transitioned:
                 if body.status == "stopped":
                     _stop_project(
                         conn,
@@ -1174,21 +1519,94 @@ def update_project_status(
                 "planning_revision": row["planning_revision"],
                 "event_seq": row["event_seq"],
             }
-            record_receipt(
-                conn,
-                scope_key=f"project:{project_id}",
-                project_id=project_id,
-                actor_id=actor_id,
-                submission_key=submission_key,
-                request_hash=request_hash,
-                method="PUT",
-                path=path,
-                execution_id=None,
-                status_code=200,
-                response_body=result.model_dump(mode="json"),
-                response_meta=metadata,
-                created_at=utcnow(),
-            )
+            response_body = result.model_dump(mode="json")
+            event_type: str | None = None
+            lifecycle_event: sqlite3.Row | None = None
+            if transitioned:
+                event_type = (
+                    "project.stopped" if body.status == "stopped" else "project.resumed"
+                )
+                lifecycle_events = conn.execute(
+                    "SELECT event_seq, type, execution_id, actor_id, created_at, payload_json "
+                    "FROM events WHERE project_id = ? AND event_seq = ? AND type = ? "
+                    "AND execution_id IS NULL LIMIT 2",
+                    (project_id, metadata["event_seq"], event_type),
+                ).fetchall()
+                if len(lifecycle_events) != 1:
+                    raise HTTPException(409, "Project status commitment failed")
+                lifecycle_event = lifecycle_events[0]
+                payload = _strict_event_payload(lifecycle_event)
+                if (
+                    payload is None
+                    or lifecycle_event["actor_id"] != actor_id
+                    or type(lifecycle_event["created_at"]) is not str
+                    or payload.get("status_request_hash") != request_hash
+                ):
+                    raise HTTPException(409, "Project status commitment failed")
+                receipt_created_at = lifecycle_event["created_at"]
+            else:
+                receipt_created_at = utcnow()
+            try:
+                record_receipt(
+                    conn,
+                    scope_key=f"project:{project_id}",
+                    project_id=project_id,
+                    actor_id=actor_id,
+                    submission_key=submission_key,
+                    request_hash=request_hash,
+                    method="PUT",
+                    path=path,
+                    execution_id=None,
+                    status_code=200,
+                    response_body=response_body,
+                    response_meta=metadata,
+                    created_at=receipt_created_at,
+                    json_codec=AUTHORITY_RECEIPT_JSON_CODEC,
+                )
+            except ReceiptJsonTooLarge as exc:
+                raise HTTPException(409, {
+                    "code": "STATUS_RECEIPT_TOO_LARGE",
+                    "message": "Project status response exceeds the authority limit",
+                }) from exc
+            if transitioned:
+                if event_type is None or lifecycle_event is None:
+                    raise HTTPException(409, "Project status commitment failed")
+                payload.update({
+                    "status_submission_key_sha256": hashlib.sha256(
+                        submission_key.encode("utf-8")
+                    ).hexdigest(),
+                    "status_receipt_sha256": receipt_authority_digest(
+                        scope_key=f"project:{project_id}",
+                        project_id=project_id,
+                        actor_id=actor_id,
+                        submission_key=submission_key,
+                        request_hash=request_hash,
+                        method="PUT",
+                        path=path,
+                        execution_id=None,
+                        status_code=200,
+                        response_body=response_body,
+                        response_meta=metadata,
+                        created_at=receipt_created_at,
+                    ),
+                })
+                committed = conn.execute(
+                    "UPDATE events SET payload_json = ? WHERE project_id = ? "
+                    "AND event_seq = ? AND type = ? AND execution_id IS NULL",
+                    (
+                        json.dumps(
+                            payload,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
+                        project_id,
+                        metadata["event_seq"],
+                        event_type,
+                    ),
+                )
+                if committed.rowcount != 1:
+                    raise HTTPException(409, "Project status commitment failed")
 
     response.headers["X-Rabbit-Project-Epoch"] = str(metadata["project_epoch"])
     response.headers["X-Rabbit-Knowledge-Revision"] = str(metadata["knowledge_revision"])

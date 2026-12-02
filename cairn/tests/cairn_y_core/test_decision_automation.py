@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Request
@@ -61,6 +62,27 @@ def client(tmp_path, monkeypatch) -> TestClient:
     headers = configure_authenticated_test_client(monkeypatch)
     with TestClient(app, headers=headers) as test_client:
         yield test_client
+
+
+def _remigrate_current_fixture_from_v9(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = db._db_path
+    assert path is not None
+    with db.get_conn() as conn:
+        conn.execute(
+            "ALTER TABLE projects DROP COLUMN authority_commitment_cutover_project_epoch"
+        )
+        conn.execute(
+            "ALTER TABLE projects DROP COLUMN authority_commitment_cutover_status"
+        )
+        conn.execute(
+            "ALTER TABLE projects DROP COLUMN authority_commitment_cutover_event_seq"
+        )
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE version = ?",
+            (db.V10_SCHEMA_VERSION,),
+        )
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path) is True
 
 
 def _create_project(client: TestClient, *, title: str = "决策 café") -> str:
@@ -361,6 +383,62 @@ def test_exact_decision_state_atomically_materializes_elapsed_lease(client) -> N
     assert tuple(execution) == ("expired", "lease_expired")
     assert project["decide_worker"] is None
     assert events == 1
+
+
+def test_project_summary_omits_revoked_automated_decision_display(client) -> None:
+    project_id = _create_project(client, title="revoked summary decision")
+    claim = _claim(client, project_id, key="revoked-summary-claim")
+    assert claim.status_code == 200, claim.text
+    before = next(
+        item for item in client.get("/projects").json() if item["id"] == project_id
+    )
+    assert before["decide"]["worker"] == "planner"
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET revoked_at = ? WHERE execution_id = ?",
+            (utcnow(), claim.headers["X-Rabbit-Execution-Id"]),
+        )
+
+    after = next(
+        item for item in client.get("/projects").json() if item["id"] == project_id
+    )
+    assert after["decide"] is None
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["progress_state"] == "attention_required"
+    assert lifecycle.json()["autonomous_work_available"] is False
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT decide_worker FROM projects WHERE id = ?", (project_id,),
+        ).fetchone()
+    assert project["decide_worker"] == "planner"
+
+
+def test_project_summary_preserves_current_compatibility_decision_display(client) -> None:
+    project_id = _create_project(client, title="compatibility summary decision")
+    now = utcnow()
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET decide_worker = 'legacy-planner', "
+            "decide_trigger = 'event', decide_started_at = ?, "
+            "decide_last_heartbeat_at = ? WHERE id = ?",
+            (now, now, project_id),
+        )
+
+    summary = next(
+        item for item in client.get("/projects").json() if item["id"] == project_id
+    )
+    assert summary["decide"] == {
+        "worker": "legacy-planner",
+        "trigger": "event",
+        "started_at": now,
+        "last_heartbeat_at": now,
+    }
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["progress_state"] == "running"
+    assert lifecycle.json()["autonomous_work_available"] is True
 
 
 def test_exact_decision_state_uses_one_clock_sample_at_lease_boundary(
@@ -3008,6 +3086,115 @@ def test_reopened_historical_quarantine_does_not_block_fresh_decision(client) ->
     assert applied.status_code == 200, applied.text
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("method", "GET"),
+        ("status_code", 500),
+        ("planning_revision", None),
+        ("event_payload", None),
+    ],
+)
+def test_reopened_historical_quarantine_rejects_damaged_release_envelope(
+    client,
+    field: str,
+    value: str | int | None,
+) -> None:
+    project_id = _create_project(client, title="damaged reopened release")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "old work", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], "damaged-reopen-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "damaged-reopen-release"
+    ).status_code == 200
+    goal_id = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    assert client.post(
+        f"/projects/{project_id}/goals/{goal_id}/complete",
+        json={"from": ["origin"], "description": "done", "worker": "decider"},
+    ).status_code == 200
+    assert client.post(
+        f"/projects/{project_id}/reopen",
+        json={"description": "new review", "creator": "operator"},
+    ).status_code == 200
+    decision = _claim(client, project_id, "damaged-reopen-decision")
+    decision_id = decision.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        before_steps = conn.execute(
+            "SELECT COUNT(*) FROM steps WHERE project_id = ?", (project_id,),
+        ).fetchone()[0]
+        release_path = f"/projects/{project_id}/steps/{step['id']}/release"
+        if field == "event_payload":
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? "
+                "AND execution_id = ? AND type = 'execution.cancelled'",
+                (
+                    json.dumps(
+                        {"step_id": step["id"], "reason": "dispatcher_release"},
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    ),
+                    project_id,
+                    execute.headers["X-Rabbit-Execution-Id"],
+                ),
+            )
+        elif field == "planning_revision":
+            stored = conn.execute(
+                "SELECT response_meta_json FROM receipts "
+                "WHERE execution_id = ? AND path = ?",
+                (execute.headers["X-Rabbit-Execution-Id"], release_path),
+            ).fetchone()
+            metadata = json.loads(stored["response_meta_json"])
+            metadata["planning_revision"] = conn.execute(
+                "SELECT planning_revision FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()[0] + 1
+            conn.execute(
+                "UPDATE receipts SET response_meta_json = ? "
+                "WHERE execution_id = ? AND path = ?",
+                (
+                    json.dumps(metadata, separators=(",", ":"), sort_keys=True),
+                    execute.headers["X-Rabbit-Execution-Id"],
+                    release_path,
+                ),
+            )
+        else:
+            conn.execute(
+                f"UPDATE receipts SET {field} = ? WHERE execution_id = ? AND path = ?",
+                (value, execute.headers["X-Rabbit-Execution-Id"], release_path),
+            )
+
+    rejected = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement after Reopen",
+            "priority": 0,
+        }]},
+        f"damaged-reopen-apply-{field}",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM steps WHERE project_id = ?", (project_id,),
+        ).fetchone()[0] == before_steps
+        assert conn.execute(
+            "SELECT 1 FROM receipts WHERE execution_id = ? AND path = ?",
+            (decision_id, f"/projects/{project_id}/decisions/{decision_id}/apply"),
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT 1 FROM events WHERE project_id = ? "
+            "AND execution_id = ? AND type = 'decision.applied'",
+            (project_id, decision_id),
+        ).fetchone() is None
+
+
 def test_frozen_quarantine_cannot_be_cleared_without_committed_disposition(
     client,
 ) -> None:
@@ -3090,8 +3277,25 @@ def test_frozen_quarantine_requires_intact_execute_release_receipt(client) -> No
         "timestamp",
         "successor",
         "successor_finished",
+        "successor_concluded",
+        "successor_concluded_heartbeat",
+        "successor_concluded_enriched",
+        "successor_concluded_migrated_v9",
+        "successor_concluded_migrated_v9_fact_producer",
+        "successor_concluded_migrated_v9_nonadvancing_revision",
+        "successor_concluded_receipt_revision",
+        "successor_concluded_boolean_data",
         "successor_finished_missing_receipt",
+        "successor_finished_missing_claim_receipt",
+        "successor_finished_claim_method",
+        "successor_finished_claim_status",
+        "successor_finished_finish_method",
+        "successor_finished_finish_status",
+        "successor_finished_coherent_hash",
+        "successor_finished_fact_producer",
         "successor_released",
+        "successor_released_heartbeat",
+        "successor_released_migrated_v9",
         "successor_released_missing_receipt",
         "successor_declined",
         "successor_declined_missing_receipt",
@@ -3100,6 +3304,7 @@ def test_frozen_quarantine_requires_intact_execute_release_receipt(client) -> No
 def test_frozen_quarantine_exact_reconciliation_is_stale_not_corrupt(
     client,
     variant: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project_id = _create_project(client, title="frozen quarantine reconciled")
     step = client.post(
@@ -3200,8 +3405,25 @@ def test_frozen_quarantine_exact_reconciliation_is_stale_not_corrupt(
     elif variant in {
         "successor",
         "successor_finished",
+        "successor_concluded",
+        "successor_concluded_heartbeat",
+        "successor_concluded_enriched",
+        "successor_concluded_migrated_v9",
+        "successor_concluded_migrated_v9_fact_producer",
+        "successor_concluded_migrated_v9_nonadvancing_revision",
+        "successor_concluded_receipt_revision",
+        "successor_concluded_boolean_data",
         "successor_finished_missing_receipt",
+        "successor_finished_missing_claim_receipt",
+        "successor_finished_claim_method",
+        "successor_finished_claim_status",
+        "successor_finished_finish_method",
+        "successor_finished_finish_status",
+        "successor_finished_coherent_hash",
+        "successor_finished_fact_producer",
         "successor_released",
+        "successor_released_heartbeat",
+        "successor_released_migrated_v9",
         "successor_released_missing_receipt",
         "successor_declined",
         "successor_declined_missing_receipt",
@@ -3238,7 +3460,125 @@ def test_frozen_quarantine_exact_reconciliation_is_stale_not_corrupt(
         assert int(successor.headers["X-Rabbit-Generation"]) == int(
             reconciled.headers["X-Rabbit-Generation"]
         ) + 1
-        if variant in {"successor_finished", "successor_finished_missing_receipt"}:
+        if variant.startswith("successor_concluded"):
+            if variant == "successor_concluded_heartbeat":
+                time.sleep(1.05)
+                heartbeat = client.post(
+                    f"/projects/{project_id}/steps/{step['id']}/heartbeat",
+                    headers=_identity_headers(
+                        successor, key="frozen-successor-heartbeat",
+                    ),
+                    json={"worker": "executor"},
+                )
+                assert heartbeat.status_code == 200, heartbeat.text
+                assert heartbeat.headers["X-Rabbit-Lease-Expires-At"] != (
+                    successor.headers["X-Rabbit-Lease-Expires-At"]
+                )
+            conclude_body: dict[str, object] = {
+                "worker": "executor",
+                "description": "successor result",
+            }
+            if variant in {
+                "successor_concluded_enriched",
+                "successor_concluded_boolean_data",
+                "successor_concluded_migrated_v9",
+                "successor_concluded_migrated_v9_fact_producer",
+                "successor_concluded_migrated_v9_nonadvancing_revision",
+            }:
+                conclude_body["finding"] = {
+                    "title": "successor finding",
+                    "description": "bounded successor evidence",
+                    "severity": "high",
+                    "kind": "security_vulnerability",
+                    "data": {"value": 1},
+                }
+            conclude_path = f"/projects/{project_id}/steps/{step['id']}/conclude"
+            concluded = client.post(
+                conclude_path,
+                headers=_identity_headers(successor, key="frozen-successor-conclude"),
+                json=conclude_body,
+            )
+            assert concluded.status_code == 200, concluded.text
+            if variant.startswith("successor_concluded_migrated_v9"):
+                legacy_conclude_body = json.loads(json.dumps(conclude_body))
+                legacy_conclude_body["finding"]["fact_id"] = "origin"
+                legacy_request_hash = canonical_request_hash(
+                    method="POST",
+                    path=conclude_path,
+                    body=legacy_conclude_body,
+                    identity={
+                        "execution_id": successor.headers["X-Rabbit-Execution-Id"],
+                        "project_epoch": int(successor.headers["X-Rabbit-Project-Epoch"]),
+                        "generation": int(successor.headers["X-Rabbit-Generation"]),
+                    },
+                    expected_planning_revision=None,
+                )
+                with db.get_conn() as conn:
+                    updated = conn.execute(
+                        "UPDATE receipts SET request_hash = ? "
+                        "WHERE execution_id = ? AND path = ?",
+                        (
+                            legacy_request_hash,
+                            successor.headers["X-Rabbit-Execution-Id"],
+                            conclude_path,
+                        ),
+                    )
+                    if variant.endswith("_nonadvancing_revision"):
+                        conn.execute(
+                            "UPDATE receipts SET response_meta_json = "
+                            "json_set(response_meta_json, '$.knowledge_revision', ?, "
+                            "'$.planning_revision', ?) "
+                            "WHERE execution_id = ? AND path = ?",
+                            (
+                                int(successor.headers["X-Rabbit-Knowledge-Revision"]),
+                                int(successor.headers["X-Rabbit-Planning-Revision"]),
+                                successor.headers["X-Rabbit-Execution-Id"],
+                                conclude_path,
+                            ),
+                        )
+                    if variant.endswith("_fact_producer"):
+                        conn.execute(
+                            "UPDATE facts SET producer_execution_id = NULL "
+                            "WHERE project_id = ? AND id = ?",
+                            (project_id, concluded.json()["fact"]["id"]),
+                        )
+                assert updated.rowcount == 1
+                conclude_body = legacy_conclude_body
+            elif variant == "successor_concluded_enriched":
+                from cairn.server.report_agent_service import _apply_enrichments
+
+                _apply_enrichments(project_id, [{
+                    "finding_id": concluded.json()["finding"]["id"],
+                    "title": "enriched report title",
+                    "evidence_status": "complete",
+                }])
+            elif variant == "successor_concluded_receipt_revision":
+                with db.get_conn() as conn:
+                    stored = conn.execute(
+                        "SELECT response_meta_json FROM receipts "
+                        "WHERE execution_id = ? AND path = ?",
+                        (successor.headers["X-Rabbit-Execution-Id"], conclude_path),
+                    ).fetchone()
+                    metadata = json.loads(stored["response_meta_json"])
+                    metadata["knowledge_revision"] -= 1
+                    conn.execute(
+                        "UPDATE receipts SET response_meta_json = ? "
+                        "WHERE execution_id = ? AND path = ?",
+                        (
+                            json.dumps(metadata, separators=(",", ":"), sort_keys=True),
+                            successor.headers["X-Rabbit-Execution-Id"],
+                            conclude_path,
+                        ),
+                    )
+            elif variant == "successor_concluded_boolean_data":
+                with db.get_conn() as conn:
+                    finding_id = concluded.json()["finding"]["id"]
+                    conn.execute(
+                        "UPDATE findings SET data_json = ? "
+                        "WHERE project_id = ? AND id = ?",
+                        (json.dumps({"value": True}), project_id, finding_id),
+                    )
+        elif variant.startswith("successor_finished"):
             fact = client.post(
                 f"/projects/{project_id}/steps/{step['id']}/facts",
                 headers=_identity_headers(successor, key="frozen-successor-fact"),
@@ -3256,16 +3596,98 @@ def test_frozen_quarantine_exact_reconciliation_is_stale_not_corrupt(
                 json={"outcome_fact_id": fact.json()["id"]},
             )
             assert finished.status_code == 200, finished.text
-            if variant == "successor_finished_missing_receipt":
+            if variant != "successor_finished":
+                successor_execution_id = successor.headers["X-Rabbit-Execution-Id"]
+                claim_path = f"/projects/{project_id}/steps/{step['id']}/claim"
+                finish_path = f"/projects/{project_id}/steps/{step['id']}/finish"
                 with db.get_conn() as conn:
-                    conn.execute(
-                        "DELETE FROM receipts WHERE project_id = ? AND path = ?",
-                        (
-                            project_id,
-                            f"/projects/{project_id}/steps/{step['id']}/retry-approval",
-                        ),
-                    )
-        elif variant in {"successor_released", "successor_released_missing_receipt"}:
+                    if variant == "successor_finished_missing_receipt":
+                        conn.execute(
+                            "DELETE FROM receipts WHERE execution_id = ? AND path = ?",
+                            (successor_execution_id, finish_path),
+                        )
+                    elif variant == "successor_finished_missing_claim_receipt":
+                        conn.execute(
+                            "DELETE FROM receipts WHERE execution_id = ? AND path = ?",
+                            (successor_execution_id, claim_path),
+                        )
+                    elif variant == "successor_finished_claim_method":
+                        conn.execute(
+                            "UPDATE receipts SET method = 'GET' "
+                            "WHERE execution_id = ? AND path = ?",
+                            (successor_execution_id, claim_path),
+                        )
+                    elif variant == "successor_finished_claim_status":
+                        conn.execute(
+                            "UPDATE receipts SET status_code = 500 "
+                            "WHERE execution_id = ? AND path = ?",
+                            (successor_execution_id, claim_path),
+                        )
+                    elif variant == "successor_finished_finish_method":
+                        conn.execute(
+                            "UPDATE receipts SET method = 'GET' "
+                            "WHERE execution_id = ? AND path = ?",
+                            (successor_execution_id, finish_path),
+                        )
+                    elif variant == "successor_finished_finish_status":
+                        conn.execute(
+                            "UPDATE receipts SET status_code = 500 "
+                            "WHERE execution_id = ? AND path = ?",
+                            (successor_execution_id, finish_path),
+                        )
+                    elif variant == "successor_finished_coherent_hash":
+                        wrong_hash = "0" * 64
+                        conn.execute(
+                            "UPDATE receipts SET request_hash = ? "
+                            "WHERE execution_id = ? AND path = ?",
+                            (wrong_hash, successor_execution_id, finish_path),
+                        )
+                        event = conn.execute(
+                            "SELECT event_seq, payload_json FROM events "
+                            "WHERE project_id = ? AND execution_id = ? "
+                            "AND type = 'step.finished'",
+                            (project_id, successor_execution_id),
+                        ).fetchone()
+                        payload = json.loads(event["payload_json"])
+                        payload["request_hash"] = wrong_hash
+                        conn.execute(
+                            "UPDATE events SET payload_json = ? "
+                            "WHERE project_id = ? AND event_seq = ?",
+                            (
+                                json.dumps(
+                                    payload,
+                                    separators=(",", ":"),
+                                    sort_keys=True,
+                                ),
+                                project_id,
+                                event["event_seq"],
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE facts SET producer_execution_id = NULL "
+                            "WHERE project_id = ? AND id = ?",
+                            (project_id, fact.json()["id"]),
+                        )
+        elif variant in {
+            "successor_released",
+            "successor_released_heartbeat",
+            "successor_released_migrated_v9",
+            "successor_released_missing_receipt",
+        }:
+            if variant == "successor_released_heartbeat":
+                time.sleep(1.05)
+                heartbeat = client.post(
+                    f"/projects/{project_id}/steps/{step['id']}/heartbeat",
+                    headers=_identity_headers(
+                        successor, key="frozen-successor-release-heartbeat",
+                    ),
+                    json={"worker": "executor"},
+                )
+                assert heartbeat.status_code == 200, heartbeat.text
+                assert heartbeat.headers["X-Rabbit-Lease-Expires-At"] != (
+                    successor.headers["X-Rabbit-Lease-Expires-At"]
+                )
             released = _release_execute(
                 client,
                 project_id,
@@ -3315,6 +3737,79 @@ def test_frozen_quarantine_exact_reconciliation_is_stale_not_corrupt(
                         ),
                     )
 
+    if (
+        variant.startswith("successor_concluded_migrated_v9")
+        or variant == "successor_released_migrated_v9"
+    ):
+        successor_execution_id = successor.headers["X-Rabbit-Execution-Id"]
+        with db.get_conn() as conn:
+            terminal = conn.execute(
+                "SELECT event_seq, type, payload_json FROM events "
+                "WHERE project_id = ? AND execution_id = ? "
+                "AND type IN ('execution.cancelled', 'step.finished')",
+                (project_id, successor_execution_id),
+            ).fetchone()
+            payload = json.loads(terminal["payload_json"])
+            if terminal["type"] == "execution.cancelled":
+                legacy_payload = {
+                    "step_id": payload["step_id"],
+                    "reason": payload["reason"],
+                }
+            else:
+                legacy_payload = {
+                    field: payload[field]
+                    for field in ("step_id", "fact_id", "finding_id")
+                    if field in payload
+                }
+            conn.execute(
+                "UPDATE events SET payload_json = ? "
+                "WHERE project_id = ? AND event_seq = ?",
+                (
+                    json.dumps(
+                        legacy_payload,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    ),
+                    project_id,
+                    terminal["event_seq"],
+                ),
+            )
+        _remigrate_current_fixture_from_v9(monkeypatch)
+        with db.get_conn() as conn:
+            migrated = conn.execute(
+                "SELECT event_seq, authority_commitment_cutover_event_seq, "
+                "status, authority_commitment_cutover_status, project_epoch, "
+                "authority_commitment_cutover_project_epoch "
+                "FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+        assert migrated["authority_commitment_cutover_event_seq"] == migrated["event_seq"]
+        assert migrated["authority_commitment_cutover_status"] == migrated["status"]
+        assert (
+            migrated["authority_commitment_cutover_project_epoch"]
+            == migrated["project_epoch"]
+        )
+        replay = None
+        if variant == "successor_concluded_migrated_v9":
+            replay = client.post(
+                conclude_path,
+                headers=_identity_headers(
+                    successor, key="frozen-successor-conclude",
+                ),
+                json=conclude_body,
+            )
+        elif variant == "successor_released_migrated_v9":
+            replay = _release_execute(
+                client,
+                project_id,
+                step["id"],
+                successor,
+                "frozen-successor-release",
+            )
+        if replay is not None:
+            assert replay.status_code == 200, replay.text
+            assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
     operator.close()
     stale = _apply(
         client,
@@ -3333,12 +3828,310 @@ def test_frozen_quarantine_exact_reconciliation_is_stale_not_corrupt(
     expected_code = (
         "STALE_DECISION_FENCE"
         if variant in {
-            "intact", "successor", "successor_finished", "successor_released",
+            "intact", "successor", "successor_finished", "successor_concluded",
+            "successor_concluded_heartbeat", "successor_concluded_enriched",
+            "successor_concluded_migrated_v9", "successor_released",
+            "successor_released_heartbeat", "successor_released_migrated_v9",
             "successor_declined",
         }
         else "INVALID_PROJECT_HISTORY"
     )
     assert stale.json()["detail"]["code"] == expected_code
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        None,
+        "manual_stop",
+        "cancellation_payload",
+        "stop_payload",
+        "stop_actor",
+        "second_reconciliation",
+        "second_reconciliation_receipt",
+        "policy_resume",
+        "first_reconciliation_step_id",
+        "first_reconciliation_type",
+    ],
+)
+def test_frozen_quarantine_accepts_successor_cancelled_by_exact_project_stop(
+    client,
+    corruption: str | None,
+) -> None:
+    project_id = _create_project(client, title="stopped reconciliation successor")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "lost", "priority": 0, "creator": "operator"},
+    ).json()
+    original = _claim_execute(client, project_id, step["id"], "stop-successor-original")
+    assert _release_execute(
+        client, project_id, step["id"], original, "stop-successor-original-release"
+    ).status_code == 200
+    decision = _claim(client, project_id, "stop-successor-decision")
+    assert client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": "stop-successor-first-stop",
+            "X-Rabbit-Expected-Project-Epoch": "0",
+        },
+        json={"status": "stopped"},
+    ).status_code == 200
+
+    original_execution_id = original.headers["X-Rabbit-Execution-Id"]
+    assert client.post(
+        f"/projects/{project_id}/executions/{original_execution_id}/events",
+        headers=_identity_headers(original, key="stop-successor-original-terminal"),
+        json={
+            "runtime_seq": 1,
+            "type": "runtime_terminal",
+            "payload": {"outcome": "lost", "exit_code": None, "reason": "stopped"},
+        },
+    ).status_code == 200
+    assert client.post(
+        f"/projects/{project_id}/executions/{original_execution_id}/events",
+        headers=_identity_headers(original, key="stop-successor-original-cleanup"),
+        json={
+            "runtime_seq": 2,
+            "type": "cleanup_confirmed",
+            "payload": {
+                "supervisor_id": "trusted-supervisor",
+                "processes_remaining": 0,
+                "reaped": True,
+                "pipes_drained": True,
+                "note": "original cleanup",
+            },
+        },
+    ).status_code == 200
+    operator = _operator_client()
+    reconciled = operator.post(
+        f"/projects/{project_id}/steps/{step['id']}/retry-approval",
+        headers={
+            "Idempotency-Key": "stop-successor-reconcile",
+            "X-Rabbit-Expected-Project-Epoch": "1",
+            "X-Rabbit-Execution-Id": original_execution_id,
+            "X-Rabbit-Generation": original.headers["X-Rabbit-Generation"],
+        },
+        json={"note": "Reviewed the interrupted original execution."},
+    )
+    assert reconciled.status_code == 200, reconciled.text
+
+    decision_execution_id = decision.headers["X-Rabbit-Execution-Id"]
+    assert client.post(
+        f"/projects/{project_id}/executions/{decision_execution_id}/events",
+        headers=_identity_headers(decision, key="stop-successor-decision-cleanup"),
+        json={
+            "runtime_seq": 1,
+            "type": "cleanup_confirmed",
+            "payload": {
+                "supervisor_id": "trusted-supervisor",
+                "processes_remaining": 0,
+                "reaped": True,
+                "pipes_drained": True,
+                "note": "decision cleanup",
+            },
+        },
+    ).status_code == 200
+    assert client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": "stop-successor-resume",
+            "X-Rabbit-Expected-Project-Epoch": "1",
+        },
+        json={"status": "active"},
+    ).status_code == 200
+    successor = _claim_execute(client, project_id, step["id"], "stop-successor-claim")
+    stopped = operator.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": "stop-successor-second-stop",
+            "X-Rabbit-Expected-Project-Epoch": "2",
+        },
+        json=(
+            {"status": "stopped"}
+            if corruption == "manual_stop"
+            else {
+                "status": "stopped",
+                "interruption_policy": "operator_retry_on_resume",
+            }
+        ),
+    )
+    assert stopped.status_code == 200, stopped.text
+    successor_execution_id = successor.headers["X-Rabbit-Execution-Id"]
+    if corruption in {
+        "second_reconciliation",
+        "second_reconciliation_receipt",
+        "policy_resume",
+        "first_reconciliation_step_id",
+        "first_reconciliation_type",
+    }:
+        assert client.post(
+            f"/projects/{project_id}/executions/{successor_execution_id}/events",
+            headers=_identity_headers(successor, key="stop-successor-terminal"),
+            json={
+                "runtime_seq": 1,
+                "type": "runtime_terminal",
+                "payload": {"outcome": "lost", "exit_code": None, "reason": "stopped"},
+            },
+        ).status_code == 200
+        assert client.post(
+            f"/projects/{project_id}/executions/{successor_execution_id}/events",
+            headers=_identity_headers(successor, key="stop-successor-cleanup"),
+            json={
+                "runtime_seq": 2,
+                "type": "cleanup_confirmed",
+                "payload": {
+                    "supervisor_id": "trusted-supervisor",
+                    "processes_remaining": 0,
+                    "reaped": True,
+                    "pipes_drained": True,
+                    "note": "successor cleanup",
+                },
+            },
+        ).status_code == 200
+        if corruption in {
+            "policy_resume", "first_reconciliation_step_id", "first_reconciliation_type",
+        }:
+            second_reconciliation = operator.put(
+                f"/projects/{project_id}/status",
+                headers={
+                    "Idempotency-Key": "stop-successor-policy-resume",
+                    "X-Rabbit-Expected-Project-Epoch": "3",
+                },
+                json={"status": "active"},
+            )
+            assert second_reconciliation.status_code == 200, second_reconciliation.text
+            third = _claim_execute(
+                client,
+                project_id,
+                step["id"],
+                "stop-successor-third-claim",
+            )
+            assert int(third.headers["X-Rabbit-Generation"]) > int(
+                successor.headers["X-Rabbit-Generation"]
+            )
+        else:
+            second_reconciliation = operator.post(
+                f"/projects/{project_id}/steps/{step['id']}/retry-approval",
+                headers={
+                    "Idempotency-Key": "stop-successor-second-reconcile",
+                    "X-Rabbit-Expected-Project-Epoch": "3",
+                    "X-Rabbit-Execution-Id": successor_execution_id,
+                    "X-Rabbit-Generation": successor.headers["X-Rabbit-Generation"],
+                },
+                json={"note": "Reviewed the second interrupted execution."},
+            )
+            assert second_reconciliation.status_code == 200, second_reconciliation.text
+    if corruption not in {
+        None,
+        "manual_stop",
+        "second_reconciliation",
+        "policy_resume",
+    }:
+        with db.get_conn() as conn:
+            if corruption in {
+                "first_reconciliation_step_id", "first_reconciliation_type",
+            }:
+                row = conn.execute(
+                    "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+                    "AND type = 'step.reconciled' ORDER BY event_seq LIMIT 1",
+                    (project_id,),
+                ).fetchone()
+                if corruption == "first_reconciliation_step_id":
+                    payload = json.loads(row["payload_json"])
+                    payload["step_id"] = "other-step"
+                    conn.execute(
+                        "UPDATE events SET payload_json = ? "
+                        "WHERE project_id = ? AND event_seq = ?",
+                        (
+                            json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                            project_id,
+                            row["event_seq"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE events SET type = 'step.reconciliation_hidden' "
+                        "WHERE project_id = ? AND event_seq = ?",
+                        (project_id, row["event_seq"]),
+                    )
+            elif corruption == "second_reconciliation_receipt":
+                conn.execute(
+                    "UPDATE receipts SET status_code = 500 WHERE project_id = ? "
+                    "AND submission_key = 'stop-successor-second-reconcile'",
+                    (project_id,),
+                )
+            elif corruption == "cancellation_payload":
+                conn.execute(
+                    "UPDATE events SET payload_json = ? WHERE project_id = ? "
+                    "AND execution_id = ? AND type = 'execution.cancelled'",
+                    (
+                        json.dumps(
+                            {"reason": "project_stopped", "step_id": "other-step"},
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
+                        project_id,
+                        successor_execution_id,
+                    ),
+                )
+            elif corruption == "stop_payload":
+                row = conn.execute(
+                    "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+                    "AND type = 'project.stopped' ORDER BY event_seq DESC LIMIT 1",
+                    (project_id,),
+                ).fetchone()
+                payload = json.loads(row["payload_json"])
+                payload["status_request_hash"] = "0" * 64
+                conn.execute(
+                    "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+                    (
+                        json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                        project_id,
+                        row["event_seq"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE events SET actor_id = 'user:other' WHERE project_id = ? "
+                    "AND type = 'project.stopped' AND event_seq = "
+                    "(SELECT max(event_seq) FROM events WHERE project_id = ? "
+                    "AND type = 'project.stopped')",
+                    (project_id, project_id),
+                )
+    operator.close()
+
+    stale = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement",
+            "priority": 0,
+        }]},
+        "stop-successor-old-apply",
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"]["code"] == (
+        "STALE_DECISION_FENCE"
+        if corruption in {
+            None, "manual_stop", "second_reconciliation", "policy_resume",
+        }
+        else "INVALID_PROJECT_HISTORY"
+    )
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status, reason, project_epoch, generation FROM executions "
+            "WHERE execution_id = ?",
+            (successor_execution_id,),
+        ).fetchone()
+    assert tuple(execution) == (
+        "cancelled",
+        "project_stopped",
+        2,
+        int(successor.headers["X-Rabbit-Generation"]),
+    )
 
 
 def test_legacy_abandoned_quarantine_remains_valid_history(client) -> None:
@@ -3773,6 +4566,17 @@ def test_completion_treats_post_freeze_execute_release_as_inert_quarantine(clien
     execute = _claim_execute(client, project_id, step["id"], "completion-quarantine-execute")
     decision = _claim(client, project_id, "completion-quarantine-decision")
     with db.get_conn() as conn:
+        claim_event = conn.execute(
+            "SELECT event_seq FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'execution.claimed'",
+            (project_id, execute.headers["X-Rabbit-Execution-Id"]),
+        ).fetchone()
+        conn.execute(
+            "UPDATE projects SET authority_commitment_cutover_event_seq = ?, "
+            "authority_commitment_cutover_status = status, "
+            "authority_commitment_cutover_project_epoch = project_epoch WHERE id = ?",
+            (claim_event["event_seq"], project_id),
+        )
         conn.execute(
             "UPDATE events SET payload_json = ? WHERE project_id = ? AND execution_id = ? "
             "AND type = 'execution.claimed'",
@@ -3957,7 +4761,7 @@ def test_max_operations_with_escaped_client_keys_keep_event_and_receipt_replayab
             (project_id,),
         ).fetchone()
     assert max(receipt_sizes) > 8 * 1024 * 1024
-    assert max(receipt_sizes) <= commands._MAX_RECEIPT_JSON_BYTES
+    assert max(receipt_sizes) <= commands.MAX_AUTHORITY_RECEIPT_JSON_BYTES
     payload = json.loads(event["payload_json"])
     assert len(event["payload_json"].encode("utf-8")) <= 16 * 1024
     assert payload["created_steps"]["total_count"] == 32

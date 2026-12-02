@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from fastapi.testclient import TestClient
+import json
+import time
 import pytest
 
 from cairn.server import db
@@ -146,6 +148,105 @@ def test_release_same_key_replays_original_and_new_key_conflicts(client) -> None
         assert replay.headers[name] == first.headers[name]
     assert stale_new_key.status_code == 409
     assert "active_execution" not in stale_new_key.text
+
+
+def test_release_after_heartbeat_replays_with_chain_tip_lease(client) -> None:
+    project_id, step_id, claim = _seed_and_claim(
+        client, key="release-heartbeat-claim",
+    )
+    time.sleep(1.05)
+    heartbeat = client.post(
+        f"/projects/{project_id}/steps/{step_id}/heartbeat",
+        headers=_headers(claim, "release-heartbeat"),
+        json={"worker": "executor"},
+    )
+    assert heartbeat.status_code == 200, heartbeat.text
+    assert (
+        heartbeat.headers["X-Rabbit-Lease-Expires-At"]
+        != claim.headers["X-Rabbit-Lease-Expires-At"]
+    )
+
+    path = f"/projects/{project_id}/steps/{step_id}/release"
+    headers = _headers(claim, "release-after-heartbeat")
+    first = client.post(path, headers=headers, json={"worker": "executor"})
+    replay = client.post(path, headers=headers, json={"worker": "executor"})
+
+    assert first.status_code == replay.status_code == 200
+    assert first.headers["X-Rabbit-Lease-Expires-At"] == (
+        heartbeat.headers["X-Rabbit-Lease-Expires-At"]
+    )
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.json() == first.json()
+
+
+def test_release_rejects_unanchored_post_cutover_claim(client) -> None:
+    project_id, step_id, claim = _seed_and_claim(
+        client, key="release-unanchored-claim",
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+            "AND execution_id = ? AND type = 'execution.claimed'",
+            (project_id, execution_id),
+        ).fetchone()
+        payload = json.loads(event["payload_json"])
+        payload.pop("authority_sha256")
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                project_id,
+                event["event_seq"],
+            ),
+        )
+
+    released = client.post(
+        f"/projects/{project_id}/steps/{step_id}/release",
+        headers=_headers(claim, "release-unanchored"),
+        json={"worker": "executor"},
+    )
+    assert released.status_code == 409
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        receipt_count = conn.execute(
+            "SELECT COUNT(*) FROM receipts WHERE execution_id = ? "
+            "AND path LIKE '%/release'",
+            (execution_id,),
+        ).fetchone()[0]
+    assert execution["status"] == "claimed"
+    assert receipt_count == 0
+
+
+def test_release_replay_rejects_duplicate_receipt_members(client) -> None:
+    project_id, step_id, claim = _seed_and_claim(client, key="release-duplicate-claim")
+    path = f"/projects/{project_id}/steps/{step_id}/release"
+    headers = _headers(claim, "release-duplicate")
+    first = client.post(path, headers=headers, json={"worker": "executor"})
+    assert first.status_code == 200, first.text
+
+    with db.get_conn() as conn:
+        stored = conn.execute(
+            "SELECT response_meta_json FROM receipts WHERE execution_id = ? AND path = ?",
+            (claim.headers["X-Rabbit-Execution-Id"], path),
+        ).fetchone()
+        metadata = json.loads(stored["response_meta_json"])
+        duplicate = (
+            '{"planning_revision":999,'
+            + json.dumps(metadata, separators=(",", ":"), sort_keys=True)[1:]
+        )
+        conn.execute(
+            "UPDATE receipts SET response_meta_json = ? "
+            "WHERE execution_id = ? AND path = ?",
+            (duplicate, claim.headers["X-Rabbit-Execution-Id"], path),
+        )
+
+    replay = client.post(path, headers=headers, json={"worker": "executor"})
+    assert replay.status_code == 409, replay.text
+    assert replay.json()["detail"] == "Execute release receipt is invalid"
 
 
 def test_stale_release_cannot_clear_manually_seeded_successor(client) -> None:

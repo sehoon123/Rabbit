@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
+import time
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
@@ -8,8 +10,9 @@ import pytest
 
 from cairn.dispatcher.decision_context import build_decision_context
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient, DecisionIdentity, ExecuteIdentity
-from cairn.server import db
+from cairn.server import db, executions
 from cairn.server.app import app
+from cairn.server.commands import canonical_request_hash
 from cairn.server.services import next_step_id, utcnow
 from conftest import configure_authenticated_test_client
 
@@ -76,6 +79,92 @@ def _body(description: str = "confirmed result", *, finding: bool = False) -> di
             "data": {"proof": "packet-1"},
         }
     return body
+
+
+@pytest.mark.parametrize("command", ["conclude", "release"])
+@pytest.mark.parametrize("after_heartbeat", [False, True])
+def test_terminal_command_rejects_clock_before_authority_tip_without_side_effects(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    after_heartbeat: bool,
+) -> None:
+    project_id, step_id, claim = _seed_and_claim(
+        client, key=f"{command}-clock-claim-{after_heartbeat}",
+    )
+    tip = datetime.strptime(
+        claim.json()["last_heartbeat_at"], "%Y-%m-%dT%H:%M:%SZ",
+    ).replace(tzinfo=timezone.utc)
+
+    def clock_at(value: datetime):
+        class FixedClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return value if tz is None else value.astimezone(tz)
+
+        return FixedClock
+
+    if after_heartbeat:
+        with monkeypatch.context() as patch:
+            patch.setattr(executions, "datetime", clock_at(tip + timedelta(seconds=1)))
+            heartbeat = client.post(
+                f"/projects/{project_id}/steps/{step_id}/heartbeat",
+                headers=_headers(claim, f"{command}-clock-heartbeat"),
+                json={"worker": "executor"},
+            )
+        assert heartbeat.status_code == 200, heartbeat.text
+        tip = datetime.strptime(
+            heartbeat.json()["last_heartbeat_at"], "%Y-%m-%dT%H:%M:%SZ",
+        ).replace(tzinfo=timezone.utc)
+
+    path = f"/projects/{project_id}/steps/{step_id}/{command}"
+    headers = _headers(claim, f"{command}-clock-terminal")
+    body = _body() if command == "conclude" else {"worker": "executor"}
+
+    def state() -> tuple:
+        with db.get_conn() as conn:
+            return (
+                tuple(conn.execute(
+                    "SELECT knowledge_revision, planning_revision, event_seq "
+                    "FROM projects WHERE id = ?", (project_id,),
+                ).fetchone()),
+                tuple(conn.execute(
+                    "SELECT * FROM executions WHERE execution_id = ?",
+                    (claim.headers["X-Rabbit-Execution-Id"],),
+                ).fetchone()),
+                tuple(conn.execute(
+                    "SELECT * FROM steps WHERE project_id = ? AND id = ?",
+                    (project_id, step_id),
+                ).fetchone()),
+                conn.execute(
+                    "SELECT COUNT(*) FROM facts WHERE project_id = ?", (project_id,),
+                ).fetchone()[0],
+                conn.execute(
+                    "SELECT COUNT(*) FROM findings WHERE project_id = ?", (project_id,),
+                ).fetchone()[0],
+                conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+                ).fetchone()[0],
+                conn.execute(
+                    "SELECT COUNT(*) FROM receipts WHERE project_id = ?", (project_id,),
+                ).fetchone()[0],
+            )
+
+    before = state()
+    with monkeypatch.context() as patch:
+        patch.setattr(executions, "datetime", clock_at(tip - timedelta(seconds=1)))
+        rejected = client.post(path, headers=headers, json=body)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"] == "Execute identity is not current"
+    assert state() == before
+
+    with monkeypatch.context() as patch:
+        patch.setattr(executions, "datetime", clock_at(tip))
+        accepted = client.post(path, headers=headers, json=body)
+    replay = client.post(path, headers=headers, json=body)
+    assert accepted.status_code == replay.status_code == 200
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.json() == accepted.json()
 
 
 def test_conclude_commits_provenance_revisions_event_projection_and_receipt(client) -> None:
@@ -146,11 +235,16 @@ def test_conclude_commits_provenance_revisions_event_projection_and_receipt(clie
     assert execution["finished_at"] and execution["revoked_at"] is None
     assert tuple(project) == (1, 1, 2)
     assert event["type"] == "step.finished" and event["execution_id"] == execution_id
-    assert json.loads(event["payload_json"]) == {
+    payload = json.loads(event["payload_json"])
+    assert payload == {
         "step_id": step_id,
         "fact_id": fact["id"],
         "finding_id": result["finding"]["id"],
+        "authority_sha256": payload["authority_sha256"],
+        "knowledge_revision": 1,
+        "planning_revision": 1,
     }
+    assert len(payload["authority_sha256"]) == 64
     assert tuple(finding) == ("candidate", fact["id"])
     assert tuple(projection) == ("confirmed", result["finding"]["id"], fact["id"])
     assert receipt["execution_id"] == execution_id and receipt["status_code"] == 200
@@ -228,6 +322,256 @@ def test_same_key_replays_original_and_changed_body_or_new_key_conflicts(client)
     assert step.description == step_description
     assert step.to == fact_id
     assert all(step_id not in group.step_ids for group in context.focus.open_steps_by_goal)
+
+
+def test_pre_cutover_conclude_replays_legacy_finding_fact_id(client) -> None:
+    project_id, step_id, claim = _seed_and_claim(
+        client, key="legacy-finding-fact-claim",
+    )
+    path = f"/projects/{project_id}/steps/{step_id}/conclude"
+    key = "legacy-finding-fact-conclude"
+    modern_body = _body(finding=True)
+    first = client.post(path, headers=_headers(claim, key), json=modern_body)
+    assert first.status_code == 200, first.text
+    legacy_body = json.loads(json.dumps(modern_body))
+    legacy_body["finding"]["fact_id"] = "origin"
+    legacy_hash = canonical_request_hash(
+        method="POST",
+        path=path,
+        body=legacy_body,
+        identity={
+            "execution_id": claim.headers["X-Rabbit-Execution-Id"],
+            "project_epoch": int(claim.headers["X-Rabbit-Project-Epoch"]),
+            "generation": int(claim.headers["X-Rabbit-Generation"]),
+        },
+        expected_planning_revision=None,
+    )
+
+    with db.get_conn() as conn:
+        terminal = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+            "AND execution_id = ? AND type = 'step.finished'",
+            (project_id, claim.headers["X-Rabbit-Execution-Id"]),
+        ).fetchone()
+        payload = json.loads(terminal["payload_json"])
+        legacy_payload = {
+            field: payload[field]
+            for field in ("step_id", "fact_id", "finding_id")
+        }
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(legacy_payload, separators=(",", ":"), sort_keys=True),
+                project_id,
+                terminal["event_seq"],
+            ),
+        )
+        conn.execute(
+            "UPDATE receipts SET request_hash = ? WHERE project_id = ? "
+            "AND execution_id = ? AND path = ? AND submission_key = ?",
+            (
+                legacy_hash,
+                project_id,
+                claim.headers["X-Rabbit-Execution-Id"],
+                path,
+                key,
+            ),
+        )
+        conn.execute(
+            "UPDATE projects SET authority_commitment_cutover_event_seq = event_seq, "
+            "authority_commitment_cutover_status = status, "
+            "authority_commitment_cutover_project_epoch = project_epoch WHERE id = ?",
+            (project_id,),
+        )
+
+    replay = client.post(path, headers=_headers(claim, key), json=legacy_body)
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.json() == first.json()
+    assert replay.json()["finding"]["fact_id"] == replay.json()["fact"]["id"]
+    assert replay.json()["finding"]["fact_id"] != "origin"
+
+
+def test_conclude_after_heartbeat_replays_with_chain_tip_lease(client) -> None:
+    project_id, step_id, claim = _seed_and_claim(
+        client, key="conclude-heartbeat-claim",
+    )
+    time.sleep(1.05)
+    heartbeat = client.post(
+        f"/projects/{project_id}/intents/{step_id}/heartbeat",
+        headers=_headers(claim, "conclude-heartbeat"),
+        json={"worker": "executor"},
+    )
+    assert heartbeat.status_code == 200, heartbeat.text
+    assert (
+        heartbeat.headers["X-Rabbit-Lease-Expires-At"]
+        != claim.headers["X-Rabbit-Lease-Expires-At"]
+    )
+
+    path = f"/projects/{project_id}/intents/{step_id}/conclude"
+    headers = _headers(claim, "conclude-after-heartbeat")
+    body = _body(finding=True)
+    first = client.post(path, headers=headers, json=body)
+    replay = client.post(path, headers=headers, json=body)
+
+    assert first.status_code == replay.status_code == 200
+    assert first.headers["X-Rabbit-Lease-Expires-At"] == (
+        heartbeat.headers["X-Rabbit-Lease-Expires-At"]
+    )
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.json() == first.json()
+
+
+def test_conclude_rejects_unanchored_claim_and_mismatched_live_heartbeat(client) -> None:
+    for damage in ("claim_authority", "last_heartbeat"):
+        project_id, step_id, claim = _seed_and_claim(
+            client, key=f"conclude-live-authority-{damage}",
+        )
+        execution_id = claim.headers["X-Rabbit-Execution-Id"]
+        with db.get_conn() as conn:
+            if damage == "claim_authority":
+                event = conn.execute(
+                    "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+                    "AND execution_id = ? AND type = 'execution.claimed'",
+                    (project_id, execution_id),
+                ).fetchone()
+                payload = json.loads(event["payload_json"])
+                payload.pop("authority_sha256")
+                conn.execute(
+                    "UPDATE events SET payload_json = ? "
+                    "WHERE project_id = ? AND event_seq = ?",
+                    (
+                        json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                        project_id,
+                        event["event_seq"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE steps SET last_heartbeat_at = '2000-01-01T00:00:00Z' "
+                    "WHERE project_id = ? AND id = ?",
+                    (project_id, step_id),
+                )
+
+        concluded = client.post(
+            f"/projects/{project_id}/steps/{step_id}/conclude",
+            headers=_headers(claim, f"conclude-live-authority-write-{damage}"),
+            json=_body(finding=True),
+        )
+        assert concluded.status_code == 409
+        with db.get_conn() as conn:
+            execution = conn.execute(
+                "SELECT status FROM executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            fact_count = conn.execute(
+                "SELECT COUNT(*) FROM facts WHERE project_id = ? "
+                "AND producer_execution_id = ?",
+                (project_id, execution_id),
+            ).fetchone()[0]
+        assert execution["status"] == "claimed"
+        assert fact_count == 0
+
+
+def test_conclude_replay_allows_report_enrichment_projection(client) -> None:
+    from cairn.server.report_agent_service import _apply_enrichments
+
+    project_id, step_id, claim = _seed_and_claim(
+        client, key="conclude-enrichment-claim",
+    )
+    path = f"/projects/{project_id}/steps/{step_id}/conclude"
+    headers = _headers(claim, "conclude-enrichment")
+    body = _body(finding=True)
+    first = client.post(path, headers=headers, json=body)
+    assert first.status_code == 200, first.text
+    finding_id = first.json()["finding"]["id"]
+
+    _apply_enrichments(project_id, [{
+        "finding_id": finding_id,
+        "title": "report title",
+        "description": "report description",
+        "evidence_status": "complete",
+    }])
+    replay = client.post(path, headers=headers, json=body)
+
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.json() == first.json()
+    with db.get_conn() as conn:
+        data = json.loads(conn.execute(
+            "SELECT data_json FROM findings WHERE project_id = ? AND id = ?",
+            (project_id, finding_id),
+        ).fetchone()[0])
+    assert data["report_enrichment"]["title"] == "report title"
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["receipt_revision", "finding_boolean", "finding_list", "terminal_authority"],
+)
+def test_conclude_replay_rejects_committed_evidence_damage(
+    client,
+    damage: str,
+) -> None:
+    project_id, step_id, claim = _seed_and_claim(
+        client, key=f"conclude-damage-{damage}-claim",
+    )
+    path = f"/projects/{project_id}/steps/{step_id}/conclude"
+    headers = _headers(claim, f"conclude-damage-{damage}")
+    body = _body(finding=True)
+    body["finding"]["data"] = {"value": 1}
+    first = client.post(path, headers=headers, json=body)
+    assert first.status_code == 200, first.text
+
+    with db.get_conn() as conn:
+        if damage == "receipt_revision":
+            stored = conn.execute(
+                "SELECT response_meta_json FROM receipts WHERE execution_id = ? "
+                "AND path = ?",
+                (claim.headers["X-Rabbit-Execution-Id"], path),
+            ).fetchone()
+            metadata = json.loads(stored["response_meta_json"])
+            metadata["knowledge_revision"] -= 1
+            conn.execute(
+                "UPDATE receipts SET response_meta_json = ? "
+                "WHERE execution_id = ? AND path = ?",
+                (
+                    json.dumps(metadata, separators=(",", ":"), sort_keys=True),
+                    claim.headers["X-Rabbit-Execution-Id"],
+                    path,
+                ),
+            )
+        elif damage in {"finding_boolean", "finding_list"}:
+            conn.execute(
+                "UPDATE findings SET data_json = ? WHERE project_id = ? AND id = ?",
+                (
+                    json.dumps({"value": True})
+                    if damage == "finding_boolean" else "[]",
+                    project_id,
+                    first.json()["finding"]["id"],
+                ),
+            )
+        else:
+            event = conn.execute(
+                "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+                "AND type = 'step.finished'",
+                (project_id,),
+            ).fetchone()
+            payload = json.loads(event["payload_json"])
+            payload.pop("authority_sha256")
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? "
+                "AND event_seq = ?",
+                (
+                    json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                    project_id,
+                    event["event_seq"],
+                ),
+            )
+
+    replay = client.post(path, headers=headers, json=body)
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Execute identity is not current"
 
 
 def test_client_malformed_success_recovers_once_with_same_commit_key(client, monkeypatch) -> None:

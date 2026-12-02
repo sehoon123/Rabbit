@@ -444,7 +444,7 @@ test("Dashboard runtime enum labels switch locale and unknown wire values remain
   const ko = createTranslator("ko-KR");
   const en = createTranslator("en");
 
-  assert.equal(projectStatusLabel(ko, "active"), "진행 중");
+  assert.equal(projectStatusLabel(ko, "active"), "활성");
   assert.equal(workerStatusLabel(en, "busy"), "Busy");
   assert.equal(severityLabel(ko, "future_wire_value", { development: false }), "future_wire_value");
 });
@@ -549,7 +549,7 @@ test("Projects dictionaries switch at runtime with named, count-neutral interpol
 
   assert.equal(ko("projects.title"), "프로젝트");
   assert.equal(en("projects.title"), "Projects");
-  assert.equal(ko("projects.activeCount", { count: 3 }), "진행 중 3개");
+  assert.equal(ko("projects.activeCount", { count: 3 }), "활성 3개");
   assert.equal(en("projects.activeCount", { count: 1 }), "Active: 1");
   assert.equal(en("projects.activeCount", { count: 9 }), "Active: 9");
   assert.equal(
@@ -562,7 +562,7 @@ test("project list runtime statuses localize while unknown wire values remain ra
   const ko = createTranslator("ko-KR");
   const en = createTranslator("en");
 
-  assert.equal(projectStatusLabel(ko, "active"), "진행 중");
+  assert.equal(projectStatusLabel(ko, "active"), "활성");
   assert.equal(goalStatusLabel(en, "blocked"), "Blocked");
   assert.equal(projectStatusLabel(ko, "future_project_state", { development: false }), "future_project_state");
   assert.equal(goalStatusLabel(en, "future_goal_state", { development: false }), "future_goal_state");

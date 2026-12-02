@@ -10,6 +10,7 @@ import pytest
 
 from cairn.server import db
 from cairn.server.app import app
+from cairn.server.commands import AUTHORITY_RECEIPT_JSON_CODEC
 from cairn.server.services import next_step_id, utcnow
 from conftest import TEST_INTERNAL_TOKEN, configure_authenticated_test_client
 
@@ -75,6 +76,14 @@ def test_execute_claim_openapi_declares_required_idempotency_header() -> None:
     assert header["required"] is True
     assert header["schema"]["minLength"] == 1
     assert header["schema"]["maxLength"] == 128
+    assert all(
+        parameter["name"] != "X-Rabbit-Receipt-Only"
+        for parameter in operation["parameters"]
+    )
+    assert (
+        "/projects/{project_id}/steps/{step_id}/claim/receipt"
+        not in app.openapi()["paths"]
+    )
 
 
 def test_execute_claim_rejects_non_host_actor(client: TestClient) -> None:
@@ -190,6 +199,177 @@ def test_execute_claim_issues_identity_and_replays_original_claim(
     assert claim_payload["worker"] == "executor"
     assert len(claim_payload["authority_sha256"]) == 64
     assert receipt["request_hash"] and receipt["execution_id"] == execution_id
+
+
+def test_execute_claim_receipt_only_never_creates_on_a_miss(
+    client: TestClient,
+) -> None:
+    project_id, step_id = _seed_step(client)
+    path = f"/projects/{project_id}/steps/{step_id}/claim"
+    receipt_path = f"{path}/receipt"
+    key = "claim-receipt-only"
+
+    with db.get_conn() as conn:
+        before = (
+            tuple(conn.execute(
+                "SELECT generation, active_execution_id, worker FROM steps "
+                "WHERE project_id = ? AND id = ?",
+                (project_id, step_id),
+            ).fetchone()),
+            conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0],
+            conn.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+            conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0],
+        )
+
+    missing = client.post(
+        receipt_path,
+        headers={"Idempotency-Key": key},
+        json={"worker": "executor"},
+    )
+    assert missing.status_code == 409
+    assert missing.json()["detail"]["code"] == "CLAIM_RECEIPT_NOT_FOUND"
+
+    with db.get_conn() as conn:
+        after = (
+            tuple(conn.execute(
+                "SELECT generation, active_execution_id, worker FROM steps "
+                "WHERE project_id = ? AND id = ?",
+                (project_id, step_id),
+            ).fetchone()),
+            conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0],
+            conn.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+            conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0],
+        )
+    assert after == before
+
+    claimed = _claim(client, project_id, step_id, key)
+    replay = client.post(
+        receipt_path,
+        headers={"Idempotency-Key": key},
+        json={"worker": "executor"},
+    )
+    assert claimed.status_code == replay.status_code == 200
+    assert replay.json() == claimed.json()
+    assert replay.headers["X-Rabbit-Execution-Id"] == claimed.headers[
+        "X-Rabbit-Execution-Id"
+    ]
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+
+@pytest.mark.parametrize("damage", ["metadata", "invalid_storage"])
+def test_execute_claim_receipt_replay_rejects_damaged_committed_authority(
+    client: TestClient,
+    damage: str,
+) -> None:
+    project_id, step_id = _seed_step(client)
+    key = f"claim-receipt-damaged-{damage}"
+    claimed = _claim(client, project_id, step_id, key)
+    assert claimed.status_code == 200
+    execution_id = claimed.headers["X-Rabbit-Execution-Id"]
+
+    with db.get_conn() as conn:
+        if damage == "metadata":
+            row = conn.execute(
+                "SELECT response_meta_json FROM receipts WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            metadata = json.loads(row["response_meta_json"])
+            metadata["lease_expires_at"] = "2099-01-01T00:00:00Z"
+            conn.execute(
+                "UPDATE receipts SET response_meta_json = ? WHERE execution_id = ?",
+                (json.dumps(metadata, separators=(",", ":")), execution_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE receipts SET response_meta_json = CAST(x'80' AS TEXT) "
+                "WHERE execution_id = ?",
+                (execution_id,),
+            )
+
+    replay = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim/receipt",
+        headers={"Idempotency-Key": key},
+        json={"worker": "executor"},
+    )
+    assert replay.status_code == 409
+
+
+@pytest.mark.parametrize("receipt_only", [False, True])
+def test_execute_claim_replay_binds_the_loaded_receipt_to_claim_authority(
+    client: TestClient,
+    receipt_only: bool,
+) -> None:
+    project_id, step_id = _seed_step(client)
+    original_key = f"claim-original-{receipt_only}"
+    copied_key = f"claim-copy-{receipt_only}"
+    claimed = _claim(client, project_id, step_id, original_key)
+    execution_id = claimed.headers["X-Rabbit-Execution-Id"]
+
+    with db.get_conn() as conn:
+        original = conn.execute(
+            "SELECT * FROM receipts WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        metadata = json.loads(original["response_meta_json"])
+        metadata["lease_expires_at"] = "2099-01-01T00:00:00Z"
+        conn.execute(
+            "INSERT INTO receipts "
+            "(scope_key, project_id, actor_id, submission_key, request_hash, method, "
+            "path, execution_id, status_code, response_body_json, response_meta_json, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                original["scope_key"], original["project_id"], original["actor_id"],
+                copied_key, original["request_hash"], original["method"],
+                "/copied-non-claim-receipt", original["execution_id"],
+                original["status_code"], original["response_body_json"],
+                json.dumps(metadata, separators=(",", ":")), original["created_at"],
+            ),
+        )
+
+    suffix = "/receipt" if receipt_only else ""
+    replay = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim{suffix}",
+        headers={"Idempotency-Key": copied_key},
+        json={"worker": "executor"},
+    )
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Execute authority chain is invalid"
+
+
+def test_execute_claim_refuses_unreplayable_oversized_receipt_atomically(
+    client: TestClient,
+) -> None:
+    project_id, step_id = _seed_step(client)
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET description = ? WHERE project_id = ? AND id = ?",
+            ("x" * AUTHORITY_RECEIPT_JSON_CODEC.maximum_bytes, project_id, step_id),
+        )
+
+    response = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "claim-oversized-receipt"},
+        json={"worker": "executor"},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "CLAIM_RECEIPT_TOO_LARGE"
+
+    with db.get_conn() as conn:
+        step = conn.execute(
+            "SELECT generation, active_execution_id, worker FROM steps "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+        project = conn.execute(
+            "SELECT event_seq FROM projects WHERE id = ?", (project_id,),
+        ).fetchone()
+        counts = tuple(
+            conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("executions", "events", "receipts")
+        )
+    assert tuple(step) == (0, None, None)
+    assert project["event_seq"] == 0
+    assert counts == (0, 0, 1)
 
 
 def test_execute_claim_replay_refuses_terminal_execution(client: TestClient) -> None:

@@ -10,7 +10,11 @@ import rfc8785
 from starlette.concurrency import run_in_threadpool
 
 from cairn.server.commands import (
+    AUTHORITY_RECEIPT_JSON_CODEC,
     IdempotencyConflict,
+    ReceiptJsonTooLarge,
+    ReceiptStorageError,
+    StoredReceipt,
     canonical_json_bytes,
     canonical_request_hash,
     load_receipt,
@@ -41,6 +45,7 @@ from cairn.server.models import (
     ApproveStepRetryRequest,
     ConcludeRequest,
     ConcludeResponse,
+    CreateFindingRequest,
     CreateStepRequest,
     ExecuteClaimRequest,
     Fact,
@@ -110,6 +115,31 @@ def _decode_bounded_receipt(row: Any) -> dict[str, Any]:
     return decoded
 
 
+def _strict_json_equal(actual: Any, expected: Any) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return set(actual) == set(expected) and all(
+            _strict_json_equal(actual[key], value)
+            for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _strict_json_equal(left, right)
+            for left, right in zip(actual, expected, strict=True)
+        )
+    return actual == expected
+
+
+def _finding_base_data(value: Any) -> dict[str, Any]:
+    if type(value) is not dict:
+        raise ValueError("Finding data has the wrong shape")
+    return {
+        key: member for key, member in value.items()
+        if key != "report_enrichment"
+    }
+
+
 def _execute_chain_member(
     *,
     receipt_digest: str,
@@ -134,6 +164,36 @@ def _execute_chain_member(
         "response_sha256": response_sha256,
         "prior_chain_sha256": prior_chain_sha256,
     }
+
+
+def _execute_claim_payload_matches_cutover(
+    conn: Any,
+    *,
+    project_id: str,
+    event_seq: Any,
+    payload: Any,
+    legacy_payload: dict[str, Any],
+    anchored_payload: dict[str, Any],
+) -> bool:
+    project = conn.execute(
+        "SELECT event_seq, authority_commitment_cutover_event_seq FROM projects "
+        "WHERE id = ?",
+        (project_id,),
+    ).fetchone()
+    if (
+        project is None
+        or type(project["event_seq"]) is not int
+        or type(project["authority_commitment_cutover_event_seq"]) is not int
+        or type(event_seq) is not int
+        or not 1 <= event_seq <= project["event_seq"] <= 2**53 - 1
+        or not 0 <= project["authority_commitment_cutover_event_seq"] <= project["event_seq"]
+    ):
+        return False
+    if event_seq > project["authority_commitment_cutover_event_seq"]:
+        return _strict_json_equal(payload, anchored_payload)
+    return _strict_json_equal(payload, legacy_payload) or _strict_json_equal(
+        payload, anchored_payload,
+    )
 
 
 def _execute_chain_tip(
@@ -255,6 +315,7 @@ def _execute_chain_tip(
 def _require_execute_committed_authority(
     conn: Any, *, project_id: str, step_id: str, execution_id: str,
     worker: str, project_epoch: int, generation: int,
+    replay_receipt: StoredReceipt | None = None,
 ) -> tuple[Any, str, str]:
     execution = conn.execute(
         "SELECT * FROM executions WHERE execution_id = ? AND project_id = ? "
@@ -285,6 +346,32 @@ def _require_execute_committed_authority(
         event = events[0]
         body = strict_json_loads(stored["response_body_json"])
         meta = strict_json_loads(stored["response_meta_json"])
+        replay_receipt_matches = replay_receipt is None or (
+            replay_receipt.scope_key == stored["scope_key"]
+            and replay_receipt.project_id == stored["project_id"]
+            and replay_receipt.actor_id == stored["actor_id"]
+            and replay_receipt.submission_key == stored["submission_key"]
+            and replay_receipt.request_hash == stored["request_hash"]
+            and replay_receipt.method == stored["method"]
+            and replay_receipt.path == stored["path"]
+            and replay_receipt.execution_id == stored["execution_id"]
+            and replay_receipt.status_code == stored["status_code"]
+            and replay_receipt.created_at == stored["created_at"]
+            and _strict_json_equal(replay_receipt.response_body, body)
+            and _strict_json_equal(replay_receipt.response_meta, meta)
+        )
+        claim_step = Step.model_validate(body, strict=True)
+        expected_paths = {
+            f"/projects/{project_id}/steps/{step_id}/claim",
+            f"/projects/{project_id}/intents/{step_id}/claim",
+        }
+        expected_hash = canonical_request_hash(
+            method="POST",
+            path=stored["path"],
+            body={"worker": worker},
+            identity=None,
+            expected_planning_revision=None,
+        )
         claim_digest = receipt_authority_digest(
             scope_key=stored["scope_key"], project_id=stored["project_id"],
             actor_id=stored["actor_id"], submission_key=stored["submission_key"],
@@ -295,16 +382,61 @@ def _require_execute_committed_authority(
         )
         payload = strict_json_loads(event["payload_json"])
         legacy = {"step_id": step_id, "worker": worker}
-        if payload not in (legacy, {**legacy, "authority_sha256": claim_digest}):
+        anchored = {**legacy, "authority_sha256": claim_digest}
+        if not _execute_claim_payload_matches_cutover(
+            conn,
+            project_id=project_id,
+            event_seq=event["event_seq"],
+            payload=payload,
+            legacy_payload=legacy,
+            anchored_payload=anchored,
+        ):
             raise ValueError("claim event differs from receipt")
         if (
-            current["worker"] != worker or current["project_epoch"] != project_epoch
-            or current["generation"] != generation
+            not replay_receipt_matches
+            or stored["scope_key"] != f"project:{project_id}"
+            or stored["project_id"] != project_id
             or stored["actor_id"] != current["owner_actor"]
+            or type(stored["submission_key"]) is not str
+            or not stored["submission_key"]
+            or stored["request_hash"] != expected_hash
+            or stored["method"] != "POST"
+            or stored["path"] not in expected_paths
+            or stored["execution_id"] != execution_id
+            or stored["status_code"] != 200
+            or not _strict_json_equal(
+                body, claim_step.model_dump(mode="json", by_alias=True),
+            )
+            or claim_step.id != step_id
+            or claim_step.worker != worker
+            or claim_step.last_heartbeat_at != event["created_at"]
+            or current["worker"] != worker or current["project_epoch"] != project_epoch
+            or current["generation"] != generation
+            or event["actor_id"] != current["owner_actor"]
             or stored["created_at"] != event["created_at"]
+            or type(meta) is not dict
+            or set(meta) != {
+                "knowledge_revision", "planning_revision", "event_seq",
+                "execution_id", "project_epoch", "generation", "lease_expires_at",
+            }
+            or any(
+                type(meta.get(field)) is not int
+                or not 0 <= meta[field] <= 2**53 - 1
+                for field in (
+                    "knowledge_revision", "planning_revision", "event_seq",
+                    "project_epoch", "generation",
+                )
+            )
+            or meta["event_seq"] != event["event_seq"]
             or meta.get("execution_id") != execution_id
             or meta.get("project_epoch") != project_epoch
             or meta.get("generation") != generation
+            or type(meta.get("lease_expires_at")) is not str
+            or datetime.strptime(
+                meta["lease_expires_at"], "%Y-%m-%dT%H:%M:%SZ",
+            ).replace(tzinfo=timezone.utc) <= datetime.strptime(
+                event["created_at"], "%Y-%m-%dT%H:%M:%SZ",
+            ).replace(tzinfo=timezone.utc)
         ):
             raise ValueError("claim authority differs from execution")
         root = heartbeat_member_digest({
@@ -325,7 +457,10 @@ def _require_execute_committed_authority(
         if current["lease_expires_at"] != lease:
             raise ValueError("execution lease differs from committed authority")
         return current, lease, heartbeat_at
-    except (KeyError, RecursionError, TypeError, UnicodeError, ValueError) as exc:
+    except (
+        KeyError, RecursionError, TypeError, UnicodeError, ValueError,
+        ValidationError, rfc8785.CanonicalizationError,
+    ) as exc:
         raise HTTPException(409, "Execute authority chain is invalid") from exc
 
 
@@ -597,6 +732,11 @@ def decline_step_retry(
 
 
 @router.post(
+    "/projects/{project_id}/steps/{step_id}/claim/receipt",
+    response_model=Step,
+    include_in_schema=False,
+)
+@router.post(
     "/projects/{project_id}/steps/{step_id}/claim",
     response_model=Step,
 )
@@ -610,6 +750,9 @@ def claim(
         str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
     ],
 ):
+    receipt_only = getattr(request.scope.get("route"), "path", None) == (
+        "/projects/{project_id}/steps/{step_id}/claim/receipt"
+    )
     actor_id = getattr(request.state, "actor_id", None)
     if getattr(request.state, "auth_kind", None) != "internal" or not actor_id:
         raise HTTPException(403, "Execute claims require authenticated host authority")
@@ -636,12 +779,18 @@ def claim(
                 actor_id=actor_id,
                 submission_key=submission_key,
                 request_hash=request_hash,
+                strict_stored_json=True,
+                json_codec=AUTHORITY_RECEIPT_JSON_CODEC,
             )
         except IdempotencyConflict as exc:
             raise HTTPException(
                 409,
                 {"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
             ) from exc
+        except (
+            RecursionError, TypeError, UnicodeError, ValueError,
+        ) as exc:
+            raise HTTPException(409, "Execute claim receipt is invalid") from exc
 
         if receipt is not None:
             current_identity = require_current_claim_receipt(
@@ -651,20 +800,48 @@ def claim(
                 execution_id=receipt.execution_id,
                 owner_actor=actor_id,
             )
-            result = Step.model_validate(receipt.response_body)
-            metadata = receipt.response_meta
-            expected_identity = (
-                metadata.get("execution_id"),
-                metadata.get("project_epoch"),
-                metadata.get("generation"),
+            try:
+                result = Step.model_validate(receipt.response_body, strict=True)
+                metadata = receipt.response_meta
+                if type(metadata) is not dict:
+                    raise ValueError("Claim receipt metadata has the wrong shape")
+                expected_identity = (
+                    metadata.get("execution_id"),
+                    metadata.get("project_epoch"),
+                    metadata.get("generation"),
+                )
+                if expected_identity != (
+                    current_identity.execution_id,
+                    current_identity.project_epoch,
+                    current_identity.generation,
+                ):
+                    raise ValueError(
+                        "Claim receipt identity does not match current execution"
+                    )
+            except (
+                RecursionError, TypeError, UnicodeError, ValueError,
+                ValidationError,
+            ) as exc:
+                raise HTTPException(409, "Execute claim receipt is invalid") from exc
+            _require_execute_committed_authority(
+                conn,
+                project_id=project_id,
+                step_id=step_id,
+                execution_id=current_identity.execution_id,
+                worker=body.worker,
+                project_epoch=current_identity.project_epoch,
+                generation=current_identity.generation,
+                replay_receipt=receipt,
             )
-            if expected_identity != (
-                current_identity.execution_id,
-                current_identity.project_epoch,
-                current_identity.generation,
-            ):
-                raise HTTPException(409, "Claim receipt identity does not match current execution")
             replayed = True
+        elif receipt_only:
+            raise HTTPException(
+                409,
+                {
+                    "code": "CLAIM_RECEIPT_NOT_FOUND",
+                    "message": "Execute claim receipt is not committed",
+                },
+            )
         else:
             row, identity, revisions, now = claim_execute(
                 conn,
@@ -703,21 +880,28 @@ def claim(
             )
             if anchored.rowcount != 1:
                 raise HTTPException(409, "Execute claim authority could not be anchored")
-            record_receipt(
-                conn,
-                scope_key=f"project:{project_id}",
-                project_id=project_id,
-                actor_id=actor_id,
-                submission_key=submission_key,
-                request_hash=request_hash,
-                method="POST",
-                path=path,
-                execution_id=identity.execution_id,
-                status_code=200,
-                response_body=response_body,
-                response_meta=metadata,
-                created_at=now,
-            )
+            try:
+                record_receipt(
+                    conn,
+                    scope_key=f"project:{project_id}",
+                    project_id=project_id,
+                    actor_id=actor_id,
+                    submission_key=submission_key,
+                    request_hash=request_hash,
+                    method="POST",
+                    path=path,
+                    execution_id=identity.execution_id,
+                    status_code=200,
+                    response_body=response_body,
+                    response_meta=metadata,
+                    created_at=now,
+                    json_codec=AUTHORITY_RECEIPT_JSON_CODEC,
+                )
+            except ReceiptJsonTooLarge as exc:
+                raise HTTPException(409, {
+                    "code": "CLAIM_RECEIPT_TOO_LARGE",
+                    "message": "Execute claim response exceeds the authority limit",
+                }) from exc
 
     response.headers["X-Rabbit-Execution-Id"] = str(metadata["execution_id"])
     response.headers["X-Rabbit-Project-Epoch"] = str(metadata["project_epoch"])
@@ -808,7 +992,24 @@ def heartbeat_transition(
             claim_payload = strict_json_loads(claim_event["payload_json"])
             legacy_payload = {"step_id": step_id, "worker": body.worker}
             anchored_payload = {**legacy_payload, "authority_sha256": claim_digest}
-            if claim_payload not in (legacy_payload, anchored_payload):
+            if (
+                not _execute_claim_payload_matches_cutover(
+                    conn,
+                    project_id=project_id,
+                    event_seq=claim_event["event_seq"],
+                    payload=claim_payload,
+                    legacy_payload=legacy_payload,
+                    anchored_payload=anchored_payload,
+                )
+                or claim_event["actor_id"] != active_execution["owner_actor"]
+                or claim_receipt["actor_id"] != active_execution["owner_actor"]
+                or claim_event["created_at"] != claim_receipt["created_at"]
+                or type(claim_meta) is not dict
+                or claim_meta.get("event_seq") != claim_event["event_seq"]
+                or claim_meta.get("execution_id") != str(execution_id)
+                or claim_meta.get("project_epoch") != project_epoch
+                or claim_meta.get("generation") != generation
+            ):
                 raise ValueError("claim event differs from receipt")
             claim_root = heartbeat_member_digest({
                 "version": 1,
@@ -1020,6 +1221,256 @@ def heartbeat(
     )
 
 
+def validate_execute_release_commitment(
+    conn: Any,
+    *,
+    receipt: StoredReceipt,
+    project_id: str,
+    step_id: str,
+    execution_id: str,
+    actor_id: str,
+    worker: str,
+    project_epoch: int,
+    generation: int,
+    frozen_step: Step | None = None,
+    basis_knowledge_revision: int | None = None,
+    basis_planning_revision: int | None = None,
+    basis_event_seq: int | None = None,
+    max_knowledge_revision: int | None = None,
+    max_planning_revision: int | None = None,
+    max_event_seq: int | None = None,
+) -> Step:
+    """Validate the exact receipt and terminal event committed by Execute release."""
+    paths = (
+        f"/projects/{project_id}/steps/{step_id}/release",
+        f"/projects/{project_id}/intents/{step_id}/release",
+    )
+    if receipt.path not in paths:
+        raise ValueError("release path is invalid")
+    expected_hash = canonical_request_hash(
+        method="POST",
+        path=receipt.path,
+        body={"worker": worker},
+        identity={
+            "execution_id": execution_id,
+            "project_epoch": project_epoch,
+            "generation": generation,
+        },
+        expected_planning_revision=None,
+    )
+    authority_execution, lease_expires_at, committed_heartbeat = (
+        _require_execute_committed_authority(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            execution_id=execution_id,
+            worker=worker,
+            project_epoch=project_epoch,
+            generation=generation,
+        )
+    )
+    metadata = receipt.response_meta
+    result = Step.model_validate(receipt.response_body, strict=True)
+    canonical_body = result.model_dump(mode="json", by_alias=True)
+    claim_paths = (
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        f"/projects/{project_id}/intents/{step_id}/claim",
+    )
+    stored_claims = conn.execute(
+        f"SELECT {_bounded_receipt_projection()} FROM receipts "
+        "WHERE execution_id = ? AND path IN (?, ?) ORDER BY rowid LIMIT 2",
+        (execution_id, *claim_paths),
+    ).fetchall()
+    if len(stored_claims) != 1:
+        raise ValueError("release claim commitment is missing")
+    claimed_receipt = _decode_bounded_receipt(stored_claims[0])
+    claimed_step = Step.model_validate(
+        strict_json_loads(claimed_receipt["response_body_json"]),
+        strict=True,
+    )
+    claim_metadata = strict_json_loads(claimed_receipt["response_meta_json"])
+    expected_metadata_keys = {
+        "execution_id", "project_epoch", "generation", "lease_expires_at",
+        "knowledge_revision", "planning_revision", "event_seq",
+    }
+    terminal_events = conn.execute(
+        "SELECT event_seq, actor_id, created_at, payload_json FROM events "
+        "WHERE project_id = ? AND execution_id = ? AND type = 'execution.cancelled' "
+        "ORDER BY event_seq LIMIT 2",
+        (project_id, execution_id),
+    ).fetchall()
+    if len(terminal_events) != 1:
+        raise ValueError("release terminal event is missing")
+    terminal = terminal_events[0]
+    terminal_payload = strict_json_loads(terminal["payload_json"])
+    project_cutover = conn.execute(
+        "SELECT authority_commitment_cutover_event_seq FROM projects WHERE id = ?",
+        (project_id,),
+    ).fetchone()
+    if (
+        project_cutover is None
+        or type(project_cutover["authority_commitment_cutover_event_seq"]) is not int
+        or not 0 <= project_cutover["authority_commitment_cutover_event_seq"] <= 2**53 - 1
+        or type(terminal["event_seq"]) is not int
+    ):
+        raise ValueError("release commitment cutover is invalid")
+    commitment_required = (
+        terminal["event_seq"]
+        > project_cutover["authority_commitment_cutover_event_seq"]
+    )
+    if type(metadata) is not dict:
+        raise ValueError("release metadata is invalid")
+    authority_sha256 = receipt_authority_digest(
+        scope_key=receipt.scope_key,
+        project_id=receipt.project_id,
+        actor_id=receipt.actor_id,
+        submission_key=receipt.submission_key,
+        request_hash=receipt.request_hash,
+        method=receipt.method,
+        path=receipt.path,
+        execution_id=receipt.execution_id,
+        status_code=receipt.status_code,
+        response_body=receipt.response_body,
+        response_meta=metadata,
+        created_at=receipt.created_at,
+    )
+    legacy_terminal_payload = terminal_payload == {
+        "step_id": step_id,
+        "reason": "dispatcher_release",
+    }
+    committed_terminal_payload = (
+        type(terminal_payload) is dict
+        and set(terminal_payload) == {
+            "step_id", "reason", "authority_sha256",
+            "knowledge_revision", "planning_revision",
+        }
+        and terminal_payload.get("step_id") == step_id
+        and terminal_payload.get("reason") == "dispatcher_release"
+        and terminal_payload.get("authority_sha256") == authority_sha256
+        and type(terminal_payload.get("knowledge_revision")) is int
+        and terminal_payload["knowledge_revision"] == metadata.get("knowledge_revision")
+        and type(terminal_payload.get("planning_revision")) is int
+        and terminal_payload["planning_revision"] == metadata.get("planning_revision")
+    )
+    terminal_at = datetime.strptime(
+        terminal["created_at"], "%Y-%m-%dT%H:%M:%SZ",
+    ).replace(tzinfo=timezone.utc)
+    receipt_at = datetime.strptime(
+        receipt.created_at, "%Y-%m-%dT%H:%M:%SZ",
+    ).replace(tzinfo=timezone.utc)
+    heartbeat_at = datetime.strptime(
+        committed_heartbeat, "%Y-%m-%dT%H:%M:%SZ",
+    ).replace(tzinfo=timezone.utc)
+    if (
+        receipt.scope_key != f"project:{project_id}"
+        or receipt.project_id != project_id
+        or receipt.actor_id != actor_id
+        or type(receipt.submission_key) is not str
+        or not receipt.submission_key
+        or receipt.request_hash != expected_hash
+        or receipt.method != "POST"
+        or receipt.execution_id != execution_id
+        or type(receipt.status_code) is not int
+        or receipt.status_code != 200
+        or type(metadata) is not dict
+        or set(metadata) != expected_metadata_keys
+        or type(claim_metadata) is not dict
+        or set(claim_metadata) != expected_metadata_keys
+        or claim_metadata.get("execution_id") != execution_id
+        or claim_metadata.get("project_epoch") != project_epoch
+        or claim_metadata.get("generation") != generation
+        or type(claim_metadata.get("lease_expires_at")) is not str
+        or any(
+            type(claim_metadata.get(field)) is not int
+            or not 0 <= claim_metadata[field] <= 2**53 - 1
+            for field in ("knowledge_revision", "planning_revision", "event_seq")
+        )
+        or metadata.get("execution_id") != execution_id
+        or type(metadata.get("project_epoch")) is not int
+        or metadata["project_epoch"] != project_epoch
+        or type(metadata.get("generation")) is not int
+        or metadata["generation"] != generation
+        or metadata.get("lease_expires_at") != lease_expires_at
+        or any(
+            type(metadata.get(field)) is not int
+            or not 0 <= metadata[field] <= 2**53 - 1
+            for field in ("knowledge_revision", "planning_revision", "event_seq")
+        )
+        or metadata["knowledge_revision"] < claim_metadata["knowledge_revision"]
+        or metadata["planning_revision"] < claim_metadata["planning_revision"]
+        or metadata["event_seq"] <= claim_metadata["event_seq"]
+        or (
+            basis_event_seq is not None
+            and type(basis_event_seq) is int
+            and terminal["event_seq"] <= basis_event_seq
+            and (
+                basis_knowledge_revision is None
+                or basis_planning_revision is None
+                or metadata["knowledge_revision"] > basis_knowledge_revision
+                or metadata["planning_revision"] > basis_planning_revision
+            )
+        )
+        or (
+            basis_event_seq is not None
+            and type(basis_event_seq) is int
+            and terminal["event_seq"] > basis_event_seq
+            and (
+                basis_knowledge_revision is None
+                or basis_planning_revision is None
+                or metadata["knowledge_revision"] < basis_knowledge_revision
+                or metadata["planning_revision"] < basis_planning_revision
+            )
+        )
+        or (
+            max_knowledge_revision is not None
+            and metadata["knowledge_revision"] > max_knowledge_revision
+        )
+        or (
+            max_planning_revision is not None
+            and metadata["planning_revision"] > max_planning_revision
+        )
+        or (max_event_seq is not None and metadata["event_seq"] > max_event_seq)
+        or metadata["event_seq"] != terminal["event_seq"]
+        or receipt.created_at != terminal["created_at"]
+        or terminal_at != receipt_at
+        or terminal["actor_id"] != actor_id
+        or terminal_at < heartbeat_at
+        or authority_execution["status"] != "cancelled"
+        or authority_execution["reason"] != "dispatcher_release"
+        or authority_execution["owner_actor"] != actor_id
+        or authority_execution["finished_at"] != terminal["created_at"]
+        or authority_execution["revoked_at"] != terminal["created_at"]
+        or not (committed_terminal_payload or (
+            not commitment_required and legacy_terminal_payload
+        ))
+        or receipt.response_body != canonical_body
+        or result.id != step_id
+        or result.to is not None
+        or result.concluded_at is not None
+        or result.abandoned
+        or result.worker is not None
+        or result.last_heartbeat_at is not None
+        or claimed_step.worker != worker
+        or claimed_step.last_heartbeat_at is None
+        or any(
+            getattr(result, field) != getattr(claimed_step, field)
+            for field in (
+                "id", "from_", "to", "description", "goal_id", "priority",
+                "creator", "created_at", "concluded_at", "abandoned",
+            )
+        )
+    ):
+        raise ValueError("release evidence differs from receipt")
+    if frozen_step is not None and any(
+        getattr(result, field) != getattr(frozen_step, field)
+        for field in (
+            "id", "from_", "description", "creator", "created_at",
+        )
+    ):
+        raise ValueError("release Step differs from frozen Step")
+    return result
+
+
 def release_transition(
     project_id: str,
     step_id: str,
@@ -1069,6 +1520,17 @@ def release_transition(
                 project_epoch=project_epoch, generation=generation,
             )
         )
+        current_revisions = conn.execute(
+            "SELECT knowledge_revision, planning_revision, event_seq "
+            "FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        if current_revisions is None or any(
+            type(current_revisions[field]) is not int
+            or not 0 <= current_revisions[field] <= 2**53 - 1
+            for field in ("knowledge_revision", "planning_revision", "event_seq")
+        ):
+            raise HTTPException(409, "Execute release Project fence is invalid")
         try:
             receipt = load_receipt(
                 conn,
@@ -1076,43 +1538,41 @@ def release_transition(
                 actor_id=actor_id,
                 submission_key=submission_key,
                 request_hash=request_hash,
+                strict_stored_json=True,
             )
         except IdempotencyConflict as exc:
             raise HTTPException(
                 409,
                 {"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
             ) from exc
+        except (
+            ReceiptStorageError, RecursionError, TypeError, UnicodeError,
+            ValueError, json.JSONDecodeError,
+        ) as exc:
+            raise HTTPException(409, "Execute release receipt is invalid") from exc
         if receipt is not None:
-            terminal_events = conn.execute(
-                "SELECT event_seq, actor_id, created_at, payload_json FROM events "
-                "WHERE project_id = ? AND execution_id = ? AND type = 'execution.cancelled' "
-                "ORDER BY event_seq LIMIT 2",
-                (project_id, str(execution_id)),
-            ).fetchall()
             metadata = receipt.response_meta
             try:
-                result = Step.model_validate(receipt.response_body, strict=True)
-                terminal_payload = strict_json_loads(terminal_events[0]["payload_json"])
-                if (
-                    receipt.execution_id != str(execution_id)
-                    or receipt.path != path or receipt.method != "POST"
-                    or receipt.status_code != 200 or receipt.actor_id != actor_id
-                    or owned["status"] != "cancelled" or len(terminal_events) != 1
-                    or terminal_events[0]["actor_id"] != actor_id
-                    or terminal_events[0]["created_at"] != receipt.created_at
-                    or terminal_events[0]["event_seq"] <= metadata["event_seq"] - 1
-                    or terminal_events[0]["created_at"] < committed_heartbeat
-                    or terminal_payload != {"step_id": step_id, "reason": "dispatcher_release"}
-                    or metadata.get("execution_id") != str(execution_id)
-                    or metadata.get("project_epoch") != project_epoch
-                    or metadata.get("generation") != generation
-                    or metadata.get("lease_expires_at") != committed_lease
-                    or metadata.get("event_seq") != terminal_events[0]["event_seq"]
-                    or result.id != step_id or result.worker is not None
-                    or result.last_heartbeat_at is not None
-                ):
-                    raise ValueError("release evidence differs from receipt")
-            except (IndexError, KeyError, RecursionError, TypeError, ValueError, ValidationError) as exc:
+                if owned["status"] != "cancelled" or receipt.path != path:
+                    raise ValueError("release identity is not current")
+                result = validate_execute_release_commitment(
+                    conn,
+                    receipt=receipt,
+                    project_id=project_id,
+                    step_id=step_id,
+                    execution_id=str(execution_id),
+                    actor_id=actor_id,
+                    worker=body.worker,
+                    project_epoch=project_epoch,
+                    generation=generation,
+                    max_knowledge_revision=current_revisions["knowledge_revision"],
+                    max_planning_revision=current_revisions["planning_revision"],
+                    max_event_seq=current_revisions["event_seq"],
+                )
+            except (
+                KeyError, RecursionError, TypeError, ValueError, ValidationError,
+                rfc8785.CanonicalizationError,
+            ) as exc:
                 raise HTTPException(409, "Execute release receipt is invalid") from exc
             replayed = True
         else:
@@ -1150,8 +1610,10 @@ def release_transition(
                 project_epoch=project_epoch,
                 generation=generation,
                 owner_actor=actor_id,
+                expected_last_heartbeat_at=committed_heartbeat,
             )
             result = step_to_model(conn, row, project_id)
+            response_body = result.model_dump(mode="json", by_alias=True)
             record_receipt(
                 conn,
                 scope_key=f"project:{project_id}",
@@ -1163,10 +1625,44 @@ def release_transition(
                 path=path,
                 execution_id=str(execution_id),
                 status_code=200,
-                response_body=result.model_dump(mode="json", by_alias=True),
+                response_body=response_body,
                 response_meta=metadata,
                 created_at=accepted_at,
             )
+            authority_sha256 = receipt_authority_digest(
+                scope_key=f"project:{project_id}",
+                project_id=project_id,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                method="POST",
+                path=path,
+                execution_id=str(execution_id),
+                status_code=200,
+                response_body=response_body,
+                response_meta=metadata,
+                created_at=accepted_at,
+            )
+            terminal_payload = {
+                "step_id": step_id,
+                "reason": "dispatcher_release",
+                "authority_sha256": authority_sha256,
+                "knowledge_revision": metadata["knowledge_revision"],
+                "planning_revision": metadata["planning_revision"],
+            }
+            committed_terminal = conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? "
+                "AND event_seq = ? AND execution_id = ? "
+                "AND type = 'execution.cancelled'",
+                (
+                    json.dumps(terminal_payload, separators=(",", ":"), sort_keys=True),
+                    project_id,
+                    metadata["event_seq"],
+                    str(execution_id),
+                ),
+            )
+            if committed_terminal.rowcount != 1:
+                raise HTTPException(409, "Execute release transition is invalid")
             expected_execution = dict(pre_execution)
             expected_execution.update({
                 "status": "cancelled", "finished_at": accepted_at,
@@ -1202,8 +1698,9 @@ def release_transition(
                     pre_project["event_seq"] + 1, "execution.cancelled",
                     str(execution_id), actor_id, accepted_at,
                     json.dumps(
-                        {"step_id": step_id, "reason": "dispatcher_release"},
+                        terminal_payload,
                         separators=(",", ":"),
+                        sort_keys=True,
                     ),
                 )
             ):
@@ -1251,6 +1748,338 @@ def release(
     )
 
 
+def validate_execute_conclude_commitment(
+    conn: Any,
+    *,
+    receipt: StoredReceipt,
+    execution: Any,
+    submitted: ConcludeRequest | None,
+    project_id: str,
+    step_id: str,
+    actor_id: str,
+    submission_key: str,
+    request_hash: str,
+    path: str,
+    max_knowledge_revision: int | None = None,
+    max_planning_revision: int | None = None,
+    max_event_seq: int | None = None,
+    allow_unreconstructible_legacy_finding_fact_id_for_historical_apply: bool = False,
+) -> ConcludeResponse:
+    supported_paths = {
+        f"/projects/{project_id}/steps/{step_id}/conclude",
+        f"/projects/{project_id}/intents/{step_id}/conclude",
+    }
+    if path not in supported_paths or receipt.path != path:
+        raise ValueError("conclude path is invalid")
+    result = ConcludeResponse.model_validate(receipt.response_body, strict=True)
+    response_body = result.model_dump(mode="json", by_alias=True)
+    if (
+        result.fact is None
+        or result.step is None
+        or not _strict_json_equal(receipt.response_body, response_body)
+    ):
+        raise ValueError("conclude response is invalid")
+    committed_finding = None
+    if result.finding is not None:
+        committed_finding = CreateFindingRequest(
+            title=result.finding.title,
+            description=result.finding.description,
+            severity=result.finding.severity,
+            kind=result.finding.kind,
+            data=result.finding.data,
+            fact_id=None,
+        )
+    committed_request = ConcludeRequest(
+        worker=result.step.worker or "",
+        description=result.fact.description,
+        finding=committed_finding,
+    )
+    authority_execution, terminal_lease, committed_heartbeat = (
+        _require_execute_committed_authority(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            execution_id=execution["execution_id"],
+            worker=committed_request.worker,
+            project_epoch=execution["project_epoch"],
+            generation=execution["generation"],
+        )
+    )
+    metadata = receipt.response_meta
+    metadata_keys = {
+        "execution_id", "project_epoch", "generation", "lease_expires_at",
+        "knowledge_revision", "planning_revision", "event_seq",
+    }
+    events = conn.execute(
+        "SELECT event_seq, actor_id, created_at, payload_json FROM events "
+        "WHERE project_id = ? AND execution_id = ? AND type = 'step.finished' "
+        "ORDER BY event_seq LIMIT 2",
+        (project_id, execution["execution_id"]),
+    ).fetchall()
+    if len(events) != 1:
+        raise ValueError("conclude terminal event is missing")
+    event = events[0]
+    payload = strict_json_loads(event["payload_json"])
+    step = conn.execute(
+        "SELECT * FROM steps WHERE project_id = ? AND id = ?",
+        (project_id, step_id),
+    ).fetchone()
+    if step is None or step["to_fact_id"] is None:
+        raise ValueError("conclude Step is missing")
+    fact = conn.execute(
+        "SELECT * FROM facts WHERE project_id = ? AND id = ?",
+        (project_id, step["to_fact_id"]),
+    ).fetchone()
+    if fact is None:
+        raise ValueError("conclude Fact is missing")
+    expected_payload = {"step_id": step_id, "fact_id": fact["id"]}
+    finding = None
+    if result.finding is not None:
+        finding_id = result.finding.id
+        if (
+            type(payload) is not dict
+            or payload.get("finding_id") != finding_id
+            or result.finding.fact_id != fact["id"]
+        ):
+            raise ValueError("conclude Finding event is missing")
+        finding = conn.execute(
+            "SELECT * FROM findings WHERE project_id = ? AND id = ? AND fact_id = ?",
+            (project_id, finding_id, fact["id"]),
+        ).fetchone()
+        if finding is None:
+            raise ValueError("conclude Finding is missing")
+        expected_payload["finding_id"] = finding_id
+        try:
+            finding_data = strict_json_loads(finding["data_json"])
+        except (json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
+            raise ValueError("conclude Finding data is invalid") from exc
+        current_finding = finding_to_model(finding)
+        if (
+            current_finding.id != result.finding.id
+            or current_finding.title != result.finding.title
+            or current_finding.description != result.finding.description
+            or current_finding.severity != result.finding.severity
+            or current_finding.kind != result.finding.kind
+            or current_finding.fact_id != result.finding.fact_id
+            or current_finding.created_at != result.finding.created_at
+            or not _strict_json_equal(
+                _finding_base_data(finding_data),
+                _finding_base_data(result.finding.data),
+            )
+        ):
+            raise ValueError("conclude Finding differs from receipt")
+    elif type(payload) is dict and "finding_id" in payload:
+        raise ValueError("unexpected conclude Finding")
+    claim_paths = (
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        f"/projects/{project_id}/intents/{step_id}/claim",
+    )
+    claim_rows = conn.execute(
+        f"SELECT {_bounded_receipt_projection()} FROM receipts "
+        "WHERE execution_id = ? AND path IN (?, ?) ORDER BY rowid LIMIT 2",
+        (execution["execution_id"], *claim_paths),
+    ).fetchall()
+    if len(claim_rows) != 1:
+        raise ValueError("conclude claim receipt is missing")
+    claim_receipt = _decode_bounded_receipt(claim_rows[0])
+    claim_metadata = strict_json_loads(claim_receipt["response_meta_json"])
+    step_sources = [
+        row["fact_id"] for row in conn.execute(
+            "SELECT fact_id FROM step_sources WHERE project_id = ? AND step_id = ? "
+            "ORDER BY fact_id",
+            (project_id, step_id),
+        ).fetchall()
+    ]
+    fact_sources = [
+        row["source_fact_id"] for row in conn.execute(
+            "SELECT source_fact_id FROM fact_sources WHERE project_id = ? AND fact_id = ? "
+            "ORDER BY source_fact_id",
+            (project_id, fact["id"]),
+        ).fetchall()
+    ]
+    project_cutover = conn.execute(
+        "SELECT authority_commitment_cutover_event_seq FROM projects WHERE id = ?",
+        (project_id,),
+    ).fetchone()
+    if (
+        project_cutover is None
+        or type(project_cutover["authority_commitment_cutover_event_seq"]) is not int
+        or not 0 <= project_cutover["authority_commitment_cutover_event_seq"] <= 2**53 - 1
+        or type(event["event_seq"]) is not int
+    ):
+        raise ValueError("conclude commitment cutover is invalid")
+    commitment_required = (
+        event["event_seq"]
+        > project_cutover["authority_commitment_cutover_event_seq"]
+    )
+    committed_request_body = committed_request.model_dump(mode="json")
+    request_body = committed_request_body
+    if submitted is not None:
+        submitted_body = submitted.model_dump(mode="json")
+        if _strict_json_equal(submitted_body, committed_request_body):
+            request_body = committed_request_body
+        else:
+            legacy_body = submitted_body.copy()
+            legacy_finding = legacy_body.get("finding")
+            if type(legacy_finding) is dict:
+                legacy_finding = legacy_finding.copy()
+                legacy_finding["fact_id"] = None
+                legacy_body["finding"] = legacy_finding
+            if (
+                commitment_required
+                or submitted.finding is None
+                or submitted.finding.fact_id is None
+                or result.finding is None
+                or not _strict_json_equal(legacy_body, committed_request_body)
+            ):
+                raise ValueError("conclude request differs from receipt")
+            request_body = submitted_body
+    expected_hash = canonical_request_hash(
+        method="POST",
+        path=path,
+        body=request_body,
+        identity={
+            "execution_id": execution["execution_id"],
+            "project_epoch": execution["project_epoch"],
+            "generation": execution["generation"],
+        },
+        expected_planning_revision=None,
+    )
+    legacy_historical_request_hash = (
+        allow_unreconstructible_legacy_finding_fact_id_for_historical_apply
+        and submitted is None
+        and not commitment_required
+        and result.finding is not None
+    )
+    authority_sha256 = receipt_authority_digest(
+        scope_key=receipt.scope_key,
+        project_id=receipt.project_id,
+        actor_id=receipt.actor_id,
+        submission_key=receipt.submission_key,
+        request_hash=receipt.request_hash,
+        method=receipt.method,
+        path=receipt.path,
+        execution_id=receipt.execution_id,
+        status_code=receipt.status_code,
+        response_body=receipt.response_body,
+        response_meta=metadata,
+        created_at=receipt.created_at,
+    )
+    committed_payload = {
+        **expected_payload,
+        "authority_sha256": authority_sha256,
+        "knowledge_revision": metadata.get("knowledge_revision")
+            if type(metadata) is dict else None,
+        "planning_revision": metadata.get("planning_revision")
+            if type(metadata) is dict else None,
+    }
+    current_fact = fact_to_model(conn, fact).model_dump(mode="json")
+    current_step = step_to_model(conn, step, project_id).model_dump(
+        mode="json", by_alias=True,
+    )
+    heartbeat_at = datetime.strptime(
+        committed_heartbeat, "%Y-%m-%dT%H:%M:%SZ",
+    ).replace(tzinfo=timezone.utc)
+    terminal_at = datetime.strptime(
+        event["created_at"], "%Y-%m-%dT%H:%M:%SZ",
+    ).replace(tzinfo=timezone.utc)
+    if (
+        receipt.scope_key != f"project:{project_id}"
+        or receipt.project_id != project_id
+        or receipt.actor_id != actor_id
+        or receipt.submission_key != submission_key
+        or receipt.request_hash != request_hash
+        or (
+            request_hash != expected_hash
+            and not legacy_historical_request_hash
+        )
+        or receipt.method != "POST"
+        or receipt.execution_id != execution["execution_id"]
+        or type(receipt.status_code) is not int
+        or receipt.status_code != 200
+        or type(metadata) is not dict
+        or set(metadata) != metadata_keys
+        or any(
+            type(metadata.get(field)) is not int
+            or not 0 <= metadata[field] <= 2**53 - 1
+            for field in (
+                "project_epoch", "generation", "knowledge_revision",
+                "planning_revision", "event_seq",
+            )
+        )
+        or metadata.get("execution_id") != execution["execution_id"]
+        or metadata["project_epoch"] != execution["project_epoch"]
+        or metadata["generation"] != execution["generation"]
+        or metadata.get("lease_expires_at") != terminal_lease
+        or type(claim_metadata) is not dict
+        or set(claim_metadata) != metadata_keys
+        or any(
+            type(claim_metadata.get(field)) is not int
+            or not 0 <= claim_metadata[field] <= 2**53 - 1
+            for field in (
+                "project_epoch", "generation", "knowledge_revision",
+                "planning_revision", "event_seq",
+            )
+        )
+        or claim_metadata.get("execution_id") != execution["execution_id"]
+        or claim_metadata["project_epoch"] != execution["project_epoch"]
+        or claim_metadata["generation"] != execution["generation"]
+        or type(claim_metadata.get("lease_expires_at")) is not str
+        or metadata["knowledge_revision"] <= claim_metadata["knowledge_revision"]
+        or metadata["planning_revision"] <= claim_metadata["planning_revision"]
+        or metadata["event_seq"] <= claim_metadata["event_seq"]
+        or (
+            max_knowledge_revision is not None
+            and metadata["knowledge_revision"] > max_knowledge_revision
+        )
+        or (
+            max_planning_revision is not None
+            and metadata["planning_revision"] > max_planning_revision
+        )
+        or (max_event_seq is not None and metadata["event_seq"] > max_event_seq)
+        or type(event["event_seq"]) is not int
+        or metadata["event_seq"] != event["event_seq"]
+        or event["actor_id"] != actor_id
+        or event["created_at"] != receipt.created_at
+        or terminal_at < heartbeat_at
+        or not (
+            _strict_json_equal(payload, committed_payload)
+            or (
+                not commitment_required
+                and _strict_json_equal(payload, expected_payload)
+            )
+        )
+        or authority_execution["status"] != "succeeded"
+        or authority_execution["worker"] != committed_request.worker
+        or authority_execution["owner_actor"] != actor_id
+        or authority_execution["finished_at"] != event["created_at"]
+        or authority_execution["revoked_at"] is not None
+        or step["worker"] != committed_request.worker
+        or step["active_execution_id"] is not None
+        or step["last_heartbeat_at"] != event["created_at"]
+        or step["concluded_at"] != event["created_at"]
+        or step["generation"] != authority_execution["generation"]
+        or step["reconciliation_required"] != 0
+        or step["abandoned"] != 0
+        or fact["producer_step_id"] != step_id
+        or fact["producer_execution_id"] != authority_execution["execution_id"]
+        or fact["kind"] != "observation"
+        or fact["description"] != committed_request.description
+        or fact["created_at"] != event["created_at"]
+        or fact_sources != step_sources
+        or not _strict_json_equal(
+            current_fact,
+            result.fact.model_dump(mode="json"),
+        )
+        or not _strict_json_equal(
+            current_step,
+            result.step.model_dump(mode="json", by_alias=True),
+        )
+    ):
+        raise ValueError("conclude evidence differs from receipt")
+    return result
+
+
 def conclude_transition(
     project_id: str,
     step_id: str,
@@ -1286,7 +2115,7 @@ def conclude_transition(
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         owned = conn.execute(
-            "SELECT e.status FROM executions e "
+            "SELECT e.* FROM executions e "
             "JOIN projects p ON p.id = e.project_id "
             "JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
             "WHERE e.execution_id = ? AND e.project_id = ? AND e.step_id = ? "
@@ -1301,8 +2130,19 @@ def conclude_transition(
                 generation,
             ),
         ).fetchone()
-        if owned is None:
+        if owned is None or owned["status"] not in {"claimed", "running", "succeeded"}:
             raise HTTPException(409, "Execute identity is not current")
+        _authority_execution, _authority_lease, committed_heartbeat = (
+            _require_execute_committed_authority(
+                conn,
+                project_id=project_id,
+                step_id=step_id,
+                execution_id=str(execution_id),
+                worker=body.worker,
+                project_epoch=project_epoch,
+                generation=generation,
+            )
+        )
         try:
             receipt = load_receipt(
                 conn,
@@ -1310,44 +2150,47 @@ def conclude_transition(
                 actor_id=actor_id,
                 submission_key=submission_key,
                 request_hash=request_hash,
+                strict_stored_json=True,
             )
-        except IdempotencyConflict as exc:
+        except (
+            IdempotencyConflict, ReceiptStorageError, RecursionError, TypeError,
+            UnicodeError, ValueError, json.JSONDecodeError,
+        ) as exc:
             raise HTTPException(409, "Execute identity is not current") from exc
 
         if receipt is not None:
-            succeeded = conn.execute(
-                "SELECT 1 FROM executions e "
-                "JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
-                "JOIN facts f ON f.project_id = e.project_id AND f.id = s.to_fact_id "
-                "WHERE e.execution_id = ? AND e.project_id = ? AND e.step_id = ? "
-                "AND e.owner_actor = ? AND e.project_epoch = ? AND e.generation = ? "
-                "AND e.status = 'succeeded' AND f.producer_step_id = e.step_id "
-                "AND f.producer_execution_id = e.execution_id",
-                (
-                    str(execution_id),
-                    project_id,
-                    step_id,
-                    actor_id,
-                    project_epoch,
-                    generation,
-                ),
+            revisions = conn.execute(
+                "SELECT knowledge_revision, planning_revision, event_seq FROM projects "
+                "WHERE id = ?",
+                (project_id,),
             ).fetchone()
-            metadata = receipt.response_meta
-            if (
-                succeeded is None
-                or receipt.execution_id != str(execution_id)
-                or (
-                    metadata.get("execution_id"),
-                    metadata.get("project_epoch"),
-                    metadata.get("generation"),
+            try:
+                result = validate_execute_conclude_commitment(
+                    conn,
+                    receipt=receipt,
+                    execution=owned,
+                    submitted=body,
+                    project_id=project_id,
+                    step_id=step_id,
+                    actor_id=actor_id,
+                    submission_key=submission_key,
+                    request_hash=request_hash,
+                    path=path,
+                    max_knowledge_revision=revisions["knowledge_revision"],
+                    max_planning_revision=revisions["planning_revision"],
+                    max_event_seq=revisions["event_seq"],
                 )
-                != (str(execution_id), project_epoch, generation)
-            ):
-                raise HTTPException(409, "Execute identity is not current")
-            result = ConcludeResponse.model_validate(receipt.response_body)
+            except (
+                KeyError, RecursionError, TypeError, UnicodeError, ValueError,
+                ValidationError, json.JSONDecodeError, rfc8785.CanonicalizationError,
+            ) as exc:
+                raise HTTPException(409, "Execute identity is not current") from exc
+            metadata = receipt.response_meta
             response.status_code = receipt.status_code
             replayed = True
         else:
+            if body.finding is not None and body.finding.fact_id is not None:
+                raise HTTPException(422, "Conclude Finding cannot select a Fact")
             fact_row, step_row, finding_row, metadata, accepted_at = conclude_execute(
                 conn,
                 project_id=project_id,
@@ -1359,12 +2202,14 @@ def conclude_transition(
                 worker=body.worker,
                 description=body.description,
                 finding=body.finding,
+                expected_last_heartbeat_at=committed_heartbeat,
             )
             result = ConcludeResponse(
                 fact=fact_to_model(conn, fact_row),
                 step=step_to_model(conn, step_row, project_id),
                 finding=finding_to_model(finding_row) if finding_row is not None else None,
             )
+            response_body = result.model_dump(mode="json", by_alias=True)
             record_receipt(
                 conn,
                 scope_key=f"project:{project_id}",
@@ -1376,10 +2221,50 @@ def conclude_transition(
                 path=path,
                 execution_id=str(execution_id),
                 status_code=200,
-                response_body=result.model_dump(mode="json", by_alias=True),
+                response_body=response_body,
                 response_meta=metadata,
                 created_at=accepted_at,
             )
+            authority_sha256 = receipt_authority_digest(
+                scope_key=f"project:{project_id}",
+                project_id=project_id,
+                actor_id=actor_id,
+                submission_key=submission_key,
+                request_hash=request_hash,
+                method="POST",
+                path=path,
+                execution_id=str(execution_id),
+                status_code=200,
+                response_body=response_body,
+                response_meta=metadata,
+                created_at=accepted_at,
+            )
+            terminal_payload: dict[str, object] = {
+                "step_id": step_id,
+                "fact_id": result.fact.id,
+                "authority_sha256": authority_sha256,
+                "knowledge_revision": metadata["knowledge_revision"],
+                "planning_revision": metadata["planning_revision"],
+            }
+            if result.finding is not None:
+                terminal_payload["finding_id"] = result.finding.id
+            committed = conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? "
+                "AND event_seq = ? AND execution_id = ? AND type = 'step.finished'",
+                (
+                    json.dumps(
+                        terminal_payload,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    ),
+                    project_id,
+                    metadata["event_seq"],
+                    str(execution_id),
+                ),
+            )
+            if committed.rowcount != 1:
+                raise HTTPException(409, "Execute conclude transition is invalid")
 
     response.headers["X-Rabbit-Execution-Id"] = str(metadata["execution_id"])
     response.headers["X-Rabbit-Project-Epoch"] = str(metadata["project_epoch"])

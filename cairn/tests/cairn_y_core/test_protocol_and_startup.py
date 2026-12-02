@@ -54,7 +54,7 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
     second = runner.invoke(main, ["migrate", "--db-path", str(path)])
 
     assert first.exit_code == 0, first.output
-    assert "migration 9 applied" in first.output
+    assert "migration 10 applied" in first.output
     assert second.exit_code == 0, second.output
     assert "already current" in second.output
     with db.get_conn() as conn:
@@ -71,6 +71,7 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
         (db.V7_SCHEMA_VERSION, db.V7_SOURCE_ID, db.V7_MIGRATION_CHECKSUM),
         (db.V8_SCHEMA_VERSION, db.V8_SOURCE_ID, db.V8_MIGRATION_CHECKSUM),
         (db.V9_SCHEMA_VERSION, db.V9_SOURCE_ID, db.V9_MIGRATION_CHECKSUM),
+        (db.V10_SCHEMA_VERSION, db.V10_SOURCE_ID, db.V10_MIGRATION_CHECKSUM),
     ]
 
 
@@ -188,6 +189,16 @@ def test_scheduling_project_client_validates_body_with_same_read_metadata() -> N
     assert scheduling.reconciliation_required_step_ids == ("s001",)
     assert scheduling.decision_trigger == "event"
 
+    with pytest.raises(ValueError, match="ProjectDetail"):
+        validate_scheduling_project_response(
+            detail.model_dump(mode="json", by_alias=True),
+            headers | {
+                "X-Rabbit-Scheduling-Step-Generations": '{"s001":0}',
+                "X-Rabbit-Scheduling-Step-Generations-Format": "claimable-v2",
+            },
+            project_id="proj_001",
+        )
+
     headers["X-Rabbit-Scheduling-Unclaimed-Step-Count"] = "1"
     with pytest.raises(ValueError, match="does not match"):
         client.get_project_for_scheduling("proj_001")
@@ -248,6 +259,217 @@ def test_marked_complete_generation_map_rejects_missing_or_ordinary_only_shape()
             body,
             base | {"X-Rabbit-Scheduling-Step-Generations": '{"s002":3}'},
             project_id="proj_001",
+        )
+
+
+def test_claimable_v2_map_can_exclude_unexposed_stale_step_pointer() -> None:
+    stale_public_shape = make_step("s001")
+    stale_public_shape.worker = None
+    claimable = make_step("s002")
+    claimable.worker = None
+    detail = make_project(steps=[stale_public_shape, claimable])
+    body = detail.model_dump(mode="json", by_alias=True)
+    headers = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": "1",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+        "X-Rabbit-Scheduling-Decision-Trigger": "event",
+        "X-Rabbit-Scheduling-Step-Generations": '{"s002":4}',
+        "X-Rabbit-Scheduling-Step-Generations-Format": "claimable-v2",
+    }
+
+    scheduling = validate_scheduling_project_response(
+        body, headers, project_id="proj_001",
+    )
+    assert scheduling.unclaimed_step_count == 1
+    assert scheduling.authoritative_ordinary_step_generations == {"s002": 4}
+    assert scheduling.decision_trigger == "event"
+
+    with pytest.raises(ValueError, match="malformed"):
+        validate_scheduling_project_response(
+            body,
+            headers | {"X-Rabbit-Scheduling-Step-Generations": "{}"},
+            project_id="proj_001",
+        )
+
+
+def test_claimable_v2_pagination_metadata_is_strict_and_client_echoes_fence() -> None:
+    steps = [
+        make_step(f"s{index:03d}").model_copy(update={
+            "worker": None,
+            "priority": 66 - index,
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+        for index in range(1, 66)
+    ]
+    detail = make_project(steps=steps)
+    body = detail.model_dump(mode="json", by_alias=True)
+    base = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": "65",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+        "X-Rabbit-Scheduling-Decision-Trigger": "none",
+        "X-Rabbit-Scheduling-Step-Generations-Format": "claimable-v2",
+        "X-Rabbit-Scheduling-Step-Snapshot-Event-Seq": "7",
+        "X-Rabbit-Scheduling-Claim-Receipt-Replay": "route-v1",
+    }
+    first_headers = base | {
+        "X-Rabbit-Scheduling-Step-Generations": json.dumps(
+            {step.id: 3 for step in steps[:64]}, separators=(",", ":"),
+        ),
+        "X-Rabbit-Scheduling-Step-Page-Offset": "0",
+        "X-Rabbit-Scheduling-Step-Next-Offset": "64",
+    }
+    second_headers = base | {
+        "X-Rabbit-Scheduling-Step-Generations": '{"s065":3}',
+        "X-Rabbit-Scheduling-Step-Page-Offset": "64",
+    }
+
+    first = validate_scheduling_project_response(
+        body, first_headers, project_id="proj_001",
+    )
+    second = validate_scheduling_project_response(
+        body,
+        second_headers,
+        project_id="proj_001",
+        expected_page_offset=64,
+        expected_snapshot_event_seq=7,
+    )
+    assert first.pagination_supported
+    assert first.claim_receipt_replay_supported
+    assert first.next_ordinary_step_offset == 64
+    assert second.ordinary_step_page_offset == 64
+    assert second.claim_receipt_replay_supported
+    assert second.authoritative_ordinary_step_generations == {"s065": 3}
+
+    legacy_headers = {
+        key: value for key, value in first_headers.items()
+        if key not in {
+            "X-Rabbit-Scheduling-Step-Page-Offset",
+            "X-Rabbit-Scheduling-Step-Snapshot-Event-Seq",
+            "X-Rabbit-Scheduling-Step-Next-Offset",
+        }
+    } | {"X-Rabbit-Scheduling-Step-Generations-Format": "complete-v1"}
+    legacy_bounded = validate_scheduling_project_response(
+        body,
+        legacy_headers,
+        project_id="proj_001",
+    )
+    assert legacy_bounded.generation_map_complete
+    assert len(legacy_bounded.authoritative_ordinary_step_generations) == 64
+    assert not legacy_bounded.ordinary_admission_complete
+    assert len(legacy_bounded.step_generations) == 64
+    with pytest.raises(ValueError, match="ProjectDetail"):
+        validate_scheduling_project_response(
+            body | {"reconciliation_required_step_ids": ["s065"]},
+            legacy_headers,
+            project_id="proj_001",
+        )
+
+    malformed = [
+        {key: value for key, value in first_headers.items()
+         if key != "X-Rabbit-Scheduling-Step-Snapshot-Event-Seq"},
+        {
+            key: value for key, value in first_headers.items()
+            if key not in {
+                "X-Rabbit-Scheduling-Step-Page-Offset",
+                "X-Rabbit-Scheduling-Step-Snapshot-Event-Seq",
+                "X-Rabbit-Scheduling-Step-Next-Offset",
+            }
+        },
+        first_headers | {"X-Rabbit-Scheduling-Step-Page-Offset": "00"},
+        first_headers | {"X-Rabbit-Scheduling-Step-Next-Offset": "63"},
+        first_headers | {
+            "X-Rabbit-Scheduling-Claim-Receipt-Replay": "future-v2",
+        },
+        first_headers | {
+            "X-Rabbit-Scheduling-Step-Generations": json.dumps(
+                {step.id: 3 for step in steps[:63]}, separators=(",", ":"),
+            ),
+        },
+        first_headers | {
+            "X-Rabbit-Scheduling-Step-Generations": json.dumps(
+                {step.id: 3 for step in [steps[1], steps[0], *steps[2:64]]},
+                separators=(",", ":"),
+            ),
+        },
+        first_headers | {
+            "X-Rabbit-Scheduling-Step-Generations": (
+                "[" * 2_000 + "0" + "]" * 2_000
+            ),
+        },
+    ]
+    for headers in malformed:
+        with pytest.raises(ValueError, match="malformed"):
+            validate_scheduling_project_response(
+                body, headers, project_id="proj_001",
+            )
+    with pytest.raises(ValueError, match="malformed"):
+        validate_scheduling_project_response(
+            body, second_headers, project_id="proj_001",
+        )
+    with pytest.raises(ValueError, match="ProjectDetail"):
+        validate_scheduling_project_response(
+            body | {"reconciliation_required_step_ids": ["s065"]},
+            second_headers,
+            project_id="proj_001",
+            expected_page_offset=64,
+            expected_snapshot_event_seq=7,
+        )
+    with pytest.raises(ValueError, match="malformed"):
+        validate_scheduling_project_response(
+            body,
+            second_headers,
+            project_id="proj_001",
+            expected_page_offset=64,
+            expected_snapshot_event_seq=8,
+        )
+
+    calls: list[dict | None] = []
+
+    class Response:
+        status_code = 200
+        headers = second_headers
+
+        @staticmethod
+        def json():
+            return body
+
+        @staticmethod
+        def raise_for_status():
+            return None
+
+    class Session:
+        @staticmethod
+        def get(*_args, **kwargs):
+            calls.append(kwargs.get("params"))
+            return Response()
+
+    client = CairnClient("http://server")
+    client._local.session = Session()
+    page = client.get_project_scheduling_page(
+        "proj_001", offset=64, event_seq=7,
+    )
+    assert page.authoritative_ordinary_step_generations == {"s065": 3}
+    assert calls == [{
+        "scheduling_step_offset": "64",
+        "scheduling_step_event_seq": "7",
+    }]
+
+    class RecursiveResponse(Response):
+        @staticmethod
+        def json():
+            raise RecursionError("nested scheduling body")
+
+    class RecursiveSession:
+        @staticmethod
+        def get(*_args, **_kwargs):
+            return RecursiveResponse()
+
+    client._local.session = RecursiveSession()
+    with pytest.raises(ValueError, match="recursively malformed"):
+        client.get_project_scheduling_page(
+            "proj_001", offset=64, event_seq=7,
         )
 
 
@@ -356,9 +578,11 @@ def test_claim_step_retries_transport_once_with_same_key_and_copies_headers() ->
     class Session:
         def __init__(self) -> None:
             self.calls = []
+            self.urls = []
 
         def request(self, *_args, **kwargs):
             self.calls.append(kwargs)
+            self.urls.append(_args[1])
             if len(self.calls) == 1:
                 raise requests.ConnectionError("response lost")
             return Response()
@@ -378,6 +602,18 @@ def test_claim_step_retries_transport_once_with_same_key_and_copies_headers() ->
         "stable-key",
     ]
     assert identity.generation == 3
+
+    session.calls.clear()
+    replay = client.replay_step_claim_receipt(
+        "proj_001", "s001", "worker", "stable-key",
+    )
+    assert replay.ok
+    assert len(session.calls) == 2
+    assert all(
+        call["headers"] == {"Idempotency-Key": "stable-key"}
+        for call in session.calls
+    )
+    assert all(url.endswith("/claim/receipt") for url in session.urls[-2:])
 
 
 def test_claim_step_returns_uncertain_for_malformed_success_json() -> None:

@@ -20,6 +20,7 @@ from cairn.dispatcher.protocol.client import (
     ExecuteExecutionState,
     ProjectEvidenceHistoryInvalid,
     ProjectEvidenceProjectionTooLarge,
+    SchedulingMetadataUnavailable,
     SchedulingProjectDetail,
     validate_scheduling_project_response,
 )
@@ -171,6 +172,18 @@ def test_count_only_quarantine_blocks_only_affected_project_and_warns(caplog) ->
     loop.client = type(
         "Client", (), {
             "get_project": lambda _self, project_id: projects[project_id],
+            "get_project_for_scheduling": lambda _self, project_id: (
+                SchedulingProjectDetail(
+                    projects[project_id],
+                    0 if project_id == "proj_001" else 1,
+                    1 if project_id == "proj_001" else 0,
+                    ("s001",) if project_id == "proj_001" else (),
+                    None,
+                    {} if project_id == "proj_001" else {"s001": 0},
+                    {} if project_id == "proj_001" else {"s001": 0},
+                    True,
+                )
+            ),
             "export_project": lambda _self, _project_id: "graph",
         },
     )()
@@ -178,7 +191,9 @@ def test_count_only_quarantine_blocks_only_affected_project_and_warns(caplog) ->
         "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
     )()
     dispatched: list[str] = []
-    loop._dispatch_execute = lambda project, *_args: dispatched.append(project.project.id) or True
+    loop._dispatch_execute = (
+        lambda project, *_args, **_kwargs: dispatched.append(project.project.id) or True
+    )
     payload = _summary(
         reconciliation_required_count=1,
         reconciliation_required_step_ids=["s001"],
@@ -195,6 +210,56 @@ def test_count_only_quarantine_blocks_only_affected_project_and_warns(caplog) ->
     assert not count_only.reconciliation_sample_complete
     assert dispatched == ["proj_002"]
     assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
+
+
+def test_legacy_summary_cannot_bypass_fresh_claim_scheduling_admission() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop._scheduling_views = {}
+    loop._scheduling_ordinary_step_generations = {}
+    loop.step_recovery = None
+    loop.decision_recovery = None
+    project = make_project(steps=[make_step()])
+    project.steps[0].worker = None
+    scheduling_calls: list[str] = []
+
+    class Client:
+        @staticmethod
+        def get_project_for_scheduling(project_id: str) -> SchedulingProjectDetail:
+            scheduling_calls.append(project_id)
+            raise SchedulingMetadataUnavailable(project)
+
+        @staticmethod
+        def get_project(_project_id: str):
+            raise AssertionError("plain ProjectDetail must not authorize a fresh Claim")
+
+        @staticmethod
+        def export_project(_project_id: str) -> str:
+            return "graph"
+
+    loop.client = Client()
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    dispatched: list[str] = []
+    loop._dispatch_execute = (
+        lambda _project, _graph, step, **_kwargs:
+            dispatched.append(step.id) or True
+    )
+    payload = _summary(
+        step_count=1,
+        unclaimed_step_count=1,
+        reconciliation_required_count=0,
+    ).model_dump(mode="json")
+    payload.pop("reconciliation_required_step_ids")
+    legacy_summary = ProjectSummary.model_validate(payload)
+
+    assert loop._try_dispatch_project(legacy_summary) is False
+    assert scheduling_calls == [project.project.id]
+    assert dispatched == []
 
 
 def test_headerless_scheduling_detail_blocks_only_affected_project_and_warns_once(
@@ -224,7 +289,10 @@ def test_headerless_scheduling_detail_blocks_only_affected_project_and_warns_onc
                     {},
                     project_id=project_id,
                 )
-            return SchedulingProjectDetail(ordinary, 1, 0, (), None)
+            return SchedulingProjectDetail(
+                ordinary, 1, 0, (), None,
+                {"s001": 0}, {"s001": 0}, True,
+            )
 
         @staticmethod
         def export_project(_project_id: str) -> str:
@@ -235,7 +303,9 @@ def test_headerless_scheduling_detail_blocks_only_affected_project_and_warns_onc
         "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
     )()
     dispatched: list[str] = []
-    loop._dispatch_execute = lambda project, *_args: dispatched.append(project.project.id) or True
+    loop._dispatch_execute = (
+        lambda project, *_args, **_kwargs: dispatched.append(project.project.id) or True
+    )
     affected_summary = _summary(reconciliation_required_count=1)
     ordinary_summary = _summary(
         id="proj_002", step_count=1, unclaimed_step_count=1,
@@ -284,7 +354,11 @@ def test_partial_scheduling_metadata_caches_rejection_but_rereads_success(
                 "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
             }
             if project_id == "proj_002":
-                headers["X-Rabbit-Scheduling-Decision-Trigger"] = "none"
+                headers.update({
+                    "X-Rabbit-Scheduling-Decision-Trigger": "none",
+                    "X-Rabbit-Scheduling-Step-Generations": '{"s001":0}',
+                    "X-Rabbit-Scheduling-Step-Generations-Format": "complete-v1",
+                })
             return validate_scheduling_project_response(
                 project.model_dump(mode="json", by_alias=True),
                 headers,
@@ -307,7 +381,7 @@ def test_partial_scheduling_metadata_caches_rejection_but_rereads_success(
     )()
     dispatched: list[str] = []
 
-    def dispatch_once(project, *_args) -> bool:
+    def dispatch_once(project, *_args, **_kwargs) -> bool:
         if project.project.id in dispatched:
             return False
         dispatched.append(project.project.id)
@@ -330,6 +404,370 @@ def test_partial_scheduling_metadata_caches_rejection_but_rereads_success(
     assert calls.count("proj_002") > 1
     assert dispatched == ["proj_002"]
     assert len([r for r in caplog.records if "scheduling_metadata_invalid" in r.message]) == 1
+
+
+def test_claimable_v2_excludes_stale_pointer_from_fresh_execute_selection() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.step_recovery = None
+    loop.decision_recovery = None
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    stale = make_step().model_copy(update={
+        "worker": None,
+        "priority": 100,
+        "created_at": "2026-01-01T00:00:00Z",
+    })
+    claimable = make_step().model_copy(update={
+        "id": "s002",
+        "worker": None,
+        "priority": 1,
+        "created_at": "2026-01-02T00:00:00Z",
+    })
+    project = make_project(steps=[stale, claimable])
+
+    class Client:
+        @staticmethod
+        def get_project_for_scheduling(project_id: str) -> SchedulingProjectDetail:
+            return validate_scheduling_project_response(
+                project.model_dump(mode="json", by_alias=True),
+                {
+                    "X-Rabbit-Scheduling-Unclaimed-Step-Count": "1",
+                    "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+                    "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+                    "X-Rabbit-Scheduling-Decision-Trigger": "none",
+                    "X-Rabbit-Scheduling-Step-Generations": '{"s002":4}',
+                    "X-Rabbit-Scheduling-Step-Generations-Format": "claimable-v2",
+                },
+                project_id=project_id,
+            )
+
+        @staticmethod
+        def export_project(_project_id: str) -> str:
+            return "graph"
+
+    loop.client = Client()
+    dispatched: list[str] = []
+    loop._dispatch_execute = (
+        lambda _project, _graph, step, **_kwargs: dispatched.append(step.id) or True
+    )
+
+    assert loop._try_dispatch_project(_summary(
+        step_count=2,
+        unclaimed_step_count=1,
+        reconciliation_required_count=0,
+    )) is True
+    assert dispatched == ["s002"]
+
+
+def test_claimable_v2_continuation_reaches_tail_after_locally_blocked_prefix(
+    tmp_path,
+) -> None:
+    steps = [
+        make_step().model_copy(update={
+            "id": f"s{index:03d}",
+            "worker": None,
+            "priority": 66 - index,
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+        for index in range(1, 66)
+    ]
+    project = make_project(steps=steps)
+    body = project.model_dump(mode="json", by_alias=True)
+    common_headers = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": "65",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+        "X-Rabbit-Scheduling-Decision-Trigger": "none",
+        "X-Rabbit-Scheduling-Step-Generations-Format": "claimable-v2",
+        "X-Rabbit-Scheduling-Step-Snapshot-Event-Seq": "7",
+    }
+    first = validate_scheduling_project_response(
+        body,
+        common_headers | {
+            "X-Rabbit-Scheduling-Step-Generations": json.dumps(
+                {step.id: 3 for step in steps[:64]}, separators=(",", ":"),
+            ),
+            "X-Rabbit-Scheduling-Step-Page-Offset": "0",
+            "X-Rabbit-Scheduling-Step-Next-Offset": "64",
+        },
+        project_id=project.project.id,
+    )
+    second = validate_scheduling_project_response(
+        body,
+        common_headers | {
+            "X-Rabbit-Scheduling-Step-Generations": '{"s065":3}',
+            "X-Rabbit-Scheduling-Step-Page-Offset": "64",
+        },
+        project_id=project.project.id,
+        expected_page_offset=64,
+        expected_snapshot_event_seq=7,
+    )
+    legacy_bounded = validate_scheduling_project_response(
+        body,
+        {
+            key: value for key, value in common_headers.items()
+            if key != "X-Rabbit-Scheduling-Step-Snapshot-Event-Seq"
+        } | {
+            "X-Rabbit-Scheduling-Step-Generations": json.dumps(
+                {step.id: 3 for step in steps[:64]}, separators=(",", ":"),
+            ),
+            "X-Rabbit-Scheduling-Step-Generations-Format": "complete-v1",
+        },
+        project_id=project.project.id,
+    )
+    store = StepRecoveryStore(tmp_path / "blocked-prefix")
+    for step in steps[:64]:
+        record = _summary_pending_recovery_record(project, step, project_epoch=0)
+        store.save({
+            **record,
+            "status": "needs_attention",
+            "reason": "claim_rejected",
+        })
+
+    page_calls: list[tuple[int, int]] = []
+
+    class Client:
+        @staticmethod
+        def get_project_for_scheduling(_project_id: str) -> SchedulingProjectDetail:
+            return first
+
+        @staticmethod
+        def get_project_scheduling_page(
+            _project_id: str, *, offset: int, event_seq: int,
+        ) -> SchedulingProjectDetail:
+            page_calls.append((offset, event_seq))
+            return second
+
+        @staticmethod
+        def export_project(_project_id: str) -> str:
+            return "graph"
+
+    def loop_with(client) -> tuple[DispatcherLoop, list[str]]:
+        loop = DispatcherLoop.__new__(DispatcherLoop)
+        loop.config = make_config()
+        loop.futures = {}
+        loop._cleanup_pending = set()
+        loop._log_state = {}
+        loop._scheduling_views = {}
+        loop._scheduling_ordinary_step_generations = {}
+        loop.step_recovery = store
+        loop.decision_recovery = None
+        loop.container_manager = SimpleNamespace(container_name=lambda project_id: project_id)
+        loop.client = client
+        dispatched: list[str] = []
+        loop._dispatch_execute = (
+            lambda _project, _graph, step, **_kwargs:
+                dispatched.append(step.id) or True
+        )
+        return loop, dispatched
+
+    summary = _summary(
+        step_count=65,
+        unclaimed_step_count=65,
+        reconciliation_required_count=0,
+    )
+    loop, dispatched = loop_with(Client())
+    assert loop._try_dispatch_project(summary) is True
+    assert page_calls == [(64, 7)]
+    assert dispatched == ["s065"]
+    assert loop._scheduling_ordinary_step_generations[project.project.id] == {
+        step.id: 3 for step in steps
+    }
+    assert loop._scheduling_views == {}
+    assert loop._try_dispatch_project(summary) is True
+    assert page_calls == [(64, 7), (64, 7)]
+    assert dispatched == ["s065", "s065"]
+
+    class BrokenClient(Client):
+        @staticmethod
+        def get_project_scheduling_page(
+            _project_id: str, *, offset: int, event_seq: int,
+        ) -> SchedulingProjectDetail:
+            raise ValueError("changed scheduling snapshot")
+
+    blocked_loop, blocked_dispatches = loop_with(BrokenClient())
+    assert blocked_loop._try_dispatch_project(summary) is False
+    assert blocked_dispatches == []
+    assert blocked_loop._scheduling_ordinary_step_generations[project.project.id] == {}
+
+    class LegacyBoundedClient(Client):
+        @staticmethod
+        def get_project_for_scheduling(
+            _project_id: str,
+        ) -> SchedulingProjectDetail:
+            return legacy_bounded
+
+    legacy_loop, legacy_dispatches = loop_with(LegacyBoundedClient())
+    assert legacy_loop._try_dispatch_project(summary) is False
+    assert legacy_dispatches == []
+
+
+def test_claimable_v2_continuation_rejects_changed_step_eligibility() -> None:
+    steps = [
+        make_step().model_copy(update={
+            "id": f"s{index:03d}",
+            "worker": None,
+            "priority": 67 - index,
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+        for index in range(1, 67)
+    ]
+    project = make_project(steps=steps)
+    changed_project = project.model_copy(deep=True)
+    changed_project.steps[0].worker = "other-worker"
+    common_headers = {
+        "X-Rabbit-Scheduling-Unclaimed-Step-Count": "65",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+        "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+        "X-Rabbit-Scheduling-Decision-Trigger": "none",
+        "X-Rabbit-Scheduling-Step-Generations-Format": "claimable-v2",
+        "X-Rabbit-Scheduling-Step-Snapshot-Event-Seq": "7",
+    }
+    first = validate_scheduling_project_response(
+        project.model_dump(mode="json", by_alias=True),
+        common_headers | {
+            "X-Rabbit-Scheduling-Step-Generations": json.dumps(
+                {step.id: 3 for step in steps[:64]}, separators=(",", ":"),
+            ),
+            "X-Rabbit-Scheduling-Step-Page-Offset": "0",
+            "X-Rabbit-Scheduling-Step-Next-Offset": "64",
+        },
+        project_id=project.project.id,
+    )
+    contradictory = validate_scheduling_project_response(
+        changed_project.model_dump(mode="json", by_alias=True),
+        common_headers | {
+            "X-Rabbit-Scheduling-Step-Generations": '{"s065":3}',
+            "X-Rabbit-Scheduling-Step-Page-Offset": "64",
+        },
+        project_id=project.project.id,
+        expected_page_offset=64,
+        expected_snapshot_event_seq=7,
+    )
+
+    class Client:
+        @staticmethod
+        def get_project_for_scheduling(_project_id: str) -> SchedulingProjectDetail:
+            return first
+
+        @staticmethod
+        def get_project_scheduling_page(
+            _project_id: str, *, offset: int, event_seq: int,
+        ) -> SchedulingProjectDetail:
+            assert (offset, event_seq) == (64, 7)
+            return contradictory
+
+        @staticmethod
+        def export_project(_project_id: str) -> str:
+            return "graph"
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop._scheduling_views = {}
+    loop._scheduling_ordinary_step_generations = {}
+    loop.step_recovery = None
+    loop.decision_recovery = None
+    loop.container_manager = SimpleNamespace(
+        container_name=lambda project_id: project_id,
+    )
+    loop.client = Client()
+    dispatched: list[str] = []
+    loop._dispatch_execute = (
+        lambda _project, _graph, step, **_kwargs:
+            dispatched.append(step.id) or True
+    )
+
+    assert loop._try_dispatch_project(_summary(
+        step_count=66,
+        unclaimed_step_count=65,
+        reconciliation_required_count=0,
+    )) is False
+    assert dispatched == []
+    assert loop._scheduling_ordinary_step_generations[project.project.id] == {}
+
+
+def test_rolled_claim_pending_does_not_bypass_claimable_v2_selection() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.decision_recovery = None
+    loop.container_manager = type(
+        "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
+    )()
+    stale = make_step().model_copy(update={
+        "worker": None,
+        "priority": 100,
+        "created_at": "2026-01-01T00:00:00Z",
+    })
+    claimable = make_step().model_copy(update={
+        "id": "s002",
+        "worker": None,
+        "priority": 1,
+        "created_at": "2026-01-02T00:00:00Z",
+    })
+    project = make_project(steps=[stale, claimable])
+    project.project.project_epoch = 2
+    stale_record = {
+        "status": "claim_pending",
+        "submission_key": "epoch-zero-key",
+        "claim_project_epoch": 0,
+        "execution_id": None,
+        "retry_after": 0,
+    }
+
+    class Client:
+        @staticmethod
+        def get_project_for_scheduling(project_id: str) -> SchedulingProjectDetail:
+            return validate_scheduling_project_response(
+                project.model_dump(mode="json", by_alias=True),
+                {
+                    "X-Rabbit-Scheduling-Unclaimed-Step-Count": "1",
+                    "X-Rabbit-Scheduling-Reconciliation-Required-Count": "0",
+                    "X-Rabbit-Scheduling-Reconciliation-Required-Step-Ids": "[]",
+                    "X-Rabbit-Scheduling-Decision-Trigger": "none",
+                    "X-Rabbit-Scheduling-Step-Generations": '{"s002":4}',
+                    "X-Rabbit-Scheduling-Step-Generations-Format": "claimable-v2",
+                },
+                project_id=project_id,
+            )
+
+        @staticmethod
+        def export_project(_project_id: str) -> str:
+            return "graph"
+
+    loop.client = Client()
+    loop.step_recovery = type(
+        "Store", (), {
+            "for_step": lambda _self, _project, step: (
+                stale_record if step.id == stale.id else None
+            ),
+            "eligible": staticmethod(lambda _record: True),
+            "save": lambda _self, value: stale_record.update(value),
+        },
+    )()
+    dispatched: list[str] = []
+    loop._dispatch_execute = (
+        lambda _project, _graph, step, **_kwargs: dispatched.append(step.id) or True
+    )
+
+    assert loop._try_dispatch_project(_summary(
+        project_epoch=2,
+        step_count=2,
+        unclaimed_step_count=1,
+        reconciliation_required_count=0,
+    )) is True
+    assert dispatched == ["s002"]
+    assert stale_record["submission_key"] == "epoch-zero-key"
 
 
 def test_scheduling_metadata_unavailable_is_owned_until_valid_read_or_deletion(caplog) -> None:
@@ -1595,7 +2033,9 @@ def test_execute_recovery_refuses_epoch_that_did_not_cross_stop_and_resume(tmp_p
         AssertionError("stale recovery must be rejected before worker selection")
     )
 
-    assert loop._dispatch_execute(project, "graph", step) is False
+    assert loop._dispatch_execute(
+        project, "graph", step, fresh_claim_allowed=False,
+    ) is False
     record = store.for_step(project, step)
     assert record is not None
     assert record["status"] == "needs_attention"
@@ -1623,6 +2063,206 @@ def test_execute_recovery_epoch_change_without_step_approval_stays_blocked(tmp_p
     assert saved is not None
     assert saved["status"] == "needs_attention"
     assert saved["reason"] == "stale_project_epoch"
+
+
+def test_rolled_preclaim_cannot_allocate_new_key_without_fresh_admission(
+    tmp_path,
+) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    project.project.project_epoch = 2
+    store = StepRecoveryStore(tmp_path / "recovery")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        status="claim_pending",
+        execution_id=None,
+        claim_project_epoch=0,
+        submission_key="epoch-zero-key",
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    loop._scheduling_ordinary_step_generations = {project.project.id: {}}
+    loop._select_worker = lambda *_args, **_kwargs: pytest.fail(
+        "fresh admission must be checked before worker selection"
+    )
+
+    assert loop._dispatch_execute(
+        project,
+        "graph",
+        step,
+        fresh_claim_allowed=False,
+    ) is False
+    assert store.load(project.project.id, step.id) is None
+    archived = list(store.root.glob("archived-*.json"))
+    assert len(archived) == 1
+    assert "epoch-zero-key" in archived[0].read_text()
+
+
+def test_claim_pending_without_current_admission_uses_receipt_only(
+    tmp_path,
+) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / "receipt-only")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        status="claim_pending",
+        execution_id=None,
+        claim_project_epoch=0,
+        submission_key="stable-receipt-key",
+    )
+    store.save(record)
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    worker = loop.config.workers[0]
+    loop._select_worker = lambda *_args, **_kwargs: WorkerSelection(
+        worker=worker,
+        blocked_busy=[],
+        blocked_unhealthy=[],
+        blocked_rejected=[],
+        blocked_failed=[],
+        blocked_task_type=[],
+    )
+    receipt_calls: list[tuple[str, str, str, str]] = []
+
+    class Client:
+        @staticmethod
+        def claim_step(*_args, **_kwargs):
+            raise AssertionError("a receipt retry must not create an execution")
+
+        @staticmethod
+        def replay_step_claim_receipt(*args):
+            receipt_calls.append(args)
+            return ApiResult(
+                409,
+                {"detail": {"code": "CLAIM_RECEIPT_NOT_FOUND"}},
+            )
+
+    loop.client = Client()
+    loop._clear_log_state = lambda _scope: None
+    before_miss = time.time()
+
+    assert loop._dispatch_execute(
+        project, "graph", step, fresh_claim_allowed=False,
+    ) is False
+    assert receipt_calls == [(
+        project.project.id,
+        step.id,
+        worker.name,
+        "stable-receipt-key",
+    )]
+    saved = store.for_step(project, step)
+    assert saved is not None
+    assert saved["status"] == "claim_pending"
+    assert saved["reason"] == "claim_receipt_not_committed"
+    assert saved["submission_key"] == "stable-receipt-key"
+    assert saved["retry_after"] >= (
+        before_miss + loop.config.runtime.interval + 1
+    )
+
+
+@pytest.mark.parametrize(("reason", "replay_supported"), [
+    ("claim_receipt_not_committed", True),
+    ("claim_response_invalid", False),
+    ("claim_receipt_replay_unsupported", False),
+    ("claim_receipt_replay_unsupported", True),
+])
+def test_unreplayable_receipt_journal_yields_to_lower_admitted_step(
+    tmp_path, reason: str, replay_supported: bool,
+) -> None:
+    blocked = make_step().model_copy(update={
+        "worker": "other-worker",
+        "priority": 100,
+    })
+    admitted = make_step().model_copy(update={
+        "id": "s002",
+        "worker": None,
+        "priority": 1,
+    })
+    project = make_project(steps=[blocked, admitted])
+    store = StepRecoveryStore(tmp_path / "receipt-yield")
+    record = _summary_pending_recovery_record(project, blocked, project_epoch=0)
+    record.update(
+        status="claim_pending",
+        execution_id=None,
+        claim_project_epoch=0,
+        submission_key="blocked-receipt-key",
+        reason=reason,
+        retry_after=0,
+    )
+    store.save(record)
+    scheduling = SchedulingProjectDetail(
+        project,
+        1,
+        0,
+        (),
+        None,
+        {admitted.id: 0},
+        {admitted.id: 0},
+        True,
+        claim_receipt_replay_supported=replay_supported,
+    )
+
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.step_recovery = store
+    loop.decision_recovery = None
+    loop.container_manager = SimpleNamespace(
+        container_name=lambda project_id: project_id,
+    )
+    scheduling_views = [scheduling]
+    loop._project_scheduling_view = lambda _summary: (
+        project, scheduling_views[0], True,
+    )
+    loop.client = SimpleNamespace(
+        export_project=lambda _project_id: "graph",
+        replay_step_claim_receipt=lambda *_args: pytest.fail(
+            "a definitive miss must await fresh admission"
+        ),
+    )
+    dispatched: list[tuple[str, bool]] = []
+    loop._dispatch_execute = (
+        lambda _project, _graph, step, *, fresh_claim_allowed:
+            dispatched.append((step.id, fresh_claim_allowed)) or True
+    )
+
+    assert loop._try_dispatch_project(_summary(
+        step_count=2,
+        working_step_count=1,
+        unclaimed_step_count=1,
+    )) is True
+    assert dispatched == [(admitted.id, True)]
+    assert store.for_step(project, blocked)["submission_key"] == (
+        "blocked-receipt-key"
+    )
+
+    if replay_supported:
+        scheduling_views[0] = SchedulingProjectDetail(
+            project,
+            0,
+            0,
+            (),
+            None,
+            {},
+            {},
+            True,
+            claim_receipt_replay_supported=True,
+        )
+        assert loop._try_dispatch_project(_summary(
+            step_count=2,
+            working_step_count=2,
+            unclaimed_step_count=0,
+        )) is True
+        assert dispatched[-1] == (blocked.id, False)
 
 
 def test_execute_recovery_after_safe_resume_starts_fresh_claim(tmp_path) -> None:
@@ -1692,7 +2332,9 @@ def test_execute_recovery_after_safe_resume_starts_fresh_claim(tmp_path) -> None
     assert loop._step_ready(
         project.project.id, step.id, project=project, step=step,
     ) is True
-    assert loop._dispatch_execute(project, "graph", step) is True
+    assert loop._dispatch_execute(
+        project, "graph", step, fresh_claim_allowed=True,
+    ) is True
 
     record = store.for_step(project, step)
     assert record is not None
@@ -1770,7 +2412,9 @@ def test_dispatch_execute_refuses_malformed_claim_identity_without_submitting() 
     )()
     project = make_project(steps=[make_step()])
 
-    assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
+    assert loop._dispatch_execute(
+        project, "graph", project.steps[0], fresh_claim_allowed=True,
+    ) is False
 
 
 @pytest.mark.parametrize(
@@ -1837,7 +2481,9 @@ def test_dispatch_execute_rejects_mutated_sdk_routing_without_stopping_scheduler
     )()
     project = make_project(steps=[make_step()])
 
-    assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
+    assert loop._dispatch_execute(
+        project, "graph", project.steps[0], fresh_claim_allowed=True,
+    ) is False
 
 
 def test_dispatch_execute_submits_validated_sdk_snapshot_when_live_worker_mutates_during_claim() -> None:
@@ -1883,7 +2529,9 @@ def test_dispatch_execute_submits_validated_sdk_snapshot_when_live_worker_mutate
     loop._clear_project_log_state = lambda _project_id: None
     project = make_project(steps=[make_step()])
 
-    assert loop._dispatch_execute(project, "graph", project.steps[0]) is True
+    assert loop._dispatch_execute(
+        project, "graph", project.steps[0], fresh_claim_allowed=True,
+    ) is True
 
     task_worker = submitted[0][0][7]
     assert task_worker is not live_worker
@@ -1960,7 +2608,9 @@ def test_dispatch_execute_skips_mutated_sdk_worker_and_claims_with_healthy_worke
     )
     assert pinned.worker is None
     assert pinned.blocked_unhealthy == ["malformed-sdk(invalid-config)"]
-    assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
+    assert loop._dispatch_execute(
+        project, "graph", project.steps[0], fresh_claim_allowed=True,
+    ) is False
     assert claimed_by == ["healthy-sdk"]
 
 
@@ -2002,7 +2652,9 @@ def test_active_decision_execute_claim_conflict_keeps_stable_retry_journal(tmp_p
     )()
     project = make_project(steps=[make_step().model_copy(update={"worker": None})])
 
-    assert loop._dispatch_execute(project, "graph", project.steps[0]) is False
+    assert loop._dispatch_execute(
+        project, "graph", project.steps[0], fresh_claim_allowed=True,
+    ) is False
 
     record = store.load(project.project.id, project.steps[0].id)
     assert record["status"] == "claim_pending"
@@ -2043,7 +2695,9 @@ def test_existing_execute_continuation_precedes_fresh_decision() -> None:
         "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
     )()
     dispatched = []
-    loop._dispatch_execute = lambda *_args: dispatched.append("execute") or True
+    loop._dispatch_execute = (
+        lambda *_args, **_kwargs: dispatched.append("execute") or True
+    )
     loop._dispatch_decision = lambda *_args, **_kwargs: (_ for _ in ()).throw(
         AssertionError("fresh Decision must wait")
     )
@@ -2137,7 +2791,7 @@ def test_unreaped_local_decide_future_blocks_new_execute() -> None:
     loop.container_manager = type(
         "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
     )()
-    loop._dispatch_execute = lambda *_args: (_ for _ in ()).throw(
+    loop._dispatch_execute = lambda *_args, **_kwargs: (_ for _ in ()).throw(
         AssertionError("new Execute must wait for local Decide reap")
     )
 
@@ -3272,6 +3926,7 @@ def test_claim_pending_waits_for_decision_barriers_then_reuses_same_key(barrier)
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
     loop._cleanup_pending = set()
+    loop._log_state = {}
     loop.futures = {}
     project = make_project(steps=[make_step()])
     project.steps[0].worker = None
@@ -3307,6 +3962,10 @@ def test_claim_pending_waits_for_decision_barriers_then_reuses_same_key(barrier)
     loop.client = type(
         "Client", (), {
             "get_project": lambda _self, _id: project,
+            "get_project_for_scheduling": lambda _self, _id: SchedulingProjectDetail(
+                project, 1, 0, (), None,
+                {"s001": 0}, {"s001": 0}, True,
+            ),
             "export_project": lambda _self, _id: "graph",
         },
     )()
@@ -3314,7 +3973,9 @@ def test_claim_pending_waits_for_decision_barriers_then_reuses_same_key(barrier)
         "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
     )()
     claim_keys = []
-    loop._dispatch_execute = lambda *_args: claim_keys.append(record["submission_key"]) or True
+    loop._dispatch_execute = (
+        lambda *_args, **_kwargs: claim_keys.append(record["submission_key"]) or True
+    )
     summary = _summary(step_count=1, unclaimed_step_count=1)
 
     assert loop._try_dispatch_project(summary) is False
@@ -3330,6 +3991,7 @@ def test_claim_pending_with_unexpected_identity_is_quarantined() -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
     loop._cleanup_pending = set()
+    loop._log_state = {}
     loop.futures = {}
     project = make_project(steps=[make_step()])
     record = {
@@ -3349,6 +4011,10 @@ def test_claim_pending_with_unexpected_identity_is_quarantined() -> None:
     loop.client = type(
         "Client", (), {
             "get_project": lambda _self, _id: project,
+            "get_project_for_scheduling": lambda _self, _id: SchedulingProjectDetail(
+                project, 1, 0, (), None,
+                {"s001": 0}, {"s001": 0}, True,
+            ),
             "export_project": lambda *_args: (_ for _ in ()).throw(
                 AssertionError("quarantined claim must not export")
             ),
@@ -3357,7 +4023,7 @@ def test_claim_pending_with_unexpected_identity_is_quarantined() -> None:
     loop.container_manager = type(
         "Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"},
     )()
-    loop._dispatch_execute = lambda *_args: (_ for _ in ()).throw(
+    loop._dispatch_execute = lambda *_args, **_kwargs: (_ for _ in ()).throw(
         AssertionError("quarantined claim must not dispatch")
     )
 
@@ -3381,7 +4047,9 @@ def test_active_decide_lease_blocks_new_execute_claims() -> None:
     )
     loop.client = type("Client", (), {"get_project": lambda _self, _id: project})()
     loop.container_manager = type("Containers", (), {"container_name": lambda _self, pid: f"container-{pid}"})()
-    loop._dispatch_execute = lambda *_args: (_ for _ in ()).throw(AssertionError("must not dispatch execute"))
+    loop._dispatch_execute = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("must not dispatch execute")
+    )
 
     summary = ProjectSummary(
         id="proj_001", title="test", status="active", bootstrap_enabled=True,
@@ -3659,7 +4327,10 @@ def test_projection_failure_is_project_local_across_prepass_and_admission(
             calls.append(project_id)
             if project_id == "proj_001":
                 raise projection_error(project_id)
-            return SchedulingProjectDetail(healthy, 1, 0, (), None)
+            return SchedulingProjectDetail(
+                healthy, 1, 0, (), None,
+                {"s001": 0}, {"s001": 0}, True,
+            )
 
         @staticmethod
         def export_project(_project_id: str) -> str:
@@ -3677,7 +4348,7 @@ def test_projection_failure_is_project_local_across_prepass_and_admission(
     )()
     dispatched: list[str] = []
 
-    def dispatch_once(project, *_args) -> bool:
+    def dispatch_once(project, *_args, **_kwargs) -> bool:
         if project.project.id in dispatched:
             return False
         dispatched.append(project.project.id)

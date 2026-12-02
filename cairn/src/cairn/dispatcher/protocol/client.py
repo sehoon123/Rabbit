@@ -637,10 +637,23 @@ class SchedulingProjectDetail:
     step_generations: dict[str, int] = field(default_factory=dict)
     authoritative_ordinary_step_generations: dict[str, int] = field(default_factory=dict)
     generation_map_complete: bool = False
+    ordinary_step_page_offset: int = 0
+    scheduling_snapshot_event_seq: int | None = None
+    next_ordinary_step_offset: int | None = None
+    pagination_supported: bool = False
+    claim_receipt_replay_supported: bool = False
 
     @property
     def reconciliation_sample_complete(self) -> bool:
         return self.reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+
+    @property
+    def ordinary_admission_complete(self) -> bool:
+        return (
+            self.generation_map_complete
+            and len(self.authoritative_ordinary_step_generations)
+                == self.unclaimed_step_count
+        )
 
 
 class SchedulingMetadataUnavailable(ValueError):
@@ -680,6 +693,8 @@ def validate_scheduling_project_response(
     headers: Mapping[str, str],
     *,
     project_id: str,
+    expected_page_offset: int | None = None,
+    expected_snapshot_event_seq: int | None = None,
 ) -> SchedulingProjectDetail:
     project = ProjectDetail.model_validate(data, strict=True)
     if project.project.id != project_id:
@@ -711,13 +726,48 @@ def validate_scheduling_project_response(
         raw_generation_format = values.get(
             "X-Rabbit-Scheduling-Step-Generations-Format", "",
         )
-        if generation_format_present and raw_generation_format != "complete-v1":
+        if generation_format_present and raw_generation_format not in {
+            "complete-v1", "claimable-v2",
+        }:
             raise ValueError("invalid Step generation format")
         raw_step_generations = values.get(
             "X-Rabbit-Scheduling-Step-Generations", "{}",
         )
         step_generations = json.loads(raw_step_generations)
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        page_offset_name = "X-Rabbit-Scheduling-Step-Page-Offset"
+        snapshot_name = "X-Rabbit-Scheduling-Step-Snapshot-Event-Seq"
+        next_offset_name = "X-Rabbit-Scheduling-Step-Next-Offset"
+        page_offset_present = page_offset_name in values
+        snapshot_present = snapshot_name in values
+        next_offset_present = next_offset_name in values
+        if page_offset_present != snapshot_present or (
+            next_offset_present and not page_offset_present
+        ):
+            raise ValueError("partial scheduling pagination metadata")
+        pagination_supported = page_offset_present
+        ordinary_step_page_offset = (
+            _parse_canonical_integer(values[page_offset_name])
+            if pagination_supported else 0
+        )
+        scheduling_snapshot_event_seq = (
+            _parse_canonical_integer(values[snapshot_name])
+            if pagination_supported else None
+        )
+        next_ordinary_step_offset = (
+            _parse_canonical_integer(values[next_offset_name])
+            if next_offset_present else None
+        )
+        claim_receipt_replay_format = values.get(
+            "X-Rabbit-Scheduling-Claim-Receipt-Replay",
+        )
+        if claim_receipt_replay_format not in {None, "route-v1"}:
+            raise ValueError("invalid claim receipt replay format")
+        claim_receipt_replay_supported = (
+            claim_receipt_replay_format == "route-v1"
+        )
+    except (
+        KeyError, RecursionError, TypeError, ValueError, json.JSONDecodeError,
+    ) as exc:
         raise ValueError("scheduling metadata is malformed") from exc
     expected_sample_size = min(
         reconciliation_required_count,
@@ -737,11 +787,62 @@ def validate_scheduling_project_response(
         or raw_step_ids != json.dumps(
             reconciliation_required_step_ids, separators=(",", ":"), ensure_ascii=True,
         )
+        or ordinary_step_page_offset > _IJSON_MAX_INTEGER
+        or (
+            scheduling_snapshot_event_seq is not None
+            and scheduling_snapshot_event_seq > _IJSON_MAX_INTEGER
+        )
+        or (
+            next_ordinary_step_offset is not None
+            and next_ordinary_step_offset > _IJSON_MAX_INTEGER
+        )
+        or (
+            expected_page_offset is None
+            and ordinary_step_page_offset != 0
+        )
+        or (
+            expected_page_offset is not None
+            and (
+                not pagination_supported
+                or ordinary_step_page_offset != expected_page_offset
+                or expected_snapshot_event_seq is None
+                or scheduling_snapshot_event_seq != expected_snapshot_event_seq
+            )
+        )
+        or (
+            pagination_supported
+            and raw_generation_format != "claimable-v2"
+        )
+        or (
+            pagination_supported
+            and ordinary_step_page_offset > 0
+            and ordinary_step_page_offset >= unclaimed_step_count
+        )
     ):
         raise ValueError("scheduling metadata is malformed")
 
     step_by_id = {step.id: step for step in project.steps}
     if any(step_id not in step_by_id for step_id in reconciliation_required_step_ids):
+        raise ValueError("scheduling metadata does not match ProjectDetail")
+    body_reconciliation_step_ids = project.reconciliation_required_step_ids
+    body_reconciliation_present = (
+        "reconciliation_required_step_ids" in project.model_fields_set
+    )
+    if (
+        body_reconciliation_present
+        and (
+            reconciliation_required_count != len(body_reconciliation_step_ids)
+            or reconciliation_required_step_ids
+                != body_reconciliation_step_ids[
+                    :PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+                ]
+        )
+        or (
+            not body_reconciliation_present
+            and raw_generation_format == "claimable-v2"
+            and reconciliation_required_count > 0
+        )
+    ):
         raise ValueError("scheduling metadata does not match ProjectDetail")
     candidate_ids = {
         step.id for step in project.steps
@@ -765,6 +866,84 @@ def validate_scheduling_project_response(
             key=lambda step: (-step.priority, step.created_at, step.id),
         )
     ]
+    if raw_generation_format == "claimable-v2":
+        body_reconciliation_ids = set(body_reconciliation_step_ids)
+        claimable_visible_unclaimed = visible_unclaimed - body_reconciliation_ids
+        ordered_claimable_visible_ids = [
+            step_id for step_id in ordered_visible_unclaimed_ids
+            if step_id in claimable_visible_unclaimed
+        ]
+        generation_ids = list(step_generations) if isinstance(step_generations, dict) else []
+        reconciliation_generation_ids = (
+            list(reconciliation_required_step_ids) if sample_complete else []
+        )
+        ordinary_generation_ids = generation_ids[len(reconciliation_generation_ids):]
+        ordinary_generation_id_set = set(ordinary_generation_ids)
+        if (
+            not step_generations_present
+            or not isinstance(step_generations, dict)
+            or any(
+                not isinstance(step_id, str)
+                or not step_id
+                or len(step_id) > 256
+                or step_id not in claimable_visible_unclaimed | sampled_ids
+                or type(generation) is not int
+                or generation < 0
+                or generation > _IJSON_MAX_INTEGER
+                for step_id, generation in step_generations.items()
+            )
+            or raw_step_generations != json.dumps(
+                step_generations, separators=(",", ":"), ensure_ascii=True,
+            )
+            or generation_ids[:len(reconciliation_generation_ids)]
+            != reconciliation_generation_ids
+            or any(
+                step_id not in claimable_visible_unclaimed
+                for step_id in ordinary_generation_ids
+            )
+            or len(ordinary_generation_ids) != min(
+                max(unclaimed_step_count - ordinary_step_page_offset, 0),
+                PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
+            )
+            or ordinary_generation_ids != [
+                step_id for step_id in ordered_claimable_visible_ids
+                if step_id in ordinary_generation_id_set
+            ]
+            or unclaimed_step_count > len(claimable_visible_unclaimed)
+            or (
+                not pagination_supported
+                and unclaimed_step_count > len(ordinary_generation_ids)
+            )
+            or (
+                pagination_supported
+                and next_ordinary_step_offset != (
+                    ordinary_step_page_offset + len(ordinary_generation_ids)
+                    if ordinary_step_page_offset + len(ordinary_generation_ids)
+                    < unclaimed_step_count
+                    else None
+                )
+            )
+        ):
+            raise ValueError("scheduling metadata is malformed")
+        return SchedulingProjectDetail(
+            project=project,
+            unclaimed_step_count=unclaimed_step_count,
+            reconciliation_required_count=reconciliation_required_count,
+            reconciliation_required_step_ids=tuple(reconciliation_required_step_ids),
+            step_generations=step_generations,
+            authoritative_ordinary_step_generations={
+                step_id: step_generations[step_id]
+                for step_id in ordinary_generation_ids
+            } if sample_complete else {},
+            generation_map_complete=sample_complete,
+            decision_trigger=None if raw_decision_trigger == "none" else raw_decision_trigger,
+            ordinary_step_page_offset=ordinary_step_page_offset,
+            scheduling_snapshot_event_seq=scheduling_snapshot_event_seq,
+            next_ordinary_step_offset=next_ordinary_step_offset,
+            pagination_supported=pagination_supported,
+            claim_receipt_replay_supported=claim_receipt_replay_supported,
+        )
+
     ordinary_generation_ids = (
         ordered_visible_unclaimed_ids[:PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT]
     )
@@ -864,6 +1043,11 @@ def validate_scheduling_project_response(
         authoritative_ordinary_step_generations=authoritative_ordinary_step_generations,
         generation_map_complete=generation_map_complete,
         decision_trigger=None if raw_decision_trigger == "none" else raw_decision_trigger,
+        ordinary_step_page_offset=ordinary_step_page_offset,
+        scheduling_snapshot_event_seq=scheduling_snapshot_event_seq,
+        next_ordinary_step_offset=next_ordinary_step_offset,
+        pagination_supported=pagination_supported,
+        claim_receipt_replay_supported=claim_receipt_replay_supported,
     )
 
 
@@ -998,8 +1182,19 @@ class CairnClient:
             raise ValueError("evidence-free ProjectDetail unexpectedly included evidence")
         return project
 
-    def get_project_for_scheduling(self, project_id: str) -> SchedulingProjectDetail:
-        response = self._session().get(self._url(f"/projects/{project_id}"), timeout=self._timeout)
+    def _get_project_scheduling_page(
+        self,
+        project_id: str,
+        *,
+        params: dict[str, str] | None = None,
+        expected_page_offset: int | None = None,
+        expected_snapshot_event_seq: int | None = None,
+    ) -> SchedulingProjectDetail:
+        response = self._session().get(
+            self._url(f"/projects/{project_id}"),
+            params=params,
+            timeout=self._timeout,
+        )
         if response.status_code in {409, 413}:
             try:
                 body = response.json()
@@ -1011,8 +1206,43 @@ class CairnClient:
             if projection_error is not None:
                 raise projection_error
         response.raise_for_status()
-        return validate_scheduling_project_response(
-            response.json(), response.headers, project_id=project_id,
+        try:
+            return validate_scheduling_project_response(
+                response.json(),
+                response.headers,
+                project_id=project_id,
+                expected_page_offset=expected_page_offset,
+                expected_snapshot_event_seq=expected_snapshot_event_seq,
+            )
+        except RecursionError as exc:
+            raise ValueError("scheduling response is recursively malformed") from exc
+
+    def get_project_for_scheduling(self, project_id: str) -> SchedulingProjectDetail:
+        return self._get_project_scheduling_page(project_id)
+
+    def get_project_scheduling_page(
+        self,
+        project_id: str,
+        *,
+        offset: int,
+        event_seq: int,
+    ) -> SchedulingProjectDetail:
+        if (
+            type(offset) is not int
+            or not 0 < offset <= _IJSON_MAX_INTEGER
+            or offset % PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT != 0
+            or type(event_seq) is not int
+            or not 0 <= event_seq <= _IJSON_MAX_INTEGER
+        ):
+            raise ValueError("scheduling continuation identity is invalid")
+        return self._get_project_scheduling_page(
+            project_id,
+            params={
+                "scheduling_step_offset": str(offset),
+                "scheduling_step_event_seq": str(event_seq),
+            },
+            expected_page_offset=offset,
+            expected_snapshot_event_seq=event_seq,
         )
 
     def get_settings(self) -> Settings:
@@ -1696,6 +1926,34 @@ class CairnClient:
             body["abandoned"] = abandoned
         return self._request_json("PATCH", f"/projects/{project_id}/steps/{step_id}", json=body)
 
+    def _claim_step(
+        self,
+        project_id: str,
+        step_id: str,
+        worker: str,
+        idempotency_key: str,
+        *,
+        receipt_only: bool,
+    ) -> ApiResult:
+        headers = {"Idempotency-Key": idempotency_key}
+        path = f"/projects/{project_id}/steps/{step_id}/claim"
+        if receipt_only:
+            path += "/receipt"
+        result = self._request_json(
+            "POST",
+            path,
+            json={"worker": worker},
+            headers=headers,
+        )
+        if result.status_code == 0:
+            result = self._request_json(
+                "POST",
+                path,
+                json={"worker": worker},
+                headers=headers,
+            )
+        return result
+
     def claim_step(
         self,
         project_id: str,
@@ -1703,21 +1961,28 @@ class CairnClient:
         worker: str,
         idempotency_key: str,
     ) -> ApiResult:
-        headers = {"Idempotency-Key": idempotency_key}
-        result = self._request_json(
-            "POST",
-            f"/projects/{project_id}/steps/{step_id}/claim",
-            json={"worker": worker},
-            headers=headers,
+        return self._claim_step(
+            project_id,
+            step_id,
+            worker,
+            idempotency_key,
+            receipt_only=False,
         )
-        if result.status_code == 0:
-            result = self._request_json(
-                "POST",
-                f"/projects/{project_id}/steps/{step_id}/claim",
-                json={"worker": worker},
-                headers=headers,
-            )
-        return result
+
+    def replay_step_claim_receipt(
+        self,
+        project_id: str,
+        step_id: str,
+        worker: str,
+        idempotency_key: str,
+    ) -> ApiResult:
+        return self._claim_step(
+            project_id,
+            step_id,
+            worker,
+            idempotency_key,
+            receipt_only=True,
+        )
 
     def step_heartbeat(
         self,

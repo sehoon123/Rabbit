@@ -740,7 +740,6 @@ V8_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 V9_SCHEMA_VERSION = 9
-LATEST_SCHEMA_VERSION = V9_SCHEMA_VERSION
 V9_SOURCE_ID = "rabbit:vulnerability-public-identity:v9"
 # The executor is intentionally one versioned product migration: it creates
 # identity state, freezes the V8 enriched projection, and only then reprojects
@@ -750,6 +749,32 @@ V9_MIGRATION_STATEMENTS = (
 )
 V9_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V9_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+V10_SCHEMA_VERSION = 10
+LATEST_SCHEMA_VERSION = V10_SCHEMA_VERSION
+V10_SOURCE_ID = "rabbit:authority-commitment-event-cutover:v10"
+V10_MIGRATION_STATEMENTS = (
+    "preflight:project-event-sequence-integrity:v1",
+    "ALTER TABLE projects ADD COLUMN authority_commitment_cutover_event_seq "
+    "INTEGER NOT NULL DEFAULT 0 CHECK("
+    "typeof(authority_commitment_cutover_event_seq) = 'integer' AND "
+    "authority_commitment_cutover_event_seq >= 0 AND "
+    "authority_commitment_cutover_event_seq <= event_seq)",
+    "ALTER TABLE projects ADD COLUMN authority_commitment_cutover_status "
+    "TEXT CHECK(authority_commitment_cutover_status IS NULL OR "
+    "authority_commitment_cutover_status IN ('active', 'stopped', 'completed'))",
+    "ALTER TABLE projects ADD COLUMN authority_commitment_cutover_project_epoch "
+    "INTEGER CHECK(authority_commitment_cutover_project_epoch IS NULL OR ("
+    "typeof(authority_commitment_cutover_project_epoch) = 'integer' AND "
+    "authority_commitment_cutover_project_epoch >= 0 AND "
+    "authority_commitment_cutover_project_epoch <= 9007199254740991))",
+    "UPDATE projects SET authority_commitment_cutover_event_seq = event_seq, "
+    "authority_commitment_cutover_status = status, "
+    "authority_commitment_cutover_project_epoch = project_epoch",
+)
+V10_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V10_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
 
@@ -771,6 +796,7 @@ MIGRATIONS = (
     Migration(V7_SCHEMA_VERSION, V7_SOURCE_ID, V7_MIGRATION_CHECKSUM, "_execute_v7_migration"),
     Migration(V8_SCHEMA_VERSION, V8_SOURCE_ID, V8_MIGRATION_CHECKSUM, "_execute_v8_migration"),
     Migration(V9_SCHEMA_VERSION, V9_SOURCE_ID, V9_MIGRATION_CHECKSUM, "_execute_v9_migration"),
+    Migration(V10_SCHEMA_VERSION, V10_SOURCE_ID, V10_MIGRATION_CHECKSUM, "_execute_v10_migration"),
 )
 
 
@@ -908,6 +934,25 @@ def _execute_v9_migration(conn: sqlite3.Connection) -> None:
     from cairn.server.product_db import migrate_vulnerability_identity_material_v9
 
     migrate_vulnerability_identity_material_v9(conn)
+
+
+def _execute_v10_migration(conn: sqlite3.Connection) -> None:
+    invalid = conn.execute(
+        "SELECT p.id FROM projects p WHERE "
+        "typeof(p.event_seq) != 'integer' OR p.event_seq < 0 OR p.event_seq > ? OR "
+        "p.event_seq != COALESCE((SELECT MAX(e.event_seq) FROM events e "
+        "WHERE e.project_id = p.id), 0) OR EXISTS("
+        "SELECT 1 FROM events e WHERE e.project_id = p.id AND ("
+        "typeof(e.event_seq) != 'integer' OR e.event_seq < 1 OR e.event_seq > ?)) "
+        "ORDER BY p.id LIMIT 1",
+        (2**53 - 1, 2**53 - 1),
+    ).fetchone()
+    if invalid is not None:
+        raise SchemaMigrationError(
+            f"project {invalid['id']} has inconsistent event sequence history"
+        )
+    for statement in V10_MIGRATION_STATEMENTS[1:]:
+        conn.execute(statement)
 
 
 def _apply_migration(path: Path, migration: Migration) -> None:

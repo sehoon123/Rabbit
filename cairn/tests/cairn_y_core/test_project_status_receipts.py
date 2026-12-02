@@ -9,7 +9,9 @@ import pytest
 
 from cairn.server import db
 from cairn.server.app import app
-from cairn.server.services import next_step_id, utcnow
+from cairn.server.commands import AUTHORITY_RECEIPT_JSON_CODEC
+from cairn.server.routers import projects as projects_router
+from cairn.server.services import next_step_id, project_meta_from_row, utcnow
 from conftest import configure_authenticated_test_client
 
 
@@ -94,6 +96,30 @@ def _receipt_count(project_id: str) -> int:
         ).fetchone()[0]
 
 
+def _set_title_for_status_receipt_size(project_id: str, target_bytes: int) -> None:
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT * FROM projects WHERE id = ?", (project_id,),
+        ).fetchone()
+        body = project_meta_from_row(project).model_copy(update={
+            "title": "",
+            "status": "stopped",
+            "project_epoch": project["project_epoch"] + 1,
+        }).model_dump(mode="json")
+        fixed_bytes = len(json.dumps(
+            body,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8"))
+        title_bytes = target_bytes - fixed_bytes
+        assert title_bytes > 0
+        title = "é" * (title_bytes // 2) + ("x" if title_bytes % 2 else "")
+        assert len(title.encode("utf-8")) == title_bytes
+        conn.execute(
+            "UPDATE projects SET title = ? WHERE id = ?", (title, project_id),
+        )
+
+
 def test_status_openapi_requires_bounded_headers_and_validation_does_not_mutate(
     client: TestClient,
 ) -> None:
@@ -169,6 +195,56 @@ def test_create_list_detail_and_status_expose_project_epoch(client: TestClient) 
     assert stopped.headers["X-Rabbit-Project-Epoch"] == "1"
 
 
+@pytest.mark.parametrize("extra_byte", [0, 1], ids=["at-limit", "over-limit"])
+def test_status_transition_writer_matches_authority_receipt_byte_bound(
+    client: TestClient,
+    extra_byte: int,
+) -> None:
+    project_id, _ = _project(client, f"status-receipt-bound-{extra_byte}")
+    target_bytes = AUTHORITY_RECEIPT_JSON_CODEC.maximum_bytes + extra_byte
+    _set_title_for_status_receipt_size(project_id, target_bytes)
+
+    with db.get_conn() as conn:
+        before = tuple(conn.execute(
+            "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone())
+    stop_key = f"status-receipt-bound-stop-{extra_byte}"
+    stopped = _status(client, project_id, "stopped", stop_key, 0)
+
+    if extra_byte == 0:
+        assert stopped.status_code == 200, stopped.text
+        with db.get_conn() as conn:
+            stored_bytes = conn.execute(
+                "SELECT length(CAST(response_body_json AS BLOB)) FROM receipts "
+                "WHERE scope_key = ? AND submission_key = ?",
+                (f"project:{project_id}", stop_key),
+            ).fetchone()[0]
+        assert stored_bytes == AUTHORITY_RECEIPT_JSON_CODEC.maximum_bytes
+        lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+        assert lifecycle.status_code == 200, lifecycle.text
+        assert lifecycle.json()["can_resume"] is True
+        resumed = _status(
+            client, project_id, "active", "status-receipt-bound-resume", 1,
+        )
+        assert resumed.status_code == 200, resumed.text
+        return
+
+    assert stopped.status_code == 409
+    assert stopped.json()["detail"]["code"] == "STATUS_RECEIPT_TOO_LARGE"
+    with db.get_conn() as conn:
+        after = tuple(conn.execute(
+            "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone())
+        event_count = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+        ).fetchone()[0]
+    assert after == before == ("active", 0, 0)
+    assert event_count == 0
+    assert _receipt_count(project_id) == 0
+
+
 def test_exact_noop_records_replayable_receipt_without_event_or_epoch(client: TestClient) -> None:
     project_id, _ = _project(client)
     first = _status(client, project_id, "active", "active-noop", 0)
@@ -190,6 +266,127 @@ def test_exact_noop_records_replayable_receipt_without_event_or_epoch(client: Te
     assert tuple(project) == ("active", 0, 0)
     assert event_count == 0
     assert _receipt_count(project_id) == 1
+
+
+def test_transition_receipt_cannot_be_downgraded_to_eventless_noop(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "transition-noop-downgrade")
+    key = "transition-noop-downgrade-stop"
+    stopped = _status_with_policy(
+        client,
+        project_id,
+        "stopped",
+        key,
+        0,
+        "operator_retry_on_resume",
+    )
+    assert stopped.status_code == 200, stopped.text
+
+    with db.get_conn() as conn:
+        receipt = conn.execute(
+            "SELECT response_body_json, response_meta_json FROM receipts "
+            "WHERE project_id = ? AND submission_key = ?",
+            (project_id, key),
+        ).fetchone()
+        response_body = json.loads(receipt["response_body_json"])
+        response_meta = json.loads(receipt["response_meta_json"])
+        response_body["project_epoch"] = 0
+        response_meta["project_epoch"] = 0
+        conn.execute(
+            "UPDATE receipts SET response_body_json = ?, response_meta_json = ? "
+            "WHERE project_id = ? AND submission_key = ?",
+            (
+                json.dumps(response_body, separators=(",", ":"), sort_keys=True),
+                json.dumps(response_meta, separators=(",", ":"), sort_keys=True),
+                project_id,
+                key,
+            ),
+        )
+        before = tuple(conn.execute(
+            "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone())
+
+    replay = _status_with_policy(
+        client,
+        project_id,
+        "stopped",
+        key,
+        0,
+        "operator_retry_on_resume",
+    )
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+    with db.get_conn() as conn:
+        after = tuple(conn.execute(
+            "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone())
+    assert after == before
+    assert before[:2] == ("stopped", 1)
+
+
+def test_copied_transition_receipt_cannot_replay_as_eventless_noop(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "copied-transition-noop")
+    original_key = "copied-transition-original"
+    copied_key = "copied-transition-replay"
+    stopped = _status_with_policy(
+        client,
+        project_id,
+        "stopped",
+        original_key,
+        0,
+        "operator_retry_on_resume",
+    )
+    assert stopped.status_code == 200, stopped.text
+
+    with db.get_conn() as conn:
+        receipt = conn.execute(
+            "SELECT * FROM receipts WHERE project_id = ? AND submission_key = ?",
+            (project_id, original_key),
+        ).fetchone()
+        response_body = json.loads(receipt["response_body_json"])
+        response_meta = json.loads(receipt["response_meta_json"])
+        response_body["project_epoch"] = 0
+        response_meta["project_epoch"] = 0
+        conn.execute(
+            "INSERT INTO receipts "
+            "(scope_key, project_id, actor_id, submission_key, request_hash, method, "
+            "path, execution_id, status_code, response_body_json, response_meta_json, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                receipt["scope_key"], receipt["project_id"], receipt["actor_id"],
+                copied_key, receipt["request_hash"], receipt["method"], receipt["path"],
+                receipt["execution_id"], receipt["status_code"],
+                json.dumps(response_body, separators=(",", ":"), sort_keys=True),
+                json.dumps(response_meta, separators=(",", ":"), sort_keys=True),
+                receipt["created_at"],
+            ),
+        )
+        before = tuple(conn.execute(
+            "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone())
+
+    replay = _status_with_policy(
+        client,
+        project_id,
+        "stopped",
+        copied_key,
+        0,
+        "operator_retry_on_resume",
+    )
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+    with db.get_conn() as conn:
+        after = tuple(conn.execute(
+            "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone())
+    assert after == before == ("stopped", 1, 1)
 
 
 def test_stale_epoch_is_rejected_even_for_same_status_without_receipt(client: TestClient) -> None:
@@ -230,8 +427,14 @@ def test_stop_policy_is_explicit_in_event_while_omission_stays_compatible(
             "SELECT payload_json FROM events WHERE project_id = ? AND type = 'project.stopped'",
             (opted_project,),
         ).fetchone()[0])
-    assert manual_payload == {"previous_status": "active"}
+    assert manual_payload["previous_status"] == "active"
+    assert manual_payload["transition_kind"] == "manual"
+    assert manual_payload["stopped_epoch"] == 1
+    assert len(manual_payload["status_request_hash"]) == 64
+    assert len(manual_payload["status_submission_key_sha256"]) == 64
+    assert len(manual_payload["status_receipt_sha256"]) == 64
     assert opted_payload["previous_status"] == "active"
+    assert opted_payload["transition_kind"] == "operator_retry_on_resume"
     assert opted_payload["interruption_policy"] == "operator_retry_on_resume"
     assert opted_payload["stopped_epoch"] == 1
     assert len(opted_payload["status_request_hash"]) == 64
@@ -326,6 +529,581 @@ def test_clean_resume_and_historical_stop_replay_do_not_mutate_current_state(cli
         assert conn.execute(
             "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,)
         ).fetchone()[0] == 2
+
+
+def test_policy_stop_replay_rejects_manual_downgrade_and_event_damage(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "policy-stop-downgrade-project")
+    first = _status_with_policy(
+        client,
+        project_id,
+        "stopped",
+        "policy-stop-downgrade",
+        0,
+        "operator_retry_on_resume",
+    )
+    assert first.status_code == 200, first.text
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? "
+            "AND type = 'project.stopped'",
+            (json.dumps({"previous_status": "active"}), project_id),
+        )
+    replay = _status_with_policy(
+        client,
+        project_id,
+        "stopped",
+        "policy-stop-downgrade",
+        0,
+        "operator_retry_on_resume",
+    )
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+
+
+@pytest.mark.parametrize("damage", ["stopped_epoch", "execution_id", "created_at"])
+def test_manual_stop_replay_rejects_exact_event_damage(
+    client: TestClient,
+    damage: str,
+) -> None:
+    project_id, _ = _project(client, f"manual-stop-damage-{damage}")
+    execution_id = None
+    if damage == "execution_id":
+        step_id = _step(project_id)
+        claim = client.post(
+            f"/projects/{project_id}/steps/{step_id}/claim",
+            headers={"Idempotency-Key": "status-envelope-claim"},
+            json={"worker": "executor"},
+        )
+        assert claim.status_code == 200, claim.text
+        execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    first = _status(client, project_id, "stopped", f"manual-stop-{damage}", 0)
+    assert first.status_code == 200, first.text
+    with db.get_conn() as conn:
+        if damage == "stopped_epoch":
+            event = conn.execute(
+                "SELECT payload_json FROM events WHERE project_id = ? "
+                "AND type = 'project.stopped'",
+                (project_id,),
+            ).fetchone()
+            payload = json.loads(event["payload_json"])
+            payload["stopped_epoch"] = 0
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? "
+                "AND type = 'project.stopped'",
+                (json.dumps(payload, sort_keys=True), project_id),
+            )
+        elif damage == "execution_id":
+            conn.execute(
+                "UPDATE events SET execution_id = ? "
+                "WHERE project_id = ? AND type = 'project.stopped'",
+                (execution_id, project_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE events SET created_at = '2000-01-01T00:00:00Z' "
+                "WHERE project_id = ? AND type = 'project.stopped'",
+                (project_id,),
+            )
+    replay = _status(
+        client, project_id, "stopped", f"manual-stop-{damage}", 0,
+    )
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+
+
+def test_wrong_shaped_stop_transition_kind_is_bounded_invalid_history(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "wrong-shaped-stop-kind")
+    key = "wrong-shaped-stop-kind"
+    stopped = _status(client, project_id, "stopped", key, 0)
+    assert stopped.status_code == 200, stopped.text
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+            "AND type = 'project.stopped'",
+            (project_id,),
+        ).fetchone()
+        payload = json.loads(event["payload_json"])
+        payload["transition_kind"] = []
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                project_id,
+                event["event_seq"],
+            ),
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is False
+    assert "legacy_protocol" in lifecycle.json()["resume_blockers"]
+    replay = _status(client, project_id, "stopped", key, 0)
+    resume = _status(client, project_id, "active", "wrong-shaped-resume", 1)
+    assert replay.status_code == resume.status_code == 409
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["event", "event_invalid_utf8", "event_oversized", "event_non_text", "receipt"],
+)
+def test_malformed_stop_timestamp_is_fail_closed_without_breaking_lifecycle(
+    client: TestClient,
+    damage: str,
+) -> None:
+    project_id, _ = _project(client, f"malformed-stop-time-{damage}")
+    key = f"malformed-stop-time-{damage}"
+    stopped = _status(client, project_id, "stopped", key, 0)
+    assert stopped.status_code == 200, stopped.text
+    with db.get_conn() as conn:
+        if damage == "event":
+            conn.execute(
+                "UPDATE events SET created_at = 'not-a-timestamp' "
+                "WHERE project_id = ? AND type = 'project.stopped'",
+                (project_id,),
+            )
+        elif damage == "event_invalid_utf8":
+            conn.execute(
+                "UPDATE events SET created_at = CAST(x'80' AS TEXT) "
+                "WHERE project_id = ? AND type = 'project.stopped'",
+                (project_id,),
+            )
+        elif damage == "event_oversized":
+            conn.execute(
+                "UPDATE events SET created_at = ? "
+                "WHERE project_id = ? AND type = 'project.stopped'",
+                ("x" * 21, project_id),
+            )
+        elif damage == "event_non_text":
+            conn.execute(
+                "UPDATE events SET created_at = 1 "
+                "WHERE project_id = ? AND type = 'project.stopped'",
+                (project_id,),
+            )
+        else:
+            conn.execute(
+                "UPDATE receipts SET created_at = 'not-a-timestamp' "
+                "WHERE project_id = ? AND submission_key = ?",
+                (project_id, key),
+            )
+        before = (
+            tuple(conn.execute(
+                "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM receipts WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is False
+    assert "legacy_protocol" in lifecycle.json()["resume_blockers"]
+    replay = _status(client, project_id, "stopped", key, 0)
+    resume = _status(
+        client, project_id, "active", f"malformed-stop-resume-{damage}", 1,
+    )
+    assert replay.status_code == resume.status_code == 409
+
+    with db.get_conn() as conn:
+        after = (
+            tuple(conn.execute(
+                "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM receipts WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+        )
+    assert after == before
+
+
+def test_resume_replay_fails_closed_on_invalid_utf8_prior_stop_timestamp(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "resume-replay-invalid-stop-time")
+    assert _status(
+        client, project_id, "stopped", "resume-replay-invalid-stop-time-stop", 0,
+    ).status_code == 200
+    resume_key = "resume-replay-invalid-stop-time-resume"
+    resumed = _status(client, project_id, "active", resume_key, 1)
+    assert resumed.status_code == 200, resumed.text
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET created_at = CAST(x'80' AS TEXT) "
+            "WHERE project_id = ? AND type = 'project.stopped'",
+            (project_id,),
+        )
+        before = (
+            tuple(conn.execute(
+                "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM receipts WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+        )
+
+    replay = _status(client, project_id, "active", resume_key, 1)
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+
+    with db.get_conn() as conn:
+        after = (
+            tuple(conn.execute(
+                "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM receipts WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+        )
+    assert after == before
+
+
+def test_status_event_payload_recursion_is_bounded(monkeypatch) -> None:
+    def recurse(*_args, **_kwargs):
+        raise RecursionError("stored event is too deep")
+
+    monkeypatch.setattr(projects_router.json, "loads", recurse)
+    assert projects_router._strict_event_payload({"payload_json": "{}"}) is None
+
+
+def test_deeply_nested_status_event_payload_is_bounded_invalid_history(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "deep-status-payload")
+    key = "deep-status-payload-stop"
+    stopped = _status(client, project_id, "stopped", key, 0)
+    assert stopped.status_code == 200, stopped.text
+    nested = '{"value":' + "[" * 2000 + "0" + "]" * 2000 + "}"
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? "
+            "AND type = 'project.stopped'",
+            (nested, project_id),
+        )
+
+    replay = _status(client, project_id, "stopped", key, 0)
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is False
+
+
+def test_policy_resume_replay_rejects_changed_event_timestamp(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "policy-resume-timestamp-project")
+    assert _status_with_policy(
+        client,
+        project_id,
+        "stopped",
+        "policy-resume-timestamp-stop",
+        0,
+        "operator_retry_on_resume",
+    ).status_code == 200
+    resumed = _status(
+        client, project_id, "active", "policy-resume-timestamp", 1,
+    )
+    assert resumed.status_code == 200, resumed.text
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET created_at = '2000-01-01T00:00:00Z' "
+            "WHERE project_id = ? AND type = 'project.resumed'",
+            (project_id,),
+        )
+    replay = _status(
+        client, project_id, "active", "policy-resume-timestamp", 1,
+    )
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+
+
+def test_policy_resume_replay_rejects_manual_downgrade_and_retry_count_damage(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "policy-resume-downgrade-project")
+    stopped = _status_with_policy(
+        client,
+        project_id,
+        "stopped",
+        "policy-resume-stop",
+        0,
+        "operator_retry_on_resume",
+    )
+    assert stopped.status_code == 200, stopped.text
+    resumed = _status(client, project_id, "active", "policy-resume", 1)
+    assert resumed.status_code == 200, resumed.text
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT payload_json FROM events WHERE project_id = ? "
+            "AND type = 'project.resumed'",
+            (project_id,),
+        ).fetchone()
+        payload = json.loads(event["payload_json"])
+        payload["auto_retry_count"] = 1
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? "
+            "AND type = 'project.resumed'",
+            (json.dumps(payload, sort_keys=True), project_id),
+        )
+    damaged_count = _status(client, project_id, "active", "policy-resume", 1)
+    assert damaged_count.status_code == 409
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? "
+            "AND type = 'project.resumed'",
+            (json.dumps({"previous_status": "stopped"}), project_id),
+        )
+    downgraded = _status(client, project_id, "active", "policy-resume", 1)
+    assert downgraded.status_code == 409
+    assert downgraded.json()["detail"] == "Project status receipt is invalid"
+
+
+@pytest.mark.parametrize("damage", ["missing", "retyped"])
+def test_migrated_active_history_cannot_substitute_old_stop_for_damaged_new_stop(
+    client: TestClient,
+    damage: str,
+) -> None:
+    project_id, _ = _project(client, f"migrated-active-damaged-stop-{damage}")
+    old_stop = _status(client, project_id, "stopped", f"old-stop-{damage}", 0)
+    old_resume = _status(client, project_id, "active", f"old-resume-{damage}", 1)
+    assert old_stop.status_code == old_resume.status_code == 200
+    with db.get_conn() as conn:
+        for event_type, previous_status in (
+            ("project.stopped", "active"),
+            ("project.resumed", "stopped"),
+        ):
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? AND type = ?",
+                (json.dumps({"previous_status": previous_status}), project_id, event_type),
+            )
+        conn.execute(
+            "UPDATE projects SET authority_commitment_cutover_event_seq = event_seq, "
+            "authority_commitment_cutover_status = status, "
+            "authority_commitment_cutover_project_epoch = project_epoch WHERE id = ?",
+            (project_id,),
+        )
+
+    new_stop = _status_with_policy(
+        client,
+        project_id,
+        "stopped",
+        f"new-stop-{damage}",
+        2,
+        "operator_retry_on_resume",
+    )
+    assert new_stop.status_code == 200, new_stop.text
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT event_seq FROM events WHERE project_id = ? "
+            "AND type = 'project.stopped' ORDER BY event_seq DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if damage == "missing":
+            conn.execute(
+                "DELETE FROM events WHERE project_id = ? AND event_seq = ?",
+                (project_id, event["event_seq"]),
+            )
+        else:
+            conn.execute(
+                "UPDATE events SET type = 'test.unrelated' "
+                "WHERE project_id = ? AND event_seq = ?",
+                (project_id, event["event_seq"]),
+            )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is False
+    assert "legacy_protocol" in lifecycle.json()["resume_blockers"]
+    resumed = _status(client, project_id, "active", f"blocked-resume-{damage}", 3)
+    assert resumed.status_code == 409
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT status, project_epoch FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+    assert tuple(project) == ("stopped", 3)
+
+
+def test_migrated_stop_marker_rejects_unexplained_epoch_advance(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "legacy-stop-epoch-advance")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET status = 'stopped', project_epoch = 2, "
+            "authority_commitment_cutover_status = 'stopped', "
+            "authority_commitment_cutover_project_epoch = 1 "
+            "WHERE id = ? AND event_seq = 0",
+            (project_id,),
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is False
+    assert "legacy_protocol" in lifecycle.json()["resume_blockers"]
+    resumed = _status(
+        client, project_id, "active", "legacy-stop-epoch-advance-resume", 2,
+    )
+    assert resumed.status_code == 409
+
+
+def test_migrated_empty_manual_stop_can_resume_and_replay(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "legacy-empty-stop-state")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET status = 'stopped', project_epoch = 1, "
+            "authority_commitment_cutover_status = 'stopped', "
+            "authority_commitment_cutover_project_epoch = 1 "
+            "WHERE id = ? AND event_seq = 0 "
+            "AND authority_commitment_cutover_event_seq = 0",
+            (project_id,),
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is True
+    resumed = _status(
+        client, project_id, "active", "legacy-empty-stop-resume", 1,
+    )
+    replay = _status(
+        client, project_id, "active", "legacy-empty-stop-resume", 1,
+    )
+    assert resumed.status_code == replay.status_code == 200
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+
+def test_migrated_manual_stop_without_event_can_resume_and_replay(
+    client: TestClient,
+) -> None:
+    project_id, _ = _project(client, "legacy-missing-stop-event")
+    stopped = _status(
+        client, project_id, "stopped", "legacy-missing-stop-event", 0,
+    )
+    assert stopped.status_code == 200, stopped.text
+    with db.get_conn() as conn:
+        stop_event_seq = int(stopped.headers["X-Rabbit-Event-Seq"])
+        conn.execute(
+            "UPDATE projects SET authority_commitment_cutover_event_seq = ?, "
+            "authority_commitment_cutover_status = 'stopped', "
+            "authority_commitment_cutover_project_epoch = project_epoch WHERE id = ?",
+            (stop_event_seq, project_id),
+        )
+        conn.execute(
+            "DELETE FROM events WHERE project_id = ? AND event_seq = ?",
+            (project_id, stop_event_seq),
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is True
+    resumed = _status(
+        client, project_id, "active", "legacy-missing-stop-resume", 1,
+    )
+    replay = _status(
+        client, project_id, "active", "legacy-missing-stop-resume", 1,
+    )
+    assert resumed.status_code == replay.status_code == 200
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+
+@pytest.mark.parametrize("policy", [False, True])
+def test_pre_cutover_status_transition_shapes_remain_replayable(
+    client: TestClient,
+    policy: bool,
+) -> None:
+    project_id, _ = _project(client, f"legacy-status-shape-{policy}")
+    stop_key = f"legacy-status-stop-{policy}"
+    if policy:
+        stopped = _status_with_policy(
+            client,
+            project_id,
+            "stopped",
+            stop_key,
+            0,
+            "operator_retry_on_resume",
+        )
+    else:
+        stopped = _status(client, project_id, "stopped", stop_key, 0)
+    resumed = _status(client, project_id, "active", f"legacy-status-resume-{policy}", 1)
+    assert stopped.status_code == resumed.status_code == 200
+
+    with db.get_conn() as conn:
+        events = conn.execute(
+            "SELECT event_seq, type, payload_json FROM events WHERE project_id = ? "
+            "AND type IN ('project.stopped', 'project.resumed') ORDER BY event_seq",
+            (project_id,),
+        ).fetchall()
+        assert len(events) == 2
+        for event in events:
+            payload = json.loads(event["payload_json"])
+            if policy:
+                payload.pop("transition_kind")
+                if event["type"] == "project.resumed":
+                    payload.pop("interruption_policy")
+                    payload.pop("retry_authority_sha256")
+            else:
+                payload = {
+                    "previous_status": (
+                        "active" if event["type"] == "project.stopped" else "stopped"
+                    )
+                }
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? "
+                "AND event_seq = ?",
+                (json.dumps(payload, sort_keys=True), project_id, event["event_seq"]),
+            )
+        conn.execute(
+            "UPDATE projects SET authority_commitment_cutover_event_seq = event_seq, "
+            "authority_commitment_cutover_status = status, "
+            "authority_commitment_cutover_project_epoch = project_epoch WHERE id = ?",
+            (project_id,),
+        )
+
+    if policy:
+        stop_replay = _status_with_policy(
+            client,
+            project_id,
+            "stopped",
+            stop_key,
+            0,
+            "operator_retry_on_resume",
+        )
+    else:
+        stop_replay = _status(client, project_id, "stopped", stop_key, 0)
+    resume_replay = _status(
+        client,
+        project_id,
+        "active",
+        f"legacy-status-resume-{policy}",
+        1,
+    )
+    assert stop_replay.status_code == resume_replay.status_code == 200
+    assert stop_replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert resume_replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
 
 
 def test_same_key_changed_target_or_epoch_conflicts_before_state_cas(client: TestClient) -> None:

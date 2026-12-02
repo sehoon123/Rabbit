@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from cairn.server import db
 from cairn.server.app import app
+from cairn.server.automation import _status_retry_authority_digest
 from cairn.server.models import ReconcileStepRequest, ReconcileStepResponse
 from cairn.server.routers import steps
 from cairn.server.services import next_step_id, utcnow
@@ -31,6 +32,27 @@ def client(tmp_path, monkeypatch) -> TestClient:
     headers = configure_authenticated_test_client(monkeypatch)
     with TestClient(app, headers=headers) as test_client:
         yield test_client
+
+
+def _remigrate_current_fixture_from_v9(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = db._db_path
+    assert path is not None
+    with db.get_conn() as conn:
+        conn.execute(
+            "ALTER TABLE projects DROP COLUMN authority_commitment_cutover_project_epoch"
+        )
+        conn.execute(
+            "ALTER TABLE projects DROP COLUMN authority_commitment_cutover_status"
+        )
+        conn.execute(
+            "ALTER TABLE projects DROP COLUMN authority_commitment_cutover_event_seq"
+        )
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE version = ?",
+            (db.V10_SCHEMA_VERSION,),
+        )
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path) is True
 
 
 def _project(client: TestClient, key: str = "reconcile-project") -> str:
@@ -536,6 +558,426 @@ def test_operator_retry_resume_reconciles_multiple_steps_atomically_and_replays(
         assert event["execution_id"] == claim.headers["X-Rabbit-Execution-Id"]
 
 
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "actor", "submission_key", "source", "step_id", "execution_id_type",
+        "knowledge_revision",
+    ],
+)
+def test_policy_resume_replay_validates_retry_event_envelope(
+    client: TestClient,
+    damage: str,
+) -> None:
+    project_id = _project(client, f"retry-envelope-{damage}")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, f"retry-envelope-claim-{damage}")
+    stopped = _policy_status(
+        client, project_id, "stopped", f"retry-envelope-stop-{damage}", 0,
+    )
+    assert stopped.status_code == 200, stopped.text
+    cleanup = _cleanup(
+        client, project_id, claim, f"retry-envelope-cleanup-{damage}",
+    )
+    assert cleanup.status_code == 200, cleanup.text
+    resume_key = f"retry-envelope-resume-{damage}"
+    resumed = _status(client, project_id, "active", resume_key, 1)
+    assert resumed.status_code == 200, resumed.text
+
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT event_seq, execution_id, actor_id, created_at, payload_json "
+            "FROM events WHERE project_id = ? "
+            "AND type = 'step.reconciled' AND execution_id = ?",
+            (project_id, claim.headers["X-Rabbit-Execution-Id"]),
+        ).fetchone()
+        if damage == "actor":
+            conn.execute(
+                "UPDATE events SET actor_id = 'user:damaged' "
+                "WHERE project_id = ? AND event_seq = ?",
+                (project_id, event["event_seq"]),
+            )
+        else:
+            payload = json.loads(event["payload_json"])
+            if damage == "submission_key":
+                payload["resume_submission_key_sha256"] = "0" * 64
+            elif damage == "source":
+                payload["source"] = "manual"
+            elif damage == "step_id":
+                payload["step_id"] = "s999"
+            elif damage == "execution_id_type":
+                payload["execution_id"] = []
+            else:
+                payload["knowledge_revision"] += 1
+            conn.execute(
+                "UPDATE events SET payload_json = ? "
+                "WHERE project_id = ? AND event_seq = ?",
+                (
+                    json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                    project_id,
+                    event["event_seq"],
+                ),
+            )
+        retry_rows = conn.execute(
+            "SELECT event_seq, execution_id, actor_id, created_at, payload_json "
+            "FROM events WHERE project_id = ? AND type = 'step.reconciled' "
+            "ORDER BY event_seq",
+            (project_id,),
+        ).fetchall()
+        retry_authority = [
+            {
+                "event_seq": row["event_seq"],
+                "execution_id": row["execution_id"],
+                "actor_id": row["actor_id"],
+                "created_at": row["created_at"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            for row in retry_rows
+        ]
+        resume_event = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+            "AND type = 'project.resumed'",
+            (project_id,),
+        ).fetchone()
+        resume_payload = json.loads(resume_event["payload_json"])
+        resume_payload["retry_authority_sha256"] = _status_retry_authority_digest(
+            retry_authority,
+        )
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(resume_payload, separators=(",", ":"), sort_keys=True),
+                project_id,
+                resume_event["event_seq"],
+            ),
+        )
+
+    replay = _status(client, project_id, "active", resume_key, 1)
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "created_at_utf8", "payload_json_utf8", "actor_id_utf8",
+        "execution_id_utf8", "actor_id_integer", "execution_id_oversized",
+    ],
+)
+def test_policy_resume_replay_bounds_retry_event_text_storage(
+    client: TestClient,
+    damage: str,
+) -> None:
+    project_id = _project(client, f"retry-storage-{damage}")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, f"retry-storage-claim-{damage}")
+    stopped = _policy_status(
+        client, project_id, "stopped", f"retry-storage-stop-{damage}", 0,
+    )
+    assert stopped.status_code == 200, stopped.text
+    cleanup = _cleanup(
+        client, project_id, claim, f"retry-storage-cleanup-{damage}",
+    )
+    assert cleanup.status_code == 200, cleanup.text
+    resume_key = f"retry-storage-resume-{damage}"
+    resumed = _status(client, project_id, "active", resume_key, 1)
+    assert resumed.status_code == 200, resumed.text
+
+    with db.get_conn() as conn:
+        if damage.startswith("execution_id_"):
+            conn.execute("PRAGMA foreign_keys = OFF")
+        if damage.endswith("_utf8"):
+            column = damage.removesuffix("_utf8")
+            conn.execute(
+                f"UPDATE events SET {column} = CAST(x'80' AS TEXT) "
+                "WHERE project_id = ? AND type = 'step.reconciled'",
+                (project_id,),
+            )
+        elif damage == "actor_id_integer":
+            conn.execute(
+                "UPDATE events SET actor_id = 7 "
+                "WHERE project_id = ? AND type = 'step.reconciled'",
+                (project_id,),
+            )
+        else:
+            conn.execute(
+                "UPDATE events SET execution_id = ? "
+                "WHERE project_id = ? AND type = 'step.reconciled'",
+                ("x" * 257, project_id),
+            )
+
+    replay = _status(client, project_id, "active", resume_key, 1)
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+
+
+def test_migrated_policy_resume_replay_requires_valid_retry_timestamp(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = _project(client, "migrated-retry-timestamp")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "migrated-retry-timestamp-claim")
+    stopped = _policy_status(
+        client, project_id, "stopped", "migrated-retry-timestamp-stop", 0,
+    )
+    assert stopped.status_code == 200, stopped.text
+    cleanup = _cleanup(
+        client, project_id, claim, "migrated-retry-timestamp-cleanup",
+    )
+    assert cleanup.status_code == 200, cleanup.text
+    resume_key = "migrated-retry-timestamp-resume"
+    resumed = _status(client, project_id, "active", resume_key, 1)
+    assert resumed.status_code == 200, resumed.text
+
+    _remigrate_current_fixture_from_v9(monkeypatch)
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET created_at = CAST(x'80' AS TEXT) "
+            "WHERE project_id = ? AND type = 'step.reconciled'",
+            (project_id,),
+        )
+
+    replay = _status(client, project_id, "active", resume_key, 1)
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+
+
+@pytest.mark.parametrize(
+    "damaged_id",
+    [[], {}, True, "", "   ", "x" * 257, "different-execution"],
+    ids=["array", "object", "boolean", "empty", "blank", "oversized", "mismatch"],
+)
+def test_migrated_policy_resume_replay_rejects_malformed_retry_execution_id(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    damaged_id: object,
+) -> None:
+    project_id = _project(client, f"migrated-retry-id-{type(damaged_id).__name__}")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "migrated-retry-id-claim")
+    stopped = _policy_status(
+        client, project_id, "stopped", "migrated-retry-id-stop", 0,
+    )
+    assert stopped.status_code == 200, stopped.text
+    cleanup = _cleanup(
+        client, project_id, claim, "migrated-retry-id-cleanup",
+    )
+    assert cleanup.status_code == 200, cleanup.text
+    resumed = _status(
+        client, project_id, "active", "migrated-retry-id-resume", 1,
+    )
+    assert resumed.status_code == 200, resumed.text
+
+    _remigrate_current_fixture_from_v9(monkeypatch)
+    with db.get_conn() as conn:
+        event = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+            "AND type = 'step.reconciled'",
+            (project_id,),
+        ).fetchone()
+        payload = json.loads(event["payload_json"])
+        payload["execution_id"] = damaged_id
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+            (
+                json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                project_id,
+                event["event_seq"],
+            ),
+        )
+        before = (
+            tuple(conn.execute(
+                "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            tuple(conn.execute(
+                "SELECT generation, reconciliation_required, active_execution_id, worker "
+                "FROM steps WHERE project_id = ? AND id = ?",
+                (project_id, step_id),
+            ).fetchone()),
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM receipts WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+        )
+
+    replay = _status(
+        client, project_id, "active", "migrated-retry-id-resume", 1,
+    )
+    assert replay.status_code == 409
+    assert replay.json()["detail"] == "Project status receipt is invalid"
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+
+    with db.get_conn() as conn:
+        after = (
+            tuple(conn.execute(
+                "SELECT status, project_epoch, event_seq FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()),
+            tuple(conn.execute(
+                "SELECT generation, reconciliation_required, active_execution_id, worker "
+                "FROM steps WHERE project_id = ? AND id = ?",
+                (project_id, step_id),
+            ).fetchone()),
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM receipts WHERE project_id = ?", (project_id,),
+            ).fetchone()[0],
+        )
+    assert after == before
+
+
+@pytest.mark.parametrize("damage", ["event_digest", "receipt_revision"])
+def test_policy_resume_rejects_damaged_stop_commitment(
+    client: TestClient,
+    damage: str,
+) -> None:
+    project_id = _project(client, f"damaged-stop-{damage}")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, f"damaged-stop-claim-{damage}")
+    stopped = _policy_status(client, project_id, "stopped", f"damaged-stop-{damage}", 0)
+    assert stopped.status_code == 200, stopped.text
+    cleanup = _cleanup(client, project_id, claim, f"damaged-stop-cleanup-{damage}")
+    assert cleanup.status_code == 200, cleanup.text
+
+    with db.get_conn() as conn:
+        if damage == "event_digest":
+            row = conn.execute(
+                "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+                "AND type = 'project.stopped' ORDER BY event_seq DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            payload = json.loads(row["payload_json"])
+            payload["status_receipt_sha256"] = (
+                ("0" if payload["status_receipt_sha256"][0] != "0" else "1")
+                + payload["status_receipt_sha256"][1:]
+            )
+            conn.execute(
+                "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+                (
+                    json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                    project_id,
+                    row["event_seq"],
+                ),
+            )
+        else:
+            receipt = conn.execute(
+                "SELECT response_meta_json FROM receipts WHERE project_id = ? "
+                "AND submission_key = ?",
+                (project_id, f"damaged-stop-{damage}"),
+            ).fetchone()
+            metadata = json.loads(receipt["response_meta_json"])
+            metadata["planning_revision"] += 1
+            conn.execute(
+                "UPDATE receipts SET response_meta_json = ? WHERE project_id = ? "
+                "AND submission_key = ?",
+                (
+                    json.dumps(metadata, separators=(",", ":"), sort_keys=True),
+                    project_id,
+                    f"damaged-stop-{damage}",
+                ),
+            )
+        before_project = conn.execute(
+            "SELECT project_epoch, status FROM projects WHERE id = ?", (project_id,),
+        ).fetchone()
+        before_step = conn.execute(
+            "SELECT generation, reconciliation_required FROM steps "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is False
+    assert "reconciliation_required" in lifecycle.json()["resume_blockers"]
+    replay = _policy_status(
+        client, project_id, "stopped", f"damaged-stop-{damage}", 0,
+    )
+    assert replay.status_code == 409
+    resumed = _status(client, project_id, "active", f"damaged-resume-{damage}", 1)
+    assert resumed.status_code == 409
+
+    with db.get_conn() as conn:
+        after_project = conn.execute(
+            "SELECT project_epoch, status FROM projects WHERE id = ?", (project_id,),
+        ).fetchone()
+        after_step = conn.execute(
+            "SELECT generation, reconciliation_required FROM steps "
+            "WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert tuple(after_project) == tuple(before_project) == (1, "stopped")
+    assert tuple(after_step) == tuple(before_step) == (2, 1)
+
+
+@pytest.mark.parametrize("damage", ["digest", "missing_event", "retyped_event"])
+def test_damaged_policy_stop_without_execution_cannot_resume_as_manual(
+    client: TestClient,
+    damage: str,
+) -> None:
+    project_id = _project(client, f"damaged-empty-policy-stop-{damage}")
+    stopped = _policy_status(
+        client, project_id, "stopped", "damaged-empty-policy-stop", 0,
+    )
+    assert stopped.status_code == 200, stopped.text
+
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+            "AND type = 'project.stopped' ORDER BY event_seq DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if damage == "digest":
+            payload = json.loads(row["payload_json"])
+            payload["status_receipt_sha256"] = "0" * 64
+            conn.execute(
+                "UPDATE events SET payload_json = ? "
+                "WHERE project_id = ? AND event_seq = ?",
+                (
+                    json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                    project_id,
+                    row["event_seq"],
+                ),
+            )
+        elif damage == "missing_event":
+            conn.execute(
+                "DELETE FROM events WHERE project_id = ? AND event_seq = ?",
+                (project_id, row["event_seq"]),
+            )
+        else:
+            conn.execute(
+                "UPDATE events SET type = 'test.unrelated' "
+                "WHERE project_id = ? AND event_seq = ?",
+                (project_id, row["event_seq"]),
+            )
+        before = tuple(conn.execute(
+            "SELECT project_epoch, status, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone())
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["can_resume"] is False
+    assert "legacy_protocol" in lifecycle.json()["resume_blockers"]
+    resumed = _status(
+        client, project_id, "active", "damaged-empty-manual-resume", 1,
+    )
+    assert resumed.status_code == 409
+
+    with db.get_conn() as conn:
+        after = tuple(conn.execute(
+            "SELECT project_epoch, status, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone())
+    assert after == before
+
+
 def test_auto_retry_projection_waits_for_unrelated_decision_cleanup(
     client: TestClient,
 ) -> None:
@@ -991,6 +1433,32 @@ def test_lifecycle_projection_separates_cleanup_retry_approval_and_resume(
     assert ready["executions"] == []
 
 
+def test_active_project_without_running_or_queued_work_requires_attention(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "active-terminal-limitation")
+    with db.get_conn() as conn:
+        tip = conn.execute(
+            "SELECT knowledge_revision, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE projects SET decide_generation = 1, "
+            "acknowledged_knowledge_revision = ?, "
+            "acknowledged_decision_event_seq = ? WHERE id = ?",
+            (tip["knowledge_revision"], tip["event_seq"], project_id),
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    body = lifecycle.json()
+    assert body["project_status"] == "active"
+    assert body["progress_state"] == "attention_required"
+    assert body["autonomous_work_available"] is False
+    assert body["resume_blockers"] == []
+    assert body["executions"] == []
+
+
 def test_active_project_does_not_treat_successful_unsupported_cleanup_as_attention(
     client: TestClient,
 ) -> None:
@@ -1390,6 +1858,45 @@ def test_reconcile_requires_cleanup_and_cleanup_alone_cannot_resume(
             (claim.headers["X-Rabbit-Execution-Id"],),
         ).fetchone()
     assert tuple(row) == (1, 1)
+
+
+def test_lifecycle_expires_execute_authority_before_reporting_progress(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "expired-lifecycle-progress")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "expired-lifecycle-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' "
+            "WHERE execution_id = ?",
+            (execution_id,),
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+
+    assert lifecycle.status_code == 200, lifecycle.text
+    body = lifecycle.json()
+    assert body["progress_state"] == "ready"
+    expired = next(
+        execution
+        for execution in body["executions"]
+        if execution["execution_id"] == execution_id
+    )
+    assert expired["status"] == "expired"
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        step = conn.execute(
+            "SELECT worker, active_execution_id, reconciliation_required "
+            "FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert execution["status"] == "expired"
+    assert tuple(step) == (None, None, 1)
 
 
 def test_expired_execution_can_be_reconciled_only_after_cleanup(

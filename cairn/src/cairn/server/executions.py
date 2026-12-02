@@ -309,6 +309,23 @@ def heartbeat_execute(
     return updated, metadata, now
 
 
+def _require_terminal_chronology(
+    terminal_at: str,
+    expected_last_heartbeat_at: str,
+) -> None:
+    try:
+        terminal_time = datetime.strptime(terminal_at, _TIMESTAMP_FORMAT).replace(
+            tzinfo=timezone.utc,
+        )
+        heartbeat_time = datetime.strptime(
+            expected_last_heartbeat_at, _TIMESTAMP_FORMAT,
+        ).replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(409, "Execute identity is not current") from exc
+    if terminal_time < heartbeat_time:
+        raise HTTPException(409, "Execute identity is not current")
+
+
 def release_execute(
     conn: sqlite3.Connection,
     *,
@@ -318,6 +335,7 @@ def release_execute(
     project_epoch: int,
     generation: int,
     owner_actor: str,
+    expected_last_heartbeat_at: str,
     reason: str = "dispatcher_release",
 ) -> tuple[sqlite3.Row, dict[str, int | str], str]:
     now = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
@@ -331,6 +349,7 @@ def release_execute(
         owner_actor=owner_actor,
         now=now,
     )
+    _require_terminal_chronology(now, expected_last_heartbeat_at)
     execution = conn.execute(
         "UPDATE executions SET status = 'cancelled', finished_at = ?, revoked_at = ?, "
         "reason = ? WHERE execution_id = ? AND project_id = ? AND step_id = ? "
@@ -405,6 +424,7 @@ def conclude_execute(
     worker: str,
     description: str,
     finding: CreateFindingRequest | None,
+    expected_last_heartbeat_at: str,
 ) -> tuple[sqlite3.Row, sqlite3.Row, sqlite3.Row | None, dict[str, int | str], str]:
     now = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
     current = require_active_execute(
@@ -419,6 +439,7 @@ def conclude_execute(
     )
     if current["worker"] != worker:
         raise HTTPException(409, "Execute identity is not current")
+    _require_terminal_chronology(now, expected_last_heartbeat_at)
 
     fact_id = next_fact_id(conn, project_id)
     conn.execute(
@@ -437,9 +458,13 @@ def conclude_execute(
         "UPDATE steps SET to_fact_id = ?, active_execution_id = NULL, worker = ?, "
         "last_heartbeat_at = ?, concluded_at = ? "
         "WHERE id = ? AND project_id = ? AND generation = ? "
-        "AND active_execution_id = ? AND to_fact_id IS NULL AND concluded_at IS NULL "
+        "AND active_execution_id = ? AND worker = ? AND last_heartbeat_at = ? "
+        "AND to_fact_id IS NULL AND concluded_at IS NULL "
         "AND abandoned = 0 AND reconciliation_required = 0",
-        (fact_id, worker, now, now, step_id, project_id, generation, execution_id),
+        (
+            fact_id, worker, now, now, step_id, project_id, generation,
+            execution_id, worker, expected_last_heartbeat_at,
+        ),
     )
     execution_update = conn.execute(
         "UPDATE executions SET status = 'succeeded', finished_at = ?, cleanup_confirmed = 0 "

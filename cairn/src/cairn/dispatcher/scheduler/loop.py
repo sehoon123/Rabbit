@@ -12,7 +12,7 @@ import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import requests
@@ -72,7 +72,12 @@ from cairn.dispatcher.tasks.runtime_event import (
     run_runtime_event_task,
     sdk_finish_marker_project_reason,
 )
-from cairn.server.models import ProjectDetail, ProjectSummary, Step
+from cairn.server.models import (
+    PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
+    ProjectDetail,
+    ProjectSummary,
+    Step,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -1036,10 +1041,7 @@ class DispatcherLoop:
         views = getattr(self, "_scheduling_views", None)
         if views is not None and summary.id in views:
             return views[summary.id]
-        if (
-            "reconciliation_required_step_ids" not in summary.model_fields_set
-            or not hasattr(self.client, "get_project_for_scheduling")
-        ):
+        if not hasattr(self.client, "get_project_for_scheduling"):
             view = (self.client.get_project(summary.id), None, True)
         else:
             try:
@@ -1086,6 +1088,154 @@ class DispatcherLoop:
         if views is not None and (view is None or not view[2]):
             views[summary.id] = view
         return view
+
+    def _extend_scheduling_admission(
+        self,
+        summary: ProjectSummary,
+        scheduling: SchedulingProjectDetail,
+    ) -> tuple[SchedulingProjectDetail, bool]:
+        if (
+            not scheduling.pagination_supported
+            or scheduling.next_ordinary_step_offset is None
+        ):
+            return scheduling, True
+        fetch_page = getattr(self.client, "get_project_scheduling_page", None)
+        snapshot_event_seq = scheduling.scheduling_snapshot_event_seq
+
+        ordinary_generations = dict(
+            scheduling.authoritative_ordinary_step_generations
+        )
+        step_generations = dict(scheduling.step_generations)
+        ordered_ids = list(ordinary_generations)
+        next_offset = scheduling.next_ordinary_step_offset
+        max_pages = (
+            scheduling.unclaimed_step_count
+            + PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT - 1
+        ) // PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+        page_count = 1
+
+        def decide_identity(project: ProjectDetail) -> tuple[str, str, str] | None:
+            decide = project.project.decide
+            return (
+                None
+                if decide is None
+                else (decide.worker, decide.trigger, decide.started_at)
+            )
+
+        def scheduling_step_identity(project: ProjectDetail) -> tuple[tuple, ...]:
+            return tuple(
+                (
+                    step.id,
+                    step.to,
+                    step.worker,
+                    step.concluded_at,
+                    step.abandoned,
+                    step.priority,
+                    step.created_at,
+                )
+                for step in project.steps
+            )
+
+        initial_step_identity = scheduling_step_identity(scheduling.project)
+
+        def reject_page() -> tuple[SchedulingProjectDetail, bool]:
+            generation_views = getattr(
+                self, "_scheduling_ordinary_step_generations", None,
+            )
+            if generation_views is not None:
+                generation_views[summary.id] = {}
+            self._log_changed(
+                f"project:{summary.id}:scheduling_pagination_invalid",
+                logging.WARNING,
+                "scheduling pagination unavailable; fresh claims disabled 项目=%s",
+                summary.id,
+            )
+            return scheduling, False
+
+        if not callable(fetch_page) or snapshot_event_seq is None:
+            return reject_page()
+
+        while next_offset is not None:
+            if page_count >= max_pages:
+                return reject_page()
+            try:
+                page = fetch_page(
+                    summary.id,
+                    offset=next_offset,
+                    event_seq=snapshot_event_seq,
+                )
+            except (
+                ProjectEvidenceProjectionUnavailable,
+                ProtocolError,
+                requests.RequestException,
+                ValueError,
+            ):
+                return reject_page()
+            if (
+                page.project.project.id != scheduling.project.project.id
+                or page.project.project.status != scheduling.project.project.status
+                or page.project.project.project_epoch
+                    != scheduling.project.project.project_epoch
+                or decide_identity(page.project) != decide_identity(scheduling.project)
+                or scheduling_step_identity(page.project) != initial_step_identity
+                or page.unclaimed_step_count != scheduling.unclaimed_step_count
+                or page.reconciliation_required_count
+                    != scheduling.reconciliation_required_count
+                or page.reconciliation_required_step_ids
+                    != scheduling.reconciliation_required_step_ids
+                or page.decision_trigger != scheduling.decision_trigger
+                or not page.pagination_supported
+                or page.scheduling_snapshot_event_seq != snapshot_event_seq
+                or page.claim_receipt_replay_supported
+                    != scheduling.claim_receipt_replay_supported
+                or page.ordinary_step_page_offset != next_offset
+                or page.generation_map_complete != scheduling.generation_map_complete
+            ):
+                return reject_page()
+            page_ordinary = page.authoritative_ordinary_step_generations
+            if set(page_ordinary) & set(ordinary_generations):
+                return reject_page()
+            for step_id, generation in page.step_generations.items():
+                if (
+                    step_id in step_generations
+                    and step_generations[step_id] != generation
+                ):
+                    return reject_page()
+                step_generations[step_id] = generation
+            ordinary_generations.update(page_ordinary)
+            ordered_ids.extend(page_ordinary)
+            ordered_project_ids = [
+                step.id
+                for step in sorted(
+                    (
+                        step for step in scheduling.project.steps
+                        if step.id in ordinary_generations
+                    ),
+                    key=lambda step: (-step.priority, step.created_at, step.id),
+                )
+            ]
+            if ordered_ids != ordered_project_ids:
+                return reject_page()
+            next_offset = page.next_ordinary_step_offset
+            page_count += 1
+
+        if len(ordinary_generations) != scheduling.unclaimed_step_count:
+            return reject_page()
+        extended = replace(
+            scheduling,
+            step_generations=step_generations,
+            authoritative_ordinary_step_generations=ordinary_generations,
+            next_ordinary_step_offset=None,
+        )
+        generation_views = getattr(
+            self, "_scheduling_ordinary_step_generations", None,
+        )
+        if generation_views is not None:
+            generation_views[summary.id] = dict(ordinary_generations)
+        self._clear_log_state(
+            f"project:{summary.id}:scheduling_pagination_invalid"
+        )
+        return extended, True
 
     def _queue_execute_trace_sweep(self) -> None:
         """Queue one bounded diagnostic sweep outside authority worker capacity."""
@@ -1471,6 +1621,15 @@ class DispatcherLoop:
         project, scheduling, metadata_available = view
         if project.project.status != "active":
             return False
+        fresh_admission_available = True
+
+        def fresh_claim_admitted(step_id: str) -> bool:
+            return bool(
+                fresh_admission_available
+                and scheduling is not None
+                and scheduling.ordinary_admission_complete
+                and step_id in scheduling.authoritative_ordinary_step_generations
+            )
 
         running_step_ids = self._project_running_execute_steps(summary.id)
         decision_store = getattr(self, "decision_recovery", None)
@@ -1506,7 +1665,12 @@ class DispatcherLoop:
                 recovery_steps.sort(key=lambda s: (-s.priority, s.created_at))
                 selected = recovery_steps[0]
                 export_yaml = self.client.export_project(summary.id)
-                return self._dispatch_execute(project, export_yaml, selected)
+                return self._dispatch_execute(
+                    project,
+                    export_yaml,
+                    selected,
+                    fresh_claim_allowed=False,
+                )
 
         pending_decision = decision_record and decision_record.get("status") in {
             "claim_pending", "snapshot_pending", "running",
@@ -1562,9 +1726,47 @@ class DispatcherLoop:
                 project, summary, decide_trigger, record=decision_record,
             )
 
+        if scheduling is not None:
+            scheduling, fresh_admission_available = (
+                self._extend_scheduling_admission(summary, scheduling)
+            )
+        claim_receipt_replay_available = bool(
+            scheduling is not None
+            and scheduling.claim_receipt_replay_supported
+            and callable(getattr(self.client, "replay_step_claim_receipt", None))
+        )
+        deferred_receipt_reasons = {
+            "claim_receipt_not_committed",
+            "claim_receipt_replay_unsupported",
+        }
+
         # A claim_pending journal precedes the request and therefore proves no
         # Execute identity. Replay it only after both Decision barriers clear.
+        deferred_receipt_steps: list[Step] = []
         if store is not None:
+            deferred_receipt_steps = [
+                step for step in project.steps
+                if reconciliation_sample_complete
+                and step.id not in quarantined_step_ids
+                and step.id not in running_step_ids
+                and step.to is None
+                and step.concluded_at is None
+                and not step.abandoned
+                and (step_record := store.for_step(project, step)) is not None
+                and step_record.get("status") == "claim_pending"
+                and step_record.get("reason") in deferred_receipt_reasons
+                and not fresh_claim_admitted(step.id)
+                and claim_receipt_replay_available
+                and (
+                    step_record.get("claim_project_epoch") is None
+                    or (
+                        type(step_record.get("claim_project_epoch")) is int
+                        and step_record["claim_project_epoch"]
+                            == project.project.project_epoch
+                    )
+                )
+                and store.eligible(step_record)
+            ]
             pending_steps = [
                 step for step in project.steps
                 if reconciliation_sample_complete
@@ -1575,12 +1777,28 @@ class DispatcherLoop:
                 and not step.abandoned
                 and (step_record := store.for_step(project, step)) is not None
                 and step_record.get("status") == "claim_pending"
+                and (
+                    fresh_claim_admitted(step.id)
+                    or (
+                        claim_receipt_replay_available
+                        and step_record.get("reason")
+                            not in deferred_receipt_reasons
+                        and (
+                            step_record.get("claim_project_epoch") is None
+                            or (
+                                type(step_record.get("claim_project_epoch")) is int
+                                and step_record["claim_project_epoch"]
+                                    == project.project.project_epoch
+                            )
+                        )
+                    )
+                )
                 and store.eligible(step_record)
             ]
             if pending_steps:
                 if project.project.decide is not None or self._project_has_running_decide(summary.id):
                     return False
-                pending_steps.sort(key=lambda s: (-s.priority, s.created_at))
+                pending_steps.sort(key=lambda s: (-s.priority, s.created_at, s.id))
                 step = pending_steps[0]
                 record = store.for_step(project, step)
                 if record.get("execution_id") is not None:
@@ -1592,7 +1810,12 @@ class DispatcherLoop:
                     store.save(record)
                     return False
                 export_yaml = self.client.export_project(summary.id)
-                return self._dispatch_execute(project, export_yaml, step)
+                return self._dispatch_execute(
+                    project,
+                    export_yaml,
+                    step,
+                    fresh_claim_allowed=fresh_claim_admitted(step.id),
+                )
 
         # Unclaimed steps → Execute. Both the server display and an unreaped
         # local Decide future are admission barriers for a new claim.
@@ -1600,6 +1823,7 @@ class DispatcherLoop:
             s for s in project.steps
             if reconciliation_sample_complete
             and s.id not in quarantined_step_ids
+            and fresh_claim_admitted(s.id)
             and s.to is None and s.worker is None
             and s.concluded_at is None
             and s.id not in running_step_ids
@@ -1612,9 +1836,38 @@ class DispatcherLoop:
             if project.project.decide is not None or self._project_has_running_decide(summary.id):
                 return False
             # Sort by priority (desc) then created_at (asc)
-            unclaimed_steps.sort(key=lambda s: (-s.priority, s.created_at))
+            unclaimed_steps.sort(key=lambda s: (-s.priority, s.created_at, s.id))
             export_yaml = self.client.export_project(summary.id)
-            return self._dispatch_execute(project, export_yaml, unclaimed_steps[0])
+            return self._dispatch_execute(
+                project,
+                export_yaml,
+                unclaimed_steps[0],
+                fresh_claim_allowed=True,
+            )
+
+        if deferred_receipt_steps:
+            if project.project.decide is not None or self._project_has_running_decide(summary.id):
+                return False
+            deferred_receipt_steps.sort(
+                key=lambda step: (-step.priority, step.created_at, step.id),
+            )
+            step = deferred_receipt_steps[0]
+            record = store.for_step(project, step)
+            if record.get("execution_id") is not None:
+                record.update(
+                    status="needs_attention",
+                    reason="claim_pending_has_execution_identity",
+                    retry_after=0,
+                )
+                store.save(record)
+                return False
+            export_yaml = self.client.export_project(summary.id)
+            return self._dispatch_execute(
+                project,
+                export_yaml,
+                step,
+                fresh_claim_allowed=False,
+            )
 
         return False
 
@@ -2078,12 +2331,21 @@ class DispatcherLoop:
         self._clear_project_log_state(project_id)
         return True
 
-    def _dispatch_execute(self, project: ProjectDetail, export_yaml: str, step: Step) -> bool:
+    def _dispatch_execute(
+        self,
+        project: ProjectDetail,
+        export_yaml: str,
+        step: Step,
+        *,
+        fresh_claim_allowed: bool,
+    ) -> bool:
         store = getattr(self, "step_recovery", None)
         record = store.for_step(project, step) if store else None
         if store:
             record = self._normalize_execute_recovery_epoch(project, step, record)
             if record and record.get("reason") == "checkpoint_changed_during_normalization":
+                return False
+            if record is None and not fresh_claim_allowed:
                 return False
             if not self._step_ready(
                 project.project.id, step.id, project=project, step=step,
@@ -2167,6 +2429,12 @@ class DispatcherLoop:
             LOG.info("恢复执行提交 项目=%s 步骤=%s 工人=%s", project.project.id, step.id, worker.name)
             return True
 
+        if (
+            not fresh_claim_allowed
+            and (record is None or record.get("status") != "claim_pending")
+        ):
+            return False
+
         if record is None or record.get("status") != "claim_pending":
             previous_status = record.get("status") if record else None
             record = {
@@ -2212,12 +2480,33 @@ class DispatcherLoop:
         if store:
             store.save(record)
         self._clear_log_state(f"project:{project.project.id}:worker:execute")
-        claim = self.client.claim_step(
-            project.project.id,
-            step.id,
-            worker.name,
-            record["submission_key"],
-        )
+        if fresh_claim_allowed:
+            claim = self.client.claim_step(
+                project.project.id,
+                step.id,
+                worker.name,
+                record["submission_key"],
+            )
+        else:
+            replay_claim = getattr(
+                self.client, "replay_step_claim_receipt", None,
+            )
+            if not callable(replay_claim):
+                record.update(
+                    status="claim_pending",
+                    reason="claim_receipt_replay_unavailable",
+                    retry_after=time.time()
+                    + max(2, self.config.runtime.interval + 1),
+                )
+                if store:
+                    store.save(record)
+                return False
+            claim = replay_claim(
+                project.project.id,
+                step.id,
+                worker.name,
+                record["submission_key"],
+            )
         if not claim.ok:
             uncertain = claim.status_code == 0 or claim.uncertain or claim.status_code >= 500
             detail = claim.data.get("detail", claim.data) if isinstance(claim.data, dict) else None
@@ -2233,6 +2522,27 @@ class DispatcherLoop:
                     reason="claim_outcome_uncertain",
                     last_claim_status=claim.status_code,
                     retry_after=time.time() + delay,
+                )
+            elif (
+                not fresh_claim_allowed
+                and (
+                    (
+                        claim.status_code == 409
+                        and code == "CLAIM_RECEIPT_NOT_FOUND"
+                    )
+                    or claim.status_code == 404
+                )
+            ):
+                record.update(
+                    status="claim_pending",
+                    reason=(
+                        "claim_receipt_not_committed"
+                        if claim.status_code == 409
+                        else "claim_receipt_replay_unsupported"
+                    ),
+                    last_claim_status=claim.status_code,
+                    retry_after=time.time()
+                    + max(2, self.config.runtime.interval + 1),
                 )
             elif claim.status_code == 409 and code == "ACTIVE_DECISION":
                 record.update(

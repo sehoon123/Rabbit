@@ -191,6 +191,12 @@ def test_pre_anchor_execute_claim_can_upgrade_on_first_heartbeat(client) -> None
             (json.dumps({"step_id": step_id, "worker": "executor"}, separators=(",", ":")),
              project_id, execution_id),
         )
+        conn.execute(
+            "UPDATE projects SET authority_commitment_cutover_event_seq = ("
+            "SELECT event_seq FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'execution.claimed') WHERE id = ?",
+            (project_id, execution_id, project_id),
+        )
     renewed = client.post(
         f"/projects/{project_id}/steps/{step_id}/heartbeat",
         headers=_headers(claim, "pre-anchor-upgrade"),
@@ -203,6 +209,25 @@ def test_pre_anchor_execute_claim_can_upgrade_on_first_heartbeat(client) -> None
             (execution_id,),
         ).fetchone()[0]
     assert '"heartbeat_chain"' in storage
+
+
+def test_post_cutover_claim_without_authority_blocks_heartbeat(client) -> None:
+    project_id, step_id, claim = _seed_and_claim(client, key="damaged-anchor")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE project_id = ? "
+            "AND execution_id = ? AND type = 'execution.claimed'",
+            (json.dumps({"step_id": step_id, "worker": "executor"}, separators=(",", ":")),
+             project_id, execution_id),
+        )
+    rejected = client.post(
+        f"/projects/{project_id}/steps/{step_id}/heartbeat",
+        headers=_headers(claim, "damaged-anchor-heartbeat"),
+        json={"worker": "executor"},
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"] == "Execute heartbeat authority chain is invalid"
 
 
 def test_heartbeat_receipt_failure_rolls_back_domain_transition(client, monkeypatch) -> None:

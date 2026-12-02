@@ -108,12 +108,16 @@ import {
   lifecycleProgressMeta,
   projectLifecycleAuthority,
   projectLifecycleViewAuthority,
+  projectSummaryProgressMeta,
+  projectSummaryProgressState,
   pendingRetryApprovalCanReplay,
   pendingRetryApprovalCommands,
   prepareRetryApprovalSubmission,
   projectWorkspaceRequests,
   resumeAuthorityRemainsCurrent,
   retryApprovalCommandMatchesExecution,
+  retryDeclineAuthority,
+  retryDeclineAuthorityRemainsCurrent,
   validateRetryApprovalResponse,
 } from "./projectLifecycle.js";
 import {
@@ -1323,9 +1327,12 @@ function DashboardPage({ runAction, setToast }) {
   const projectCounts = useMemo(() => {
     const total = projects.length;
     const active = projects.filter((project) => project.status === "active").length;
+    const running = projects.filter(
+      (project) => projectSummaryProgressState(project) === "running",
+    ).length;
     const completed = projects.filter((project) => project.status === "completed").length;
     const stopped = projects.filter((project) => project.status === "stopped").length;
-    return { total, active, completed, stopped };
+    return { total, active, running, completed, stopped };
   }, [projects]);
 
   const recentProjects = useMemo(
@@ -1413,11 +1420,11 @@ function DashboardPage({ runAction, setToast }) {
               />
               <MetricCard
                 label={t("dashboard.activeProjects")}
-                value={projectCounts.active}
+                value={projectCounts.running}
                 tone="success"
                 icon={Play}
                 description={t("dashboard.activeProjectsHelp")}
-                onClick={() => queueRoutePreset(PROJECT_PRESET_STORAGE_KEY, { status: "active" }, "#/projects")}
+                onClick={() => queueRoutePreset(PROJECT_PRESET_STORAGE_KEY, { status: "running" }, "#/projects")}
               />
               <MetricCard
                 label={t("dashboard.vulnerabilityTotal")}
@@ -1459,7 +1466,7 @@ function DashboardPage({ runAction, setToast }) {
                 ) : (
                   <div className="dashboard-entity-list">
                     {recentProjects.map((project) => {
-                      const meta = projectStatusMeta(t, project.status);
+                      const meta = projectSummaryProgressMeta(t, project);
                       return (
                         <button
                           key={project.id}
@@ -1669,14 +1676,26 @@ function ProjectsPage({
   const counts = useMemo(() => {
     const total = projects.length;
     const active = projects.filter((project) => project.status === "active").length;
+    const running = projects.filter(
+      (project) => projectSummaryProgressState(project) === "running",
+    ).length;
+    const waiting = projects.filter(
+      (project) => projectSummaryProgressState(project) === "ready",
+    ).length;
+    const attentionRequired = projects.filter(
+      (project) => projectSummaryProgressState(project) === "attention_required",
+    ).length;
     const completed = projects.filter((project) => project.status === "completed").length;
     const stopped = projects.filter((project) => project.status === "stopped").length;
-    return { total, active, completed, stopped };
+    return { total, active, running, waiting, attentionRequired, completed, stopped };
   }, [projects]);
   const filteredProjects = useMemo(() => {
     const keyword = searchTerm.trim().toLowerCase();
     return projects.filter((project) => {
-      if (statusFilter !== "all" && project.status !== statusFilter) return false;
+      if (
+        statusFilter !== "all"
+        && projectSummaryProgressState(project) !== statusFilter
+      ) return false;
       if (keyword) {
         const blob = [project.title, project.id, project.decide?.worker, project.decide?.trigger]
           .filter(Boolean)
@@ -1753,7 +1772,14 @@ function ProjectsPage({
 
   const projectTabs = [
     { key: "all", label: t("projects.all"), count: counts.total, tone: "info" },
-    { key: "active", label: t("projects.active"), count: counts.active, tone: "success" },
+    { key: "running", label: t("projects.running"), count: counts.running, tone: "success" },
+    { key: "ready", label: t("projects.waiting"), count: counts.waiting, tone: "info" },
+    {
+      key: "attention_required",
+      label: t("projects.needsReview"),
+      count: counts.attentionRequired,
+      tone: "warning",
+    },
     { key: "completed", label: t("projects.completed"), count: counts.completed, tone: "info" },
     { key: "stopped", label: t("projects.stopped"), count: counts.stopped, tone: "warning" },
   ];
@@ -2029,7 +2055,7 @@ function ProjectCard({
 }) {
   const { t, formatDateTime } = useI18n();
   const evidence = projectCardEvidenceModel(project);
-  const statusMeta = projectStatusMeta(t, project.status);
+  const statusMeta = projectSummaryProgressMeta(t, project);
   const updatedAt = formatDateTime(project.updated_at || project.created_at);
   const pendingActionLabel = pendingStatus?.targetStatus === "stopped"
     ? t("projects.stopAction")
@@ -2329,6 +2355,7 @@ function ProjectLifecyclePanel({
   lifecycle,
   authorityAvailable,
   replayAuthorityAvailable,
+  canDeclineRetry,
   notes,
   approvalCommands,
   approvingSteps,
@@ -2344,6 +2371,10 @@ function ProjectLifecyclePanel({
   const pendingReceiptRetries = pendingRetryApprovalCommands(lifecycle, approvalCommands);
   const cleanupBlocked = lifecycle.resume_blockers.includes("cleanup_unconfirmed");
   const attentionRequired = lifecycle.progress_state === "attention_required";
+  const stalledActive = (
+    lifecycle.project_status === "active"
+    && lifecycle.autonomous_work_available === false
+  );
   const activeReviewPending = lifecycle.project_status === "active" && retryExecutions.length > 0;
   const showBlockers = lifecycle.resume_blockers.length > 0 && (
     lifecycle.project_status === "stopped" || attentionRequired
@@ -2375,6 +2406,13 @@ function ProjectLifecyclePanel({
               </li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {stalledActive && (
+        <div className="project-lifecycle-blockers">
+          <strong>{t("lifecycle.noRunnableWorkTitle")}</strong>
+          <p>{t("lifecycle.noRunnableWorkHelp")}</p>
         </div>
       )}
 
@@ -2482,7 +2520,7 @@ function ProjectLifecyclePanel({
                         {approving ? <Loader2 className="spin" size={16} /> : <CheckCheck size={16} />}
                         {pendingCommand ? t("lifecycle.retryApproval") : t("lifecycle.approveRetry")}
                       </button>
-                      {activeReviewPending && execution.retry_decline_allowed === true && (
+                      {activeReviewPending && canDeclineRetry(execution) && (
                         <button
                           className="ghost-button compact"
                           type="button"
@@ -2587,6 +2625,7 @@ function ProjectWorkspace({
   const previousTraceRefreshStatus = useRef(null);
   const lifecycleAuthorityRef = useRef(null);
   const lifecycleViewAuthorityRef = useRef(null);
+  const retryDeclineAuthorityRef = useRef(null);
   currentProjectId.current = projectId;
   const pendingStatusSubmission = statusController.getPending(actorId, projectId);
   const statusSubmissionInFlight = statusController.isInFlight(actorId, projectId);
@@ -2605,6 +2644,7 @@ function ProjectWorkspace({
       && detailRequestGeneration.current === generation;
     lifecycleAuthorityRef.current = null;
     lifecycleViewAuthorityRef.current = null;
+    retryDeclineAuthorityRef.current = null;
     setDetailRequestState((current) => beginProjectDetailRequest(current, generation));
     setLifecycleRequestState((current) => beginLifecycleRequest(
       preserveLifecycle ? current : INITIAL_LIFECYCLE_REQUEST_STATE,
@@ -2719,6 +2759,7 @@ function ProjectWorkspace({
   useEffect(() => () => {
     lifecycleAuthorityRef.current = null;
     lifecycleViewAuthorityRef.current = null;
+    retryDeclineAuthorityRef.current = null;
   }, [projectId]);
 
   const project = detail?.project;
@@ -2736,6 +2777,14 @@ function ProjectWorkspace({
   );
   lifecycleViewAuthorityRef.current = lifecycleViewAuthority;
   lifecycleAuthorityRef.current = lifecycleAuthority;
+  const currentRetryDeclineAuthority = (execution) => retryDeclineAuthority(
+    detailRequestState,
+    lifecycleRequestState,
+    projectId,
+    execution,
+    detailRequestGeneration.current,
+  );
+  retryDeclineAuthorityRef.current = currentRetryDeclineAuthority;
   const lifecycleViewAuthorityAvailable = Boolean(lifecycleViewAuthority);
   const lifecycleAuthorityAvailable = Boolean(lifecycleAuthority);
   const facts = detail?.facts || [];
@@ -2891,18 +2940,8 @@ function ProjectWorkspace({
   };
 
   const abandonInterruptedStep = async (renderedExecution) => {
-    const reviewedAuthority = lifecycleViewAuthorityRef.current;
-    if (
-      reviewedAuthority?.projectId !== project.id
-      || reviewedAuthority.lifecycle.project_status !== "active"
-    ) return;
-    const reviewedExecution = reviewedAuthority.lifecycle.executions.find(
-      (candidate) => candidate.execution_id === renderedExecution.execution_id
-        && candidate.step_id === renderedExecution.step_id
-        && candidate.retry_approval_required
-        && candidate.retry_decline_allowed === true,
-    );
-    if (!reviewedExecution) return;
+    const reviewedAuthority = retryDeclineAuthorityRef.current?.(renderedExecution);
+    if (!reviewedAuthority || reviewedAuthority.projectId !== project.id) return;
     const ok = await confirmAction({
       title: { messageKey: "lifecycle.abandonRetryConfirmTitle" },
       message: { messageKey: "lifecycle.abandonRetryConfirmMessage" },
@@ -2910,29 +2949,17 @@ function ProjectWorkspace({
       tone: "danger",
     });
     if (!ok) return;
-    const currentAuthority = lifecycleViewAuthorityRef.current;
-    const currentExecution = currentAuthority?.lifecycle.executions.find(
-      (candidate) => candidate.execution_id === reviewedExecution.execution_id
-        && candidate.step_id === reviewedExecution.step_id
-        && candidate.retry_approval_required
-        && candidate.retry_decline_allowed === true,
-    );
-    if (
-      currentAuthority?.projectId !== reviewedAuthority.projectId
-      || currentAuthority.projectEpoch !== reviewedAuthority.projectEpoch
-      || currentAuthority.lifecycle.project_status !== "active"
-      || !currentExecution
-      || currentExecution.generation !== reviewedExecution.generation
-    ) return;
+    const currentAuthority = retryDeclineAuthorityRef.current?.(renderedExecution);
+    if (!retryDeclineAuthorityRemainsCurrent(reviewedAuthority, currentAuthority)) return;
     await runAction({ messageKey: "lifecycle.abandonRetryRecorded" }, async () => {
       await apiRequest(
-        `/projects/${project.id}/steps/${reviewedExecution.step_id}/retry-decline`,
+        `/projects/${project.id}/steps/${reviewedAuthority.stepId}/retry-decline`,
         {
           method: "POST",
           headers: {
             "X-Rabbit-Expected-Project-Epoch": String(currentAuthority.projectEpoch),
-            "X-Rabbit-Execution-Id": reviewedExecution.execution_id,
-            "X-Rabbit-Generation": String(reviewedExecution.generation),
+            "X-Rabbit-Execution-Id": reviewedAuthority.executionId,
+            "X-Rabbit-Generation": String(reviewedAuthority.generation),
           },
         },
       );
@@ -3013,7 +3040,9 @@ function ProjectWorkspace({
     );
   }
 
-  const status = projectStatusMeta(t, project.status);
+  const status = lifecycleViewAuthorityAvailable
+    ? lifecycleProgressMeta(t, lifecycle)
+    : projectStatusMeta(t, project.status);
   const pendingStatusTarget = pendingStatusSubmission?.targetStatus;
   const pendingActionLabel = pendingStatusTarget === "stopped"
     ? t("projects.stopAction")
@@ -3114,6 +3143,7 @@ function ProjectWorkspace({
             lifecycle={lifecycle}
             authorityAvailable={lifecycleAuthorityAvailable}
             replayAuthorityAvailable={lifecycleViewAuthorityAvailable}
+            canDeclineRetry={(execution) => Boolean(currentRetryDeclineAuthority(execution))}
             notes={retryNotes}
             approvalCommands={approvalCommands}
             approvingSteps={approvingSteps}

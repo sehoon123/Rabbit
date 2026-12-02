@@ -39,8 +39,11 @@ def _seed() -> None:
     with get_conn() as conn:
         conn.execute(
             "INSERT INTO projects "
-            "(id,title,status,bootstrap_enabled,created_at,protocol_mode,project_epoch,event_seq) "
-            "VALUES ('p1','project','stopped',1,'2019-01-01T00:00:00Z','strict_v1',1,0)"
+            "(id,title,status,bootstrap_enabled,created_at,protocol_mode,project_epoch,event_seq,"
+            "authority_commitment_cutover_status,"
+            "authority_commitment_cutover_project_epoch) "
+            "VALUES ('p1','project','stopped',1,'2019-01-01T00:00:00Z',"
+            "'strict_v1',1,0,'stopped',1)"
         )
         conn.execute(
             "INSERT INTO steps "

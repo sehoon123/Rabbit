@@ -44,12 +44,14 @@ class ReceiptJsonCodec:
             )
 
 
-# An apply receipt can contain the complete 8 MiB frozen Project projection plus
-# contributions from the 1 MiB canonical apply request (created-key maps and
-# conflict proposals).  The remaining 64 KiB covers the fixed PlanCommit and
-# metadata fields, including the bounded conflict-result duplication.
-_MAX_RECEIPT_JSON_BYTES = 9_502_720
-APPLY_RECEIPT_JSON_CODEC = ReceiptJsonCodec(_MAX_RECEIPT_JSON_BYTES)
+# The largest authority receipt is an apply response containing the complete
+# 8 MiB frozen Project projection plus contributions from the 1 MiB canonical
+# request. The remaining 64 KiB covers fixed response and metadata fields.
+MAX_AUTHORITY_RECEIPT_JSON_BYTES = 9_502_720
+AUTHORITY_RECEIPT_JSON_CODEC = ReceiptJsonCodec(
+    MAX_AUTHORITY_RECEIPT_JSON_BYTES,
+)
+APPLY_RECEIPT_JSON_CODEC = AUTHORITY_RECEIPT_JSON_CODEC
 _RECEIPT_JSON_COLUMNS = ("response_body_json", "response_meta_json")
 _RECEIPT_TEXT_BOUNDS = {
     "scope_key": 512,

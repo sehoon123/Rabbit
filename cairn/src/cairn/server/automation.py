@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 from cairn.server.commands import (
     APPLY_RECEIPT_JSON_CODEC,
+    AUTHORITY_RECEIPT_JSON_CODEC,
     IdempotencyConflict,
     ReceiptJsonTooLarge,
     ReceiptStorageError,
@@ -45,6 +46,7 @@ from cairn.server.models import (
     ConflictCandidateCommitResult,
     DecideClaimRequest,
     DecisionState,
+    FinishStepRequest,
     HeartbeatRequest,
     MAX_EVIDENCE_RELATION_EVENTS,
     ModelConflictBatchManifest,
@@ -78,7 +80,7 @@ _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 _MAX_PLAN_BODY_BYTES = 1024 * 1024
 _MAX_DECISION_EVENT_PAYLOAD_BYTES = 16 * 1024
-_MAX_AUTHORITY_RECEIPT_JSON_BYTES = 9_502_720
+_MAX_AUTHORITY_RECEIPT_JSON_BYTES = AUTHORITY_RECEIPT_JSON_CODEC.maximum_bytes
 # Older Execute claim producers used ASCII JSON escaping.  A worker that fits the
 # 8 MiB UTF-8 snapshot can therefore occupy up to three times as many bytes in an
 # existing claim event (two UTF-16 surrogate escapes for one four-byte scalar).
@@ -90,6 +92,57 @@ _IJSON_MAX_INTEGER = 2**53 - 1
 _SQLITE_MAX_INTEGER = 2**63 - 1
 _MAX_IJSON_INTEGER_BYTES = len(str(_IJSON_MAX_INTEGER).encode("ascii"))
 _MAX_SQLITE_INTEGER_BYTES = len(str(_SQLITE_MAX_INTEGER).encode("ascii"))
+_STATUS_EVENT_TIMESTAMP_PROJECTION = (
+    "typeof(execution_id) AS execution_id_type, "
+    "length(CAST(execution_id AS BLOB)) AS execution_id_byte_length, "
+    "CASE WHEN typeof(execution_id) = 'text' "
+    "AND length(CAST(execution_id AS BLOB)) BETWEEN 1 AND 256 "
+    "THEN CAST(execution_id AS BLOB) ELSE NULL END AS execution_id_bytes, "
+    "typeof(actor_id) AS actor_id_type, "
+    "length(CAST(actor_id AS BLOB)) AS actor_id_byte_length, "
+    "CASE WHEN typeof(actor_id) = 'text' "
+    "AND length(CAST(actor_id AS BLOB)) BETWEEN 1 AND 256 "
+    "THEN CAST(actor_id AS BLOB) ELSE NULL END AS actor_id_bytes, "
+    "typeof(created_at) AS created_at_type, "
+    "length(CAST(created_at AS BLOB)) AS created_at_byte_length, "
+    "CASE WHEN typeof(created_at) = 'text' "
+    "AND length(CAST(created_at AS BLOB)) BETWEEN 1 AND 20 "
+    "THEN CAST(created_at AS BLOB) ELSE NULL END AS created_at_bytes, "
+    "typeof(payload_json) AS payload_json_type, "
+    "length(CAST(payload_json AS BLOB)) AS payload_json_byte_length, "
+    "CASE WHEN typeof(payload_json) = 'text' "
+    f"AND length(CAST(payload_json AS BLOB)) BETWEEN 1 AND {_MAX_DECISION_EVENT_PAYLOAD_BYTES} "
+    "THEN CAST(payload_json AS BLOB) ELSE NULL END AS payload_json_bytes"
+)
+
+
+def _decode_bounded_status_event(row: sqlite3.Row) -> dict[str, object]:
+    event = dict(row)
+    for name, maximum_bytes, nullable in (
+        ("execution_id", 256, True),
+        ("actor_id", 256, False),
+        ("created_at", 20, False),
+        ("payload_json", _MAX_DECISION_EVENT_PAYLOAD_BYTES, False),
+    ):
+        raw = event.pop(f"{name}_bytes")
+        storage_type = event.pop(f"{name}_type")
+        byte_length = event.pop(f"{name}_byte_length")
+        if nullable and storage_type == "null":
+            event[name] = None
+            continue
+        invalid: object = False if nullable else None
+        try:
+            event[name] = (
+                raw.decode("utf-8")
+                if storage_type == "text"
+                and type(byte_length) is int
+                and 1 <= byte_length <= maximum_bytes
+                and type(raw) is bytes
+                else invalid
+            )
+        except UnicodeDecodeError:
+            event[name] = invalid
+    return event
 
 
 def _bounded_integer_storage_column(
@@ -789,6 +842,10 @@ def _validate_fresh_claim_commitment(
 
 def _authority_digest(value: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
+
+
+def _status_retry_authority_digest(members: list[dict[str, Any]]) -> str:
+    return _authority_digest({"version": 1, "members": members})
 
 
 def _decision_claim_chain_root(
@@ -2152,6 +2209,7 @@ def _validate_live_execute_claim(
     claimed_after_basis: bool,
     allowed_statuses: frozenset[str] = frozenset({"claimed", "running"}),
     expected_revoked_at: str | None = None,
+    expected_terminal_at: str | None = None,
 ) -> bool:
     """Return true only for a bounded, fully bound active Execute claim."""
     execution_id = live["active_execution_id"]
@@ -2160,6 +2218,7 @@ def _validate_live_execute_claim(
         type(execution_id) is not str or not execution_id
         or type(worker) is not str or not worker
         or type(live["generation"]) is not int
+        or (expected_revoked_at is not None and expected_terminal_at is not None)
     ):
         return False
     execution_columns = (
@@ -2198,7 +2257,9 @@ def _validate_live_execute_claim(
         "lease_expires_at": execution["lease_expires_at"],
         "input_snapshot_json": execution["input_snapshot_json"],
     }) or execution["status"] not in allowed_statuses or (
-        execution["project_epoch"] != live_project_epoch and expected_revoked_at is None
+        execution["project_epoch"] != live_project_epoch
+        and expected_revoked_at is None
+        and expected_terminal_at is None
     ) or execution["project_epoch"] > live_project_epoch:
         return False
 
@@ -2226,8 +2287,17 @@ def _validate_live_execute_claim(
     except (RecursionError, TypeError, UnicodeError, ValueError, json.JSONDecodeError):
         return False
     claim_event_seq = event["event_seq"]
+    commitment_cutover = conn.execute(
+        "SELECT authority_commitment_cutover_event_seq FROM projects WHERE id = ?",
+        (project_id,),
+    ).fetchone()
     if (
-        claim_event_seq > live_event_seq
+        commitment_cutover is None
+        or type(commitment_cutover["authority_commitment_cutover_event_seq"]) is not int
+        or not 0 <= commitment_cutover[
+            "authority_commitment_cutover_event_seq"
+        ] <= live_event_seq
+        or claim_event_seq > live_event_seq
         or (claimed_after_basis and claim_event_seq <= basis_event_seq)
         or (not claimed_after_basis and claim_event_seq > basis_event_seq)
         or event["actor_id"] != execution["owner_actor"]
@@ -2235,6 +2305,11 @@ def _validate_live_execute_claim(
         or payload.get("step_id") != step_id
         or payload.get("worker") != worker
         or set(payload) not in ({"step_id", "worker"}, {"step_id", "worker", "authority_sha256"})
+        or (
+            claim_event_seq
+            > commitment_cutover["authority_commitment_cutover_event_seq"]
+            and set(payload) != {"step_id", "worker", "authority_sha256"}
+        )
         or (
             "authority_sha256" in payload
             and type(payload.get("authority_sha256")) is not str
@@ -2382,9 +2457,12 @@ def _validate_live_execute_claim(
                 or heartbeat_meta["planning_revision"] > live_planning_revision
                 or heartbeat_meta["event_seq"] > live_event_seq
                 or (
-                    expected_revoked_at is not None
+                    (expected_revoked_at or expected_terminal_at) is not None
                     and _parse_timestamp(member["created_at"], "apply")
-                        > _parse_timestamp(expected_revoked_at, "apply")
+                        > _parse_timestamp(
+                            expected_revoked_at or expected_terminal_at,
+                            "apply",
+                        )
                 )
             ):
                 return False
@@ -2397,7 +2475,592 @@ def _validate_live_execute_claim(
         execution["lease_expires_at"] == committed_lease
         and (
             expected_revoked_at is not None
+            or expected_terminal_at is not None
             or live["last_heartbeat_at"] == (committed_heartbeat or event["created_at"])
+        )
+    )
+
+
+def _is_sha256(value: Any) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _status_transition_payload_kind(
+    payload: Any,
+    *,
+    target_status: str,
+    expected_stopped_epoch: int,
+    commitment_required: bool,
+) -> str | None:
+    previous_status = "active" if target_status == "stopped" else "stopped"
+    legacy_manual = {"previous_status": previous_status}
+    if not commitment_required and _strict_equal(payload, legacy_manual):
+        return "manual"
+    if type(payload) is not dict:
+        return None
+
+    commitment_keys = {
+        "status_submission_key_sha256", "status_receipt_sha256",
+    }
+    if target_status == "stopped":
+        legacy_policy_keys = {
+            "previous_status", "interruption_policy", "stopped_epoch",
+            "status_request_hash",
+        }
+    else:
+        legacy_policy_keys = {
+            "previous_status", "stopped_epoch", "auto_retry_count",
+            "status_request_hash",
+        }
+    if (
+        not commitment_required
+        and set(payload) in (
+            legacy_policy_keys,
+            legacy_policy_keys | commitment_keys,
+        )
+        and payload.get("previous_status") == previous_status
+        and payload.get("stopped_epoch") == expected_stopped_epoch
+        and type(payload.get("stopped_epoch")) is int
+        and _is_sha256(payload.get("status_request_hash"))
+        and (
+            target_status != "stopped"
+            or payload.get("interruption_policy") == "operator_retry_on_resume"
+        )
+        and (
+            target_status != "active"
+            or (
+                type(payload.get("auto_retry_count")) is int
+                and 0 <= payload["auto_retry_count"] <= _IJSON_MAX_INTEGER
+            )
+        )
+        and (
+            set(payload) == legacy_policy_keys
+            or all(_is_sha256(payload.get(field)) for field in commitment_keys)
+        )
+    ):
+        return "operator_retry_on_resume"
+
+    kind = payload.get("transition_kind")
+    if type(kind) is not str or kind not in {"manual", "operator_retry_on_resume"}:
+        return None
+    expected_keys = {
+        "previous_status", "transition_kind", "stopped_epoch",
+        "status_request_hash", *commitment_keys,
+    }
+    if kind == "operator_retry_on_resume":
+        expected_keys.add("interruption_policy")
+        if target_status == "active":
+            expected_keys.update({"auto_retry_count", "retry_authority_sha256"})
+    if (
+        set(payload) != expected_keys
+        or payload.get("previous_status") != previous_status
+        or type(payload.get("stopped_epoch")) is not int
+        or payload["stopped_epoch"] != expected_stopped_epoch
+        or not all(
+            _is_sha256(payload.get(field))
+            for field in {"status_request_hash", *commitment_keys}
+        )
+        or (
+            kind == "operator_retry_on_resume"
+            and payload.get("interruption_policy") != "operator_retry_on_resume"
+        )
+        or (
+            target_status == "active"
+            and kind == "operator_retry_on_resume"
+            and (
+                type(payload.get("auto_retry_count")) is not int
+                or not 0 <= payload["auto_retry_count"] <= _IJSON_MAX_INTEGER
+                or not _is_sha256(payload.get("retry_authority_sha256"))
+            )
+        )
+    ):
+        return None
+    return kind
+
+
+def _validate_project_status_transition_receipt(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    event: dict[str, Any],
+    payload: dict[str, Any],
+    target_status: str,
+    expected_previous_epoch: int,
+    receipt: StoredReceipt | None = None,
+    expected_kind: str | None = None,
+) -> bool:
+    cutover = conn.execute(
+        "SELECT authority_commitment_cutover_event_seq, "
+        "authority_commitment_cutover_status, "
+        "authority_commitment_cutover_project_epoch FROM projects WHERE id = ?",
+        (project_id,),
+    ).fetchone()
+    event_seq = event.get("event_seq")
+    if (
+        target_status not in {"active", "stopped"}
+        or type(expected_previous_epoch) is not int
+        or expected_previous_epoch < 0
+        or cutover is None
+        or type(cutover["authority_commitment_cutover_event_seq"]) is not int
+        or not 0 <= cutover["authority_commitment_cutover_event_seq"] <= _IJSON_MAX_INTEGER
+        or type(event_seq) is not int
+        or not 1 <= event_seq <= _IJSON_MAX_INTEGER
+        or event.get("type") != (
+            "project.stopped" if target_status == "stopped" else "project.resumed"
+        )
+        or event.get("execution_id") is not None
+        or type(event.get("actor_id")) is not str
+        or not event["actor_id"]
+        or type(event.get("created_at")) is not str
+    ):
+        return False
+    try:
+        event_at = _parse_timestamp(event["created_at"], "apply")
+    except (HTTPException, TypeError, ValueError):
+        return False
+
+    commitment_required = (
+        event_seq > cutover["authority_commitment_cutover_event_seq"]
+    )
+    expected_stopped_epoch = (
+        expected_previous_epoch + 1
+        if target_status == "stopped"
+        else expected_previous_epoch
+    )
+    kind = _status_transition_payload_kind(
+        payload,
+        target_status=target_status,
+        expected_stopped_epoch=expected_stopped_epoch,
+        commitment_required=commitment_required,
+    )
+    if kind is None:
+        return False
+
+    previous_transition_seq = 0
+    prior_stop_event: dict[str, Any] | None = None
+    if target_status == "active":
+        prior_rows = conn.execute(
+            "SELECT event_seq, type, "
+            f"{_STATUS_EVENT_TIMESTAMP_PROJECTION} "
+            "FROM events WHERE project_id = ? AND event_seq < ? "
+            "AND type IN ('project.stopped', 'project.resumed', 'project.reopened') "
+            "ORDER BY event_seq DESC LIMIT 2",
+            (project_id, event_seq),
+        ).fetchall()
+        if prior_rows and prior_rows[0]["type"] == "project.stopped":
+            prior = _decode_bounded_status_event(prior_rows[0])
+            try:
+                prior_payload = strict_json_loads(prior.pop("payload_json"))
+            except (
+                RecursionError, TypeError, UnicodeError, ValueError,
+                json.JSONDecodeError,
+            ):
+                return False
+            if expected_previous_epoch < 1 or not _validate_project_status_transition_receipt(
+                conn,
+                project_id=project_id,
+                event=prior,
+                payload=prior_payload,
+                target_status="stopped",
+                expected_previous_epoch=expected_previous_epoch - 1,
+            ):
+                return False
+            prior_required = (
+                prior["event_seq"]
+                > cutover["authority_commitment_cutover_event_seq"]
+            )
+            prior_kind = _status_transition_payload_kind(
+                prior_payload,
+                target_status="stopped",
+                expected_stopped_epoch=expected_previous_epoch,
+                commitment_required=prior_required,
+            )
+            if prior_kind != kind:
+                return False
+            previous_transition_seq = prior["event_seq"]
+            prior_stop_event = prior
+        else:
+            cutover_event_seq = cutover[
+                "authority_commitment_cutover_event_seq"
+            ]
+            post_cutover = conn.execute(
+                "SELECT COUNT(*) AS event_count FROM events WHERE project_id = ? "
+                "AND event_seq > ? AND event_seq < ?",
+                (project_id, cutover_event_seq, event_seq),
+            ).fetchone()
+            post_cutover_transition = conn.execute(
+                "SELECT 1 FROM events WHERE project_id = ? AND event_seq > ? "
+                "AND event_seq < ? AND type IN "
+                "('project.stopped', 'project.resumed', 'project.reopened') LIMIT 1",
+                (project_id, cutover_event_seq, event_seq),
+            ).fetchone()
+            if (
+                kind != "manual"
+                or expected_previous_epoch < 1
+                or cutover["authority_commitment_cutover_status"] != "stopped"
+                or type(cutover["authority_commitment_cutover_project_epoch"]) is not int
+                or cutover["authority_commitment_cutover_project_epoch"]
+                    != expected_previous_epoch
+                or event_seq <= cutover_event_seq
+                or post_cutover is None
+                or type(post_cutover["event_count"]) is not int
+                or post_cutover["event_count"] != event_seq - cutover_event_seq - 1
+                or post_cutover_transition is not None
+            ):
+                return False
+            previous_transition_seq = cutover_event_seq
+    if expected_kind is not None and kind != expected_kind:
+        return False
+
+    path = f"/projects/{project_id}/status"
+    body: dict[str, str] = {"status": target_status}
+    if target_status == "stopped" and kind == "operator_retry_on_resume":
+        body["interruption_policy"] = "operator_retry_on_resume"
+    try:
+        expected_hash = canonical_request_hash(
+            method="PUT",
+            path=path,
+            body=body,
+            identity=None,
+            expected_planning_revision=None,
+            expected_project_epoch=expected_previous_epoch,
+        )
+    except rfc8785.CanonicalizationError:
+        return False
+    if (
+        "status_request_hash" in payload
+        and payload["status_request_hash"] != expected_hash
+    ):
+        return False
+    if commitment_required and payload.get("status_request_hash") != expected_hash:
+        return False
+
+    retry_events: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    if target_status == "active":
+        reconciliations = conn.execute(
+            "SELECT event_seq, type, "
+            f"{_STATUS_EVENT_TIMESTAMP_PROJECTION} "
+            "FROM events WHERE project_id = ? AND event_seq > ? AND event_seq < ? "
+            "AND type = 'step.reconciled' ORDER BY event_seq",
+            (project_id, previous_transition_seq, event_seq),
+        ).fetchall()
+        for reconciliation_row in reconciliations:
+            reconciliation = _decode_bounded_status_event(reconciliation_row)
+            try:
+                member = strict_json_loads(reconciliation.pop("payload_json"))
+            except (
+                RecursionError, TypeError, UnicodeError, ValueError,
+                json.JSONDecodeError,
+            ):
+                return False
+            if type(member) is not dict:
+                return False
+            resume_bound = (
+                member.get("source") == "operator_resume"
+                or "resume_request_hash" in member
+                or "resume_submission_key_sha256" in member
+            )
+            if not resume_bound:
+                continue
+            if member.get("source") != "operator_resume":
+                return False
+            if (
+                member.get("interruption_policy") != "operator_retry_on_resume"
+                or member.get("stopped_epoch") != expected_previous_epoch
+                or member.get("resume_request_hash") != expected_hash
+            ):
+                return False
+            retry_execution_id = member.get("execution_id")
+            if (
+                reconciliation.get("type") != "step.reconciled"
+                or type(reconciliation.get("event_seq")) is not int
+                or not previous_transition_seq < reconciliation["event_seq"] < event_seq
+                or type(reconciliation.get("actor_id")) is not str
+                or not reconciliation["actor_id"]
+                or type(reconciliation.get("created_at")) is not str
+                or type(retry_execution_id) is not str
+                or not retry_execution_id.strip()
+                or len(retry_execution_id) > 256
+                or reconciliation.get("execution_id") != retry_execution_id
+            ):
+                return False
+            try:
+                _parse_timestamp(reconciliation["created_at"], "apply")
+            except (HTTPException, TypeError, ValueError):
+                return False
+            if commitment_required:
+                expected_retry_keys = {
+                    "disposition", "source", "interruption_policy", "step_id",
+                    "execution_id", "historical_project_epoch",
+                    "historical_generation", "generation", "stopped_epoch",
+                    "knowledge_revision", "planning_revision",
+                    "resume_request_hash", "resume_submission_key_sha256",
+                }
+                historical_generation = member.get("historical_generation")
+                historical_rows = conn.execute(
+                    "SELECT kind, step_id, project_epoch, generation, status, reason, "
+                    "finished_at, revoked_at, cleanup_confirmed FROM executions "
+                    "WHERE project_id = ? AND execution_id = ? LIMIT 2",
+                    (project_id, retry_execution_id),
+                ).fetchall()
+                historical = historical_rows[0] if len(historical_rows) == 1 else None
+                if (
+                    set(member) != expected_retry_keys
+                    or member.get("disposition") != "retry_safe"
+                    or type(member.get("step_id")) is not str
+                    or not member["step_id"]
+                    or reconciliation.get("created_at") != event["created_at"]
+                    or type(member.get("historical_project_epoch")) is not int
+                    or member["historical_project_epoch"] != expected_previous_epoch - 1
+                    or type(historical_generation) is not int
+                    or not 1 <= historical_generation <= _IJSON_MAX_INTEGER - 2
+                    or type(member.get("generation")) is not int
+                    or member["generation"] != historical_generation + 2
+                    or any(
+                        type(member.get(field)) is not int
+                        or not 0 <= member[field] <= _IJSON_MAX_INTEGER
+                        for field in ("knowledge_revision", "planning_revision")
+                    )
+                    or not _is_sha256(member.get("resume_submission_key_sha256"))
+                    or prior_stop_event is None
+                    or historical is None
+                    or historical["kind"] != "execute"
+                    or historical["step_id"] != member["step_id"]
+                    or historical["project_epoch"] != member["historical_project_epoch"]
+                    or historical["generation"] != historical_generation
+                    or historical["status"] != "cancelled"
+                    or historical["reason"] != "project_stopped"
+                    or historical["finished_at"] != prior_stop_event["created_at"]
+                    or historical["revoked_at"] != prior_stop_event["created_at"]
+                    or historical["cleanup_confirmed"] != 1
+                ):
+                    return False
+            retry_events.append((reconciliation, member))
+        retry_count = len(retry_events)
+        if kind == "manual" and retry_count != 0:
+            return False
+        if (
+            kind == "operator_retry_on_resume"
+            and payload.get("auto_retry_count") != retry_count
+        ):
+            return False
+        if commitment_required and [
+            retry_event["event_seq"] for retry_event, _member in retry_events
+        ] != list(range(event_seq - retry_count, event_seq)):
+            return False
+        if commitment_required and kind == "operator_retry_on_resume":
+            retry_authority = [
+                {
+                    "event_seq": retry_event["event_seq"],
+                    "execution_id": retry_event["execution_id"],
+                    "actor_id": retry_event["actor_id"],
+                    "created_at": retry_event["created_at"],
+                    "payload": member,
+                }
+                for retry_event, member in retry_events
+            ]
+            if payload.get("retry_authority_sha256") != (
+                _status_retry_authority_digest(retry_authority)
+            ):
+                return False
+
+    if receipt is None and "status_request_hash" not in payload:
+        return not commitment_required
+
+    columns = (
+        ("scope_key", 512), ("project_id", 256), ("actor_id", 256),
+        ("submission_key", 512), ("request_hash", 64), ("method", 16),
+        ("path", 4096), ("execution_id", 256), ("status_code", 3),
+        ("response_body_json", _MAX_AUTHORITY_RECEIPT_JSON_BYTES),
+        ("response_meta_json", _MAX_AUTHORITY_RECEIPT_JSON_BYTES),
+        ("created_at", 20),
+    )
+    stored_rows = [] if receipt is not None else conn.execute(
+        f"SELECT {_apply_replay_storage_columns(*columns)} FROM receipts "
+        "WHERE project_id = ? AND path = ? AND request_hash = ? "
+        "ORDER BY rowid LIMIT 3",
+        (project_id, path, expected_hash),
+    ).fetchall()
+    candidates: list[tuple[dict[str, Any], Any, Any]] = []
+    if receipt is not None:
+        candidates.append((
+            {
+                "scope_key": receipt.scope_key,
+                "project_id": receipt.project_id,
+                "actor_id": receipt.actor_id,
+                "submission_key": receipt.submission_key,
+                "request_hash": receipt.request_hash,
+                "method": receipt.method,
+                "path": receipt.path,
+                "execution_id": receipt.execution_id,
+                "status_code": receipt.status_code,
+                "created_at": receipt.created_at,
+            },
+            receipt.response_body,
+            receipt.response_meta,
+        ))
+    for stored in stored_rows:
+        try:
+            candidate = {
+                name: _apply_replay_text(
+                    stored,
+                    name,
+                    nullable=name == "execution_id",
+                )
+                for name in (
+                    "scope_key", "project_id", "actor_id", "submission_key",
+                    "request_hash", "method", "path", "execution_id",
+                    "response_body_json", "response_meta_json", "created_at",
+                )
+            }
+            candidate["status_code"] = _apply_replay_integer(
+                stored, "status_code",
+            )
+            response_body = strict_json_loads(
+                candidate.pop("response_body_json"),
+            )
+            response_meta = strict_json_loads(
+                candidate.pop("response_meta_json"),
+            )
+            candidates.append((candidate, response_body, response_meta))
+        except (
+            RecursionError, TypeError, UnicodeError, ValueError,
+            json.JSONDecodeError,
+        ):
+            continue
+
+    matches = 0
+    for candidate, response_body, response_meta in candidates:
+        try:
+            result = ProjectMeta.model_validate(response_body, strict=True)
+            receipt_sha256 = receipt_authority_digest(
+                **candidate,
+                response_body=response_body,
+                response_meta=response_meta,
+            )
+            receipt_at = _parse_timestamp(candidate["created_at"], "apply")
+        except (
+            HTTPException, RecursionError, TypeError, UnicodeError, ValueError,
+            ValidationError, rfc8785.CanonicalizationError,
+        ):
+            continue
+        expected_epoch = expected_previous_epoch + 1
+        if (
+            not _strict_equal(candidate, {
+                "scope_key": f"project:{project_id}",
+                "project_id": project_id,
+                "actor_id": event["actor_id"],
+                "submission_key": candidate["submission_key"],
+                "request_hash": expected_hash,
+                "method": "PUT",
+                "path": path,
+                "execution_id": None,
+                "created_at": candidate["created_at"],
+                "status_code": 200,
+            })
+            or type(candidate["submission_key"]) is not str
+            or not candidate["submission_key"]
+            or not _strict_equal(response_body, result.model_dump(mode="json"))
+            or result.id != project_id
+            or result.status != target_status
+            or result.project_epoch != expected_epoch
+            or type(response_meta) is not dict
+            or set(response_meta) != {
+                "project_epoch", "knowledge_revision", "planning_revision", "event_seq",
+            }
+            or any(
+                type(response_meta.get(field)) is not int
+                or not 0 <= response_meta[field] <= _IJSON_MAX_INTEGER
+                for field in response_meta
+            )
+            or response_meta["project_epoch"] != expected_epoch
+            or response_meta["event_seq"] != event_seq
+            or (
+                receipt_at != event_at
+                if commitment_required
+                else receipt_at < event_at
+            )
+            or (
+                commitment_required
+                and target_status == "active"
+                and any(
+                    retry_event["actor_id"] != candidate["actor_id"]
+                    or retry_event["created_at"] != candidate["created_at"]
+                    or member["knowledge_revision"]
+                        != response_meta["knowledge_revision"]
+                    or member["planning_revision"]
+                        != response_meta["planning_revision"]
+                    or member["resume_submission_key_sha256"] != hashlib.sha256(
+                        candidate["submission_key"].encode("utf-8")
+                    ).hexdigest()
+                    for retry_event, member in retry_events
+                )
+            )
+            or (
+                "status_submission_key_sha256" in payload
+                and hashlib.sha256(
+                    candidate["submission_key"].encode("utf-8")
+                ).hexdigest() != payload["status_submission_key_sha256"]
+            )
+            or (
+                "status_receipt_sha256" in payload
+                and receipt_sha256 != payload["status_receipt_sha256"]
+            )
+        ):
+            continue
+        matches += 1
+    return matches == 1
+
+
+def _validate_execute_project_stop_cancellation(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    execution_project_epoch: int,
+    claim_event_seq: int,
+    terminal_event_seq: int,
+    terminal_actor_id: str,
+    terminal_created_at: str,
+    live_event_seq: int,
+) -> bool:
+    """Bind an Execute cancellation to the exact Project Stop that caused it."""
+    transitions = conn.execute(
+        "SELECT event_seq, type, execution_id, actor_id, created_at, payload_json "
+        "FROM events WHERE project_id = ? AND event_seq > ? AND event_seq <= ? "
+        "AND type IN ('project.stopped', 'project.resumed', 'project.reopened') "
+        "ORDER BY event_seq LIMIT 2",
+        (project_id, terminal_event_seq, live_event_seq),
+    ).fetchall()
+    if not transitions:
+        return False
+    stopped = transitions[0]
+    try:
+        payload = strict_json_loads(stopped["payload_json"])
+    except (RecursionError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+    if (
+        type(stopped["event_seq"]) is not int
+        or type(stopped["actor_id"]) is not str
+        or type(stopped["created_at"]) is not str
+    ):
+        return False
+    return (
+        claim_event_seq < terminal_event_seq < stopped["event_seq"] <= live_event_seq
+        and stopped["type"] == "project.stopped"
+        and stopped["execution_id"] is None
+        and stopped["actor_id"] == terminal_actor_id
+        and stopped["created_at"] == terminal_created_at
+        and _validate_project_status_transition_receipt(
+            conn,
+            project_id=project_id,
+            event=dict(stopped),
+            payload=payload,
+            target_status="stopped",
+            expected_previous_epoch=execution_project_epoch,
         )
     )
 
@@ -2481,7 +3144,11 @@ def _validate_execute_lifecycle_drift(
     if (
         status not in {"cancelled", "expired"}
         or finished_at != revoked_at
-        or reason != ("dispatcher_release" if status == "cancelled" else "lease_expired")
+        or (
+            status == "cancelled"
+            and reason not in {"dispatcher_release", "project_stopped"}
+        )
+        or (status == "expired" and reason != "lease_expired")
         or cleanup_confirmed not in {0, 1}
         or not 0 <= execution_project_epoch <= live_project_epoch
         or type(claim_payload) is not dict
@@ -2551,47 +3218,80 @@ def _validate_execute_lifecycle_drift(
         "SELECT * FROM receipts WHERE execution_id = ? AND path IN (?, ?) ORDER BY rowid",
         (execution_id, *release_paths),
     ).fetchall()
-    if status == "cancelled":
+    if status == "cancelled" and reason == "dispatcher_release":
         release_commitment_valid = len(release_receipts) == 1
         if release_commitment_valid:
             try:
-                release_receipt = release_receipts[0]
-                release_body = strict_json_loads(release_receipt["response_body_json"])
-                release_meta = strict_json_loads(release_receipt["response_meta_json"])
-                release_step = Step.model_validate(release_body, strict=True)
-                expected_release_hash = canonical_request_hash(
-                    method="POST", path=release_receipt["path"],
-                    body={"worker": worker},
-                    identity={
-                        "execution_id": execution_id,
-                        "project_epoch": execution_project_epoch,
-                        "generation": generation,
-                    },
-                    expected_planning_revision=None,
+                stored_release = release_receipts[0]
+                release_receipt = load_receipt(
+                    conn,
+                    scope_key=stored_release["scope_key"],
+                    actor_id=stored_release["actor_id"],
+                    submission_key=stored_release["submission_key"],
+                    request_hash=stored_release["request_hash"],
+                    strict_stored_json=True,
                 )
-                release_commitment_valid = (
-                    release_receipt["path"] in release_paths
-                    and release_receipt["actor_id"] == claim["actor_id"]
-                    and release_receipt["request_hash"] == expected_release_hash
-                    and release_receipt["created_at"] == finished_at
-                    and release_meta.get("execution_id") == execution_id
-                    and release_meta.get("project_epoch") == execution_project_epoch
-                    and release_meta.get("generation") == generation
-                    and release_meta.get("lease_expires_at") == lease_expires_at
-                    and release_meta.get("event_seq") == terminal["event_seq"]
-                    and release_step.id == step_id
-                    and release_step.worker is None
-                    and release_step.last_heartbeat_at is None
+                if release_receipt is None:
+                    raise ValueError("release receipt is missing")
+                from cairn.server.routers.steps import validate_execute_release_commitment
+                validate_execute_release_commitment(
+                    conn,
+                    receipt=release_receipt,
+                    project_id=project_id,
+                    step_id=step_id,
+                    execution_id=execution_id,
+                    actor_id=claim["actor_id"],
+                    worker=worker,
+                    project_epoch=execution_project_epoch,
+                    generation=generation,
+                    frozen_step=frozen,
+                    basis_knowledge_revision=basis_knowledge_revision,
+                    basis_planning_revision=basis_planning_revision,
+                    basis_event_seq=basis_event_seq,
+                    max_knowledge_revision=live_knowledge_revision,
+                    max_planning_revision=live_planning_revision,
+                    max_event_seq=live_event_seq,
                 )
             except (
-                KeyError, RecursionError, TypeError, ValueError, ValidationError,
-                json.JSONDecodeError, rfc8785.CanonicalizationError,
+                HTTPException, IdempotencyConflict, KeyError, RecursionError,
+                ReceiptStorageError, TypeError, UnicodeError, ValueError,
+                ValidationError, json.JSONDecodeError,
+                rfc8785.CanonicalizationError,
             ):
                 release_commitment_valid = False
     elif release_receipts:
         release_commitment_valid = False
+    stop_commitment_valid = (
+        reason != "project_stopped"
+        or _validate_execute_project_stop_cancellation(
+            conn,
+            project_id=project_id,
+            execution_project_epoch=execution_project_epoch,
+            claim_event_seq=claim["event_seq"],
+            terminal_event_seq=terminal["event_seq"],
+            terminal_actor_id=terminal["actor_id"],
+            terminal_created_at=terminal["created_at"],
+            live_event_seq=live_event_seq,
+        )
+    )
+    terminal_payload_valid = (
+        type(terminal_payload) is dict
+        and terminal_payload.get("step_id") == step_id
+        and terminal_payload.get("reason") == reason
+        and (
+            set(terminal_payload) == {"step_id", "reason"}
+            or (
+                reason == "dispatcher_release"
+                and set(terminal_payload) == {
+                    "step_id", "reason", "authority_sha256",
+                    "knowledge_revision", "planning_revision",
+                }
+            )
+        )
+    )
     return (
         release_commitment_valid
+        and stop_commitment_valid
         and claim["event_seq"] < terminal["event_seq"] <= live_event_seq
         and terminal["created_at"] == finished_at
         and (
@@ -2599,10 +3299,309 @@ def _validate_execute_lifecycle_drift(
             or _parse_timestamp(terminal["created_at"], "apply")
             >= _parse_timestamp(lease_expires_at, "apply")
         )
-        and terminal["actor_id"] == (
-            claim["actor_id"] if status == "cancelled" else "system:lease-expiry"
+        and (
+            reason == "project_stopped"
+            or terminal["actor_id"] == (
+                claim["actor_id"] if status == "cancelled" else "system:lease-expiry"
+            )
         )
-        and _strict_equal(terminal_payload, {"step_id": step_id, "reason": reason})
+        and terminal_payload_valid
+    )
+
+
+def _validate_finished_execute_successor(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    frozen: Step,
+    live: sqlite3.Row,
+    reconciliation_event_seq: int,
+    reconciled_generation: int,
+    live_project_epoch: int,
+    live_knowledge_revision: int,
+    live_planning_revision: int,
+    live_event_seq: int,
+    basis_knowledge_revision: int,
+    basis_planning_revision: int,
+    basis_event_seq: int,
+) -> bool:
+    if (
+        live["to_fact_id"] is None
+        or live["concluded_at"] is None
+        or live["abandoned"] != 0
+        or live["reconciliation_required"] != 0
+        or type(live["worker"]) is not str
+        or not live["worker"]
+        or live["active_execution_id"] is not None
+        or live["last_heartbeat_at"] != live["concluded_at"]
+        or live["generation"] != reconciled_generation + 1
+    ):
+        return False
+    finish_rows = conn.execute(
+        "SELECT event_seq, execution_id, actor_id, created_at, payload_json "
+        "FROM events WHERE project_id = ? AND type = 'step.finished' "
+        "AND event_seq > ? AND event_seq <= ? ORDER BY event_seq",
+        (project_id, reconciliation_event_seq, live_event_seq),
+    ).fetchall()
+    finish_matches: list[tuple[sqlite3.Row, dict[str, Any]]] = []
+    for finish_event in finish_rows:
+        try:
+            payload = strict_json_loads(finish_event["payload_json"])
+        except (RecursionError, TypeError, ValueError, json.JSONDecodeError):
+            return False
+        if (
+            type(payload) is dict
+            and payload.get("step_id") == step_id
+            and payload.get("fact_id") == live["to_fact_id"]
+        ):
+            finish_matches.append((finish_event, payload))
+    if len(finish_matches) != 1:
+        return False
+    finish_event, finish_payload = finish_matches[0]
+    execution_id = finish_event["execution_id"]
+    if type(execution_id) is not str or not execution_id:
+        return False
+    successor_rows = conn.execute(
+        "SELECT * FROM executions WHERE execution_id = ? AND project_id = ? "
+        "AND step_id = ? AND kind = 'execute' LIMIT 2",
+        (execution_id, project_id, step_id),
+    ).fetchall()
+    claim_rows = conn.execute(
+        "SELECT event_seq, created_at FROM events WHERE project_id = ? "
+        "AND execution_id = ? AND type = 'execution.claimed' "
+        "ORDER BY event_seq LIMIT 2",
+        (project_id, execution_id),
+    ).fetchall()
+    if len(successor_rows) != 1 or len(claim_rows) != 1:
+        return False
+    successor = successor_rows[0]
+    claim = claim_rows[0]
+    if (
+        type(claim["event_seq"]) is not int
+        or type(claim["created_at"]) is not str
+        or not reconciliation_event_seq < claim["event_seq"] < finish_event["event_seq"]
+        or successor["worker"] != live["worker"]
+        or successor["generation"] != reconciled_generation + 1
+        or successor["status"] != "succeeded"
+        or successor["finished_at"] != live["concluded_at"]
+        or successor["revoked_at"] is not None
+        or finish_event["actor_id"] != successor["owner_actor"]
+        or finish_event["created_at"] != live["concluded_at"]
+    ):
+        return False
+    claimed_live = dict(live)
+    claimed_live.update({
+        "to_fact_id": None,
+        "concluded_at": None,
+        "worker": successor["worker"],
+        "active_execution_id": execution_id,
+        "last_heartbeat_at": claim["created_at"],
+        "generation": successor["generation"],
+        "reconciliation_required": 0,
+    })
+    if not _validate_live_execute_claim(
+        conn,
+        project_id=project_id,
+        step_id=step_id,
+        frozen=frozen,
+        live=claimed_live,
+        live_project_epoch=live_project_epoch,
+        live_knowledge_revision=live_knowledge_revision,
+        live_planning_revision=live_planning_revision,
+        live_event_seq=live_event_seq,
+        basis_knowledge_revision=basis_knowledge_revision,
+        basis_planning_revision=basis_planning_revision,
+        basis_event_seq=basis_event_seq,
+        claimed_after_basis=True,
+        allowed_statuses=frozenset({"succeeded"}),
+        expected_terminal_at=live["concluded_at"],
+    ):
+        return False
+
+    finish_path = f"/projects/{project_id}/steps/{step_id}/finish"
+    conclude_paths = (
+        f"/projects/{project_id}/steps/{step_id}/conclude",
+        f"/projects/{project_id}/intents/{step_id}/conclude",
+    )
+    receipt_rows = conn.execute(
+        "SELECT * FROM receipts WHERE execution_id = ? AND path IN (?, ?, ?) "
+        "ORDER BY rowid LIMIT 2",
+        (execution_id, finish_path, *conclude_paths),
+    ).fetchall()
+    if len(receipt_rows) != 1:
+        return False
+    stored_receipt = receipt_rows[0]
+    try:
+        if stored_receipt["path"] == finish_path:
+            submitted = FinishStepRequest(outcome_fact_id=live["to_fact_id"])
+            expected_request_hash = canonical_request_hash(
+                method="POST",
+                path=finish_path,
+                body=submitted.model_dump(mode="json"),
+                identity={
+                    "execution_id": execution_id,
+                    "project_epoch": successor["project_epoch"],
+                    "generation": successor["generation"],
+                },
+                expected_planning_revision=None,
+            )
+            if (
+                type(finish_payload.get("request_hash")) is not str
+                or type(finish_payload.get("submission_key_sha256")) is not str
+                or stored_receipt["request_hash"] != expected_request_hash
+                or finish_payload["request_hash"] != expected_request_hash
+                or type(stored_receipt["submission_key"]) is not str
+                or hashlib.sha256(
+                    stored_receipt["submission_key"].encode("utf-8")
+                ).hexdigest() != finish_payload["submission_key_sha256"]
+            ):
+                return False
+            receipt = load_receipt(
+                conn,
+                scope_key=stored_receipt["scope_key"],
+                actor_id=stored_receipt["actor_id"],
+                submission_key=stored_receipt["submission_key"],
+                request_hash=expected_request_hash,
+                strict_stored_json=True,
+            )
+            if receipt is None:
+                return False
+            from cairn.server.executions import _validate_finish_replay
+            replay = _validate_finish_replay(
+                conn,
+                receipt=receipt,
+                execution=successor,
+                submitted=submitted,
+                project_id=project_id,
+                step_id=step_id,
+                actor_id=successor["owner_actor"],
+                submission_key=stored_receipt["submission_key"],
+                request_hash=expected_request_hash,
+                path=finish_path,
+            )
+            return replay.replayed and replay.value.id == step_id
+
+        conclude_path = stored_receipt["path"]
+        if conclude_path not in conclude_paths:
+            return False
+        expected_request_hash = stored_receipt["request_hash"]
+        if type(expected_request_hash) is not str or not expected_request_hash:
+            return False
+        receipt = load_receipt(
+            conn,
+            scope_key=stored_receipt["scope_key"],
+            actor_id=stored_receipt["actor_id"],
+            submission_key=stored_receipt["submission_key"],
+            request_hash=expected_request_hash,
+            strict_stored_json=True,
+        )
+        if receipt is None:
+            return False
+        from cairn.server.routers.steps import validate_execute_conclude_commitment
+        result = validate_execute_conclude_commitment(
+            conn,
+            receipt=receipt,
+            execution=successor,
+            submitted=None,
+            project_id=project_id,
+            step_id=step_id,
+            actor_id=successor["owner_actor"],
+            submission_key=stored_receipt["submission_key"],
+            request_hash=expected_request_hash,
+            path=conclude_path,
+            max_knowledge_revision=live_knowledge_revision,
+            max_planning_revision=live_planning_revision,
+            max_event_seq=live_event_seq,
+            allow_unreconstructible_legacy_finding_fact_id_for_historical_apply=True,
+        )
+        return (
+            result.fact is not None
+            and result.fact.id == live["to_fact_id"]
+            and result.step is not None
+            and result.step.id == step_id
+        )
+    except (
+        HTTPException, IdempotencyConflict, KeyError, RecursionError,
+        ReceiptStorageError, TypeError, UnicodeError, ValueError,
+        ValidationError, json.JSONDecodeError, rfc8785.CanonicalizationError,
+    ):
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class _BasisFencedExecute:
+    execution_id: str
+    generation: int
+    claim_event_seq: int
+    terminal_event_seq: int
+
+
+def _basis_fenced_execute(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    basis_event_seq: int,
+) -> _BasisFencedExecute | None:
+    claims = conn.execute(
+        "SELECT ex.execution_id, ex.generation, ex.status, claim.event_seq "
+        "AS claim_event_seq FROM events claim JOIN executions ex "
+        "ON ex.project_id = claim.project_id AND ex.execution_id = claim.execution_id "
+        "WHERE claim.project_id = ? AND claim.type = 'execution.claimed' "
+        "AND claim.event_seq <= ? AND ex.kind = 'execute' AND ex.step_id = ? "
+        "ORDER BY claim.event_seq DESC LIMIT 2",
+        (project_id, basis_event_seq, step_id),
+    ).fetchall()
+    if not claims:
+        return None
+    claim = claims[0]
+    execution_id = claim["execution_id"]
+    generation = claim["generation"]
+    claim_event_seq = claim["claim_event_seq"]
+    if (
+        type(execution_id) is not str
+        or not execution_id
+        or type(generation) is not int
+        or not 1 <= generation <= _IJSON_MAX_INTEGER
+        or type(claim_event_seq) is not int
+        or not 1 <= claim_event_seq <= basis_event_seq
+        or claim["status"] not in {"cancelled", "expired"}
+    ):
+        return None
+    duplicate_claim = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE project_id = ? AND execution_id = ? "
+        "AND type = 'execution.claimed' AND event_seq <= ?",
+        (project_id, execution_id, basis_event_seq),
+    ).fetchone()
+    terminal_rows = conn.execute(
+        "SELECT event_seq, type FROM events WHERE project_id = ? "
+        "AND execution_id = ? AND type IN ('execution.cancelled', 'execution.expired') "
+        "AND event_seq <= ? ORDER BY event_seq LIMIT 2",
+        (project_id, execution_id, basis_event_seq),
+    ).fetchall()
+    expected_terminal_type = (
+        "execution.cancelled" if claim["status"] == "cancelled" else "execution.expired"
+    )
+    if (
+        duplicate_claim is None
+        or duplicate_claim[0] != 1
+        or len(terminal_rows) != 1
+        or terminal_rows[0]["type"] != expected_terminal_type
+        or type(terminal_rows[0]["event_seq"]) is not int
+        or not claim_event_seq < terminal_rows[0]["event_seq"] <= basis_event_seq
+        or conn.execute(
+            "SELECT 1 FROM facts WHERE project_id = ? AND producer_execution_id = ? "
+            "LIMIT 1",
+            (project_id, execution_id),
+        ).fetchone() is not None
+    ):
+        return None
+    return _BasisFencedExecute(
+        execution_id=execution_id,
+        generation=generation,
+        claim_event_seq=claim_event_seq,
+        terminal_event_seq=terminal_rows[0]["event_seq"],
     )
 
 
@@ -2620,24 +3619,163 @@ def _validate_frozen_reconciliation_transition(
     basis_knowledge_revision: int,
     basis_planning_revision: int,
     basis_event_seq: int,
+    reconciliation_event_seq: int | None = None,
+    expected_execution_id: str | None = None,
 ) -> bool:
-    """Recognize an exact post-freeze retry-safe quarantine disposition."""
+    """Recognize exact post-freeze retry-safe quarantine dispositions in order."""
     if frozen.abandoned:
         return False
+    anchor = None
+    if reconciliation_event_seq is None:
+        anchor = _basis_fenced_execute(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            basis_event_seq=basis_event_seq,
+        )
+        if anchor is None:
+            return False
     event_rows = conn.execute(
         "SELECT event_seq, execution_id, actor_id, created_at, payload_json "
         "FROM events WHERE project_id = ? AND type = 'step.reconciled' "
-        "AND event_seq > ? AND event_seq <= ? ORDER BY event_seq",
-        (project_id, basis_event_seq, live_event_seq),
+        "AND event_seq > ? AND event_seq <= ? "
+        "AND (? IS NULL OR event_seq = ?) ORDER BY event_seq",
+        (
+            project_id,
+            basis_event_seq,
+            live_event_seq,
+            reconciliation_event_seq,
+            reconciliation_event_seq,
+        ),
     ).fetchall()
     matches: list[tuple[sqlite3.Row, dict[str, Any]]] = []
     for event in event_rows:
         try:
             payload = strict_json_loads(event["payload_json"])
         except (RecursionError, TypeError, ValueError, json.JSONDecodeError):
-            continue
-        if type(payload) is dict and payload.get("step_id") == step_id:
+            return False
+        execution_steps = conn.execute(
+            "SELECT step_id FROM executions WHERE project_id = ? "
+            "AND execution_id = ? AND kind = 'execute' LIMIT 2",
+            (project_id, event["execution_id"]),
+        ).fetchall()
+        payload_matches = type(payload) is dict and payload.get("step_id") == step_id
+        execution_matches = (
+            len(execution_steps) == 1
+            and execution_steps[0]["step_id"] == step_id
+        )
+        if payload_matches or execution_matches:
+            if type(payload) is not dict:
+                return False
             matches.append((event, payload))
+    if reconciliation_event_seq is None:
+        if not matches or anchor is None:
+            return False
+        if (
+            matches[0][1].get("execution_id") != anchor.execution_id
+            or matches[0][1].get("generation") != anchor.generation + 2
+        ):
+            return False
+    if reconciliation_event_seq is None and len(matches) > 1:
+        previous_event_seq: int | None = None
+        previous_reconciled_generation: int | None = None
+        for cycle_event, cycle_payload in matches:
+            cycle_execution_id = cycle_payload.get("execution_id")
+            cycle_generation = cycle_payload.get("generation")
+            if (
+                type(cycle_event["event_seq"]) is not int
+                or type(cycle_execution_id) is not str
+                or not cycle_execution_id
+                or type(cycle_generation) is not int
+            ):
+                return False
+            cycle_execution_rows = conn.execute(
+                "SELECT generation FROM executions WHERE execution_id = ? "
+                "AND project_id = ? AND step_id = ? AND kind = 'execute' LIMIT 2",
+                (cycle_execution_id, project_id, step_id),
+            ).fetchall()
+            same_generation_rows: list[sqlite3.Row] = []
+            if (
+                len(cycle_execution_rows) == 1
+                and type(cycle_execution_rows[0]["generation"]) is int
+            ):
+                same_generation_rows = conn.execute(
+                    "SELECT execution_id FROM executions WHERE project_id = ? "
+                    "AND step_id = ? AND kind = 'execute' AND generation = ? LIMIT 2",
+                    (project_id, step_id, cycle_execution_rows[0]["generation"]),
+                ).fetchall()
+            cycle_claim_rows = conn.execute(
+                "SELECT event_seq FROM events WHERE project_id = ? "
+                "AND execution_id = ? AND type = 'execution.claimed' "
+                "ORDER BY event_seq LIMIT 2",
+                (project_id, cycle_execution_id),
+            ).fetchall()
+            if (
+                len(cycle_execution_rows) != 1
+                or type(cycle_execution_rows[0]["generation"]) is not int
+                or len(same_generation_rows) != 1
+                or same_generation_rows[0]["execution_id"] != cycle_execution_id
+                or len(cycle_claim_rows) != 1
+                or type(cycle_claim_rows[0]["event_seq"]) is not int
+                or cycle_claim_rows[0]["event_seq"] >= cycle_event["event_seq"]
+                or (
+                    previous_event_seq is not None
+                    and cycle_claim_rows[0]["event_seq"] <= previous_event_seq
+                )
+                or (
+                    previous_reconciled_generation is not None
+                    and cycle_execution_rows[0]["generation"]
+                        != previous_reconciled_generation + 1
+                )
+                or cycle_generation != cycle_execution_rows[0]["generation"] + 2
+            ):
+                return False
+            cycle_live = dict(live)
+            cycle_live.update({
+                "to_fact_id": None,
+                "concluded_at": None,
+                "abandoned": 0,
+                "worker": None,
+                "active_execution_id": None,
+                "last_heartbeat_at": None,
+                "generation": cycle_generation,
+                "reconciliation_required": 0,
+            })
+            if not _validate_frozen_reconciliation_transition(
+                conn,
+                project_id=project_id,
+                step_id=step_id,
+                frozen=frozen,
+                live=cycle_live,
+                live_project_epoch=live_project_epoch,
+                live_knowledge_revision=live_knowledge_revision,
+                live_planning_revision=live_planning_revision,
+                live_event_seq=live_event_seq,
+                basis_knowledge_revision=basis_knowledge_revision,
+                basis_planning_revision=basis_planning_revision,
+                basis_event_seq=basis_event_seq,
+                reconciliation_event_seq=cycle_event["event_seq"],
+                expected_execution_id=cycle_execution_id,
+            ):
+                return False
+            previous_event_seq = cycle_event["event_seq"]
+            previous_reconciled_generation = cycle_generation
+        return _validate_frozen_reconciliation_transition(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            frozen=frozen,
+            live=live,
+            live_project_epoch=live_project_epoch,
+            live_knowledge_revision=live_knowledge_revision,
+            live_planning_revision=live_planning_revision,
+            live_event_seq=live_event_seq,
+            basis_knowledge_revision=basis_knowledge_revision,
+            basis_planning_revision=basis_planning_revision,
+            basis_event_seq=basis_event_seq,
+            reconciliation_event_seq=matches[-1][0]["event_seq"],
+            expected_execution_id=matches[-1][1]["execution_id"],
+        )
     if len(matches) != 1:
         return False
     event, payload = matches[0]
@@ -2648,7 +3786,9 @@ def _validate_frozen_reconciliation_transition(
         or type(event["actor_id"]) is not str
         or type(execution_id) is not str
         or not execution_id
+        or (expected_execution_id is not None and execution_id != expected_execution_id)
         or event["execution_id"] != execution_id
+        or payload.get("step_id") != step_id
         or payload.get("disposition") != "retry_safe"
         or type(payload.get("generation")) is not int
     ):
@@ -2983,69 +4123,22 @@ def _validate_frozen_reconciliation_transition(
         )
     )
 
-    finished_successor = False
-    if (
-        live["to_fact_id"] is not None
-        and live["concluded_at"] is not None
-        and live["abandoned"] == 0
-        and live["reconciliation_required"] == 0
-        and type(live["worker"]) is str
-        and live["worker"]
-        and live["active_execution_id"] is None
-        and live["last_heartbeat_at"] == live["concluded_at"]
-        and live["generation"] == reconciled_generation + 1
-    ):
-        finish_rows = conn.execute(
-            "SELECT event_seq, execution_id, actor_id, created_at, payload_json "
-            "FROM events WHERE project_id = ? AND type = 'step.finished' "
-            "AND event_seq > ? AND event_seq <= ? ORDER BY event_seq",
-            (project_id, event["event_seq"], live_event_seq),
-        ).fetchall()
-        finish_matches: list[tuple[sqlite3.Row, dict[str, Any]]] = []
-        for finish_event in finish_rows:
-            try:
-                finish_payload = strict_json_loads(finish_event["payload_json"])
-            except (RecursionError, TypeError, ValueError, json.JSONDecodeError):
-                continue
-            if (
-                type(finish_payload) is dict
-                and finish_payload.get("step_id") == step_id
-                and finish_payload.get("fact_id") == live["to_fact_id"]
-            ):
-                finish_matches.append((finish_event, finish_payload))
-        if len(finish_matches) == 1:
-            finish_event, _ = finish_matches[0]
-            successor_rows = conn.execute(
-                "SELECT owner_actor, worker, generation, status, finished_at FROM executions "
-                "WHERE execution_id = ? AND project_id = ? AND step_id = ? "
-                "AND kind = 'execute' LIMIT 2",
-                (finish_event["execution_id"], project_id, step_id),
-            ).fetchall()
-            claim_rows = conn.execute(
-                "SELECT event_seq FROM events WHERE project_id = ? "
-                "AND execution_id = ? AND type = 'execution.claimed' "
-                "ORDER BY event_seq LIMIT 2",
-                (project_id, finish_event["execution_id"]),
-            ).fetchall()
-            fact = conn.execute(
-                "SELECT producer_execution_id FROM facts WHERE project_id = ? AND id = ?",
-                (project_id, live["to_fact_id"]),
-            ).fetchone()
-            finished_successor = (
-                len(successor_rows) == 1
-                and len(claim_rows) == 1
-                and type(claim_rows[0]["event_seq"]) is int
-                and event["event_seq"] < claim_rows[0]["event_seq"]
-                    < finish_event["event_seq"]
-                and successor_rows[0]["worker"] == live["worker"]
-                and successor_rows[0]["generation"] == reconciled_generation + 1
-                and successor_rows[0]["status"] == "succeeded"
-                and successor_rows[0]["finished_at"] == live["concluded_at"]
-                and finish_event["actor_id"] == successor_rows[0]["owner_actor"]
-                and finish_event["created_at"] == live["concluded_at"]
-                and fact is not None
-                and fact["producer_execution_id"] == finish_event["execution_id"]
-            )
+    finished_successor = _validate_finished_execute_successor(
+        conn,
+        project_id=project_id,
+        step_id=step_id,
+        frozen=frozen,
+        live=live,
+        reconciliation_event_seq=event["event_seq"],
+        reconciled_generation=reconciled_generation,
+        live_project_epoch=live_project_epoch,
+        live_knowledge_revision=live_knowledge_revision,
+        live_planning_revision=live_planning_revision,
+        live_event_seq=live_event_seq,
+        basis_knowledge_revision=basis_knowledge_revision,
+        basis_planning_revision=basis_planning_revision,
+        basis_event_seq=basis_event_seq,
+    )
     return (
         exact_reconciled_state
         or active_successor
@@ -3970,6 +5063,7 @@ def _validate_terminal_decision_lifecycle(
     lifecycle_event_seq = event["event_seq"]
     immediate_epoch_advance = 0
     immediate_status = "active"
+    stopped_with_retry_policy = False
     if reason in {"project_completed", "project_stopped"}:
         immediate_epoch_advance = 1
         immediate_status = "completed" if reason == "project_completed" else "stopped"
@@ -4003,7 +5097,14 @@ def _validate_terminal_decision_lifecycle(
             or type(lifecycle_payload) is not dict
             or (
                 reason == "project_stopped"
-                and not _strict_equal(lifecycle_payload, {"previous_status": "active"})
+                and not _validate_project_status_transition_receipt(
+                    conn,
+                    project_id=execution["project_id"],
+                    event=lifecycle,
+                    payload=lifecycle_payload,
+                    target_status="stopped",
+                    expected_previous_epoch=execution["project_epoch"],
+                )
             )
             or (
                 reason == "project_completed"
@@ -4012,14 +5113,23 @@ def _validate_terminal_decision_lifecycle(
         ):
             raise ValueError("Project lifecycle event differs from Decision cancellation")
         lifecycle_event_seq = lifecycle["event_seq"]
+        stopped_with_retry_policy = (
+            reason == "project_stopped"
+            and (
+                lifecycle_payload.get("transition_kind")
+                    == "operator_retry_on_resume"
+                or lifecycle_payload.get("interruption_policy")
+                    == "operator_retry_on_resume"
+            )
+        )
 
     # Validate later epoch movement from immutable lifecycle events instead of
     # requiring the Project to remain in the terminal transition's immediate
     # status.  This keeps old authority stale across completion/reopen and
     # stop/resume cycles while still rejecting unexplained epoch movement.
     later_rows = conn.execute(
-        "SELECT event_seq, type, payload_json FROM events "
-        "WHERE project_id = ? AND event_seq > ? "
+        "SELECT event_seq, type, execution_id, actor_id, created_at, payload_json "
+        "FROM events WHERE project_id = ? AND event_seq > ? "
         "AND type IN ('goal.completed', 'project.reopened', 'project.stopped', 'project.resumed') "
         "ORDER BY event_seq",
         (execution["project_id"], lifecycle_event_seq),
@@ -4027,8 +5137,16 @@ def _validate_terminal_decision_lifecycle(
     status = immediate_status
     epoch = execution["project_epoch"] + immediate_epoch_advance
     for index, later in enumerate(later_rows):
-        later_payload = strict_json_loads(later["payload_json"])
+        later_event = dict(later)
+        later_payload = strict_json_loads(later_event.pop("payload_json"))
         event_type = later["type"]
+        if (
+            type(later["event_seq"]) is not int
+            or type(later["actor_id"]) is not str
+            or type(later["created_at"]) is not str
+            or later["execution_id"] is not None
+        ):
+            raise ValueError("Project lifecycle event is malformed")
         if event_type == "goal.completed":
             next_type = (
                 later_rows[index + 1]["type"] if index + 1 < len(later_rows) else None
@@ -4041,20 +5159,62 @@ def _validate_terminal_decision_lifecycle(
                 if status != "active" or type(later_payload) is not dict or later_payload.get("action") != "complete":
                     raise ValueError("Project completion history is incoherent")
                 status = "completed"
+                stopped_with_retry_policy = False
                 epoch += 1
             continue
         if event_type == "project.reopened":
             if status != "completed" or type(later_payload) is not dict or later_payload.get("action") != "reopen":
                 raise ValueError("Project reopen history is incoherent")
             status = "active"
+            stopped_with_retry_policy = False
         elif event_type == "project.stopped":
-            if status != "active" or not _strict_equal(later_payload, {"previous_status": "active"}):
+            policy_stop = (
+                type(later_payload) is dict
+                and (
+                    later_payload.get("transition_kind")
+                        == "operator_retry_on_resume"
+                    or later_payload.get("interruption_policy")
+                        == "operator_retry_on_resume"
+                )
+            )
+            if (
+                status != "active"
+                or not _validate_project_status_transition_receipt(
+                    conn,
+                    project_id=execution["project_id"],
+                    event=later_event,
+                    payload=later_payload,
+                    target_status="stopped",
+                    expected_previous_epoch=epoch,
+                )
+            ):
                 raise ValueError("Project stop history is incoherent")
             status = "stopped"
+            stopped_with_retry_policy = policy_stop
         else:
-            if status != "stopped" or not _strict_equal(later_payload, {"previous_status": "stopped"}):
+            policy_resume = (
+                type(later_payload) is dict
+                and (
+                    later_payload.get("transition_kind")
+                        == "operator_retry_on_resume"
+                    or "auto_retry_count" in later_payload
+                )
+            )
+            if (
+                status != "stopped"
+                or policy_resume != stopped_with_retry_policy
+                or not _validate_project_status_transition_receipt(
+                    conn,
+                    project_id=execution["project_id"],
+                    event=later_event,
+                    payload=later_payload,
+                    target_status="active",
+                    expected_previous_epoch=epoch,
+                )
+            ):
                 raise ValueError("Project resume history is incoherent")
             status = "active"
+            stopped_with_retry_policy = False
         epoch += 1
     if fence.project_epoch != epoch or display["status"] != status:
         raise ValueError("Project epoch/status differs from durable lifecycle history")

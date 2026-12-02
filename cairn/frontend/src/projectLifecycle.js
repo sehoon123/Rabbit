@@ -343,10 +343,16 @@ export function validateProjectLifecyclePayload(value, projectId) {
       )
     )
   ));
+  const stalledActiveProject = (
+    projectionSemanticsKnown
+    && value.project_status === "active"
+    && value.autonomous_work_available === false
+  );
   const attentionRequired = (
     value.resume_blockers.some((blocker) => !passiveBlockers.has(blocker))
     || (projectBlockers.has("active_execution") && value.project_status !== "active")
     || executionFailureNeedsAttention
+    || stalledActiveProject
   );
   const legacyCleanupNeedsAttention = value.executions.some((execution) => (
     execution.blockers.includes("cleanup_unconfirmed")
@@ -373,10 +379,11 @@ export function validateProjectLifecyclePayload(value, projectId) {
       ? "completed"
       : value.project_status === "stopped"
         ? "stopped"
-        : projectBlockers.has("active_execution")
-          ? "running"
-          : "ready";
-  if (value.can_resume !== canResume || value.progress_state !== expectedProgress) {
+        : null;
+  const progressMatches = expectedProgress === null
+    ? value.progress_state === "ready" || value.progress_state === "running"
+    : value.progress_state === expectedProgress;
+  if (value.can_resume !== canResume || !progressMatches) {
     throw new Error("invalid project lifecycle response");
   }
   return value;
@@ -442,6 +449,73 @@ export function projectLifecycleAuthority(
   };
 }
 
+export function retryDeclineAuthority(
+  detailRequestState,
+  lifecycleRequestState,
+  routeProjectId,
+  execution,
+  latestRequestGeneration = lifecycleRequestState?.requestGeneration,
+) {
+  const view = projectLifecycleViewAuthority(
+    detailRequestState,
+    lifecycleRequestState,
+    routeProjectId,
+    latestRequestGeneration,
+  );
+  const detail = detailRequestState?.value;
+  if (
+    !view
+    || view.lifecycle.project_status !== "active"
+    || !isNonEmptyString(execution?.execution_id)
+    || !isNonEmptyString(execution?.step_id)
+    || !Number.isSafeInteger(execution?.generation)
+  ) return null;
+
+  const lifecycleMatches = view.lifecycle.executions.filter((candidate) => (
+    candidate.execution_id === execution.execution_id
+    && candidate.step_id === execution.step_id
+    && candidate.generation === execution.generation
+    && candidate.retry_approval_required === true
+    && candidate.retry_decline_allowed === true
+  ));
+  const detailMatches = Array.isArray(detail?.steps)
+    ? detail.steps.filter((step) => step?.id === execution.step_id)
+    : [];
+  const quarantinedStepIds = Array.isArray(detail?.reconciliation_required_step_ids)
+    ? detail.reconciliation_required_step_ids
+    : [];
+  const step = detailMatches[0];
+  if (
+    lifecycleMatches.length !== 1
+    || detailMatches.length !== 1
+    || step.to !== null
+    || step.concluded_at !== null
+    || step.worker !== null
+    || step.abandoned !== false
+    || !quarantinedStepIds.includes(execution.step_id)
+  ) return null;
+
+  return {
+    projectId: view.projectId,
+    projectEpoch: view.projectEpoch,
+    executionId: execution.execution_id,
+    stepId: execution.step_id,
+    generation: execution.generation,
+  };
+}
+
+export function retryDeclineAuthorityRemainsCurrent(reviewed, current) {
+  return Boolean(
+    reviewed
+    && current
+    && reviewed.projectId === current.projectId
+    && reviewed.projectEpoch === current.projectEpoch
+    && reviewed.executionId === current.executionId
+    && reviewed.stepId === current.stepId
+    && reviewed.generation === current.generation
+  );
+}
+
 export function resumeAuthorityRemainsCurrent(reviewed, current) {
   return Boolean(
     reviewed?.canResume
@@ -471,6 +545,36 @@ export function lifecycleProgressMeta(t, lifecycle) {
   const meta = PROGRESS_META[value];
   if (!meta) return { tone: "neutral", label: value || t("lifecycle.unknown") };
   return { tone: meta.tone, label: t(meta.messageKey) };
+}
+
+export function projectSummaryProgressState(project) {
+  if (project?.status === "completed") return "completed";
+  if (project?.status === "stopped") return "stopped";
+  if (project?.status !== "active") return null;
+  const workingCount = project.working_step_count ?? project.working_intent_count ?? 0;
+  const unclaimedCount = project.unclaimed_step_count ?? project.unclaimed_intent_count ?? 0;
+  if (
+    (project.decide !== null && project.decide !== undefined)
+    || (Number.isSafeInteger(workingCount) && workingCount > 0)
+  ) return "running";
+  const knowledgeRevision = project.knowledge_revision;
+  const acknowledgedKnowledgeRevision = project.acknowledged_knowledge_revision;
+  if (
+    project.decide_generation === 0
+    || project.decision_event_pending === true
+    || (
+      Number.isSafeInteger(knowledgeRevision)
+      && Number.isSafeInteger(acknowledgedKnowledgeRevision)
+      && knowledgeRevision > acknowledgedKnowledgeRevision
+    )
+    || (Number.isSafeInteger(unclaimedCount) && unclaimedCount > 0)
+  ) return "ready";
+  return "attention_required";
+}
+
+export function projectSummaryProgressMeta(t, project) {
+  const progressState = projectSummaryProgressState(project);
+  return lifecycleProgressMeta(t, { progress_state: progressState });
 }
 
 export function prepareRetryApprovalSubmission(

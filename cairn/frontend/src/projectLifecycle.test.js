@@ -20,9 +20,12 @@ import {
   prepareRetryApprovalSubmission,
   projectLifecycleAuthority,
   projectLifecycleViewAuthority,
+  projectSummaryProgressState,
   projectWorkspaceRequests,
   resumeAuthorityRemainsCurrent,
   retryApprovalCommandMatchesExecution,
+  retryDeclineAuthority,
+  retryDeclineAuthorityRemainsCurrent,
   validateProjectLifecyclePayload,
   validateRetryApprovalResponse,
 } from "./projectLifecycle.js";
@@ -413,6 +416,53 @@ test("published Fact followed by release keeps quarantine explicit without retry
   });
 
   assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+});
+
+
+test("active progress trusts server current authority instead of historical blockers", () => {
+  const historicalExecute = validLifecycle({
+    project_status: "active",
+    progress_state: "ready",
+    can_resume: false,
+    autonomous_work_available: true,
+    resume_blockers: ["active_execution"],
+    executions: [{
+      execution_id: "historical-execute",
+      kind: "execute",
+      step_id: "step-1",
+      step_description: "fenced by Complete and Reopen",
+      step_abandoned: false,
+      step_reconciliation_required: false,
+      retry_decline_allowed: false,
+      worker: "pi-local",
+      generation: 1,
+      status: "running",
+      reason: null,
+      cleanup_confirmed: false,
+      cleanup_resolution: "unresolved",
+      trace_available: false,
+      blockers: ["active_execution"],
+      retry_approval_required: false,
+      auto_retry_on_resume: false,
+    }],
+  });
+  const legacyDisplayDecision = validLifecycle({
+    project_status: "active",
+    progress_state: "running",
+    can_resume: false,
+    autonomous_work_available: true,
+    resume_blockers: [],
+    executions: [],
+  });
+
+  assert.strictEqual(
+    validateProjectLifecyclePayload(historicalExecute, "project-1"),
+    historicalExecute,
+  );
+  assert.strictEqual(
+    validateProjectLifecyclePayload(legacyDisplayDecision, "project-1"),
+    legacyDisplayDecision,
+  );
 });
 
 
@@ -850,6 +900,7 @@ test("historical receipt replay while active clears the Step slot for a later in
     project_epoch: 4,
     progress_state: "ready",
     can_resume: false,
+    autonomous_work_available: true,
   }), "project-1");
   const newerAuthority = projectLifecycleViewAuthority(
     availableDetail(
@@ -899,6 +950,7 @@ test("historical receipt replay remains available while active or completed", ()
       project_status: status,
       progress_state: progressState,
       can_resume: false,
+      autonomous_work_available: status === "active",
     }), "project-1");
     const project = { id: "project-1", status, project_epoch: 2 };
     const detailState = availableDetail(project, 4);
@@ -1015,5 +1067,130 @@ test("lifecycle status distinguishes active readiness from attention", () => {
   assert.deepEqual(
     lifecycleProgressMeta(t, { progress_state: "attention_required" }),
     { tone: "danger", label: "lifecycle.attentionRequired" },
+  );
+});
+
+
+test("project summary reports running only while a Worker is executing", () => {
+  const active = {
+    status: "active",
+    decide: null,
+    decide_generation: 3,
+    decision_event_pending: false,
+    knowledge_revision: 4,
+    acknowledged_knowledge_revision: 4,
+    working_step_count: 0,
+    unclaimed_step_count: 0,
+  };
+  assert.equal(projectSummaryProgressState({ ...active, decide: { worker: "planner" } }), "running");
+  assert.equal(projectSummaryProgressState({ ...active, working_step_count: 1 }), "running");
+  assert.equal(projectSummaryProgressState({ ...active, decision_event_pending: true }), "ready");
+  assert.equal(
+    projectSummaryProgressState({ ...active, knowledge_revision: 5 }),
+    "ready",
+  );
+  assert.equal(projectSummaryProgressState({ ...active, unclaimed_step_count: 1 }), "ready");
+  assert.equal(projectSummaryProgressState({ ...active, decide_generation: 0 }), "ready");
+  assert.equal(projectSummaryProgressState(active), "attention_required");
+  assert.equal(projectSummaryProgressState({ status: "completed" }), "completed");
+  assert.equal(projectSummaryProgressState({ status: "stopped" }), "stopped");
+});
+
+
+test("active projects without running or queued work require attention", () => {
+  assert.strictEqual(
+    validateProjectLifecyclePayload(validLifecycle({
+      project_status: "active",
+      progress_state: "attention_required",
+      can_resume: false,
+      autonomous_work_available: false,
+    }), "project-1").progress_state,
+    "attention_required",
+  );
+  assert.throws(
+    () => validateProjectLifecyclePayload(validLifecycle({
+      project_status: "active",
+      progress_state: "ready",
+      can_resume: false,
+      autonomous_work_available: false,
+    }), "project-1"),
+    /invalid project lifecycle response/,
+  );
+});
+
+
+test("retry decline authority joins the current lifecycle and ProjectDetail Step", () => {
+  const lifecycle = validateProjectLifecyclePayload(validLifecycle({
+    project_status: "active",
+    project_epoch: 2,
+    progress_state: "attention_required",
+    can_resume: false,
+    autonomous_work_available: false,
+    resume_blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+    executions: [{
+      execution_id: "execution-1",
+      kind: "execute",
+      step_id: "step-1",
+      step_description: "interrupted work",
+      step_abandoned: false,
+      step_reconciliation_required: true,
+      retry_decline_allowed: true,
+      worker: "pi-local",
+      generation: 1,
+      status: "cancelled",
+      reason: "dispatcher_release",
+      cleanup_confirmed: false,
+      cleanup_resolution: "unresolved",
+      trace_available: true,
+      blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+      retry_approval_required: true,
+      auto_retry_on_resume: false,
+    }],
+  }), "project-1");
+  const execution = lifecycle.executions[0];
+  const detail = {
+    project: { id: "project-1", status: "active", project_epoch: 2 },
+    steps: [{
+      id: "step-1",
+      to: null,
+      concluded_at: null,
+      worker: null,
+      abandoned: false,
+    }],
+    reconciliation_required_step_ids: ["step-1"],
+  };
+  const lifecycleState = completeLifecycleRequest(lifecycle, 7);
+  const authorityFor = (value) => retryDeclineAuthority(
+    completeProjectDetailRequest(value, 7),
+    lifecycleState,
+    "project-1",
+    execution,
+    7,
+  );
+  const authority = authorityFor(detail);
+  assert.deepEqual(authority, {
+    projectId: "project-1",
+    projectEpoch: 2,
+    executionId: "execution-1",
+    stepId: "step-1",
+    generation: 1,
+  });
+  assert.equal(retryDeclineAuthorityRemainsCurrent(authority, authority), true);
+
+  const contradictoryDetails = [
+    { ...detail, steps: [] },
+    { ...detail, reconciliation_required_step_ids: [] },
+    { ...detail, reconciliation_required_step_ids: undefined },
+    { ...detail, steps: [{ ...detail.steps[0], to: "fact-1" }] },
+    { ...detail, steps: [{ ...detail.steps[0], concluded_at: "2026-01-01T00:00:00Z" }] },
+    { ...detail, steps: [{ ...detail.steps[0], worker: "pi-local" }] },
+    { ...detail, steps: [{ ...detail.steps[0], abandoned: true }] },
+  ];
+  for (const contradictory of contradictoryDetails) {
+    assert.equal(authorityFor(contradictory), null);
+  }
+  assert.equal(
+    retryDeclineAuthorityRemainsCurrent(authority, { ...authority, generation: 2 }),
+    false,
   );
 });

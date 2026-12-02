@@ -91,6 +91,15 @@ class InProcessClient:
             headers={"Idempotency-Key": idempotency_key},
         )
 
+    def replay_step_claim_receipt(
+        self, project_id: str, step_id: str, worker: str, idempotency_key: str,
+    ) -> ApiResult:
+        return self._post(
+            f"/projects/{project_id}/steps/{step_id}/claim/receipt",
+            {"worker": worker},
+            headers={"Idempotency-Key": idempotency_key},
+        )
+
     def step_heartbeat(
         self,
         project_id: str,
@@ -1514,6 +1523,7 @@ class UncertainClaimClient:
         self.delegate = delegate
         self.mode = mode
         self.claim_keys: list[str] = []
+        self.receipt_keys: list[str] = []
         self.first = True
 
     def __getattr__(self, name):
@@ -1528,6 +1538,14 @@ class UncertainClaimClient:
                 return ApiResult(committed.status_code, committed.data, committed.text, headers={})
             return ApiResult(committed.status_code, None, "{broken", committed.headers, uncertain=True)
         return committed
+
+    def replay_step_claim_receipt(
+        self, project_id: str, step_id: str, worker: str, key: str,
+    ) -> ApiResult:
+        self.receipt_keys.append(key)
+        return self.delegate.replay_step_claim_receipt(
+            project_id, step_id, worker, key,
+        )
 
 
 def _seed_open_execute_step(client: InProcessClient, http: TestClient) -> tuple[str, str]:
@@ -1702,7 +1720,8 @@ def test_scheduler_recovers_committed_claim_with_same_durable_key_after_restart(
     assert summaries[0].working_step_count == 1
     assert loop._try_dispatch_project(summaries[0]) is True
 
-    assert client.claim_keys == [first_key, first_key]
+    assert client.claim_keys == [first_key]
+    assert client.receipt_keys == [first_key]
     assert len(loop.executor.calls) == 1
     recovered = loop.step_recovery.load(project_id, _step_id)
     assert recovered is not None and recovered["status"] == "running"

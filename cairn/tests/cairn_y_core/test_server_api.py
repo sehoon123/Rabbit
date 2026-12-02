@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+import json
 import threading
 
 from fastapi.testclient import TestClient
@@ -65,6 +66,96 @@ def _status(
 def _get_goal_id(client: TestClient, project_id: str) -> str:
     detail = client.get(f"/projects/{project_id}").json()
     return detail["goals"][0]["id"]
+
+
+def test_scheduling_detail_pages_all_server_admitted_steps_with_event_fence(
+    client: TestClient,
+) -> None:
+    project_id = _create_project(client)
+    created_at = "2026-01-01T00:00:00Z"
+    with db.get_conn() as conn:
+        for index in range(1, 67):
+            step_id = f"s{index:03d}"
+            conn.execute(
+                "INSERT INTO steps "
+                "(id, project_id, description, priority, creator, created_at) "
+                "VALUES (?, ?, ?, ?, 'decider', ?)",
+                (step_id, project_id, step_id, 66 - index, created_at),
+            )
+            conn.execute(
+                "INSERT INTO step_sources (step_id, project_id, fact_id) "
+                "VALUES (?, ?, 'origin')",
+                (step_id, project_id),
+            )
+        conn.execute(
+            "UPDATE steps SET active_execution_id = ? "
+            "WHERE project_id = ? AND id = 's032'",
+            ("00000000-0000-4000-8000-000000000032", project_id),
+        )
+
+    first = client.get(f"/projects/{project_id}")
+    assert first.status_code == 200, first.text
+    assert first.headers["X-Rabbit-Scheduling-Step-Page-Offset"] == "0"
+    snapshot = first.headers["X-Rabbit-Scheduling-Step-Snapshot-Event-Seq"]
+    assert snapshot == "0"
+    assert first.headers["X-Rabbit-Scheduling-Step-Next-Offset"] == "64"
+    first_page = validate_scheduling_project_response(
+        first.json(), first.headers, project_id=project_id,
+    )
+    assert list(first_page.authoritative_ordinary_step_generations) == [
+        f"s{index:03d}" for index in range(1, 66) if index != 32
+    ]
+    assert first_page.next_ordinary_step_offset == 64
+
+    second = client.get(
+        f"/projects/{project_id}",
+        params={
+            "scheduling_step_offset": "64",
+            "scheduling_step_event_seq": snapshot,
+        },
+    )
+    assert second.status_code == 200, second.text
+    assert second.json() == first.json()
+    assert "X-Rabbit-Scheduling-Step-Next-Offset" not in second.headers
+    second_page = validate_scheduling_project_response(
+        second.json(),
+        second.headers,
+        project_id=project_id,
+        expected_page_offset=64,
+        expected_snapshot_event_seq=0,
+    )
+    assert second_page.authoritative_ordinary_step_generations == {"s066": 0}
+
+    stale = client.get(
+        f"/projects/{project_id}",
+        params={
+            "scheduling_step_offset": "64",
+            "scheduling_step_event_seq": "1",
+        },
+    )
+    missing_fence = client.get(
+        f"/projects/{project_id}", params={"scheduling_step_offset": "64"},
+    )
+    end_offset = client.get(
+        f"/projects/{project_id}",
+        params={
+            "scheduling_step_offset": "128",
+            "scheduling_step_event_seq": snapshot,
+        },
+    )
+    noncanonical = client.get(
+        f"/projects/{project_id}", params={"scheduling_step_offset": "064"},
+    )
+    misaligned = client.get(
+        f"/projects/{project_id}",
+        params={
+            "scheduling_step_offset": "1",
+            "scheduling_step_event_seq": snapshot,
+        },
+    )
+    assert stale.status_code == end_offset.status_code == 409
+    assert missing_fence.status_code == noncanonical.status_code == 422
+    assert misaligned.status_code == 422
 
 
 def test_new_project_persists_strict_protocol_with_zero_revisions(client: TestClient) -> None:
@@ -407,6 +498,77 @@ def test_project_workflow_create_conclude_complete_and_reopen(client: TestClient
     assert payload["fact"]["description"] == "human correction"
 
 
+def test_complete_reopen_does_not_treat_fenced_execute_as_running_or_queued(
+    client: TestClient,
+) -> None:
+    project_id = _create_project(client)
+    goal_id = _get_goal_id(client, project_id)
+    created = client.post(
+        f"/projects/{project_id}/steps",
+        json={
+            "from": ["origin"],
+            "description": "still running",
+            "creator": "decider",
+            "goal_id": goal_id,
+        },
+    )
+    assert created.status_code == 201, created.text
+    step_id = created.json()["id"]
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "complete-reopen-claim"},
+        json={"worker": "executor"},
+    )
+    assert claim.status_code == 200, claim.text
+
+    completed = client.post(
+        f"/projects/{project_id}/goals/{goal_id}/complete",
+        json={"from": ["origin"], "description": "done", "worker": "decider"},
+    )
+    assert completed.status_code == 200, completed.text
+    reopened = client.post(
+        f"/projects/{project_id}/reopen",
+        json={"description": "more work", "creator": "human"},
+    )
+    assert reopened.status_code == 200, reopened.text
+
+    summary = next(
+        item for item in client.get("/projects").json()
+        if item["id"] == project_id
+    )
+    assert summary["working_step_count"] == 0
+    assert summary["working_intent_count"] == 0
+    assert summary["unclaimed_step_count"] == 0
+    assert summary["unclaimed_intent_count"] == 0
+    detail = client.get(f"/projects/{project_id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.headers["X-Rabbit-Scheduling-Unclaimed-Step-Count"] == "0"
+    assert detail.headers["X-Rabbit-Scheduling-Step-Generations-Format"] == "claimable-v2"
+    assert step_id not in json.loads(
+        detail.headers["X-Rabbit-Scheduling-Step-Generations"]
+    )
+    scheduling = validate_scheduling_project_response(
+        detail.json(), detail.headers, project_id=project_id,
+    )
+    assert scheduling.unclaimed_step_count == 0
+    assert scheduling.step_generations == {}
+    assert scheduling.decision_trigger == "initial"
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["progress_state"] == "ready"
+    assert lifecycle.json()["autonomous_work_available"] is True
+    assert any(
+        execution["execution_id"] == claim.headers["X-Rabbit-Execution-Id"]
+        for execution in lifecycle.json()["executions"]
+    )
+    stale_claim = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "complete-reopen-stale-step"},
+        json={"worker": "executor"},
+    )
+    assert stale_claim.status_code == 409
+
+
 def test_hint_creation_is_atomic_idempotent_and_advances_knowledge(client: TestClient) -> None:
     project_id = _create_project(client)
     path = f"/projects/{project_id}/hints"
@@ -612,7 +774,7 @@ def test_strict_execute_expiry_generation_fence_reaches_terminal_recovery(
     assert response.headers["X-Rabbit-Scheduling-Step-Generations"] == (
         f'{{"s001":{execution_generation + 1}}}'
     )
-    assert response.headers["X-Rabbit-Scheduling-Step-Generations-Format"] == "complete-v1"
+    assert response.headers["X-Rabbit-Scheduling-Step-Generations-Format"] == "claimable-v2"
     scheduling = validate_scheduling_project_response(
         response.json(), response.headers, project_id=project_id,
     )
@@ -737,6 +899,57 @@ def test_project_list_includes_summary_counts(client: TestClient) -> None:
     assert s["step_count"] == 0
     assert s["finding_count"] == 0
     assert s["hint_count"] == 1
+
+
+def test_project_summary_counts_only_current_execute_authority_as_working(
+    client: TestClient,
+) -> None:
+    project_id = _create_project(client)
+    display_only = client.post(
+        f"/projects/{project_id}/steps",
+        json={
+            "from": ["origin"],
+            "description": "display-only worker",
+            "creator": "operator",
+            "worker": "executor",
+        },
+    )
+    assert display_only.status_code == 201, display_only.text
+
+    waiting = client.get("/projects").json()[0]
+    assert waiting["working_step_count"] == 0
+    assert waiting["working_intent_count"] == 0
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET decide_generation = 1, "
+            "acknowledged_knowledge_revision = knowledge_revision, "
+            "acknowledged_decision_event_seq = event_seq WHERE id = ?",
+            (project_id,),
+        )
+    attention = client.get(f"/projects/{project_id}/lifecycle")
+    assert attention.status_code == 200, attention.text
+    assert attention.json()["progress_state"] == "attention_required"
+    assert attention.json()["autonomous_work_available"] is False
+
+    claimable = client.post(
+        f"/projects/{project_id}/steps",
+        json={
+            "from": ["origin"],
+            "description": "claimed work",
+            "creator": "operator",
+        },
+    )
+    assert claimable.status_code == 201, claimable.text
+    claimed = client.post(
+        f"/projects/{project_id}/steps/{claimable.json()['id']}/claim",
+        headers={"Idempotency-Key": "summary-current-execute"},
+        json={"worker": "executor"},
+    )
+    assert claimed.status_code == 200, claimed.text
+
+    running = client.get("/projects").json()[0]
+    assert running["working_step_count"] == 1
+    assert running["working_intent_count"] == 1
 
 
 def test_project_detail_includes_goals(client: TestClient) -> None:

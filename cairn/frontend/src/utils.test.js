@@ -22,7 +22,7 @@ test("runtime labels switch locale while stable enum values stay unchanged", () 
   const originalTaskTypes = [...TASK_TYPES];
   assert.equal(severityLabel(ko, "critical"), "치명적");
   assert.equal(severityLabel(en, "critical"), "Critical");
-  assert.equal(projectStatusLabel(ko, "active"), "진행 중");
+  assert.equal(projectStatusLabel(ko, "active"), "활성");
   assert.equal(workerStatusLabel(en, "offline"), "Offline");
   assert.deepEqual(TASK_TYPES, originalTaskTypes);
   assert.deepEqual(TASK_TYPES, ["decide", "execute"]);
