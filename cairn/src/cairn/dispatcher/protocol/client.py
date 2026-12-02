@@ -25,6 +25,7 @@ from cairn.server.models import (
     ConcludeResponse,
     DecisionState,
     Fact,
+    FACT_TEST_FIELDS,
     FinishStepRequest,
     PlanCommit,
     PlanDeltaRequest,
@@ -40,6 +41,7 @@ from cairn.server.models import (
     RuntimeLifecycleEventResponse,
     Settings,
     Step,
+    TestResult,
 )
 
 LOG = logging.getLogger(__name__)
@@ -625,7 +627,8 @@ def validate_publish_fact_response(
     identity: ExecuteIdentity,
     draft: PublishFactRequest,
 ) -> Fact:
-    if not isinstance(data, dict) or set(data) != set(Fact.model_fields):
+    # Publish creates Facts without the conclude-only test fields.
+    if not isinstance(data, dict) or data.keys() != Fact.model_fields.keys() - FACT_TEST_FIELDS:
         raise ValueError("Fact response fields are malformed")
     fact = Fact.model_validate(data, strict=True)
     if (
@@ -2208,10 +2211,17 @@ class CairnClient:
         identity: ExecuteIdentity,
         idempotency_key: str,
         finding: dict | None = None,
+        *,
+        test_result: TestResult | None = None,
+        test: dict[str, Any] | None = None,
     ) -> ApiResult:
         body: dict = {"worker": worker, "description": description}
         if finding is not None:
             body["finding"] = finding
+        if test_result is not None:
+            body["test_result"] = test_result
+        if test is not None:
+            body["test"] = test
         headers = identity.request_headers()
         headers["Idempotency-Key"] = idempotency_key
         path = f"/projects/{project_id}/steps/{step_id}/conclude"

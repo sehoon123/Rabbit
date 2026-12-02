@@ -58,6 +58,7 @@ from cairn.server.models import (
     ReconcileStepResponse,
     Step,
     UpdateStepRequest,
+    fact_kind_for_test_result,
 )
 from cairn.server.services import (
     check_project_active,
@@ -1790,10 +1791,23 @@ def validate_execute_conclude_commitment(
             data=result.finding.data,
             fact_id=None,
         )
+    test_fields: dict[str, Any] = {}
+    if result.fact.test_result is not None:
+        test_fields["test_result"] = result.fact.test_result
+    if result.fact.test_key is not None:
+        test = {
+            "key": result.fact.test_key,
+            "question": result.fact.test_question,
+            "condition_fact_ids": result.fact.test_condition_fact_ids,
+        }
+        if result.fact.test_method is not None:
+            test["method"] = result.fact.test_method
+        test_fields["test"] = test
     committed_request = ConcludeRequest(
         worker=result.step.worker or "",
         description=result.fact.description,
         finding=committed_finding,
+        **test_fields,
     )
     authority_execution, terminal_lease, committed_heartbeat = (
         _require_execute_committed_authority(
@@ -2064,7 +2078,7 @@ def validate_execute_conclude_commitment(
         or step["abandoned"] != 0
         or fact["producer_step_id"] != step_id
         or fact["producer_execution_id"] != authority_execution["execution_id"]
-        or fact["kind"] != "observation"
+        or fact["kind"] != fact_kind_for_test_result(committed_request.test_result)
         or fact["description"] != committed_request.description
         or fact["created_at"] != event["created_at"]
         or fact_sources != step_sources
@@ -2204,6 +2218,8 @@ def conclude_transition(
                 description=body.description,
                 finding=body.finding,
                 expected_last_heartbeat_at=committed_heartbeat,
+                test_result=body.test_result,
+                test=body.test,
             )
             result = ConcludeResponse(
                 fact=fact_to_model(conn, fact_row),

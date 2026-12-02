@@ -7,9 +7,10 @@ import json
 from fastapi.testclient import TestClient
 import pytest
 
-from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
+from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity, validate_publish_fact_response
 from cairn.server import db
 from cairn.server.app import app
+from cairn.server.models import PublishFactRequest
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
 
@@ -172,6 +173,32 @@ def test_publish_fact_provenance_relations_projection_and_revisions(client: Test
         for value in ["artifact-a", "artifact-b"]
     ]
     assert "content" not in event["payload_json"]
+
+
+def test_publish_response_and_replay_keep_conclude_test_fields_out(client: TestClient) -> None:
+    project_id = _project(client)
+    step_id, claim = _claim(client, project_id)
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    artifact = _artifact(project_id, identity.execution_id, "fixture-artifact")
+    draft = PublishFactRequest(description="live observation", kind="observation", artifact_ids=[artifact])
+    request = draft.model_dump(mode="json")
+    path = f"/projects/{project_id}/steps/{step_id}/facts"
+    headers = _headers(claim, "publish-observation-only")
+    response = client.post(path, headers=headers, json=request)
+    assert response.status_code == 200, response.text
+    plain_fact = response.json()
+    assert validate_publish_fact_response(plain_fact, step_id=step_id, identity=identity, draft=draft).id == plain_fact["id"]
+
+    forged_fact = plain_fact | {"test_result": "supported"}
+    with pytest.raises(ValueError, match="fields are malformed"):
+        validate_publish_fact_response(forged_fact, step_id=step_id, identity=identity, draft=draft)
+    with db.get_conn() as conn:
+        conn.execute("UPDATE facts SET test_result = 'supported' WHERE project_id = ? AND id = ?", (project_id, plain_fact["id"]))
+        conn.execute(
+            "UPDATE receipts SET response_body_json = ? WHERE project_id = ? AND path = ?",
+            (json.dumps(forged_fact), project_id, path),
+        )
+    assert client.post(path, headers=headers, json=request).status_code == 409
 
 
 def test_publish_replay_concurrency_changed_body_and_finish(client: TestClient) -> None:

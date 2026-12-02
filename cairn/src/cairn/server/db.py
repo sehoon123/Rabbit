@@ -778,7 +778,6 @@ V10_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V11_SCHEMA_VERSION = 11
-LATEST_SCHEMA_VERSION = V11_SCHEMA_VERSION
 V11_SOURCE_ID = "rabbit:decision-heartbeat-tip:v11"
 V11_MIGRATION_STATEMENTS = (
     "ALTER TABLE executions ADD COLUMN decision_heartbeat_tip_json TEXT "
@@ -798,6 +797,35 @@ V11_MIGRATION_STATEMENTS = (
 )
 V11_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V11_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
+V12_SCHEMA_VERSION = 12
+LATEST_SCHEMA_VERSION = V12_SCHEMA_VERSION
+V12_SOURCE_ID = "rabbit:fact-test-record:v12"
+# These limits are frozen for V12. The compact JSON array holds up to eight
+# 128-byte Fact IDs; quotes and backslashes can double an ID's encoded length.
+V12_MIGRATION_STATEMENTS = (
+    "ALTER TABLE facts ADD COLUMN test_result TEXT CHECK(test_result IS NULL OR ("
+    "test_result IN ('supported', 'not_observed', 'inconclusive', 'execution_error') AND "
+    "kind IS CASE test_result WHEN 'not_observed' THEN 'negative_result' "
+    "WHEN 'execution_error' THEN 'execution_error' ELSE 'observation' END))",
+    "ALTER TABLE facts ADD COLUMN test_key TEXT CHECK(test_key IS NULL OR ("
+    "typeof(test_key) = 'text' AND length(CAST(test_key AS BLOB)) BETWEEN 1 AND 64))",
+    "ALTER TABLE facts ADD COLUMN test_question TEXT CHECK(test_question IS NULL OR ("
+    "typeof(test_question) = 'text' AND length(CAST(test_question AS BLOB)) BETWEEN 1 AND 512))",
+    "ALTER TABLE facts ADD COLUMN test_method TEXT CHECK(test_method IS NULL OR ("
+    "typeof(test_method) = 'text' AND length(CAST(test_method AS BLOB)) BETWEEN 1 AND 512))",
+    "ALTER TABLE facts ADD COLUMN test_condition_fact_ids TEXT CHECK("
+    "(test_condition_fact_ids IS NULL AND test_key IS NULL AND test_question IS NULL AND test_method IS NULL) OR "
+    "(test_key IS NOT NULL AND test_question IS NOT NULL AND CASE "
+    "WHEN typeof(test_condition_fact_ids) = 'text' "
+    "AND length(CAST(test_condition_fact_ids AS BLOB)) BETWEEN 2 AND 2073 "
+    "AND json_valid(test_condition_fact_ids) THEN json_type(test_condition_fact_ids) = 'array' "
+    "AND json_array_length(test_condition_fact_ids) <= 8 ELSE 0 END))",
+)
+V12_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V12_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
 
@@ -821,6 +849,7 @@ MIGRATIONS = (
     Migration(V9_SCHEMA_VERSION, V9_SOURCE_ID, V9_MIGRATION_CHECKSUM, "_execute_v9_migration"),
     Migration(V10_SCHEMA_VERSION, V10_SOURCE_ID, V10_MIGRATION_CHECKSUM, "_execute_v10_migration"),
     Migration(V11_SCHEMA_VERSION, V11_SOURCE_ID, V11_MIGRATION_CHECKSUM, "_execute_v11_migration"),
+    Migration(V12_SCHEMA_VERSION, V12_SOURCE_ID, V12_MIGRATION_CHECKSUM, "_execute_v12_migration"),
 )
 
 
@@ -1006,6 +1035,11 @@ def _execute_v11_migration(conn: sqlite3.Connection) -> None:
         updated = conn.execute(store_split, (snapshot.decode("utf-8"), tip_json, row["execution_rowid"]))
         if updated.rowcount != 1:
             raise SchemaMigrationError("Decision heartbeat envelope was not migrated")
+
+
+def _execute_v12_migration(conn: sqlite3.Connection) -> None:
+    for statement in V12_MIGRATION_STATEMENTS:
+        conn.execute(statement)
 
 
 def _apply_migration(path: Path, migration: Migration) -> None:

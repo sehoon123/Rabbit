@@ -39,6 +39,7 @@ from cairn.dispatcher.runtime.runtime_terminal import (
     LegacyCleanupAttempt,
     validate_cleanup_attempt_token,
 )
+from cairn.server.models import TestResult
 
 PROCESS_COMMUNICATE_GRACE_SECONDS = 15
 LOG_PREVIEW_LIMIT = 1200
@@ -401,10 +402,13 @@ def write_conclude_result(
     phase_ms: int | None = None,
     total_ms: int | None = None,
     finding: dict | None = None,
+    test_result: TestResult | None = None,
+    test: dict | None = None,
 ) -> str:
     return write_conclude_result_with_fact_id(
         client, project_id, step_id, worker_name, description, identity, commit_key,
         source=source, phase_ms=phase_ms, total_ms=total_ms, finding=finding,
+        test_result=test_result, test=test,
     ).status
 
 
@@ -421,7 +425,14 @@ def write_conclude_result_with_fact_id(
     phase_ms: int | None = None,
     total_ms: int | None = None,
     finding: dict | None = None,
+    test_result: TestResult | None = None,
+    test: dict | None = None,
 ) -> ConcludeWriteResult:
+    test_fields: dict = {}
+    if test_result is not None:
+        test_fields["test_result"] = test_result
+    if test is not None:
+        test_fields["test"] = test
     response = client.conclude_step(
         project_id,
         step_id,
@@ -430,6 +441,7 @@ def write_conclude_result_with_fact_id(
         identity,
         commit_key,
         finding=finding,
+        **test_fields,
     )
     if response.ok:
         fact_id: str | None = None

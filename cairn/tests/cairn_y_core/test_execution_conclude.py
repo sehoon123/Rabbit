@@ -2,19 +2,25 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import sqlite3
 import time
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 import pytest
 
-from cairn.dispatcher.decision_context import build_decision_context
+from cairn.dispatcher.decision_context import build_decision_context, derive_decision_context_pin
+from cairn.dispatcher.decision_context_selection import DecisionContextPackage, SELECTED_DECISION_CONTEXT_POLICY
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient, DecisionIdentity, ExecuteIdentity
 from cairn.server import db, executions
 from cairn.server.app import app
 from cairn.server.commands import canonical_request_hash
 from cairn.server.services import next_step_id, utcnow
-from conftest import configure_authenticated_test_client
+from conftest import (
+    configure_authenticated_test_client,
+    confirm_test_execution_cleanup,
+    rewind_v12_test_fact_schema,
+)
 
 
 @pytest.fixture
@@ -324,6 +330,210 @@ def test_same_key_replays_original_and_changed_body_or_new_key_conflicts(client)
     assert all(step_id not in group.step_ids for group in context.focus.open_steps_by_goal)
 
 
+def _selected_package(client: TestClient, project_id: str) -> tuple[DecisionIdentity, DecisionContextPackage]:
+    claimed = client.post(
+        f"/projects/{project_id}/decisions/claim", headers={"Idempotency-Key": "test-decide"},
+        json={"worker": "decider", "trigger": "graph_changed"},
+    )
+    assert claimed.status_code == 200, claimed.text
+    identity = DecisionIdentity.from_headers(claimed.headers)
+    snapshot = client.get(
+        f"/projects/{project_id}/decisions/{identity.execution_id}/snapshot",
+        headers=identity.request_headers(),
+    )
+    assert snapshot.status_code == 200, snapshot.text
+    package = derive_decision_context_pin(
+        snapshot.content, identity, project_id=project_id,
+        project_created_at=claimed.json()["created_at"], policy=SELECTED_DECISION_CONTEXT_POLICY,
+    ).model_package()
+    return identity, package
+
+
+@pytest.mark.parametrize(("test_result", "kind"), [
+    ("supported", "observation"),
+    ("not_observed", "negative_result"),
+    ("inconclusive", "observation"),
+    ("execution_error", "execution_error"),
+])
+def test_conclude_commits_classified_test_and_exposes_it_in_decide_package(
+    client, test_result: str, kind: str,
+) -> None:
+    project_id, step_id, claim = _seed_and_claim(client, step_description="Check fixture readiness")
+    path = f"/projects/{project_id}/steps/{step_id}/conclude"
+    headers = _headers(claim, "test-conclude")
+    test = {
+        "key": "fixture-ready", "question": "Does the fixture contain READY rows?",
+        "method": "Read the fixture rows", "condition_fact_ids": ["origin"],
+    }
+    body = _body("Fixture readiness check") | {"test_result": test_result, "test": test}
+    first = client.post(path, headers=headers, json=body)
+    assert first.status_code == 200, first.text
+    fact = first.json()["fact"]
+    expected_test_fields = {"test_result": test_result, **{f"test_{key}": value for key, value in test.items()}}
+    assert {key: fact[key] for key in expected_test_fields} == expected_test_fields
+    assert fact["kind"] == kind
+    with db.get_conn() as conn:
+        stored = conn.execute(
+            "SELECT kind, test_result, test_key, test_question, test_method, test_condition_fact_ids "
+            "FROM facts WHERE project_id = ? AND id = ?", (project_id, fact["id"]),
+        ).fetchone()
+    assert tuple(stored) == (kind, test_result, test["key"], test["question"], test["method"], '["origin"]')
+
+    replay = client.post(path, headers=headers, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.content == first.content
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    changed = body | {"test": test | {"condition_fact_ids": []}}
+    assert client.post(path, headers=headers, json=changed).status_code == 409
+
+    _, package = _selected_package(client, project_id)
+    context = json.loads(package.context)
+    row = next(row for row in context["facts"] if row["id"] == fact["id"])
+    assert {key: row[key] for key in expected_test_fields} == expected_test_fields
+    assert row["kind"] == kind
+    [summary] = json.loads(package.index)["test_results"]
+    assert {key: summary[key] for key in ("test_key", "test_result", "test_question", "test_condition_fact_ids")} == {
+        key: expected_test_fields[key] for key in ("test_key", "test_result", "test_question", "test_condition_fact_ids")
+    }
+    assert summary["fact_id"] == fact["id"]
+    assert [row["fact_id"] for row in context["unresolved_failures"]] == (
+        [fact["id"]] if test_result == "execution_error" else []
+    )
+
+
+def test_decide_can_plan_and_conclude_same_test_with_changed_conditions(client) -> None:
+    project_id, step_id, claim = _seed_and_claim(client, step_description="Check fixture readiness")
+    project_path = f"/projects/{project_id}"
+    steps_path = f"{project_path}/steps"
+    test = {"key": "fixture-ready", "question": "Does the fixture contain READY rows?", "condition_fact_ids": ["origin"]}
+    first_result = client.post(
+        f"{steps_path}/{step_id}/conclude", headers=_headers(claim, "check-v1"),
+        json=_body("No READY rows in v1") | {"test_result": "not_observed", "test": test},
+    )
+    assert first_result.status_code == 200, first_result.text
+    confirm_test_execution_cleanup(client, project_id, claim)
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, kind, created_at) "
+            "VALUES ('fixture-v2', ?, 'The fixture was updated to v2', 'observation', ?)",
+            (project_id, utcnow()),
+        )
+
+    identity, package = _selected_package(client, project_id)
+    [prior] = json.loads(package.index)["test_results"]
+    assert (prior["test_key"], prior["test_result"], prior["test_condition_fact_ids"]) == (
+        "fixture-ready", "not_observed", ["origin"],
+    )
+    assert "fixture-v2" in {row["id"] for row in json.loads(package.context)["facts"]}
+    applied = client.post(
+        f"{project_path}/decisions/{identity.execution_id}/apply",
+        headers=identity.request_headers() | {"Idempotency-Key": "plan-retest"},
+        json={"basis": identity.basis(), "steps": [{
+            "client_key": "retest", "from": ["fixture-v2"], "description": "Check fixture readiness for v2",
+        }]},
+    )
+    assert applied.status_code == 200, applied.text
+    retest_id = applied.json()["created_steps"]["retest"]
+    retest_claim = client.post(
+        f"{steps_path}/{retest_id}/claim", headers={"Idempotency-Key": "retest-claim"},
+        json={"worker": "executor"},
+    )
+    assert retest_claim.status_code == 200, retest_claim.text
+    retest_result = client.post(
+        f"{steps_path}/{retest_id}/conclude", headers=_headers(retest_claim, "check-v2"),
+        json=_body("READY rows were observed in v2") | {
+            "test_result": "supported", "test": test | {"condition_fact_ids": ["fixture-v2"]},
+        },
+    )
+    assert retest_result.status_code == 200, retest_result.text
+    fact = retest_result.json()["fact"]
+    assert (fact["test_key"], fact["test_result"], fact["test_condition_fact_ids"]) == (
+        "fixture-ready", "supported", ["fixture-v2"],
+    )
+
+
+def test_conclude_rejects_out_of_project_test_condition_without_committing(client) -> None:
+    other_project, _, _ = _seed_and_claim(client, key="other-project")
+    project_id, step_id, claim = _seed_and_claim(client)
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description) VALUES ('f999', ?, 'other project only')",
+            (other_project,),
+        )
+    path = f"/projects/{project_id}/steps/{step_id}/conclude"
+    headers = _headers(claim, "test-condition-ref")
+    test = {"key": "fixture-ready", "question": "Does the fixture contain READY rows?", "condition_fact_ids": ["f999"]}
+    body = _body() | {"test_result": "supported", "test": test}
+    assert client.post(path, headers=headers, json=body).status_code == 404
+    committed = client.post(path, headers=headers, json=body | {"test": test | {"condition_fact_ids": ["origin"]}})
+    assert committed.status_code == 200, committed.text
+    assert committed.json()["fact"]["id"] == "f001"
+    assert committed.headers["X-Rabbit-Receipt-Replayed"] == "false"
+
+
+def test_v12_migration_rolls_back_and_replays_legacy_conclude_bytes(client, monkeypatch) -> None:
+    project_id, step_id, claim = _seed_and_claim(client)
+    conclude_path = f"/projects/{project_id}/steps/{step_id}/conclude"
+    headers = _headers(claim, "v11-conclude")
+    first = client.post(conclude_path, headers=headers, json=_body())
+    assert first.status_code == 200, first.text
+    step = first.json()["step"]
+    legacy_fact = {
+        "id": "f001", "description": "confirmed result", "producer_step_id": step_id,
+        "producer_execution_id": headers["X-Rabbit-Execution-Id"], "kind": "observation",
+        "created_at": step["concluded_at"], "source_fact_ids": ["origin"], "artifact_ids": [],
+    }
+    assert first.content == json.dumps(
+        {"fact": legacy_fact, "step": step, "finding": None}, separators=(",", ":"),
+    ).encode()
+    old_hash = canonical_request_hash(
+        method="POST", path=conclude_path, body=_body() | {"finding": None},
+        identity={"execution_id": headers["X-Rabbit-Execution-Id"], "project_epoch": 0, "generation": 1},
+        expected_planning_revision=None,
+    )
+    path = db._db_path
+    assert path is not None
+    facts_query = "SELECT * FROM facts ORDER BY id"
+    receipt_query = "SELECT * FROM receipts WHERE path = ?"
+    schema_query = "SELECT sql FROM sqlite_master WHERE name = 'facts'"
+    with db.get_conn() as conn:
+        rewind_v12_test_fact_schema(conn)
+        legacy_rows = [tuple(row) for row in conn.execute(facts_query)]
+        legacy_schema = conn.execute(schema_query).fetchone()[0]
+        receipt = conn.execute(receipt_query, (conclude_path,)).fetchone()
+        assert receipt["request_hash"] == old_hash
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with pytest.raises(db.SchemaMigrationError, match="migration 12 is pending"):
+        db.configure(path)
+    original = db._execute_v12_migration
+
+    def fail_after_ddl(conn: sqlite3.Connection) -> None:
+        original(conn)
+        assert conn.execute("SELECT test_key FROM facts WHERE id = 'f001'").fetchone()[0] is None
+        raise RuntimeError("injected failure after V12 DDL")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_execute_v12_migration", fail_after_ddl)
+        with pytest.raises(RuntimeError, match="after V12 DDL"):
+            db.migrate(path)
+    assert db._db_path is None
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (11,)
+        assert conn.execute(schema_query).fetchone() == (legacy_schema,)
+        assert conn.execute(facts_query).fetchall() == legacy_rows
+
+    assert db.migrate(path) is True
+    assert db.migrate(path) is False
+    with db.get_conn() as conn:
+        assert [tuple(row) for row in conn.execute(facts_query)] == [row + (None,) * 5 for row in legacy_rows]
+        assert conn.execute(receipt_query, (conclude_path,)).fetchone() == receipt
+    replay = client.post(conclude_path, headers=headers, json=_body())
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == first.content
+
+
 def test_pre_cutover_conclude_replays_legacy_finding_fact_id(client) -> None:
     project_id, step_id, claim = _seed_and_claim(
         client, key="legacy-finding-fact-claim",
@@ -574,7 +784,12 @@ def test_conclude_replay_rejects_committed_evidence_damage(
     assert replay.json()["detail"] == "Execute identity is not current"
 
 
-def test_client_malformed_success_recovers_once_with_same_commit_key(client, monkeypatch) -> None:
+@pytest.mark.parametrize("test_metadata", [{}, {
+    "test_result": "inconclusive", "test": {
+        "key": "fixture-ready", "question": "Does the fixture contain READY rows?", "condition_fact_ids": ["origin"],
+    },
+}])
+def test_client_malformed_success_recovers_once_with_same_commit_key(client, monkeypatch, test_metadata) -> None:
     project_id, step_id, claim = _seed_and_claim(client, key="loss-claim")
     identity = ExecuteIdentity.from_headers(claim.headers)
     protocol = CairnClient("http://unused", internal_token="unused")
@@ -582,6 +797,7 @@ def test_client_malformed_success_recovers_once_with_same_commit_key(client, mon
 
     def request(_method, path, *, json, headers):
         calls.append(dict(headers))
+        assert json == _body("response was lost") | test_metadata
         committed = client.post(path, headers=headers, json=json)
         data = committed.json()
         if len(calls) == 1:
@@ -602,6 +818,7 @@ def test_client_malformed_success_recovers_once_with_same_commit_key(client, mon
         "response was lost",
         identity,
         "durable-commit-key",
+        **test_metadata,
     )
 
     assert result.ok
@@ -716,7 +933,10 @@ def test_conclude_receipt_then_failure_rolls_back_every_write(client, monkeypatc
         client.post(
             f"/projects/{project_id}/steps/{step_id}/conclude",
             headers=_headers(claim, "rollback-conclude"),
-            json=_body(finding=True),
+            json=_body(finding=True) | {"test_result": "supported", "test": {
+                "key": "fixture-ready", "question": "Does the fixture contain READY rows?",
+                "condition_fact_ids": ["origin"],
+            }},
         )
 
     with db.get_conn() as conn:

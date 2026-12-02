@@ -11,10 +11,22 @@ When rejecting, return:
 {"accepted": false, "reason": "policy_refusal"}
 ```
 
-Normal return:
+For a Step that was not a check, return `description` as usual:
 ```json
 {"accepted": true, "data": {"description": "..."}}
 ```
+
+For a check, also include `test_result` and `test` inside `data`:
+```json
+{"accepted": true, "data": {"description": "The complete fixture had zero READY rows.", "test_result": "not_observed", "test": {"key": "fixture-ready-rows", "question": "Does this fixture have READY rows?", "method": "Read every row in the fixture", "condition_fact_ids": ["f001"]}}}
+```
+- `test.key`: a stable lowercase ASCII slug (letters, digits, and single hyphen separators; at most 64 characters). Use the key named in the Step if present and reuse it for the same bounded check. Do not encode the Step ID, condition, or outcome in it.
+- `test.question`: what was checked. `test.method`: optional, how and where the input was applied. Each is at most 512 UTF-8 bytes; omit `method` if unknown.
+- `test.condition_fact_ids`: up to eight distinct existing Fact IDs for conditions that actually affected the result (128 UTF-8 bytes each). Don't invent IDs; use `[]` if none are known and describe any unrecorded conditions in `description`.
+- `supported`: the observation supports the hypothesis, not independently verified evidence. Name any remaining evidence gaps.
+- `not_observed`: the expected phenomenon was not observed within the tested scope and stated conditions. It does not establish that no vulnerability exists, or say what would happen under other conditions.
+- `inconclusive`: the check did not answer the question; name the missing evidence.
+- `execution_error`: a broken execution premise prevented a valid result; name it (such as session expiry, tool failure, or environment). Never report an execution error as a valid negative result.
 
 If a durable result was already verified in this session, preserve it as an optional Finding:
 ```json

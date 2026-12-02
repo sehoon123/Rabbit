@@ -697,8 +697,8 @@ def test_decide_recovers_versioned_pin_stages_bounded_context_and_applies_one_pl
 def test_decide_compatibility_near_arg_limit_preserves_frozen_hint(monkeypatch, tmp_path) -> None:
     config = make_config()
     project = make_project()
-    # With this ID and ASCII hint, the pre-feedback prompt is exactly at the limit.
-    frozen_hint = "x" * 122_163
+    # Leave space for the current template and staged paths while staying near the limit.
+    frozen_hint = "x" * 121_396
     project.hints[0].id = "h"
     project.hints[0].content = frozen_hint
     client = FakeClient(project)
@@ -728,7 +728,7 @@ def test_decide_compatibility_near_arg_limit_preserves_frozen_hint(monkeypatch, 
     assert prompt.count(frozen_hint) == 1
     assert live_hint not in prompt
     prompt_bytes = len(prompt.encode("utf-8"))
-    assert prompt_bytes <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
+    assert COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES - 1024 < prompt_bytes <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
 
 
 def test_decide_candidate_is_checkpointed_once_and_receipt_recovery_never_reruns_worker(
@@ -1020,7 +1020,7 @@ def test_execute_nonmock_context_precedes_hints_and_unchanged_staged_graph(monke
 def test_execute_compatibility_near_arg_limit_sheds_only_context(monkeypatch) -> None:
     config = make_config()
     worker = config.workers[0].model_copy(update={"type": "pi"})
-    description = "x" * 126_000
+    description = "x" * 124_000
     step = make_step().model_copy(update={"description": description, "goal_id": "g001"})
     project = make_project(steps=[step])
     latest_hint = "latest-authority-hint-".ljust(1_450, "h")
@@ -3056,7 +3056,7 @@ def test_execute_early_plain_text_exit_uses_conclude_fallback(
     assert lease.started and lease.stopped
 
 
-def test_execute_conclude_fallback_preserves_finding(monkeypatch) -> None:
+def test_execute_conclude_fallback_preserves_finding_and_test_metadata(monkeypatch) -> None:
     config = make_config()
     step = make_step()
     project = make_project(steps=[step])
@@ -3064,15 +3064,22 @@ def test_execute_conclude_fallback_preserves_finding(monkeypatch) -> None:
     containers = FakeContainerManager()
     driver = FakeDriver()
     lease = FakeLease()
+    test = {"key": "fixture-ready", "question": "Does the fixture contain READY rows?", "condition_fact_ids": ["f001"]}
+    finding = {"title": "finding", "severity": "high", "description": "details"}
     results: Iterator[ProcessResult] = iter([
         ProcessResult(0, "plain text", ""),
-        ProcessResult(
-            0,
-            '{"accepted":true,"data":{"description":"confirmed","finding":'
-            '{"title":"finding","severity":"high","description":"details"}}}',
-            "",
-        ),
+        ProcessResult(0, json.dumps({"accepted": True, "data": {
+            "description": "confirmed", "finding": finding, "test_result": "supported", "test": test,
+        }}), ""),
     ])
+    original = client.conclude_step
+    submitted_tests = []
+
+    def conclude_with_test(*args, test_result, test, **kwargs):
+        submitted_tests.append((test_result, test, kwargs["finding"]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(client, "conclude_step", conclude_with_test)
 
     monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
     monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(lease))
@@ -3085,6 +3092,7 @@ def test_execute_conclude_fallback_preserves_finding(monkeypatch) -> None:
 
     assert outcome == "success"
     assert client.concluded == [("proj_001", "s001", "test-worker", "confirmed")]
+    assert submitted_tests == [("supported", test, finding | {"kind": "finding", "data": {}})]
 
 
 @pytest.mark.parametrize("mutation", ["nul", "null_env", "non_string_key"])
@@ -3180,8 +3188,13 @@ def test_execute_healthcheck_failure_releases_claim(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("first_status", [0, 503])
-def test_commit_pending_restart_reuses_key_without_release_or_action_replay(
-    monkeypatch, tmp_path, first_status: int,
+@pytest.mark.parametrize("metadata", [{}, {
+    "test_result": "inconclusive", "test": {
+        "key": "fixture-ready", "question": "Does the fixture contain READY rows?", "condition_fact_ids": ["f001"],
+    },
+}])
+def test_commit_pending_restart_reuses_key_and_payload_without_action_replay(
+    monkeypatch, tmp_path, first_status: int, metadata: dict,
 ) -> None:
     config = make_config()
     config.tasks.execute.recovery_attempts = 1
@@ -3201,9 +3214,11 @@ def test_commit_pending_restart_reuses_key_without_release_or_action_replay(
 
     def conclude_step(
         _project_id, _step_id, _worker, _description, _identity, idempotency_key,
-        finding=None,
+        finding=None, **test_fields,
     ):
         commit_keys.append(idempotency_key)
+        assert _description == "durable result"
+        assert test_fields == metadata
         return next(responses)
 
     client.conclude_step = conclude_step  # type: ignore[method-assign]
@@ -3211,14 +3226,12 @@ def test_commit_pending_restart_reuses_key_without_release_or_action_replay(
     monkeypatch.setattr(execute.HeartbeatLease, "for_step", lambda *_a, **_k: FakeLease())
     process_calls = 0
 
+    data = {"description": "durable result", **metadata}
+
     def process_once(*_args, **_kwargs):
         nonlocal process_calls
         process_calls += 1
-        return ProcessResult(
-            0,
-            '{"accepted":true,"data":{"description":"durable result"}}',
-            "",
-        )
+        return ProcessResult(0, json.dumps({"accepted": True, "data": data}), "")
 
     monkeypatch.setattr(execute, "_run_process", process_once)
     first = execute.run_execute_task(
@@ -3231,7 +3244,7 @@ def test_commit_pending_restart_reuses_key_without_release_or_action_replay(
     assert first == "commit_pending"
     assert record is not None and record["status"] == "commit_pending"
     assert record["commit_key"] == "durable-commit-key"
-    assert record["payload"] == {"description": "durable result"}
+    assert record["payload"] == data
     assert record["runtime_seq"] == 1
     assert record["post_event_status"] == "commit_pending"
     assert len(client.runtime_events) == 1

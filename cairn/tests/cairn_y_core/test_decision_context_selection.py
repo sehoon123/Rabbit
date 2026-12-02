@@ -18,6 +18,7 @@ from cairn.dispatcher.decision_context_selection import (
     MAX_DECISION_RETRIEVAL_UTF8_BYTES,
     SELECTED_DECISION_CONTEXT_POLICY,
     _MAX_PARTIAL_ANNEX_FACT_ROW_UTF8_BYTES,
+    _MAX_TEST_RESULT_INDEX_UTF8_BYTES,
     DecisionContextBudgetError,
     build_selected_decision_context,
 )
@@ -106,6 +107,56 @@ def test_selected_context_byte_budgets_at_scale(count: int) -> None:
     assert index["excluded"]["facts_by_kind"] == {"observation": count + 1 - len(selected_ids | annex_ids)}
     assert "fact-0017" not in package.index.decode("utf-8")
     assert "Unstaged text and records are unavailable; omission is not absence." in index["advisory"]
+
+
+def test_negative_results_at_scale_do_not_grow_mandatory_context() -> None:
+    project = _scaled_project(3_001)
+    for fact in project.facts[1:-1]:
+        fact.kind = "negative_result"
+    failure = project.facts[-1]
+    failure.kind = "execution_error"
+    failure.description = "The fixture reader failed."
+
+    _, _, pin = _pin(project)
+    package = pin.model_package()
+    _assert_read_budget(dict(package.files()))
+    context = json.loads(package.context)
+    assert context["unresolved_failures"] == [{
+        "fact_id": failure.id, "kind": "execution_error", "description": failure.description,
+        "condition_reason": "condition_unrecorded",
+    }]
+    # A negative at the active Goal's premise is still relevant, not suppressed.
+    assert context["facts"][2]["id"] == "fact-0001"
+    assert context["facts"][2]["kind"] == "negative_result"
+    assert json.loads(package.index)["excluded"]["facts_by_kind"]["negative_result"] > 0
+
+
+def test_retrieval_index_summarizes_omitted_test_records_within_budget() -> None:
+    project = _scaled_project(300)
+    question = "가" * 150
+    for fact in project.facts[4:201]:
+        fact.kind = "negative_result"
+        fact.test_key = "fixture-ready"
+        fact.test_question = question
+        fact.test_result = "not_observed"
+        fact.test_condition_fact_ids = ["origin", "fact-0000"]
+
+    _, _, pin = _pin(project)
+    package = pin.model_package()
+    _assert_read_budget(dict(package.files()))
+    assert package.files() == build_selected_decision_context(pin.frozen).files()
+    staged = {
+        row["id"] for content in (package.context, package.annex) for row in json.loads(content)["facts"]
+    }
+    rows = json.loads(package.index)["test_results"]
+    assert len(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()) <= _MAX_TEST_RESULT_INDEX_UTF8_BYTES
+    assert 0 < len(rows) < 197
+    sample = rows[0]
+    assert sample["fact_id"] == "fact-0199" and sample["fact_id"] not in staged
+    assert (sample["test_key"], sample["test_result"], sample["test_condition_fact_ids"]) == (
+        "fixture-ready", "not_observed", ["origin", "fact-0000"],
+    )
+    assert sample["test_question_truncated"] and sample["test_question"] == question[:42]
 
 
 def test_truncated_selected_fact_takes_annex_budget_before_unselected_facts() -> None:
@@ -350,8 +401,9 @@ def test_full_v1_pin_remains_byte_compatible_and_uses_selected_read_package() ->
     project = make_project()
     _, _, old = _pin(project, policy=DECISION_CONTEXT_POLICY)
     _, _, new = _pin(project)
-    # Digest from e26d17c using the same frozen snapshot and Decision identity.
+    # Digests from e26d17c (full-v1) and 6312aaf (selected-v1 without failures or test records).
     assert old.sha256 == "5573c156c529f1965e84ba95d0b74ffa26c9f35424aa14d199e52873e9198060"
+    assert new.sha256 == "06f9183102541e8a7326edbd37306b4b8cdd71062efa57168825c9c0e078ba78"
     assert not old.matches(new.policy, new.sha256)
     assert not new.matches(old.policy, old.sha256)
     assert old.model_package().files() == new.model_package().files()

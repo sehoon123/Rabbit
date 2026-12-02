@@ -37,8 +37,8 @@ _MAX_STEP_EXCERPT_BYTES = 512
 _MAX_SUB_GOAL_EXCERPT_BYTES = 512
 _MAX_SIGNAL_EXCERPT_BYTES = 192
 _MAX_INDEX_EXCERPT_BYTES = 128
+_MAX_TEST_RESULT_INDEX_UTF8_BYTES = 4 * 1024
 _MAX_INLINE_FACT_REFS = 4
-_FAILURE_KINDS = frozenset({"negative_result", "execution_error"})
 
 
 class DecisionContextBudgetError(ValueError):
@@ -81,7 +81,7 @@ def build_selected_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionC
     goals = sorted(snapshot.goals, key=lambda goal: goal.id)
     relation_rows, relation_fact_ids = _relation_signals(relations)
     failure_facts = sorted(
-        (fact for fact in snapshot.facts if fact.kind in _FAILURE_KINDS and fact.id not in superseded_ids),
+        (fact for fact in snapshot.facts if fact.kind == "execution_error" and fact.id not in superseded_ids),
         key=lambda fact: fact.id,
     )
 
@@ -190,6 +190,9 @@ def build_selected_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionC
             "Unstaged text and records are unavailable; omission is not absence."
         ),
     }
+    test_results = _test_result_index(ranked, superseded_ids)
+    if test_results:
+        index["test_results"] = test_results
     # Excluded counts only shrink as rows are admitted, so this reserves their largest encoding.
     retrieval_base_size = len(_json_bytes(annex)) + len(_json_bytes(index))
     if retrieval_base_size > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
@@ -357,6 +360,26 @@ def _rank_facts(facts: list[Fact], urgent_ids: set[str], depths: dict[str, int])
         return 4, 0
 
     return sorted(newest, key=rank)
+
+
+def _test_result_index(ranked: list[Fact], superseded_ids: set[str]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    remaining = _MAX_TEST_RESULT_INDEX_UTF8_BYTES - 2  # Array brackets.
+    for fact in ranked:
+        if fact.test_key is None or fact.test_question is None or fact.id in superseded_ids:
+            continue
+        row = {
+            "fact_id": fact.id,
+            "test_key": fact.test_key,
+            "test_result": fact.test_result,
+            "test_condition_fact_ids": fact.test_condition_fact_ids,
+            **_excerpt("test_question", fact.test_question, _MAX_INDEX_EXCERPT_BYTES),
+        }
+        cost = _list_item_size(rows, row)
+        if cost <= remaining:
+            rows.append(row)
+            remaining -= cost
+    return rows
 
 
 def _fact_row(

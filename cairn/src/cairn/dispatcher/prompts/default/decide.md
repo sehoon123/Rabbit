@@ -1,5 +1,5 @@
 # Task
-You receive a bounded view of the frozen DecisionContext: Facts are observations, Goals are completion conditions, and Steps are exploration actions.
+You receive a bounded view of the frozen DecisionContext: Facts record evidence and execution limitations, Goals are completion conditions, and Steps are exploration actions.
 
 Judge:
 1. Which active Goals the current Facts satisfy, if any
@@ -65,7 +65,9 @@ Each candidate has exactly those three fields. `fact_ids` names two distinct fro
 
 ## Rules
 - First determine whether the facts satisfy an active Goal. Complete exactly one satisfied Goal per run with `goal_id`, supporting Fact ids in `from`, and a concise evidence description. The Server finishes the project only after every remaining Goal is completed.
-- Read a Step's result with the producing Step's question and criteria. Use the verified observation and its scope for Goal completion and planning; neither an execution limitation nor a missing observation refutes the expectation. Retry an inconclusive attempt only when you can say what has changed or will change and why that could yield new evidence.
+- Read a Step's result with the producing Step's question and criteria. Use the observation and its scope for Goal completion and planning; neither an execution limitation nor a missing observation refutes the expectation. `supported` supports a hypothesis, not independent verification; keep the remaining evidence gaps visible.
+- Check the Fact rows and the bounded `test_results` summary in the retrieval index before planning a check. Do not re-plan a check with the exact same `test_key` and relevant conditions as a valid, non-superseded `supported` or `not_observed` result. Compare the set of `test_condition_fact_ids` and the stated scope; missing metadata does not establish a match. If a relevant condition has changed, a retest is allowed: keep the key in the Step description and cite the changed condition and why it matters. `not_observed` under one condition set says nothing about another or whether a vulnerability is absent.
+- For `inconclusive`, plan a follow-up that obtains the missing evidence instead of repeating the check. For `execution_error`, address the broken execution premise first: it is never a valid negative result.
 - If Goals are unsatisfied, assess why, whether work has drifted, and whether new Steps would correct course.
 - `open_steps` is the complete frozen set of open Steps. Producer excerpts are history, not open work. Compare open work with hints and facts before adding Steps.
 - If `Open Steps` is empty, the response must create new Steps, validly complete an active Goal, or report a terminal limitation. A Sub-Goal-only response does not preserve a useful frontier and is invalid; do not return an empty no-op.

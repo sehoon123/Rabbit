@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from cairn.dispatcher.output_parser import extract_json_object
 from cairn.server.models import (
     ArtifactEvidenceRef,
+    ConcludeTestMetadata,
     EvidenceViewV2,
     FactEvidenceRef,
     ModelConflictCandidate,
@@ -302,7 +303,8 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
     if not isinstance(data, dict):
         raise ValueError("accepted must be true or false")
 
-    extra = set(data) - {"description", "finding"}
+    test_fields = ConcludeTestMetadata.model_fields.keys()
+    extra = set(data) - {"description", "finding"} - test_fields
     if extra:
         raise ValueError(
             f"unexpected execute data keys: {', '.join(sorted(extra))}"
@@ -337,4 +339,11 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
             "data": structured_data,
         }
 
+    try:
+        metadata = ConcludeTestMetadata.model_validate(
+            {key: data[key] for key in test_fields if key in data}, strict=True,
+        )
+    except ValidationError:
+        raise ValueError("invalid Execute test metadata") from None
+    result.update(metadata.model_dump(mode="json"))
     return "fact", result

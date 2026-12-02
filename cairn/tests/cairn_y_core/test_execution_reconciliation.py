@@ -19,7 +19,7 @@ from cairn.server.automation import _status_retry_authority_digest
 from cairn.server.models import ReconcileStepRequest, ReconcileStepResponse
 from cairn.server.routers import steps
 from cairn.server.services import next_step_id, utcnow
-from conftest import configure_authenticated_test_client, confirm_test_execution_cleanup
+from conftest import configure_authenticated_test_client, confirm_test_execution_cleanup, rewind_v12_test_fact_schema
 
 
 @pytest.fixture
@@ -38,6 +38,7 @@ def _remigrate_current_fixture_from_v9(monkeypatch: pytest.MonkeyPatch) -> None:
     path = db._db_path
     assert path is not None
     with db.get_conn() as conn:
+        rewind_v12_test_fact_schema(conn)
         conn.execute(
             "ALTER TABLE executions DROP COLUMN decision_heartbeat_tip_json"
         )

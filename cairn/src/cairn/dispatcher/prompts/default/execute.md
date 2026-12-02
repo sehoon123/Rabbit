@@ -17,6 +17,15 @@ Normal return (fact only):
 {"accepted": true, "data": {"description": "..."}}
 ```
 
+If the Step was a check, also include `test_result` and `test` inside `data`:
+- `test.key`: a stable lowercase ASCII slug (letters, digits, and single hyphen separators; at most 64 characters). Use the key named in the Step if present and reuse it for the same bounded check. Do not encode the Step ID, condition, or outcome in it.
+- `test.question`: what was checked. `test.method`: optional, how and where the input was applied. Each is at most 512 UTF-8 bytes; omit `method` if unknown.
+- `test.condition_fact_ids`: up to eight distinct existing Fact IDs for conditions that actually affected the result (128 UTF-8 bytes each). Don't invent IDs; use `[]` if none are known and describe any unrecorded conditions in `description`.
+- `supported`: the observation supports the hypothesis, not independently verified evidence. Name any remaining evidence gaps.
+- `not_observed`: the expected phenomenon was not observed within the tested scope and stated conditions. It does not establish that no vulnerability exists, or say what would happen under other conditions.
+- `inconclusive`: the check did not answer the question; name the missing evidence.
+- `execution_error`: a broken execution premise prevented a valid result; name it (such as session expiry, tool failure, or environment). Never report an execution error as a valid negative result.
+
 Return with a durable structured Finding discovered during the search:
 ```json
 {"accepted": true, "data": {"description": "...", "finding": {"kind": "security_vulnerability", "title": "SQL Injection in /api/login", "severity": "high", "description": "...", "data": {"endpoint": "/api/login"}}}}

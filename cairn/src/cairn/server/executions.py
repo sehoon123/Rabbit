@@ -26,13 +26,17 @@ from cairn.server.db import get_conn
 from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
 from cairn.server.finding_projection import sync_finding
 from cairn.server.models import (
+    ConcludeTestIdentity,
     CreateFindingRequest,
     Fact,
+    FACT_TEST_FIELDS,
     FinishStepRequest,
     PublishFactRequest,
     ReconcileStepRequest,
     ReconcileStepResponse,
     Step,
+    TestResult,
+    fact_kind_for_test_result,
 )
 from cairn.server.services import (
     check_project_mutable,
@@ -42,6 +46,7 @@ from cairn.server.services import (
     next_fact_id,
     next_finding_id,
     step_to_model,
+    validate_facts_exist,
 )
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -438,6 +443,8 @@ def conclude_execute(
     description: str,
     finding: CreateFindingRequest | None,
     expected_last_heartbeat_at: str,
+    test_result: TestResult | None = None,
+    test: ConcludeTestIdentity | None = None,
 ) -> tuple[sqlite3.Row, sqlite3.Row, sqlite3.Row | None, dict[str, int | str], str]:
     now = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
     current = require_active_execute(
@@ -454,12 +461,21 @@ def conclude_execute(
         raise HTTPException(409, "Execute identity is not current")
     _require_terminal_chronology(now, expected_last_heartbeat_at)
 
+    condition_fact_ids_json = None
+    if test is not None:
+        validate_facts_exist(conn, project_id, test.condition_fact_ids)
+        condition_fact_ids_json = json.dumps(test.condition_fact_ids, ensure_ascii=False, separators=(",", ":"))
     fact_id = next_fact_id(conn, project_id)
     conn.execute(
         "INSERT INTO facts "
-        "(id, project_id, description, producer_step_id, producer_execution_id, kind, created_at) "
-        "VALUES (?, ?, ?, ?, ?, 'observation', ?)",
-        (fact_id, project_id, description, step_id, execution_id, now),
+        "(id, project_id, description, producer_step_id, producer_execution_id, kind, created_at, "
+        "test_result, test_key, test_question, test_method, test_condition_fact_ids) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            fact_id, project_id, description, step_id, execution_id, fact_kind_for_test_result(test_result), now,
+            test_result, test.key if test else None, test.question if test else None,
+            test.method if test else None, condition_fact_ids_json,
+        ),
     )
     conn.execute(
         "INSERT INTO fact_sources (project_id, fact_id, source_fact_id) "
@@ -749,7 +765,7 @@ def _validate_publish_replay(
         created_at = _parse_canonical_timestamp(receipt.created_at)
     except (ValidationError, ValueError) as exc:
         raise invalid from exc
-    if not _strict_equal(receipt.response_body, response_body):
+    if fact.model_fields_set & FACT_TEST_FIELDS or not _strict_equal(receipt.response_body, response_body):
         raise invalid
     row = conn.execute(
         "SELECT * FROM facts WHERE project_id = ? AND id = ?",

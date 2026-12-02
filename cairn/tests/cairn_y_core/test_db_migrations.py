@@ -10,6 +10,7 @@ import pytest
 from cairn.server import automation, db
 from cairn.server.finding_projection import sync_project_findings
 from cairn.server.models import DecideClaimRequest, HeartbeatRequest
+from conftest import rewind_v12_test_fact_schema
 
 
 def test_migrate_adds_bootstrap_enabled_to_legacy_projects_table(tmp_path, monkeypatch) -> None:
@@ -228,8 +229,8 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v11_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
-    assert db.V11_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 11
+def test_fresh_migration_records_ordered_v1_through_v12_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+    assert db.V12_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 12
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -279,7 +280,11 @@ def test_fresh_migration_records_ordered_v1_through_v11_and_reapply_is_noop(tmp_
     assert db.V11_MIGRATION_CHECKSUM == (
         "d0394725bc20bdab6bf19dfbe75a61b8c8f987127b61bdeb1b4a99f529151d14"
     )
-    path = tmp_path / "v11.db"
+    assert db.V12_SOURCE_ID == "rabbit:fact-test-record:v12"
+    assert db.V12_MIGRATION_CHECKSUM == (
+        "fda99bb55c37ec694e904d21348ebcb1c34d7f5f4cafc5910e7d9378fb53bcbb"
+    )
+    path = tmp_path / "v12.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -309,7 +314,10 @@ def test_fresh_migration_records_ordered_v1_through_v11_and_reapply_is_noop(tmp_
     } <= columns["projects"]
     assert {"generation", "active_execution_id", "reconciliation_required"} <= columns["steps"]
     assert "decision_heartbeat_tip_json" in columns["executions"]
-    assert {"producer_step_id", "producer_execution_id", "kind", "created_at"} <= columns["facts"]
+    assert {
+        "producer_step_id", "producer_execution_id", "kind", "created_at",
+        "test_result", "test_key", "test_question", "test_method", "test_condition_fact_ids",
+    } <= columns["facts"]
     assert {"verification_status", "verification_basis", "latest_verification_event_seq"} <= columns["findings"]
     assert [(row["version"], row["source_commit"], row["migration_checksum"]) for row in first] == [
         (db.R1_SCHEMA_VERSION, db.R1_SOURCE_COMMIT, db.R1_MIGRATION_CHECKSUM),
@@ -323,6 +331,7 @@ def test_fresh_migration_records_ordered_v1_through_v11_and_reapply_is_noop(tmp_
         (db.V9_SCHEMA_VERSION, db.V9_SOURCE_ID, db.V9_MIGRATION_CHECKSUM),
         (db.V10_SCHEMA_VERSION, db.V10_SOURCE_ID, db.V10_MIGRATION_CHECKSUM),
         (db.V11_SCHEMA_VERSION, db.V11_SOURCE_ID, db.V11_MIGRATION_CHECKSUM),
+        (db.V12_SCHEMA_VERSION, db.V12_SOURCE_ID, db.V12_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -336,6 +345,34 @@ def test_fresh_migration_records_ordered_v1_through_v11_and_reapply_is_noop(tmp_
         ).fetchall()
     assert [dict(row) for row in second] == [dict(row) for row in first]
     assert [tuple(row) for row in schema_after] == [tuple(row) for row in schema_before]
+
+
+def test_v12_fact_test_columns_enforce_kind_and_storage_bounds(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(tmp_path / "test-facts.db")
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO projects (id, title, created_at) VALUES ('p', 'test', '2026-01-01T00:00:00Z')")
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, kind, test_result, "
+            "test_key, test_question, test_method, test_condition_fact_ids) "
+            "VALUES ('f001', 'p', 'result', 'negative_result', 'not_observed', 'fixture-ready', ?, ?, '[]')",
+            ("x" * 512, "y" * 512),
+        )
+        for column, invalid in (
+            ("test_result", "unknown"),
+            ("test_result", "execution_error"),
+            ("kind", None),
+            ("test_key", "x" * 65),
+            ("test_question", "가" * 171),
+            ("test_method", "y" * 513),
+            ("test_condition_fact_ids", "{}"),
+            ("test_condition_fact_ids", "[broken"),
+            ("test_condition_fact_ids", '["' + "x" * 2070 + '"]'),
+            ("test_condition_fact_ids", json.dumps([f"f{i:03d}" for i in range(9)])),
+            ("test_condition_fact_ids", None),
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                conn.execute(f"UPDATE facts SET {column} = ? WHERE id = 'f001'", (invalid,))
 
 
 def test_v11_split_rolls_back_and_replays_exact_v10_decision_receipts(tmp_path, monkeypatch) -> None:
@@ -392,6 +429,7 @@ def test_v11_split_rolls_back_and_replays_exact_v10_decision_receipts(tmp_path, 
 
     assert_replay(issued_beat, heartbeat("beat"))  # Embedded-only reader.
     with db.get_conn() as conn:
+        rewind_v12_test_fact_schema(conn)
         conn.execute("ALTER TABLE executions DROP COLUMN decision_heartbeat_tip_json")
         conn.execute("DELETE FROM schema_migrations WHERE version = 11")
     monkeypatch.setattr(db, "_db_path", None)
@@ -532,7 +570,7 @@ def _leave_exact_v1_database(path, monkeypatch) -> None:
     assert db._db_path is None
 
 
-def test_v1_prefix_upgrade_applies_v2_through_v11_and_preserves_data(tmp_path, monkeypatch) -> None:
+def test_v1_prefix_upgrade_applies_v2_through_v12_and_preserves_data(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v1-upgrade.db"
     _leave_exact_v1_database(path, monkeypatch)
     with sqlite3.connect(path) as conn:
@@ -570,7 +608,7 @@ def test_v1_prefix_upgrade_applies_v2_through_v11_and_preserves_data(tmp_path, m
 
     assert v1_after == v1_before
     assert versions == [
-        (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,),
+        (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,), (12,),
     ]
     assert project == ("proj_old", "preserved")
     assert facts == [("f001", "old fact"), ("origin", "old origin")]
@@ -641,7 +679,7 @@ def _leave_exact_v2_database(path, monkeypatch) -> None:
     assert db._db_path is None
 
 
-def test_v2_prefix_upgrade_applies_v3_through_v11_and_preserves_prefix(tmp_path, monkeypatch) -> None:
+def test_v2_prefix_upgrade_applies_v3_through_v12_and_preserves_prefix(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v2-prefix.db"
     _leave_exact_v2_database(path, monkeypatch)
     with sqlite3.connect(path) as conn:
@@ -680,7 +718,7 @@ def test_v2_prefix_upgrade_applies_v3_through_v11_and_preserves_prefix(tmp_path,
         ).fetchone()[0]
     assert prefix_after == prefix_before
     assert versions == [
-        (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,),
+        (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,), (12,),
     ]
     assert fact == ("unchanged",)
     assert project_after == project_before
@@ -1408,6 +1446,7 @@ def test_v8_failure_rolls_back_index_and_rerun_succeeds(tmp_path, monkeypatch) -
 
 
 def _rewind_to_v8_schema(conn: sqlite3.Connection) -> None:
+    rewind_v12_test_fact_schema(conn)
     conn.execute("ALTER TABLE executions DROP COLUMN decision_heartbeat_tip_json")
     conn.execute("DELETE FROM schema_migrations WHERE version IN (9, 10, 11)")
     conn.execute(
@@ -2207,6 +2246,8 @@ def test_migration_history_corruption_fails_closed(tmp_path, monkeypatch) -> Non
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 10", "wrong-v10", "source identifier"),
         ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 11", "a" * 64, "checksum"),
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 11", "wrong-v11", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 12", "b" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 12", "wrong-v12", "source identifier"),
     ]
     for statement, value, message in corruptions:
         copy = tmp_path / f"corrupt-{value[:8]}-{message.replace(' ', '-')}.db"
@@ -2233,7 +2274,7 @@ def test_migration_history_gap_unknown_and_duplicate_fail_closed(tmp_path, monke
     with sqlite3.connect(gap) as conn:
         conn.execute("DELETE FROM schema_migrations WHERE version = 1")
     with sqlite3.connect(unknown) as conn:
-        conn.execute("UPDATE schema_migrations SET version = 12 WHERE version = 11")
+        conn.execute("UPDATE schema_migrations SET version = 13 WHERE version = 12")
     with sqlite3.connect(duplicate) as conn:
         rows = conn.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
         conn.execute("DROP TABLE schema_migrations")

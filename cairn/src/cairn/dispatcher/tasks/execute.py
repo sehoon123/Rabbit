@@ -352,8 +352,8 @@ def run_execute_commit_replay(
         return "needs_attention"
     checkpoint(commit_attempts=record.get("commit_attempts", 0) + 1)
     result = write_conclude_result(
-        client, project_id, step_id, record["worker"], data["description"], identity,
-        record["commit_key"], finding=data.get("finding"), source="commit_replay",
+        client, project_id, step_id, record["worker"], identity=identity,
+        commit_key=record["commit_key"], source="commit_replay", **data,
     )
     if result == "commit_pending":
         checkpoint(status="commit_pending", retry_after=time.time() + 5)
@@ -974,9 +974,8 @@ def _run_execute_task_once(
         checkpoint(commit_attempts=recovery.get("commit_attempts", 0) + 1)
         _, data = validate_execute_payload({"accepted": True, "data": recovery["payload"]})
         return write_conclude_result(
-            client, project.project.id, step.id, worker.name,
-            data["description"], identity, commit_key,
-            finding=data.get("finding"), source="commit_replay",
+            client, project.project.id, step.id, worker.name, identity=identity,
+            commit_key=commit_key, source="commit_replay", **data,
         )
 
     if cancellation.is_cancelled:
@@ -1162,12 +1161,11 @@ def _run_execute_task_once(
             if checkpoint:
                 checkpoint(payload=data, status="commit_pending", commit_attempts=1)
             return write_conclude_result(
-                client, project.project.id, step.id, worker.name,
-                data["description"], identity, commit_key,
-                source="execute",
+                client, project.project.id, step.id, worker.name, identity=identity,
+                commit_key=commit_key, source="execute",
                 phase_ms=execute_ms,
                 total_ms=int((time.perf_counter() - task_started) * 1000),
-                finding=data.get("finding"),
+                **data,
             )
         if did_timeout(first):
             if phase_timeout < execute_timeout:
@@ -1403,8 +1401,8 @@ def _try_conclude_fallback(
             return "failed"
         repair = (
             "Your summary failed JSON/schema validation. Return one COMPLETE raw JSON "
-            "object: accepted=true, data containing description and an optional finding. "
-            "Preserve confirmed evidence and all fields of any existing Finding; do not "
+            "object: accepted=true, data containing description and any test_result, test, or finding. "
+            "Preserve confirmed evidence, test metadata, and all fields of any existing Finding; do not "
             "invent results or run new commands. Only repair serialization, close all "
             "brackets and escape string quotes. No prose or Markdown fences. "
             + serialization_diagnostic(model_output)
@@ -1431,11 +1429,11 @@ def _try_conclude_fallback(
     if checkpoint:
         checkpoint(payload=data, status="commit_pending", commit_attempts=1)
     return write_conclude_result(
-        client, project_id, step.id, worker.name, data["description"], identity, commit_key,
-        source="execute_conclude",
+        client, project_id, step.id, worker.name, identity=identity,
+        commit_key=commit_key, source="execute_conclude",
         phase_ms=int((time.perf_counter() - conclude_started) * 1000),
         total_ms=int((time.perf_counter() - task_started) * 1000),
-        finding=data.get("finding"),
+        **data,
     )
 
 

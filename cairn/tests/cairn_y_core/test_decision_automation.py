@@ -51,6 +51,7 @@ from conftest import (
     TEST_INTERNAL_TOKEN,
     configure_authenticated_test_client,
     make_config,
+    rewind_v12_test_fact_schema,
 )
 
 
@@ -70,6 +71,7 @@ def _remigrate_current_fixture_from_v9(monkeypatch: pytest.MonkeyPatch) -> None:
     path = db._db_path
     assert path is not None
     with db.get_conn() as conn:
+        rewind_v12_test_fact_schema(conn)
         conn.execute(
             "ALTER TABLE projects DROP COLUMN authority_commitment_cutover_project_epoch"
         )

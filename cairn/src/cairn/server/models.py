@@ -9,7 +9,7 @@ import ipaddress
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 import rfc8785
 
 from cairn.server.text_normalization import normalize_hint_content
@@ -37,6 +37,76 @@ class Settings(BaseModel):
         return self.decide_timeout
 
 
+TestResult = Literal["supported", "not_observed", "inconclusive", "execution_error"]
+MAX_TEST_KEY_LENGTH = 64
+MAX_TEST_TEXT_UTF8_BYTES = 512
+MAX_TEST_CONDITION_FACT_IDS = 8
+MAX_TEST_CONDITION_FACT_ID_UTF8_BYTES = 128
+FACT_TEST_FIELDS = frozenset({"test_result", "test_key", "test_question", "test_method", "test_condition_fact_ids"})
+
+
+def fact_kind_for_test_result(
+    test_result: TestResult | None,
+) -> Literal["observation", "negative_result", "execution_error"]:
+    if test_result == "not_observed":
+        return "negative_result"
+    if test_result == "execution_error":
+        return "execution_error"
+    return "observation"
+
+
+def _validate_test_text(value: str) -> str:
+    if not value.strip() or "\x00" in value or len(value.encode("utf-8")) > MAX_TEST_TEXT_UTF8_BYTES:
+        raise ValueError(f"must be non-blank text up to {MAX_TEST_TEXT_UTF8_BYTES} UTF-8 bytes, without NUL")
+    return value
+
+
+def _validate_test_condition_fact_ids(value: list[str]) -> list[str]:
+    if any(
+        fact_id != fact_id.strip()
+        or len(fact_id.encode("utf-8")) > MAX_TEST_CONDITION_FACT_ID_UTF8_BYTES
+        or any(ord(char) < 32 or ord(char) == 127 for char in fact_id)
+        for fact_id in value
+    ):
+        raise ValueError("condition Fact IDs must be bounded and contain no surrounding whitespace or control characters")
+    if len(value) != len(set(value)):
+        raise ValueError("condition Fact IDs must be unique")
+    return value
+
+
+_TestKey = Annotated[str, Field(strict=True, max_length=MAX_TEST_KEY_LENGTH, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")]
+_TestText = Annotated[str, Field(strict=True, max_length=MAX_TEST_TEXT_UTF8_BYTES), AfterValidator(_validate_test_text)]
+_TestConditionFactId = Annotated[str, Field(strict=True, min_length=1, max_length=MAX_TEST_CONDITION_FACT_ID_UTF8_BYTES)]
+_TestConditionFactIds = Annotated[
+    list[_TestConditionFactId],
+    Field(strict=True, max_length=MAX_TEST_CONDITION_FACT_IDS),
+    AfterValidator(_validate_test_condition_fact_ids),
+]
+
+
+class ConcludeTestIdentity(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    key: _TestKey
+    question: _TestText
+    method: _TestText | None = None
+    condition_fact_ids: _TestConditionFactIds
+
+    @field_validator("method")
+    @classmethod
+    def reject_null_method(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("method must be omitted rather than null")
+        return value
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_method(self, handler):
+        data = handler(self)
+        if self.method is None:
+            data.pop("method", None)
+        return data
+
+
 class Fact(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -48,6 +118,31 @@ class Fact(BaseModel):
     created_at: str | None = None
     source_fact_ids: list[str] = Field(default_factory=list)
     artifact_ids: list[str] = Field(default_factory=list)
+    test_result: TestResult | None = None
+    test_key: _TestKey | None = None
+    test_question: _TestText | None = None
+    test_method: _TestText | None = None
+    test_condition_fact_ids: _TestConditionFactIds | None = None
+
+    @model_validator(mode="after")
+    def validate_test_record(self) -> "Fact":
+        if self.test_result is not None and self.kind != fact_kind_for_test_result(self.test_result):
+            raise ValueError("Fact kind does not match test_result")
+        if self.test_key is None:
+            if any(value is not None for value in (self.test_question, self.test_method, self.test_condition_fact_ids)):
+                raise ValueError("test identity requires a test_key")
+        elif self.test_question is None or self.test_condition_fact_ids is None:
+            raise ValueError("test identity requires a question and condition Fact IDs")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_test_record(self, handler):
+        data = handler(self)
+        # Preserve legacy receipt and frozen snapshot bytes when no test was recorded.
+        for field in FACT_TEST_FIELDS:
+            if data.get(field) is None:
+                data.pop(field, None)
+        return data
 
 
 class Goal(BaseModel):
@@ -2380,12 +2475,33 @@ class DecideClaimRequest(BaseModel):
 ReasonClaimRequest = DecideClaimRequest
 
 
-class ConcludeRequest(BaseModel):
+class ConcludeTestMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    test_result: TestResult | None = None
+    test: ConcludeTestIdentity | None = None
+
+    @field_validator("test_result", "test", mode="before")
+    @classmethod
+    def reject_null_test_fields(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError("optional test fields must be omitted rather than null")
+        return value
+
+    @model_serializer(mode="wrap")
+    def serialize_test_metadata(self, handler):
+        data = handler(self)
+        # The legacy request hash includes finding=null but no test fields.
+        for field in ("test_result", "test"):
+            if data.get(field) is None:
+                data.pop(field, None)
+        return data
+
+
+class ConcludeRequest(ConcludeTestMetadata):
     worker: str
     description: str
     finding: CreateFindingRequest | None = None
-
-    model_config = {"extra": "forbid"}
 
     @field_validator("worker", "description")
     @classmethod

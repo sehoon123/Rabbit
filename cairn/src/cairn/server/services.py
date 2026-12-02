@@ -269,6 +269,13 @@ def fact_to_model(conn: sqlite3.Connection, row: sqlite3.Row) -> Fact:
         created_at=row["created_at"],
         source_fact_ids=[source["source_fact_id"] for source in sources],
         artifact_ids=[artifact["artifact_id"] for artifact in artifacts],
+        test_result=row["test_result"],
+        test_key=row["test_key"],
+        test_question=row["test_question"],
+        test_method=row["test_method"],
+        test_condition_fact_ids=(
+            json.loads(row["test_condition_fact_ids"]) if row["test_condition_fact_ids"] is not None else None
+        ),
     )
 
 

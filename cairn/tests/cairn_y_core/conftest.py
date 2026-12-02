@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import sqlite3
 
 from cairn.dispatcher.config import DispatchConfig
 from cairn.dispatcher.protocol.client import ApiResult, DecisionIdentity, ExecuteIdentity
 from cairn.dispatcher.workers.base import DriverResult
 from cairn.dispatcher.workers.health import HealthResult
+from cairn.server import db
 from cairn.server.models import (
     Fact, Goal, Hint, Step, ProjectDetail, ProjectMeta,
 )
@@ -23,6 +25,12 @@ def configure_authenticated_test_client(monkeypatch) -> dict[str, str]:
     """
     monkeypatch.setenv("CAIRN_INTERNAL_TOKEN", TEST_INTERNAL_TOKEN)
     return {"X-Cairn-Internal-Token": TEST_INTERNAL_TOKEN}
+
+
+def rewind_v12_test_fact_schema(conn: sqlite3.Connection) -> None:
+    for column in ("test_condition_fact_ids", "test_method", "test_question", "test_key", "test_result"):
+        conn.execute(f"ALTER TABLE facts DROP COLUMN {column}")
+    conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V12_SCHEMA_VERSION,))
 
 
 def confirm_test_execution_cleanup(client, project_id, claim) -> None:
