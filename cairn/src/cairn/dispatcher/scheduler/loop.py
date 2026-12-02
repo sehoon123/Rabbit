@@ -48,6 +48,7 @@ from cairn.dispatcher.runtime.cleanup_delivery import (
 from cairn.dispatcher.runtime.cleanup_recovery import (
     is_linux_cleanup_payload,
     reconcile_current_linux_cleanup,
+    reconcile_dispatcher_local_cleanup,
     verified_cleanup_payload,
 )
 from cairn.dispatcher.runtime.decision_recovery import (
@@ -149,7 +150,10 @@ class DispatcherLoop:
     def __init__(self, config_path: Path):
         self.config_path = config_path
         self.config = DispatchConfig.load(config_path)
-        self.client = CairnClient(self.config.server)
+        self.client = CairnClient(
+            self.config.server,
+            **({"dispatcher_local_reap": True} if self.config.dispatcher_local_reap_enabled else {}),
+        )
         namespace = hashlib.sha256(str(self.config.server).encode()).hexdigest()[:16]
         # Claim and recovery keys are authority state. Keep them under an explicit
         # persistent root so a process or container replacement can recover them.
@@ -416,6 +420,17 @@ class DispatcherLoop:
                         continue
                     if self._shutdown_requested:
                         break
+                    if self.config.dispatcher_local_reap_enabled:
+                        reconcile_dispatcher_local_cleanup(
+                            client=self.client,
+                            step_store=self.step_recovery,
+                            decision_store=self.decision_recovery,
+                            active_execution_ids=frozenset(
+                                identity.execution_id for task in self.futures.values()
+                                if (identity := task.execution_identity) is not None
+                            ),
+                            shutting_down=lambda: self._shutdown_requested,
+                        )
                     self._queue_container_cleanups(summaries)
                     self._dispatch_available(summaries)
                     if not self._shutdown_requested:
@@ -2052,7 +2067,7 @@ class DispatcherLoop:
             and state.generation == identity.generation
             and not state.current
             and state.status in {"succeeded", "failed", "rejected", "cancelled", "expired"}
-            and state.cleanup_resolution == "host_reboot_attestation"
+            and state.cleanup_resolution in {"host_reboot_attestation", "process_absence_attestation"}
         )
 
     def _dispatch_decision(

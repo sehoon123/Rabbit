@@ -825,29 +825,31 @@ test("legacy abandoned quarantine remains readable without restoring retry actio
 });
 
 
-test("host reboot attestation is distinct from supervisor confirmation", () => {
-  const attested = validLifecycle({
-    progress_state: "attention_required",
-    can_resume: false,
-    resume_blockers: ["reconciliation_required"],
-    executions: [{
-      execution_id: "execution-1",
-      kind: "execute",
-      step_id: "step-1",
-      step_description: "review",
-      worker: "pi-local",
-      generation: 1,
-      status: "cancelled",
-      reason: "stopped",
-      cleanup_confirmed: false,
-      cleanup_resolution: "host_reboot_attestation",
-      trace_available: true,
-      blockers: ["reconciliation_required"],
-      retry_approval_required: true,
-    }],
+for (const cleanupResolution of ["host_reboot_attestation", "process_absence_attestation"]) {
+  test(`${cleanupResolution} is distinct from supervisor confirmation`, () => {
+    const attested = validLifecycle({
+      progress_state: "attention_required",
+      can_resume: false,
+      resume_blockers: ["reconciliation_required"],
+      executions: [{
+        execution_id: "execution-1",
+        kind: "execute",
+        step_id: "step-1",
+        step_description: "review",
+        worker: "pi-local",
+        generation: 1,
+        status: "cancelled",
+        reason: "stopped",
+        cleanup_confirmed: false,
+        cleanup_resolution: cleanupResolution,
+        trace_available: true,
+        blockers: ["reconciliation_required"],
+        retry_approval_required: true,
+      }],
+    });
+    assert.strictEqual(validateProjectLifecyclePayload(attested, "project-1"), attested);
   });
-  assert.strictEqual(validateProjectLifecyclePayload(attested, "project-1"), attested);
-});
+}
 
 
 test("individually valid detail and lifecycle snapshots require the same stopped epoch", async () => {

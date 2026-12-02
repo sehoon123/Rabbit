@@ -24,6 +24,8 @@ from cairn.server.models import (
     ArtifactProvenance,
     ConcludeResponse,
     DecisionState,
+    DISPATCHER_LOCAL_REAP_SUPERVISOR,
+    DispatcherLocalReapCandidate,
     Fact,
     FACT_TEST_FIELDS,
     FinishStepRequest,
@@ -1151,9 +1153,12 @@ class CairnClient:
         base_url: str,
         timeout: float = 10.0,
         internal_token: str | None = None,
+        *,
+        dispatcher_local_reap: bool = False,
     ):
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
+        self._dispatcher_local_reap = dispatcher_local_reap
         self._internal_token = (
             internal_token
             if internal_token is not None
@@ -2240,10 +2245,20 @@ class CairnClient:
             result = request()
         return result
 
+    def list_dispatcher_local_reap_candidates(self) -> list[DispatcherLocalReapCandidate]:
+        if not self._dispatcher_local_reap:
+            return []
+        response = self._session().get(
+            self._url("/dispatcher/local-reap-candidates"), timeout=self._timeout,
+            allow_redirects=False,
+        )
+        response.raise_for_status()
+        return TypeAdapter(list[DispatcherLocalReapCandidate]).validate_python(response.json())
+
     def record_runtime_event(
         self,
         project_id: str,
-        identity: ExecuteIdentity,
+        identity: ExecuteIdentity | DecisionIdentity,
         runtime_seq: int,
         type: str,
         payload: dict[str, Any],
@@ -2256,6 +2271,12 @@ class CairnClient:
             {"runtime_seq": runtime_seq, "type": type, "payload": payload},
             strict=True,
         ).model_dump(mode="json")
+        if (
+            type == "cleanup_confirmed"
+            and body["payload"]["supervisor_id"] == DISPATCHER_LOCAL_REAP_SUPERVISOR
+            and not self._dispatcher_local_reap
+        ):
+            return ApiResult(0, text="dispatcher local reap cleanup is disabled", uncertain=True)
         headers = identity.request_headers()
         headers["Idempotency-Key"] = idempotency_key
         path = f"/projects/{project_id}/executions/{identity.execution_id}/events"

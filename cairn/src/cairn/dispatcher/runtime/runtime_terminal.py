@@ -10,6 +10,7 @@ from typing import Any, Callable
 import uuid
 
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
+from cairn.server.models import DISPATCHER_LOCAL_REAP_SUPERVISOR
 
 LOG = logging.getLogger(__name__)
 _MAX_REASON_LENGTH = 4096
@@ -20,6 +21,10 @@ TRUSTED_CLEANUP_SUPERVISORS = {
         "all launched processes are absent from their owned Windows Jobs",
     LINUX_CLEANUP_SUPERVISOR:
         "all launched descendant processes were reaped by their per-attempt Linux subreapers",
+    DISPATCHER_LOCAL_REAP_SUPERVISOR: (
+        "The single-instance dispatcher observed the direct child exit on the local host; "
+        "this platform has no OS-level process-group supervision, so grandchildren are not separately verified."
+    ),
 }
 
 
@@ -358,6 +363,8 @@ def validate_cleanup_observation(observation: object) -> None:
                 raise ValueError("Linux cleanup evidence digest is required")
             if supervisor == WINDOWS_JOB_CLEANUP_SUPERVISOR and digest is not None:
                 raise ValueError("unexpected Windows cleanup evidence digest")
+            if supervisor == DISPATCHER_LOCAL_REAP_SUPERVISOR and digest is not None:
+                raise ValueError("unexpected dispatcher local reap evidence digest")
         else:
             raise ValueError("invalid cleanup attempt state")
     derived = copy.deepcopy(observation)

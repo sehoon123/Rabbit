@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -13,14 +15,16 @@ import uuid
 
 from pydantic import TypeAdapter
 
-from cairn.dispatcher.protocol.client import DecisionIdentity, ExecuteIdentity
+from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity, ExecuteIdentity
 from cairn.dispatcher.runtime.fs import (
     decode_recovery_json,
     fsync_directory_if_supported,
     read_bounded_regular_file,
 )
 from cairn.dispatcher.runtime.runtime_terminal import (
+    DISPATCHER_LOCAL_REAP_SUPERVISOR,
     LINUX_CLEANUP_SUPERVISOR,
+    TRUSTED_CLEANUP_SUPERVISORS,
     WINDOWS_JOB_CLEANUP_SUPERVISOR,
     cleanup_payload,
     recompute_cleanup_owner_digest,
@@ -29,6 +33,7 @@ from cairn.dispatcher.runtime.runtime_terminal import (
 )
 from cairn.server.models import RuntimeLifecycleEventRequest
 
+LOG = logging.getLogger(__name__)
 _RUNTIME_EVENT_ADAPTER = TypeAdapter(RuntimeLifecycleEventRequest)
 _MAX_JOURNAL_BYTES = 32 * 1024 * 1024  # Includes the serialized Decision snapshot.
 _MAX_IJSON_INTEGER = 2**53 - 1
@@ -345,6 +350,103 @@ class ArchiveCleanupCapability:
                     and not _canonical_path_occupied(self.canonical_path))
         except (OSError, UnicodeError, KeyError, *_JOURNAL_ERRORS):
             return False
+
+
+def reconcile_dispatcher_local_cleanup(
+    *, client: CairnClient, step_store, decision_store,
+    active_execution_ids: frozenset[str], shutting_down: Callable[[], bool],
+) -> None:
+    """Resolve terminal local executions without modifying any runnable journal."""
+    candidates = {
+        candidate.execution_id: candidate
+        for candidate in client.list_dispatcher_local_reap_candidates()
+        if candidate.execution_id not in active_execution_ids
+    }
+    if not candidates:
+        return
+    evidence: dict[str, tuple[dict, str]] = {}
+    deferred: set[str] = set()
+    for kind, store in (("execute", step_store), ("decide", decision_store)):
+        for path in _recovery_json_paths(store.root):
+            try:
+                raw, _digest = _read_journal(path, kind=kind)
+                if type(raw) is not dict or not _strict_execution_id(raw.get("execution_id")):
+                    continue
+                execution_id = raw["execution_id"]
+                candidate = candidates.get(execution_id)
+                if candidate is None:
+                    continue
+                if (kind, raw.get("project_id"), raw.get("project_epoch"), raw.get("generation")) != (
+                    candidate.kind, candidate.project_id, candidate.project_epoch, candidate.generation,
+                ):
+                    deferred.add(execution_id)
+                    continue
+                archived = _is_archive(path)
+                if not archived:
+                    journal_key = (
+                        (raw["project_id"], raw["step_id"]) if kind == "execute" else (raw["project_id"],)
+                    )
+                    if path != store._path(*journal_key) or raw.get("status") in {
+                        "runtime_event_pending", "cleanup_event_pending", "commit_pending",
+                        "release_pending", "authority_pending",
+                    }:
+                        # The original sender owns an in-flight runtime sequence/key.
+                        deferred.add(execution_id)
+                        continue
+                if raw.get("cleanup_delivery_blocked") or raw.get("cleanup_confirmed"):
+                    deferred.add(execution_id)
+                    continue
+                observation = raw.get("cleanup_observation")
+                payload = _ledger_cleanup_payload(observation)
+                if payload is None:
+                    continue
+                event = raw.get("cleanup_event")
+                if (
+                    not archived and kind == "execute" and candidate.runtime_seq == 1
+                    and not candidate.exit_observed
+                ):
+                    # The canonical Execute recovery lane still owns sequence 1.
+                    # It can recover runtime_terminal using the direct-reap proof.
+                    deferred.add(execution_id)
+                    continue
+                key = raw.get("cleanup_event_key")
+                if (
+                    payload["supervisor_id"] != DISPATCHER_LOCAL_REAP_SUPERVISOR
+                    or (event is not None and (
+                        type(event) is not dict or event.get("runtime_seq") != candidate.runtime_seq
+                    ))
+                    or not _observation_owner_bound(raw, kind, observation)
+                    or not _delivery_identity_is_valid(raw, kind)
+                    or type(key) is not str or not 0 < len(key) <= 128
+                    or not verified_cleanup_payload(raw, kind, None, payload)
+                    or (execution_id in evidence and evidence[execution_id] != (payload, key))
+                ):
+                    deferred.add(execution_id)
+                    continue
+                evidence[execution_id] = (payload, key)
+            except (KeyError, OSError, UnicodeError, *_JOURNAL_ERRORS):
+                continue
+    for execution_id, candidate in candidates.items():
+        if shutting_down():
+            break
+        if execution_id in deferred or (not candidate.exit_observed and execution_id not in evidence):
+            continue
+        payload, key = evidence.get(execution_id, ({
+            "supervisor_id": DISPATCHER_LOCAL_REAP_SUPERVISOR,
+            "processes_remaining": 0,
+            "reaped": True,
+            "pipes_drained": False,
+            "note": TRUSTED_CLEANUP_SUPERVISORS[DISPATCHER_LOCAL_REAP_SUPERVISOR],
+        }, f"{DISPATCHER_LOCAL_REAP_SUPERVISOR}:{execution_id}"))
+        result = client.record_runtime_event(
+            candidate.project_id,
+            ExecuteIdentity(execution_id, candidate.project_epoch, candidate.generation,
+                            candidate.lease_expires_at or ""),
+            candidate.runtime_seq, "cleanup_confirmed", payload, key, single_attempt=True,
+        )
+        if not result.ok:
+            LOG.warning("Dispatcher local reap delivery deferred execution=%s status=%s",
+                        execution_id, result.status_code)
 
 
 def reconcile_current_linux_cleanup(

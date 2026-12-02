@@ -7,7 +7,7 @@ import uvicorn
 from pydantic import ValidationError
 
 from cairn.dispatcher.logging import configure_logging
-from cairn.dispatcher.scheduler.loop import DispatcherLoop
+from cairn.dispatcher.scheduler.loop import DispatcherLoop, resolve_runtime_root
 from cairn.server import db
 
 
@@ -173,6 +173,43 @@ def recover_linux_cleanup_attest(
             idempotency_key=idempotency_key,
             note=note,
             confirm_host_boundary=confirm_host_boundary,
+        )
+    except CleanupRecoveryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+@main.group("recover-local-cleanup")
+def recover_local_cleanup():
+    """Resolve a legacy macOS cleanup blocker using local process observations."""
+
+
+@recover_local_cleanup.command("attest")
+@click.option("--config", "config_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
+@click.option("--db-path", type=click.Path(path_type=Path), required=True)
+@click.option("--execution-id", required=True)
+@click.option("--expected-project-id", required=True)
+@click.option("--operator-id", required=True)
+@click.option("--idempotency-key", required=True)
+@click.option("--note", required=True)
+@click.option("--confirm-process-absence", is_flag=True, required=True)
+def recover_local_cleanup_attest(
+    config_path: Path, db_path: Path, execution_id: str, expected_project_id: str,
+    operator_id: str, idempotency_key: str, note: str, confirm_process_absence: bool,
+):
+    """Observe the process table and attest one explicitly selected execution."""
+    from cairn.dispatcher.config import DispatchConfig
+    from cairn.server.cleanup_recovery import CleanupRecoveryError, attest_process_absence
+
+    try:
+        config = DispatchConfig.load(config_path)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException("invalid local dispatcher config") from exc
+    try:
+        result = attest_process_absence(
+            db_path=db_path, config=config, runtime_root=resolve_runtime_root(config_path),
+            execution_id=execution_id, expected_project_id=expected_project_id, operator_id=operator_id,
+            idempotency_key=idempotency_key, note=note, confirm_process_absence=confirm_process_absence,
         )
     except CleanupRecoveryError as exc:
         raise click.ClickException(str(exc)) from exc

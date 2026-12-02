@@ -86,7 +86,7 @@ const EXECUTION_STATUSES = new Set([
   "expired", "uncertain",
 ]);
 const CLEANUP_RESOLUTIONS = new Set([
-  "trusted_supervisor", "host_reboot_attestation", "unresolved",
+  "trusted_supervisor", "host_reboot_attestation", "process_absence_attestation", "unresolved",
 ]);
 const INTERRUPTION_POLICIES = new Set(["manual", "operator_retry_on_resume"]);
 const LIFECYCLE_BLOCKERS = new Set(Object.keys(LIFECYCLE_BLOCKER_MESSAGE_KEYS));

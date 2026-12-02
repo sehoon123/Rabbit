@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
+from typing import TYPE_CHECKING, Literal
 import stat
 import sys
 import tempfile
@@ -22,6 +23,17 @@ from cairn.server.commands import (
 from cairn.server import db as server_db
 from cairn.server.db import get_conn
 from cairn.server.services import utcnow
+
+if TYPE_CHECKING:
+    from cairn.dispatcher.config import DispatchConfig
+
+CleanupAttestation = Literal["host_reboot_attestation", "process_absence_attestation"]
+_PROCESS_ABSENCE_EVENT = "cleanup.process_absence_attested"
+_PROCESS_ABSENCE_BASIS = "local_process_absence"
+_PROCESS_ABSENCE_NOTE = (
+    "The operator observed no matching live same-user process in the selected local runtime. "
+    "This was a process-table observation, not a host reboot or separate verification of descendants."
+)
 
 _TERMINAL = {"succeeded", "failed", "rejected", "cancelled", "expired"}
 _ATTESTATION = (
@@ -90,30 +102,36 @@ def _attestation_text_column(name: str, maximum_bytes: int) -> str:
 def exact_cleanup_attestation(
     conn, project_id: str, execution_id: str, *, replay_receipt: StoredReceipt | None = None,
 ) -> bool:
+    return cleanup_attestation_resolution(
+        conn, project_id, execution_id, replay_receipt=replay_receipt,
+    ) is not None
+
+
+def cleanup_attestation_resolution(
+    conn, project_id: str, execution_id: str, *, replay_receipt: StoredReceipt | None = None,
+) -> CleanupAttestation | None:
     """Validate the historical execution and event against an exact committed receipt."""
     if not _canonical_uuid(execution_id):
-        return False
+        return None
     execution = conn.execute(
         "SELECT status,finished_at FROM executions WHERE project_id = ? AND execution_id = ?",
         (project_id, execution_id),
     ).fetchone()
     if execution is None or execution["status"] not in _TERMINAL:
-        return False
+        return None
     finished = _parse_utc(execution["finished_at"])
     if finished is None:
-        return False
+        return None
     scope = f"cleanup-recovery:{execution_id}"
-    path = f"offline://cleanup-recovery/{execution_id}"
     events = conn.execute(
-        f"SELECT event_seq, {_attestation_text_column('actor_id', 4 * 256)}, "
+        f"SELECT event_seq, type, {_attestation_text_column('actor_id', 4 * 256)}, "
         f"{_attestation_text_column('created_at', 20)}, {_attestation_text_column('payload_json', 32 * 1024)} "
         "FROM events WHERE project_id = ? AND execution_id = ? AND typeof(event_seq) = 'integer' "
-        "AND type = 'cleanup.recovery_attested' ORDER BY event_seq",
-        (project_id, execution_id),
+        "AND type IN ('cleanup.recovery_attested', ?) ORDER BY event_seq",
+        (project_id, execution_id, _PROCESS_ABSENCE_EVENT),
     )
-    expected_fields = {
-        "version", "basis", "execution_id", "execution_finished_at",
-        "observed_boot_id", "booted_at", "observed_at", "attestation", "note",
+    common_fields = {
+        "version", "basis", "execution_id", "execution_finished_at", "observed_at", "attestation", "note",
     }
     for event in events:
         try:
@@ -123,27 +141,53 @@ def exact_cleanup_attestation(
         except (TypeError, ValueError, RecursionError):
             continue
         if (
-            type(payload) is not dict or set(payload) != expected_fields
+            type(payload) is not dict or not common_fields <= payload.keys()
             or type(payload["version"]) is not int or payload["version"] != 1
-            or payload["basis"] != "linux_host_reboot"
             or payload["execution_id"] != execution_id
             or payload["execution_finished_at"] != execution["finished_at"]
-            or payload["attestation"] != _ATTESTATION
-            or not _canonical_uuid(payload["observed_boot_id"])
-            or type(actor) is not str or not actor.strip() or len(actor) > 256
+            or not actor.strip() or len(actor) > 256
             or type(payload["note"]) is not str or not payload["note"].strip() or len(payload["note"]) > 4096
             or payload["observed_at"] != created_at
         ):
             continue
-        booted, observed = _parse_utc(payload["booted_at"]), _parse_utc(payload["observed_at"])
-        if (booted is None or observed is None or not finished < booted <= observed
-                or booted.isoformat().replace("+00:00", "Z") != payload["booted_at"]
-                or observed.strftime("%Y-%m-%dT%H:%M:%SZ") != payload["observed_at"]):
+        observed = _parse_utc(created_at)
+        if observed is None or observed.strftime("%Y-%m-%dT%H:%M:%SZ") != created_at:
             continue
         try:
-            request_hash = _attestation_request_hash(
-                execution_id, project_id, payload["observed_boot_id"], actor, payload["note"],
-            )
+            if event["type"] == _PROCESS_ABSENCE_EVENT:
+                if (
+                    set(payload) != common_fields | {"scan"}
+                    or payload["basis"] != _PROCESS_ABSENCE_BASIS
+                    or payload["attestation"] != _PROCESS_ABSENCE_NOTE
+                    or finished > observed
+                    or not _valid_process_absence_scan(payload["scan"])
+                ):
+                    continue
+                scan = payload["scan"]
+                request_hash = _process_absence_request_hash(
+                    execution_id, project_id, scan["scope_sha256"], actor, payload["note"],
+                )
+                response_meta = _process_absence_receipt_meta(scan)
+                resolution = "process_absence_attestation"
+                path = _process_absence_path(execution_id)
+            else:
+                if (
+                    set(payload) != common_fields | {"observed_boot_id", "booted_at"}
+                    or payload["basis"] != "linux_host_reboot"
+                    or payload["attestation"] != _ATTESTATION
+                    or not _canonical_uuid(payload["observed_boot_id"])
+                ):
+                    continue
+                booted = _parse_utc(payload["booted_at"])
+                if (booted is None or not finished < booted <= observed
+                        or booted.isoformat().replace("+00:00", "Z") != payload["booted_at"]):
+                    continue
+                request_hash = _attestation_request_hash(
+                    execution_id, project_id, payload["observed_boot_id"], actor, payload["note"],
+                )
+                response_meta = {"basis": "linux_host_reboot", "booted_at": payload["booted_at"]}
+                resolution = "host_reboot_attestation"
+                path = f"offline://cleanup-recovery/{execution_id}"
         except UnicodeError:
             continue
         if replay_receipt is not None:
@@ -178,20 +222,20 @@ def exact_cleanup_attestation(
                 and receipt.request_hash == request_hash and receipt.method == "POST"
                 and receipt.path == path and receipt.created_at == payload["observed_at"]
                 and receipt.status_code == 200
-                and receipt.response_meta == {"basis": "linux_host_reboot", "booted_at": payload["booted_at"]}
+                and receipt.response_meta == response_meta
                 and type(body) is dict and type(body.get("event_seq")) is int
                 and body.get("cleanup_confirmed") is False
                 and body == {
                     "execution_id": execution_id,
                     "project_id": project_id,
                     "event_seq": event["event_seq"],
-                    "event_type": "cleanup.recovery_attested",
+                    "event_type": event["type"],
                     "cleanup_confirmed": False,
-                    "cleanup_resolution": "host_reboot_attestation",
+                    "cleanup_resolution": resolution,
                 }
             ):
-                return True
-    return False
+                return resolution
+    return None
 
 
 _MAX_SNAPSHOT_FILE_BYTES = 1024 * 1024 * 1024
@@ -1212,6 +1256,139 @@ def attest_host_reboot(
             created_at=observed_at,
         )
         return response
+
+
+def _process_absence_path(execution_id: str) -> str:
+    return f"offline://cleanup-recovery/process-absence/{execution_id}"
+
+
+def _process_absence_request_hash(
+    execution_id: str, project_id: str, scope: str, actor: str, note: str,
+) -> str:
+    request = {
+        "version": 1, "basis": _PROCESS_ABSENCE_BASIS, "execution_id": execution_id,
+        "expected_project_id": project_id, "scope_sha256": scope, "operator_id": actor,
+        "note": note, "confirm_process_absence": True,
+    }
+    return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _valid_process_absence_scan(scan: object) -> bool:
+    from cairn.dispatcher.runtime.local_process_absence import PROCESS_ABSENCE_SCAN_METHOD
+
+    return (
+        type(scan) is dict and set(scan) == {
+            "method", "scope_sha256", "process_table_sha256", "uid", "inspected_count", "matching_pids",
+        }
+        and scan["method"] == PROCESS_ABSENCE_SCAN_METHOD
+        and all(type(scan[field]) is str and re.fullmatch(r"[0-9a-f]{64}", scan[field])
+                for field in ("scope_sha256", "process_table_sha256"))
+        and type(scan["uid"]) is int and scan["uid"] >= 0
+        and type(scan["inspected_count"]) is int and scan["inspected_count"] >= 0
+        and scan["matching_pids"] == []
+    )
+
+
+def _process_absence_receipt_meta(scan: dict) -> dict[str, str]:
+    encoded = json.dumps(scan, sort_keys=True, separators=(",", ":")).encode()
+    return {"basis": _PROCESS_ABSENCE_BASIS, "scan_sha256": hashlib.sha256(encoded).hexdigest()}
+
+
+def attest_process_absence(
+    *, db_path: Path, config: DispatchConfig, runtime_root: Path, execution_id: str,
+    expected_project_id: str, operator_id: str, idempotency_key: str, note: str,
+    confirm_process_absence: bool,
+) -> dict[str, object]:
+    from cairn.dispatcher.runtime.fs import local_dispatcher_lock
+    from cairn.dispatcher.runtime.local_process_absence import (
+        local_process_absence_scope,
+        observe_local_process_absence,
+    )
+
+    if not _canonical_uuid(execution_id) or not all(
+        isinstance(value, str) and value.strip() and len(value) <= limit
+        for value, limit in ((expected_project_id, 256), (operator_id, 256),
+                             (idempotency_key, 128), (note, 4096))
+    ):
+        raise CleanupRecoveryError("valid execution, project, operator, idempotency key and note are required")
+    if confirm_process_absence is not True:
+        raise CleanupRecoveryError("explicit local process-absence acknowledgement is required")
+    try:
+        scan_scope = local_process_absence_scope(config, runtime_root, expected_project_id)
+        scope = f"cleanup-recovery:{execution_id}"
+        path = _process_absence_path(execution_id)
+        request_hash = _process_absence_request_hash(
+            execution_id, expected_project_id, scan_scope.signature, operator_id, note,
+        )
+        with local_dispatcher_lock(scan_scope.runtime_root), _attestation_connection(db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            receipt = load_receipt(
+                conn, scope_key=scope, actor_id=operator_id, submission_key=idempotency_key,
+                request_hash=request_hash, strict_stored_json=True, json_codec=_ATTESTATION_RECEIPT_CODEC,
+            )
+            if receipt is not None:
+                if cleanup_attestation_resolution(
+                    conn, expected_project_id, execution_id, replay_receipt=receipt,
+                ) != "process_absence_attestation":
+                    raise CleanupRecoveryError("stored process-absence receipt is invalid")
+                return receipt.response_body
+            execution = conn.execute(
+                "SELECT e.*, p.status AS project_status FROM executions e "
+                "JOIN projects p ON p.id = e.project_id WHERE e.execution_id = ? AND e.project_id = ?",
+                (execution_id, expected_project_id),
+            ).fetchone()
+            if execution is None:
+                raise CleanupRecoveryError("selected execution does not match the expected project")
+            if execution["project_status"] not in {"stopped", "completed"}:
+                raise CleanupRecoveryError("project must be stopped or completed")
+            if execution["status"] not in _TERMINAL or execution["cleanup_confirmed"] != 0:
+                raise CleanupRecoveryError("execution must be terminal, non-uncertain and unconfirmed")
+            if exact_cleanup_attestation(conn, expected_project_id, execution_id):
+                raise CleanupRecoveryError("execution already has a cleanup attestation")
+            if conn.execute(
+                "SELECT 1 FROM executions WHERE project_id = ? AND status IN ('claimed','running') LIMIT 1",
+                (expected_project_id,),
+            ).fetchone():
+                raise CleanupRecoveryError("project has an active execution")
+            scan = observe_local_process_absence(scan_scope)
+            observed_at = utcnow()
+            finished, observed = _parse_utc(execution["finished_at"]), _parse_utc(observed_at)
+            if (not _valid_process_absence_scan(scan) or scan["scope_sha256"] != scan_scope.signature
+                    or scan["uid"] != scan_scope.uid or finished is None or observed is None or finished > observed):
+                raise CleanupRecoveryError("process-absence evidence could not be verified")
+            payload = {
+                "version": 1, "basis": _PROCESS_ABSENCE_BASIS, "execution_id": execution_id,
+                "execution_finished_at": execution["finished_at"], "observed_at": observed_at,
+                "attestation": _PROCESS_ABSENCE_NOTE, "note": note, "scan": scan,
+            }
+            project_event_seq = conn.execute(
+                "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ? RETURNING event_seq",
+                (expected_project_id,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO events "
+                "(project_id,event_seq,type,execution_id,actor_id,created_at,payload_json) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (expected_project_id, project_event_seq, _PROCESS_ABSENCE_EVENT, execution_id, operator_id,
+                 observed_at, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))),
+            )
+            response = {
+                "execution_id": execution_id, "project_id": expected_project_id, "event_seq": project_event_seq,
+                "event_type": _PROCESS_ABSENCE_EVENT, "cleanup_confirmed": False,
+                "cleanup_resolution": "process_absence_attestation",
+            }
+            record_receipt(
+                conn, scope_key=scope, project_id=expected_project_id, actor_id=operator_id,
+                submission_key=idempotency_key, request_hash=request_hash, method="POST", path=path,
+                execution_id=execution_id, status_code=200, response_body=response,
+                response_meta=_process_absence_receipt_meta(scan), created_at=observed_at,
+                json_codec=_ATTESTATION_RECEIPT_CODEC,
+            )
+            return response
+    except CleanupRecoveryError:
+        raise
+    except (IdempotencyConflict, OSError, RuntimeError, ValueError, TypeError) as exc:
+        raise CleanupRecoveryError(str(exc)) from exc
 
 
 def _canonical_uuid(value: object) -> bool:

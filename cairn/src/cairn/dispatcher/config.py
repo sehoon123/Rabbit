@@ -6,6 +6,7 @@ import os
 import re
 from importlib import resources
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import sys
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -19,6 +20,7 @@ CompletedAction = Literal["remove", "stop"]
 WorkerHealthcheckMode = Literal["startup_and_task", "startup_only", "disabled"]
 ExecutionMode = Literal["container", "local"]
 LocalCompletedAction = Literal["keep", "remove"]
+LocalCleanupResolution = Literal["none", "dispatcher_reap"]
 PiExecuteBackend = Literal["cli", "sdk"]
 
 _HOST_OS_NAME = os.name
@@ -190,10 +192,15 @@ class ContainerConfig(BaseModel):
     extra_hosts: dict[str, str] = Field(default_factory=dict)
 
 
+def dispatcher_local_reap_supported() -> bool:
+    return os.name == "posix" and not sys.platform.startswith("linux")
+
+
 class LocalConfig(BaseModel):
     workspace_root: str | None = None
     private_root: str | None = None
     completed_action: LocalCompletedAction = "keep"
+    cleanup_resolution: LocalCleanupResolution = "none"
 
 
 class RuntimeConfig(BaseModel):
@@ -289,6 +296,15 @@ class DispatchConfig(BaseModel):
     local: LocalConfig | None = None
     common_env: dict[str, str] = Field(default_factory=dict)
     workers: list[WorkerConfig]
+
+    @property
+    def dispatcher_local_reap_enabled(self) -> bool:
+        return (
+            self.runtime.execution == "local"
+            and self.local is not None
+            and self.local.cleanup_resolution == "dispatcher_reap"
+            and dispatcher_local_reap_supported()
+        )
 
     @model_validator(mode="before")
     @classmethod

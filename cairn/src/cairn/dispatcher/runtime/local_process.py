@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 
+from cairn.dispatcher.config import dispatcher_local_reap_supported
 from cairn.dispatcher.runtime.process import (
     ProcessPreLaunchError,
     ProcessResult,
@@ -22,7 +23,11 @@ from cairn.dispatcher.runtime.linux_supervisor import (
     LinuxSupervisorHandle,
     LinuxSupervisorStore,
 )
-from cairn.dispatcher.runtime.runtime_terminal import CleanupAttempt, validate_cleanup_attempt_token
+from cairn.dispatcher.runtime.runtime_terminal import (
+    DISPATCHER_LOCAL_REAP_SUPERVISOR,
+    CleanupAttempt,
+    validate_cleanup_attempt_token,
+)
 from cairn.dispatcher.runtime.windows_job import WindowsJob
 
 LOG = logging.getLogger(__name__)
@@ -86,6 +91,7 @@ class LocalProcess:
         linux_supervisor_store: LinuxSupervisorStore | None = None,
         *,
         shutdown_grace_seconds: float | None = None,
+        dispatcher_reap: bool = False,
     ):
         if cleanup_attempt is not None:
             try:
@@ -112,6 +118,10 @@ class LocalProcess:
         self._term_grace = max(1.0, float(term_grace_seconds))
         self._shutdown_grace_seconds = shutdown_grace_seconds
         self._platform_name = selected_platform
+        self._dispatcher_reap = (
+            dispatcher_reap and selected_platform == "posix" and dispatcher_local_reap_supported()
+        )
+        self._dispatcher_reaped_root = False
         self._cleanup_attempt = cleanup_attempt
         self._linux_supervisor_store = linux_supervisor_store
         self._linux_handle: LinuxSupervisorHandle | None = None
@@ -414,7 +424,8 @@ class LocalProcess:
             pipes_drained=pipes_drained,
             processes_remaining=(
                 0
-                if self._group_absent_observed and self._root_ownership != "lost"
+                if self._dispatcher_reaped_root
+                or (self._group_absent_observed and self._root_ownership != "lost")
                 else None
             ),
             cleanup_supervisor_id=(
@@ -422,7 +433,7 @@ class LocalProcess:
                 if self._platform_name == "nt"
                 and self._group_absent_observed
                 and self._root_ownership != "lost"
-                else None
+                else DISPATCHER_LOCAL_REAP_SUPERVISOR if self._dispatcher_reaped_root else None
             ),
         )
 
@@ -529,6 +540,12 @@ class LocalProcess:
         assert self._process is not None
         if self._root_ownership == "lost":
             return True
+        if self._dispatcher_reap:
+            if self._poll_dispatcher_reap():
+                return True
+            self._request_event.wait(timeout)
+            self._request_event.clear()
+            return False
 
         observation = self._observe_root_without_reaping()
         if observation == "exited":
@@ -592,7 +609,26 @@ class LocalProcess:
             self._lose_root_ownership()
         return True
 
+    def _poll_dispatcher_reap(self) -> bool:
+        """Observe the wait status itself; Popen.wait may mask ECHILD as exit 0."""
+        process = self._process
+        assert process is not None
+        if process.returncode is not None or self._root_ownership == "lost":
+            return True
+        try:
+            pid, status = os.waitpid(process.pid, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            self._lose_root_ownership()
+            return True
+        if pid != process.pid:
+            return False
+        process.returncode = os.waitstatus_to_exitcode(status)
+        self._dispatcher_reaped_root = True
+        return True
+
     def _preflight_signal_ownership(self) -> bool:
+        if self._dispatcher_reap:
+            return not self._poll_dispatcher_reap()
         observation = self._observe_root_without_reaping()
         if observation == "running":
             return True

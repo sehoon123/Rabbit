@@ -126,6 +126,7 @@ class LocalBackend:
             linux_supervisor_store=(
                 self._linux_supervisor_store if supervised else None
             ),
+            dispatcher_reap=self._config.cleanup_resolution == "dispatcher_reap",
         )
 
     def write_text_file(self, container_name: str, path: str, content: str) -> None:

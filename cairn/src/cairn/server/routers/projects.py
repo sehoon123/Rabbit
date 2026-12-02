@@ -27,7 +27,7 @@ from cairn.server.commands import (
     receipt_authority_digest,
     record_receipt,
 )
-from cairn.server.cleanup_recovery import exact_cleanup_attestation
+from cairn.server.cleanup_recovery import cleanup_attestation_resolution, exact_cleanup_attestation
 from cairn.server.db import get_conn
 from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
 from cairn.server.execution_traces import (
@@ -979,10 +979,7 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                 blockers.append("uncertain_execution")
             cleanup_resolution = (
                 "trusted_supervisor" if row["cleanup_confirmed"] == 1
-                else "host_reboot_attestation" if exact_cleanup_attestation(
-                    conn, project_id, row["execution_id"],
-                )
-                else "unresolved"
+                else cleanup_attestation_resolution(conn, project_id, row["execution_id"]) or "unresolved"
             )
             if (
                 row["status"] not in {"claimed", "running"}

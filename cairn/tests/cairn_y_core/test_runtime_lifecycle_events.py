@@ -1941,3 +1941,355 @@ def test_already_confirmed_active_cleanup_is_generic_conflict(client: TestClient
     assert response.status_code == 409
     assert response.json() == {"detail": "Runtime lifecycle event conflict"}
     assert _runtime_storage_state(project_id, execution_id) == before
+
+
+def _local_reap_dispatcher(tmp_path, monkeypatch, client, resolution):
+    from types import SimpleNamespace
+
+    from cairn.dispatcher.protocol.client import ApiResult
+
+    config_file = tmp_path / 'dispatch.json'
+    local = {'workspace_root': str(tmp_path / 'workspaces')}
+    if resolution is not None:
+        local['cleanup_resolution'] = resolution
+    config_file.write_text(json.dumps({
+        'server': 'http://testserver',
+        'runtime': {
+            'execution': 'local', 'max_workers': 2, 'max_running_projects': 1,
+            'max_project_workers': 2, 'interval': 1, 'healthcheck_timeout': 1,
+            'worker_healthcheck': 'disabled', 'prompt_group': 'mock',
+        },
+        'tasks': {'decide': {'timeout': 5}, 'execute': {'timeout': 5, 'conclude_timeout': 5}},
+        'workers': [{
+            'name': 'executor', 'type': 'mock', 'task_types': ['decide', 'execute'],
+            'max_running': 1, 'priority': 0,
+        }],
+        'local': local,
+    }))
+    monkeypatch.setenv('CAIRN_RUNTIME_ROOT', str(tmp_path / 'runtime'))
+    loop = DispatcherLoop(config_file)
+
+    def request_json(method, path, *, json=None, headers=None, **_kwargs):
+        response = client.request(method, path, json=json, headers=headers)
+        return ApiResult(response.status_code, response.json(), headers=response.headers)
+
+    session = SimpleNamespace(get=lambda url, **kwargs: client.get(url, params=kwargs.get('params')))
+    monkeypatch.setattr(loop.client, '_request_json', request_json)
+    monkeypatch.setattr(loop.client, '_session', lambda: session)
+    monkeypatch.setattr(loop, 'run_startup_healthchecks', lambda **_kwargs: None)
+    monkeypatch.setattr(loop, '_validate_server_settings', lambda: None)
+    return loop
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='tests the unsupervised macOS local runtime')
+@pytest.mark.parametrize('resolution', [None, 'dispatcher_reap'])
+def test_dispatcher_local_reap_sweep_unblocks_stopped_cli_project(client, tmp_path, monkeypatch, resolution):
+    project_id = _project(client)
+    for index in range(3):
+        step_id = _step(project_id)
+        claim = _claim(client, project_id, step_id, f'cli-claim-{index}')
+        _conclude(client, project_id, step_id, claim, f'cli-conclude-{index}')
+        # Historical CLI terminal events record the task outcome, not an exit code.
+        terminal = client.post(_path(project_id, claim), headers=_identity(claim, f'cli-terminal-{index}'),
+                               json=_terminal(1, payload={'exit_code': None}))
+        assert terminal.status_code == 200, terminal.text
+    stopped = _status(client, project_id, 'stopped', 'stop-local', 0)
+    assert stopped.status_code == 200, stopped.text
+    before = _status(client, project_id, 'active', 'resume-before-sweep', 1)
+    assert before.status_code == 409, before.text
+    assert 'cleanup' in before.text
+
+    _local_reap_dispatcher(tmp_path, monkeypatch, client, resolution).run(once=True)
+
+    after = _status(client, project_id, 'active', 'resume-after-sweep', 1)
+    assert after.status_code == (200 if resolution == 'dispatcher_reap' else 409), after.text
+    with db.get_conn() as conn:
+        cleanup_events = conn.execute(
+            "SELECT payload_json FROM events WHERE project_id=? AND type='cleanup_confirmed'",
+            (project_id,),
+        ).fetchall()
+    assert len(cleanup_events) == (3 if resolution == 'dispatcher_reap' else 0)
+    assert all(json.loads(row[0])['payload']['supervisor_id'] == 'dispatcher-local-reap-v1'
+               for row in cleanup_events)
+
+
+def _approve_local_retry(client, project_id, step_id, claim, key):
+    return client.post(
+        f'/projects/{project_id}/steps/{step_id}/reconcile',
+        headers=_identity(claim, key) | {'X-Rabbit-Expected-Project-Epoch': '1'},
+        json={'disposition': 'retry_safe', 'note': 'Reviewed local execution'},
+    )
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='tests the unsupervised macOS local runtime')
+@pytest.mark.parametrize('action, success_status', [('resume', 200), ('reopen', 200), ('delete', 204), ('retry', 200)])
+@pytest.mark.parametrize('resolution', [None, 'dispatcher_reap'])
+def test_local_process_cleanup_confirmation_unblocks_lifecycle(
+    client, tmp_path, monkeypatch, action, success_status, resolution,
+):
+    from cairn.dispatcher.runtime.fs import local_dispatcher_lock
+    from cairn.dispatcher.runtime.runtime_terminal import TRUSTED_CLEANUP_SUPERVISORS
+    from cairn.dispatcher.tasks.execute import run_execute_task
+
+    loop = _local_reap_dispatcher(tmp_path, monkeypatch, client, resolution)
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, 'forward-claim')
+    project = loop.client.get_project(project_id)
+    step = next(step for step in project.steps if step.id == step_id)
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    root = f'/projects/{project_id}'
+    cancellation = TaskCancellation()
+    communicate = LocalProcess.communicate
+
+    def stop_after_reap(process, timeout):
+        result = communicate(process, timeout)
+        assert result.reaped
+        if action in {'reopen', 'delete'}:
+            terminal = client.post(f'{root}/complete', json={
+                'from': ['origin'], 'description': 'done', 'worker': 'operator',
+            })
+            cancellation.cancel('project_completed')
+        else:
+            terminal = client.put(
+                f'{root}/status',
+                headers={'Idempotency-Key': 'forward-stop', 'X-Rabbit-Expected-Project-Epoch': '0'},
+                json={'status': 'stopped'} | (
+                    {'interruption_policy': 'operator_retry_on_resume'} if action == 'resume' else {}
+                ),
+            )
+            cancellation.cancel('project_stopped')
+        assert terminal.status_code == 200, terminal.text
+        return result
+
+    monkeypatch.setattr(LocalProcess, 'communicate', stop_after_reap)
+    try:
+        with local_dispatcher_lock(loop._local_runtime_root):
+            outcome = run_execute_task(
+                loop.config, loop.client, loop.container_manager, project, 'facts: []', step,
+                loop.config.workers[0], identity, 'forward-release', 'forward-commit', cancellation,
+                recovery_store=loop.step_recovery,
+            )
+        assert outcome == 'cancelled'
+        with db.get_conn() as conn:
+            events = conn.execute(
+                "SELECT type,payload_json FROM events WHERE execution_id=? "
+                "AND type IN ('runtime_terminal','cleanup_confirmed') ORDER BY event_seq",
+                (identity.execution_id,),
+            ).fetchall()
+        gate_on = resolution == 'dispatcher_reap'
+        assert [row['type'] for row in events] == (
+            ['runtime_terminal', 'cleanup_confirmed'] if gate_on else ['runtime_terminal']
+        )
+        if gate_on:
+            assert json.loads(events[1]['payload_json']) == {'runtime_seq': 2, 'payload': {
+                'supervisor_id': 'dispatcher-local-reap-v1', 'processes_remaining': 0,
+                'reaped': True, 'pipes_drained': True,
+                'note': TRUSTED_CLEANUP_SUPERVISORS['dispatcher-local-reap-v1'],
+            }}
+        else:
+            assert json.loads(events[0]['payload_json']) == {'runtime_seq': 1, 'payload': {
+                'outcome': 'cancelled', 'exit_code': None, 'reason':
+                'project_completed' if action in {'reopen', 'delete'} else 'project_stopped',
+            }}
+        if action == 'resume':
+            response = _status(client, project_id, 'active', 'forward-resume', 1)
+        elif action == 'reopen':
+            response = client.post(f'{root}/reopen', json={'description': 'more', 'creator': 'operator'})
+        elif action == 'delete':
+            response = client.delete(root)
+        else:
+            response = _approve_local_retry(client, project_id, step_id, claim, 'forward-approve')
+        assert response.status_code == (success_status if gate_on else 409), response.text
+    finally:
+        loop.close()
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='tests the unsupervised macOS local runtime')
+def test_dispatcher_local_reap_does_not_infer_exit_from_echild(tmp_path):
+    process = LocalProcess([sys.executable, '-c', 'pass'], str(tmp_path), {}, dispatcher_reap=True)
+    process.start()
+    # A different waiter took the wait status. In particular Popen.wait() can
+    # mask this as a return code of zero; it must not authorize cleanup.
+    os.waitpid(process._process.pid, 0)
+    result = process.communicate(5)
+    assert result.reaped is False
+    assert result.cleanup_supervisor_id is None
+    assert result.processes_remaining is None
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='tests the unsupervised macOS local runtime')
+@pytest.mark.parametrize('evidence, expected', [
+    ('sdk_exit', 1), ('sdk_finish_only', 0), ('journal_reap', 1),
+    ('journal_observed_only', 0), ('missing', 0), ('null_exit', 0), ('succeeded_decide', 1),
+])
+def test_dispatcher_local_reap_sweep_requires_durable_exit_evidence(
+    client, tmp_path, monkeypatch, evidence, expected,
+):
+    from cairn.dispatcher.runtime.runtime_terminal import (
+        begin_cleanup_observation, cleanup_owner_digest, record_cleanup_observation,
+    )
+
+    project_id = _project(client)
+    loop = _local_reap_dispatcher(tmp_path, monkeypatch, client, 'dispatcher_reap')
+    if evidence == 'succeeded_decide':
+        from uuid import uuid4
+
+        execution_id = str(uuid4())
+        with db.get_conn() as conn:
+            conn.execute(
+                "INSERT INTO executions(execution_id,project_id,kind,worker,owner_actor,project_epoch,"
+                "generation,status,finished_at) VALUES (?,?,'decide','planner','service:dispatcher',0,1,"
+                "'succeeded',?)",
+                (execution_id, project_id, utcnow()),
+            )
+    else:
+        step_id = _step(project_id)
+        claim = _claim(client, project_id, step_id, 'evidence-claim')
+        identity = ExecuteIdentity.from_headers(claim.headers)
+        execution_id = identity.execution_id
+        if evidence.startswith('sdk_'):
+            path = f'/projects/{project_id}/steps/{step_id}'
+            published = client.post(
+                f'{path}/facts', headers=_identity(claim, 'evidence-publish'),
+                json={'description': 'SDK result', 'kind': 'inference',
+                      'source_fact_ids': ['origin'], 'artifact_ids': []},
+            )
+            assert published.status_code == 200, published.text
+            finished = client.post(
+                f'{path}/finish', headers=_identity(claim, 'evidence-finish'),
+                json={'outcome_fact_id': published.json()['id']},
+            )
+            assert finished.status_code == 200, finished.text
+            terminal = client.post(
+                _path(project_id, claim), headers=_identity(claim, 'evidence-terminal'),
+                json=_terminal(1, payload={'exit_code': 0 if evidence == 'sdk_exit' else None}),
+            )
+            assert terminal.status_code == 200, terminal.text
+        else:
+            _release(client, project_id, step_id, claim, 'evidence-release')
+        if evidence == 'null_exit':
+            terminal = client.post(
+                _path(project_id, claim), headers=_identity(claim, 'evidence-terminal'),
+                json=_terminal(1, payload={'outcome': 'failed', 'exit_code': None, 'reason': 'unhealthy'}),
+            )
+            assert terminal.status_code == 200, terminal.text
+        if evidence.startswith('journal_'):
+            project = loop.client.get_project(project_id)
+            step = next(step for step in project.steps if step.id == step_id)
+            cwd = loop.container_manager.ensure_running(project_id)
+            process = LocalProcess([sys.executable, '-c', 'pass'], cwd, {},
+                                   dispatcher_reap=evidence == 'journal_reap')
+            process.start()
+            observation = {}
+            attempt = begin_cleanup_observation(observation, owner_digest=cleanup_owner_digest(
+                'execute', project_id, project.project.created_at, step_id, step.created_at,
+                execution_id, identity.project_epoch, identity.generation, 'execute',
+            ))
+            record_cleanup_observation(observation, process.communicate(5), attempt=attempt)
+            loop.step_recovery.save({
+                **observation, 'project_id': project_id, 'step_id': step_id,
+                'instance': [project.project.created_at, step.created_at], 'status': 'needs_attention',
+                'execution_id': execution_id, 'project_epoch': identity.project_epoch,
+                'generation': identity.generation, 'lease_expires_at': identity.lease_expires_at,
+                'commit_key': 'archived-commit', 'runtime_seq': 0, 'runtime_terminal_recorded': False,
+                'runtime_terminal_key': 'archived-terminal', 'cleanup_event_key': 'archived-cleanup',
+            })
+            assert loop.step_recovery.archive(project_id, step_id)
+    stopped = _status(client, project_id, 'stopped', 'evidence-stop', 0)
+    assert stopped.status_code == 200, stopped.text
+    before = _runtime_storage_state(project_id, execution_id)
+    loop.run(once=True)
+    after = _runtime_storage_state(project_id, execution_id)
+    assert after[1][1] == expected
+    if expected:
+        assert len(after[2]) == len(before[2]) + 1
+        assert after[2][-1][2] == 'cleanup_confirmed'
+        assert json.loads(after[2][-1][4])['payload']['supervisor_id'] == 'dispatcher-local-reap-v1'
+    else:
+        assert after == before
+
+
+def test_dispatcher_local_reap_transport_does_not_send_with_default_gate(monkeypatch):
+    client = CairnClient('http://testserver')
+    monkeypatch.setattr(client, '_request_json', lambda *_a, **_kw: pytest.fail('unexpected POST'))
+    result = client.record_runtime_event(
+        'p1', ExecuteIdentity('00000000-0000-4000-8000-000000000001', 0, 1, ''),
+        1, 'cleanup_confirmed', _cleanup(1, payload={
+            'supervisor_id': ' dispatcher-local-reap-v1 ',
+        })['payload'],
+        'gate-disabled',
+    )
+    assert not result.ok and result.uncertain
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='uses the actual macOS process table')
+def test_process_absence_attest_cli_refuses_live_worker_and_unblocks_stopped_project(
+    client, tmp_path, monkeypatch,
+):
+    import subprocess
+
+    from click.testing import CliRunner
+
+    from cairn.cli import main
+    from cairn.dispatcher.runtime.fs import local_dispatcher_lock
+
+    loop = _local_reap_dispatcher(tmp_path, monkeypatch, client, 'dispatcher_reap')
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, 'attest-claim')
+    execution_id = claim.headers['X-Rabbit-Execution-Id']
+    assert _status(client, project_id, 'stopped', 'attest-stop', 0).status_code == 200
+    assert _status(client, project_id, 'active', 'attest-resume-before', 1).status_code == 409
+    cwd = loop.container_manager.ensure_running(project_id)
+    with local_dispatcher_lock(loop._local_runtime_root):
+        pass
+    # Use a distinctive configured command; the live process should also block
+    # on its workspace even if its command line cannot identify it as a worker.
+    config = json.loads(loop.config_path.read_text())
+    config['runtime']['prompt_group'] = 'default'
+    config['workers'][0].update(type='pi', env={'PI_CLI': 'rabbit-unmistakable-fixture-command'})
+    loop.config_path.write_text(json.dumps(config))
+    argv = [
+        'recover-local-cleanup', 'attest', '--config', str(loop.config_path),
+        '--db-path', str(tmp_path / 'cairn.db'), '--execution-id', execution_id,
+        '--expected-project-id', project_id, '--operator-id', 'operator:test',
+        '--idempotency-key', 'attest-absence', '--note', 'Legacy cancelled execution',
+        '--confirm-process-absence',
+    ]
+    before = _runtime_storage_state(project_id, execution_id)
+    try:
+        with local_dispatcher_lock(loop._local_runtime_root):
+            locked = CliRunner().invoke(main, argv)
+            assert locked.exit_code == 1 and 'already owns runtime root' in locked.output
+        for directory, args in ((cwd, []), ('/', ['rabbit-unmistakable-fixture-command'])):
+            process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', *args], cwd=directory)
+            try:
+                refused = CliRunner().invoke(main, argv)
+                assert refused.exit_code == 1, refused.output
+                assert f'PIDs {process.pid}' in refused.output
+                assert _runtime_storage_state(project_id, execution_id) == before
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
+        result = CliRunner().invoke(main, argv)
+        assert result.exit_code == 0, result.output
+        body = json.loads(result.output)
+        assert body['cleanup_resolution'] == 'process_absence_attestation'
+        assert body['cleanup_confirmed'] is False
+        replayed = CliRunner().invoke(main, argv)
+        assert replayed.exit_code == 0 and json.loads(replayed.output) == body
+        after = _runtime_storage_state(project_id, execution_id)
+        assert len(after[2]) == len(before[2]) + 1 and len(after[3]) == len(before[3]) + 1
+        event = json.loads(after[2][-1][4])
+        assert event['scan']['method'] == 'darwin-ps-lsof-v1'
+        assert event['scan']['matching_pids'] == [] and event['scan']['inspected_count'] > 0
+        assert len(event['scan']['scope_sha256']) == len(event['scan']['process_table_sha256']) == 64
+        lifecycle = client.get(f'/projects/{project_id}/lifecycle').json()
+        execution = next(item for item in lifecycle['executions'] if item['execution_id'] == execution_id)
+        assert execution['cleanup_resolution'] == 'process_absence_attestation'
+        assert _approve_local_retry(client, project_id, step_id, claim, 'attest-approve').status_code == 200
+        resumed = _status(client, project_id, 'active', 'attest-resume-after', 1)
+        assert resumed.status_code == 200, resumed.text
+    finally:
+        loop.close()

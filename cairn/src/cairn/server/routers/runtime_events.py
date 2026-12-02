@@ -21,7 +21,9 @@ from cairn.server.commands import (
 from cairn.server.db import get_conn
 from cairn.server.models import (
     CleanupConfirmedEvent,
+    DispatcherLocalReapCandidate,
     RuntimeLifecycleEventRequest,
+    RuntimeTerminalEvent,
     RuntimeLifecycleEventResponse,
 )
 from cairn.server.services import utcnow
@@ -214,6 +216,62 @@ def _set_response_headers(
     response.headers["X-Rabbit-Planning-Revision"] = str(metadata["planning_revision"])
     response.headers["X-Rabbit-Event-Seq"] = str(metadata["event_seq"])
     response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
+
+
+def _has_legacy_conclude(conn: sqlite3.Connection, execution: sqlite3.Row) -> bool:
+    # Both success paths emit step.finished. Only the CLI /conclude receipt
+    # distinguishes it from SDK /finish, which can succeed before the sidecar exits.
+    project_id, step_id = execution["project_id"], execution["step_id"]
+    return conn.execute(
+        "SELECT 1 FROM receipts WHERE scope_key = ? AND project_id = ? AND execution_id = ? "
+        "AND actor_id = ? AND method = 'POST' AND path = ? AND status_code = 200 "
+        "AND created_at = ? LIMIT 1",
+        (f"project:{project_id}", project_id, execution["execution_id"], execution["owner_actor"],
+         f"/projects/{project_id}/steps/{step_id}/conclude", execution["finished_at"]),
+    ).fetchone() is not None
+
+
+@router.get("/dispatcher/local-reap-candidates")
+def list_dispatcher_local_reap_candidates(request: Request) -> list[DispatcherLocalReapCandidate]:
+    """Provide server evidence to the opt-in local owner; never change cleanup state here."""
+    actor_id = getattr(request.state, "actor_id", None)
+    if getattr(request.state, "auth_kind", None) != "internal" or not actor_id:
+        raise HTTPException(403, "Local cleanup candidates require authenticated host authority")
+    result = []
+    with get_conn() as conn:
+        conn.execute("BEGIN")
+        executions = conn.execute(
+            "SELECT * FROM executions WHERE owner_actor = ? AND cleanup_confirmed = 0 "
+            "AND status IN ('succeeded', 'failed', 'rejected', 'cancelled', 'expired', 'uncertain') "
+            "ORDER BY project_id, finished_at, execution_id",
+            (actor_id,),
+        )
+        for execution in executions:
+            execution_id, project_id = execution["execution_id"], execution["project_id"]
+            try:
+                _require_canonical_uuid(execution_id)
+                history = _runtime_history(conn, execution_id, project_id, actor_id)
+                if len(history) > 1 or (history and not isinstance(history[0].event, RuntimeTerminalEvent)):
+                    continue
+                terminal = history[0].event if history else None
+                exit_observed = bool(
+                    isinstance(terminal, RuntimeTerminalEvent)
+                    and terminal.payload.outcome != "lost" and terminal.payload.exit_code is not None
+                )
+                if not exit_observed and execution["status"] == "succeeded":
+                    # The local CLI /conclude consumes the exited worker's output;
+                    # a successful Decision likewise applies a plan parsed from that output.
+                    exit_observed = execution["kind"] == "decide" or _has_legacy_conclude(conn, execution)
+                result.append(DispatcherLocalReapCandidate(
+                    project_id=project_id, execution_id=execution_id, kind=execution["kind"],
+                    project_epoch=execution["project_epoch"], generation=execution["generation"],
+                    lease_expires_at=execution["lease_expires_at"], runtime_seq=len(history) + 1,
+                    exit_observed=exit_observed,
+                ))
+            except (HTTPException, TypeError, ValueError):
+                # A damaged identity or conflicting lifecycle history isn't proof.
+                continue
+    return result
 
 
 @router.get("/projects/{project_id}/executions/{execution_id}/state")

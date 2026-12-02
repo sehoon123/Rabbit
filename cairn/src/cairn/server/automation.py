@@ -15,7 +15,7 @@ import rfc8785
 if TYPE_CHECKING:
     from cairn.server.evidence import _EvidenceCommitmentPrefix
 
-from cairn.server.cleanup_recovery import exact_cleanup_attestation
+from cairn.server.cleanup_recovery import cleanup_attestation_resolution
 from cairn.server.commands import (
     APPLY_RECEIPT_JSON_CODEC,
     AUTHORITY_RECEIPT_JSON_CODEC,
@@ -406,8 +406,7 @@ def get_decision_state(
         )
         cleanup_resolution = (
             "trusted_supervisor" if row["cleanup_confirmed"] == 1
-            else "host_reboot_attestation" if exact_cleanup_attestation(conn, project_id, execution_id)
-            else "unresolved"
+            else cleanup_attestation_resolution(conn, project_id, execution_id) or "unresolved"
         )
         return DecisionState(
             project_id=project_id,

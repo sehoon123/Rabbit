@@ -242,7 +242,9 @@ LifecycleBlocker = Literal[
 
 InterruptionPolicy = Literal["operator_retry_on_resume"]
 LifecycleInterruptionPolicy = Literal["manual", "operator_retry_on_resume"]
-CleanupResolution = Literal["trusted_supervisor", "host_reboot_attestation", "unresolved"]
+CleanupResolution = Literal[
+    "trusted_supervisor", "host_reboot_attestation", "process_absence_attestation", "unresolved",
+]
 
 
 class ProjectLifecycleExecution(BaseModel):
@@ -2750,6 +2752,20 @@ class RuntimeTerminalPayload(RuntimeLifecyclePayload):
         if not value:
             raise ValueError("must not be empty")
         return value
+
+
+DISPATCHER_LOCAL_REAP_SUPERVISOR = "dispatcher-local-reap-v1"
+
+
+class DispatcherLocalReapCandidate(RuntimeLifecyclePayload):
+    project_id: str = Field(min_length=1)
+    execution_id: str = Field(min_length=36, max_length=36)
+    kind: Literal["decide", "execute"]
+    project_epoch: int = Field(ge=0, le=2**53 - 1)
+    generation: int = Field(ge=1, le=2**53 - 1)
+    lease_expires_at: str | None
+    runtime_seq: Literal[1, 2]
+    exit_observed: bool
 
 
 class CleanupConfirmedPayload(RuntimeLifecyclePayload):
