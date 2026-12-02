@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import logging
 import threading
 
 from cairn.dispatcher.runtime.process import ExecProcess
+
+
+LOG = logging.getLogger(__name__)
 
 
 class TaskCancellation:
@@ -26,10 +30,18 @@ class TaskCancellation:
             # process.cancel() then race on the process lock with no state where
             # cancellation is published but the launch veto is not latched.
             if process is not None:
-                process.cancel(self._reason or reason)
+                try:
+                    process.cancel(self._reason or reason)
+                except Exception:
+                    LOG.exception("Failed to forward task cancellation to process")
             if not already_cancelled:
                 self._reason = reason
             return not already_cancelled
+
+    def force_stop(self) -> None:
+        with self._lock:
+            if self._process is not None:
+                self._process.kill()
 
     @property
     def is_cancelled(self) -> bool:

@@ -46,6 +46,7 @@ from cairn.server.models import (
 from cairn.server.routers import automation as automation_router
 from cairn.server.services import record_planning_change, utcnow
 from conftest import (
+    confirm_test_execution_cleanup,
     TEST_INTERNAL_TOKEN,
     configure_authenticated_test_client,
     make_config,
@@ -224,12 +225,16 @@ class _SchedulerHttpClient:
         return response.text
 
     def claim_step(
-        self, project_id: str, step_id: str, worker: str, idempotency_key: str,
+        self, project_id: str, step_id: str, worker: str, idempotency_key: str, *,
+        expected_project_epoch: int,
     ) -> ApiResult:
         self.claimed_step_ids.append(step_id)
         response = self.http.post(
             f"/projects/{project_id}/steps/{step_id}/claim",
-            headers={"Idempotency-Key": idempotency_key},
+            headers={
+                "Idempotency-Key": idempotency_key,
+                "X-Rabbit-Expected-Project-Epoch": str(expected_project_epoch),
+            },
             json={"worker": worker},
         )
         return ApiResult(
@@ -299,6 +304,7 @@ def test_exact_decision_state_reports_current_then_terminal_without_owning_state
         "lease_expires_at": claim.headers["X-Rabbit-Lease-Expires-At"],
         "current": True,
         "project_status": "active",
+        "cleanup_resolution": "unresolved",
     }
 
     released = client.post(
@@ -311,6 +317,7 @@ def test_exact_decision_state_reports_current_then_terminal_without_owning_state
     assert terminal.status_code == 200
     assert terminal.json()["status"] == "cancelled"
     assert terminal.json()["current"] is False
+    assert terminal.json()["cleanup_resolution"] == "unresolved"
 
 
 def test_terminal_decision_accepts_cleanup_confirmation(client) -> None:
@@ -342,6 +349,11 @@ def test_terminal_decision_accepts_cleanup_confirmation(client) -> None:
 
     assert cleanup.status_code == 200, cleanup.text
     assert cleanup.json()["cleanup_confirmed"] is True
+    state = client.get(
+        f"/projects/{project_id}/decisions/{execution_id}/state", headers=_identity_headers(claim),
+    )
+    assert state.status_code == 200, state.text
+    assert state.json()["cleanup_resolution"] == "trusted_supervisor"
     with db.get_conn() as conn:
         assert conn.execute(
             "SELECT cleanup_confirmed FROM executions WHERE execution_id = ?",
@@ -1666,7 +1678,7 @@ def test_release_replay_rejects_different_cancel_reason(client) -> None:
 
 
 @pytest.mark.parametrize("completion_route", ["goal", "compatibility"])
-def test_completion_terminalizes_decision_and_allows_immediate_reclaim_after_reopen(
+def test_completion_terminalizes_decision_and_blocks_reopen_until_cleanup(
     client, completion_route
 ) -> None:
     project_id = _create_project(client, title=f"complete-{completion_route}")
@@ -1685,10 +1697,11 @@ def test_completion_terminalizes_decision_and_allows_immediate_reclaim_after_reo
             json={"from": ["origin"], "description": "done", "worker": "planner"},
         )
     assert completed.status_code == 200, completed.text
-    reopened = client.post(
-        f"/projects/{project_id}/reopen",
-        json={"description": "more", "creator": "operator"},
-    )
+    reopen_path = f"/projects/{project_id}/reopen"
+    reopen_body = {"description": "more", "creator": "operator"}
+    assert client.post(reopen_path, json=reopen_body).status_code == 409
+    confirm_test_execution_cleanup(client, project_id, old_claim)
+    reopened = client.post(reopen_path, json=reopen_body)
     assert reopened.status_code == 200, reopened.text
     successor = _claim(client, project_id, "successor-claim")
     assert successor.status_code == 200, successor.text
@@ -2792,6 +2805,7 @@ def test_apply_historical_completion_replay_survives_reopen(client) -> None:
     }
     first = _apply(client, project_id, claim, body, "historical-completion")
     assert first.status_code == 200, first.text
+    confirm_test_execution_cleanup(client, project_id, claim)
     assert client.post(
         f"/projects/{project_id}/reopen",
         json={"description": "new live work", "creator": "operator"},
@@ -3057,6 +3071,7 @@ def test_reopened_historical_quarantine_does_not_block_fresh_decision(client) ->
     assert _release_execute(
         client, project_id, step["id"], execute, "reopen-history-release"
     ).status_code == 200
+    confirm_test_execution_cleanup(client, project_id, execute)
     goal_id = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
     completed = client.post(
         f"/projects/{project_id}/goals/{goal_id}/complete",
@@ -3087,6 +3102,208 @@ def test_reopened_historical_quarantine_does_not_block_fresh_decision(client) ->
 
 
 @pytest.mark.parametrize(
+    ("later_completion", "cancel_decision", "tamper"),
+    [
+        pytest.param(False, False, None, id="earlier-only"),
+        pytest.param(True, False, None, id="earlier-and-later"),
+        pytest.param(True, False, "completion-actor", id="changed-bound-completion-actor"),
+        pytest.param(True, False, "delete-completion", id="deleted-bound-completion"),
+        pytest.param(True, True, None, id="same-batch-decision-cancellation"),
+        pytest.param(True, True, "batch-actor", id="changed-batch-actor"),
+        pytest.param(True, True, "batch-timestamp", id="changed-batch-timestamp"),
+        pytest.param(True, True, "batch-type", id="intervening-unrelated-event"),
+    ],
+)
+def test_reopened_execute_cancellation_binds_final_goal_completed_in_same_second(
+    client, monkeypatch, later_completion, cancel_decision, tamper,
+) -> None:
+    from cairn.server.routers import goals as goals_router
+
+    project_id = _create_project(client, title="same-second Goal completions")
+    root = f"/projects/{project_id}"
+    goal_id = client.get(root).json()["goals"][0]["id"]
+    child = client.post(
+        f"{root}/goals",
+        json={"description": "sub-goal", "parent_goal_id": goal_id, "creator": "operator"},
+    )
+    assert child.status_code == 201, child.text
+    step = client.post(
+        f"{root}/steps",
+        json={"from": ["origin"], "description": "old work", "priority": 0, "creator": "operator"},
+    )
+    assert step.status_code == 201, step.text
+    execute = _claim_execute(client, project_id, step.json()["id"], "same-second-execute")
+    prior_decision = _claim(client, project_id, "same-batch-decision") if cancel_decision else None
+    if prior_decision is not None:
+        assert prior_decision.status_code == 200, prior_decision.text
+    completion_second = utcnow()
+    monkeypatch.setattr(goals_router, "utcnow", lambda: completion_second)
+    completed_goal_ids = [child.json()["id"], goal_id]
+    with _operator_client() as operator:
+        for completed_goal_id in completed_goal_ids:
+            completed = operator.post(
+                f"{root}/goals/{completed_goal_id}/complete",
+                json={"from": ["origin"], "description": "done", "worker": "operator"},
+            )
+            assert completed.status_code == 200, completed.text
+        confirm_test_execution_cleanup(client, project_id, execute)
+        if prior_decision is not None:
+            confirm_test_execution_cleanup(client, project_id, prior_decision)
+        reopened = client.post(f"{root}/reopen", json={"description": "new review", "creator": "operator"})
+        assert reopened.status_code == 200, reopened.text
+        if later_completion:
+            fresh_root = next(goal for goal in client.get(root).json()["goals"] if goal["status"] == "active")
+            later = client.post(f"{root}/goals", json={
+                "description": "new sub-goal", "parent_goal_id": fresh_root["id"], "creator": "operator",
+            })
+            assert later.status_code == 201, later.text
+            later_id = later.json()["id"]
+            completed = operator.post(f"{root}/goals/{later_id}/complete", json={
+                "from": ["origin"], "description": "also done", "worker": "operator",
+            })
+            assert completed.status_code == 200, completed.text
+            completed_goal_ids.append(later_id)
+
+    with db.get_conn() as conn:
+        completions = conn.execute(
+            "SELECT event_seq, created_at, actor_id, payload_json FROM events WHERE project_id = ? "
+            "AND type = 'goal.completed' ORDER BY event_seq",
+            (project_id,),
+        ).fetchall()
+        batch = conn.execute(
+            "SELECT event_seq, type FROM events WHERE project_id = ? "
+            "AND type IN ('execution.cancelled', 'decision.cancelled') ORDER BY event_seq",
+            (project_id,),
+        ).fetchall()
+    assert [event["type"] for event in batch] == (
+        ["execution.cancelled", "decision.cancelled"] if cancel_decision else ["execution.cancelled"]
+    )
+    assert completions[1]["event_seq"] == batch[-1]["event_seq"] + 1
+    assert [event["created_at"] for event in completions] == [completion_second] * len(completed_goal_ids)
+    assert len({event["actor_id"] for event in completions}) == 1
+    assert [json.loads(event["payload_json"])["goal_id"] for event in completions] == completed_goal_ids
+    decision = _claim(client, project_id, "same-second-decision")
+    assert decision.status_code == 200, decision.text
+
+    if tamper is not None:
+        with db.get_conn() as conn:
+            if tamper == "delete-completion":
+                updated = conn.execute(
+                    "DELETE FROM events WHERE project_id = ? AND event_seq = ?",
+                    (project_id, completions[1]["event_seq"]),
+                )
+            else:
+                column, value, event_seq = {
+                    "completion-actor": ("actor_id", "user:mismatched", completions[1]["event_seq"]),
+                    "batch-actor": ("actor_id", "user:mismatched", batch[-1]["event_seq"]),
+                    "batch-timestamp": ("created_at", "2000-01-01T00:00:00Z", batch[-1]["event_seq"]),
+                    "batch-type": ("type", "goal.updated", batch[-1]["event_seq"]),
+                }[tamper]
+                updated = conn.execute(
+                    f"UPDATE events SET {column} = ? WHERE project_id = ? AND event_seq = ?",
+                    (value, project_id, event_seq),
+                )
+            assert updated.rowcount == 1
+
+    applied = _apply(client, project_id, decision, {"steps": [{
+        "client_key": "replacement",
+        "from": ["origin"],
+        "description": "replacement after Reopen",
+        "priority": 0,
+    }]}, "same-second-apply")
+
+    if tamper is not None:
+        assert applied.status_code == 409, applied.text
+        assert applied.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    else:
+        assert applied.status_code == 200, applied.text
+        assert set(applied.json()["created_steps"]) == {"replacement"}
+
+
+@pytest.mark.parametrize(
+    ("completion_route", "tamper_completion"),
+    [
+        pytest.param("project", None, id="project-complete"),
+        pytest.param("goal", None, id="goal-complete"),
+        pytest.param("goal", ("actor_id", "user:mismatched"), id="mismatched-completion-actor"),
+        pytest.param("goal", ("payload_json", "{}"), id="empty-completion-payload"),
+        pytest.param(
+            "goal", ("payload_json", '{"action":"complete","goal_id":"g001","goal_id":"g001"}'),
+            id="duplicate-completion-payload-member",
+        ),
+        *[
+            pytest.param(
+                "goal", ("payload_json", '{"action":"complete","goal_id":"g001","source_facts":' + constant + '}'),
+                id=f"non-json-completion-constant-{constant}",
+            )
+            for constant in ("NaN", "Infinity", "-Infinity")
+        ],
+    ],
+)
+def test_reopened_execute_cancellation_requires_matching_goal_completion(
+    client, completion_route, tamper_completion,
+) -> None:
+    project_id = _create_project(client, title="reopened after cancelling Execute")
+    project_path = f"/projects/{project_id}"
+    added_step = client.post(
+        f"{project_path}/steps",
+        json={"from": ["origin"], "description": "old work", "priority": 0, "creator": "operator"},
+    )
+    assert added_step.status_code == 201, added_step.text
+    step_id = added_step.json()["id"]
+    execute = _claim_execute(client, project_id, step_id, "complete-claimed-execute")
+    completion_path = f"{project_path}/complete"
+    if completion_route == "goal":
+        goal_id = client.get(project_path).json()["goals"][0]["id"]
+        completion_path = f"{project_path}/goals/{goal_id}/complete"
+
+    # Complete as the operator, not the dispatcher that owns the Execute claim.
+    with _operator_client() as operator:
+        completed = operator.post(
+            completion_path,
+            json={"from": ["origin"], "description": "done", "worker": "operator"},
+        )
+    assert completed.status_code == 200, completed.text
+    confirm_test_execution_cleanup(client, project_id, execute)
+    reopened = client.post(
+        f"{project_path}/reopen",
+        json={"description": "new review", "creator": "operator"},
+    )
+    assert reopened.status_code == 200, reopened.text
+    decision = _claim(client, project_id, "decision-after-completion-cancellation")
+    assert decision.status_code == 200, decision.text
+    assert _snapshot(client, project_id, decision).json()["reconciliation_required_step_ids"] == [step_id]
+
+    if tamper_completion is not None:
+        column, value = tamper_completion
+        with db.get_conn() as conn:
+            updated = conn.execute(
+                f"UPDATE events SET {column} = ? WHERE project_id = ? "
+                "AND execution_id IS NULL AND type = 'goal.completed'",
+                (value, project_id),
+            )
+            assert updated.rowcount == 1
+
+    applied = _apply(
+        client, project_id, decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement after Reopen",
+            "priority": 0,
+        }]},
+        "apply-after-completion-cancellation",
+    )
+
+    if tamper_completion is not None:
+        assert applied.status_code == 409, applied.text
+        assert applied.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+    else:
+        assert applied.status_code == 200, applied.text
+        assert set(applied.json()["created_steps"]) == {"replacement"}
+
+
+@pytest.mark.parametrize(
     ("field", "value"),
     [
         ("method", "GET"),
@@ -3109,6 +3326,7 @@ def test_reopened_historical_quarantine_rejects_damaged_release_envelope(
     assert _release_execute(
         client, project_id, step["id"], execute, "damaged-reopen-release"
     ).status_code == 200
+    confirm_test_execution_cleanup(client, project_id, execute)
     goal_id = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
     assert client.post(
         f"/projects/{project_id}/goals/{goal_id}/complete",

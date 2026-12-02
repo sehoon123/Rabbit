@@ -33,7 +33,7 @@ RELEVANT_DECISION_EVENT_TYPES = (
     "decision.expired",
     "decision.continue_required",
 )
-_MAX_PLANNING_EVENT_PAYLOAD_BYTES = 16 * 1024
+MAX_PLANNING_EVENT_PAYLOAD_BYTES = 16 * 1024
 _PLANNING_EVENT_ID_SAMPLE_LIMIT = 32
 
 
@@ -65,12 +65,13 @@ def record_planning_change(
     payload: dict[str, Any],
     *,
     increment_knowledge: bool = False,
+    created_at: str | None = None,
 ) -> dict[str, int]:
     """Advance one accepted planning command and record its bounded authority event."""
     payload_json = json.dumps(
         payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
-    if len(payload_json.encode("utf-8")) > _MAX_PLANNING_EVENT_PAYLOAD_BYTES:
+    if len(payload_json.encode("utf-8")) > MAX_PLANNING_EVENT_PAYLOAD_BYTES:
         raise HTTPException(413, "Planning event payload exceeds 16 KiB")
     knowledge_update = "knowledge_revision = knowledge_revision + 1, " if increment_knowledge else ""
     updated = conn.execute(
@@ -111,10 +112,16 @@ def record_planning_change(
             revisions["event_seq"],
             event_type,
             actor_id,
-            utcnow(),
+            created_at if created_at is not None else utcnow(),
             payload_json,
         ),
     )
+    inserted = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE project_id = ? AND event_seq = ? AND type = ?",
+        (project_id, revisions["event_seq"], event_type),
+    ).fetchone()
+    if inserted is None or inserted[0] != 1:
+        raise RuntimeError("Planning event insert was not uniquely persisted")
     return revisions
 
 

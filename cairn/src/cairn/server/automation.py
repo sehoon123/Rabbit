@@ -15,6 +15,7 @@ import rfc8785
 if TYPE_CHECKING:
     from cairn.server.evidence import _EvidenceCommitmentPrefix
 
+from cairn.server.cleanup_recovery import exact_cleanup_attestation
 from cairn.server.commands import (
     APPLY_RECEIPT_JSON_CODEC,
     AUTHORITY_RECEIPT_JSON_CODEC,
@@ -24,6 +25,7 @@ from cairn.server.commands import (
     StoredReceipt,
     canonical_json_bytes,
     canonical_request_hash,
+    execute_claim_request_hash_matches,
     load_receipt,
     record_receipt,
     receipt_authority_digest,
@@ -66,8 +68,10 @@ from cairn.server.models import (
     _reduce_evidence_relation_sequence,
 )
 from cairn.server.services import (
+    MAX_PLANNING_EVENT_PAYLOAD_BYTES,
     build_project_detail,
     check_project_active,
+    clear_project_decide,
     expire_decide_leases,
     get_decide_timeout,
     next_goal_id,
@@ -399,6 +403,11 @@ def get_decision_state(
             and row["lease_expires_at"] is not None
             and row["lease_expires_at"] > now
         )
+        cleanup_resolution = (
+            "trusted_supervisor" if row["cleanup_confirmed"] == 1
+            else "host_reboot_attestation" if exact_cleanup_attestation(conn, project_id, execution_id)
+            else "unresolved"
+        )
         return DecisionState(
             project_id=project_id,
             execution_id=execution_id,
@@ -410,6 +419,7 @@ def get_decision_state(
             lease_expires_at=row["lease_expires_at"],
             current=current,
             project_status=row["project_status"],
+            cleanup_resolution=cleanup_resolution,
         )
 
 
@@ -489,6 +499,13 @@ def _record_decision_event(
             payload_json,
         ),
     )
+    inserted = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE project_id = ? AND event_seq = ? "
+        "AND execution_id = ? AND type = ?",
+        (project_id, event_seq, execution_id, event_type),
+    ).fetchone()
+    if inserted is None or inserted[0] != 1:
+        raise RuntimeError("Decision event insert was not uniquely persisted")
     return event_seq
 
 
@@ -1429,49 +1446,80 @@ def claim_decision(
         return DecisionCommandResult(project=result, metadata=metadata, replayed=False)
 
 
-def terminalize_decisions_for_project_completion(
+def cancel_project_executions(
     conn: sqlite3.Connection,
     *,
     project_id: str,
     actor_id: str,
     now: str,
+    reason: str,
 ) -> None:
+    """Revoke live leases without treating cancellation as cleanup evidence."""
     executions = conn.execute(
-        "SELECT * FROM executions WHERE project_id = ? AND kind = 'decide' "
-        "AND status IN ('claimed', 'running') ORDER BY rowid",
+        "SELECT execution_id, kind, step_id, generation FROM executions "
+        "WHERE project_id = ? AND status IN ('claimed', 'running') ORDER BY rowid",
         (project_id,),
     ).fetchall()
-    if not executions:
-        conn.execute(
-            "UPDATE projects SET decide_worker = NULL, decide_trigger = NULL, "
-            "decide_started_at = NULL, decide_last_heartbeat_at = NULL WHERE id = ?",
-            (project_id,),
-        )
-        return
     for execution in executions:
+        execution_id = execution["execution_id"]
         terminal = conn.execute(
             "UPDATE executions SET status = 'cancelled', finished_at = ?, revoked_at = ?, "
-            "reason = 'project_completed' WHERE execution_id = ? AND project_id = ? "
-            "AND kind = 'decide' AND status IN ('claimed', 'running')",
-            (now, now, execution["execution_id"], project_id),
+            "reason = ? WHERE execution_id = ? AND project_id = ? "
+            "AND status IN ('claimed', 'running')",
+            (now, now, reason, execution_id, project_id),
         )
         if terminal.rowcount != 1:
-            continue
-        conn.execute(
-            "UPDATE projects SET decide_worker = NULL, decide_trigger = NULL, "
-            "decide_started_at = NULL, decide_last_heartbeat_at = NULL "
-            "WHERE id = ? AND decide_generation = ? AND decide_worker = ?",
-            (project_id, execution["generation"], execution["worker"]),
-        )
+            raise RuntimeError("execution changed during project cancellation")
+        step_id = execution["step_id"]
+        if execution["kind"] == "execute":
+            step = conn.execute(
+                "SELECT generation, active_execution_id FROM steps WHERE id = ? AND project_id = ?",
+                (step_id, project_id),
+            ).fetchone()
+            if step is not None and step["active_execution_id"] == execution_id:
+                if step["generation"] != execution["generation"]:
+                    raise RuntimeError("active execution generation mismatch during cancellation")
+                fenced = conn.execute(
+                    "UPDATE steps SET generation = generation + 1, active_execution_id = NULL, "
+                    "worker = NULL, last_heartbeat_at = NULL, reconciliation_required = 1 "
+                    "WHERE id = ? AND project_id = ? AND generation = ? AND active_execution_id = ?",
+                    (step_id, project_id, execution["generation"], execution_id),
+                )
+                if fenced.rowcount != 1:
+                    raise RuntimeError("active execution pointer changed during cancellation")
         _record_decision_event(
             conn,
             project_id=project_id,
-            event_type="decision.cancelled",
-            execution_id=execution["execution_id"],
+            event_type=("decision.cancelled" if reason == "project_completed"
+                        and execution["kind"] == "decide" else "execution.cancelled"),
+            execution_id=execution_id,
             actor_id=actor_id,
             created_at=now,
-            payload={"reason": "project_completed"},
+            payload={"reason": reason, **({"step_id": step_id} if step_id else {})},
         )
+    # Compatibility claims have no execution tuple to revoke.
+    conn.execute(
+        "UPDATE steps SET worker = NULL, last_heartbeat_at = NULL "
+        "WHERE project_id = ? AND active_execution_id IS NULL "
+        "AND to_fact_id IS NULL AND concluded_at IS NULL",
+        (project_id,),
+    )
+    clear_project_decide(conn, project_id)
+
+
+def finish_project(
+    conn: sqlite3.Connection, *, project_id: str, actor_id: str, now: str,
+) -> None:
+    cancel_project_executions(
+        conn, project_id=project_id, actor_id=actor_id, now=now, reason="project_completed",
+    )
+    completed = conn.execute(
+        "UPDATE projects SET status = 'completed', project_epoch = project_epoch + 1 "
+        "WHERE id = ? AND status = 'active'",
+        (project_id,),
+    )
+    if completed.rowcount != 1:
+        raise HTTPException(409, "Project status changed concurrently")
 
 
 def get_decision_snapshot(
@@ -2350,10 +2398,11 @@ def _validate_live_execute_claim(
         body = strict_json_loads(receipt.pop("response_body_json"))
         meta = strict_json_loads(receipt.pop("response_meta_json"))
         exact_body = Step.model_validate(body, strict=True).model_dump(mode="json", by_alias=True)
-        expected_hash = canonical_request_hash(
-            method="POST", path=receipt["path"], body={"worker": worker}, identity=None,
-            expected_planning_revision=None,
-        )
+        if not execute_claim_request_hash_matches(
+            receipt["request_hash"], path=receipt["path"], worker=worker,
+            project_epoch=execution["project_epoch"],
+        ):
+            return False
     except (
         RecursionError, TypeError, UnicodeError, ValueError, ValidationError,
         json.JSONDecodeError, rfc8785.CanonicalizationError,
@@ -2379,7 +2428,7 @@ def _validate_live_execute_claim(
         not _strict_equal(receipt, {
             "scope_key": f"project:{project_id}", "project_id": project_id,
             "actor_id": execution["owner_actor"], "submission_key": receipt["submission_key"],
-            "request_hash": expected_hash, "method": "POST", "path": receipt["path"],
+            "request_hash": receipt["request_hash"], "method": "POST", "path": receipt["path"],
             "execution_id": execution_id, "status_code": 200,
             "created_at": event["created_at"],
         })
@@ -3146,7 +3195,7 @@ def _validate_execute_lifecycle_drift(
         or finished_at != revoked_at
         or (
             status == "cancelled"
-            and reason not in {"dispatcher_release", "project_stopped"}
+            and reason not in {"dispatcher_release", "project_completed", "project_stopped"}
         )
         or (status == "expired" and reason != "lease_expired")
         or cleanup_confirmed not in {0, 1}
@@ -3274,6 +3323,55 @@ def _validate_execute_lifecycle_drift(
             live_event_seq=live_event_seq,
         )
     )
+    if reason == "project_completed":
+        completion_columns = (
+            ("event_seq", 16), ("type", 64), ("execution_id", 256), ("actor_id", 256),
+            ("created_at", 20), ("payload_json", MAX_PLANNING_EVENT_PAYLOAD_BYTES),
+        )
+        following_events = conn.execute(
+            f"SELECT {_apply_replay_storage_columns(*completion_columns)} FROM events "
+            "WHERE project_id = ? AND event_seq > ? AND event_seq <= ? ORDER BY event_seq",
+            (project_id, terminal["event_seq"], live_event_seq),
+        )
+        # Complete records its Goal immediately after the contiguous cancellation
+        # batch. Do not skip a missing or malformed event to find another completion.
+        expected_seq = terminal["event_seq"] + 1
+        try:
+            for event in following_events:
+                if (
+                    _apply_replay_integer(event, "event_seq") != expected_seq
+                    or _apply_replay_text(event, "actor_id") != terminal["actor_id"]
+                    or _apply_replay_text(event, "created_at") != finished_at
+                ):
+                    return False
+                event_type = _apply_replay_text(event, "type")
+                event_execution_id = _apply_replay_text(event, "execution_id", nullable=True)
+                if event_type not in {"execution.cancelled", "decision.cancelled"}:
+                    break
+                member = strict_json_loads(_apply_replay_text(event, "payload_json"))
+                if (
+                    not event_execution_id
+                    or type(member) is not dict
+                    or member.get("reason") != "project_completed"
+                ):
+                    return False
+                expected_seq += 1
+            else:
+                return False
+            if event_type != "goal.completed" or event_execution_id is not None:
+                return False
+            completed_payload = strict_json_loads(_apply_replay_text(event, "payload_json"))
+        except (RecursionError, TypeError, UnicodeError, ValueError, json.JSONDecodeError):
+            return False
+        if (
+            not claim["event_seq"] < terminal["event_seq"] < expected_seq <= live_event_seq
+            or live_project_epoch <= execution_project_epoch
+            or type(completed_payload) is not dict
+            or completed_payload.get("action") != "complete"
+            or type(completed_payload.get("goal_id")) is not str
+            or not completed_payload["goal_id"].strip()
+        ):
+            return False
     terminal_payload_valid = (
         type(terminal_payload) is dict
         and terminal_payload.get("step_id") == step_id
@@ -3300,7 +3398,7 @@ def _validate_execute_lifecycle_drift(
             >= _parse_timestamp(lease_expires_at, "apply")
         )
         and (
-            reason == "project_stopped"
+            reason in {"project_completed", "project_stopped"}
             or terminal["actor_id"] == (
                 claim["actor_id"] if status == "cancelled" else "system:lease-expiry"
             )

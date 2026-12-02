@@ -1,28 +1,24 @@
-export function startBoundedTraceRefresh(
+export function startSerialRefresh(
   refresh,
   {
     delayMs = 2000,
-    maxAttempts = 8,
     schedule = (callback, delay) => window.setTimeout(callback, delay),
     cancel = (handle) => window.clearTimeout(handle),
   } = {},
 ) {
   let stopped = false;
-  let attempts = 0;
   let handle = null;
 
   const tick = async () => {
+    handle = null;
     if (stopped) return;
+    let hasMoreWork = true;
     try {
-      await refresh();
+      hasMoreWork = (await refresh()) !== false;
     } catch {
-      // The caller owns error presentation; a failed attempt must not break the bound.
-    } finally {
-      attempts += 1;
-      if (!stopped && attempts < maxAttempts) {
-        handle = schedule(tick, delayMs);
-      }
+      // A transient read failure is not evidence that work has stopped.
     }
+    if (!stopped && hasMoreWork) handle = schedule(tick, delayMs);
   };
 
   handle = schedule(tick, delayMs);
@@ -30,4 +26,16 @@ export function startBoundedTraceRefresh(
     stopped = true;
     if (handle !== null) cancel(handle);
   };
+}
+
+export function startBoundedTraceRefresh(refresh, { maxAttempts = 8, ...timer } = {}) {
+  let attempts = 0;
+  return startSerialRefresh(async () => {
+    try {
+      await refresh();
+    } catch {
+      // Trace publication is best effort and does not extend the attempt limit.
+    }
+    return ++attempts < maxAttempts;
+  }, timer);
 }

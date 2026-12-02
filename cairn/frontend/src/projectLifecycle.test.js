@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import {
   beginLifecycleRequest,
@@ -8,6 +9,7 @@ import {
   completeLifecycleRequest,
   completeProjectDetailRequest,
   createRetryApprovalController,
+  createSerialReadGate,
   failLifecycleRequest,
   failProjectDetailRequest,
   isDefinitiveRetryApprovalError,
@@ -18,16 +20,21 @@ import {
   pendingRetryApprovalCanReplay,
   pendingRetryApprovalCommands,
   prepareRetryApprovalSubmission,
+  projectBecameInactive,
+  projectCleanupPending,
   projectLifecycleAuthority,
   projectLifecycleViewAuthority,
+  projectSummaryCounts,
   projectSummaryProgressState,
   projectWorkspaceRequests,
   resumeAuthorityRemainsCurrent,
   retryApprovalCommandMatchesExecution,
   retryDeclineAuthority,
   retryDeclineAuthorityRemainsCurrent,
+  shouldContinueWorkspacePolling,
   validateProjectLifecyclePayload,
   validateRetryApprovalResponse,
+  workspaceExecutionActionBlocked,
 } from "./projectLifecycle.js";
 
 function validLifecycle(overrides = {}) {
@@ -49,26 +56,209 @@ function availableDetail(project, requestGeneration = 0) {
 }
 
 
+test("serial read gate waits for the previous read before issuing another", async () => {
+  const gate = createSerialReadGate();
+  const calls = [];
+  let finishFirst;
+  const firstResponse = new Promise((resolve) => { finishFirst = resolve; });
+  const first = gate.run(() => {
+    calls.push("first");
+    return firstResponse;
+  });
+  const second = gate.run(() => {
+    calls.push("second");
+    return "second result";
+  });
+
+  await setImmediate();
+  assert.deepEqual(calls, ["first"]);
+  finishFirst("first result");
+  assert.equal(await first, "first result");
+  assert.equal(await second, "second result");
+  assert.deepEqual(calls, ["first", "second"]);
+  assert.equal(gate.current, null);
+});
+
+
+test("serial read gate isolates a rejected read from the next read", async () => {
+  const gate = createSerialReadGate();
+  const failure = new Error("temporary failure");
+  const first = gate.run(() => Promise.reject(failure));
+  const second = gate.run(() => Promise.resolve("recovered"));
+
+  await assert.rejects(first, failure);
+  assert.equal(await second, "recovered");
+  assert.equal(gate.current, null);
+});
+
+
+test("serial read gate exposes the queued current promise until it settles", async () => {
+  const gate = createSerialReadGate();
+  let finishFirst;
+  const firstResponse = new Promise((resolve) => { finishFirst = resolve; });
+  let finishSecond;
+  const secondResponse = new Promise((resolve) => { finishSecond = resolve; });
+
+  assert.equal(gate.current, null);
+  const first = gate.run(() => firstResponse);
+  assert.strictEqual(gate.current, first);
+  const second = gate.run(() => secondResponse);
+  assert.strictEqual(gate.current, second);
+
+  finishFirst();
+  await first;
+  assert.strictEqual(gate.current, second, "an older read must not clear the queued promise");
+  finishSecond();
+  await second;
+  assert.equal(gate.current, null);
+});
+
+
+test("shouldContinueWorkspacePolling retries missing or mismatched detail and stops once settled", () => {
+  const project = { id: "project-1", status: "stopped", project_epoch: 2 };
+  const settled = validLifecycle();
+  const currentDetail = availableDetail(project, 3);
+  const failedInitialDetail = failProjectDetailRequest(undefined, 3);
+
+  assert.equal(shouldContinueWorkspacePolling(failedInitialDetail, null, "project-1", 3), true);
+  assert.equal(shouldContinueWorkspacePolling(failedInitialDetail, settled, "project-1", 3), true);
+  assert.equal(shouldContinueWorkspacePolling(currentDetail, settled, "project-1", 3), false);
+  assert.equal(
+    shouldContinueWorkspacePolling(
+      failProjectDetailRequest(currentDetail, 3), settled, "project-1", 3,
+    ),
+    true,
+  );
+  assert.equal(shouldContinueWorkspacePolling(currentDetail, settled, "project-1", 4), true);
+  assert.equal(shouldContinueWorkspacePolling(currentDetail, settled, "other-project", 3), true);
+  assert.equal(
+    shouldContinueWorkspacePolling(
+      currentDetail, validLifecycle({ project_epoch: 4 }), "project-1", 3,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldContinueWorkspacePolling(
+      availableDetail({ ...project, status: "active" }, 3),
+      validLifecycle({ project_status: "active", progress_state: "ready", can_resume: false }),
+      "project-1",
+      3,
+    ),
+    true,
+  );
+});
+
+
+test("shouldContinueWorkspacePolling bounds reconciliation follow-up without stopping unsettled reads", () => {
+  const detail = availableDetail(
+    { id: "project-1", status: "stopped", project_epoch: 2 },
+    3,
+  );
+  const reconciliationPending = validLifecycle({
+    progress_state: "attention_required",
+    can_resume: false,
+    resume_blockers: ["reconciliation_required"],
+  });
+
+  assert.equal(
+    shouldContinueWorkspacePolling(detail, reconciliationPending, "project-1", 3, 7),
+    true,
+  );
+  assert.equal(
+    shouldContinueWorkspacePolling(detail, reconciliationPending, "project-1", 3, 8),
+    false,
+  );
+  assert.equal(shouldContinueWorkspacePolling(detail, validLifecycle(), "project-1", 3, 1), false);
+  assert.equal(
+    shouldContinueWorkspacePolling(
+      failProjectDetailRequest(detail, 3), reconciliationPending, "project-1", 3, 8,
+    ),
+    true,
+  );
+  for (const blocker of ["active_execution", "cleanup_unconfirmed"]) {
+    assert.equal(
+      shouldContinueWorkspacePolling(detail, {
+        ...reconciliationPending,
+        resume_blockers: [blocker, "reconciliation_required"],
+      }, "project-1", 3, 8),
+      true,
+    );
+  }
+});
+
+
+test("shouldContinueWorkspacePolling waits for refreshed detail after a project status transition", () => {
+  const stopped = availableDetail({ id: "project-1", status: "stopped", project_epoch: 2 }, 3);
+  const completed = availableDetail({ id: "project-1", status: "completed", project_epoch: 3 }, 4);
+  const transitioned = validLifecycle({
+    project_status: "completed", project_epoch: 3, progress_state: "completed", can_resume: false,
+  });
+
+  assert.equal(shouldContinueWorkspacePolling(stopped, transitioned, "project-1", 3), true);
+  assert.equal(shouldContinueWorkspacePolling(completed, transitioned, "project-1", 4), false);
+});
+
+
+test("projectBecameInactive requires an active snapshot of the same project and a newer epoch", () => {
+  const active = { id: "project-1", status: "active", project_epoch: 2 };
+  const completed = { ...active, status: "completed", project_epoch: 3 };
+  assert.equal(projectBecameInactive(active, completed), true);
+  assert.equal(projectBecameInactive(active, { ...completed, status: "stopped" }), true);
+  assert.equal(projectBecameInactive(active, { ...completed, project_epoch: 5 }), true);
+  assert.equal(projectBecameInactive(completed, completed), false);
+  assert.equal(projectBecameInactive(null, completed), false);
+  assert.equal(projectBecameInactive(active, { ...completed, id: "other-project" }), false);
+  for (const project_epoch of [undefined, 1, 2]) {
+    assert.equal(projectBecameInactive(active, { ...completed, project_epoch }), false);
+  }
+});
+
+
+test("workspaceExecutionActionBlocked rejects missing, mismatched and unsettled authority", () => {
+  const settled = { projectId: "project-1", lifecycle: validLifecycle({ project_status: "completed" }) };
+  assert.equal(workspaceExecutionActionBlocked(settled, "project-1"), false);
+  assert.equal(workspaceExecutionActionBlocked(settled, "other-project"), true);
+  assert.equal(workspaceExecutionActionBlocked(null, "project-1"), true);
+  for (const blocker of ["active_execution", "cleanup_unconfirmed"]) {
+    assert.equal(workspaceExecutionActionBlocked({
+      ...settled,
+      lifecycle: { ...settled.lifecycle, resume_blockers: [blocker] },
+    }, "project-1"), true);
+  }
+});
+
+
+test("projectCleanupPending gates stopped and completed cards on the reported flag, not active cards", () => {
+  for (const status of ["stopped", "completed"]) {
+    assert.equal(projectCleanupPending({ status, execution_cleanup_pending: true }), true);
+    assert.equal(projectCleanupPending({ status, execution_cleanup_pending: false }), false);
+    assert.equal(projectCleanupPending({ status }), false);
+  }
+  assert.equal(projectCleanupPending({ status: "active", execution_cleanup_pending: true }), false);
+});
+
+
 test("project detail resolves while lifecycle authority is still pending", async () => {
   let resolveLifecycle;
   const lifecycle = new Promise((resolve) => {
     resolveLifecycle = resolve;
   });
+  const paths = [];
   const request = (path) => {
+    paths.push(path);
     if (path.endsWith("/lifecycle")) return lifecycle;
-    if (path.endsWith("/timeline")) return Promise.resolve([{ id: "event-1" }]);
-    if (path.endsWith("/campaign")) return Promise.resolve({ id: "campaign-1" });
     return Promise.resolve({ project: { id: "project-1" } });
   };
 
   const requests = projectWorkspaceRequests(request, "project-1");
   const detail = await requests.detail;
+  assert.deepEqual(paths, ["/projects/project-1", "/projects/project-1/lifecycle"]);
   let lifecycleSettled = false;
   void requests.lifecycle.then(() => {
     lifecycleSettled = true;
   });
 
-  assert.equal(detail.project.project.id, "project-1");
+  assert.equal(detail.project.id, "project-1");
   assert.equal(lifecycleSettled, false);
   resolveLifecycle(validLifecycle());
   assert.equal((await requests.lifecycle).can_resume, true);
@@ -151,7 +341,7 @@ test("syntactically valid malformed lifecycle successes fail closed", async () =
     const requests = projectWorkspaceRequests(
       (path) => path.endsWith("/lifecycle")
         ? Promise.resolve(payload)
-        : Promise.resolve(path.endsWith("/timeline") ? [] : null),
+        : Promise.resolve(null),
       "project-1",
     );
     await assert.rejects(requests.lifecycle, /invalid project lifecycle response/);
@@ -663,8 +853,6 @@ test("host reboot attestation is distinct from supervisor confirmation", () => {
 test("individually valid detail and lifecycle snapshots require the same stopped epoch", async () => {
   const requests = projectWorkspaceRequests((path) => {
     if (path.endsWith("/lifecycle")) return Promise.resolve(validLifecycle({ project_epoch: 2 }));
-    if (path.endsWith("/timeline")) return Promise.resolve([]);
-    if (path.endsWith("/campaign")) return Promise.resolve(null);
     return Promise.resolve({
       project: { id: "project-1", status: "stopped", project_epoch: 4 },
     });
@@ -672,7 +860,7 @@ test("individually valid detail and lifecycle snapshots require the same stopped
   const [detail, lifecycle] = await Promise.all([requests.detail, requests.lifecycle]);
 
   assert.equal(
-    lifecycleMatchesProjectSnapshot(detail.project.project, lifecycle),
+    lifecycleMatchesProjectSnapshot(detail.project, lifecycle),
     false,
   );
 });
@@ -1094,6 +1282,26 @@ test("project summary reports running only while a Worker is executing", () => {
   assert.equal(projectSummaryProgressState(active), "attention_required");
   assert.equal(projectSummaryProgressState({ status: "completed" }), "completed");
   assert.equal(projectSummaryProgressState({ status: "stopped" }), "stopped");
+});
+
+
+test("projectSummaryCounts classifies cleanup-pending projects like the filter without changing raw totals", () => {
+  const projects = [
+    { status: "active", decide: { worker: "planner" } },
+    { status: "completed", execution_cleanup_pending: true },
+    { status: "stopped", execution_cleanup_pending: true },
+    { status: "stopped", execution_cleanup_pending: false },
+  ];
+  const counts = projectSummaryCounts(projects);
+
+  assert.equal(counts.total, projects.length);
+  assert.deepEqual(counts.byStatus, { active: 1, completed: 1, stopped: 2 });
+  assert.deepEqual(counts.byProgress, {
+    ready: 0, running: 1, attention_required: 2, stopped: 1, completed: 0,
+  });
+  for (const [filter, count] of Object.entries(counts.byProgress)) {
+    assert.equal(count, projects.filter((project) => projectSummaryProgressState(project) === filter).length);
+  }
 });
 
 

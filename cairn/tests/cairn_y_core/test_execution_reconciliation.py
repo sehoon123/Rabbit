@@ -19,7 +19,7 @@ from cairn.server.automation import _status_retry_authority_digest
 from cairn.server.models import ReconcileStepRequest, ReconcileStepResponse
 from cairn.server.routers import steps
 from cairn.server.services import next_step_id, utcnow
-from conftest import configure_authenticated_test_client
+from conftest import configure_authenticated_test_client, confirm_test_execution_cleanup
 
 
 @pytest.fixture
@@ -1576,6 +1576,7 @@ def test_reopen_projects_historical_quarantine_without_unusable_decline_action(
         json={"from": ["origin"], "description": "done", "worker": "decider"},
     )
     assert completed.status_code == 200, completed.text
+    confirm_test_execution_cleanup(client, project_id, claim)
     reopened = client.post(
         f"/projects/{project_id}/reopen",
         json={"description": "review more work", "creator": "human"},

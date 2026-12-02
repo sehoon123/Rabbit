@@ -49,10 +49,16 @@ def _seed_step(client: TestClient) -> tuple[str, str]:
     return project_id, step_id
 
 
-def _claim(client: TestClient, project_id: str, step_id: str, key: str, worker: str = "executor"):
+def _claim(
+    client: TestClient, project_id: str, step_id: str, key: str, worker: str = "executor", *,
+    expected_project_epoch: int | None = None,
+):
+    headers = {"Idempotency-Key": key}
+    if expected_project_epoch is not None:
+        headers["X-Rabbit-Expected-Project-Epoch"] = str(expected_project_epoch)
     return client.post(
         f"/projects/{project_id}/steps/{step_id}/claim",
-        headers={"Idempotency-Key": key},
+        headers=headers,
         json={"worker": worker},
     )
 
@@ -76,6 +82,10 @@ def test_execute_claim_openapi_declares_required_idempotency_header() -> None:
     assert header["required"] is True
     assert header["schema"]["minLength"] == 1
     assert header["schema"]["maxLength"] == 128
+    epoch = next(
+        item for item in operation["parameters"] if item["name"] == "X-Rabbit-Expected-Project-Epoch"
+    )
+    assert epoch["in"] == "header" and epoch["required"] is False
     assert all(
         parameter["name"] != "X-Rabbit-Receipt-Only"
         for parameter in operation["parameters"]
@@ -131,15 +141,16 @@ def test_execute_claim_rejects_unknown_identity_fields(client: TestClient) -> No
     assert tuple(step) == (0, None, None)
 
 
+@pytest.mark.parametrize("expected_epoch", [None, 0], ids=["legacy-unfenced", "fenced"])
 def test_execute_claim_issues_identity_and_replays_original_claim(
-    client: TestClient, monkeypatch
+    client: TestClient, expected_epoch: int | None,
 ) -> None:
     project_id, step_id = _seed_step(client)
 
     assert client.post(
         f"/projects/{project_id}/steps/{step_id}/claim", json={"worker": "executor"}
     ).status_code == 422
-    first = _claim(client, project_id, step_id, "claim-replay")
+    first = _claim(client, project_id, step_id, "claim-replay", expected_project_epoch=expected_epoch)
     original_body = first.json()
     original_headers = {
         name: first.headers[name]
@@ -158,8 +169,18 @@ def test_execute_claim_issues_identity_and_replays_original_claim(
         headers=_heartbeat_headers(first, "heartbeat-after-claim"),
         json={"worker": "executor"},
     )
-    replay = _claim(client, project_id, step_id, "claim-replay")
-    conflict = _claim(client, project_id, step_id, "claim-replay", worker="other")
+    replay = _claim(client, project_id, step_id, "claim-replay", expected_project_epoch=expected_epoch)
+    conflict = _claim(
+        client, project_id, step_id, "claim-replay", worker="other",
+        expected_project_epoch=expected_epoch,
+    )
+    if expected_epoch is not None:
+        for different_epoch in (None, expected_epoch + 1):
+            epoch_conflict = _claim(
+                client, project_id, step_id, "claim-replay", expected_project_epoch=different_epoch,
+            )
+            assert epoch_conflict.status_code == 409
+            assert epoch_conflict.json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
 
     assert heartbeat.status_code == 200
     assert first.status_code == replay.status_code == 200

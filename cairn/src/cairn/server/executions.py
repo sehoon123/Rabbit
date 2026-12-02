@@ -35,7 +35,7 @@ from cairn.server.models import (
     Step,
 )
 from cairn.server.services import (
-    check_project_active,
+    check_project_mutable,
     fact_to_model,
     get_step_or_404,
     get_step_timeout,
@@ -81,9 +81,19 @@ def _now_and_expiry(timeout_seconds: int) -> tuple[str, str]:
 
 
 def check_execute_claim_target(
-    conn: sqlite3.Connection, project_id: str, step_id: str
+    conn: sqlite3.Connection, project_id: str, step_id: str, *,
+    expected_project_epoch: int | None = None,
 ) -> tuple[sqlite3.Row, sqlite3.Row]:
-    project = check_project_active(conn, project_id)
+    project = check_project_mutable(conn, project_id)
+    if expected_project_epoch is not None and (
+        type(project["project_epoch"]) is not int or project["project_epoch"] != expected_project_epoch
+    ):
+        raise HTTPException(409, {
+            "code": "PROJECT_EPOCH_CONFLICT",
+            "message": "Project status changed; refresh and retry",
+        })
+    if project["status"] != "active":
+        raise HTTPException(403, f"Project is {project['status']}")
     step = get_step_or_404(conn, project_id, step_id)
     if step["to_fact_id"] is not None or step["concluded_at"] is not None:
         raise HTTPException(409, "Step already concluded")
@@ -101,8 +111,11 @@ def claim_execute(
     step_id: str,
     worker: str,
     owner_actor: str,
+    expected_project_epoch: int | None = None,
 ) -> tuple[sqlite3.Row, ExecuteIdentity, dict[str, int], str]:
-    project, step = check_execute_claim_target(conn, project_id, step_id)
+    project, step = check_execute_claim_target(
+        conn, project_id, step_id, expected_project_epoch=expected_project_epoch,
+    )
     expire_decision_executions(conn, project_id)
     active_decision = conn.execute(
         "SELECT 1 FROM executions WHERE project_id = ? AND kind = 'decide' "

@@ -1124,7 +1124,7 @@ def test_legacy_v1_attempt_is_accounted_but_not_forwarded_to_local_process(
         ["command"],
         phase="execute",
         timeout=1,
-        lease=None,
+        lease=FakeLease(),
         cancellation=TaskCancellation(),
         runtime_observation=runtime,
         checkpoint=checkpoint,

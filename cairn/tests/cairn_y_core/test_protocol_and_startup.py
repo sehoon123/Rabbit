@@ -591,28 +591,23 @@ def test_claim_step_retries_transport_once_with_same_key_and_copies_headers() ->
     session = Session()
     client._local.session = session
 
-    result = client.claim_step("proj_001", "s001", "worker", "stable-key")
+    result = client.claim_step("proj_001", "s001", "worker", "stable-key", expected_project_epoch=0)
     response_headers["X-Rabbit-Generation"] = "99"
     identity = ExecuteIdentity.from_headers(result.headers)
 
     assert result.ok
     assert len(session.calls) == 2
-    assert [call["headers"]["Idempotency-Key"] for call in session.calls] == [
-        "stable-key",
-        "stable-key",
-    ]
+    expected_headers = {"Idempotency-Key": "stable-key", "X-Rabbit-Expected-Project-Epoch": "0"}
+    assert all(call["headers"] == expected_headers for call in session.calls)
     assert identity.generation == 3
 
     session.calls.clear()
     replay = client.replay_step_claim_receipt(
-        "proj_001", "s001", "worker", "stable-key",
+        "proj_001", "s001", "worker", "stable-key", expected_project_epoch=0,
     )
     assert replay.ok
     assert len(session.calls) == 2
-    assert all(
-        call["headers"] == {"Idempotency-Key": "stable-key"}
-        for call in session.calls
-    )
+    assert all(call["headers"] == expected_headers for call in session.calls)
     assert all(url.endswith("/claim/receipt") for url in session.urls[-2:])
 
 

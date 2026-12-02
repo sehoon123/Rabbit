@@ -40,16 +40,15 @@ test("apiRequest parses vendor execution-trace JSON without translating raw valu
 
 
 test("project state is not blocked by diagnostics and stopped initial loads retry traces", () => {
-  const workspaceSource = appSource.slice(
-    appSource.indexOf("function ProjectWorkspace("),
-    appSource.indexOf("const project = detail?.project;"),
-  );
+  const start = appSource.indexOf("function ProjectWorkspace(");
+  const workspaceSource = appSource.slice(start, appSource.indexOf("export function GraphCanvas(", start));
   const projectLoadSource = workspaceSource.slice(
     workspaceSource.indexOf("const load = useCallback"),
     workspaceSource.indexOf("const loadExecutionTraces = useCallback"),
   );
 
-  assert.doesNotMatch(projectLoadSource, /execution-traces/);
+  assert.doesNotMatch(projectLoadSource, /execution-traces|loadExecutionTraces\(/);
+  assert.match(projectLoadSource, /if \(refreshOverview\) void loadOverview\(\);/);
   assert.match(
     workspaceSource,
     /load\(\{ finishLoading: true, preserveLifecycle: false \}\);\s*loadExecutionTraces\(\);/,
@@ -58,6 +57,16 @@ test("project state is not blocked by diagnostics and stopped initial loads retr
     workspaceSource,
     /currentStatus !== "stopped"\s*\|\| \(previousStatus !== "active" && previousStatus !== null\)/,
   );
+});
+
+
+test("workspace trace-list reads share a per-page serial gate", () => {
+  const traceLoad = appSource.slice(
+    appSource.indexOf("const loadExecutionTraces = useCallback"),
+    appSource.indexOf("  useEffect", appSource.indexOf("const loadExecutionTraces = useCallback")),
+  );
+  assert.match(appSource, /const \[executionTraceReadGate\] = useState\(createSerialReadGate\);/);
+  assert.match(traceLoad, /return executionTraceReadGate\.run\(async \(\) => \{\s*if \(!isCurrentView\(\)\) return;\s*try \{\s*const traces = await requestProjectRead\(`\/projects\/\$\{requestedProjectId\}\/execution-traces`\);/);
 });
 
 
@@ -78,8 +87,9 @@ test("trace list and document errors are deferred and raw trace evidence stays o
 
 
 test("project, Step, and Fact inspectors expose persisted diagnostic traces", () => {
-  assert.match(appSource, /apiRequest\(`\/projects\/\$\{requestedProjectId\}\/execution-traces`\)/);
-  assert.match(appSource, /`\/projects\/\$\{projectId\}\/executions\/\$\{executionId\}\/trace`/);
+  assert.match(appSource, /requestProjectRead\(`\/projects\/\$\{requestedProjectId\}\/execution-traces`\)/);
+  assert.match(appSource, /requestProjectRead\(`\/projects\/\$\{projectId\}\/executions\/\$\{executionId\}\/trace`\)/);
+  assert.match(appSource, /return apiRequest\(path, \{ timeoutMs: STATUS_READ_TIMEOUT_MS \}\);/);
   assert.match(appSource, /trace\.step_id === step\.id/);
   assert.match(appSource, /trace\.execution_id === fact\.producer_execution_id/);
   assert.match(appSource, /\bt\(\s*"trace\.toolHistory"\s*\)/);
@@ -88,8 +98,8 @@ test("project, Step, and Fact inspectors expose persisted diagnostic traces", ()
   assert.match(appSource, /traceValueText\(tool\.result\)/);
   assert.match(
     appSource,
-    /Promise\.all\(\[loadExecutionTraces\(\), load\(\)\]\)/,
+    /startSerialRefresh\(\(\) => Promise\.all\(\[loadExecutionTraces\(\), loadOverview\(\)\]\)/,
   );
-  assert.match(appSource, /startBoundedTraceRefresh\(refreshStoppedDiagnostics\)/);
+  assert.match(appSource, /startBoundedTraceRefresh\(loadExecutionTraces\)/);
   assert.match(styleSource, /\.execution-tool-item pre\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/s);
 });

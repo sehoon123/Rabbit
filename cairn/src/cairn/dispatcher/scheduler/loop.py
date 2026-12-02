@@ -10,8 +10,9 @@ import threading
 import time
 import uuid
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -46,6 +47,7 @@ from cairn.dispatcher.runtime.cleanup_recovery import (
     verified_cleanup_payload,
 )
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.fs import local_dispatcher_lock
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.local_process import LocalProcess
 from cairn.dispatcher.runtime.runtime_terminal import cleanup_payload
@@ -58,6 +60,8 @@ from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_ide
 from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.dispatcher.tasks.decide import (
+    decision_cleanup_verification_available,
+    prior_decision_cleanup_unconfirmed,
     run_decide_task,
     run_decision_cleanup_recovery,
     run_decision_receipt_recovery,
@@ -74,6 +78,7 @@ from cairn.dispatcher.tasks.runtime_event import (
 )
 from cairn.server.models import (
     PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
+    DecisionState,
     ProjectDetail,
     ProjectSummary,
     Step,
@@ -120,6 +125,8 @@ class WorkerSelection:
 
 
 class DispatcherLoop:
+    _shutdown_requested = False
+
     def __init__(self, config_path: Path):
         self.config_path = config_path
         self.config = DispatchConfig.load(config_path)
@@ -128,6 +135,7 @@ class DispatcherLoop:
         # Claim and recovery keys are authority state. Keep them under an explicit
         # persistent root so a process or container replacement can recover them.
         runtime_root = resolve_runtime_root(config_path)
+        self._local_runtime_root = runtime_root if self.config.runtime.execution == "local" else None
         self.step_recovery = StepRecoveryStore(
             runtime_root / "step-recovery" / namespace)
         self.decision_recovery = DecisionRecoveryStore(
@@ -319,13 +327,39 @@ class DispatcherLoop:
         digest = hashlib.sha256(identity.execution_id.encode("ascii")).hexdigest()
         return root / f"{digest}.sqlite"
 
-    def close(self) -> None:
-        if self.futures:
-            LOG.info(
-                "调度器关闭中 等待任务=%s 运行中项目=%s",
-                len(self.futures),
-                sorted({task.project_id for task in self.futures.values()}),
-            )
+    def request_shutdown(self) -> None:
+        self._shutdown_requested = True
+
+    def _wait_for_next_tick(self) -> None:
+        deadline = time.monotonic() + self.config.runtime.interval
+        while not self._shutdown_requested and (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(remaining, 0.2))
+
+    def close(self, *, drain: bool = False) -> None:
+        pending = {future for future in self.futures if not future.done()}
+        # --once may finish its batch, but still honors a terminal stop signal.
+        while drain and pending and not self._shutdown_requested:
+            _, pending = wait(pending, timeout=0.2)
+        self.request_shutdown()
+        for future in pending:
+            self._cancel_task(self.futures[future], "dispatcher_shutdown")
+        if pending:
+            grace = self.config.runtime.shutdown_grace_seconds
+            _, pending = wait(pending, timeout=grace)
+        for future in pending:
+            task = self.futures[future]
+            if task.cancellation is not None:
+                try:
+                    task.cancellation.force_stop()
+                except Exception:
+                    LOG.exception("Force stop failed project=%s task=%s", task.project_id, task.task_type)
+        if pending:
+            _, pending = wait(pending, timeout=5)
+        for future in pending:
+            task = self.futures[future]
+            LOG.error("Shutdown cleanup not confirmed project=%s task=%s worker=%s",
+                      task.project_id, task.task_type, task.worker_name)
+        # Task finalizers own durable cleanup evidence and still need the client.
         self.executor.shutdown(wait=True)
         self.cleanup_executor.shutdown(wait=True)
         diagnostic_executor = getattr(self, "diagnostic_executor", None)
@@ -335,9 +369,13 @@ class DispatcherLoop:
         self.client.close()
 
     def run(self, once: bool = False) -> None:
+        drain = bool(once)
+        ownership = ExitStack()
         try:
+            if self._local_runtime_root is not None:
+                ownership.enter_context(local_dispatcher_lock(self._local_runtime_root))
             self.run_startup_healthchecks(allow_receipt_only=True)
-            while True:
+            while not self._shutdown_requested:
                 try:
                     if not self._settings_checked:
                         self._validate_server_settings()
@@ -348,16 +386,19 @@ class DispatcherLoop:
                     summaries = self.client.list_projects()
                     self._refresh_runtime_projects(summaries)
                     self._cancel_inactive_tasks(summaries)
+                    if self._shutdown_requested:
+                        break
                     if not self._reconcile_linux_cleanup():
-                        if once:
+                        if once or self._shutdown_requested:
                             break
-                        time.sleep(self.config.runtime.interval)
+                        self._wait_for_next_tick()
                         continue
+                    if self._shutdown_requested:
+                        break
                     self._queue_container_cleanups(summaries)
                     self._dispatch_available(summaries)
-                    # Diagnostics use a separate bounded executor after authority
-                    # scheduling and never create a RunningTask or read a journal.
-                    self._queue_execute_trace_sweep()
+                    if not self._shutdown_requested:
+                        self._queue_execute_trace_sweep()
                 except requests.RequestException as exc:
                     if once:
                         raise
@@ -365,13 +406,14 @@ class DispatcherLoop:
                         "调度器请求失败 错误=%s 重试=%ss",
                         exc, self.config.runtime.interval,
                     )
-                    time.sleep(self.config.runtime.interval)
+                    self._wait_for_next_tick()
                     continue
                 if once:
                     break
-                time.sleep(self.config.runtime.interval)
+                self._wait_for_next_tick()
         finally:
-            self.close()
+            with ownership:
+                self.close(drain=drain)
 
     def _reconcile_linux_cleanup(self) -> bool:
         linux_store = getattr(getattr(self, "container_manager", None), "linux_supervisor_store", None)
@@ -470,7 +512,7 @@ class DispatcherLoop:
         force: bool = False,
         allow_receipt_only: bool = False,
     ) -> None:
-        if self._startup_healthchecks_checked:
+        if self._shutdown_requested or self._startup_healthchecks_checked:
             return
         if self.config.runtime.execution == "local":
             self._run_local_binary_check(allow_receipt_only=allow_receipt_only)
@@ -503,6 +545,8 @@ class DispatcherLoop:
     def _run_local_binary_check_with_stable_config(
         self, *, allow_receipt_only: bool = False,
     ) -> None:
+        if self._shutdown_requested:
+            return
         cli_workers: list[tuple[WorkerConfig, tuple[str, ...]]] = []
         sdk_workers: list[WorkerConfig] = []
         available: list[str] = []
@@ -544,6 +588,8 @@ class DispatcherLoop:
                     continue
                 sdk_groups.setdefault(context_key, []).append(worker)
             for group in sdk_groups.values():
+                if self._shutdown_requested:
+                    return
                 result = run_single_startup_healthcheck(self.config, None, group[0])
                 worker_names = sorted(worker.name for worker in group)
                 workers = ", ".join(worker_names)
@@ -558,6 +604,8 @@ class DispatcherLoop:
                     unready_workers.update(worker_names)
                     unavailable.append(f"pi-sdk/{workers}: {result.detail}")
                     LOG.error("[-] %-8s %s (workers: %s)", "pi-sdk", result.detail, workers)
+        if self._shutdown_requested:
+            return
         if not cli_workers and not sdk_workers:
             self.local_startup_unready_workers = set()
             return
@@ -568,6 +616,8 @@ class DispatcherLoop:
         if probe_parent is not None:
             probe_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         for worker, prefix in sorted(cli_workers, key=lambda item: item[0].name):
+            if self._shutdown_requested:
+                return
             binary = prefix[0]
             probe_target: str | tuple[str, ...] = prefix[0] if len(prefix) == 1 else prefix
             driver = get_driver(worker.type, "local")
@@ -583,6 +633,8 @@ class DispatcherLoop:
                     probe_env.update(process_state.env)
                 effective_env = LocalBackend.worker_environment(probe_env)
                 with tempfile.TemporaryDirectory(dir=probe_parent) as probe_cwd:
+                    if self._shutdown_requested:
+                        return
                     resolved_command, runnable, cleanup_safe = self._probe_local_cli(
                         probe_target,
                         cwd=probe_cwd,
@@ -635,6 +687,8 @@ class DispatcherLoop:
                     "[-] %-8s %s 已找到但启动探测失败: %s (worker: %s)",
                     binary, path, failure, worker.name,
                 )
+        if self._shutdown_requested:
+            return
         self.local_startup_unready_workers = unready_workers
         if not available:
             message = (
@@ -715,6 +769,8 @@ class DispatcherLoop:
     def _dispatch_available_with_stable_config(
         self, summaries: list[ProjectSummary],
     ) -> None:
+        if self._shutdown_requested:
+            return
         self._scheduling_views = {}
         self._scheduling_ordinary_step_generations: dict[str, dict[str, int]] = {}
         self._update_reconciliation_attention(summaries)
@@ -739,6 +795,8 @@ class DispatcherLoop:
             while len(self.futures) < self.config.runtime.max_workers:
                 admitted = False
                 for summary in commit_order:
+                    if self._shutdown_requested:
+                        return
                     if self._try_dispatch_execute_commit_replay(summary):
                         admitted = True
                         if len(self.futures) >= self.config.runtime.max_workers:
@@ -748,12 +806,16 @@ class DispatcherLoop:
         decision_store = getattr(self, "decision_recovery", None)
         if decision_store is not None:
             for summary in self._ordered_projects(summaries):
+                if self._shutdown_requested:
+                    return
                 if self._try_dispatch_decision_receipt(summary):
                     if len(self.futures) >= self.config.runtime.max_workers:
                         return
         store = getattr(self, "step_recovery", None)
         if store is not None:
             for summary in self._ordered_projects(summaries):
+                if self._shutdown_requested:
+                    return
                 if self._try_dispatch_runtime_event(summary):
                     if len(self.futures) >= self.config.runtime.max_workers:
                         return
@@ -773,6 +835,8 @@ class DispatcherLoop:
         while dispatched and len(self.futures) < self.config.runtime.max_workers:
             dispatched = False
             for summary in running_projects:
+                if self._shutdown_requested:
+                    return
                 if self._try_dispatch_project(summary):
                     dispatched = True
                     if len(self.futures) >= self.config.runtime.max_workers:
@@ -782,6 +846,8 @@ class DispatcherLoop:
             if self._running_project_count(active) >= self.config.runtime.max_running_projects:
                 return
             for summary in idle_projects:
+                if self._shutdown_requested:
+                    return
                 if self._running_project_count(active) >= self.config.runtime.max_running_projects:
                     return
                 if self._try_dispatch_project(summary):
@@ -874,6 +940,8 @@ class DispatcherLoop:
 
     def _try_dispatch_execute_commit_replay(self, summary: ProjectSummary) -> bool:
         """Admit frozen conclude receipt recovery before lifecycle/backend gates."""
+        if getattr(self, "_shutdown_requested", False):
+            return False
         inspect = getattr(self.step_recovery, "commit_pending_for_project", None)
         if not callable(inspect):
             return False
@@ -926,6 +994,8 @@ class DispatcherLoop:
             item[0].id,
         ))
         step, record = due[0]
+        if getattr(self, "_shutdown_requested", False):
+            return False
         return self._dispatch_execute_commit_replay(summary.id, step.id, record)
 
     def _transition_decision_cleanup_proof(self, summary: ProjectSummary) -> dict | None:
@@ -966,6 +1036,8 @@ class DispatcherLoop:
         return record
 
     def _try_dispatch_decision_receipt(self, summary: ProjectSummary) -> bool:
+        if getattr(self, "_shutdown_requested", False):
+            return False
         store = self.decision_recovery
         record = self._transition_decision_cleanup_proof(summary)
         if record is None or self._project_has_running_decide(summary.id):
@@ -1013,6 +1085,8 @@ class DispatcherLoop:
                 retry_after=0,
             )
             store.save(record)
+            return False
+        if getattr(self, "_shutdown_requested", False):
             return False
         try:
             future = self.executor.submit(
@@ -1240,7 +1314,8 @@ class DispatcherLoop:
     def _queue_execute_trace_sweep(self) -> None:
         """Queue one bounded diagnostic sweep outside authority worker capacity."""
         if (
-            getattr(self, "diagnostic_future", None) is not None
+            getattr(self, "_shutdown_requested", False)
+            or getattr(self, "diagnostic_future", None) is not None
             or getattr(self, "step_recovery", None) is None
         ):
             return
@@ -1249,6 +1324,8 @@ class DispatcherLoop:
             for task in self.futures.values()
             if (identity := task.execution_identity) is not None
         )
+        if getattr(self, "_shutdown_requested", False):
+            return
         try:
             self.diagnostic_future = self.diagnostic_executor.submit(
                 run_diagnostic_trace_sweep,
@@ -1510,6 +1587,8 @@ class DispatcherLoop:
         return prepared
 
     def _try_dispatch_runtime_event(self, summary: ProjectSummary) -> bool:
+        if getattr(self, "_shutdown_requested", False):
+            return False
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
             return False
         view = self._project_scheduling_view(summary)
@@ -1585,6 +1664,8 @@ class DispatcherLoop:
             }
             if linux_store is not None:
                 task_kwargs["linux_store"] = linux_store
+            if getattr(self, "_shutdown_requested", False):
+                return False
             future = self.executor.submit(
                 run_runtime_event_task, *args, **task_kwargs,
             )
@@ -1616,7 +1697,7 @@ class DispatcherLoop:
             return False
 
         view = self._project_scheduling_view(summary)
-        if view is None:
+        if view is None or self._shutdown_requested:
             return False
         project, scheduling, metadata_available = view
         if project.project.status != "active":
@@ -1654,13 +1735,19 @@ class DispatcherLoop:
                 if step.id in running_step_ids:
                     continue
                 step_record = store.for_step(project, step)
-                if step_record is None or step_record.get("status") != "summary_pending":
+                if step_record is None or step_record.get("status") not in {
+                    "submit_pending", "summary_pending",
+                }:
                     continue
-                step_record = self._normalize_execute_recovery_epoch(
-                    project, step, step_record,
-                )
-                if step_record is not None and store.eligible(step_record):
-                    recovery_steps.append(step)
+                step_record = self._normalize_execute_recovery_epoch(project, step, step_record)
+                if step_record is None or not store.eligible(step_record):
+                    continue
+                if step_record["status"] == "submit_pending" and (
+                    step.worker != step_record["worker"] or step.to is not None
+                    or step.concluded_at is not None or step.abandoned or step.id in quarantined_step_ids
+                ):
+                    continue
+                recovery_steps.append(step)
             if recovery_steps:
                 recovery_steps.sort(key=lambda s: (-s.priority, s.created_at))
                 selected = recovery_steps[0]
@@ -1873,6 +1960,26 @@ class DispatcherLoop:
 
     # ── Decide dispatch ────────────────────────────────────────────────
 
+    def _decision_cleanup_attested(self, project_id: str, record: dict) -> bool:
+        try:
+            identity = self.decision_recovery.identity(record)
+            result = self.client.get_decision_state(project_id, identity)
+        except (AttributeError, KeyError, TypeError, ValueError, ProtocolError, requests.RequestException):
+            return False
+        if not isinstance(result, ApiResult) or result.status_code != 200 or not result.ok:
+            return False
+        state = result.data
+        return (
+            isinstance(state, DecisionState)
+            and state.project_id == project_id
+            and state.execution_id == identity.execution_id
+            and state.project_epoch == identity.project_epoch
+            and state.generation == identity.generation
+            and not state.current
+            and state.status not in {"claimed", "running", "uncertain"}
+            and state.cleanup_resolution == "host_reboot_attestation"
+        )
+
     def _dispatch_decision(
         self,
         project: ProjectDetail,
@@ -1881,6 +1988,8 @@ class DispatcherLoop:
         *,
         record: dict | None = None,
     ) -> bool:
+        if self._shutdown_requested:
+            return False
         store = self.decision_recovery
         if (
             record
@@ -1890,8 +1999,30 @@ class DispatcherLoop:
         ):
             return False
         if record is not None and record.get("status") == "done":
-            # Preserve the previous Decision journal, including cleanup evidence
-            # unsupported by this backend, before starting a fresh generation.
+            linux_store = getattr(self.container_manager, "linux_supervisor_store", None)
+            if (
+                self.config.runtime.execution == "local"
+                and prior_decision_cleanup_unconfirmed(record, linux_store)
+                and not self._decision_cleanup_attested(project.project.id, record)
+            ):
+                self._log_changed(
+                    f"project:{project.project.id}:decision_cleanup", logging.WARNING,
+                    "Decision cleanup unconfirmed; dispatch blocked project=%s", project.project.id,
+                )
+                return False
+            observation = record.get("cleanup_observation")
+            if (
+                self.config.runtime.execution == "local"
+                and observation
+                and observation.get("process_count")
+                and not decision_cleanup_verification_available(linux_store)
+            ):
+                self._log_changed(
+                    f"project:{project.project.id}:decision_cleanup_unverifiable",
+                    logging.WARNING,
+                    "Decision cleanup cannot be verified on this platform; allowing dispatch project=%s",
+                    project.project.id,
+                )
             if not store.archive(project.project.id):
                 return False
             record = None
@@ -1951,6 +2082,8 @@ class DispatcherLoop:
                 retry_after=0,
             )
             store.save(record)
+            if self._shutdown_requested:
+                return False
             claim = self.client.claim_decision(
                 project.project.id,
                 worker.name,
@@ -2227,6 +2360,9 @@ class DispatcherLoop:
         else:
             return False
 
+        if self._shutdown_requested:
+            return False
+        cancellation = TaskCancellation()
         try:
             future = self.executor.submit(
                 run_decide_task,
@@ -2238,7 +2374,7 @@ class DispatcherLoop:
                 identity,
                 record["release_key"],
                 record["commit_key"],
-                cancellation := TaskCancellation(),
+                cancellation,
                 store,
                 resolved_local_command,
             )
@@ -2307,6 +2443,8 @@ class DispatcherLoop:
                 generation=record["generation"],
                 lease_expires_at=record["lease_expires_at"],
             )
+            if getattr(self, "_shutdown_requested", False):
+                return False
             future = self.executor.submit(
                 run_execute_commit_replay,
                 self.client,
@@ -2331,6 +2469,45 @@ class DispatcherLoop:
         self._clear_project_log_state(project_id)
         return True
 
+    def _replay_execute_claim_receipt(
+        self,
+        replay_claim: Callable[..., ApiResult],
+        record: dict,
+        *,
+        expected_identity: ExecuteIdentity | None = None,
+    ) -> ApiResult | None:
+        args = (
+            record["project_id"], record["step_id"], record["worker"], record["submission_key"],
+        )
+        expected_epoch = record["claim_project_epoch"]
+        receipt = replay_claim(*args, expected_project_epoch=expected_epoch)
+        detail = receipt.data.get("detail") if isinstance(receipt.data, dict) else None
+        if not (
+            receipt.status_code == 409 and not receipt.uncertain
+            and isinstance(detail, dict) and detail.get("code") == "IDEMPOTENCY_CONFLICT"
+        ):
+            return receipt
+
+        # Pre-fence claims used the same key but a hash without the epoch. Only
+        # the receipt-only endpoint may retry that request shape.
+        receipt = replay_claim(*args)
+        try:
+            identity = ExecuteIdentity.from_headers(receipt.headers)
+            step = Step.model_validate(receipt.data, strict=True)
+            if (
+                receipt.ok and receipt.status_code == 200
+                and receipt.headers.get("X-Rabbit-Receipt-Replayed") == "true"
+                and identity.project_epoch == expected_epoch
+                and (expected_identity is None or identity == expected_identity)
+                and step.id == record["step_id"] and step.worker == record["worker"]
+            ):
+                return receipt
+        except ValueError:
+            pass
+        record.update(status="needs_attention", reason="legacy_claim_receipt_mismatch", retry_after=0)
+        self.step_recovery.save(record)
+        return None
+
     def _dispatch_execute(
         self,
         project: ProjectDetail,
@@ -2339,6 +2516,8 @@ class DispatcherLoop:
         *,
         fresh_claim_allowed: bool,
     ) -> bool:
+        if self._shutdown_requested:
+            return False
         store = getattr(self, "step_recovery", None)
         record = store.for_step(project, step) if store else None
         if store:
@@ -2387,7 +2566,7 @@ class DispatcherLoop:
             LOG.error("步骤恢复需要检查：原工人配置已改变 项目=%s 步骤=%s", project.project.id, step.id)
             return False
 
-        if record and record.get("status") in {"summary_pending", "commit_pending"}:
+        if record and record.get("status") in {"submit_pending", "summary_pending", "commit_pending"}:
             lease_expires_at = record.get("lease_expires_at")
             release_key = record.get("release_key")
             if not isinstance(lease_expires_at, str) or not lease_expires_at or not release_key:
@@ -2400,14 +2579,45 @@ class DispatcherLoop:
                 generation=record["generation"],
                 lease_expires_at=lease_expires_at,
             )
+            if self._shutdown_requested:
+                return False
+            expected_submit_digest = None
+            if record["status"] == "submit_pending":
+                # Receipt-only replay binds the original key to a still-current
+                # execution. It cannot create a replacement claim.
+                replay_claim = getattr(self.client, "replay_step_claim_receipt", None)
+                if not callable(replay_claim):
+                    return False
+                receipt = self._replay_execute_claim_receipt(
+                    replay_claim, record, expected_identity=identity,
+                )
+                if (
+                    receipt is None or not receipt.ok or receipt.status_code != 200
+                    or receipt.headers.get("X-Rabbit-Receipt-Replayed") != "true"
+                ):
+                    return False
+                try:
+                    if ExecuteIdentity.from_headers(receipt.headers) != identity:
+                        return False
+                except ValueError:
+                    return False
+                expected_submit_digest = self._checkpoint_digest_for_record(store, record)
+                if expected_submit_digest is None:
+                    return False
             try:
+                if self._shutdown_requested:
+                    return False
+                tool_recovery_path = self._tool_recovery_path(identity, worker)
+                if self._shutdown_requested:
+                    return False
                 future = self.executor.submit(
                     run_execute_task, self.config, self.client, self.container_manager,
                     project, export_yaml, step, worker, identity, release_key,
                     record["commit_key"], cancellation := TaskCancellation(),
                     recovery_store=store,
-                    tool_recovery_path=self._tool_recovery_path(identity, worker),
+                    tool_recovery_path=tool_recovery_path,
                     resolved_local_command=resolved_local_command,
+                    expected_submit_digest=expected_submit_digest,
                 )
             except Exception:
                 LOG.exception("提交执行恢复任务失败 项目=%s 步骤=%s", project.project.id, step.id)
@@ -2436,13 +2646,11 @@ class DispatcherLoop:
             return False
 
         if record is None or record.get("status") != "claim_pending":
-            previous_status = record.get("status") if record else None
             record = {
                 **(record or {}),
                 "project_id": project.project.id,
                 "step_id": step.id,
                 "status": "claim_pending",
-                "resume_status": previous_status,
                 "instance": [project.project.created_at, step.created_at],
                 "worker": worker.name,
                 "worker_identity": current_worker_identity,
@@ -2480,12 +2688,15 @@ class DispatcherLoop:
         if store:
             store.save(record)
         self._clear_log_state(f"project:{project.project.id}:worker:execute")
+        if self._shutdown_requested:
+            return False
         if fresh_claim_allowed:
             claim = self.client.claim_step(
                 project.project.id,
                 step.id,
                 worker.name,
                 record["submission_key"],
+                expected_project_epoch=record["claim_project_epoch"],
             )
         else:
             replay_claim = getattr(
@@ -2501,12 +2712,9 @@ class DispatcherLoop:
                 if store:
                     store.save(record)
                 return False
-            claim = replay_claim(
-                project.project.id,
-                step.id,
-                worker.name,
-                record["submission_key"],
-            )
+            claim = self._replay_execute_claim_receipt(replay_claim, record)
+            if claim is None:
+                return False
         if not claim.ok:
             uncertain = claim.status_code == 0 or claim.uncertain or claim.status_code >= 500
             detail = claim.data.get("detail", claim.data) if isinstance(claim.data, dict) else None
@@ -2543,6 +2751,15 @@ class DispatcherLoop:
                     last_claim_status=claim.status_code,
                     retry_after=time.time()
                     + max(2, self.config.runtime.interval + 1),
+                )
+            elif fresh_claim_allowed and claim.status_code == 409 and code == "PROJECT_EPOCH_CONFLICT":
+                # Keep the key and its original epoch until the next projection
+                # can safely roll this pre-claim journal forward.
+                record.update(
+                    status="claim_pending",
+                    reason="stale_project_epoch",
+                    last_claim_status=claim.status_code,
+                    retry_after=0,
                 )
             elif claim.status_code == 409 and code == "ACTIVE_DECISION":
                 record.update(
@@ -2586,7 +2803,10 @@ class DispatcherLoop:
             identity.generation,
         )
         release_key = record["release_key"]
-        if original_identity[0] is not None and original_identity != acquired_identity:
+        if (
+            identity.project_epoch != record["claim_project_epoch"]
+            or (original_identity[0] is not None and original_identity != acquired_identity)
+        ):
             release = self._best_effort_release(
                 project.project.id, step.id, worker.name, identity, release_key,
             )
@@ -2612,22 +2832,36 @@ class DispatcherLoop:
             return False
 
         record.update(
-            status=record.get("resume_status") or "running",
+            status="submit_pending",
             execution_id=identity.execution_id,
             project_epoch=identity.project_epoch,
             generation=identity.generation,
             lease_expires_at=identity.lease_expires_at,
         )
+        expected_submit_digest = None
         if store:
             store.save(record)  # Bind the accepted identity before task submission.
+            if self._shutdown_requested:
+                return False
+            expected_submit_digest = self._checkpoint_digest_for_record(store, record)
+            if expected_submit_digest is None:
+                return False
+        if self._shutdown_requested:
+            return False
         try:
+            tool_recovery_path = self._tool_recovery_path(identity, worker)
+            if self._shutdown_requested:
+                return False
             future = self.executor.submit(
                 run_execute_task, self.config, self.client, self.container_manager,
                 project, export_yaml, step, worker, identity, release_key,
                 record["commit_key"], cancellation := TaskCancellation(),
-                tool_recovery_path=self._tool_recovery_path(identity, worker),
+                tool_recovery_path=tool_recovery_path,
                 resolved_local_command=resolved_local_command,
-                **({"recovery_store": store} if store else {}),
+                **({
+                    "recovery_store": store,
+                    "expected_submit_digest": expected_submit_digest,
+                } if store else {}),
             )
         except Exception:
             LOG.exception("提交执行任务失败 项目=%s 步骤=%s", project.project.id, step.id)
@@ -2756,8 +2990,8 @@ class DispatcherLoop:
                 and step_generation >= record["generation"] + 2
             )
             and record.get("status") in {
-                "claim_pending", "running", "summary_pending", "runtime_event_pending",
-                "cleanup_event_pending", "needs_attention", "done",
+                "claim_pending", "submit_pending", "running", "summary_pending",
+                "runtime_event_pending", "cleanup_event_pending", "needs_attention", "done",
             }
             and record.get("sdk_domain_finished") is not True
         )
@@ -3014,6 +3248,8 @@ class DispatcherLoop:
 
     def _cleanup_completed_containers(self, summaries: list[ProjectSummary]) -> None:
         for summary in summaries:
+            if self._shutdown_requested:
+                return
             if summary.status != "completed":
                 continue
             if self._inactive_cleanup_done.get(summary.id) == summary.status:
@@ -3024,12 +3260,16 @@ class DispatcherLoop:
             if not self.container_manager.needs_completed_cleanup(summary.id):
                 self._inactive_cleanup_done[summary.id] = summary.status
                 continue
+            if getattr(self, "_shutdown_requested", False):
+                return
             future = self.cleanup_executor.submit(self.container_manager.cleanup_completed, summary.id)
             self.cleanup_futures[future] = (container_name, summary.id, summary.status)
             self._cleanup_pending.add(container_name)
 
     def _cleanup_stopped_containers(self, summaries: list[ProjectSummary]) -> None:
         for summary in summaries:
+            if self._shutdown_requested:
+                return
             if summary.status != "stopped":
                 continue
             if self._inactive_cleanup_done.get(summary.id) == summary.status:
@@ -3040,12 +3280,18 @@ class DispatcherLoop:
             if not self.container_manager.needs_stopped_cleanup(summary.id):
                 self._inactive_cleanup_done[summary.id] = summary.status
                 continue
+            if getattr(self, "_shutdown_requested", False):
+                return
             future = self.cleanup_executor.submit(self.container_manager.cleanup_stopped, summary.id)
             self.cleanup_futures[future] = (container_name, summary.id, summary.status)
             self._cleanup_pending.add(container_name)
 
     def _queue_container_cleanups(self, summaries: list[ProjectSummary]) -> None:
+        if getattr(self, "_shutdown_requested", False):
+            return
         self._cleanup_completed_containers(summaries)
+        if getattr(self, "_shutdown_requested", False):
+            return
         self._cleanup_stopped_containers(summaries)
 
     def _reap_cleanup_futures(self) -> None:
@@ -3073,14 +3319,23 @@ class DispatcherLoop:
             if current_status != status:
                 self._inactive_cleanup_done.pop(project_id, None)
 
+    @staticmethod
+    def _cancel_task(task: RunningTask, reason: str) -> None:
+        if task.cancellation is None:
+            return
+        try:
+            if task.cancellation.cancel(reason):
+                LOG.info("Task cancelled project=%s task=%s worker=%s reason=%s",
+                         task.project_id, task.task_type, task.worker_name, reason)
+        except Exception:
+            LOG.exception("Task cancellation failed project=%s task=%s", task.project_id, task.task_type)
+
     def _cancel_inactive_tasks(self, summaries: list[ProjectSummary]) -> None:
         status_by_project = {summary.id: summary.status for summary in summaries}
         for task in self.futures.values():
             status = status_by_project.get(task.project_id, "deleted")
-            if (status != "active" and task.cancellation is not None
-                    and task.cancellation.cancel(status)):
-                LOG.info("取消非活跃项目任务 项目=%s 任务=%s 工人=%s 状态=%s",
-                         task.project_id, task.task_type, task.worker_name, status)
+            if status != "active":
+                self._cancel_task(task, status)
 
     # ── Release helpers ────────────────────────────────────────────────
 
@@ -3138,8 +3393,11 @@ class DispatcherLoop:
         show_commands: bool,
         allow_receipt_only: bool = False,
     ) -> None:
-        results = run_startup_healthchecks(self.config, show_commands=show_commands)
-        if any(result.ok for result in results):
+        results = run_startup_healthchecks(
+            self.config, show_commands=show_commands,
+            stop_requested=lambda: self._shutdown_requested,
+        )
+        if self._shutdown_requested or any(result.ok for result in results):
             return
         now = time.time()
         failed_workers = {result.worker_name for result in results if not result.ok}

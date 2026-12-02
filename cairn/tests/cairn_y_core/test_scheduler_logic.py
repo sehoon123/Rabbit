@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import requests
 
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.decision_context import derive_decision_context_pin
@@ -31,6 +32,8 @@ from cairn.dispatcher.scheduler.loop import DispatcherLoop, WorkerSelection
 from cairn.server.models import DecisionState, ProjectDecide, ProjectMeta, ProjectSummary, Step
 
 from conftest import (
+    FakeClient,
+    FakeContainerManager,
     make_config,
     make_decision_identity,
     make_execute_identity,
@@ -2129,7 +2132,7 @@ def test_claim_pending_without_current_admission_uses_receipt_only(
         blocked_failed=[],
         blocked_task_type=[],
     )
-    receipt_calls: list[tuple[str, str, str, str]] = []
+    receipt_calls: list[tuple[str, str, str, str, int]] = []
 
     class Client:
         @staticmethod
@@ -2137,8 +2140,8 @@ def test_claim_pending_without_current_admission_uses_receipt_only(
             raise AssertionError("a receipt retry must not create an execution")
 
         @staticmethod
-        def replay_step_claim_receipt(*args):
-            receipt_calls.append(args)
+        def replay_step_claim_receipt(*args, expected_project_epoch):
+            receipt_calls.append((*args, expected_project_epoch))
             return ApiResult(
                 409,
                 {"detail": {"code": "CLAIM_RECEIPT_NOT_FOUND"}},
@@ -2156,6 +2159,7 @@ def test_claim_pending_without_current_admission_uses_receipt_only(
         step.id,
         worker.name,
         "stable-receipt-key",
+        project.project.project_epoch,
     )]
     saved = store.for_step(project, step)
     assert saved is not None
@@ -2306,7 +2310,7 @@ def test_execute_recovery_after_safe_resume_starts_fresh_claim(tmp_path) -> None
         "Client",
         (),
         {
-            "claim_step": lambda _self, *_args: ApiResult(
+            "claim_step": lambda _self, *_args, **_kwargs: ApiResult(
                 200,
                 {},
                 headers=new_identity.request_headers()
@@ -2401,7 +2405,7 @@ def test_dispatch_execute_refuses_malformed_claim_identity_without_submitting() 
     loop.client = type(
         "Client",
         (),
-        {"claim_step": lambda _self, *_args: ApiResult(200, {}, headers={})},
+        {"claim_step": lambda _self, *_args, **_kwargs: ApiResult(200, {}, headers={})},
     )()
     loop.executor = type(
         "Executor",
@@ -2507,7 +2511,8 @@ def test_dispatch_execute_submits_validated_sdk_snapshot_when_live_worker_mutate
 
     class Client:
         @staticmethod
-        def claim_step(*_args):
+        def claim_step(*_args, expected_project_epoch):
+            assert expected_project_epoch == identity.project_epoch
             live_worker.env = {**live_worker.env, "PI_API_KEY": "secret\x00mutated"}
             return ApiResult(
                 200, {}, headers=identity.request_headers()
@@ -2596,7 +2601,7 @@ def test_dispatch_execute_skips_mutated_sdk_worker_and_claims_with_healthy_worke
     claimed_by: list[str] = []
 
     class Client:
-        def claim_step(self, _project_id, _step_id, worker_name, _submission_key):
+        def claim_step(self, _project_id, _step_id, worker_name, _submission_key, *, expected_project_epoch):
             claimed_by.append(worker_name)
             return ApiResult(409, {"detail": {"code": "CLAIM_CONFLICT"}})
 
@@ -2634,7 +2639,7 @@ def test_active_decision_execute_claim_conflict_keeps_stable_retry_journal(tmp_p
         "Client",
         (),
         {
-            "claim_step": lambda _self, *_args: ApiResult(
+            "claim_step": lambda _self, *_args, **_kwargs: ApiResult(
                 409,
                 {"detail": {
                     "code": "ACTIVE_DECISION",
@@ -3110,8 +3115,28 @@ def test_stopped_decision_authority_backoff_prevents_receipt_submission() -> Non
     assert loop._try_dispatch_decision_receipt(_summary(status="stopped")) is False
 
 
-def test_fresh_decision_archives_non_publishable_cleanup_evidence() -> None:
+@pytest.mark.parametrize(
+    ("execution", "platform", "should_archive"),
+    [
+        pytest.param("container", "linux", True, id="container"),
+        pytest.param("local", "linux", False, id="local-linux"),
+        pytest.param("local", "win32", False, id="local-windows-without-proof"),
+        pytest.param("local", "darwin", True, id="local-unverifiable"),
+    ],
+)
+def test_prior_decision_cleanup_gates_fresh_local_decision_only_when_verifiable(
+    execution, platform, should_archive, caplog, monkeypatch,
+) -> None:
+    from cairn.dispatcher.tasks import decide
+
+    monkeypatch.setattr(decide, "sys", SimpleNamespace(platform=platform))
     loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.config.runtime.execution = execution
+    loop.container_manager = SimpleNamespace(
+        linux_supervisor_store=object() if platform == "linux" else None,
+    )
+    loop._log_state = {}
     archived = []
     loop.decision_recovery = type(
         "Store", (), {
@@ -3131,6 +3156,8 @@ def test_fresh_decision_archives_non_publishable_cleanup_evidence() -> None:
         "cleanup_observation": {
             "process_count": 1,
             "confirmed_count": 1,
+            "confirmed_empty": False,
+            "pipes_drained": True,
             "supervisor_id": None,
         },
         "cleanup_confirmed": False,
@@ -3140,7 +3167,9 @@ def test_fresh_decision_archives_non_publishable_cleanup_evidence() -> None:
     assert loop._dispatch_decision(
         project, _summary(), "event", record=record,
     ) is False
-    assert archived == [project.project.id]
+    assert archived == ([project.project.id] if should_archive else [])
+    if execution == "local":
+        assert ("allowing dispatch" if should_archive else "dispatch blocked") in caplog.text
 
 
 def test_decision_cleanup_recovery_is_admitted_without_original_worker() -> None:
@@ -3226,6 +3255,81 @@ def _decision_dispatch_loop(tmp_path, project, identity):
         project_status="active",
     )
     return loop, store, worker, state
+
+
+@pytest.mark.parametrize("task_type", ["execute", "decide"])
+def test_shutdown_at_final_claim_gate_leaves_claim_for_recovery(monkeypatch, tmp_path, task_type) -> None:
+    from cairn.dispatcher.scheduler import loop as scheduler
+
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step] if task_type == "execute" else [])
+    project_id = project.project.id
+    snapshot_bytes = project.model_dump_json(by_alias=True).encode()
+    identity = replace(make_decision_identity(), snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest())
+    loop, decision_store, _worker, state = _decision_dispatch_loop(tmp_path, project, identity)
+
+    class Client(FakeClient):
+        def claim_decision(self, *_args):
+            return ApiResult(200, DecisionClaim(project.project, identity))
+
+        def get_decision_state(self, *_args):
+            return ApiResult(200, state)
+
+        def get_decision_snapshot(self, *_args):
+            return snapshot_bytes
+
+    client = loop.client = Client(project)
+    submitted = []
+    cancellations = []
+    make_cancellation = scheduler.TaskCancellation
+
+    def track_cancellation():
+        cancellation = make_cancellation()
+        cancellations.append(cancellation)
+        return cancellation
+
+    monkeypatch.setattr(scheduler, "TaskCancellation", track_cancellation)
+    loop.executor = SimpleNamespace(submit=lambda *args, **kwargs: submitted.append((args, kwargs)) or Future())
+    if task_type == "execute":
+        step_store = loop.step_recovery = StepRecoveryStore(tmp_path / "steps")
+
+        def stop_during_tool_path_setup(*_args):
+            loop.request_shutdown()
+            return None
+
+        loop._tool_recovery_path = stop_during_tool_path_setup
+        dispatched = loop._dispatch_execute(project, "graph", step, fresh_claim_allowed=True)
+        saved = step_store.load(project_id, step.id)
+        expected = make_execute_identity()
+        expected_status = "submit_pending"
+        claim_key_field = "submission_key"
+    else:
+        save = decision_store.save
+
+        def save_pin_then_stop(value):
+            save(value)
+            if value["status"] == "running":
+                loop.request_shutdown()
+
+        monkeypatch.setattr(decision_store, "save", save_pin_then_stop)
+        dispatched = loop._dispatch_decision(project, _summary(), "initial")
+        saved = decision_store.load(project_id)
+        expected = identity
+        expected_status = "running"
+        claim_key_field = "claim_key"
+
+    assert loop._shutdown_requested
+    assert dispatched is False
+    assert submitted == cancellations == []
+    assert loop.futures == {}
+    assert client.released == client.released_decisions == client.runtime_events == []
+    assert saved["status"] == expected_status
+    assert saved[claim_key_field] and saved["release_key"]
+    assert (saved["execution_id"], saved["project_epoch"], saved["generation"]) == (
+        expected.execution_id, expected.project_epoch, expected.generation,
+    )
+    assert saved.get("cleanup_observation") is None
+    assert saved.get("cleanup_payload") is None
 
 
 def test_snapshot_checkpoint_survives_pin_save_cut_without_second_get(
@@ -4169,7 +4273,9 @@ def test_stop_cancellation_reaches_running_task_before_failed_cleanup_scan(monke
         _summary(status="stopped"), _summary(id="proj_002", unclaimed_step_count=1),
     ])
     loop.run_startup_healthchecks = lambda **_kwargs: None
-    loop.close = lambda: None
+    loop._local_runtime_root = None
+    drains = []
+    loop.close = lambda *, drain: drains.append(drain)
     loop._dispatch_available = lambda _: pytest.fail("failed scan must block new dispatch")
     loop._queue_container_cleanups = lambda _: pytest.fail("failed scan must block container cleanup")
     scans = []
@@ -4186,6 +4292,75 @@ def test_stop_cancellation_reaches_running_task_before_failed_cleanup_scan(monke
     assert scans == [frozenset({task.execution_identity.execution_id})]
     assert task.cancellation.reason == "stopped"
     assert running.running()
+    assert drains == [True]
+
+
+def test_once_drains_in_flight_task_when_list_projects_fails(monkeypatch) -> None:
+    from cairn.dispatcher.models import RunningTask
+    from cairn.dispatcher.runtime.cancellation import TaskCancellation
+    from cairn.dispatcher.scheduler import loop as scheduler
+
+    cancellation = TaskCancellation()
+    running = Future()
+    assert running.set_running_or_notify_cancel()
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.futures = {running: RunningTask(
+        "proj_001", "execute", "worker", cancellation,
+        execution_identity=make_execute_identity(), release_key="release-key", step_id="s001",
+    )}
+    loop.cleanup_futures = {}
+    loop._settings_checked = True
+    loop._local_runtime_root = None
+    loop.run_startup_healthchecks = lambda **_kwargs: None
+    loop.executor = loop.cleanup_executor = SimpleNamespace(shutdown=lambda *, wait: None)
+    loop.container_manager = SimpleNamespace(close=lambda: None)
+
+    def fail_poll():
+        raise requests.RequestException("projects unavailable")
+
+    def finish_during_wait(pending, *, timeout):
+        assert pending == {running}
+        assert cancellation.reason is None
+        running.set_result("success")
+        return {running}, set()
+
+    loop.client = SimpleNamespace(list_projects=fail_poll, close=lambda: None)
+    monkeypatch.setattr(scheduler, "wait", finish_during_wait)
+
+    with pytest.raises(requests.RequestException, match="projects unavailable"):
+        loop.run(once=True)
+
+    assert running.result() == "success"
+    assert cancellation.reason is None
+
+
+@pytest.mark.parametrize("status", ["completed", "stopped"])
+def test_shutdown_during_container_cleanup_probe_prevents_submission(status) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop._inactive_cleanup_done = {}
+    loop._cleanup_pending = set()
+    loop.cleanup_futures = {}
+
+    def needs_cleanup(_project_id):
+        loop.request_shutdown()
+        return True
+
+    loop.container_manager = SimpleNamespace(
+        container_name=lambda project_id: f"container-{project_id}",
+        needs_completed_cleanup=needs_cleanup,
+        needs_stopped_cleanup=needs_cleanup,
+        cleanup_completed=lambda _project_id: True,
+        cleanup_stopped=lambda _project_id: True,
+    )
+    loop.cleanup_executor = SimpleNamespace(
+        submit=lambda *_args: pytest.fail("shutdown must stop new cleanup submission"),
+    )
+
+    loop._queue_container_cleanups([_summary(status=status)])
+
+    assert loop._shutdown_requested
+    assert loop.cleanup_futures == {}
 
 
 def test_cancel_inactive_tasks_marks_stopped_and_deleted_projects() -> None:
@@ -4625,7 +4800,8 @@ def test_global_capacity_still_transitions_verified_decision_proof() -> None:
     assert saved[-1]["retry_after"] == deadline
 
 
-def test_commit_receipt_uses_evidence_free_project_read(tmp_path) -> None:
+@pytest.mark.parametrize("shutdown_during_read", [False, True])
+def test_commit_receipt_uses_evidence_free_project_read(tmp_path, shutdown_during_read) -> None:
     project = make_project(steps=[make_step()])
     step = project.steps[0]
     store = StepRecoveryStore(tmp_path / "steps")
@@ -4640,8 +4816,14 @@ def test_commit_receipt_uses_evidence_free_project_read(tmp_path) -> None:
     loop.futures = {}
     loop._log_state = {}
     loop.step_recovery = store
+
+    def read_project(_project_id):
+        if shutdown_during_read:
+            loop.request_shutdown()
+        return project
+
     loop.client = SimpleNamespace(
-        get_project_without_evidence=lambda _project_id: project,
+        get_project_without_evidence=read_project,
         get_project_for_scheduling=lambda *_args: pytest.fail(
             "receipt replay must not request evidence projection",
         ),
@@ -4651,8 +4833,12 @@ def test_commit_receipt_uses_evidence_free_project_read(tmp_path) -> None:
         submit=lambda *args, **kwargs: submitted.append((args, kwargs)) or Future(),
     )
 
-    assert loop._try_dispatch_execute_commit_replay(_summary()) is True
-    assert submitted[0][0][0].__name__ == "run_execute_commit_replay"
+    assert loop._try_dispatch_execute_commit_replay(_summary()) is (not shutdown_during_read)
+    if shutdown_during_read:
+        assert loop._shutdown_requested
+        assert not submitted
+    else:
+        assert submitted[0][0][0].__name__ == "run_execute_commit_replay"
 
 
 def test_no_commit_journal_performs_no_project_or_scheduling_read() -> None:

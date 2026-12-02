@@ -169,6 +169,209 @@ def _runtime_storage_state(project_id: str, execution_id: str) -> tuple:
         )
 
 
+@pytest.mark.parametrize("by_goal", [False, True])
+def test_completion_cancels_execute_and_preserves_unconfirmed_cleanup(client, by_goal):
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "complete-execute-claim")
+    root = f"/projects/{project_id}"
+    complete = f"{root}/complete"
+    if by_goal:
+        goal_id = client.get(root).json()["goals"][0]["id"]
+        complete = f"{root}/goals/{goal_id}/complete"
+    result = client.post(complete, json={"from": ["origin"], "description": "done", "worker": "operator"})
+    assert result.status_code == 200, result.text
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status, reason, cleanup_confirmed FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        step = conn.execute(
+            "SELECT active_execution_id, worker, reconciliation_required FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert tuple(execution) == ("cancelled", "project_completed", 0)
+    assert tuple(step) == (None, None, 1)
+
+    reopen = {"description": "more", "creator": "operator"}
+    assert client.post(f"{root}/reopen", json=reopen).status_code == 409
+    assert client.delete(root).status_code == 409
+    assert client.get("/projects").json()[0]["execution_cleanup_pending"] is True
+
+    path = _path(project_id, claim)
+    terminal = client.post(path, headers=_identity(claim, "complete-terminal"), json=_terminal(1))
+    assert terminal.status_code == 200, terminal.text
+    cleanup = client.post(path, headers=_identity(claim, "complete-cleanup"), json=_cleanup(2))
+    assert cleanup.status_code == 200, cleanup.text
+    assert client.get("/projects").json()[0]["execution_cleanup_pending"] is False
+    assert client.post(f"{root}/reopen", json=reopen).status_code == 200
+
+
+def test_never_launched_decision_release_already_blocks_resume_without_cleanup(
+    client: TestClient,
+) -> None:
+    project_id = _project(client)
+    root = f"/projects/{project_id}"
+    claim = client.post(
+        f"{root}/decisions/claim",
+        headers={"Idempotency-Key": "no-launch-decision-claim"},
+        json={"worker": "planner", "trigger": "initial"},
+    )
+    assert claim.status_code == 200, claim.text
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    # The dispatcher can reject the snapshot and release without renewing a
+    # lease or attempting a worker launch.
+    released = client.post(
+        f"{root}/decisions/{execution_id}/release",
+        headers=_identity(claim, "no-launch-decision-release"),
+        json={"worker": "planner"},
+    )
+    assert released.status_code == 200, released.text
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status, reason, started_at, cleanup_confirmed FROM executions "
+            "WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+    assert tuple(execution) == ("cancelled", "dispatcher_release", None, 0)
+
+    stopped = _status(client, project_id, "stopped", "no-launch-stop", 0)
+    assert stopped.status_code == 200, stopped.text
+    resumed = _status(client, project_id, "active", "no-launch-resume", 1)
+    assert resumed.status_code == 409, resumed.text
+    lifecycle = client.get(f"{root}/lifecycle").json()
+    assert lifecycle["resume_blockers"] == ["cleanup_unconfirmed"]
+    assert lifecycle["executions"][0]["execution_id"] == execution_id
+    assert lifecycle["executions"][0]["cleanup_resolution"] == "unresolved"
+
+
+@pytest.mark.parametrize("by_goal", [False, True], ids=["project-complete", "goal-complete"])
+def test_complete_rolls_back_when_goal_completed_event_is_not_written(
+    client: TestClient, by_goal: bool,
+) -> None:
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "complete-event-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    root = f"/projects/{project_id}"
+    completed_path = f"{root}/complete"
+    before = client.get(root).json()
+    goal_id = before["goals"][0]["id"]
+    if by_goal:
+        completed_path = f"{root}/goals/{goal_id}/complete"
+    before_runtime = _runtime_storage_state(project_id, execution_id)
+
+    def step_storage() -> tuple:
+        with db.get_conn() as conn:
+            return tuple(conn.execute(
+                "SELECT active_execution_id, generation, worker, last_heartbeat_at, "
+                "reconciliation_required FROM steps WHERE project_id = ? AND id = ?",
+                (project_id, step_id),
+            ).fetchone())
+
+    before_step = step_storage()
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER ignore_goal_completed BEFORE INSERT ON events "
+            "WHEN NEW.type = 'goal.completed' BEGIN SELECT RAISE(IGNORE); END"
+        )
+
+    with pytest.raises(RuntimeError, match="Planning event insert was not uniquely persisted"):
+        client.post(
+            completed_path,
+            json={"from": ["origin"], "description": "done", "worker": "operator"},
+        )
+
+    assert client.get(root).json() == before
+    assert _runtime_storage_state(project_id, execution_id) == before_runtime
+    assert step_storage() == before_step
+
+
+def test_stop_rolls_back_when_execution_fence_is_not_written(client):
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "stop-fence-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    before = _runtime_storage_state(project_id, execution_id)
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER ignore_step_fence BEFORE UPDATE OF active_execution_id ON steps "
+            "WHEN OLD.active_execution_id IS NOT NULL AND NEW.active_execution_id IS NULL "
+            "BEGIN SELECT RAISE(IGNORE); END"
+        )
+    with pytest.raises(RuntimeError, match="active execution pointer changed"):
+        _status(client, project_id, "stopped", "stop-fence-ignored", 0)
+    assert _runtime_storage_state(project_id, execution_id) == before
+    project = client.get(f"/projects/{project_id}").json()["project"]
+    assert (project["status"], project["project_epoch"]) == ("active", 0)
+
+
+def test_stop_rolls_back_when_cancellation_event_is_not_written(client: TestClient) -> None:
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "stop-event-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    before = _runtime_storage_state(project_id, execution_id)
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER ignore_cancelled_event BEFORE INSERT ON events "
+            "WHEN NEW.type = 'execution.cancelled' BEGIN SELECT RAISE(IGNORE); END"
+        )
+
+    with pytest.raises(RuntimeError, match="Decision event insert was not uniquely persisted"):
+        _status(client, project_id, "stopped", "stop-event-ignored", 0)
+
+    assert _runtime_storage_state(project_id, execution_id) == before
+    project = client.get(f"/projects/{project_id}").json()["project"]
+    assert (project["status"], project["project_epoch"]) == ("active", 0)
+
+
+def test_delete_does_not_erase_live_or_unconfirmed_execution(client):
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "delete-execute-claim")
+    root = f"/projects/{project_id}"
+    result = client.delete(root)
+    assert result.status_code == 409, result.text
+
+    stopped = _status(client, project_id, "stopped", "delete-execute-stop", 0)
+    assert stopped.status_code == 200, stopped.text
+    assert client.delete(root).status_code == 409
+    path = _path(project_id, claim)
+    terminal = client.post(path, headers=_identity(claim, "delete-terminal"), json=_terminal(1))
+    assert terminal.status_code == 200, terminal.text
+    cleanup = client.post(path, headers=_identity(claim, "delete-cleanup"), json=_cleanup(2))
+    assert cleanup.status_code == 200, cleanup.text
+    assert client.delete(root).status_code == 204
+
+
+@pytest.mark.parametrize("expired", [True, False], ids=["expired", "fresh"])
+def test_delete_expires_only_stale_compatibility_decide_leases(
+    client: TestClient, expired: bool,
+) -> None:
+    project_id = _project(client)
+    heartbeat_at = "2000-01-01T00:00:00Z" if expired else utcnow()
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET decide_worker = 'legacy-decider', decide_trigger = 'new_facts', "
+            "decide_started_at = ?, decide_last_heartbeat_at = ? WHERE id = ?",
+            (heartbeat_at, heartbeat_at, project_id),
+        )
+
+    deleted = client.delete(f"/projects/{project_id}")
+
+    assert deleted.status_code == (204 if expired else 409), deleted.text
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT decide_worker FROM projects WHERE id = ?", (project_id,),
+        ).fetchone()
+    if expired:
+        assert project is None
+    else:
+        assert project["decide_worker"] == "legacy-decider"
+
+
 def _terminal_receipt(client: TestClient, key: str) -> tuple[str, object, str, dict]:
     project_id = _project(client, f"{key}-project")
     step_id = _step(project_id)

@@ -407,24 +407,49 @@ export function lifecycleMatchesProjectSnapshot(project, lifecycle) {
     && project.status === "stopped";
 }
 
+export function hasCurrentProjectDetail(detailRequestState, routeProjectId, latestRequestGeneration) {
+  return detailRequestState?.status === "available"
+    && detailRequestState.requestGeneration === latestRequestGeneration
+    && detailRequestState.value?.project?.id === routeProjectId;
+}
+
+export function projectDetailMatchesLifecycle(
+  detailRequestState,
+  lifecycle,
+  routeProjectId,
+  latestRequestGeneration,
+) {
+  return hasCurrentProjectDetail(detailRequestState, routeProjectId, latestRequestGeneration)
+    && lifecycleMatchesProjectView(detailRequestState.value?.project, lifecycle);
+}
+
+export function projectBecameInactive(previous, current) {
+  return previous?.status === "active"
+    && (current?.status === "stopped" || current?.status === "completed")
+    && isNonEmptyString(previous.id)
+    && current.id === previous.id
+    && Number.isSafeInteger(previous.project_epoch)
+    && previous.project_epoch >= 0
+    && Number.isSafeInteger(current.project_epoch)
+    && current.project_epoch > previous.project_epoch;
+}
+
 export function projectLifecycleViewAuthority(
   detailRequestState,
   lifecycleRequestState,
   routeProjectId,
   latestRequestGeneration = lifecycleRequestState?.requestGeneration,
 ) {
-  const project = detailRequestState?.value?.project;
   const lifecycle = lifecycleRequestState?.value;
   if (
-    detailRequestState?.status !== "available"
-    || detailRequestState.requestGeneration !== latestRequestGeneration
-    || lifecycleRequestState?.status !== "available"
+    lifecycleRequestState?.status !== "available"
     || lifecycleRequestState.requestGeneration !== latestRequestGeneration
-    || project?.id !== routeProjectId
-    || !lifecycleMatchesProjectView(project, lifecycle)
+    || !projectDetailMatchesLifecycle(
+      detailRequestState, lifecycle, routeProjectId, latestRequestGeneration,
+    )
   ) return null;
   return {
-    projectId: project.id,
+    projectId: routeProjectId,
     projectEpoch: lifecycle.project_epoch,
     lifecycle,
   };
@@ -528,16 +553,71 @@ export function resumeAuthorityRemainsCurrent(reviewed, current) {
   );
 }
 
+export function requestProjectLifecycle(request, projectId) {
+  return request(`/projects/${projectId}/lifecycle`)
+    .then((value) => validateProjectLifecyclePayload(value, projectId));
+}
+
 export function projectWorkspaceRequests(request, projectId) {
   return {
-    detail: Promise.all([
-      request(`/projects/${projectId}`),
-      request(`/api/projects/${projectId}/timeline`).catch(() => []),
-      request(`/api/projects/${projectId}/campaign`).catch(() => null),
-    ]).then(([project, timeline, campaign]) => ({ project, timeline, campaign })),
-    lifecycle: request(`/projects/${projectId}/lifecycle`)
-      .then((value) => validateProjectLifecyclePayload(value, projectId)),
+    detail: request(`/projects/${projectId}`),
+    lifecycle: requestProjectLifecycle(request, projectId),
   };
+}
+
+export function createSerialReadGate() {
+  let current = null;
+
+  return {
+    get current() {
+      return current;
+    },
+    run(read) {
+      const issueRead = () => read();
+      const next = (current ?? Promise.resolve()).then(issueRead, issueRead).finally(() => {
+        if (current === next) current = null;
+      });
+      current = next;
+      return next;
+    },
+  };
+}
+
+function hasUnsettledExecution(lifecycle) {
+  return lifecycle.resume_blockers.some((code) => (
+    code === "active_execution" || code === "cleanup_unconfirmed"
+  ));
+}
+
+export function workspaceExecutionActionBlocked(authority, projectId) {
+  return !authority || authority.projectId !== projectId || hasUnsettledExecution(authority.lifecycle);
+}
+
+export function projectCleanupPending(project) {
+  return (project?.status === "completed" || project?.status === "stopped")
+    && project.execution_cleanup_pending === true;
+}
+
+export function needsInactiveReconciliationFollowUp(lifecycle) {
+  return Boolean(lifecycle
+    && !hasUnsettledExecution(lifecycle)
+    && !lifecycle.can_resume
+    && lifecycle.resume_blockers.includes("reconciliation_required"));
+}
+
+export function shouldContinueWorkspacePolling(
+  detailRequestState,
+  lifecycle,
+  routeProjectId,
+  latestRequestGeneration,
+  reconciliationAttempts = 0,
+) {
+  if (!projectDetailMatchesLifecycle(
+    detailRequestState, lifecycle, routeProjectId, latestRequestGeneration,
+  )) return true;
+  return lifecycle.project_status === "active"
+    || hasUnsettledExecution(lifecycle)
+    || (needsInactiveReconciliationFollowUp(lifecycle) && reconciliationAttempts < 8);
 }
 
 export function lifecycleProgressMeta(t, lifecycle) {
@@ -548,6 +628,7 @@ export function lifecycleProgressMeta(t, lifecycle) {
 }
 
 export function projectSummaryProgressState(project) {
+  if (project?.execution_cleanup_pending === true) return "attention_required";
   if (project?.status === "completed") return "completed";
   if (project?.status === "stopped") return "stopped";
   if (project?.status !== "active") return null;
@@ -570,6 +651,17 @@ export function projectSummaryProgressState(project) {
     || (Number.isSafeInteger(unclaimedCount) && unclaimedCount > 0)
   ) return "ready";
   return "attention_required";
+}
+
+export function projectSummaryCounts(projects) {
+  const byStatus = { active: 0, completed: 0, stopped: 0 };
+  const byProgress = Object.fromEntries(Object.keys(PROGRESS_META).map((state) => [state, 0]));
+  for (const project of projects) {
+    if (Object.hasOwn(byStatus, project.status)) byStatus[project.status] += 1;
+    const progress = projectSummaryProgressState(project);
+    if (progress) byProgress[progress] += 1;
+  }
+  return { total: projects.length, byStatus, byProgress };
 }
 
 export function projectSummaryProgressMeta(t, project) {

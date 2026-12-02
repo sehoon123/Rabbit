@@ -1694,6 +1694,48 @@ def test_default_node_argv_rejects_noncanonical_registry_with_valid_digest(
         pi_sdk.default_adapter_argv()
 
 
+def test_execute_sdk_rechecks_claim_at_sidecar_admission(monkeypatch, tmp_path) -> None:
+    payload = make_config().model_dump()
+    payload["runtime"]["execution"] = "local"
+    payload["container"] = None
+    payload["local"] = {"workspace_root": str(tmp_path)}
+    payload["workers"][0] = _worker().model_dump()
+    payload["workers"].append({
+        "name": "mock-decide", "type": "mock", "task_types": ["decide"],
+        "max_running": 1, "priority": 0, "env": {},
+    })
+    config = DispatchConfig.model_validate(payload)
+    project = make_project(steps=[make_step()])
+    step = project.steps[0]
+    worker = config.workers[0]
+    identity = make_execute_identity()
+    client = FakeClient(project)
+    heartbeats = []
+
+    def heartbeat(*args):
+        assert args == (project.project.id, step.id, worker.name, identity)
+        heartbeats.append(args)
+        return ApiResult(200 if len(heartbeats) == 1 else 409)
+
+    monkeypatch.setattr(client, "step_heartbeat", heartbeat)
+    monkeypatch.setattr(pi_sdk, "default_adapter_argv", lambda: ("unused-sidecar",))
+    monkeypatch.setattr(pi_sdk.subprocess, "Popen", lambda *a, **k: pytest.fail("revoked lease launched"))
+    store = StepRecoveryStore(tmp_path / "sdk-admission")
+
+    outcome = execute.run_execute_task(
+        config, client, LocalBackend(config.local), project, "facts: []", step,
+        worker, identity, "release-key", "commit-key", TaskCancellation(),
+        recovery_store=store,
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+    )
+
+    assert outcome == "failed"
+    assert len(heartbeats) == 2
+    assert client.released == [(project.project.id, step.id, worker.name)]
+    saved = store.load(project.project.id, step.id)
+    assert saved["status"] == "needs_attention" and saved.get("cleanup_observation") is None
+
+
 def test_confirmed_finish_survives_inflight_heartbeat_409_and_bridge_failure(
     monkeypatch, tmp_path,
 ) -> None:

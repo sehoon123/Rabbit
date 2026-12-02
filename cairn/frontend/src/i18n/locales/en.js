@@ -333,6 +333,7 @@ export const en = Object.freeze({
   "lifecycle.approvalRecorded": "Retry approval recorded",
   "lifecycle.resumeAction": "Manual Resume",
   "lifecycle.resumeBlocked": "Resolve every lifecycle blocker before resuming. Unsafe or unresolved interrupted Steps stay in manual review.",
+  "lifecycle.unsettledActionBlocked": "Wait for active executions to stop and for cleanup to be confirmed before reopening or deleting this project.",
   "lifecycle.stopConfirmTitle": "Stop and terminate work now?",
   "lifecycle.stopConfirmMessage": "Rabbit will immediately fence current authority and terminate the active Decide/Execute process tree now. Eligible interrupted Steps will be retried only after your next explicit Resume.",
   "lifecycle.resumeConfirmTitle": "Resume autonomous work?",

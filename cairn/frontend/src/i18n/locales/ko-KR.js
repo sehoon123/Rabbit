@@ -332,6 +332,7 @@ export const koKR = Object.freeze({
   "lifecycle.approvalRecorded": "재시도 승인을 기록했습니다",
   "lifecycle.resumeAction": "수동 재개",
   "lifecycle.resumeBlocked": "재개하기 전에 모든 수명 주기 차단 사유를 해소하세요. 안전하지 않거나 해결되지 않은 중단 Step은 수동 검토 상태로 유지됩니다.",
+  "lifecycle.unsettledActionBlocked": "실행 중인 작업이 중지되고 정리가 확인된 후 프로젝트를 다시 열거나 삭제할 수 있습니다.",
   "lifecycle.stopConfirmTitle": "지금 작업을 중지하고 종료하시겠습니까?",
   "lifecycle.stopConfirmMessage": "Rabbit은 현재 권한을 즉시 차단하고 실행 중인 Decide/Execute 프로세스 트리를 지금 종료합니다. 재시도 가능한 중단 Step은 다음 번 명시적인 재개를 누른 뒤에만 다시 시도됩니다.",
   "lifecycle.resumeConfirmTitle": "자동 작업을 재개하시겠습니까?",

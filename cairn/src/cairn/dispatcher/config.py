@@ -201,6 +201,7 @@ class RuntimeConfig(BaseModel):
     max_running_projects: int = Field(gt=0)
     max_project_workers: int = Field(gt=0)
     interval: int = Field(gt=0)
+    shutdown_grace_seconds: float = Field(default=5, ge=0, le=60)
     healthcheck_timeout: int = Field(gt=0)
     worker_healthcheck: WorkerHealthcheckMode = "startup_only"
     execution: ExecutionMode = "container"

@@ -233,7 +233,7 @@ def validate_decision_state_response(
         "project_id", "execution_id", "owner_actor", "project_epoch", "generation",
         "status", "reason", "lease_expires_at", "current", "project_status",
     }
-    if not isinstance(data, dict) or set(data) != fields:
+    if not isinstance(data, dict) or set(data) - {"cleanup_resolution"} != fields:
         raise ValueError("Decision state has malformed fields")
     state = DecisionState.model_validate(data, strict=True)
     if (
@@ -1934,8 +1934,11 @@ class CairnClient:
         idempotency_key: str,
         *,
         receipt_only: bool,
+        expected_project_epoch: int | None,
     ) -> ApiResult:
         headers = {"Idempotency-Key": idempotency_key}
+        if expected_project_epoch is not None:
+            headers["X-Rabbit-Expected-Project-Epoch"] = str(expected_project_epoch)
         path = f"/projects/{project_id}/steps/{step_id}/claim"
         if receipt_only:
             path += "/receipt"
@@ -1960,6 +1963,8 @@ class CairnClient:
         step_id: str,
         worker: str,
         idempotency_key: str,
+        *,
+        expected_project_epoch: int | None = None,
     ) -> ApiResult:
         return self._claim_step(
             project_id,
@@ -1967,6 +1972,7 @@ class CairnClient:
             worker,
             idempotency_key,
             receipt_only=False,
+            expected_project_epoch=expected_project_epoch,
         )
 
     def replay_step_claim_receipt(
@@ -1975,6 +1981,8 @@ class CairnClient:
         step_id: str,
         worker: str,
         idempotency_key: str,
+        *,
+        expected_project_epoch: int | None = None,
     ) -> ApiResult:
         return self._claim_step(
             project_id,
@@ -1982,6 +1990,7 @@ class CairnClient:
             worker,
             idempotency_key,
             receipt_only=True,
+            expected_project_epoch=expected_project_epoch,
         )
 
     def step_heartbeat(

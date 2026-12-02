@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import signal
 
 import click
 import uvicorn
@@ -105,13 +106,23 @@ def dispatch(config_path: Path, once: bool, startup_healthcheck_only: bool, log_
         ]
         raise click.ClickException("; ".join(messages) or "invalid dispatcher config") from exc
     try:
-        if startup_healthcheck_only:
-            loop.run_startup_healthchecks_only()
-            return
-        from cairn.dispatcher.internal_api import start_internal_api
+        def request_shutdown(_signum, _frame):
+            loop.request_shutdown()
 
-        loop._internal_api_started = start_internal_api(loop)
-        loop.run(once=once)
+        previous_handlers = {}
+        try:
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                previous_handlers[signum] = signal.signal(signum, request_shutdown)
+            if startup_healthcheck_only:
+                loop.run_startup_healthchecks_only()
+                return
+            from cairn.dispatcher.internal_api import start_internal_api
+
+            loop._internal_api_started = start_internal_api(loop)
+            loop.run(once=once)
+        finally:
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
     except RuntimeError as exc:
         raise click.ClickException(str(exc)) from exc
 

@@ -25,6 +25,28 @@ def configure_authenticated_test_client(monkeypatch) -> dict[str, str]:
     return {"X-Cairn-Internal-Token": TEST_INTERNAL_TOKEN}
 
 
+def confirm_test_execution_cleanup(client, project_id, claim) -> None:
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    result = client.post(
+        f"/projects/{project_id}/executions/{execution_id}/events",
+        headers={
+            "Idempotency-Key": f"test-cleanup-{execution_id}",
+            "X-Rabbit-Execution-Id": execution_id,
+            "X-Rabbit-Project-Epoch": claim.headers["X-Rabbit-Project-Epoch"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        },
+        json={"runtime_seq": 1, "type": "cleanup_confirmed", "payload": {
+            "supervisor_id": "windows-job-object-v1",
+            "processes_remaining": 0,
+            "reaped": True,
+            "pipes_drained": True,
+            "note": "test: owned process group is empty",
+        }},
+    )
+    assert result.status_code == 200, result.text
+    assert result.json()["cleanup_confirmed"] is True
+
+
 def make_config() -> DispatchConfig:
     return DispatchConfig.model_validate(
         {
@@ -102,10 +124,10 @@ def make_decision_identity() -> DecisionIdentity:
     )
 
 
-def make_execute_identity() -> ExecuteIdentity:
+def make_execute_identity(*, project_epoch: int = 0) -> ExecuteIdentity:
     return ExecuteIdentity(
         execution_id="00000000-0000-4000-8000-000000000001",
-        project_epoch=0,
+        project_epoch=project_epoch,
         generation=1,
         lease_expires_at="2099-01-01T00:00:00Z",
     )
@@ -138,6 +160,9 @@ class FakeLease:
 
     def stop(self) -> None:
         self.stopped = True
+
+    def admit(self) -> bool:
+        return self.failure is None
 
     def attach_process(self, _process) -> None:
         return None
@@ -272,9 +297,10 @@ class FakeClient:
     release_reason = release_decide
 
     def claim_step(
-        self, _project_id: str, _step_id: str, _worker: str, _idempotency_key: str,
+        self, _project_id: str, _step_id: str, _worker: str, _idempotency_key: str, *,
+        expected_project_epoch: int | None = None,
     ) -> ApiResult:
-        identity = make_execute_identity()
+        identity = make_execute_identity(project_epoch=expected_project_epoch or 0)
         return ApiResult(200, {}, headers=identity.request_headers() | {
             "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,
         })

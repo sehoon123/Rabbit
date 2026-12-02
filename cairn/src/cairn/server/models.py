@@ -147,6 +147,7 @@ LifecycleBlocker = Literal[
 
 InterruptionPolicy = Literal["operator_retry_on_resume"]
 LifecycleInterruptionPolicy = Literal["manual", "operator_retry_on_resume"]
+CleanupResolution = Literal["trusted_supervisor", "host_reboot_attestation", "unresolved"]
 
 
 class ProjectLifecycleExecution(BaseModel):
@@ -165,9 +166,7 @@ class ProjectLifecycleExecution(BaseModel):
     ]
     reason: str | None = None
     cleanup_confirmed: bool
-    cleanup_resolution: Literal[
-        "trusted_supervisor", "host_reboot_attestation", "unresolved",
-    ]
+    cleanup_resolution: CleanupResolution
     trace_available: bool
     blockers: list[LifecycleBlocker] = Field(default_factory=list)
     retry_approval_required: bool = False
@@ -202,6 +201,7 @@ class DecisionState(BaseModel):
     lease_expires_at: str | None = None
     current: bool
     project_status: Literal["active", "stopped", "completed"]
+    cleanup_resolution: CleanupResolution = "unresolved"
 
 
 PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT = 64
@@ -225,6 +225,7 @@ class ProjectSummary(ProjectMeta):
     acknowledged_decision_event_seq: int = Field(default=0, ge=0)
     decide_generation: int = Field(default=0, ge=0)
     decision_event_pending: bool = False
+    execution_cleanup_pending: bool = False
     reconciliation_required_count: int = Field(default=0, ge=0)
     reconciliation_required_step_ids: list[str] = Field(
         default_factory=list, max_length=PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,

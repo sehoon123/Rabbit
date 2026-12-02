@@ -11,7 +11,7 @@ import {
   workerModelSearchText,
   workerTestFailureDescriptor,
 } from "./workerPresentation.js";
-import { startBoundedTraceRefresh } from "./traceRefresh.js";
+import { startBoundedTraceRefresh, startSerialRefresh } from "./traceRefresh.js";
 import cytoscape from "cytoscape";
 import dagre from "cytoscape-dagre";
 import elk from "cytoscape-elk";
@@ -101,24 +101,34 @@ import {
   completeLifecycleRequest,
   completeProjectDetailRequest,
   createRetryApprovalController,
+  createSerialReadGate,
   failLifecycleRequest,
   failProjectDetailRequest,
+  hasCurrentProjectDetail,
   isDefinitiveRetryApprovalError,
   isRetryApprovalReceiptUnverifiable,
   lifecycleProgressMeta,
+  needsInactiveReconciliationFollowUp,
+  projectBecameInactive,
+  projectCleanupPending,
+  projectDetailMatchesLifecycle,
   projectLifecycleAuthority,
   projectLifecycleViewAuthority,
+  projectSummaryCounts,
   projectSummaryProgressMeta,
   projectSummaryProgressState,
   pendingRetryApprovalCanReplay,
   pendingRetryApprovalCommands,
   prepareRetryApprovalSubmission,
   projectWorkspaceRequests,
+  requestProjectLifecycle,
   resumeAuthorityRemainsCurrent,
   retryApprovalCommandMatchesExecution,
   retryDeclineAuthority,
   retryDeclineAuthorityRemainsCurrent,
+  shouldContinueWorkspacePolling,
   validateRetryApprovalResponse,
+  workspaceExecutionActionBlocked,
 } from "./projectLifecycle.js";
 import {
   SETTINGS_FALLBACK,
@@ -191,6 +201,7 @@ try {
 
 const APP_NAME = "Rabbit";
 const HUMAN_WORKER = "Human";
+const STATUS_READ_TIMEOUT_MS = 15000;
 const SECRET_MASK = "********";
 const VULN_FOCUS_STORAGE_KEY = "rabbit:vuln-focus";
 const PROJECT_PRESET_STORAGE_KEY = "rabbit:project-preset";
@@ -239,6 +250,10 @@ function useRoute() {
 }
 
 const toastMessage = errorMessageDescriptor;
+
+function requestProjectRead(path) {
+  return apiRequest(path, { timeoutMs: STATUS_READ_TIMEOUT_MS });
+}
 
 function useAsyncAction(setToast, authController) {
   return useCallback(
@@ -1621,6 +1636,7 @@ function ProjectsPage({
 }) {
   const { t } = useI18n();
   const [projects, setProjects] = useState([]);
+  const projectsRef = useRef(projects);
   const [campaignByProjectId, setCampaignByProjectId] = useState({});
   const [campaignLoadingByProjectId, setCampaignLoadingByProjectId] = useState({});
   const [loading, setLoading] = useState(true);
@@ -1630,35 +1646,45 @@ function ProjectsPage({
   const [searchTerm, setSearchTerm] = useState("");
   const [pageSize, setPageSize] = useState(10);
   const [page, setPage] = useState(1);
-  const projectRequestGeneration = useRef(0);
+  const projectViewGeneration = useRef(0);
+  const [projectReadGate] = useState(createSerialReadGate);
   const lastStatusRefreshSequence = useRef(statusRefreshSequence);
 
-  const load = useCallback(async () => {
+  const load = useCallback(({ silent = false } = {}) => {
     const snapshot = authController.capture();
-    const generation = ++projectRequestGeneration.current;
+    const generation = projectViewGeneration.current;
     const isCurrentRequest = () =>
-      projectRequestGeneration.current === generation
+      projectViewGeneration.current === generation
       && snapshot.actorId === actorId
       && authController.isCurrent(snapshot);
-    setLoading(true);
-    try {
-      setCampaignByProjectId({});
-      setCampaignLoadingByProjectId({});
-      const nextProjects = await apiRequest("/projects");
-      if (isCurrentRequest()) setProjects(nextProjects);
-    } catch (error) {
-      if (isCurrentRequest()) {
-        setToast(pageLoadErrorDescriptor(error, "projects.loadFailed"));
+    return projectReadGate.run(async () => {
+      if (!isCurrentRequest()) return;
+      if (!silent) {
+        setLoading(true);
+        setCampaignByProjectId({});
+        setCampaignLoadingByProjectId({});
       }
-    } finally {
-      if (isCurrentRequest()) setLoading(false);
-    }
-  }, [actorId, authController, setToast]);
+      try {
+        const nextProjects = await requestProjectRead("/projects");
+        if (isCurrentRequest()) {
+          projectsRef.current = nextProjects;
+          setProjects(nextProjects);
+        }
+      } catch (error) {
+        if (!silent && isCurrentRequest()) {
+          setToast(pageLoadErrorDescriptor(error, "projects.loadFailed"));
+        }
+      } finally {
+        if (isCurrentRequest()) setLoading(false);
+      }
+    });
+  }, [actorId, authController, projectReadGate, setToast]);
 
   useEffect(() => {
     load();
     return () => {
-      projectRequestGeneration.current += 1;
+      projectViewGeneration.current += 1;
+      projectsRef.current = [];
     };
   }, [load]);
 
@@ -1668,27 +1694,18 @@ function ProjectsPage({
     load();
   }, [load, statusRefreshSequence]);
 
+  const watchingCleanup = projects.some((project) => project.execution_cleanup_pending === true);
+  useEffect(() => {
+    if (loading || !watchingCleanup) return undefined;
+    return startSerialRefresh(() => load({ silent: true }));
+  }, [load, loading, watchingCleanup]);
+
   useEffect(() => {
     const preset = consumeRoutePreset(PROJECT_PRESET_STORAGE_KEY);
     if (preset?.status) setStatusFilter(String(preset.status));
   }, []);
 
-  const counts = useMemo(() => {
-    const total = projects.length;
-    const active = projects.filter((project) => project.status === "active").length;
-    const running = projects.filter(
-      (project) => projectSummaryProgressState(project) === "running",
-    ).length;
-    const waiting = projects.filter(
-      (project) => projectSummaryProgressState(project) === "ready",
-    ).length;
-    const attentionRequired = projects.filter(
-      (project) => projectSummaryProgressState(project) === "attention_required",
-    ).length;
-    const completed = projects.filter((project) => project.status === "completed").length;
-    const stopped = projects.filter((project) => project.status === "stopped").length;
-    return { total, active, running, waiting, attentionRequired, completed, stopped };
-  }, [projects]);
+  const counts = useMemo(() => projectSummaryCounts(projects), [projects]);
   const filteredProjects = useMemo(() => {
     const keyword = searchTerm.trim().toLowerCase();
     return projects.filter((project) => {
@@ -1771,17 +1788,12 @@ function ProjectsPage({
   }, [pageSize, searchTerm, statusFilter]);
 
   const projectTabs = [
-    { key: "all", label: t("projects.all"), count: counts.total, tone: "info" },
-    { key: "running", label: t("projects.running"), count: counts.running, tone: "success" },
-    { key: "ready", label: t("projects.waiting"), count: counts.waiting, tone: "info" },
-    {
-      key: "attention_required",
-      label: t("projects.needsReview"),
-      count: counts.attentionRequired,
-      tone: "warning",
-    },
-    { key: "completed", label: t("projects.completed"), count: counts.completed, tone: "info" },
-    { key: "stopped", label: t("projects.stopped"), count: counts.stopped, tone: "warning" },
+    { key: "all", label: t("projects.all"), tone: "info" },
+    { key: "running", label: t("projects.running"), tone: "success" },
+    { key: "ready", label: t("projects.waiting"), tone: "info" },
+    { key: "attention_required", label: t("projects.needsReview"), tone: "warning" },
+    { key: "completed", label: t("projects.completed"), tone: "info" },
+    { key: "stopped", label: t("projects.stopped"), tone: "warning" },
   ];
 
   const deleteProject = async (project) => {
@@ -1792,11 +1804,19 @@ function ProjectsPage({
       confirmLabel: { messageKey: "projects.deleteConfirm" },
     });
     if (!ok) return;
+    const currentProject = projectsRef.current.find((candidate) => candidate.id === project.id);
+    if (!currentProject || projectCleanupPending(currentProject)) {
+      setToast({
+        type: "danger",
+        messageKey: currentProject ? "lifecycle.unsettledActionBlocked" : "workspace.unavailable",
+      });
+      return;
+    }
     const snapshot = authController.capture();
     await executeAuthFencedDelete(authController, snapshot, {
       actorId,
-      projectId: project.id,
-      send: () => apiRequest(`/projects/${project.id}`, { method: "DELETE" }),
+      projectId: currentProject.id,
+      send: () => apiRequest(`/projects/${currentProject.id}`, { method: "DELETE" }),
       discard: (originActorId, originProjectId) =>
         statusController.discard(originActorId, originProjectId),
       onCurrentSuccess: async () => {
@@ -1837,12 +1857,18 @@ function ProjectsPage({
   };
 
   const submitReopen = async (description) => {
-    const project = reopenTarget;
-    if (!project) return;
-    await runAction({ messageKey: "projects.reopened" }, () => {
-      const request = buildProjectReopenRequest(project.id, description);
-      return apiRequest(request.path, request.options);
-    });
+    if (!reopenTarget) return;
+    const currentProject = projectsRef.current.find((candidate) => candidate.id === reopenTarget.id);
+    if (!currentProject || currentProject.status !== "completed") {
+      setToast({ type: "danger", messageKey: "common.operationFailed" });
+      return;
+    }
+    if (projectCleanupPending(currentProject)) {
+      setToast({ type: "danger", messageKey: "lifecycle.unsettledActionBlocked" });
+      return;
+    }
+    const request = buildProjectReopenRequest(currentProject.id, description);
+    await runAction({ messageKey: "projects.reopened" }, () => apiRequest(request.path, request.options));
     setReopenTarget(null);
     await load();
   };
@@ -1857,7 +1883,7 @@ function ProjectsPage({
           <>
             <div className="status-pill project-running-pill">
               <span className="dot success" />
-              <span>{t("projects.activeCount", { count: counts.active })}</span>
+              <span>{t("projects.activeCount", { count: counts.byStatus.active })}</span>
             </div>
             <button className="primary-button compact" type="button" onClick={() => setNewOpen(true)}>
               <Plus size={18} />
@@ -1881,21 +1907,21 @@ function ProjectsPage({
           />
           <ProjectSummaryCard
             label={t("projects.active")}
-            value={counts.active}
+            value={counts.byStatus.active}
             description={t("projects.activeSummaryHelp")}
             tone="green"
             icon={Play}
           />
           <ProjectSummaryCard
             label={t("projects.completed")}
-            value={counts.completed}
+            value={counts.byStatus.completed}
             description={t("projects.completedSummaryHelp")}
             tone="slate"
             icon={CheckCircle2}
           />
           <ProjectSummaryCard
             label={t("projects.stopped")}
-            value={counts.stopped}
+            value={counts.byStatus.stopped}
             description={t("projects.stoppedSummaryHelp")}
             tone="violet"
             icon={Pause}
@@ -1913,7 +1939,7 @@ function ProjectsPage({
                 onClick={() => setStatusFilter(tab.key)}
               >
                 <span>{tab.label}</span>
-                <strong>{tab.count}</strong>
+                <strong>{tab.key === "all" ? counts.total : counts.byProgress[tab.key]}</strong>
               </button>
             ))}
           </div>
@@ -2062,6 +2088,10 @@ function ProjectCard({
     : pendingStatus?.targetStatus === "active"
       ? t("projects.resumeAction")
       : pendingStatus?.targetStatus;
+  const cleanupPending = projectCleanupPending(project);
+  const cleanupBlockedTitle = cleanupPending
+    ? t("lifecycle.unsettledActionBlocked")
+    : undefined;
   return (
     <article className="project-card">
       <div className="project-card-head">
@@ -2113,14 +2143,25 @@ function ProjectCard({
                   </button>
                 )}
                 {project.status === "completed" && (
-                  <button type="button" onClick={onReopen}>
+                  <button
+                    type="button"
+                    onClick={onReopen}
+                    disabled={cleanupPending}
+                    title={cleanupBlockedTitle}
+                  >
                     <RefreshCw size={15} />
                     {t("projects.reopenProject")}
                   </button>
                 )}
               </>
             )}
-            <button type="button" className="danger" onClick={onDelete}>
+            <button
+              type="button"
+              className="danger"
+              onClick={onDelete}
+              disabled={cleanupPending}
+              title={cleanupBlockedTitle}
+            >
               <Trash2 size={15} />
               {t("projects.deleteProject")}
             </button>
@@ -2195,14 +2236,26 @@ function ProjectCard({
               </button>
             )}
             {project.status === "completed" && (
-              <button className="ghost-button compact project-action-button" type="button" onClick={onReopen}>
+              <button
+                className="ghost-button compact project-action-button"
+                type="button"
+                onClick={onReopen}
+                disabled={cleanupPending}
+                title={cleanupBlockedTitle}
+              >
                 <RefreshCw size={16} />
                 {t("projects.reopen")}
               </button>
             )}
           </>
         )}
-        <button className="ghost-button compact danger project-action-button" type="button" onClick={onDelete}>
+        <button
+          className="ghost-button compact danger project-action-button"
+          type="button"
+          onClick={onDelete}
+          disabled={cleanupPending}
+          title={cleanupBlockedTitle}
+        >
           <Trash2 size={16} />
           {t("projects.delete")}
         </button>
@@ -2617,9 +2670,16 @@ function ProjectWorkspace({
   const [tab, setTab] = useState("details");
   const [modal, setModal] = useState(null);
   const [layout, setLayout] = useState("dagre_tb");
-  const statusPollTimer = useRef(null);
+  const stopStatusPoll = useRef(null);
+  const [workspaceReadGate] = useState(createSerialReadGate);
+  const [overviewReadGate] = useState(createSerialReadGate);
+  const [executionTraceReadGate] = useState(createSerialReadGate);
+  const detailRequestStateRef = useRef(detailRequestState);
+  detailRequestStateRef.current = detailRequestState;
+  const lastWorkspaceProject = useRef(null);
+  const workspaceViewGeneration = useRef(0);
   const detailRequestGeneration = useRef(0);
-  const executionTraceRequestGeneration = useRef(0);
+  const overviewRequestGeneration = useRef(0);
   const lastStatusRefreshSequence = useRef(statusRefreshSequence);
   const currentProjectId = useRef(projectId);
   const previousTraceRefreshStatus = useRef(null);
@@ -2630,73 +2690,117 @@ function ProjectWorkspace({
   const pendingStatusSubmission = statusController.getPending(actorId, projectId);
   const statusSubmissionInFlight = statusController.isInFlight(actorId, projectId);
 
-  const load = useCallback(async ({
-    finishLoading = false,
-    preserveLifecycle = true,
-  } = {}) => {
-    const requestedProjectId = projectId;
-    const snapshot = authController.capture();
-    const generation = ++detailRequestGeneration.current;
-    const isCurrentRequest = () =>
-      currentProjectId.current === requestedProjectId
-      && snapshot.actorId === actorId
-      && authController.isCurrent(snapshot)
-      && detailRequestGeneration.current === generation;
+  const clearLifecycleAuthorities = useCallback(() => {
     lifecycleAuthorityRef.current = null;
     lifecycleViewAuthorityRef.current = null;
     retryDeclineAuthorityRef.current = null;
-    setDetailRequestState((current) => beginProjectDetailRequest(current, generation));
-    setLifecycleRequestState((current) => beginLifecycleRequest(
-      preserveLifecycle ? current : INITIAL_LIFECYCLE_REQUEST_STATE,
-      generation,
-    ));
-    const requests = projectWorkspaceRequests(apiRequest, requestedProjectId);
-    void requests.lifecycle
-      .then((value) => {
-        if (isCurrentRequest()) {
-          setLifecycleRequestState(completeLifecycleRequest(value, generation));
-        }
-      })
-      .catch((error) => {
-        if (isCurrentRequest()) {
-          setLifecycleRequestState(failLifecycleRequest(error, generation));
-        }
-      });
-    try {
-      const { project, timeline: events, campaign: synthesis } = await requests.detail;
-      if (!isCurrentRequest()) return;
-      setDetailRequestState(completeProjectDetailRequest(project, generation));
+  }, []);
+
+  const loadOverview = useCallback(() => {
+    const snapshot = authController.capture();
+    const viewGeneration = workspaceViewGeneration.current;
+    const generation = ++overviewRequestGeneration.current;
+    const isCurrentView = () =>
+      workspaceViewGeneration.current === viewGeneration
+      && currentProjectId.current === projectId
+      && snapshot.actorId === actorId
+      && authController.isCurrent(snapshot);
+    return overviewReadGate.run(async () => {
+      if (!isCurrentView()) return;
+      const [events, synthesis] = await Promise.all([
+        requestProjectRead(`/api/projects/${projectId}/timeline`).catch(() => []),
+        requestProjectRead(`/api/projects/${projectId}/campaign`).catch(() => null),
+      ]);
+      if (!isCurrentView() || overviewRequestGeneration.current !== generation) return;
       setTimeline(events);
       setCampaign(synthesis);
-    } catch (error) {
-      if (!isCurrentRequest()) return;
-      setDetailRequestState((current) => failProjectDetailRequest(current, generation));
-      setCampaign(null);
-      setToast(pageLoadErrorDescriptor(error, "workspace.loadFailed"));
-    } finally {
-      if (finishLoading && isCurrentRequest()) setLoading(false);
-    }
-  }, [actorId, authController, projectId, setToast]);
+    });
+  }, [actorId, authController, overviewReadGate, projectId]);
 
-  const loadExecutionTraces = useCallback(async () => {
+  const load = useCallback(({
+    finishLoading = false,
+    preserveLifecycle = true,
+    refreshOverview = true,
+    silent = false,
+  } = {}) => {
     const requestedProjectId = projectId;
     const snapshot = authController.capture();
-    const generation = ++executionTraceRequestGeneration.current;
-    const isCurrentRequest = () =>
-      currentProjectId.current === requestedProjectId
+    const viewGeneration = workspaceViewGeneration.current;
+    const isCurrentView = () =>
+      workspaceViewGeneration.current === viewGeneration
+      && currentProjectId.current === requestedProjectId
       && snapshot.actorId === actorId
-      && authController.isCurrent(snapshot)
-      && executionTraceRequestGeneration.current === generation;
-    try {
-      const traces = await apiRequest(`/projects/${requestedProjectId}/execution-traces`);
-      if (!isCurrentRequest()) return;
-      setExecutionTraces(traces);
-      setExecutionTraceError(null);
-    } catch (error) {
-      if (!isCurrentRequest()) return;
-      setExecutionTraceError(traceLoadErrorDescriptor(error, "trace.listLoadFailed"));
-    }
-  }, [actorId, authController, projectId]);
+      && authController.isCurrent(snapshot);
+    return workspaceReadGate.run(async () => {
+      if (!isCurrentView()) return;
+      const generation = ++detailRequestGeneration.current;
+      const isCurrentRequest = () => isCurrentView() && detailRequestGeneration.current === generation;
+      clearLifecycleAuthorities();
+      setDetailRequestState((current) => beginProjectDetailRequest(current, generation));
+      setLifecycleRequestState((current) => beginLifecycleRequest(
+        preserveLifecycle ? current : INITIAL_LIFECYCLE_REQUEST_STATE,
+        generation,
+      ));
+      const requests = projectWorkspaceRequests(requestProjectRead, requestedProjectId);
+      if (refreshOverview) void loadOverview();
+      const lifecycleRead = requests.lifecycle
+        .then((value) => {
+          if (isCurrentRequest()) {
+            setLifecycleRequestState(completeLifecycleRequest(value, generation));
+          }
+        })
+        .catch((error) => {
+          if (isCurrentRequest()) {
+            setLifecycleRequestState(failLifecycleRequest(error, generation));
+          }
+        });
+      try {
+        const projectDetail = await requests.detail;
+        if (isCurrentRequest()) {
+          setDetailRequestState(completeProjectDetailRequest(projectDetail, generation));
+          const currentProject = projectDetail?.project;
+          if (currentProject?.id === requestedProjectId) {
+            const previousProject = lastWorkspaceProject.current;
+            lastWorkspaceProject.current = currentProject;
+            if (!refreshOverview && projectBecameInactive(previousProject, currentProject)) {
+              void loadOverview();
+            }
+          }
+        }
+      } catch (error) {
+        if (isCurrentRequest()) {
+          setDetailRequestState((current) => failProjectDetailRequest(current, generation));
+          if (!silent) setToast(pageLoadErrorDescriptor(error, "workspace.loadFailed"));
+        }
+      } finally {
+        if (finishLoading && isCurrentRequest()) setLoading(false);
+      }
+      await lifecycleRead;
+    });
+  }, [actorId, authController, clearLifecycleAuthorities, loadOverview, projectId, setToast, workspaceReadGate]);
+
+  const loadExecutionTraces = useCallback(() => {
+    const requestedProjectId = projectId;
+    const snapshot = authController.capture();
+    const viewGeneration = workspaceViewGeneration.current;
+    const isCurrentView = () =>
+      workspaceViewGeneration.current === viewGeneration
+      && currentProjectId.current === requestedProjectId
+      && snapshot.actorId === actorId
+      && authController.isCurrent(snapshot);
+    return executionTraceReadGate.run(async () => {
+      if (!isCurrentView()) return;
+      try {
+        const traces = await requestProjectRead(`/projects/${requestedProjectId}/execution-traces`);
+        if (!isCurrentView()) return;
+        setExecutionTraces(traces);
+        setExecutionTraceError(null);
+      } catch (error) {
+        if (!isCurrentView()) return;
+        setExecutionTraceError(traceLoadErrorDescriptor(error, "trace.listLoadFailed"));
+      }
+    });
+  }, [actorId, authController, executionTraceReadGate, projectId]);
 
   useEffect(() => {
     setLoading(true);
@@ -2708,12 +2812,14 @@ function ProjectWorkspace({
     setExecutionTraces([]);
     setExecutionTraceError(null);
     setSelected(null);
+    lastWorkspaceProject.current = null;
     previousTraceRefreshStatus.current = null;
     load({ finishLoading: true, preserveLifecycle: false });
     loadExecutionTraces();
     return () => {
+      workspaceViewGeneration.current += 1;
       detailRequestGeneration.current += 1;
-      executionTraceRequestGeneration.current += 1;
+      overviewRequestGeneration.current += 1;
     };
   }, [load, loadExecutionTraces]);
 
@@ -2726,41 +2832,104 @@ function ProjectWorkspace({
     load();
   }, [load, loading, statusRefreshSequence]);
 
+  const refreshInactiveLifecycle = useCallback(() => {
+    const snapshot = authController.capture();
+    const viewGeneration = workspaceViewGeneration.current;
+    return workspaceReadGate.run(async () => {
+      const generation = detailRequestGeneration.current;
+      const isCurrentRequest = () => workspaceViewGeneration.current === viewGeneration
+        && currentProjectId.current === projectId
+        && snapshot.actorId === actorId && authController.isCurrent(snapshot)
+        && detailRequestGeneration.current === generation;
+      if (!isCurrentRequest()) return null;
+      try {
+        const value = await requestProjectLifecycle(requestProjectRead, projectId);
+        if (!isCurrentRequest()) return null;
+        clearLifecycleAuthorities();
+        setLifecycleRequestState(completeLifecycleRequest(value, generation));
+        return value;
+      } catch (error) {
+        if (isCurrentRequest()) {
+          clearLifecycleAuthorities();
+          setLifecycleRequestState(failLifecycleRequest(error, generation));
+        }
+        return null;
+      }
+    });
+  }, [actorId, authController, clearLifecycleAuthorities, projectId, workspaceReadGate]);
+
+  const viewedStatus = detail?.project?.status;
+  const viewedEpoch = detail?.project?.project_epoch;
+  const viewedProjectId = detail?.project?.id;
+  const detailUnavailable = detailRequestState.status === "unavailable";
   useEffect(() => {
-    if (statusPollTimer.current) window.clearInterval(statusPollTimer.current);
-    statusPollTimer.current = null;
-    if (detail?.project?.status !== "active" || pendingStatusSubmission) return undefined;
-    const timer = window.setInterval(() => {
-      load();
-      loadExecutionTraces();
-    }, 5000);
-    statusPollTimer.current = timer;
+    if (loading || (pendingStatusSubmission && viewedProjectId === projectId && !detailUnavailable)) {
+      return undefined;
+    }
+    const viewGeneration = workspaceViewGeneration.current;
+    let lastLifecycle = null;
+    let reconciliationAttempts = 0;
+    const stop = startSerialRefresh(async () => {
+      const inFlight = workspaceReadGate.current;
+      if (inFlight) {
+        await inFlight;
+        return true;
+      }
+      if (viewedStatus === "active" || !hasCurrentProjectDetail(
+        detailRequestStateRef.current, projectId, detailRequestGeneration.current,
+      )) {
+        await load({ refreshOverview: false, silent: true });
+        return true;
+      }
+      const currentLifecycle = lifecycleViewAuthorityRef.current?.lifecycle;
+      if (currentLifecycle?.can_resume) {
+        void loadExecutionTraces();
+        return false;
+      }
+      const previous = currentLifecycle ?? lastLifecycle;
+      const followingReconciliation = needsInactiveReconciliationFollowUp(previous);
+      reconciliationAttempts = followingReconciliation ? reconciliationAttempts + 1 : 0;
+      const value = await refreshInactiveLifecycle();
+      if (workspaceViewGeneration.current !== viewGeneration) return false;
+      if (workspaceReadGate.current) return true;
+      if (value && !projectDetailMatchesLifecycle(
+        detailRequestStateRef.current, value, projectId, detailRequestGeneration.current,
+      )) {
+        await load({ refreshOverview: false, silent: true });
+        return true;
+      }
+      // Failed reads count toward an existing reconciliation follow-up, but do not establish authority.
+      lastLifecycle = value ?? (followingReconciliation ? previous : null);
+      const keepPolling = shouldContinueWorkspacePolling(
+        detailRequestStateRef.current, lastLifecycle, projectId,
+        detailRequestGeneration.current, reconciliationAttempts,
+      );
+      if (!keepPolling) void loadExecutionTraces();
+      return keepPolling;
+    }, { delayMs: viewedStatus === "active" ? 5000 : 2000 });
+    stopStatusPoll.current = stop;
     return () => {
-      window.clearInterval(timer);
-      if (statusPollTimer.current === timer) statusPollTimer.current = null;
+      stop();
+      if (stopStatusPoll.current === stop) stopStatusPoll.current = null;
     };
-  }, [detail?.project?.status, load, loadExecutionTraces, pendingStatusSubmission]);
-
-  const refreshStoppedDiagnostics = useCallback(async () => {
-    await Promise.all([loadExecutionTraces(), load()]);
-  }, [load, loadExecutionTraces]);
+  }, [detailUnavailable, load, loading, loadExecutionTraces, pendingStatusSubmission, projectId,
+    refreshInactiveLifecycle, viewedStatus, viewedEpoch, viewedProjectId, workspaceReadGate]);
 
   useEffect(() => {
-    const currentStatus = detail?.project?.status || null;
+    const currentStatus = viewedStatus || null;
     const previousStatus = previousTraceRefreshStatus.current;
     previousTraceRefreshStatus.current = currentStatus;
+    if (currentStatus === "active") {
+      return startSerialRefresh(() => Promise.all([loadExecutionTraces(), loadOverview()]), { delayMs: 15000 });
+    }
     if (
       currentStatus !== "stopped"
       || (previousStatus !== "active" && previousStatus !== null)
     ) return undefined;
-    return startBoundedTraceRefresh(refreshStoppedDiagnostics);
-  }, [detail?.project?.status, refreshStoppedDiagnostics]);
+    return startBoundedTraceRefresh(loadExecutionTraces);
+  }, [viewedStatus, loadExecutionTraces, loadOverview]);
 
-  useEffect(() => () => {
-    lifecycleAuthorityRef.current = null;
-    lifecycleViewAuthorityRef.current = null;
-    retryDeclineAuthorityRef.current = null;
-  }, [projectId]);
+  useEffect(() => clearLifecycleAuthorities, [clearLifecycleAuthorities, projectId]);
 
   const project = detail?.project;
   const lifecycleViewAuthority = projectLifecycleViewAuthority(
@@ -2809,10 +2978,7 @@ function ProjectWorkspace({
   };
 
   const submitStatus = (command) => {
-    if (statusPollTimer.current) {
-      window.clearInterval(statusPollTimer.current);
-      statusPollTimer.current = null;
-    }
+    stopStatusPoll.current?.();
     return submitProjectStatus(command);
   };
 
@@ -2993,6 +3159,33 @@ function ProjectWorkspace({
     window.setTimeout(() => document.querySelector(".inspector")?.scrollIntoView({ behavior: "smooth" }), 0);
   };
 
+  const validateExecutionAction = (targetProjectId) => {
+    const authority = lifecycleViewAuthorityRef.current;
+    if (workspaceExecutionActionBlocked(authority, targetProjectId)) {
+      setToast({
+        type: "danger",
+        messageKey: authority?.projectId === targetProjectId
+          ? "lifecycle.unsettledActionBlocked"
+          : "lifecycle.unavailable",
+      });
+      return null;
+    }
+    return authority;
+  };
+
+  const reopenProject = async (description) => {
+    const authority = validateExecutionAction(project.id);
+    if (!authority) return;
+    if (authority.lifecycle.project_status !== "completed") {
+      setToast({ type: "danger", messageKey: "common.operationFailed" });
+      return;
+    }
+    const request = buildProjectReopenRequest(authority.projectId, description);
+    await runAction({ messageKey: "projects.reopened" }, () => apiRequest(request.path, request.options));
+    setModal(null);
+    await load();
+  };
+
   const deleteProject = async () => {
     const ok = await confirmAction({
       title: { messageKey: "projects.deleteTitle" },
@@ -3001,11 +3194,13 @@ function ProjectWorkspace({
       confirmLabel: { messageKey: "projects.deleteConfirm" },
     });
     if (!ok) return;
+    const authority = validateExecutionAction(project.id);
+    if (!authority) return;
     const snapshot = authController.capture();
     await executeAuthFencedDelete(authController, snapshot, {
       actorId,
-      projectId: project.id,
-      send: () => apiRequest(`/projects/${project.id}`, { method: "DELETE" }),
+      projectId: authority.projectId,
+      send: () => apiRequest(`/projects/${authority.projectId}`, { method: "DELETE" }),
       discard: (originActorId, originProjectId) =>
         statusController.discard(originActorId, originProjectId),
       onCurrentSuccess: () => {
@@ -3026,7 +3221,7 @@ function ProjectWorkspace({
     return <EmptyState icon={Loader2} title={t("workspace.loading")} />;
   }
 
-  if (!detail) {
+  if (viewedProjectId !== projectId) {
     return (
       <EmptyState
         icon={AlertTriangle}
@@ -3043,6 +3238,10 @@ function ProjectWorkspace({
   const status = lifecycleViewAuthorityAvailable
     ? lifecycleProgressMeta(t, lifecycle)
     : projectStatusMeta(t, project.status);
+  const executionActionBlocked = workspaceExecutionActionBlocked(lifecycleViewAuthority, project.id);
+  const executionActionBlockedTitle = !lifecycleViewAuthorityAvailable
+    ? t("lifecycle.unavailable")
+    : executionActionBlocked ? t("lifecycle.unsettledActionBlocked") : undefined;
   const pendingStatusTarget = pendingStatusSubmission?.targetStatus;
   const pendingActionLabel = pendingStatusTarget === "stopped"
     ? t("projects.stopAction")
@@ -3111,12 +3310,24 @@ function ProjectWorkspace({
               {t("lifecycle.resumeAction")}
             </button>
           ) : (
-            <button className="ghost-button compact" type="button" onClick={() => setModal("reopen")}>
+            <button
+              className="ghost-button compact"
+              type="button"
+              onClick={() => setModal("reopen")}
+              disabled={executionActionBlocked}
+              title={executionActionBlockedTitle}
+            >
               <RefreshCw size={16} />
               {t("projects.reopen")}
             </button>
           )}
-          <button className="ghost-button compact danger" type="button" onClick={deleteProject}>
+          <button
+            className="ghost-button compact danger"
+            type="button"
+            onClick={deleteProject}
+            disabled={executionActionBlocked}
+            title={executionActionBlockedTitle}
+          >
             <Trash2 size={16} />
             {t("projects.delete")}
           </button>
@@ -3275,16 +3486,7 @@ function ProjectWorkspace({
           title={t("projects.reopenProject")}
           label={t("projects.reopenReason")}
           onClose={() => setModal(null)}
-          onSubmit={async (description) => {
-            await runAction({ messageKey: "projects.reopened" }, () =>
-              apiRequest(`/projects/${project.id}/reopen`, {
-                method: "POST",
-                body: { creator: HUMAN_WORKER, description },
-              }),
-            );
-            setModal(null);
-            await load();
-          }}
+          onSubmit={reopenProject}
         />
       )}
       {modal === "title" && (
@@ -3993,9 +4195,7 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title }) {
     if (documents[executionId] || loadingId === executionId) return;
     setLoadingId(executionId);
     try {
-      const document = await apiRequest(
-        `/projects/${projectId}/executions/${executionId}/trace`,
-      );
+      const document = await requestProjectRead(`/projects/${projectId}/executions/${executionId}/trace`);
       setDocuments((current) => ({ ...current, [executionId]: document }));
       setErrors((current) => ({ ...current, [executionId]: null }));
     } catch (error) {

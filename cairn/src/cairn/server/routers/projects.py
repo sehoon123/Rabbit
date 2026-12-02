@@ -13,8 +13,9 @@ from cairn.server.automation import (
     _decode_bounded_status_event,
     _status_retry_authority_digest,
     _validate_project_status_transition_receipt,
+    cancel_project_executions,
     expire_decision_executions,
-    terminalize_decisions_for_project_completion,
+    finish_project,
 )
 from cairn.server.commands import (
     AUTHORITY_RECEIPT_JSON_CODEC,
@@ -184,6 +185,9 @@ def list_projects():
                 acknowledged_decision_event_seq=row["acknowledged_decision_event_seq"],
                 decide_generation=row["decide_generation"],
                 decision_event_pending=bool(row["decision_event_pending"]),
+                execution_cleanup_pending=(
+                    row["status"] != "active" and _project_execution_cleanup_blocker(conn, row) is not None
+                ),
                 reconciliation_required_count=row["reconciliation_required_count"],
                 reconciliation_required_step_ids=json.loads(
                     row["reconciliation_required_step_ids"]
@@ -514,17 +518,39 @@ def _base_lifecycle_resume_blockers(
         "       AND reconciliation_required = 1) AS reconciliation_required",
         (project_id, project_id, project_id, project_id),
     ).fetchone()
-    cleanup_unconfirmed = any(
+    values = dict(state)
+    values["cleanup_unconfirmed"] = _has_unconfirmed_execution_cleanup(conn, project_id)
+    return [code for code in _LIFECYCLE_BLOCKER_ORDER if values[code]]
+
+
+def _has_unconfirmed_execution_cleanup(conn: sqlite3.Connection, project_id: str) -> bool:
+    return any(
         not exact_cleanup_attestation(conn, project_id, row["execution_id"])
         for row in conn.execute(
             "SELECT execution_id FROM executions WHERE project_id = ? "
             "AND status NOT IN ('claimed','running') AND cleanup_confirmed = 0",
             (project_id,),
-        ).fetchall()
+        )
     )
-    values = dict(state)
-    values["cleanup_unconfirmed"] = cleanup_unconfirmed
-    return [code for code in _LIFECYCLE_BLOCKER_ORDER if values[code]]
+
+
+def _project_execution_cleanup_blocker(conn: sqlite3.Connection, project: sqlite3.Row) -> str | None:
+    if project["decide_worker"] is not None or conn.execute(
+        "SELECT 1 FROM executions WHERE project_id = ? AND status IN ('claimed', 'running') LIMIT 1",
+        (project["id"],),
+    ).fetchone() is not None:
+        return "active_execution"
+    if _has_unconfirmed_execution_cleanup(conn, project["id"]):
+        return "cleanup_unconfirmed"
+    return None
+
+
+def _require_project_execution_cleanup(conn: sqlite3.Connection, project: sqlite3.Row) -> None:
+    blocker = _project_execution_cleanup_blocker(conn, project)
+    if blocker == "active_execution":
+        raise HTTPException(409, "Project has active executions. Stop it before continuing.")
+    if blocker == "cleanup_unconfirmed":
+        raise HTTPException(409, "Project execution cleanup has not been confirmed.")
 
 
 def _strict_event_payload(row: sqlite3.Row) -> dict[str, object] | None:
@@ -1081,7 +1107,11 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
 @router.delete("/projects/{project_id}", status_code=204)
 def delete_project(project_id: str):
     with get_conn() as conn:
-        check_project_mutable(conn, project_id)
+        conn.execute("BEGIN IMMEDIATE")
+        project = check_project_mutable(conn, project_id)
+        expire_decide_leases(conn, project_id)
+        project = get_project_or_404(conn, project_id)
+        _require_project_execution_cleanup(conn, project)
         conn.execute(
             "UPDATE receipts SET project_id = NULL "
             "WHERE scope_key = 'project-create' AND project_id = ?",
@@ -1166,63 +1196,9 @@ def _stop_project(
     if transitioned.rowcount != 1:
         raise _project_epoch_conflict()
 
-    executions = conn.execute(
-        "SELECT execution_id, kind, step_id, worker, generation FROM executions "
-        "WHERE project_id = ? AND status IN ('claimed', 'running') ORDER BY rowid",
-        (project_id,),
-    ).fetchall()
-    for execution in executions:
-        cancelled = conn.execute(
-            "UPDATE executions SET status = 'cancelled', finished_at = ?, revoked_at = ?, "
-            "reason = 'project_stopped' WHERE execution_id = ? AND project_id = ? "
-            "AND status IN ('claimed', 'running')",
-            (now, now, execution["execution_id"], project_id),
-        )
-        if cancelled.rowcount != 1:
-            continue
-        if execution["kind"] == "execute":
-            step_state = conn.execute(
-                "SELECT generation, active_execution_id FROM steps WHERE id = ? AND project_id = ?",
-                (execution["step_id"], project_id),
-            ).fetchone()
-            if step_state is not None and step_state["active_execution_id"] == execution["execution_id"]:
-                if step_state["generation"] != execution["generation"]:
-                    raise RuntimeError("active execution generation mismatch during stop")
-                fenced = conn.execute(
-                    "UPDATE steps SET generation = generation + 1, active_execution_id = NULL, "
-                    "worker = NULL, last_heartbeat_at = NULL, reconciliation_required = 1 "
-                    "WHERE id = ? AND project_id = ? AND generation = ? "
-                    "AND active_execution_id = ?",
-                    (
-                        execution["step_id"],
-                        project_id,
-                        execution["generation"],
-                        execution["execution_id"],
-                    ),
-                )
-                if fenced.rowcount != 1:
-                    raise RuntimeError("active execution pointer changed during stop")
-        _record_lifecycle_event(
-            conn,
-            project_id=project_id,
-            event_type="execution.cancelled",
-            execution_id=execution["execution_id"],
-            actor_id=actor_id,
-            created_at=now,
-            payload={
-                "reason": "project_stopped",
-                **({"step_id": execution["step_id"]} if execution["step_id"] else {}),
-            },
-        )
-
-    # Compatibility only: old display claims have no execution tuple to fence.
-    conn.execute(
-        "UPDATE steps SET worker = NULL, last_heartbeat_at = NULL "
-        "WHERE project_id = ? AND active_execution_id IS NULL "
-        "AND to_fact_id IS NULL AND concluded_at IS NULL",
-        (project_id,),
+    cancel_project_executions(
+        conn, project_id=project_id, actor_id=actor_id, now=now, reason="project_stopped",
     )
-    clear_project_decide(conn, project_id)
     transition_kind = interruption_policy or "manual"
     stop_payload: dict[str, object] = {
         "previous_status": "active",
@@ -1631,6 +1607,7 @@ def _reject_automated_decision_overlap(conn: sqlite3.Connection, project_id: str
 @router.post("/projects/{project_id}/decide/claim", response_model=ProjectMeta)
 def claim_project_decide(project_id: str, body: DecideClaimRequest):
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         check_project_active(conn, project_id)
         expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
@@ -1756,20 +1733,7 @@ def complete_project(
             )
 
         if check_all_top_goals_completed(conn, project_id):
-            terminalize_decisions_for_project_completion(
-                conn, project_id=project_id, actor_id=actor_id, now=now
-            )
-            completed = conn.execute(
-                "UPDATE projects SET status = 'completed', project_epoch = project_epoch + 1 "
-                "WHERE id = ? AND status = 'active'",
-                (project_id,),
-            )
-            if completed.rowcount != 1:
-                raise HTTPException(409, "Project status changed concurrently")
-            conn.execute(
-                "UPDATE steps SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",
-                (project_id,),
-            )
+            finish_project(conn, project_id=project_id, actor_id=actor_id, now=now)
         record_planning_change(
             conn,
             project_id,
@@ -1780,6 +1744,7 @@ def complete_project(
                 "goal_id": goal["id"],
                 "source_facts": bounded_id_metadata(body.from_),
             },
+            created_at=now,
         )
 
         updated_goal = conn.execute(
@@ -1795,7 +1760,8 @@ def reopen_project(project_id: str, body: ReopenRequest, request: Request):
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         expire_decide_leases(conn, project_id)
-        check_project_completed(conn, project_id)
+        project = check_project_completed(conn, project_id)
+        _require_project_execution_cleanup(conn, project)
 
         now = utcnow()
         fact_id = next_fact_id(conn, project_id)

@@ -6,10 +6,18 @@ function clientMessageError(messageKey, messageParams = {}) {
 }
 
 export async function apiRequest(path, options = {}) {
-  const { method = "GET", body, headers = {}, receiptBacked = false } = options;
+  const {
+    method = "GET",
+    body,
+    headers = {},
+    receiptBacked = false,
+    timeoutMs = null,
+  } = options;
+  const signal = timeoutMs === null ? undefined : AbortSignal.timeout(timeoutMs);
   const response = await fetch(path, {
     method,
     credentials: "same-origin",
+    signal,
     headers: {
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       ...headers,
@@ -28,6 +36,7 @@ export async function apiRequest(path, options = {}) {
     try {
       payload = await response.json();
     } catch {
+      signal?.throwIfAborted();
       if (response.ok) {
         const error = clientMessageError(
           receiptBacked ? "api.incompleteReceipt" : "api.incompleteUncertain",
@@ -39,7 +48,10 @@ export async function apiRequest(path, options = {}) {
       payload = null;
     }
   } else {
-    payload = await response.text().catch(() => "");
+    payload = await response.text().catch(() => {
+      signal?.throwIfAborted();
+      return "";
+    });
   }
 
   if (!response.ok) {

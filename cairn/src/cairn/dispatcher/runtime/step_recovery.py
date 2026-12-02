@@ -102,7 +102,11 @@ class StepRecoveryStore:
     ) -> dict:
         if (not isinstance(value, dict) or value.get('project_id') != project_id
                 or value.get('step_id') != step_id or value.get('version') != 1
-                or value.get('status') not in {'claim_pending', 'running', 'summary_pending', 'commit_pending', 'runtime_event_pending', 'cleanup_event_pending', 'needs_attention', 'done'}):
+                or value.get('status') not in {
+                    'claim_pending', 'submit_pending', 'running', 'summary_pending',
+                    'commit_pending', 'runtime_event_pending', 'cleanup_event_pending',
+                    'needs_attention', 'done',
+                }):
             raise ValueError('invalid checkpoint')
         if value.get('cleanup_observation') is not None:
             validate_cleanup_observation(value['cleanup_observation'])
@@ -238,7 +242,7 @@ class StepRecoveryStore:
             value['status'] == 'claim_pending'
             or (value['status'] == 'needs_attention' and value.get('execution_id') is None)
         )
-        if pre_claim_record:
+        if pre_claim_record or value['status'] == 'submit_pending':
             if (not isinstance(value.get('instance'), list)
                     or len(value['instance']) != 2
                     or not all(isinstance(item, str) and item for item in value['instance'])
@@ -248,14 +252,37 @@ class StepRecoveryStore:
                     or not isinstance(value.get('release_key'), str) or not value['release_key']
                     or not isinstance(value.get('created_at'), (int, float))
                     or not math.isfinite(value['created_at'])):
-                raise ValueError('invalid pending claim')
-        elif (not isinstance(value.get('execution_id'), str)
+                raise ValueError('invalid pending claim or submission')
+        if not pre_claim_record and (
+                not isinstance(value.get('execution_id'), str)
                 or not value['execution_id']
                 or not isinstance(value.get('project_epoch'), int)
                 or value['project_epoch'] < 0
                 or not isinstance(value.get('generation'), int)
                 or value['generation'] < 1):
             raise ValueError('invalid execution identity')
+        if value['status'] == 'submit_pending':
+            if (
+                type(value.get('claim_project_epoch')) is not int
+                or value['claim_project_epoch'] != value['project_epoch']
+                or type(value['project_epoch']) is not int
+                or type(value['generation']) is not int
+                or type(value.get('graph_yaml')) is not str
+                or len(value['submission_key']) > 128 or len(value['release_key']) > 128
+                or runtime_seq != 0 or value['runtime_terminal_recorded']
+                or value.get('cleanup_confirmed') is True
+                or any(value.get(field) is not None for field in (
+                    'session', 'payload', 'cleanup_observation', 'cleanup_payload',
+                    'runtime_event', 'cleanup_event',
+                ))
+            ):
+                raise ValueError('invalid pre-launch submission')
+            ExecuteIdentity.from_headers({
+                'X-Rabbit-Execution-Id': value['execution_id'],
+                'X-Rabbit-Project-Epoch': str(value['project_epoch']),
+                'X-Rabbit-Generation': str(value['generation']),
+                'X-Rabbit-Lease-Expires-At': value['lease_expires_at'],
+            })
         if value['status'] == 'runtime_event_pending':
             event = _RUNTIME_EVENT_ADAPTER.validate_python(
                 value.get('runtime_event'), strict=True,
@@ -445,7 +472,7 @@ class StepRecoveryStore:
     def eligible(record: dict | None) -> bool:
         if record is None:
             return True
-        if record.get('status') == 'claim_pending':
+        if record.get('status') in {'claim_pending', 'submit_pending'}:
             return record.get('retry_after', 0) <= time.time()
         if record.get('status') in {'runtime_event_pending', 'cleanup_event_pending'}:
             return record.get('retry_after', 0) <= time.time()

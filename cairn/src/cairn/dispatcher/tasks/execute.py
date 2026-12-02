@@ -245,7 +245,8 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
                      worker, identity: ExecuteIdentity, release_key: str, commit_key: str,
                      cancellation, *, recovery_store=None, tool_recovery_store=None,
                      tool_recovery_path=None,
-                     resolved_local_command: tuple[str, ...] | None = None) -> str:
+                     resolved_local_command: tuple[str, ...] | None = None,
+                     expected_submit_digest: str | None = None) -> str:
     trace_recorder = TraceRecorder(worker)
     trace_spool = (
         prepare_trace_spool_best_effort(
@@ -281,6 +282,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
             tool_recovery_store=tool_recovery_store,
             tool_recovery_path=tool_recovery_path,
             resolved_local_command=resolved_local_command,
+            expected_submit_digest=expected_submit_digest,
             trace_recorder=trace_recorder,
         )
         return outcome
@@ -393,10 +395,13 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
                       cancellation, *, recovery_store=None, tool_recovery_store=None,
                       tool_recovery_path=None,
                       resolved_local_command: tuple[str, ...] | None,
+                      expected_submit_digest: str | None = None,
                       trace_recorder: TraceRecorder) -> str:
     pid = project.project.id
     runtime_observation: dict[str, dict[str, object | None]] = {}
     if recovery_store is None:
+        if expected_submit_digest is not None:
+            return "needs_attention"
         runtime_terminal_key = uuid.uuid4().hex
         result = _run_execute_task_once(
             config, client, container_manager, project, export_yaml, step, worker,
@@ -417,6 +422,13 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
         return result
 
     record = recovery_store.for_step(project, step)
+    if expected_submit_digest is not None:
+        stored, digest = recovery_store.load_with_digest(pid, step.id)
+        if (
+            record is None or record.get("status") != "submit_pending"
+            or digest != expected_submit_digest or stored != record
+        ):
+            return "needs_attention"
     if record is not None and isinstance(record.get("cleanup_observation"), dict):
         runtime_observation["cleanup_observation"] = dict(record["cleanup_observation"])
     if record is not None and record.get("reason") == "checkpoint_unreadable":
@@ -510,6 +522,18 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
     if record is not None and record.get("commit_key") != commit_key:
         checkpoint(status="needs_attention", reason="commit_key_changed")
         return "needs_attention"
+    if record is not None and record.get("status") == "submit_pending":
+        if expected_submit_digest is None or record["release_key"] != release_key:
+            return "needs_attention"
+        # Only a still-exact pre-launch record may cross this boundary. No
+        # backend work or heartbeat may start unless this write succeeds.
+        try:
+            if not recovery_store.save_if_digest({**record, "status": "running"}, expected_submit_digest):
+                return "needs_attention"
+        except Exception:
+            LOG.exception("Execute running checkpoint failed project=%s step=%s", pid, step.id)
+            return "needs_attention"
+        record["status"] = "running"
     if record is None:
         if task_worker_identity is None:
             best_effort_release(
@@ -718,6 +742,9 @@ def _run_pi_sdk_task(
         identity,
         config.runtime.interval,
     )
+    if cancellation.is_cancelled or not lease.admit() or cancellation.is_cancelled:
+        best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
+        return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
     lease.start()
     lease_stopped = False
     domain_finished = False
@@ -843,6 +870,7 @@ def _run_pi_sdk_task(
             deadline_monotonic=deadline,
             on_domain_finish=finished,
             on_process_launch=process_launching,
+            pre_start_admission=lease.admit,
             lease=lease,
             linux_supervisor_store=linux_supervisor_store,
         )
@@ -942,6 +970,18 @@ def _run_execute_task_once(
     runtime_observation=None,
     trace_recorder: TraceRecorder,
 ) -> str:
+    if recovery and recovery.get("payload"):
+        checkpoint(commit_attempts=recovery.get("commit_attempts", 0) + 1)
+        _, data = validate_execute_payload({"accepted": True, "data": recovery["payload"]})
+        return write_conclude_result(
+            client, project.project.id, step.id, worker.name,
+            data["description"], identity, commit_key,
+            finding=data.get("finding"), source="commit_replay",
+        )
+
+    if cancellation.is_cancelled:
+        best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
+        return "cancelled"
     if worker.type == "pi" and worker.pi_execute_backend == "sdk":
         return _run_pi_sdk_task(
             config, client, container_manager, project, export_yaml, step, worker,
@@ -952,14 +992,18 @@ def _run_execute_task_once(
             runtime_observation=runtime_observation if runtime_observation is not None else {},
         )
 
-    if recovery and recovery.get("payload"):
-        checkpoint(commit_attempts=recovery.get("commit_attempts", 0) + 1)
-        _, data = validate_execute_payload({"accepted": True, "data": recovery["payload"]})
-        return write_conclude_result(
-            client, project.project.id, step.id, worker.name,
-            data["description"], identity, commit_key,
-            finding=data.get("finding"), source="commit_replay",
-        )
+    lease = HeartbeatLease.for_step(
+        client,
+        project.project.id,
+        step.id,
+        worker.name,
+        identity,
+        config.runtime.interval,
+    )
+    # A replayed receipt was current before the running checkpoint CAS, not necessarily now.
+    if cancellation.is_cancelled or not lease.admit() or cancellation.is_cancelled:
+        best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
+        return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
 
     driver = get_driver(worker.type, config.runtime.execution)
     if (
@@ -975,14 +1019,6 @@ def _run_execute_task_once(
         driver = driver.with_frozen_local_command(resolved_local_command)
     task_started = time.perf_counter()
     healthcheck_timeout = config.runtime.healthcheck_timeout
-    lease = HeartbeatLease.for_step(
-        client,
-        project.project.id,
-        step.id,
-        worker.name,
-        identity,
-        config.runtime.interval,
-    )
     lease.start()
     try:
         container_name = container_manager.ensure_running(project.project.id)
@@ -1153,6 +1189,9 @@ def _run_execute_task_once(
             checkpoint(interruption_reason="process_exit")
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "failed"
+    except WorkerProcessAdmissionError:
+        best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
+        return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
     except Exception:
         LOG.exception("执行任务崩溃 项目=%s 步骤=%s", project.project.id, step.id)
         if recovery and recovery.get("payload"):
@@ -1467,6 +1506,7 @@ def _run_process(
     return run_worker_process(
         container_manager, container_name, worker, argv,
         phase=phase, timeout_seconds=timeout, lease=lease, cancellation=cancellation,
+        pre_start_admission=lambda: not cancellation.is_cancelled and lease.admit(),
         driver=driver, trace_recorder=trace_recorder,
         cleanup_attempt=cleanup_attempt,
     )

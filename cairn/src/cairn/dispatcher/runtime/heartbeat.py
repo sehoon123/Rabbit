@@ -126,11 +126,35 @@ class HeartbeatLease:
         with self._lock:
             return self._failure
 
+    def admit(self) -> bool:
+        """Require a successful synchronous heartbeat; admission has no grace period."""
+        if self.failure is not None:
+            return False
+        result = self._send_heartbeat()
+        if result is None:
+            return False
+        if not result.ok or result.status_code != 200:
+            self._fail(result.status_code or None, result.text)
+            return False
+        return self.failure is None
+
+    def _send_heartbeat(self) -> ApiResult | None:
+        try:
+            result = self._heartbeat()
+        except Exception as exc:
+            LOG.error("Heartbeat callback failed scope=%s type=%s", self._scope, type(exc).__name__)
+            self._fail(None, "heartbeat callback failed")
+            return None
+        if result.ok:
+            self._last_success_at = time.monotonic()
+        return result
+
     def _run(self) -> None:
         while not self._stop.wait(self._interval):
-            result = self._heartbeat()
+            result = self._send_heartbeat()
+            if result is None:
+                return
             if result.ok:
-                self._last_success_at = time.monotonic()
                 continue
             if result.status_code in (403, 409):
                 self._fail(result.status_code, result.text)
@@ -154,7 +178,10 @@ class HeartbeatLease:
             # Forward under the publication lock so a recorded lease failure can
             # never precede the process-local launch veto.
             if process is not None:
-                process.kill()
+                try:
+                    process.kill()
+                except Exception:
+                    LOG.exception("Failed to forward heartbeat lease failure to process")
             self._failure = HeartbeatFailure(status_code, text)
         LOG.warning(
             "心跳失败 scope=%s 工人=%s 状态=%s",

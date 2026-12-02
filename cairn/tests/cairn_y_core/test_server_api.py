@@ -19,7 +19,7 @@ from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.server import commands, db
 from cairn.server.app import app
-from conftest import TEST_INTERNAL_TOKEN, configure_authenticated_test_client
+from conftest import TEST_INTERNAL_TOKEN, configure_authenticated_test_client, confirm_test_execution_cleanup
 
 
 @pytest.fixture
@@ -486,7 +486,7 @@ def test_project_workflow_create_conclude_complete_and_reopen(client: TestClient
     detail = client.get(f"/projects/{project_id}").json()
     assert detail["project"]["status"] == "completed"
 
-    # Reopen
+    confirm_test_execution_cleanup(client, project_id, claim)
     response = client.post(
         f"/projects/{project_id}/reopen",
         json={"description": "human correction", "creator": "human"},
@@ -526,6 +526,7 @@ def test_complete_reopen_does_not_treat_fenced_execute_as_running_or_queued(
         json={"from": ["origin"], "description": "done", "worker": "decider"},
     )
     assert completed.status_code == 200, completed.text
+    confirm_test_execution_cleanup(client, project_id, claim)
     reopened = client.post(
         f"/projects/{project_id}/reopen",
         json={"description": "more work", "creator": "human"},
@@ -544,14 +545,12 @@ def test_complete_reopen_does_not_treat_fenced_execute_as_running_or_queued(
     assert detail.status_code == 200, detail.text
     assert detail.headers["X-Rabbit-Scheduling-Unclaimed-Step-Count"] == "0"
     assert detail.headers["X-Rabbit-Scheduling-Step-Generations-Format"] == "claimable-v2"
-    assert step_id not in json.loads(
-        detail.headers["X-Rabbit-Scheduling-Step-Generations"]
-    )
     scheduling = validate_scheduling_project_response(
         detail.json(), detail.headers, project_id=project_id,
     )
     assert scheduling.unclaimed_step_count == 0
-    assert scheduling.step_generations == {}
+    assert scheduling.authoritative_ordinary_step_generations == {}
+    assert step_id in scheduling.reconciliation_required_step_ids
     assert scheduling.decision_trigger == "initial"
     lifecycle = client.get(f"/projects/{project_id}/lifecycle")
     assert lifecycle.status_code == 200, lifecycle.text

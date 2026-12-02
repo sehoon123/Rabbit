@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -945,6 +946,21 @@ def _deliver_decision_cleanup(
             cleanup_grant.release_send_boundary()
 
 
+def decision_cleanup_verification_available(linux_store) -> bool:
+    return linux_store is not None or sys.platform == "win32"
+
+
+def prior_decision_cleanup_unconfirmed(record: dict, linux_store) -> bool:
+    observation = record.get("cleanup_observation")
+    return (
+        bool(observation and observation.get("process_count"))
+        and decision_cleanup_verification_available(linux_store)
+        and verified_cleanup_payload(
+            record, "decide", linux_store, cleanup_payload(observation),
+        ) is None
+    )
+
+
 def run_decide_task(
     config: DispatchConfig,
     client: CairnClient,
@@ -1045,11 +1061,9 @@ def _run_decide_task(
     if record is None or not _same_identity(record, identity):
         return "needs_attention"
     _restore_decision_cleanup_observation(record, runtime_observation)
-    if (
-        isinstance(record.get("cleanup_observation"), dict)
-        and record["cleanup_observation"].get("version") != 2
-        and getattr(container_manager, "linux_supervisor_store", None) is not None
-    ):
+    observation = record.get("cleanup_observation")
+    linux_store = getattr(container_manager, "linux_supervisor_store", None)
+    if isinstance(observation, dict) and observation.get("version") != 2 and linux_store is not None:
         record.update(
             status="needs_attention",
             reason="legacy_cleanup_observation_unresolved",
@@ -1098,6 +1112,21 @@ def _run_decide_task(
             record.update(status="needs_attention", reason="legacy_context_unpinned")
             recovery_store.save(record)
             return "needs_attention"
+        if config.runtime.execution == "local":
+            if prior_decision_cleanup_unconfirmed(record, linux_store):
+                record.update(
+                    status="needs_attention", reason="prior_decision_cleanup_unconfirmed", retry_after=0,
+                )
+                recovery_store.save(record)
+                return "needs_attention"
+            if (
+                observation and observation.get("process_count")
+                and not decision_cleanup_verification_available(linux_store)
+            ):
+                LOG.warning(
+                    "Decision cleanup cannot be verified on this platform; continuing project=%s execution=%s",
+                    project_id, identity.execution_id,
+                )
 
         snapshot_bytes = record["snapshot_json"].encode("utf-8")
         try:
@@ -1122,6 +1151,8 @@ def _run_decide_task(
                 reason="decision_context_pin_mismatch",
             )
 
+        if cancellation.is_cancelled:
+            return _release_pending(client, recovery_store, record, identity, "cancelled")
         refreshed_identity = _admit_running_decision(
             client, recovery_store, record, identity,
         )
@@ -1316,9 +1347,7 @@ def _run_decide_task(
                             identity.execution_id, identity.project_epoch,
                             identity.generation, identity.snapshot_sha256, "decide",
                         ),
-                        allow_legacy_aggregate=(
-                            getattr(container_manager, "linux_supervisor_store", None) is None
-                        ),
+                        allow_legacy_aggregate=linux_store is None,
                     )
                     try:
                         result = run_worker_process(

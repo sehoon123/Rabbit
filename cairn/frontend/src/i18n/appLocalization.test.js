@@ -590,7 +590,7 @@ test("project and campaign evidence models preserve raw identity without pretran
   assert.strictEqual(campaignModel.lead, campaign.lead);
   assert.deepEqual(project, projectBefore);
   assert.deepEqual(campaign, campaignBefore);
-  assert.match(projectsSource, /if \(isCurrentRequest\(\)\) setProjects\(nextProjects\);/);
+  assert.match(projectsSource, /if \(isCurrentRequest\(\)\) \{\s*projectsRef\.current = nextProjects;\s*setProjects\(nextProjects\);/);
   assert.match(projectsSource, /const evidence = projectCardEvidenceModel\(project\);/);
   assert.match(projectsSource, /<strong>\{evidence\.title\}<\/strong>/);
   assert.match(projectsSource, /id: evidence\.id,/);
@@ -611,7 +611,7 @@ test("project async and confirmation descriptors resolve with the current locale
   assert.match(projectsSource, /runAction\(\{ messageKey: "projects\.reopened" \},/);
   assert.match(projectsSource, /defaultValue=\{PROJECT_REOPEN_DESCRIPTION_SEED\}/);
   assert.match(projectsSource, /cancelLabel=\{t\("common\.cancel"\)\}/);
-  assert.match(projectsSource, /buildProjectReopenRequest\(project\.id, description\)/);
+  assert.match(projectsSource, /buildProjectReopenRequest\(currentProject\.id, description\)/);
   assert.equal(appSource.match(/cancelLabel=\{t\("common\.cancel"\)\}/g)?.length, 1);
   assert.match(textActionModalSource, /resolvedCancelLabel = cancelLabel \|\| t\("common\.cancel"\)/);
   assert.match(textActionModalSource, /resolvedSubmitLabel = submitLabel \|\| t\("intent\.save"\)/);
@@ -636,11 +636,14 @@ test("project async and confirmation descriptors resolve with the current locale
     messageParams: { title: "원문 제목" },
   };
   const reopenSuccess = { messageKey: "projects.reopened" };
+  const unsettledFailure = { messageKey: "lifecycle.unsettledActionBlocked" };
   let currentTranslator = createTranslator("ko-KR");
   assert.equal(resolveLocalizedMessage(loadFailure, currentTranslator), "프로젝트를 불러오지 못했습니다");
   assert.match(resolveLocalizedMessage(deleteConfirmation, currentTranslator), /원문 제목/);
   assert.equal(resolveLocalizedMessage(reopenSuccess, currentTranslator), "프로젝트를 다시 열었습니다");
+  const koreanUnsettledFailure = resolveLocalizedMessage(unsettledFailure, currentTranslator);
   currentTranslator = createTranslator("en");
+  assert.notEqual(resolveLocalizedMessage(unsettledFailure, currentTranslator), koreanUnsettledFailure);
   assert.equal(resolveLocalizedMessage(loadFailure, currentTranslator), "Failed to load projects");
   assert.equal(resolveLocalizedMessage(reopenSuccess, currentTranslator), "Project reopened");
   assert.equal(
@@ -672,6 +675,7 @@ test("ProjectsPage, ProjectCard, and ProjectCampaignPreview use literal dictiona
     "projects.deleteConfirm",
     "projects.deleted",
     "projects.reopened",
+    "lifecycle.unsettledActionBlocked",
   ];
 
   assert.ok(keys.length > 0);

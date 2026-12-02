@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -45,6 +46,8 @@ from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.runtime_terminal import (
     CleanupAttempt,
     LegacyCleanupAttempt,
+    WINDOWS_JOB_CLEANUP_SUPERVISOR,
+    begin_cleanup_observation,
     cleanup_payload,
 )
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
@@ -2111,6 +2114,78 @@ def test_decide_final_admission_renews_before_start_and_commit_clears_attempts(
     assert process.started
     assert saved["status"] == "commit_pending"
     assert "authority_attempts" not in saved
+
+
+@pytest.mark.parametrize("backend", ["linux-store", "windows-job", "windows-job-without-proof"])
+def test_decision_with_unconfirmed_prior_attempt_never_launches(monkeypatch, tmp_path, backend) -> None:
+    config = make_config()
+    config.runtime.execution = "local"
+    project = make_project()
+    client = FakeClient(project)
+    containers = FakeContainerManager()
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    if backend == "linux-store":
+        containers.linux_supervisor_store = LinuxSupervisorStore(tmp_path / "linux")
+        begin_cleanup_observation(record)
+    else:
+        monkeypatch.setattr(decide, "sys", SimpleNamespace(platform="win32"), raising=False)
+        has_proof = backend == "windows-job"
+        record.update(
+            cleanup_observation={
+                "process_count": 1,
+                "confirmed_count": 1,
+                "confirmed_empty": has_proof,
+                "pipes_drained": True,
+                "supervisor_id": WINDOWS_JOB_CLEANUP_SUPERVISOR if has_proof else None,
+            },
+            cleanup_delivery_blocked=has_proof,
+        )
+    store.save(record)
+    monkeypatch.setattr(decide, "run_worker_process", lambda *_a, **_kw: pytest.fail("prior attempt is still unconfirmed"))
+
+    outcome = decide.run_decide_task(
+        config, client, containers, project.project.id, config.workers[0], identity,
+        record["release_key"], record["commit_key"], TaskCancellation(), store,
+    )
+    assert outcome == "needs_attention"
+    saved = store.load(project.project.id)
+    assert saved["cleanup_observation"] == record["cleanup_observation"]
+    assert saved["reason"] == "prior_decision_cleanup_unconfirmed"
+
+
+def test_decision_with_unverifiable_legacy_cleanup_can_launch(monkeypatch, tmp_path, caplog) -> None:
+    monkeypatch.setattr(decide, "sys", SimpleNamespace(platform="darwin"), raising=False)
+    config = make_config()
+    config.runtime.execution = "local"
+    project = make_project()
+    client = FakeClient(project)
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    record.update(cleanup_observation={
+        "process_count": 1,
+        "confirmed_count": 1,
+        "confirmed_empty": False,
+        "pipes_drained": True,
+        "supervisor_id": None,
+    })
+    store.save(record)
+    monkeypatch.setattr(
+        decide, "run_worker_process", lambda *_a, **_kw: ProcessResult(
+            0, '{"accepted":true,"data":{"steps":[{"from":["f001"],"description":"next"}]}}', "",
+        ),
+    )
+
+    outcome = decide.run_decide_task(
+        config, client, FakeContainerManager(), project.project.id, config.workers[0], identity,
+        record["release_key"], record["commit_key"], TaskCancellation(), store,
+    )
+
+    assert outcome == "success"
+    assert client.applied_plans
+    saved = store.load(project.project.id)
+    assert saved["status"] == "done"
+    assert saved["cleanup_observation"]["process_count"] == 2
+    assert saved["cleanup_payload"] is None
+    assert caplog.text.count("Decision cleanup cannot be verified on this platform") == 1
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="native Linux recovery")

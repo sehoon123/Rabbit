@@ -1349,6 +1349,7 @@ def run_pi_sdk_execute(
     on_process_launch: Callable[
         [], CleanupAttempt | LegacyCleanupAttempt | None
     ] | None = None,
+    pre_start_admission: Callable[[], bool] | None = None,
     adapter_argv: Sequence[str] | None = None,
     linux_supervisor_store: LinuxSupervisorStore | None = None,
     lease: object | None = None,
@@ -1421,13 +1422,23 @@ def run_pi_sdk_execute(
     cancellation.attach_process(process)
     if lease is not None:
         lease.attach_process(process)
-    try:
-        process.start(lambda: (
+
+    def admission_open() -> bool:
+        return (
             not cancellation.is_cancelled
             and not lease_failed()
             and not process.force_requested
             and time.monotonic() < deadline_monotonic
-        ))
+        )
+
+    def admit_start() -> bool:
+        return admission_open() and (
+            pre_start_admission is None
+            or (pre_start_admission() and admission_open())
+        )
+
+    try:
+        process.start(admit_start)
     except BaseException:
         cancellation.attach_process(None)
         if lease is not None:

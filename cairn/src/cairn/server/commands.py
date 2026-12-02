@@ -117,8 +117,16 @@ def _reject_duplicate_json_members(pairs: list[tuple[str, Any]]) -> dict[str, An
     return value
 
 
+def _reject_non_json_constant(value: str) -> None:
+    raise ValueError(f"non-JSON constant: {value}")
+
+
 def strict_json_loads(value: str | bytes) -> Any:
-    return json.loads(value, object_pairs_hook=_reject_duplicate_json_members)
+    return json.loads(
+        value,
+        object_pairs_hook=_reject_duplicate_json_members,
+        parse_constant=_reject_non_json_constant,
+    )
 
 
 def canonical_json_bytes(value: Any) -> bytes:
@@ -176,6 +184,25 @@ def canonical_request_hash(
     if expected_project_epoch is not None:
         envelope["expected_project_epoch"] = expected_project_epoch
     return hashlib.sha256(canonical_json_bytes(envelope)).hexdigest()
+
+
+def execute_claim_request_hash(
+    path: str, worker: str, *, expected_project_epoch: int | None = None,
+) -> str:
+    return canonical_request_hash(
+        method="POST", path=path, body={"worker": worker}, identity=None,
+        expected_planning_revision=None, expected_project_epoch=expected_project_epoch,
+    )
+
+
+def execute_claim_request_hash_matches(
+    request_hash: str, *, path: str, worker: str, project_epoch: int,
+) -> bool:
+    # A committed claim was either unbound or fenced to the epoch it issued.
+    return any(
+        request_hash == execute_claim_request_hash(path, worker, expected_project_epoch=epoch)
+        for epoch in (None, project_epoch)
+    )
 
 
 @dataclass(frozen=True, slots=True)

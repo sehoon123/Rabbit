@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import codecs
+from contextlib import contextmanager
+import errno
 import json
 import locale
 import math
@@ -81,6 +83,36 @@ class RecoveryNamespaceLock:
                     del self._local.handle
         finally:
             self._thread_lock.release()
+
+
+@contextmanager
+def local_dispatcher_lock(runtime_root: Path):
+    """Hold exclusive local Dispatcher ownership without waiting for a peer."""
+    root = runtime_root / "dispatcher-instance"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    restrict_private_directory(root)
+    path = root / ".lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise RuntimeError("Local Dispatcher lock is not a regular file")
+        try:
+            if PLATFORM_NAME == "posix":
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                import msvcrt
+
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            raise RuntimeError(f"A local Dispatcher already owns runtime root {runtime_root}") from exc
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

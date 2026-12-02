@@ -17,6 +17,8 @@ from cairn.server.commands import (
     StoredReceipt,
     canonical_json_bytes,
     canonical_request_hash,
+    execute_claim_request_hash,
+    execute_claim_request_hash_matches,
     load_receipt,
     receipt_authority_digest,
     record_receipt,
@@ -365,13 +367,6 @@ def _require_execute_committed_authority(
             f"/projects/{project_id}/steps/{step_id}/claim",
             f"/projects/{project_id}/intents/{step_id}/claim",
         }
-        expected_hash = canonical_request_hash(
-            method="POST",
-            path=stored["path"],
-            body={"worker": worker},
-            identity=None,
-            expected_planning_revision=None,
-        )
         claim_digest = receipt_authority_digest(
             scope_key=stored["scope_key"], project_id=stored["project_id"],
             actor_id=stored["actor_id"], submission_key=stored["submission_key"],
@@ -399,7 +394,10 @@ def _require_execute_committed_authority(
             or stored["actor_id"] != current["owner_actor"]
             or type(stored["submission_key"]) is not str
             or not stored["submission_key"]
-            or stored["request_hash"] != expected_hash
+            or not execute_claim_request_hash_matches(
+                stored["request_hash"], path=stored["path"], worker=worker,
+                project_epoch=project_epoch,
+            )
             or stored["method"] != "POST"
             or stored["path"] not in expected_paths
             or stored["execution_id"] != execution_id
@@ -749,6 +747,9 @@ def claim(
     submission_key: Annotated[
         str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
     ],
+    expected_project_epoch: Annotated[
+        int | None, Header(alias="X-Rabbit-Expected-Project-Epoch", ge=0, le=2**53 - 1)
+    ] = None,
 ):
     receipt_only = getattr(request.scope.get("route"), "path", None) == (
         "/projects/{project_id}/steps/{step_id}/claim/receipt"
@@ -758,12 +759,8 @@ def claim(
         raise HTTPException(403, "Execute claims require authenticated host authority")
     path = f"/projects/{project_id}/steps/{step_id}/claim"
     try:
-        request_hash = canonical_request_hash(
-            method="POST",
-            path=path,
-            body=body.model_dump(mode="json"),
-            identity=None,
-            expected_planning_revision=None,
+        request_hash = execute_claim_request_hash(
+            path, body.worker, expected_project_epoch=expected_project_epoch,
         )
     except rfc8785.CanonicalizationError as exc:
         raise HTTPException(422, "Request cannot be canonicalized") from exc
@@ -771,7 +768,8 @@ def claim(
     replayed = False
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        check_execute_claim_target(conn, project_id, step_id)
+        if expected_project_epoch is None:
+            check_execute_claim_target(conn, project_id, step_id)
         try:
             receipt = load_receipt(
                 conn,
@@ -792,6 +790,8 @@ def claim(
         ) as exc:
             raise HTTPException(409, "Execute claim receipt is invalid") from exc
 
+        if expected_project_epoch is not None and (receipt is not None or receipt_only):
+            check_execute_claim_target(conn, project_id, step_id)
         if receipt is not None:
             current_identity = require_current_claim_receipt(
                 conn,
@@ -849,6 +849,7 @@ def claim(
                 step_id=step_id,
                 worker=body.worker,
                 owner_actor=actor_id,
+                expected_project_epoch=expected_project_epoch,
             )
             result = step_to_model(conn, row, project_id)
             metadata = {

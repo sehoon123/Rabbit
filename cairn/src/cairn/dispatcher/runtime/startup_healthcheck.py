@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
@@ -27,17 +28,34 @@ def run_startup_healthchecks(
     config: DispatchConfig,
     *,
     show_commands: bool = False,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> list[StartupHealthcheckResult]:
+    should_stop = stop_requested or (lambda: False)
+    if should_stop():
+        return []
+
+    def check_if_running(worker: WorkerConfig) -> StartupHealthcheckResult | None:
+        # A queued future may start after shutdown even if submission was allowed.
+        if should_stop():
+            return None
+        return _check_worker(config, worker)
+
     workers = [worker for worker in config.workers if worker.enabled]
     parallelism = max(1, min(len(workers), config.runtime.max_workers, 8))
     LOG.info("[*] Startup healthcheck: workers=%s parallelism=%s", len(workers), parallelism)
     with ThreadPoolExecutor(max_workers=parallelism) as executor:
-        future_map = {executor.submit(_check_worker, config, worker): worker.name for worker in workers}
+        future_map = {}
+        for worker in workers:
+            if should_stop():
+                break
+            future_map[executor.submit(check_if_running, worker)] = worker.name
         results: list[StartupHealthcheckResult] = []
         for future in as_completed(future_map):
             worker_name = future_map[future]
             try:
-                results.append(future.result())
+                result = future.result()
+                if result is not None:
+                    results.append(result)
             except Exception:
                 LOG.exception("startup healthcheck crashed worker=%s", worker_name)
                 results.append(
@@ -45,7 +63,8 @@ def run_startup_healthchecks(
                 )
 
     results.sort(key=lambda result: result.worker_name)
-    _log_report(results, show_commands=show_commands)
+    if not should_stop():
+        _log_report(results, show_commands=show_commands)
     return results
 
 

@@ -572,7 +572,7 @@ def test_expiry_rolls_back_all_fences_when_event_serialization_fails(
 def test_stop_rolls_back_epoch_execution_step_and_events_on_failure(
     client: TestClient, monkeypatch
 ) -> None:
-    from cairn.server.routers import projects
+    from cairn.server import automation
 
     project_id = _project(client, "stop-rollback-project")
     step_id = _step(project_id)
@@ -582,7 +582,7 @@ def test_stop_rolls_back_epoch_execution_step_and_events_on_failure(
     def fail_clear(*_args, **_kwargs):
         raise RuntimeError("injected stop failure")
 
-    monkeypatch.setattr(projects, "clear_project_decide", fail_clear)
+    monkeypatch.setattr(automation, "clear_project_decide", fail_clear)
     with pytest.raises(RuntimeError, match="injected stop failure"):
         _status(client, project_id, "stopped", "stop-rollback-status", 0)
 
