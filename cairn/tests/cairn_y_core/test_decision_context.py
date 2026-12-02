@@ -511,6 +511,34 @@ def _snapshot(detail: ProjectDetail) -> bytes:
     return rfc8785.dumps(detail.model_dump(mode="json", by_alias=True))
 
 
+def test_project_detail_accepts_old_snapshot_and_preserves_empty_serialization() -> None:
+    old_snapshot = rfc8785.dumps(_base_detail_data())
+
+    detail = ProjectDetail.model_validate_json(old_snapshot, strict=True)
+
+    assert detail.reconciliation_required_step_ids == []
+    assert rfc8785.dumps(detail.model_dump(mode="json", by_alias=True)) == old_snapshot
+
+
+@pytest.mark.parametrize(
+    "step_ids",
+    [
+        ["s_waiting", "s_reviewed"],
+        ["s_reviewed", "s_reviewed"],
+        ["missing-step"],
+    ],
+    ids=["unsorted", "duplicate", "missing"],
+)
+def test_project_detail_rejects_invalid_reconciliation_required_step_ids(
+    step_ids: list[str],
+) -> None:
+    data = _base_detail_data()
+    data["reconciliation_required_step_ids"] = step_ids
+
+    with pytest.raises(ValidationError, match="reconciliation-required Step"):
+        ProjectDetail.model_validate(data, strict=True)
+
+
 def _identity(snapshot: bytes, **changes) -> DecisionIdentity:
     values = {
         "execution_id": EXECUTION_ID,
@@ -614,6 +642,28 @@ def test_focus_uses_direct_condition_reasons_and_retains_all_open_steps(
         )
         assert current_assessment.status == "conflicted"
         assert context.focus.failures[0].condition_reason == "bound_generation_stale"
+
+
+def test_quarantined_step_remains_in_graph_and_index_but_not_focus() -> None:
+    data = _base_detail_data()
+    data["reconciliation_required_step_ids"] = ["s_waiting"]
+    detail = ProjectDetail.model_validate(data, strict=True)
+    snapshot = _snapshot(detail)
+
+    context = build_decision_context(
+        snapshot,
+        _identity(snapshot),
+        project_id=PROJECT_ID,
+        project_created_at=PROJECT_CREATED_AT,
+    )
+
+    assert "s_waiting" in {step.id for step in context.graph.steps}
+    assert "s_waiting" in context.index.included.steps
+    assert "s_waiting" not in {
+        step_id
+        for group in context.focus.open_steps_by_goal
+        for step_id in group.step_ids
+    }
 
 
 def test_derived_pin_returns_context_bytes_digest_and_exact_match_semantics() -> None:

@@ -951,6 +951,7 @@ def test_lifecycle_projection_separates_cleanup_retry_approval_and_resume(
         "project_epoch": 1,
         "progress_state": "attention_required",
         "can_resume": False,
+        "autonomous_work_available": False,
         "interruption_policy": "manual",
         "auto_retry_candidate_count": 0,
         "resume_blockers": ["cleanup_unconfirmed", "reconciliation_required"],
@@ -959,6 +960,9 @@ def test_lifecycle_projection_separates_cleanup_retry_approval_and_resume(
             "kind": "execute",
             "step_id": step_id,
             "step_description": "inspect",
+            "step_abandoned": False,
+            "step_reconciliation_required": True,
+            "retry_decline_allowed": False,
             "worker": "executor",
             "generation": 1,
             "status": "cancelled",
@@ -1006,6 +1010,298 @@ def test_active_project_does_not_treat_successful_unsupported_cleanup_as_attenti
     assert body["progress_state"] == "ready"
     assert body["resume_blockers"] == ["cleanup_unconfirmed"]
     assert body["executions"][0]["blockers"] == ["cleanup_unconfirmed"]
+
+
+def test_active_sole_quarantine_requires_attention_without_autonomous_work(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "active-sole-quarantine")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "active-sole-claim")
+    released = client.post(
+        f"/projects/{project_id}/steps/{step_id}/release",
+        headers=_identity(claim, "active-sole-release"),
+        json={"worker": "executor"},
+    )
+    assert released.status_code == 200, released.text
+    with db.get_conn() as conn:
+        tip = conn.execute(
+            "SELECT knowledge_revision, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE projects SET decide_generation = 1, "
+            "acknowledged_knowledge_revision = ?, "
+            "acknowledged_decision_event_seq = ? WHERE id = ?",
+            (tip["knowledge_revision"], tip["event_seq"], project_id),
+        )
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    body = lifecycle.json()
+    assert body["project_status"] == "active"
+    assert body["progress_state"] == "attention_required"
+    assert body["autonomous_work_available"] is False
+    assert body["resume_blockers"] == [
+        "cleanup_unconfirmed", "reconciliation_required",
+    ]
+    execution = next(item for item in body["executions"] if item["step_id"] == step_id)
+    assert execution["retry_approval_required"] is True
+    assert execution["step_reconciliation_required"] is True
+    assert execution["retry_decline_allowed"] is True
+
+
+def test_released_execute_with_published_fact_keeps_explicit_passive_quarantine(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "published-fact-quarantine")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "published-fact-claim")
+    published = client.post(
+        f"/projects/{project_id}/steps/{step_id}/facts",
+        headers=_identity(claim, "published-fact"),
+        json={
+            "description": "bounded result",
+            "kind": "inference",
+            "source_fact_ids": ["origin"],
+            "artifact_ids": [],
+        },
+    )
+    assert published.status_code == 200, published.text
+    released = client.post(
+        f"/projects/{project_id}/steps/{step_id}/release",
+        headers=_identity(claim, "published-fact-release"),
+        json={"worker": "executor"},
+    )
+    assert released.status_code == 200, released.text
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    body = lifecycle.json()
+    assert body["progress_state"] == "ready"
+    assert body["autonomous_work_available"] is True
+    assert body["resume_blockers"] == [
+        "cleanup_unconfirmed", "reconciliation_required",
+    ]
+    execution = next(item for item in body["executions"] if item["step_id"] == step_id)
+    assert execution["step_reconciliation_required"] is True
+    assert execution["retry_approval_required"] is False
+    assert execution["retry_decline_allowed"] is False
+    assert execution["blockers"] == ["cleanup_unconfirmed"]
+
+
+def test_reopen_projects_historical_quarantine_without_unusable_decline_action(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "reopened-quarantine")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "reopened-quarantine-claim")
+    released = client.post(
+        f"/projects/{project_id}/steps/{step_id}/release",
+        headers=_identity(claim, "reopened-quarantine-release"),
+        json={"worker": "executor"},
+    )
+    assert released.status_code == 200, released.text
+    goal_id = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    completed = client.post(
+        f"/projects/{project_id}/goals/{goal_id}/complete",
+        json={"from": ["origin"], "description": "done", "worker": "decider"},
+    )
+    assert completed.status_code == 200, completed.text
+    reopened = client.post(
+        f"/projects/{project_id}/reopen",
+        json={"description": "review more work", "creator": "human"},
+    )
+    assert reopened.status_code == 200, reopened.text
+
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    body = lifecycle.json()
+    execution = next(item for item in body["executions"] if item["step_id"] == step_id)
+    assert execution["step_reconciliation_required"] is True
+    assert execution["retry_approval_required"] is True
+    assert execution["retry_decline_allowed"] is False
+    assert body["autonomous_work_available"] is True
+
+
+def test_active_quarantined_step_is_review_pending_not_globally_blocked(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "active-quarantine-review")
+    interrupted_step_id = _step(project_id)
+    claim = _claim(client, project_id, interrupted_step_id)
+    released = client.post(
+        f"/projects/{project_id}/steps/{interrupted_step_id}/release",
+        headers=_identity(claim, "active-quarantine-release"),
+        json={"worker": "executor"},
+    )
+    assert released.status_code == 200, released.text
+    replacement_step_id = _step(project_id)
+    with db.get_conn() as conn:
+        tip = conn.execute(
+            "SELECT knowledge_revision, event_seq FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE projects SET decide_generation = 1, "
+            "acknowledged_knowledge_revision = ?, "
+            "acknowledged_decision_event_seq = ? WHERE id = ?",
+            (tip["knowledge_revision"], tip["event_seq"], project_id),
+        )
+
+    pending = client.get(f"/projects/{project_id}/lifecycle")
+    assert pending.status_code == 200, pending.text
+    pending_body = pending.json()
+    assert pending_body["project_status"] == "active"
+    assert pending_body["progress_state"] == "ready"
+    assert pending_body["autonomous_work_available"] is True
+    assert pending_body["resume_blockers"] == [
+        "cleanup_unconfirmed", "reconciliation_required",
+    ]
+    interrupted = next(
+        execution
+        for execution in pending_body["executions"]
+        if execution["step_id"] == interrupted_step_id
+    )
+    assert interrupted["retry_approval_required"] is True
+    assert interrupted["step_abandoned"] is False
+    assert interrupted["step_reconciliation_required"] is True
+    assert interrupted["retry_decline_allowed"] is True
+    assert interrupted["blockers"] == [
+        "cleanup_unconfirmed", "reconciliation_required",
+    ]
+
+    unfenced_patch = client.patch(
+        f"/projects/{project_id}/steps/{interrupted_step_id}",
+        json={"abandoned": True},
+    )
+    assert unfenced_patch.status_code == 409
+
+    operator = _operator_client()
+    decline_path = f"/projects/{project_id}/steps/{interrupted_step_id}/retry-decline"
+    decline_headers = {
+        "X-Rabbit-Expected-Project-Epoch": "0",
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    wrong_execution = operator.post(
+        decline_path,
+        headers={
+            **decline_headers,
+            "X-Rabbit-Execution-Id": "00000000-0000-4000-8000-000000000099",
+        },
+    )
+    wrong_generation = operator.post(
+        decline_path,
+        headers={**decline_headers, "X-Rabbit-Generation": "99"},
+    )
+    assert wrong_execution.status_code == wrong_generation.status_code == 409
+
+    abandoned = operator.post(
+        decline_path,
+        headers=decline_headers,
+    )
+    assert abandoned.status_code == 200, abandoned.text
+    assert abandoned.json()["abandoned"] is True
+    operator.close()
+    with db.get_conn() as conn:
+        stored = conn.execute(
+            "SELECT abandoned, reconciliation_required, generation, active_execution_id "
+            "FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, interrupted_step_id),
+        ).fetchone()
+        event = conn.execute(
+            "SELECT actor_id, payload_json FROM events WHERE project_id = ? "
+            "AND type = 'step.retry_declined'",
+            (project_id,),
+        ).fetchone()
+    assert tuple(stored) == (1, 0, 2, None)
+    assert event["actor_id"].startswith("user:")
+    assert json.loads(event["payload_json"]) == {
+        "action": "decline_retry",
+        "changed_fields": ["abandoned", "reconciliation_required"],
+        "execution_id": claim.headers["X-Rabbit-Execution-Id"],
+        "generation": 1,
+        "project_epoch": 0,
+        "step_id": interrupted_step_id,
+    }
+
+    resolved = client.get(f"/projects/{project_id}/lifecycle").json()
+    assert resolved["progress_state"] == "ready"
+    assert resolved["autonomous_work_available"] is True
+    assert resolved["resume_blockers"] == ["cleanup_unconfirmed"]
+    assert all(
+        execution["retry_approval_required"] is False
+        for execution in resolved["executions"]
+    )
+    resolved_interrupted = next(
+        execution
+        for execution in resolved["executions"]
+        if execution["step_id"] == interrupted_step_id
+    )
+    assert resolved_interrupted["step_abandoned"] is True
+    assert resolved_interrupted["step_reconciliation_required"] is False
+    assert resolved_interrupted["retry_decline_allowed"] is False
+    assert client.post(
+        f"/projects/{project_id}/steps/{interrupted_step_id}/claim",
+        headers={"Idempotency-Key": "abandoned-successor"},
+        json={"worker": "executor"},
+    ).status_code == 409
+    assert client.post(
+        f"/projects/{project_id}/steps/{replacement_step_id}/claim",
+        headers={"Idempotency-Key": "replacement-successor"},
+        json={"worker": "executor"},
+    ).status_code == 200
+
+
+def test_delayed_retry_decline_cannot_abandon_an_approved_successor(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "stale-retry-decline")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "stale-decline-claim")
+    released = client.post(
+        f"/projects/{project_id}/steps/{step_id}/release",
+        headers=_identity(claim, "stale-decline-release"),
+        json={"worker": "executor"},
+    )
+    assert released.status_code == 200, released.text
+    delayed_headers = {
+        "X-Rabbit-Expected-Project-Epoch": "0",
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+
+    assert _status(client, project_id, "stopped", "stale-decline-stop", 0).status_code == 200
+    assert _cleanup(client, project_id, claim).status_code == 200
+    operator = _operator_client()
+    approved = operator.post(
+        f"/projects/{project_id}/steps/{step_id}/retry-approval",
+        headers={
+            "Idempotency-Key": "stale-decline-approval",
+            "X-Rabbit-Expected-Project-Epoch": "1",
+            "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        },
+        json={"note": "Reviewed before resuming the successor."},
+    )
+    assert approved.status_code == 200, approved.text
+    resumed = _status(client, project_id, "active", "stale-decline-resume", 1)
+    assert resumed.status_code == 200, resumed.text
+
+    delayed = operator.post(
+        f"/projects/{project_id}/steps/{step_id}/retry-decline",
+        headers=delayed_headers,
+    )
+    assert delayed.status_code == 409
+    operator.close()
+    with db.get_conn() as conn:
+        stored = conn.execute(
+            "SELECT abandoned, reconciliation_required, generation "
+            "FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+    assert tuple(stored) == (0, 0, 3)
 
 
 def test_lifecycle_and_resume_share_orphan_reconciliation_blocker(

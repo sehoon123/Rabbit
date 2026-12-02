@@ -58,6 +58,7 @@ from cairn.server.models import (
     PlanTerminalLimitation,
     ProjectDetail,
     ProjectMeta,
+    ReconcileStepResponse,
     RelationSequenceError,
     Step,
     _reduce_evidence_relation_sequence,
@@ -2069,6 +2070,7 @@ def validate_plan_delta(
             or step.concluded_at is not None
             or step.abandoned
             or step.worker is not None
+            or update.id in quarantined_step_ids
         ):
             raise HTTPException(409, f"Step {update.id} is not snapshot-open and unclaimed")
         if update.priority is not None and update.priority == step.priority:
@@ -2414,6 +2416,7 @@ def _validate_execute_lifecycle_drift(
     basis_knowledge_revision: int,
     basis_planning_revision: int,
     basis_event_seq: int,
+    expected_execution_id: str | None = None,
 ) -> bool:
     """Recognize an exact post-freeze Execute claim followed by release/expiry."""
     event_columns = (
@@ -2427,8 +2430,15 @@ def _validate_execute_lifecycle_drift(
         "ON ex.execution_id = ev.execution_id AND ex.project_id = ev.project_id "
         "WHERE ev.project_id = ? AND ex.step_id = ? AND ex.kind = 'execute' "
         "AND ev.type = 'execution.claimed' AND ev.event_seq <= ? "
+        "AND (? IS NULL OR ev.execution_id = ?) "
         "ORDER BY ev.event_seq DESC LIMIT 1)",
-        (project_id, step_id, live_event_seq),
+        (
+            project_id,
+            step_id,
+            live_event_seq,
+            expected_execution_id,
+            expected_execution_id,
+        ),
     ).fetchall()
     if len(claims) != 1:
         return False
@@ -2443,8 +2453,9 @@ def _validate_execute_lifecycle_drift(
         return False
     execution_id = claim["execution_id"]
     execution_columns = (
-        ("worker", _MAX_SNAPSHOT_BYTES), ("generation", 16), ("status", 16),
-        ("finished_at", 20), ("revoked_at", 20), ("reason", 64),
+        ("worker", _MAX_SNAPSHOT_BYTES), ("project_epoch", 16),
+        ("generation", 16), ("status", 16), ("finished_at", 20),
+        ("revoked_at", 20), ("reason", 64),
         ("lease_expires_at", 20), ("cleanup_confirmed", 2),
     )
     executions = conn.execute(
@@ -2457,6 +2468,7 @@ def _validate_execute_lifecycle_drift(
     try:
         stored = executions[0]
         worker = _apply_replay_text(stored, "worker")
+        execution_project_epoch = _apply_replay_integer(stored, "project_epoch")
         generation = _apply_replay_integer(stored, "generation")
         status = _apply_replay_text(stored, "status")
         finished_at = _apply_replay_text(stored, "finished_at")
@@ -2471,6 +2483,7 @@ def _validate_execute_lifecycle_drift(
         or finished_at != revoked_at
         or reason != ("dispatcher_release" if status == "cancelled" else "lease_expired")
         or cleanup_confirmed not in {0, 1}
+        or not 0 <= execution_project_epoch <= live_project_epoch
         or type(claim_payload) is not dict
         or claim_payload.get("step_id") != step_id
         or claim_payload.get("worker") != worker
@@ -2551,7 +2564,7 @@ def _validate_execute_lifecycle_drift(
                     body={"worker": worker},
                     identity={
                         "execution_id": execution_id,
-                        "project_epoch": live_project_epoch,
+                        "project_epoch": execution_project_epoch,
                         "generation": generation,
                     },
                     expected_planning_revision=None,
@@ -2562,7 +2575,7 @@ def _validate_execute_lifecycle_drift(
                     and release_receipt["request_hash"] == expected_release_hash
                     and release_receipt["created_at"] == finished_at
                     and release_meta.get("execution_id") == execution_id
-                    and release_meta.get("project_epoch") == live_project_epoch
+                    and release_meta.get("project_epoch") == execution_project_epoch
                     and release_meta.get("generation") == generation
                     and release_meta.get("lease_expires_at") == lease_expires_at
                     and release_meta.get("event_seq") == terminal["event_seq"]
@@ -2590,6 +2603,454 @@ def _validate_execute_lifecycle_drift(
             claim["actor_id"] if status == "cancelled" else "system:lease-expiry"
         )
         and _strict_equal(terminal_payload, {"step_id": step_id, "reason": reason})
+    )
+
+
+def _validate_frozen_reconciliation_transition(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    step_id: str,
+    frozen: Step,
+    live: sqlite3.Row,
+    live_project_epoch: int,
+    live_knowledge_revision: int,
+    live_planning_revision: int,
+    live_event_seq: int,
+    basis_knowledge_revision: int,
+    basis_planning_revision: int,
+    basis_event_seq: int,
+) -> bool:
+    """Recognize an exact post-freeze retry-safe quarantine disposition."""
+    if frozen.abandoned:
+        return False
+    event_rows = conn.execute(
+        "SELECT event_seq, execution_id, actor_id, created_at, payload_json "
+        "FROM events WHERE project_id = ? AND type = 'step.reconciled' "
+        "AND event_seq > ? AND event_seq <= ? ORDER BY event_seq",
+        (project_id, basis_event_seq, live_event_seq),
+    ).fetchall()
+    matches: list[tuple[sqlite3.Row, dict[str, Any]]] = []
+    for event in event_rows:
+        try:
+            payload = strict_json_loads(event["payload_json"])
+        except (RecursionError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if type(payload) is dict and payload.get("step_id") == step_id:
+            matches.append((event, payload))
+    if len(matches) != 1:
+        return False
+    event, payload = matches[0]
+    execution_id = payload.get("execution_id")
+    if (
+        type(event["event_seq"]) is not int
+        or type(event["created_at"]) is not str
+        or type(event["actor_id"]) is not str
+        or type(execution_id) is not str
+        or not execution_id
+        or event["execution_id"] != execution_id
+        or payload.get("disposition") != "retry_safe"
+        or type(payload.get("generation")) is not int
+    ):
+        return False
+    execution_rows = conn.execute(
+        "SELECT project_epoch, generation, status FROM executions "
+        "WHERE execution_id = ? AND project_id = ? AND step_id = ? "
+        "AND kind = 'execute' LIMIT 2",
+        (execution_id, project_id, step_id),
+    ).fetchall()
+    if len(execution_rows) != 1:
+        return False
+    execution = execution_rows[0]
+    if (
+        type(execution["project_epoch"]) is not int
+        or type(execution["generation"]) is not int
+        or execution["status"] not in {"cancelled", "expired"}
+        or execution["generation"] + 2 != payload["generation"]
+        or not 0 <= execution["project_epoch"] <= live_project_epoch
+        or conn.execute(
+            "SELECT 1 FROM facts WHERE project_id = ? "
+            "AND producer_execution_id = ? LIMIT 1",
+            (project_id, execution_id),
+        ).fetchone() is not None
+    ):
+        return False
+
+    hash_fields: tuple[str, ...]
+    if payload.get("source") == "operator_resume":
+        expected_keys = {
+            "disposition", "execution_id", "generation", "historical_generation",
+            "historical_project_epoch", "interruption_policy", "knowledge_revision",
+            "planning_revision", "resume_request_hash",
+            "resume_submission_key_sha256", "source", "step_id", "stopped_epoch",
+        }
+        hash_fields = ("resume_request_hash", "resume_submission_key_sha256")
+        envelope_sound = (
+            set(payload) == expected_keys
+            and payload.get("interruption_policy") == "operator_retry_on_resume"
+            and payload.get("historical_generation") == execution["generation"]
+            and payload.get("historical_project_epoch") == execution["project_epoch"]
+            and type(payload.get("stopped_epoch")) is int
+            and execution["project_epoch"] <= payload["stopped_epoch"] <= live_project_epoch
+            and (
+                event["actor_id"] == "service:dispatcher"
+                or (
+                    event["actor_id"].startswith("user:")
+                    and len(event["actor_id"]) > len("user:")
+                )
+            )
+        )
+    else:
+        expected_keys = {
+            "disposition", "event_seq", "execution_id", "generation",
+            "knowledge_revision", "note_sha256", "planning_revision", "project_epoch",
+            "request_hash", "step_id", "submission_key_sha256",
+        }
+        hash_fields = ("note_sha256", "request_hash", "submission_key_sha256")
+        envelope_sound = (
+            set(payload) == expected_keys
+            and payload.get("event_seq") == event["event_seq"]
+            and type(payload.get("project_epoch")) is int
+            and execution["project_epoch"] <= payload["project_epoch"] <= live_project_epoch
+            and (
+                event["actor_id"] == "service:dispatcher"
+                or (
+                    event["actor_id"].startswith("user:")
+                    and len(event["actor_id"]) > len("user:")
+                )
+            )
+        )
+    if (
+        not envelope_sound
+        or type(payload.get("knowledge_revision")) is not int
+        or type(payload.get("planning_revision")) is not int
+        or not basis_knowledge_revision <= payload["knowledge_revision"] <= live_knowledge_revision
+        or not basis_planning_revision <= payload["planning_revision"] <= live_planning_revision
+        or any(
+            type(payload.get(field)) is not str
+            or len(payload[field]) != 64
+            or any(character not in "0123456789abcdef" for character in payload[field])
+            for field in hash_fields
+        )
+    ):
+        return False
+
+    auto_resume = payload.get("source") == "operator_resume"
+    receipt_paths = (
+        (f"/projects/{project_id}/status",)
+        if auto_resume else (
+            f"/projects/{project_id}/steps/{step_id}/reconcile",
+            f"/projects/{project_id}/steps/{step_id}/retry-approval",
+        )
+    )
+    placeholders = ",".join("?" for _ in receipt_paths)
+    receipt_rows = conn.execute(
+        "SELECT actor_id, submission_key, request_hash FROM receipts "
+        f"WHERE project_id = ? AND path IN ({placeholders}) ORDER BY rowid",
+        (project_id, *receipt_paths),
+    ).fetchall()
+    expected_request_hash = (
+        payload["resume_request_hash"] if auto_resume else payload["request_hash"]
+    )
+    expected_submission_sha256 = (
+        payload["resume_submission_key_sha256"]
+        if auto_resume else payload["submission_key_sha256"]
+    )
+    receipt_candidates = [
+        row for row in receipt_rows
+        if type(row["actor_id"]) is str
+        and row["actor_id"] == event["actor_id"]
+        and type(row["submission_key"]) is str
+        and hashlib.sha256(row["submission_key"].encode("utf-8")).hexdigest()
+            == expected_submission_sha256
+        and type(row["request_hash"]) is str
+        and row["request_hash"] == expected_request_hash
+    ]
+    if len(receipt_candidates) != 1:
+        return False
+    candidate = receipt_candidates[0]
+    try:
+        receipt = load_receipt(
+            conn,
+            scope_key=f"project:{project_id}",
+            actor_id=event["actor_id"],
+            submission_key=candidate["submission_key"],
+            request_hash=expected_request_hash,
+            strict_stored_json=True,
+        )
+        if receipt is None:
+            return False
+        if auto_resume:
+            receipt_result = ProjectMeta.model_validate(receipt.response_body, strict=True)
+            expected_method = "PUT"
+            expected_execution_id = None
+            metadata_keys = {
+                "project_epoch", "knowledge_revision", "planning_revision", "event_seq",
+            }
+            receipt_sound = (
+                _strict_equal(
+                    receipt.response_body,
+                    receipt_result.model_dump(mode="json"),
+                )
+                and type(receipt.response_meta) is dict
+                and set(receipt.response_meta) == metadata_keys
+                and all(
+                    type(receipt.response_meta.get(key)) is int
+                    for key in metadata_keys
+                )
+                and receipt_result.id == project_id
+                and receipt_result.status == "active"
+                and receipt_result.project_epoch == payload["stopped_epoch"] + 1
+                and receipt.response_meta["project_epoch"] == receipt_result.project_epoch
+                and receipt.response_meta["knowledge_revision"]
+                    == payload["knowledge_revision"]
+                and receipt.response_meta["planning_revision"]
+                    == payload["planning_revision"]
+                and receipt.response_meta["event_seq"] >= event["event_seq"]
+                and _parse_timestamp(receipt.created_at, "apply")
+                    >= _parse_timestamp(event["created_at"], "apply")
+            )
+        else:
+            receipt_result = ReconcileStepResponse.model_validate(
+                receipt.response_body, strict=True,
+            )
+            expected_method = "POST"
+            expected_execution_id = execution_id
+            metadata_keys = {
+                "execution_id", "historical_project_epoch", "historical_generation",
+                "project_epoch", "generation", "knowledge_revision",
+                "planning_revision", "event_seq",
+            }
+            receipt_sound = (
+                _strict_equal(
+                    receipt.response_body,
+                    receipt_result.model_dump(mode="json"),
+                )
+                and type(receipt.response_meta) is dict
+                and set(receipt.response_meta) == metadata_keys
+                and all(
+                    type(receipt.response_meta.get(key)) is int
+                    for key in metadata_keys - {"execution_id"}
+                )
+                and receipt.response_meta.get("execution_id") == execution_id
+                and receipt_result.project_id == project_id
+                and receipt_result.step_id == step_id
+                and receipt_result.execution_id == execution_id
+                and receipt_result.disposition == "retry_safe"
+                and receipt_result.generation == payload["generation"]
+                and receipt_result.event_seq == event["event_seq"]
+                and receipt.response_meta["historical_project_epoch"]
+                    == execution["project_epoch"]
+                and receipt.response_meta["historical_generation"]
+                    == execution["generation"]
+                and receipt.response_meta["project_epoch"] == payload["project_epoch"]
+                and receipt.response_meta["generation"] == payload["generation"]
+                and receipt.response_meta["knowledge_revision"]
+                    == payload["knowledge_revision"]
+                and receipt.response_meta["planning_revision"]
+                    == payload["planning_revision"]
+                and receipt.response_meta["event_seq"] == event["event_seq"]
+                and receipt.created_at == event["created_at"]
+                and _parse_timestamp(receipt.created_at, "apply")
+                    == _parse_timestamp(event["created_at"], "apply")
+            )
+        receipt_sound = (
+            receipt_sound
+            and receipt.scope_key == f"project:{project_id}"
+            and receipt.project_id == project_id
+            and receipt.actor_id == event["actor_id"]
+            and receipt.submission_key == candidate["submission_key"]
+            and receipt.request_hash == expected_request_hash
+            and receipt.method == expected_method
+            and receipt.path in receipt_paths
+            and receipt.execution_id == expected_execution_id
+            and type(receipt.status_code) is int
+            and receipt.status_code == 200
+        )
+    except (
+        HTTPException, IdempotencyConflict, KeyError, RecursionError,
+        ReceiptStorageError, TypeError, UnicodeError, ValueError, ValidationError,
+        json.JSONDecodeError,
+    ):
+        receipt_sound = False
+    if not receipt_sound:
+        return False
+
+    terminal_type = (
+        "execution.cancelled" if execution["status"] == "cancelled"
+        else "execution.expired"
+    )
+    terminal_rows = conn.execute(
+        "SELECT event_seq, created_at FROM events WHERE project_id = ? "
+        "AND execution_id = ? AND type = ? ORDER BY event_seq LIMIT 2",
+        (project_id, execution_id, terminal_type),
+    ).fetchall()
+    try:
+        follows_terminal = (
+            len(terminal_rows) == 1
+            and type(terminal_rows[0]["event_seq"]) is int
+            and type(terminal_rows[0]["created_at"]) is str
+            and event["event_seq"] > terminal_rows[0]["event_seq"]
+            and _parse_timestamp(event["created_at"], "apply")
+                >= _parse_timestamp(terminal_rows[0]["created_at"], "apply")
+        )
+    except (HTTPException, TypeError, ValueError):
+        follows_terminal = False
+    pre_reconciliation_live = dict(live)
+    pre_reconciliation_live.update({
+        "to_fact_id": None,
+        "concluded_at": None,
+        "abandoned": 0,
+        "worker": None,
+        "active_execution_id": None,
+        "last_heartbeat_at": None,
+        "generation": execution["generation"] + 1,
+        "reconciliation_required": 1,
+    })
+    original_lifecycle_sound = _validate_execute_lifecycle_drift(
+        conn,
+        project_id=project_id,
+        step_id=step_id,
+        frozen=frozen,
+        live=pre_reconciliation_live,
+        live_project_epoch=live_project_epoch,
+        live_knowledge_revision=live_knowledge_revision,
+        live_planning_revision=live_planning_revision,
+        live_event_seq=live_event_seq,
+        basis_knowledge_revision=basis_knowledge_revision,
+        basis_planning_revision=basis_planning_revision,
+        basis_event_seq=basis_event_seq,
+        expected_execution_id=execution_id,
+    )
+    if not follows_terminal or not original_lifecycle_sound:
+        return False
+
+    reconciled_generation = payload["generation"]
+    stable_open_shape = (
+        live["to_fact_id"] is None
+        and live["concluded_at"] is None
+        and live["abandoned"] == 0
+        and type(live["generation"]) is int
+    )
+    exact_reconciled_state = (
+        stable_open_shape
+        and live["generation"] == reconciled_generation
+        and live["reconciliation_required"] == 0
+        and live["worker"] is None
+        and live["active_execution_id"] is None
+        and live["last_heartbeat_at"] is None
+    )
+    active_successor = (
+        stable_open_shape
+        and live["generation"] == reconciled_generation + 1
+        and live["reconciliation_required"] == 0
+        and _validate_live_execute_claim(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            frozen=frozen,
+            live=live,
+            live_project_epoch=live_project_epoch,
+            live_knowledge_revision=live_knowledge_revision,
+            live_planning_revision=live_planning_revision,
+            live_event_seq=live_event_seq,
+            basis_knowledge_revision=basis_knowledge_revision,
+            basis_planning_revision=basis_planning_revision,
+            basis_event_seq=basis_event_seq,
+            claimed_after_basis=True,
+        )
+    )
+    released_successor = (
+        stable_open_shape
+        and live["generation"] == reconciled_generation + 2
+        and live["reconciliation_required"] == 1
+        and live["worker"] is None
+        and live["active_execution_id"] is None
+        and live["last_heartbeat_at"] is None
+        and _validate_execute_lifecycle_drift(
+            conn,
+            project_id=project_id,
+            step_id=step_id,
+            frozen=frozen,
+            live=live,
+            live_project_epoch=live_project_epoch,
+            live_knowledge_revision=live_knowledge_revision,
+            live_planning_revision=live_planning_revision,
+            live_event_seq=live_event_seq,
+            basis_knowledge_revision=basis_knowledge_revision,
+            basis_planning_revision=basis_planning_revision,
+            basis_event_seq=basis_event_seq,
+        )
+    )
+
+    finished_successor = False
+    if (
+        live["to_fact_id"] is not None
+        and live["concluded_at"] is not None
+        and live["abandoned"] == 0
+        and live["reconciliation_required"] == 0
+        and type(live["worker"]) is str
+        and live["worker"]
+        and live["active_execution_id"] is None
+        and live["last_heartbeat_at"] == live["concluded_at"]
+        and live["generation"] == reconciled_generation + 1
+    ):
+        finish_rows = conn.execute(
+            "SELECT event_seq, execution_id, actor_id, created_at, payload_json "
+            "FROM events WHERE project_id = ? AND type = 'step.finished' "
+            "AND event_seq > ? AND event_seq <= ? ORDER BY event_seq",
+            (project_id, event["event_seq"], live_event_seq),
+        ).fetchall()
+        finish_matches: list[tuple[sqlite3.Row, dict[str, Any]]] = []
+        for finish_event in finish_rows:
+            try:
+                finish_payload = strict_json_loads(finish_event["payload_json"])
+            except (RecursionError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if (
+                type(finish_payload) is dict
+                and finish_payload.get("step_id") == step_id
+                and finish_payload.get("fact_id") == live["to_fact_id"]
+            ):
+                finish_matches.append((finish_event, finish_payload))
+        if len(finish_matches) == 1:
+            finish_event, _ = finish_matches[0]
+            successor_rows = conn.execute(
+                "SELECT owner_actor, worker, generation, status, finished_at FROM executions "
+                "WHERE execution_id = ? AND project_id = ? AND step_id = ? "
+                "AND kind = 'execute' LIMIT 2",
+                (finish_event["execution_id"], project_id, step_id),
+            ).fetchall()
+            claim_rows = conn.execute(
+                "SELECT event_seq FROM events WHERE project_id = ? "
+                "AND execution_id = ? AND type = 'execution.claimed' "
+                "ORDER BY event_seq LIMIT 2",
+                (project_id, finish_event["execution_id"]),
+            ).fetchall()
+            fact = conn.execute(
+                "SELECT producer_execution_id FROM facts WHERE project_id = ? AND id = ?",
+                (project_id, live["to_fact_id"]),
+            ).fetchone()
+            finished_successor = (
+                len(successor_rows) == 1
+                and len(claim_rows) == 1
+                and type(claim_rows[0]["event_seq"]) is int
+                and event["event_seq"] < claim_rows[0]["event_seq"]
+                    < finish_event["event_seq"]
+                and successor_rows[0]["worker"] == live["worker"]
+                and successor_rows[0]["generation"] == reconciled_generation + 1
+                and successor_rows[0]["status"] == "succeeded"
+                and successor_rows[0]["finished_at"] == live["concluded_at"]
+                and finish_event["actor_id"] == successor_rows[0]["owner_actor"]
+                and finish_event["created_at"] == live["concluded_at"]
+                and fact is not None
+                and fact["producer_execution_id"] == finish_event["execution_id"]
+            )
+    return (
+        exact_reconciled_state
+        or active_successor
+        or released_successor
+        or finished_successor
     )
 
 
@@ -2697,6 +3158,7 @@ def _validate_live_plan_references(
     abandoned_targets = {
         update.id for update in delta.step_updates if update.action == "abandon"
     }
+    frozen_quarantined_step_ids = set(snapshot.reconciliation_required_step_ids)
     relied_step_ids = {
         step.id
         for step in snapshot.steps
@@ -2704,8 +3166,16 @@ def _validate_live_plan_references(
         and step.concluded_at is None
         and not step.abandoned
         and step.id not in abandoned_targets
+        and step.id not in frozen_quarantined_step_ids
     }
-    checked_step_ids = relied_step_ids | {update.id for update in delta.step_updates}
+    # Quarantined Steps cannot authorize the Decision result, but their live
+    # transition still has to be explained by committed Execute and retry-
+    # disposition history before any stale fence is returned.
+    checked_step_ids = (
+        relied_step_ids
+        | {update.id for update in delta.step_updates}
+        | frozen_quarantined_step_ids
+    )
     updates_by_id = {update.id: update for update in delta.step_updates}
     update_ids = set(updates_by_id)
     stale_messages: list[str] = list(goal_stale_messages)
@@ -2745,13 +3215,17 @@ def _validate_live_plan_references(
             ).fetchone() is not None
         )
         update = updates_by_id.get(step_id)
-        planning_event_drift = False
-        planning_event_type: str | None = None
+        planning_event_kind: str | None = None
+        priority_event_seen = False
+        retry_decline_payload: dict[str, Any] | None = None
+        retry_decline_event: sqlite3.Row | None = None
         if live_planning_revision > basis_planning_revision:
             planning_rows = conn.execute(
-                "SELECT type, payload_json FROM events WHERE project_id = ? "
+                "SELECT event_seq, execution_id, actor_id, created_at, type, payload_json "
+                "FROM events WHERE project_id = ? "
                 "AND event_seq > ? AND event_seq <= ? "
-                "AND type IN ('step.updated', 'step.finished') ORDER BY event_seq",
+                "AND type IN ('step.updated', 'step.finished', 'step.retry_declined') "
+                "ORDER BY event_seq",
                 (project_id, basis_event_seq, live_event_seq),
             ).fetchall()
             for planning_event in planning_rows:
@@ -2762,51 +3236,238 @@ def _validate_live_plan_references(
                 if type(planning_payload) is not dict or planning_payload.get("step_id") != step_id:
                     continue
                 if planning_event["type"] == "step.updated":
-                    changed_fields = planning_payload.get("changed_fields")
-                    planning_event_drift = (
+                    if (
                         planning_payload.get("action") == "update"
-                        and changed_fields == ["priority"]
-                    )
-                else:
-                    planning_event_drift = (
-                        type(planning_payload.get("fact_id")) is str
-                        and live["to_fact_id"] == planning_payload["fact_id"]
-                        and live["concluded_at"] is not None
-                    )
-                if planning_event_drift:
-                    planning_event_type = planning_event["type"]
+                        and planning_payload.get("changed_fields") == ["priority"]
+                    ):
+                        priority_event_seen = True
+                        planning_event_kind = "priority"
+                    continue
+                if planning_event["type"] == "step.retry_declined":
+                    if (
+                        set(planning_payload) == {
+                            "action", "changed_fields", "execution_id", "generation",
+                            "project_epoch", "step_id",
+                        }
+                        and planning_payload.get("action") == "decline_retry"
+                        and planning_payload.get("changed_fields")
+                            == ["abandoned", "reconciliation_required"]
+                        and type(planning_payload.get("execution_id")) is str
+                        and type(planning_payload.get("generation")) is int
+                        and type(planning_payload.get("project_epoch")) is int
+                        and type(planning_event["event_seq"]) is int
+                        and planning_event["execution_id"] is None
+                        and type(planning_event["actor_id"]) is str
+                        and planning_event["actor_id"].startswith("user:")
+                        and len(planning_event["actor_id"]) > len("user:")
+                        and type(planning_event["created_at"]) is str
+                    ):
+                        planning_event_kind = "retry_declined"
+                        retry_decline_payload = planning_payload
+                        retry_decline_event = planning_event
+                        break
+                    continue
+                if (
+                    type(planning_payload.get("fact_id")) is str
+                    and live["to_fact_id"] == planning_payload["fact_id"]
+                    and live["concluded_at"] is not None
+                ):
+                    planning_event_kind = "finished"
                     break
-        if planning_event_drift:
+        if planning_event_kind in {"finished", "retry_declined"}:
             unaffected_sound = (
                 sources_sound and target_sound
                 and live["description"] == frozen.description
                 and live["goal_id"] == frozen.goal_id
                 and live["creator"] == frozen.creator
                 and live["created_at"] == frozen.created_at
+                and type(live["priority"]) is int
                 and type(live["abandoned"]) is int
-                and live["reconciliation_required"] == 0
+                and type(live["reconciliation_required"]) is int
             )
-            if planning_event_type == "step.updated":
+            if planning_event_kind == "finished":
                 unaffected_sound = (
                     unaffected_sound
-                    and live["to_fact_id"] is None
-                    and live["concluded_at"] is None
-                    and live["abandoned"] == 0
-                    and type(live["priority"]) is int
-                )
-            else:
-                unaffected_sound = (
-                    unaffected_sound
-                    and live["priority"] == frozen.priority
+                    and (priority_event_seen or live["priority"] == frozen.priority)
                     and live["to_fact_id"] is not None
                     and live["concluded_at"] is not None
+                    and live["abandoned"] == 0
+                    and live["reconciliation_required"] == 0
+                )
+                if step_id in frozen_quarantined_step_ids:
+                    unaffected_sound = (
+                        unaffected_sound
+                        and _validate_frozen_reconciliation_transition(
+                            conn,
+                            project_id=project_id,
+                            step_id=step_id,
+                            frozen=frozen,
+                            live=live,
+                            live_project_epoch=live_project_epoch,
+                            live_knowledge_revision=live_knowledge_revision,
+                            live_planning_revision=live_planning_revision,
+                            live_event_seq=live_event_seq,
+                            basis_knowledge_revision=basis_knowledge_revision,
+                            basis_planning_revision=basis_planning_revision,
+                            basis_event_seq=basis_event_seq,
+                        )
+                    )
+            else:
+                assert retry_decline_payload is not None
+                assert retry_decline_event is not None
+                execution_rows = conn.execute(
+                    "SELECT project_epoch, generation, status FROM executions "
+                    "WHERE execution_id = ? AND project_id = ? AND step_id = ? "
+                    "AND kind = 'execute' LIMIT 2",
+                    (
+                        retry_decline_payload["execution_id"],
+                        project_id,
+                        step_id,
+                    ),
+                ).fetchall()
+                produced_fact = conn.execute(
+                    "SELECT 1 FROM facts WHERE project_id = ? "
+                    "AND producer_execution_id = ? LIMIT 1",
+                    (project_id, retry_decline_payload["execution_id"]),
+                ).fetchone()
+                terminal_rows: list[sqlite3.Row] = []
+                if len(execution_rows) == 1 and execution_rows[0]["status"] in {
+                    "cancelled", "expired",
+                }:
+                    terminal_type = (
+                        "execution.cancelled"
+                        if execution_rows[0]["status"] == "cancelled"
+                        else "execution.expired"
+                    )
+                    terminal_rows = conn.execute(
+                        "SELECT event_seq, created_at FROM events WHERE project_id = ? "
+                        "AND execution_id = ? AND type = ? ORDER BY event_seq LIMIT 2",
+                        (
+                            project_id,
+                            retry_decline_payload["execution_id"],
+                            terminal_type,
+                        ),
+                    ).fetchall()
+                try:
+                    decline_follows_terminal = (
+                        len(terminal_rows) == 1
+                        and type(terminal_rows[0]["event_seq"]) is int
+                        and type(terminal_rows[0]["created_at"]) is str
+                        and retry_decline_event["event_seq"] > terminal_rows[0]["event_seq"]
+                        and _parse_timestamp(retry_decline_event["created_at"], "apply")
+                            >= _parse_timestamp(terminal_rows[0]["created_at"], "apply")
+                    )
+                except (HTTPException, TypeError, ValueError):
+                    decline_follows_terminal = False
+                pre_decline_live = dict(live)
+                pre_decline_live.update({
+                    "abandoned": 0,
+                    "reconciliation_required": 1,
+                })
+                lifecycle_sound = _validate_execute_lifecycle_drift(
+                    conn,
+                    project_id=project_id,
+                    step_id=step_id,
+                    frozen=frozen,
+                    live=pre_decline_live,
+                    live_project_epoch=live_project_epoch,
+                    live_knowledge_revision=live_knowledge_revision,
+                    live_planning_revision=live_planning_revision,
+                    live_event_seq=live_event_seq,
+                    basis_knowledge_revision=basis_knowledge_revision,
+                    basis_planning_revision=basis_planning_revision,
+                    basis_event_seq=basis_event_seq,
+                    expected_execution_id=retry_decline_payload["execution_id"],
+                )
+                decline_claim_rows = conn.execute(
+                    "SELECT event_seq FROM events WHERE project_id = ? "
+                    "AND execution_id = ? AND type = 'execution.claimed' "
+                    "ORDER BY event_seq LIMIT 2",
+                    (project_id, retry_decline_payload["execution_id"]),
+                ).fetchall()
+                successor_claim = (
+                    step_id in frozen_quarantined_step_ids
+                    and len(decline_claim_rows) == 1
+                    and type(decline_claim_rows[0]["event_seq"]) is int
+                    and decline_claim_rows[0]["event_seq"] > basis_event_seq
+                )
+                reconciliation_sound = (
+                    not successor_claim
+                    or (
+                        step_id in frozen_quarantined_step_ids
+                        and _validate_frozen_reconciliation_transition(
+                            conn,
+                            project_id=project_id,
+                            step_id=step_id,
+                            frozen=frozen,
+                            live=pre_decline_live,
+                            live_project_epoch=live_project_epoch,
+                            live_knowledge_revision=live_knowledge_revision,
+                            live_planning_revision=live_planning_revision,
+                            live_event_seq=live_event_seq,
+                            basis_knowledge_revision=basis_knowledge_revision,
+                            basis_planning_revision=basis_planning_revision,
+                            basis_event_seq=basis_event_seq,
+                        )
+                    )
+                )
+                unaffected_sound = (
+                    unaffected_sound
+                    and len(execution_rows) == 1
+                    and execution_rows[0]["project_epoch"]
+                        == retry_decline_payload["project_epoch"]
+                    and execution_rows[0]["generation"]
+                        == retry_decline_payload["generation"]
+                    and execution_rows[0]["status"] in {"cancelled", "expired"}
+                    and produced_fact is None
+                    and decline_follows_terminal
+                    and lifecycle_sound
+                    and reconciliation_sound
+                    and (priority_event_seen or live["priority"] == frozen.priority)
+                    and live["to_fact_id"] is None
+                    and live["concluded_at"] is None
+                    and live["abandoned"] == 1
+                    and live["reconciliation_required"] == 0
+                    and live["worker"] is None
+                    and live["active_execution_id"] is None
+                    and live["last_heartbeat_at"] is None
+                    and live["generation"] == retry_decline_payload["generation"] + 1
                 )
             if not unaffected_sound:
                 raise _apply_error(
                     409, "INVALID_PROJECT_HISTORY",
-                    "A committed planning event does not explain all frozen Step drift",
+                    "Committed planning events do not explain all frozen Step drift",
                 )
+            stale_messages.append("A frozen Step changed through committed planning events")
+            continue
+        if priority_event_seen:
             stale_messages.append("A frozen Step changed through a committed planning event")
+        if (
+            step_id in frozen_quarantined_step_ids
+            and sources_sound
+            and target_sound
+            and live["description"] == frozen.description
+            and live["goal_id"] == frozen.goal_id
+            and live["creator"] == frozen.creator
+            and live["created_at"] == frozen.created_at
+            and type(live["priority"]) is int
+            and (priority_event_seen or live["priority"] == frozen.priority)
+            and _validate_frozen_reconciliation_transition(
+                conn,
+                project_id=project_id,
+                step_id=step_id,
+                frozen=frozen,
+                live=live,
+                live_project_epoch=live_project_epoch,
+                live_knowledge_revision=live_knowledge_revision,
+                live_planning_revision=live_planning_revision,
+                live_event_seq=live_event_seq,
+                basis_knowledge_revision=basis_knowledge_revision,
+                basis_planning_revision=basis_planning_revision,
+                basis_event_seq=basis_event_seq,
+            )
+        ):
+            stale_messages.append("A frozen Step was reconciled through a committed event")
             continue
         lifecycle_drift = _validate_execute_lifecycle_drift(
             conn,
@@ -2823,16 +3484,36 @@ def _validate_live_plan_references(
             basis_event_seq=basis_event_seq,
         )
         if lifecycle_drift:
+            if step_id in frozen_quarantined_step_ids:
+                latest_claim = conn.execute(
+                    "SELECT ev.event_seq FROM events ev JOIN executions ex "
+                    "ON ex.project_id = ev.project_id "
+                    "AND ex.execution_id = ev.execution_id "
+                    "WHERE ev.project_id = ? AND ex.step_id = ? "
+                    "AND ex.kind = 'execute' AND ev.type = 'execution.claimed' "
+                    "AND ev.event_seq <= ? ORDER BY ev.event_seq DESC LIMIT 1",
+                    (project_id, step_id, live_event_seq),
+                ).fetchone()
+                if (
+                    latest_claim is not None
+                    and type(latest_claim["event_seq"]) is int
+                    and latest_claim["event_seq"] > basis_event_seq
+                ):
+                    raise _apply_error(
+                        409,
+                        "INVALID_PROJECT_HISTORY",
+                        "Successor Execute lifecycle lacks intact reconciliation history",
+                    )
             stable_frozen_shape = (
                 sources_sound and target_sound
                 and live["description"] == frozen.description
                 and live["goal_id"] == frozen.goal_id
-                and live["priority"] == frozen.priority
+                and (priority_event_seen or live["priority"] == frozen.priority)
                 and live["creator"] == frozen.creator
                 and live["created_at"] == frozen.created_at
                 and live["to_fact_id"] is None
                 and live["concluded_at"] is None
-                and live["abandoned"] == 0
+                and live["abandoned"] == int(frozen.abandoned)
             )
             if not stable_frozen_shape:
                 raise _apply_error(409, "INVALID_PROJECT_HISTORY", "Execute lifecycle drift changed the frozen Step")
@@ -2850,9 +3531,16 @@ def _validate_live_plan_references(
             if update is not None or (depends_on_replacement and not useful_replacement):
                 stale_messages.append("A depended-on frozen Step completed an Execute lifecycle")
             continue
+        if step_id in frozen_quarantined_step_ids:
+            raise _apply_error(
+                409,
+                "INVALID_PROJECT_HISTORY",
+                "Frozen quarantine lacks intact Execute or disposition history",
+            )
         expected_priority = (
             update.priority
             if applied and update is not None and update.priority is not None
+            else live["priority"] if priority_event_seen
             else frozen.priority
         )
         expected_abandoned = int(
@@ -2873,7 +3561,8 @@ def _validate_live_plan_references(
             and type(live["abandoned"]) is int
             and live["abandoned"] == expected_abandoned
             and type(live["reconciliation_required"]) is int
-            and live["reconciliation_required"] == 0
+            and live["reconciliation_required"]
+                == int(step_id in frozen_quarantined_step_ids)
         )
         if not unchanged:
             raise _apply_error(409, "INVALID_PROJECT_HISTORY", "A frozen Step changed unexpectedly")
@@ -4372,7 +5061,11 @@ def apply_plan_delta(
         # this before reading mutable graph storage so an unknown submitted ID
         # cannot be misreported as Project corruption.
         try:
-            frozen_result_kind = validate_plan_delta(snapshot, body)
+            frozen_result_kind = validate_plan_delta(
+                snapshot,
+                body,
+                quarantined_step_ids=set(snapshot.reconciliation_required_step_ids),
+            )
             if body.conflict_candidates:
                 validate_frozen_candidate_refs(snapshot, body.conflict_candidates)
         except (HTTPException, KeyError, TypeError, UnicodeError, ValueError, ValidationError) as exc:

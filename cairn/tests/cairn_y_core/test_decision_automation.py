@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Request
@@ -42,7 +43,7 @@ from cairn.server.models import (
     SupersedesCommand,
 )
 from cairn.server.routers import automation as automation_router
-from cairn.server.services import utcnow
+from cairn.server.services import record_planning_change, utcnow
 from conftest import (
     TEST_INTERNAL_TOKEN,
     configure_authenticated_test_client,
@@ -153,6 +154,23 @@ def _apply(client: TestClient, project_id: str, claim, body: dict, key: str = "p
         headers=_identity_headers(claim, key=key),
         json={"basis": _basis(claim)} | body,
     )
+
+
+def _operator_client() -> TestClient:
+    operator = TestClient(app, base_url="https://testserver")
+    captcha = operator.get("/api/auth/captcha").json()
+    numbers = [int(value) for value in re.findall(r"\d+", captcha["question"])]
+    registered = operator.post(
+        "/api/auth/register",
+        json={
+            "username": "decision-operator",
+            "password": "password123",
+            "captcha_id": captcha["captcha_id"],
+            "captcha_answer": str(sum(numbers)),
+        },
+    )
+    assert registered.status_code == 201, registered.text
+    return operator
 
 
 class _SchedulerHttpClient:
@@ -2912,6 +2930,68 @@ def test_fresh_decision_can_replace_step_quarantined_before_snapshot(client) -> 
     assert released.status_code == 200, released.text
 
     decision = _claim(client, project_id, "post-quarantine-decision")
+    assert decision.status_code == 200, decision.text
+    frozen = _snapshot(client, project_id, decision)
+    assert frozen.status_code == 200, frozen.text
+    snapshot = ProjectDetail.model_validate_json(frozen.content, strict=True)
+    assert snapshot.reconciliation_required_step_ids == [lost["id"]]
+    assert lost["id"] in {step.id for step in snapshot.steps}
+    identity = DecisionIdentity.from_headers(decision.headers)
+    context = derive_decision_context_pin(
+        frozen.content,
+        identity,
+        project_id=project_id,
+        project_created_at=snapshot.project.created_at,
+    ).context
+    assert lost["id"] in {step.id for step in context.graph.steps}
+    assert lost["id"] in context.index.included.steps
+    assert lost["id"] not in {
+        step_id
+        for group in context.focus.open_steps_by_goal
+        for step_id in group.step_ids
+    }
+
+    body = {"steps": [{
+        "client_key": "replacement",
+        "from": ["origin"],
+        "description": "replacement work",
+        "priority": 0,
+    }]}
+    key = "post-quarantine-replacement"
+    applied = _apply(client, project_id, decision, body, key)
+
+    assert applied.status_code == 200, applied.text
+    assert set(applied.json()["created_steps"]) == {"replacement"}
+    assert _snapshot(client, project_id, decision).content == frozen.content
+    replay = _apply(client, project_id, decision, body, key)
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == applied.content
+
+
+def test_reopened_historical_quarantine_does_not_block_fresh_decision(client) -> None:
+    project_id = _create_project(client, title="reopened historical quarantine")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "old work", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], "reopen-history-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "reopen-history-release"
+    ).status_code == 200
+    goal_id = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    completed = client.post(
+        f"/projects/{project_id}/goals/{goal_id}/complete",
+        json={"from": ["origin"], "description": "done", "worker": "decider"},
+    )
+    assert completed.status_code == 200, completed.text
+    reopened = client.post(
+        f"/projects/{project_id}/reopen",
+        json={"description": "new review", "creator": "operator"},
+    )
+    assert reopened.status_code == 200, reopened.text
+
+    decision = _claim(client, project_id, "reopen-history-decision")
     applied = _apply(
         client,
         project_id,
@@ -2919,14 +2999,622 @@ def test_fresh_decision_can_replace_step_quarantined_before_snapshot(client) -> 
         {"steps": [{
             "client_key": "replacement",
             "from": ["origin"],
-            "description": "replacement work",
+            "description": "replacement after Reopen",
             "priority": 0,
         }]},
-        "post-quarantine-replacement",
+        "reopen-history-apply",
     )
 
     assert applied.status_code == 200, applied.text
-    assert set(applied.json()["created_steps"]) == {"replacement"}
+
+
+def test_frozen_quarantine_cannot_be_cleared_without_committed_disposition(
+    client,
+) -> None:
+    project_id = _create_project(client, title="silent quarantine clear")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "lost", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], "silent-clear-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "silent-clear-release"
+    ).status_code == 200
+    decision = _claim(client, project_id, "silent-clear-decision")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET reconciliation_required = 0 WHERE project_id = ? AND id = ?",
+            (project_id, step["id"]),
+        )
+
+    rejected = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement",
+            "priority": 0,
+        }]},
+        "silent-clear-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+
+
+def test_frozen_quarantine_requires_intact_execute_release_receipt(client) -> None:
+    project_id = _create_project(client, title="damaged quarantine release")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "lost", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], "damaged-release-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "damaged-release-command"
+    ).status_code == 200
+    decision = _claim(client, project_id, "damaged-release-decision")
+    with db.get_conn() as conn:
+        conn.execute(
+            "DELETE FROM receipts WHERE execution_id = ? AND path = ?",
+            (
+                execute.headers["X-Rabbit-Execution-Id"],
+                f"/projects/{project_id}/steps/{step['id']}/release",
+            ),
+        )
+
+    rejected = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement",
+            "priority": 0,
+        }]},
+        "damaged-release-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "intact",
+        "event_hash",
+        "missing_receipt",
+        "timestamp",
+        "successor",
+        "successor_finished",
+        "successor_finished_missing_receipt",
+        "successor_released",
+        "successor_released_missing_receipt",
+        "successor_declined",
+        "successor_declined_missing_receipt",
+    ],
+)
+def test_frozen_quarantine_exact_reconciliation_is_stale_not_corrupt(
+    client,
+    variant: str,
+) -> None:
+    project_id = _create_project(client, title="frozen quarantine reconciled")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "lost", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], "frozen-reconcile-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "frozen-reconcile-release"
+    ).status_code == 200
+    decision = _claim(client, project_id, "frozen-reconcile-decision")
+    stopped = client.put(
+        f"/projects/{project_id}/status",
+        headers={
+            "Idempotency-Key": "frozen-reconcile-stop",
+            "X-Rabbit-Expected-Project-Epoch": "0",
+        },
+        json={"status": "stopped"},
+    )
+    assert stopped.status_code == 200, stopped.text
+    execution_id = execute.headers["X-Rabbit-Execution-Id"]
+    terminal = client.post(
+        f"/projects/{project_id}/executions/{execution_id}/events",
+        headers=_identity_headers(execute, key="frozen-reconcile-terminal"),
+        json={
+            "runtime_seq": 1,
+            "type": "runtime_terminal",
+            "payload": {
+                "outcome": "lost",
+                "exit_code": None,
+                "reason": "test execution terminated",
+            },
+        },
+    )
+    assert terminal.status_code == 200, terminal.text
+    cleanup = client.post(
+        f"/projects/{project_id}/executions/{execution_id}/events",
+        headers=_identity_headers(execute, key="frozen-reconcile-cleanup"),
+        json={
+            "runtime_seq": 2,
+            "type": "cleanup_confirmed",
+            "payload": {
+                "supervisor_id": "trusted-supervisor",
+                "processes_remaining": 0,
+                "reaped": True,
+                "pipes_drained": True,
+                "note": "authoritative test evidence",
+            },
+        },
+    )
+    assert cleanup.status_code == 200, cleanup.text
+    operator = _operator_client()
+    reconciled = operator.post(
+        f"/projects/{project_id}/steps/{step['id']}/retry-approval",
+        headers={
+            "Idempotency-Key": "frozen-reconcile-approval",
+            "X-Rabbit-Expected-Project-Epoch": "1",
+            "X-Rabbit-Execution-Id": execution_id,
+            "X-Rabbit-Generation": execute.headers["X-Rabbit-Generation"],
+        },
+        json={"note": "Reviewed exact interrupted execution."},
+    )
+    assert reconciled.status_code == 200, reconciled.text
+
+    if variant in {"event_hash", "timestamp"}:
+        with db.get_conn() as conn:
+            event = conn.execute(
+                "SELECT event_seq, payload_json FROM events WHERE project_id = ? "
+                "AND type = 'step.reconciled'",
+                (project_id,),
+            ).fetchone()
+            if variant == "event_hash":
+                payload = json.loads(event["payload_json"])
+                payload["request_hash"] = "0" * 64
+                conn.execute(
+                    "UPDATE events SET payload_json = ? WHERE project_id = ? AND event_seq = ?",
+                    (
+                        json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                        project_id,
+                        event["event_seq"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE events SET created_at = 'invalid' "
+                    "WHERE project_id = ? AND event_seq = ?",
+                    (project_id, event["event_seq"]),
+                )
+    elif variant == "missing_receipt":
+        with db.get_conn() as conn:
+            conn.execute(
+                "DELETE FROM receipts WHERE project_id = ? AND path = ?",
+                (
+                    project_id,
+                    f"/projects/{project_id}/steps/{step['id']}/retry-approval",
+                ),
+            )
+    elif variant in {
+        "successor",
+        "successor_finished",
+        "successor_finished_missing_receipt",
+        "successor_released",
+        "successor_released_missing_receipt",
+        "successor_declined",
+        "successor_declined_missing_receipt",
+    }:
+        decision_execution_id = decision.headers["X-Rabbit-Execution-Id"]
+        decision_cleanup = client.post(
+            f"/projects/{project_id}/executions/{decision_execution_id}/events",
+            headers=_identity_headers(decision, key="frozen-reconcile-decision-cleanup"),
+            json={
+                "runtime_seq": 1,
+                "type": "cleanup_confirmed",
+                "payload": {
+                    "supervisor_id": "trusted-supervisor",
+                    "processes_remaining": 0,
+                    "reaped": True,
+                    "pipes_drained": True,
+                    "note": "authoritative decision cleanup evidence",
+                },
+            },
+        )
+        assert decision_cleanup.status_code == 200, decision_cleanup.text
+        resumed = client.put(
+            f"/projects/{project_id}/status",
+            headers={
+                "Idempotency-Key": "frozen-reconcile-resume",
+                "X-Rabbit-Expected-Project-Epoch": "1",
+            },
+            json={"status": "active"},
+        )
+        assert resumed.status_code == 200, resumed.text
+        successor = _claim_execute(
+            client, project_id, step["id"], "frozen-reconcile-successor"
+        )
+        assert int(successor.headers["X-Rabbit-Generation"]) == int(
+            reconciled.headers["X-Rabbit-Generation"]
+        ) + 1
+        if variant in {"successor_finished", "successor_finished_missing_receipt"}:
+            fact = client.post(
+                f"/projects/{project_id}/steps/{step['id']}/facts",
+                headers=_identity_headers(successor, key="frozen-successor-fact"),
+                json={
+                    "description": "successor result",
+                    "kind": "inference",
+                    "source_fact_ids": ["origin"],
+                    "artifact_ids": [],
+                },
+            )
+            assert fact.status_code == 200, fact.text
+            finished = client.post(
+                f"/projects/{project_id}/steps/{step['id']}/finish",
+                headers=_identity_headers(successor, key="frozen-successor-finish"),
+                json={"outcome_fact_id": fact.json()["id"]},
+            )
+            assert finished.status_code == 200, finished.text
+            if variant == "successor_finished_missing_receipt":
+                with db.get_conn() as conn:
+                    conn.execute(
+                        "DELETE FROM receipts WHERE project_id = ? AND path = ?",
+                        (
+                            project_id,
+                            f"/projects/{project_id}/steps/{step['id']}/retry-approval",
+                        ),
+                    )
+        elif variant in {"successor_released", "successor_released_missing_receipt"}:
+            released = _release_execute(
+                client,
+                project_id,
+                step["id"],
+                successor,
+                "frozen-successor-release",
+            )
+            assert released.status_code == 200, released.text
+            if variant == "successor_released_missing_receipt":
+                with db.get_conn() as conn:
+                    conn.execute(
+                        "DELETE FROM receipts WHERE project_id = ? AND path = ?",
+                        (
+                            project_id,
+                            f"/projects/{project_id}/steps/{step['id']}/retry-approval",
+                        ),
+                    )
+        elif variant in {"successor_declined", "successor_declined_missing_receipt"}:
+            released = _release_execute(
+                client,
+                project_id,
+                step["id"],
+                successor,
+                "frozen-successor-release",
+            )
+            assert released.status_code == 200, released.text
+            declined = operator.post(
+                f"/projects/{project_id}/steps/{step['id']}/retry-decline",
+                headers={
+                    "X-Rabbit-Expected-Project-Epoch": "2",
+                    "X-Rabbit-Execution-Id": successor.headers[
+                        "X-Rabbit-Execution-Id"
+                    ],
+                    "X-Rabbit-Generation": successor.headers[
+                        "X-Rabbit-Generation"
+                    ],
+                },
+            )
+            assert declined.status_code == 200, declined.text
+            if variant == "successor_declined_missing_receipt":
+                with db.get_conn() as conn:
+                    conn.execute(
+                        "DELETE FROM receipts WHERE project_id = ? AND path = ?",
+                        (
+                            project_id,
+                            f"/projects/{project_id}/steps/{step['id']}/retry-approval",
+                        ),
+                    )
+
+    operator.close()
+    stale = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement",
+            "priority": 0,
+        }]},
+        "frozen-reconcile-apply",
+    )
+
+    assert stale.status_code == 409, stale.text
+    expected_code = (
+        "STALE_DECISION_FENCE"
+        if variant in {
+            "intact", "successor", "successor_finished", "successor_released",
+            "successor_declined",
+        }
+        else "INVALID_PROJECT_HISTORY"
+    )
+    assert stale.json()["detail"]["code"] == expected_code
+
+
+def test_legacy_abandoned_quarantine_remains_valid_history(client) -> None:
+    project_id = _create_project(client, title="legacy abandoned quarantine")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "legacy lost", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], "legacy-abandon-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "legacy-abandon-release"
+    ).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET abandoned = 1 WHERE project_id = ? AND id = ?",
+            (project_id, step["id"]),
+        )
+        record_planning_change(
+            conn,
+            project_id,
+            "step.updated",
+            "user:legacy-operator",
+            {
+                "action": "update",
+                "changed_fields": ["abandoned"],
+                "step_id": step["id"],
+            },
+        )
+    decision = _claim(client, project_id, "legacy-abandon-decision")
+    applied = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement",
+            "priority": 0,
+        }]},
+        "legacy-abandon-apply",
+    )
+
+    assert applied.status_code == 200, applied.text
+
+
+@pytest.mark.parametrize("operation", ["update", "work_remains"])
+def test_frozen_quarantine_cannot_authorize_updates_or_work_remains(
+    client: TestClient,
+    operation: str,
+) -> None:
+    project_id = _create_project(client, title=f"frozen quarantine {operation}")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "lost", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], "frozen-quarantine-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "frozen-quarantine-release"
+    ).status_code == 200
+    decision = _claim(client, project_id, f"frozen-quarantine-{operation}")
+    body = (
+        {"step_updates": [{"id": step["id"], "priority": 9}]}
+        if operation == "update"
+        else {"no_op": {"kind": "work_remains"}}
+    )
+
+    rejected = _apply(
+        client,
+        project_id,
+        decision,
+        body,
+        f"frozen-quarantine-{operation}-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PLAN_DELTA"
+
+
+def test_frozen_quarantine_decline_is_releasable_staleness(client) -> None:
+    project_id = _create_project(client, title="frozen quarantine declined")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "lost", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], "frozen-decline-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "frozen-decline-release"
+    ).status_code == 200
+    decision = _claim(client, project_id, "frozen-decline-decision")
+    operator = _operator_client()
+    declined = operator.post(
+        f"/projects/{project_id}/steps/{step['id']}/retry-decline",
+        headers={
+            "X-Rabbit-Expected-Project-Epoch": "0",
+            "X-Rabbit-Execution-Id": execute.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Generation": execute.headers["X-Rabbit-Generation"],
+        },
+    )
+    assert declined.status_code == 200, declined.text
+    operator.close()
+
+    stale = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement",
+            "priority": 0,
+        }]},
+        "frozen-decline-apply",
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"]["code"] == "STALE_DECISION_FENCE"
+
+
+@pytest.mark.parametrize(
+    "event_damage", ["corrupt", "missing", "actor", "timestamp"],
+)
+def test_frozen_quarantine_decline_requires_intact_committed_event(
+    client: TestClient,
+    event_damage: str,
+) -> None:
+    project_id = _create_project(client, title=f"damaged frozen decline {event_damage}")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "lost", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], f"damaged-{event_damage}-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, f"damaged-{event_damage}-release"
+    ).status_code == 200
+    decision = _claim(client, project_id, f"damaged-{event_damage}-decision")
+    operator = _operator_client()
+    declined = operator.post(
+        f"/projects/{project_id}/steps/{step['id']}/retry-decline",
+        headers={
+            "X-Rabbit-Expected-Project-Epoch": "0",
+            "X-Rabbit-Execution-Id": execute.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Generation": execute.headers["X-Rabbit-Generation"],
+        },
+    )
+    assert declined.status_code == 200, declined.text
+    operator.close()
+    with db.get_conn() as conn:
+        if event_damage == "corrupt":
+            conn.execute(
+                "UPDATE events SET payload_json = '{}' WHERE project_id = ? "
+                "AND type = 'step.retry_declined'",
+                (project_id,),
+            )
+        elif event_damage == "actor":
+            conn.execute(
+                "UPDATE events SET actor_id = 'service:dispatcher' WHERE project_id = ? "
+                "AND type = 'step.retry_declined'",
+                (project_id,),
+            )
+        elif event_damage == "timestamp":
+            conn.execute(
+                "UPDATE events SET created_at = 'invalid' WHERE project_id = ? "
+                "AND type = 'step.retry_declined'",
+                (project_id,),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM events WHERE project_id = ? AND type = 'step.retry_declined'",
+                (project_id,),
+            )
+
+    rejected = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement",
+            "priority": 0,
+        }]},
+        f"damaged-{event_damage}-apply",
+    )
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+
+
+def test_priority_edit_then_retry_decline_is_releasable_staleness(client) -> None:
+    project_id = _create_project(client, title="priority then retry decline")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "race", "priority": 0, "creator": "operator"},
+    ).json()
+    decision = _claim(client, project_id, "priority-decline-decision")
+    changed = client.patch(
+        f"/projects/{project_id}/steps/{step['id']}",
+        json={"priority": 7},
+    )
+    assert changed.status_code == 200, changed.text
+    released_decision = client.post(
+        f"/projects/{project_id}/decisions/{decision.headers['X-Rabbit-Execution-Id']}/release",
+        headers=_identity_headers(decision, key="priority-decline-decision-release"),
+        json={"worker": "planner"},
+    )
+    assert released_decision.status_code == 200, released_decision.text
+    execute = _claim_execute(client, project_id, step["id"], "priority-decline-execute")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "priority-decline-release"
+    ).status_code == 200
+    operator = _operator_client()
+    declined = operator.post(
+        f"/projects/{project_id}/steps/{step['id']}/retry-decline",
+        headers={
+            "X-Rabbit-Expected-Project-Epoch": "0",
+            "X-Rabbit-Execution-Id": execute.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Generation": execute.headers["X-Rabbit-Generation"],
+        },
+    )
+    assert declined.status_code == 200, declined.text
+    operator.close()
+
+    stale = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement",
+            "priority": 0,
+        }]},
+        "priority-decline-apply",
+    )
+
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"]["code"] == "STALE_DECISION_FENCE"
+
+
+def test_retry_decline_after_decision_freeze_is_releasable_staleness(client) -> None:
+    project_id = _create_project(client, title="retry decline during Decision")
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "race", "priority": 0, "creator": "operator"},
+    ).json()
+    execute = _claim_execute(client, project_id, step["id"], "retry-decline-race-execute")
+    decision = _claim(client, project_id, "retry-decline-race-decision")
+    assert _release_execute(
+        client, project_id, step["id"], execute, "retry-decline-race-release"
+    ).status_code == 200
+    operator = _operator_client()
+    declined = operator.post(
+        f"/projects/{project_id}/steps/{step['id']}/retry-decline",
+        headers={
+            "X-Rabbit-Expected-Project-Epoch": "0",
+            "X-Rabbit-Execution-Id": execute.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Generation": execute.headers["X-Rabbit-Generation"],
+        },
+    )
+    assert declined.status_code == 200, declined.text
+    operator.close()
+
+    stale = _apply(
+        client,
+        project_id,
+        decision,
+        {"steps": [{
+            "client_key": "replacement",
+            "from": ["origin"],
+            "description": "replacement",
+            "priority": 0,
+        }]},
+        "retry-decline-race-apply",
+    )
+
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"]["code"] == "STALE_DECISION_FENCE"
 
 
 def test_apply_work_remains_rejects_deleted_sole_frozen_frontier(client) -> None:

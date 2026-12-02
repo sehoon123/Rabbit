@@ -130,6 +130,35 @@ function executionBlockersAreConsistent(execution) {
     && blockers.has("cleanup_unconfirmed") === (!isActive && cleanupResolution === "unresolved")
     && blockers.has("reconciliation_required") === retryRequired
     && !(retryRequired && autoRetry)
+    && !(
+      execution.step_abandoned === true
+      && (
+        retryRequired
+        || autoRetry
+        || execution.retry_decline_allowed === true
+      )
+    )
+    && (
+      execution.step_abandoned !== true
+      || isNonEmptyString(execution.step_id)
+    )
+    && (
+      execution.step_reconciliation_required !== true
+      || isNonEmptyString(execution.step_id)
+    )
+    && (
+      execution.retry_decline_allowed !== true
+      || (
+        retryRequired
+        && execution.step_reconciliation_required === true
+        && execution.step_abandoned === false
+        && !autoRetry
+      )
+    )
+    && (
+      !retryRequired
+      || execution.step_reconciliation_required !== false
+    )
     && (
       !(retryRequired || autoRetry)
       || (
@@ -158,6 +187,18 @@ export function validateProjectLifecyclePayload(value, projectId) {
     && EXECUTION_KINDS.has(execution.kind)
     && (execution.step_id === null || isNonEmptyString(execution.step_id))
     && (execution.step_description === null || typeof execution.step_description === "string")
+    && (
+      execution.step_abandoned === undefined
+      || typeof execution.step_abandoned === "boolean"
+    )
+    && (
+      execution.step_reconciliation_required === undefined
+      || typeof execution.step_reconciliation_required === "boolean"
+    )
+    && (
+      execution.retry_decline_allowed === undefined
+      || typeof execution.retry_decline_allowed === "boolean"
+    )
     && isNonEmptyString(execution.worker)
     && Number.isSafeInteger(execution.generation)
     && execution.generation >= 0
@@ -187,6 +228,10 @@ export function validateProjectLifecyclePayload(value, projectId) {
     && PROGRESS_STATES.has(value.progress_state)
     && typeof value.can_resume === "boolean"
     && (
+      value.autonomous_work_available === undefined
+      || typeof value.autonomous_work_available === "boolean"
+    )
+    && (
       value.interruption_policy === undefined
       || value.interruption_policy === null
       || INTERRUPTION_POLICIES.has(value.interruption_policy)
@@ -206,8 +251,16 @@ export function validateProjectLifecyclePayload(value, projectId) {
     throw new Error("invalid project lifecycle response");
   }
 
+  if (
+    value.project_status !== "active"
+    && value.executions.some((execution) => execution.retry_decline_allowed === true)
+  ) {
+    throw new Error("invalid project lifecycle response");
+  }
+
   const projectBlockers = new Set(value.resume_blockers);
   const executionIds = new Set();
+  const stepProjection = new Map();
   for (const execution of value.executions) {
     if (executionIds.has(execution.execution_id)) {
       throw new Error("invalid project lifecycle response");
@@ -215,6 +268,22 @@ export function validateProjectLifecyclePayload(value, projectId) {
     executionIds.add(execution.execution_id);
     if (execution.blockers.some((blocker) => !projectBlockers.has(blocker))) {
       throw new Error("invalid project lifecycle response");
+    }
+    if (isNonEmptyString(execution.step_id)) {
+      const previous = stepProjection.get(execution.step_id) ?? {};
+      for (const field of ["step_abandoned", "step_reconciliation_required"]) {
+        if (
+          typeof execution[field] === "boolean"
+          && typeof previous[field] === "boolean"
+          && previous[field] !== execution[field]
+        ) {
+          throw new Error("invalid project lifecycle response");
+        }
+        if (typeof execution[field] === "boolean") {
+          previous[field] = execution[field];
+        }
+      }
+      stepProjection.set(execution.step_id, previous);
     }
   }
   const autoRetryCandidateCount = value.auto_retry_candidate_count ?? 0;
@@ -244,14 +313,61 @@ export function validateProjectLifecyclePayload(value, projectId) {
   }
 
   const canResume = value.project_status === "stopped" && projectBlockers.size === 0;
+  const projectionSemanticsKnown = (
+    typeof value.autonomous_work_available === "boolean"
+    && value.executions.every((execution) => (
+      typeof execution.step_abandoned === "boolean"
+      && typeof execution.step_reconciliation_required === "boolean"
+    ))
+  );
   const passiveBlockers = new Set(["active_execution"]);
-  if (value.project_status === "active") passiveBlockers.add("cleanup_unconfirmed");
+  if (value.project_status === "active") {
+    passiveBlockers.add("cleanup_unconfirmed");
+    if (value.autonomous_work_available === true) {
+      passiveBlockers.add("reconciliation_required");
+    }
+  }
+  const executionFailureNeedsAttention = value.executions.some((execution) => (
+    FAILURE_EXECUTION_STATUSES.has(execution.status)
+    && execution.step_abandoned !== true
+    && (
+      value.project_status !== "active"
+      || execution.status === "uncertain"
+      || (
+        isNonEmptyString(execution.step_id)
+        && !(
+          projectionSemanticsKnown
+            ? execution.step_reconciliation_required
+            : execution.blockers.includes("reconciliation_required")
+        )
+      )
+    )
+  ));
   const attentionRequired = (
     value.resume_blockers.some((blocker) => !passiveBlockers.has(blocker))
     || (projectBlockers.has("active_execution") && value.project_status !== "active")
-    || value.executions.some((execution) => FAILURE_EXECUTION_STATUSES.has(execution.status))
+    || executionFailureNeedsAttention
   );
-  const expectedProgress = attentionRequired
+  const legacyCleanupNeedsAttention = value.executions.some((execution) => (
+    execution.blockers.includes("cleanup_unconfirmed")
+    && (
+      value.project_status !== "active"
+      || execution.status !== "succeeded"
+    )
+  ));
+  const legacyAttentionRequired = (
+    value.resume_blockers.some((blocker) => !(
+      value.project_status === "active"
+      && ["active_execution", "cleanup_unconfirmed"].includes(blocker)
+    ))
+    || (projectBlockers.has("active_execution") && value.project_status !== "active")
+    || executionFailureNeedsAttention
+    || legacyCleanupNeedsAttention
+  );
+  const effectiveAttentionRequired = projectionSemanticsKnown
+    ? attentionRequired
+    : legacyAttentionRequired;
+  const expectedProgress = effectiveAttentionRequired
     ? "attention_required"
     : value.project_status === "completed"
       ? "completed"

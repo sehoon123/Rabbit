@@ -67,7 +67,7 @@ Each candidate has exactly those three fields. `fact_ids` contains exactly two d
 - First determine whether the facts satisfy an active Goal. Complete exactly one satisfied Goal per run with `goal_id`, supporting Fact ids in `from`, and a concise evidence description. The Server finishes the project only after every remaining Goal is completed.
 - Read a Step's result with the producing Step's question and criteria. Use the verified observation and its scope for Goal completion and planning; neither an execution limitation nor a missing observation refutes the expectation. Retry an inconclusive attempt only when you can say what has changed or will change and why that could yield new evidence.
 - If Goals are unsatisfied, assess why, whether work has drifted, and whether new Steps would correct course.
-- Check `Open Steps` (declared but not yet concluded). If any exist, compare them with hints and facts to see whether they cover all known clues and whether new Steps are needed.
+- `Open Steps` is exactly `focus.open_steps_by_goal`. Graph-only Steps are history: do not count or update them. Compare open work with hints and facts before adding Steps.
 - If `Open Steps` is empty, the response must create new Steps, validly complete an active Goal, or report a terminal limitation. A Sub-Goal-only response does not preserve a useful frontier and is invalid; do not return an empty no-op.
 - If many `Open Steps` exist and the new situation offers no more valuable direction, you may return empty data.
 - When proposing new Steps, propose at most {max_steps} high-value and non-overlapping exploration directions. Only propose steps whose prerequisites are already confirmed in Facts. Dependent actions must wait for the prerequisite Fact and cite it in `from`; do not launch an unverified prerequisite and its dependent action together.
@@ -76,7 +76,7 @@ Each candidate has exactly those three fields. `fact_ids` contains exactly two d
 - Use concise natural prose, not fixed headings. Write in Korean by default. Step descriptions are never parsed or validated as a schema; keep these semantics in the existing opaque `description` and do not add new Step fields.
 - A Step may originate from multiple facts.
 - Different steps should cover different exploration dimensions and avoid duplication or heavy overlap.
-- Use `step_updates` to adjust priority of existing steps (higher = more urgent) or abandon steps that are no longer relevant.
+- Use `step_updates` only on `Open Steps`, to reprioritize or abandon obsolete work.
 - Never update or abandon a Step that currently has a `worker`; it is already being executed.
 - Every created Sub-Goal must name an existing active `parent_goal_id`; it is not a new top-level completion condition.
 - Use `sub_goals` to create useful decomposition or delete an unused active Sub-Goal. Never delete a top-level Goal or a Sub-Goal already referenced by Steps.

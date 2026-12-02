@@ -28,6 +28,7 @@ RELEVANT_DECISION_EVENT_TYPES = (
     "goal.created",
     "goal.updated",
     "step.finished",
+    "step.retry_declined",
     "decision.released",
     "decision.expired",
     "decision.continue_required",
@@ -536,6 +537,14 @@ def build_project_detail(
     ).fetchall()
     fact_models = [fact_to_model(conn, fact) for fact in facts]
     step_models = build_steps(conn, project_id)
+    reconciliation_required_step_ids = [
+        step["id"]
+        for step in conn.execute(
+            "SELECT id FROM steps WHERE project_id = ? AND reconciliation_required = 1 "
+            "ORDER BY id",
+            (project_id,),
+        ).fetchall()
+    ]
     evidence = None
     if include_evidence:
         # Local import avoids the evidence command service's dependency on revision helpers.
@@ -557,6 +566,7 @@ def build_project_detail(
         findings=build_findings(conn, project_id),
         hints=[Hint(**dict(hint)) for hint in hints],
         evidence=evidence,
+        reconciliation_required_step_ids=reconciliation_required_step_ids,
     )
 
 

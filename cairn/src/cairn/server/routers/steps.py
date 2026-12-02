@@ -462,6 +462,11 @@ def update_step(
                     raise HTTPException(409, "Step changed concurrently")
                 changed_fields.append("goal_id")
         if body.abandoned is not None and bool(current["abandoned"]) != body.abandoned:
+            if current["reconciliation_required"] == 1:
+                raise HTTPException(
+                    409,
+                    "Quarantined steps require an execution-bound retry disposition",
+                )
             updated = conn.execute(
                 "UPDATE steps SET abandoned = ? WHERE id = ? AND project_id = ?",
                 (int(body.abandoned), step_id, project_id),
@@ -487,6 +492,108 @@ def update_step(
             (step_id, project_id),
         ).fetchone()
         return step_to_model(conn, updated, project_id)
+
+
+@router.post(
+    "/projects/{project_id}/steps/{step_id}/retry-decline",
+    response_model=Step,
+)
+def decline_step_retry(
+    project_id: str,
+    step_id: str,
+    request: Request,
+    expected_project_epoch: Annotated[
+        int, Header(alias="X-Rabbit-Expected-Project-Epoch", ge=0, le=2**53 - 1)
+    ],
+    reviewed_execution_id: Annotated[
+        UUID, Header(alias="X-Rabbit-Execution-Id")
+    ],
+    reviewed_generation: Annotated[
+        int, Header(alias="X-Rabbit-Generation", ge=1, le=2**53 - 2)
+    ],
+):
+    actor_id = getattr(request.state, "actor_id", None)
+    if getattr(request.state, "auth_kind", None) != "session" or not actor_id:
+        raise HTTPException(403, "Retry disposition requires an authenticated operator")
+
+    execution_id = str(reviewed_execution_id)
+    conflict = HTTPException(409, "Step retry disposition conflict")
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        project = conn.execute(
+            "SELECT status, project_epoch, typeof(project_epoch) AS epoch_type "
+            "FROM projects WHERE id = ? AND protocol_mode = 'strict_v1' LIMIT 2",
+            (project_id,),
+        ).fetchall()
+        step = conn.execute(
+            "SELECT * FROM steps WHERE project_id = ? AND id = ? LIMIT 2",
+            (project_id, step_id),
+        ).fetchall()
+        executions = conn.execute(
+            "SELECT * FROM executions WHERE execution_id = ? AND project_id = ? "
+            "AND step_id = ? AND kind = 'execute' AND generation = ? LIMIT 2",
+            (execution_id, project_id, step_id, reviewed_generation),
+        ).fetchall()
+        produced_fact = conn.execute(
+            "SELECT 1 FROM facts WHERE project_id = ? "
+            "AND producer_execution_id = ? LIMIT 1",
+            (project_id, execution_id),
+        ).fetchone()
+        if len(project) != 1 or len(step) != 1 or len(executions) != 1:
+            raise conflict
+        project_row = project[0]
+        step_row = step[0]
+        execution = executions[0]
+        if (
+            project_row["status"] != "active"
+            or project_row["epoch_type"] != "integer"
+            or project_row["project_epoch"] != expected_project_epoch
+            or type(step_row["generation"]) is not int
+            or step_row["generation"] != reviewed_generation + 1
+            or step_row["to_fact_id"] is not None
+            or step_row["concluded_at"] is not None
+            or step_row["worker"] is not None
+            or step_row["active_execution_id"] is not None
+            or step_row["abandoned"] != 0
+            or step_row["reconciliation_required"] != 1
+            or type(execution["project_epoch"]) is not int
+            or execution["project_epoch"] != expected_project_epoch
+            or type(execution["generation"]) is not int
+            or execution["generation"] != reviewed_generation
+            or execution["status"] not in {"cancelled", "expired"}
+            or produced_fact is not None
+        ):
+            raise conflict
+
+        updated = conn.execute(
+            "UPDATE steps SET abandoned = 1, reconciliation_required = 0 "
+            "WHERE project_id = ? AND id = ? AND generation = ? "
+            "AND to_fact_id IS NULL AND concluded_at IS NULL "
+            "AND worker IS NULL AND active_execution_id IS NULL "
+            "AND abandoned = 0 AND reconciliation_required = 1",
+            (project_id, step_id, reviewed_generation + 1),
+        )
+        if updated.rowcount != 1:
+            raise conflict
+        record_planning_change(
+            conn,
+            project_id,
+            "step.retry_declined",
+            actor_id,
+            {
+                "action": "decline_retry",
+                "changed_fields": ["abandoned", "reconciliation_required"],
+                "execution_id": execution_id,
+                "generation": reviewed_generation,
+                "project_epoch": expected_project_epoch,
+                "step_id": step_id,
+            },
+        )
+        stored = conn.execute(
+            "SELECT * FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+        return step_to_model(conn, stored, project_id)
 
 
 @router.post(

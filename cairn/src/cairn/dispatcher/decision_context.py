@@ -278,9 +278,15 @@ def build_decision_context(
         if goal.status == "active"
     ]
 
+    reconciliation_required_step_ids = set(snapshot.reconciliation_required_step_ids)
     open_step_ids: dict[str | None, list[str]] = defaultdict(list)
     for step in steps:
-        if step.to is None and step.concluded_at is None and not step.abandoned:
+        if (
+            step.id not in reconciliation_required_step_ids
+            and step.to is None
+            and step.concluded_at is None
+            and not step.abandoned
+        ):
             open_step_ids[step.goal_id].append(step.id)
     open_steps_by_goal = [
         OpenStepGroup(goal_id=goal_id, step_ids=sorted(open_step_ids[goal_id]))

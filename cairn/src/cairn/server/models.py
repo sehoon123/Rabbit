@@ -154,6 +154,9 @@ class ProjectLifecycleExecution(BaseModel):
     kind: Literal["decide", "execute"]
     step_id: str | None = None
     step_description: str | None = None
+    step_abandoned: bool = False
+    step_reconciliation_required: bool = False
+    retry_decline_allowed: bool = False
     worker: str
     generation: int = Field(ge=0)
     status: Literal[
@@ -179,6 +182,7 @@ class ProjectLifecycleStatus(BaseModel):
         "ready", "running", "attention_required", "stopped", "completed",
     ]
     can_resume: bool
+    autonomous_work_available: bool = False
     interruption_policy: LifecycleInterruptionPolicy | None = None
     auto_retry_candidate_count: int = Field(default=0, ge=0)
     resume_blockers: list[LifecycleBlocker] = Field(default_factory=list)
@@ -1299,6 +1303,21 @@ class ProjectDetail(BaseModel):
     findings: list[Finding]
     hints: list[Hint]
     evidence: Annotated[EvidenceView | EvidenceViewV2, Field(discriminator="policy")] | None = None
+    reconciliation_required_step_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_reconciliation_required_steps(self) -> "ProjectDetail":
+        step_ids = self.reconciliation_required_step_ids
+        if step_ids != sorted(step_ids) or len(step_ids) != len(set(step_ids)):
+            raise ValueError(
+                "reconciliation-required Step ids must be unique and canonically ordered"
+            )
+        available_step_ids = {step.id for step in self.steps}
+        if any(step_id not in available_step_ids for step_id in step_ids):
+            raise ValueError(
+                "reconciliation-required Step is missing from ProjectDetail steps"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_v2_evidence_graph_membership(self) -> "ProjectDetail":
@@ -1356,6 +1375,8 @@ class ProjectDetail(BaseModel):
         data = handler(self)
         if self.evidence is None:
             data.pop("evidence", None)
+        if not self.reconciliation_required_step_ids:
+            data.pop("reconciliation_required_step_ids", None)
         return data
 
 

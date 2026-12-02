@@ -671,11 +671,35 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             safe_policy_candidate_ids if resume_plan.auto_retry_authorized else set()
         )
         has_active_execution = "active_execution" in resume_blockers
+        decision_trigger_pending = (
+            project["decide_generation"] == 0
+            or project["knowledge_revision"]
+                > project["acknowledged_knowledge_revision"]
+            or decision_event_pending(
+                conn,
+                project_id,
+                project["acknowledged_decision_event_seq"],
+            )
+        )
+        runnable_or_working_step = conn.execute(
+            "SELECT 1 FROM steps WHERE project_id = ? AND to_fact_id IS NULL "
+            "AND concluded_at IS NULL AND abandoned = 0 AND (worker IS NOT NULL "
+            "OR (worker IS NULL AND reconciliation_required = 0)) LIMIT 1",
+            (project_id,),
+        ).fetchone() is not None
+        legitimate_active_work = project["status"] == "active" and (
+            project["decide_worker"] is not None
+            or decision_trigger_pending
+            or runnable_or_working_step
+        )
         passive_active_blockers = {"active_execution"}
         if project["status"] == "active":
-            # Unsupported cleanup proof remains a strict future-Resume blocker,
-            # but a successful historical run does not make current work unhealthy.
+            # Cleanup remains a strict future-Resume blocker, but does not stop
+            # autonomous work. Retry review is passive only while another
+            # runnable Step or a legitimate Decision trigger can make progress.
             passive_active_blockers.add("cleanup_unconfirmed")
+            if legitimate_active_work:
+                passive_active_blockers.add("reconciliation_required")
         attention_required = bool(resume_blockers - passive_active_blockers) or (
             has_active_execution and project["status"] != "active"
         )
@@ -716,6 +740,11 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                 manual_retry_candidate
                 and row["execution_id"] not in safe_policy_candidate_ids
             )
+            retry_decline_allowed = (
+                project["status"] == "active"
+                and retry_approval_required
+                and row["project_epoch"] == project["project_epoch"]
+            )
             if retry_approval_required:
                 blockers.append("reconciliation_required")
             blockers = [code for code in _LIFECYCLE_BLOCKER_ORDER if code in blockers]
@@ -737,16 +766,20 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                 continue
             cleanup_needs_attention = (
                 "cleanup_unconfirmed" in blockers
-                and (
-                    project["status"] != "active"
-                    or row["status"] != "succeeded"
-                )
+                and project["status"] != "active"
+            )
+            active_quarantined_failure = (
+                project["status"] == "active"
+                and row["step_reconciliation_required"] == 1
             )
             if (
-                latest_open_failure
+                (latest_open_failure and not active_quarantined_failure)
                 or "uncertain_execution" in blockers
                 or cleanup_needs_attention
-                or "reconciliation_required" in blockers
+                or (
+                    project["status"] != "active"
+                    and "reconciliation_required" in blockers
+                )
                 or (project["status"] != "active" and "active_execution" in blockers)
             ):
                 attention_required = True
@@ -759,6 +792,11 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                 kind=row["kind"],
                 step_id=step_id,
                 step_description=row["step_description"],
+                step_abandoned=bool(row["step_abandoned"]),
+                step_reconciliation_required=bool(
+                    row["step_reconciliation_required"]
+                ),
+                retry_decline_allowed=retry_decline_allowed,
                 worker=row["worker"],
                 generation=row["generation"],
                 status=row["status"],
@@ -790,6 +828,7 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             project_epoch=project["project_epoch"],
             progress_state=progress_state,
             can_resume=project["status"] == "stopped" and not ordered_blockers,
+            autonomous_work_available=legitimate_active_work,
             interruption_policy=resume_plan.interruption_policy,
             auto_retry_candidate_count=(
                 len(resume_plan.candidates) if resume_plan.auto_retry_authorized else 0

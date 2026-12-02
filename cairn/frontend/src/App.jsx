@@ -2334,6 +2334,7 @@ function ProjectLifecyclePanel({
   approvingSteps,
   onNoteChange,
   onApproveRetry,
+  onAbandonRetry,
   onRetryPendingApproval,
   onOpenTrace,
 }) {
@@ -2343,6 +2344,7 @@ function ProjectLifecyclePanel({
   const pendingReceiptRetries = pendingRetryApprovalCommands(lifecycle, approvalCommands);
   const cleanupBlocked = lifecycle.resume_blockers.includes("cleanup_unconfirmed");
   const attentionRequired = lifecycle.progress_state === "attention_required";
+  const activeReviewPending = lifecycle.project_status === "active" && retryExecutions.length > 0;
   const showBlockers = lifecycle.resume_blockers.length > 0 && (
     lifecycle.project_status === "stopped" || attentionRequired
   );
@@ -2391,16 +2393,24 @@ function ProjectLifecyclePanel({
             <span>2</span>
             <div>
               <strong>{t("lifecycle.reviewTitle")}</strong>
-              <small>{t("lifecycle.reviewHelp", { count: retryExecutions.length })}</small>
+              <small>
+                {activeReviewPending
+                  ? attentionRequired
+                    ? t("lifecycle.activeReviewBlockedHelp", { count: retryExecutions.length })
+                    : t("lifecycle.activeReviewHelp", { count: retryExecutions.length })
+                  : t("lifecycle.reviewHelp", { count: retryExecutions.length })}
+              </small>
             </div>
           </div>
-          <div className={cn("recovery-step", lifecycle.can_resume && "ready")}>
-            <span>3</span>
-            <div>
-              <strong>{t("lifecycle.resumeTitle")}</strong>
-              <small>{t("lifecycle.resumeSeparate")}</small>
+          {!activeReviewPending && (
+            <div className={cn("recovery-step", lifecycle.can_resume && "ready")}>
+              <span>3</span>
+              <div>
+                <strong>{t("lifecycle.resumeTitle")}</strong>
+                <small>{t("lifecycle.resumeSeparate")}</small>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -2462,15 +2472,27 @@ function ProjectLifecyclePanel({
                     {mustStopBeforeApproval && (
                       <small>{t("lifecycle.stopBeforeApproval")}</small>
                     )}
-                    <button
-                      className="primary-outline compact"
-                      type="button"
-                      disabled={!authorityAvailable || mustStopBeforeApproval || cleanupBlocked || approving || !(pendingCommand?.note ?? note).trim()}
-                      onClick={() => onApproveRetry(execution)}
-                    >
-                      {approving ? <Loader2 className="spin" size={16} /> : <CheckCheck size={16} />}
-                      {pendingCommand ? t("lifecycle.retryApproval") : t("lifecycle.approveRetry")}
-                    </button>
+                    <div className="button-row">
+                      <button
+                        className="primary-outline compact"
+                        type="button"
+                        disabled={!authorityAvailable || mustStopBeforeApproval || cleanupBlocked || approving || !(pendingCommand?.note ?? note).trim()}
+                        onClick={() => onApproveRetry(execution)}
+                      >
+                        {approving ? <Loader2 className="spin" size={16} /> : <CheckCheck size={16} />}
+                        {pendingCommand ? t("lifecycle.retryApproval") : t("lifecycle.approveRetry")}
+                      </button>
+                      {activeReviewPending && execution.retry_decline_allowed === true && (
+                        <button
+                          className="ghost-button compact"
+                          type="button"
+                          disabled={!replayAuthorityAvailable || approving}
+                          onClick={() => onAbandonRetry(execution)}
+                        >
+                          {t("lifecycle.abandonRetry")}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
               </article>
@@ -2868,6 +2890,56 @@ function ProjectWorkspace({
     await submitRetryApprovalCommand(storedCommand);
   };
 
+  const abandonInterruptedStep = async (renderedExecution) => {
+    const reviewedAuthority = lifecycleViewAuthorityRef.current;
+    if (
+      reviewedAuthority?.projectId !== project.id
+      || reviewedAuthority.lifecycle.project_status !== "active"
+    ) return;
+    const reviewedExecution = reviewedAuthority.lifecycle.executions.find(
+      (candidate) => candidate.execution_id === renderedExecution.execution_id
+        && candidate.step_id === renderedExecution.step_id
+        && candidate.retry_approval_required
+        && candidate.retry_decline_allowed === true,
+    );
+    if (!reviewedExecution) return;
+    const ok = await confirmAction({
+      title: { messageKey: "lifecycle.abandonRetryConfirmTitle" },
+      message: { messageKey: "lifecycle.abandonRetryConfirmMessage" },
+      confirmLabel: { messageKey: "lifecycle.abandonRetry" },
+      tone: "danger",
+    });
+    if (!ok) return;
+    const currentAuthority = lifecycleViewAuthorityRef.current;
+    const currentExecution = currentAuthority?.lifecycle.executions.find(
+      (candidate) => candidate.execution_id === reviewedExecution.execution_id
+        && candidate.step_id === reviewedExecution.step_id
+        && candidate.retry_approval_required
+        && candidate.retry_decline_allowed === true,
+    );
+    if (
+      currentAuthority?.projectId !== reviewedAuthority.projectId
+      || currentAuthority.projectEpoch !== reviewedAuthority.projectEpoch
+      || currentAuthority.lifecycle.project_status !== "active"
+      || !currentExecution
+      || currentExecution.generation !== reviewedExecution.generation
+    ) return;
+    await runAction({ messageKey: "lifecycle.abandonRetryRecorded" }, async () => {
+      await apiRequest(
+        `/projects/${project.id}/steps/${reviewedExecution.step_id}/retry-decline`,
+        {
+          method: "POST",
+          headers: {
+            "X-Rabbit-Expected-Project-Epoch": String(currentAuthority.projectEpoch),
+            "X-Rabbit-Execution-Id": reviewedExecution.execution_id,
+            "X-Rabbit-Generation": String(reviewedExecution.generation),
+          },
+        },
+      );
+      await load();
+    });
+  };
+
   const retryPendingApproval = async (renderedCommand) => {
     const authority = lifecycleViewAuthorityRef.current;
     const command = retryApprovalController.getPending(
@@ -3047,6 +3119,7 @@ function ProjectWorkspace({
             approvingSteps={approvingSteps}
             onNoteChange={(stepId, note) => setRetryNotes((current) => ({ ...current, [stepId]: note }))}
             onApproveRetry={approveRetry}
+            onAbandonRetry={abandonInterruptedStep}
             onRetryPendingApproval={retryPendingApproval}
             onOpenTrace={openLifecycleTrace}
           />

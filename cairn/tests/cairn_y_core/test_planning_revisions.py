@@ -555,6 +555,7 @@ def test_relevant_decision_event_policy_is_exact() -> None:
         "goal.created",
         "goal.updated",
         "step.finished",
+        "step.retry_declined",
         "decision.released",
         "decision.expired",
         "decision.continue_required",

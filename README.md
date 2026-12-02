@@ -44,7 +44,7 @@ Origin
 - **Server**：唯一状态真相源，维护 Project、Goal、Step、Fact 和 Finding。
 - **Dispatcher**：负责项目生命周期、串行 Decide、并行 Execute、Worker 调度、租约、心跳和超时。
 - **Pi Worker**：通用执行单元；当前运行配置只注册 Pi，不保留第二套执行内核。现有 Pi CLI 仍是运行 baseline。
-- **Node Pi SDK boundary**：`cairn/pi-sdk` 已接入本地 Execute-only Python bridge。Decide 与默认执行路径仍使用 Pi CLI；SDK 路径固定 Pi 1.6.0，支持内置模型和经过双重校验的 Commandcode OpenAI-compatible 配置。cleanup certainty 与 Windows Job Objects 尚未实现。
+- **Node Pi SDK boundary**：`cairn/pi-sdk` 已接入本地 Execute-only Python bridge。Pi SDK Execute 的本地 observation 捕获只接受固定的私有 task-input resource；它仍可读取冻结图和经过验证的 Project Artifact，但没有直接 URL-fetch 工具。需要直接访问网络的已授权探索必须使用现有 Pi CLI Execute 路径。Decide 与默认执行路径仍使用 Pi CLI；SDK 路径固定 Pi 1.6.0，支持内置模型和经过双重校验的 Commandcode OpenAI-compatible 配置。cleanup certainty 与 Windows Job Objects 尚未实现。
 - **Fact**：执行阶段确认的客观结果；Step 无论成功、失败还是未发现问题，最终都收敛为 Fact。
 - **Finding**：Execute 原生输出的结构化发现，是报告系统唯一允许使用的发现来源。
 - **Vulnerability**：Finding 面向界面和导出格式的投影，不是第二套漏洞数据源。
@@ -242,6 +242,8 @@ uv run cairn serve --db-path /path/to/cairn.db --host 127.0.0.1 --port 8765 --lo
 ```
 
 `cairn serve --migrate` 仅用于操作者已完成备份检查的本地兼容流程。生产升级不要把 migration 隐藏在 Server 启动中。先停止所有 DB writer，按 [安装与升级](INSTALL.md) 在副本上验证 migration 与 restore，再对 live DB 单独运行 `cairn migrate`。
+
+本地 CLI Worker 以宿主用户权限运行，并不在 sandbox 中。部署常驻服务时，DB、配置、runtime/recovery、workspace、private root 和日志必须放在 `/tmp` 之外的持久目录；密钥只通过受控环境或凭据存储注入，不得写入配置文件、plist 或日志。
 
 常用检查：
 

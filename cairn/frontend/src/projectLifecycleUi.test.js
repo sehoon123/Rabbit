@@ -52,6 +52,19 @@ test("project workspace renders authoritative blocked lifecycle and separate ret
   assert.match(appSource, /createRetryApprovalController/);
   assert.match(appSource, /retryApprovalController\.getProject\(actorId, projectId\)/);
   assert.match(appSource, /onRetryPendingApproval\(command\)/);
+  assert.match(appSource, /activeReviewPending = lifecycle\.project_status === "active"/);
+  assert.match(appSource, /lifecycle\.activeReviewHelp/);
+  assert.match(appSource, /lifecycle\.activeReviewBlockedHelp/);
+  assert.match(appSource, /execution\.retry_decline_allowed === true/);
+  assert.match(appSource, /candidate\.retry_decline_allowed === true/);
+  assert.match(appSource, /onAbandonRetry\(execution\)/);
+  assert.match(appSource, /const abandonInterruptedStep = async/);
+  assert.match(appSource, /steps\/\$\{reviewedExecution\.step_id\}\/retry-decline/);
+  assert.match(appSource, /"X-Rabbit-Expected-Project-Epoch": String\(currentAuthority\.projectEpoch\)/);
+  assert.match(appSource, /"X-Rabbit-Execution-Id": reviewedExecution\.execution_id/);
+  assert.match(appSource, /"X-Rabbit-Generation": String\(reviewedExecution\.generation\)/);
+  assert.doesNotMatch(appSource, /body: \{ abandoned: true \}/);
+  assert.match(appSource, /onAbandonRetry=\{abandonInterruptedStep\}/);
   assert.match(appSource, /pendingRetryApprovalCanReplay\(renderedCommand, authority\)/);
   assert.match(appSource, /const authority = lifecycleViewAuthorityRef\.current/);
   assert.match(

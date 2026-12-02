@@ -10,8 +10,12 @@
 # Notes:
 # - Do NOT run the dispatcher via docker-compose in local mode: it must run on the host
 #   where the CLIs are installed, logged in, and on PATH. The server may still run anywhere.
-# - Local mode runs the agents with your user's permissions and no sandbox. Only use it in
-#   environments you are authorized to operate in.
+# - Local CLI mode runs agents with the host user's authority and no sandbox. Only use it
+#   in environments you are authorized to operate in.
+# - Durable services must keep the DB, this config, runtime/recovery state, workspaces,
+#   private roots, and logs in persistent paths outside /tmp.
+# - Inject secrets from a controlled environment or credential store. Never put them in
+#   config files, plists, or logs.
 
 server: "http://127.0.0.1:8000"
 
@@ -74,7 +78,10 @@ workers:
   #   priority: 2
 
   # Execute-only Pi SDK adapter. Run `npm ci --ignore-scripts --no-audit
-  # --no-fund` in cairn/pi-sdk first. Decide requires a separate Pi CLI worker,
+  # --no-fund` in cairn/pi-sdk first. Its only local observation capture resource is the
+  # fixed private task-input; it can also read the frozen graph and verified Project
+  # Artifacts, but has no direct URL-fetch tool. Direct authorized web exploration must
+  # use the existing Pi CLI Execute path. Decide requires a separate Pi CLI worker,
   # such as local-pi above. This explicit profile uses Commandcode's fixed route.
   # Keep every field here in this worker env; only PI_API_KEY may be a placeholder.
   # - name: "local-pi-sdk"

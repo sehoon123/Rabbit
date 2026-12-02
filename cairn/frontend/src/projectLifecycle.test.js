@@ -34,6 +34,7 @@ function validLifecycle(overrides = {}) {
     project_epoch: 2,
     progress_state: "stopped",
     can_resume: true,
+    autonomous_work_available: false,
     resume_blockers: [],
     executions: [],
     ...overrides,
@@ -104,6 +105,7 @@ test("syntactically valid malformed lifecycle successes fail closed", async () =
     null,
     {},
     validLifecycle({ project_id: "other-project" }),
+    validLifecycle({ autonomous_work_available: "yes" }),
     validLifecycle({ executions: [{}] }),
     validLifecycle({ can_resume: true, resume_blockers: ["cleanup_unconfirmed"] }),
     validLifecycle({
@@ -186,6 +188,18 @@ test("consistent retry authority remains a valid lifecycle response", () => {
     validateProjectLifecyclePayload(retryLifecycle, "project-1"),
     retryLifecycle,
   );
+  assert.throws(
+    () => validateProjectLifecyclePayload({
+      ...retryLifecycle,
+      executions: retryLifecycle.executions.map((execution) => ({
+        ...execution,
+        step_abandoned: false,
+        step_reconciliation_required: true,
+        retry_decline_allowed: true,
+      })),
+    }, "project-1"),
+    /invalid project lifecycle response/,
+  );
 });
 
 
@@ -199,6 +213,9 @@ test("operator retry candidates permit Resume without manual Step approval", () 
       kind: "execute",
       step_id: "step-1",
       step_description: "review",
+      step_abandoned: false,
+      step_reconciliation_required: true,
+      retry_decline_allowed: false,
       worker: "pi-local",
       generation: 1,
       status: "cancelled",
@@ -226,6 +243,18 @@ test("operator retry candidates permit Resume without manual Step approval", () 
 });
 
 
+test("orphan quarantine can block Resume without an execution row", () => {
+  const lifecycle = validLifecycle({
+    progress_state: "attention_required",
+    can_resume: false,
+    resume_blockers: ["reconciliation_required"],
+    executions: [],
+  });
+
+  assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+});
+
+
 test("unrelated cleanup blocks Resume without advertising an actionable auto retry", () => {
   const lifecycle = validLifecycle({
     progress_state: "attention_required",
@@ -239,6 +268,9 @@ test("unrelated cleanup blocks Resume without advertising an actionable auto ret
         kind: "execute",
         step_id: "step-1",
         step_description: "review",
+        step_abandoned: false,
+        step_reconciliation_required: true,
+        retry_decline_allowed: false,
         worker: "pi-local",
         generation: 1,
         status: "cancelled",
@@ -255,6 +287,9 @@ test("unrelated cleanup blocks Resume without advertising an actionable auto ret
         kind: "decide",
         step_id: null,
         step_description: null,
+        step_abandoned: false,
+        step_reconciliation_required: false,
+        retry_decline_allowed: false,
         worker: "planner",
         generation: 1,
         status: "cancelled",
@@ -267,6 +302,283 @@ test("unrelated cleanup blocks Resume without advertising an actionable auto ret
         auto_retry_on_resume: false,
       },
     ],
+  });
+
+  assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+});
+
+
+test("active quarantined retry review does not report autonomous work as blocked", () => {
+  const lifecycle = validLifecycle({
+    project_status: "active",
+    progress_state: "ready",
+    can_resume: false,
+    autonomous_work_available: true,
+    resume_blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+    executions: [{
+      execution_id: "execution-1",
+      kind: "execute",
+      step_id: "step-1",
+      step_description: "interrupted historical work",
+      step_abandoned: false,
+      step_reconciliation_required: true,
+      retry_decline_allowed: true,
+      worker: "pi-local",
+      generation: 1,
+      status: "cancelled",
+      reason: "dispatcher_release",
+      cleanup_confirmed: false,
+      cleanup_resolution: "unresolved",
+      trace_available: true,
+      blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+      retry_approval_required: true,
+      auto_retry_on_resume: false,
+    }],
+  });
+
+  assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+});
+
+
+test("active quarantine requires attention only when no autonomous work remains", () => {
+  const lifecycle = validLifecycle({
+    project_status: "active",
+    progress_state: "attention_required",
+    can_resume: false,
+    autonomous_work_available: false,
+    resume_blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+    executions: [{
+      execution_id: "execution-1",
+      kind: "execute",
+      step_id: "step-1",
+      step_description: "sole interrupted work",
+      step_abandoned: false,
+      step_reconciliation_required: true,
+      retry_decline_allowed: true,
+      worker: "pi-local",
+      generation: 1,
+      status: "cancelled",
+      reason: "dispatcher_release",
+      cleanup_confirmed: false,
+      cleanup_resolution: "unresolved",
+      trace_available: true,
+      blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+      retry_approval_required: true,
+      auto_retry_on_resume: false,
+    }],
+  });
+
+  assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+
+  const legacy = {
+    ...lifecycle,
+    executions: lifecycle.executions.map(({
+      step_abandoned,
+      step_reconciliation_required,
+      retry_decline_allowed,
+      ...execution
+    }) => execution),
+  };
+  delete legacy.autonomous_work_available;
+  assert.strictEqual(validateProjectLifecyclePayload(legacy, "project-1"), legacy);
+});
+
+
+test("published Fact followed by release keeps quarantine explicit without retry authority", () => {
+  const lifecycle = validLifecycle({
+    project_status: "active",
+    progress_state: "ready",
+    can_resume: false,
+    autonomous_work_available: true,
+    resume_blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+    executions: [{
+      execution_id: "execution-1",
+      kind: "execute",
+      step_id: "step-1",
+      step_description: "published before interruption",
+      step_abandoned: false,
+      step_reconciliation_required: true,
+      retry_decline_allowed: false,
+      worker: "pi-local",
+      generation: 1,
+      status: "cancelled",
+      reason: "dispatcher_release",
+      cleanup_confirmed: false,
+      cleanup_resolution: "unresolved",
+      trace_available: true,
+      blockers: ["cleanup_unconfirmed"],
+      retry_approval_required: false,
+      auto_retry_on_resume: false,
+    }],
+  });
+
+  assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+});
+
+
+test("legacy active cleanup attention remains valid beside a running Execute", () => {
+  const lifecycle = validLifecycle({
+    project_status: "active",
+    progress_state: "attention_required",
+    can_resume: false,
+    resume_blockers: ["active_execution", "cleanup_unconfirmed"],
+    executions: [
+      {
+        execution_id: "execute-running",
+        kind: "execute",
+        step_id: "step-1",
+        step_description: "running work",
+        worker: "pi-local",
+        generation: 1,
+        status: "running",
+        reason: null,
+        cleanup_confirmed: false,
+        cleanup_resolution: "unresolved",
+        trace_available: false,
+        blockers: ["active_execution"],
+        retry_approval_required: false,
+        auto_retry_on_resume: false,
+      },
+      {
+        execution_id: "decide-cancelled",
+        kind: "decide",
+        step_id: null,
+        step_description: null,
+        worker: "planner",
+        generation: 1,
+        status: "cancelled",
+        reason: "dispatcher_release",
+        cleanup_confirmed: false,
+        cleanup_resolution: "unresolved",
+        trace_available: false,
+        blockers: ["cleanup_unconfirmed"],
+        retry_approval_required: false,
+        auto_retry_on_resume: false,
+      },
+    ],
+  });
+  delete lifecycle.autonomous_work_available;
+
+  assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+});
+
+
+test("explicit Step lifecycle projection must agree across execution rows", () => {
+  const execution = {
+    kind: "execute",
+    step_id: "step-1",
+    step_description: "same Step",
+    step_reconciliation_required: false,
+    retry_decline_allowed: false,
+    worker: "pi-local",
+    generation: 1,
+    status: "succeeded",
+    reason: "step.finished",
+    cleanup_confirmed: true,
+    cleanup_resolution: "trusted_supervisor",
+    trace_available: false,
+    blockers: [],
+    retry_approval_required: false,
+    auto_retry_on_resume: false,
+  };
+  const lifecycle = validLifecycle({
+    project_status: "active",
+    progress_state: "ready",
+    can_resume: false,
+    autonomous_work_available: false,
+    executions: [
+      { ...execution, execution_id: "execution-1", step_abandoned: false },
+      { ...execution, execution_id: "execution-2", step_abandoned: true },
+    ],
+  });
+
+  assert.throws(
+    () => validateProjectLifecyclePayload(lifecycle, "project-1"),
+    /invalid project lifecycle response/,
+  );
+});
+
+
+test("active abandoned retry history does not restore global attention", () => {
+  const lifecycle = validLifecycle({
+    project_status: "active",
+    progress_state: "ready",
+    can_resume: false,
+    autonomous_work_available: true,
+    resume_blockers: ["cleanup_unconfirmed"],
+    executions: [{
+      execution_id: "execution-1",
+      kind: "execute",
+      step_id: "step-1",
+      step_description: "operator-declined retry",
+      step_abandoned: true,
+      step_reconciliation_required: false,
+      retry_decline_allowed: false,
+      worker: "pi-local",
+      generation: 1,
+      status: "cancelled",
+      reason: "dispatcher_release",
+      cleanup_confirmed: false,
+      cleanup_resolution: "unresolved",
+      trace_available: true,
+      blockers: ["cleanup_unconfirmed"],
+      retry_approval_required: false,
+      auto_retry_on_resume: false,
+    }],
+  });
+
+  assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+  assert.throws(
+    () => validateProjectLifecyclePayload({
+      ...lifecycle,
+      executions: lifecycle.executions.map((execution) => ({
+        ...execution,
+        step_abandoned: false,
+      })),
+    }, "project-1"),
+    /invalid project lifecycle response/,
+  );
+  assert.throws(
+    () => validateProjectLifecyclePayload({
+      ...lifecycle,
+      resume_blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+      executions: lifecycle.executions.map((execution) => ({
+        ...execution,
+        blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+        retry_approval_required: true,
+      })),
+    }, "project-1"),
+    /invalid project lifecycle response/,
+  );
+});
+
+
+test("legacy abandoned quarantine remains readable without restoring retry actions", () => {
+  const lifecycle = validLifecycle({
+    project_status: "active",
+    progress_state: "ready",
+    can_resume: false,
+    autonomous_work_available: true,
+    resume_blockers: ["cleanup_unconfirmed", "reconciliation_required"],
+    executions: [{
+      execution_id: "execution-legacy-abandon",
+      kind: "execute",
+      step_id: "step-legacy",
+      step_description: "abandoned before retry-decline existed",
+      step_abandoned: true,
+      step_reconciliation_required: true,
+      retry_decline_allowed: false,
+      worker: "pi-local",
+      generation: 1,
+      status: "cancelled",
+      reason: "dispatcher_release",
+      cleanup_confirmed: false,
+      cleanup_resolution: "unresolved",
+      trace_available: false,
+      blockers: ["cleanup_unconfirmed"],
+      retry_approval_required: false,
+      auto_retry_on_resume: false,
+    }],
   });
 
   assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
