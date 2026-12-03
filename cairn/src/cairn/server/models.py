@@ -259,6 +259,12 @@ class ProjectMeta(BaseModel):
     decide: ProjectDecide | None = None
 
 
+StepGoalBlocker = Literal["retired_by_goal", "invalid_step_goal_reference"]
+ProjectAvailabilityBlocker = Literal[
+    StepGoalBlocker, "project_review_required", "reconciliation_required", "no_admissible_frontier",
+]
+
+
 LifecycleBlocker = Literal[
     "legacy_protocol",
     "active_execution",
@@ -312,6 +318,17 @@ class ProjectLifecycleStatus(BaseModel):
     auto_retry_candidate_count: int = Field(default=0, ge=0)
     resume_blockers: list[LifecycleBlocker] = Field(default_factory=list)
     executions: list[ProjectLifecycleExecution] = Field(default_factory=list)
+    availability_blockers: list[ProjectAvailabilityBlocker] = Field(default_factory=list)
+    reconciliation_required_count: int | None = Field(default=None, ge=0)
+
+    @model_serializer(mode="wrap")
+    def serialize_availability(self, handler):
+        data = handler(self)
+        if not self.availability_blockers:
+            data.pop("availability_blockers", None)
+        if self.reconciliation_required_count is None:
+            data.pop("reconciliation_required_count", None)
+        return data
 
 
 class DecisionState(BaseModel):
@@ -1505,6 +1522,22 @@ class ProjectDetail(BaseModel):
             data.pop("evidence", None)
         if not self.reconciliation_required_step_ids:
             data.pop("reconciliation_required_step_ids", None)
+        return data
+
+
+class LiveProjectDetail(ProjectDetail):
+    """Live read-side annotations are not part of the frozen graph or receipts."""
+
+    step_goal_blockers: dict[str, StepGoalBlocker] = Field(default_factory=dict)
+    availability_blockers: list[ProjectAvailabilityBlocker] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def serialize_compatibly(self, handler):
+        data = super().serialize_compatibly(handler)
+        if not self.step_goal_blockers:
+            data.pop("step_goal_blockers", None)
+        if not self.availability_blockers:
+            data.pop("availability_blockers", None)
         return data
 
 

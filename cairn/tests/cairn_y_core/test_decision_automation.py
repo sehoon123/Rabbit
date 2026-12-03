@@ -2638,6 +2638,29 @@ def test_truncated_quarantine_sample_blocks_legitimate_step_and_warns(
     assert len([r for r in caplog.records if "needs_reconciliation" in r.message]) == 1
     assert f"project:{project_id}:needs_reconciliation" in loop._log_state
 
+    detail = client.get(f"/projects/{project_id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.headers["X-Rabbit-Scheduling-Reconciliation-Required-Count"] == "65"
+    assert detail.headers["X-Rabbit-Scheduling-Decision-Trigger"] == "none"
+    assert len(detail.json()["reconciliation_required_step_ids"]) == 65
+    assert detail.json()["availability_blockers"] == ["reconciliation_required", "no_admissible_frontier"]
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["progress_state"] == "attention_required"
+    assert lifecycle.json()["autonomous_work_available"] is False
+    assert lifecycle.json()["reconciliation_required_count"] == 65
+    assert lifecycle.json()["availability_blockers"] == detail.json()["availability_blockers"]
+    assert "reconciliation_required" in lifecycle.json()["resume_blockers"]
+    assert scheduler_client.list_projects()[-1].event_seq == summary.event_seq
+
+    # The bounded sample is the scheduler's barrier, not a new global
+    # quarantine policy on otherwise valid direct claims or existing leases.
+    direct = _claim_execute(client, project_id, legitimate.json()["id"], "explicit-valid-claim")
+    assert direct.status_code == 200, direct.text
+    running = client.get(f"/projects/{project_id}/lifecycle").json()
+    assert running["progress_state"] == "running" and running["autonomous_work_available"] is True
+    assert running["availability_blockers"] == ["reconciliation_required"]
+
 
 def test_scheduler_dispatches_legitimate_step_beside_quarantined_step(client: TestClient) -> None:
     project_id, quarantined = _quarantine_execute_step(

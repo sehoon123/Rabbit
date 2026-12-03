@@ -52,6 +52,19 @@ from cairn.server.services import (
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
+# Live admission/availability predicates on a Step aliased as s, not frozen frontier rules.
+EXECUTE_STEP_GOAL_BLOCKER_SQL = (
+    "CASE WHEN s.goal_id IS NOT NULL THEN CASE (SELECT g.status FROM goals g "
+    "WHERE g.project_id = s.project_id AND g.id = s.goal_id) "
+    "WHEN 'active' THEN NULL WHEN 'completed' THEN 'retired_by_goal' "
+    "ELSE 'invalid_step_goal_reference' END END"
+)
+UNCLAIMED_EXECUTE_STEP_SQL = (
+    "s.to_fact_id IS NULL AND s.concluded_at IS NULL AND s.abandoned = 0 "
+    "AND s.worker IS NULL AND s.active_execution_id IS NULL AND s.reconciliation_required = 0"
+)
+EXECUTE_CANDIDATE_SQL = f"{UNCLAIMED_EXECUTE_STEP_SQL} AND ({EXECUTE_STEP_GOAL_BLOCKER_SQL}) IS NULL"
+
 
 @dataclass(frozen=True, slots=True)
 class ExecuteIdentity:
@@ -140,6 +153,26 @@ def claim_execute(
         )
     if step["active_execution_id"] is not None or step["worker"] is not None:
         raise HTTPException(409, "Step already has an active execution")
+
+    # The route also uses check_execute_claim_target for receipt replay. Only
+    # this fresh path can deny a claim based on the current Goal binding.
+    if step["goal_id"] is not None:
+        blocker = conn.execute(
+            f"SELECT {EXECUTE_STEP_GOAL_BLOCKER_SQL} FROM steps s WHERE s.project_id = ? AND s.id = ?",
+            (project_id, step_id),
+        ).fetchone()[0]
+        if blocker == "retired_by_goal":
+            raise HTTPException(409, {
+                "code": "STEP_GOAL_COMPLETED",
+                "message": "A Step owned by a completed Goal cannot receive a fresh Execute claim",
+                "retryable": False,
+            })
+        if blocker is not None:
+            raise HTTPException(409, {
+                "code": "INVALID_STEP_GOAL_REFERENCE",
+                "message": "The Step's Goal binding does not resolve to a valid Goal in this project",
+                "retryable": False,
+            })
 
     execution_id = str(uuid.uuid4())
     generation = int(step["generation"]) + 1

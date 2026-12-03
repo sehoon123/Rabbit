@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -39,6 +40,11 @@ from cairn.server.execution_traces import (
     _validate_trace_contract,
     execution_trace_artifact_id,
 )
+from cairn.server.executions import (
+    EXECUTE_CANDIDATE_SQL,
+    EXECUTE_STEP_GOAL_BLOCKER_SQL,
+    UNCLAIMED_EXECUTE_STEP_SQL,
+)
 from cairn.server.models import (
     CompleteRequest,
     CreateProjectRequest,
@@ -46,6 +52,8 @@ from cairn.server.models import (
     Goal,
     Hint,
     HeartbeatRequest,
+    LiveProjectDetail,
+    ProjectAvailabilityBlocker,
     ProjectDetail,
     ProjectLifecycleExecution,
     ProjectLifecycleStatus,
@@ -54,10 +62,14 @@ from cairn.server.models import (
     PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
     ReopenRequest,
     ReopenResponse,
+    StepGoalBlocker,
     UpdateProjectTitleRequest,
     UpdateProjectStatusRequest,
 )
-from cairn.server.project_review_admission import review_write_transaction
+from cairn.server.project_review_admission import (
+    project_review_blocks_fresh_work,
+    review_write_transaction,
+)
 from cairn.server.services import (
     RELEVANT_DECISION_EVENT_TYPES,
     bounded_id_metadata,
@@ -145,7 +157,8 @@ def list_projects():
                       AND ex.lease_expires_at IS NOT NULL
                       AND ex.lease_expires_at > ?
                 ) AS has_current_decision_execution,
-                (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND concluded_at IS NULL AND worker IS NULL AND active_execution_id IS NULL AND abandoned = 0 AND reconciliation_required = 0) AS unclaimed_step_count,
+                (SELECT COUNT(*) FROM steps s WHERE s.project_id = p.id
+                   AND {EXECUTE_CANDIDATE_SQL}) AS unclaimed_step_count,
                 (SELECT COUNT(*) FROM goals WHERE project_id = p.id) AS goal_count,
                 (SELECT COUNT(*) FROM findings WHERE project_id = p.id) AS finding_count,
                 (SELECT COUNT(*) FROM hints WHERE project_id = p.id) AS hint_count,
@@ -363,7 +376,77 @@ def _parse_scheduling_page_query(value: str | None, name: str) -> int | None:
     return parsed
 
 
-@router.get("/projects/{project_id}", response_model=ProjectDetail)
+@dataclass(frozen=True, slots=True)
+class _ProjectWorkAvailability:
+    has_current_execution: bool
+    decision_trigger: str
+    autonomous_work_available: bool
+    project_review_required: bool
+    blockers: list[ProjectAvailabilityBlocker]
+
+
+def _has_current_project_execution(conn: sqlite3.Connection, project_id: str) -> bool:
+    return bool(conn.execute("""
+        SELECT EXISTS(
+            SELECT 1 FROM executions e
+            LEFT JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id
+            WHERE e.project_id = p.id AND e.project_epoch = p.project_epoch
+              AND e.status IN ('claimed', 'running') AND e.revoked_at IS NULL
+              AND typeof(e.lease_expires_at) = 'text' AND e.lease_expires_at > ? AND (
+                (e.kind = 'decide' AND e.generation = p.decide_generation
+                  AND e.worker = p.decide_worker)
+                OR (e.kind = 'execute' AND e.execution_id = s.active_execution_id
+                  AND e.generation = s.generation AND e.worker = s.worker
+                  AND s.to_fact_id IS NULL AND s.concluded_at IS NULL AND s.abandoned = 0
+                  AND s.reconciliation_required = 0)
+              )
+        ) OR (p.decide_worker IS NOT NULL AND NOT EXISTS(
+            SELECT 1 FROM executions e WHERE e.project_id = p.id AND e.kind = 'decide'
+              AND e.status IN ('claimed', 'running')
+        )) FROM projects p WHERE p.id = ?
+    """, (utcnow(), project_id)).fetchone()[0])
+
+
+def _read_project_work_availability(
+    conn: sqlite3.Connection,
+    project: sqlite3.Row,
+    *,
+    has_execute_candidate: bool,
+    reconciliation_required_count: int,
+    step_goal_blockers: Iterable[StepGoalBlocker],
+) -> _ProjectWorkAvailability:
+    project_id = project["id"]
+    if project["decide_generation"] == 0:
+        decision_trigger = "initial"
+    elif project["knowledge_revision"] > project["acknowledged_knowledge_revision"]:
+        decision_trigger = "knowledge"
+    elif decision_event_pending(conn, project_id, project["acknowledged_decision_event_seq"]):
+        decision_trigger = "event"
+    else:
+        decision_trigger = "none"
+
+    active = project["status"] == "active"
+    current_execution = active and _has_current_project_execution(conn, project_id)
+    review_required = project_review_blocks_fresh_work(conn, project_id)
+    sample_complete = reconciliation_required_count <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+    # An incomplete sample already bars ordinary dispatcher claims. It does
+    # not revoke a current execution, cancel a Decision trigger, or bar a
+    # direct, authenticated claim of an otherwise valid Step.
+    available = active and not review_required and (
+        current_execution or decision_trigger != "none" or (has_execute_candidate and sample_complete)
+    )
+    blockers: list[ProjectAvailabilityBlocker] = []
+    if review_required:
+        blockers.append("project_review_required")
+    if not sample_complete or (active and reconciliation_required_count and not available):
+        blockers.append("reconciliation_required")
+    blockers.extend(sorted(set(step_goal_blockers)))
+    if active and not available:
+        blockers.append("no_admissible_frontier")
+    return _ProjectWorkAvailability(current_execution, decision_trigger, available, review_required, blockers)
+
+
+@router.get("/projects/{project_id}", response_model=LiveProjectDetail)
 def get_project(
     project_id: str,
     response: Response,
@@ -389,18 +472,15 @@ def get_project(
         expire_workers(conn, project_id)
         expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
+        project = get_project_or_404(conn, project_id)
         detail = build_project_detail(
-            conn, project_id, include_evidence=include_evidence
+            conn, project_id, project_row=project, include_evidence=include_evidence
         )
         scheduling = conn.execute(f"""
             SELECT
+                COUNT(*) FILTER (WHERE {EXECUTE_CANDIDATE_SQL}) AS unclaimed_step_count,
                 COUNT(*) FILTER (
-                    WHERE concluded_at IS NULL AND worker IS NULL
-                      AND active_execution_id IS NULL AND abandoned = 0
-                      AND reconciliation_required = 0
-                ) AS unclaimed_step_count,
-                COUNT(*) FILTER (
-                    WHERE reconciliation_required = 1
+                    WHERE s.reconciliation_required = 1
                 ) AS reconciliation_required_count,
                 (SELECT json_group_array(id) FROM (
                     SELECT id FROM steps
@@ -408,8 +488,8 @@ def get_project(
                     ORDER BY id
                     LIMIT {PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT}
                 )) AS reconciliation_required_step_ids
-            FROM steps
-            WHERE project_id = ?
+            FROM steps s
+            WHERE s.project_id = ?
         """, (project_id, project_id)).fetchone()
         unclaimed_step_count = scheduling["unclaimed_step_count"]
         if page_offset > 0 and page_offset >= unclaimed_step_count:
@@ -433,12 +513,10 @@ def get_project(
                 WHERE project_id = ? AND reconciliation_required = 1
                 ORDER BY id
             """, (project_id,)).fetchall()
-        unclaimed_generation_rows = conn.execute("""
-            SELECT id, generation FROM steps
-            WHERE project_id = ? AND concluded_at IS NULL AND worker IS NULL
-              AND active_execution_id IS NULL AND abandoned = 0
-              AND reconciliation_required = 0
-            ORDER BY priority DESC, created_at, id
+        unclaimed_generation_rows = conn.execute(f"""
+            SELECT s.id, s.generation FROM steps s
+            WHERE s.project_id = ? AND {EXECUTE_CANDIDATE_SQL}
+            ORDER BY s.priority DESC, s.created_at, s.id
             LIMIT ? OFFSET ?
         """, (
             project_id, PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT, page_offset,
@@ -454,11 +532,6 @@ def get_project(
         )
         response.headers["X-Rabbit-Scheduling-Step-Generations-Format"] = "claimable-v2"
         response.headers["X-Rabbit-Scheduling-Claim-Receipt-Replay"] = "route-v1"
-        project = conn.execute(
-            "SELECT decide_generation, knowledge_revision, acknowledged_knowledge_revision, "
-            "acknowledged_decision_event_seq, event_seq FROM projects WHERE id = ?",
-            (project_id,),
-        ).fetchone()
         snapshot_event_seq = project["event_seq"]
         if (
             requested_event_seq is not None
@@ -472,18 +545,28 @@ def get_project(
         next_offset = page_offset + len(unclaimed_generation_rows)
         if next_offset < unclaimed_step_count:
             response.headers["X-Rabbit-Scheduling-Step-Next-Offset"] = str(next_offset)
-        if project["decide_generation"] == 0:
-            decision_trigger = "initial"
-        elif project["knowledge_revision"] > project["acknowledged_knowledge_revision"]:
-            decision_trigger = "knowledge"
-        elif decision_event_pending(
-            conn, project_id, project["acknowledged_decision_event_seq"]
-        ):
-            decision_trigger = "event"
-        else:
-            decision_trigger = "none"
-        response.headers["X-Rabbit-Scheduling-Decision-Trigger"] = decision_trigger
-        return detail
+        step_goal_blockers = {
+            row["id"]: row["blocker"]
+            for row in conn.execute(f"""
+                SELECT s.id, {EXECUTE_STEP_GOAL_BLOCKER_SQL} AS blocker FROM steps s
+                WHERE s.project_id = ? AND {UNCLAIMED_EXECUTE_STEP_SQL}
+                  AND s.goal_id IS NOT NULL
+                ORDER BY s.id
+            """, (project_id,))
+            if row["blocker"] is not None
+        }
+        availability = _read_project_work_availability(
+            conn, project,
+            has_execute_candidate=unclaimed_step_count > 0,
+            reconciliation_required_count=scheduling["reconciliation_required_count"],
+            step_goal_blockers=step_goal_blockers.values(),
+        )
+        response.headers["X-Rabbit-Scheduling-Decision-Trigger"] = availability.decision_trigger
+        return LiveProjectDetail(
+            **dict(detail),
+            step_goal_blockers=step_goal_blockers,
+            availability_blockers=availability.blockers,
+        )
 
 
 _LIFECYCLE_BLOCKER_ORDER = (
@@ -511,6 +594,7 @@ class _ResumePlan:
     blockers: tuple[str, ...]
     candidates: tuple[_AutoRetryBinding, ...]
     auto_retry_authorized: bool
+    reconciliation_required_count: int
 
 
 def _base_lifecycle_resume_blockers(
@@ -846,6 +930,7 @@ def _build_resume_plan(
         blockers=tuple(blockers),
         candidates=tuple(candidates),
         auto_retry_authorized=auto_retry_authorized,
+        reconciliation_required_count=len(reconciliation_steps),
     )
 
 
@@ -898,7 +983,7 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
         project = get_project_or_404(conn, project_id)
         rows = conn.execute(
             "SELECT e.execution_id, e.kind, e.step_id, e.worker, e.generation, e.project_epoch, "
-            "e.status, e.reason, e.lease_expires_at, e.revoked_at, e.cleanup_confirmed, "
+            "e.status, e.reason, e.cleanup_confirmed, "
             "s.description AS step_description, "
             "s.reconciliation_required AS step_reconciliation_required, "
             "s.generation AS step_generation, "
@@ -917,6 +1002,18 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
         executions: list[ProjectLifecycleExecution] = []
         resume_plan = _build_resume_plan(conn, project=project)
         resume_blockers = set(resume_plan.blockers)
+        unclaimed_goal_blockers = {
+            row[0] for row in conn.execute(f"""
+                SELECT DISTINCT {EXECUTE_STEP_GOAL_BLOCKER_SQL} FROM steps s
+                WHERE s.project_id = ? AND {UNCLAIMED_EXECUTE_STEP_SQL}
+            """, (project_id,))
+        }
+        availability = _read_project_work_availability(
+            conn, project,
+            has_execute_candidate=None in unclaimed_goal_blockers,
+            reconciliation_required_count=resume_plan.reconciliation_required_count,
+            step_goal_blockers=(code for code in unclaimed_goal_blockers if code is not None),
+        )
         safe_policy_candidate_ids = {
             candidate.execution_id for candidate in resume_plan.candidates
         } if (
@@ -924,63 +1021,12 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             and "reconciliation_required" not in resume_plan.blockers
         ) else set()
         auto_retry_execution_ids = (
-            safe_policy_candidate_ids if resume_plan.auto_retry_authorized else set()
+            safe_policy_candidate_ids
+            if resume_plan.auto_retry_authorized and not availability.project_review_required
+            else set()
         )
         has_stored_active_execution = "active_execution" in resume_blockers
-        now = utcnow()
-        nonterminal_decision_rows = [
-            row for row in rows
-            if row["kind"] == "decide" and row["status"] in {"claimed", "running"}
-        ]
-        has_claimed_decision_row = bool(nonterminal_decision_rows)
-        has_current_decision_execution = any(
-            type(row["lease_expires_at"]) is str
-            and row["lease_expires_at"] > now
-            and row["revoked_at"] is None
-            and row["project_epoch"] == project["project_epoch"]
-            and row["generation"] == project["decide_generation"]
-            and row["worker"] == project["decide_worker"]
-            and project["status"] == "active"
-            for row in nonterminal_decision_rows
-        )
-        compatibility_decision_lease = (
-            project["status"] == "active"
-            and project["decide_worker"] is not None
-            and not has_claimed_decision_row
-        )
-        current_decision_work = (
-            has_current_decision_execution or compatibility_decision_lease
-        )
-        has_current_execution = current_decision_work
-        decision_trigger_pending = (
-            project["decide_generation"] == 0
-            or project["knowledge_revision"]
-                > project["acknowledged_knowledge_revision"]
-            or decision_event_pending(
-                conn,
-                project_id,
-                project["acknowledged_decision_event_seq"],
-            )
-        )
-        runnable_or_working_step = conn.execute(
-            "SELECT 1 FROM steps s WHERE s.project_id = ? AND s.to_fact_id IS NULL "
-            "AND s.concluded_at IS NULL AND s.abandoned = 0 AND ("
-            "(s.worker IS NULL AND s.active_execution_id IS NULL "
-            "AND s.reconciliation_required = 0) OR EXISTS("
-            "SELECT 1 FROM executions ex WHERE ex.project_id = s.project_id "
-            "AND ex.step_id = s.id AND ex.kind = 'execute' "
-            "AND ex.execution_id = s.active_execution_id "
-            "AND ex.generation = s.generation AND ex.project_epoch = ? "
-            "AND ex.worker = s.worker AND ex.status IN ('claimed', 'running') "
-            "AND ex.revoked_at IS NULL AND ex.lease_expires_at IS NOT NULL "
-            "AND ex.lease_expires_at > ?)) LIMIT 1",
-            (project_id, project["project_epoch"], now),
-        ).fetchone() is not None
-        legitimate_active_work = project["status"] == "active" and (
-            current_decision_work
-            or decision_trigger_pending
-            or runnable_or_working_step
-        )
+        legitimate_active_work = availability.autonomous_work_available
         passive_active_blockers = {"active_execution"}
         if project["status"] == "active":
             # Cleanup remains a strict future-Resume blocker, but does not stop
@@ -990,7 +1036,8 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             if legitimate_active_work:
                 passive_active_blockers.add("reconciliation_required")
         attention_required = (
-            bool(resume_blockers - passive_active_blockers)
+            availability.project_review_required
+            or bool(resume_blockers - passive_active_blockers)
             or (has_stored_active_execution and project["status"] != "active")
             or (project["status"] == "active" and not legitimate_active_work)
         )
@@ -999,33 +1046,6 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             blockers: list[str] = []
             if row["status"] in {"claimed", "running"}:
                 blockers.append("active_execution")
-                lease_current = (
-                    type(row["lease_expires_at"]) is str
-                    and row["lease_expires_at"] > now
-                    and row["revoked_at"] is None
-                    and row["project_epoch"] == project["project_epoch"]
-                    and project["status"] == "active"
-                )
-                if row["kind"] == "decide":
-                    current_authority = (
-                        lease_current
-                        and row["generation"] == project["decide_generation"]
-                        and row["worker"] == project["decide_worker"]
-                    )
-                else:
-                    current_authority = (
-                        lease_current
-                        and row["kind"] == "execute"
-                        and row["step_active_execution_id"] == row["execution_id"]
-                        and row["step_generation"] == row["generation"]
-                        and row["step_worker"] == row["worker"]
-                        and row["step_to_fact_id"] is None
-                        and row["step_concluded_at"] is None
-                        and row["step_abandoned"] == 0
-                        and row["step_reconciliation_required"] == 0
-                    )
-                if current_authority:
-                    has_current_execution = True
             if row["status"] == "uncertain":
                 blockers.append("uncertain_execution")
             cleanup_resolution = (
@@ -1136,7 +1156,7 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             progress_state = "completed"
         elif project["status"] == "stopped":
             progress_state = "stopped"
-        elif has_current_execution:
+        elif availability.has_current_execution:
             progress_state = "running"
         else:
             progress_state = "ready"
@@ -1145,14 +1165,22 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
             project_status=project["status"],
             project_epoch=project["project_epoch"],
             progress_state=progress_state,
-            can_resume=project["status"] == "stopped" and not ordered_blockers,
+            can_resume=(
+                project["status"] == "stopped"
+                and not ordered_blockers
+                and not availability.project_review_required
+            ),
             autonomous_work_available=legitimate_active_work,
             interruption_policy=resume_plan.interruption_policy,
-            auto_retry_candidate_count=(
-                len(resume_plan.candidates) if resume_plan.auto_retry_authorized else 0
-            ),
+            auto_retry_candidate_count=len(auto_retry_execution_ids),
             resume_blockers=ordered_blockers,
             executions=executions,
+            availability_blockers=availability.blockers,
+            reconciliation_required_count=(
+                resume_plan.reconciliation_required_count
+                if resume_plan.reconciliation_required_count > PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+                else None
+            ),
         )
 
 

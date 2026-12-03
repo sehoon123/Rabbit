@@ -1,4 +1,4 @@
-# V14 packages 3–6: project review authority fences and dispatcher interlock
+# V14 packages 3–7: project review authority fences and live availability
 
 The server admission brake owns authority. The dispatcher interlock below adds
 suppression, not permission. V16 installs the server-owned membership marker
@@ -142,12 +142,30 @@ and a restart, a still-active held instance may send once with the same key
 and expected epoch. The server can apply the missing transition or replay it
 without another effect. P13 owns the full containment race and restart suite.
 
-## Deferred authority and operator paths
+## P7 completed-Goal and availability route matrix
 
-| Owner | Deliberately unchanged in P6 | Source anchor |
+| Server path | Fresh denial / live availability | Replay / preservation | Source anchor |
+| --- | --- | --- | --- |
+| `POST /projects/{id}/steps/{step}/claim` | For an otherwise admissible fresh claim, a completed owning Goal gives non-retryable `409 STEP_GOAL_COMPLETED`; a non-null reference without a valid Goal **in the same project** gives non-retryable `409 INVALID_STEP_GOAL_REFERENCE`. This graph rule applies independently of review enrollment. `NULL` remains genuinely unassigned. Existing claim checks, including ownership, quarantine and review refusals, still apply. | This check is only on the missing-receipt path. `/claim/receipt` and valid exact replay keep their original authority checks; no changes to an already claimed, quarantined, concluded or abandoned Step. | `server/executions.py:claim_execute` (not `check_execute_claim_target`), `server/routers/steps.py:claim` |
+| `GET /projects`, `GET /projects/{id}` and scheduling continuation pages | Exclude completed-Goal and invalid-Goal bindings from ordinary unclaimed counts and generation candidates. The live detail's optional `step_goal_blockers` maps affected unclaimed, nonquarantined Step IDs to `retired_by_goal` or `invalid_step_goal_reference`. `availability_blockers` reports denials separately from the graph. | All Steps and sources remain. Existing `claimable-v2` subset and exact quarantine count/bounded sample are unchanged; quarantine IDs are never repurposed as retirement. Live annotations are not part of `ProjectDetail` used for freezes, exports or receipts. | `server/routers/projects.py:list_projects` / `get_project`, `server/models.py:LiveProjectDetail` |
+| `GET /projects/{id}/lifecycle` | Retirement and invalid bindings do not count as runnable. More than 64 quarantines already bar ordinary automated Execute dispatch, even with other ordinary candidates; report `reconciliation_required` and the exact count for an incomplete sample. `availability_blockers` also explains `project_review_required` and, for an active project with no work admissible, `no_admissible_frontier`. A review denial reports `attention_required`, `can_resume=false`, and `autonomous_work_available=false`. | Existing current executions, valid Decision triggers, cleanup and quarantine states remain visible. Incomplete sampling does **not** add a server-wide quarantine rule: an otherwise valid direct authenticated claim can still succeed. `resume_blockers` and the existing lifecycle enums are not repurposed. | `server/routers/projects.py:_read_project_work_availability` / `get_project_lifecycle`, `server/project_review_admission.py:project_review_blocks_fresh_work` |
+| Decision claim/snapshot/Apply and the existing status/cleanup lanes | No new admission rule in those paths. Availability is not the frozen/staged useful-frontier predicate; an existing valid Decision trigger is neither synthesized nor invalidated by these reads. | No Step, Goal, source, event, acknowledgement, hold or receipt is written by the projection. Existing expiration materialization remains; no continuation event, automatic disposition, replacement or new work is issued. | `server/automation.py:build_decision_snapshot` / `apply_plan_delta`, `server/routers/projects.py:get_project` / `get_project_lifecycle` |
+
+## Deferred operator paths
+
+| Owner | Deliberately unchanged in P7 | Source anchor |
 | --- | --- | --- |
-| P7 | Completed-Goal claim filter and availability/quarantine parity, without changing frozen plan predicates. | `server/executions.py:check_execute_claim_target`, `server/routers/projects.py:get_project_lifecycle` |
-| P8 | Compact operator report, revision- and receipt-bound review transitions, and irrevocable review dispositions; no review action re-arms work. Existing lifecycle projection is unchanged. | `server/project_review.py:read_review_ledger`, `server/routers/projects.py:get_project_lifecycle`, `server/routers/steps.py:decline_step_retry` |
+| P8 | Compact operator report, revision- and receipt-bound review transitions, and irrevocable review dispositions; no review action re-arms work. Consume P7 live blockers without changing graph or receipt shapes. | `server/project_review.py:read_review_ledger`, `server/routers/projects.py:get_project_lifecycle`, `server/routers/steps.py:decline_step_retry` |
+
+**P8 frontend handoff:** The existing validator ignores the additive blocker
+field but derives `can_resume=true` for stopped projects with an empty legacy
+`resume_blockers` array. It rejects the truthful `can_resume=false` and
+`attention_required` when review alone blocks an otherwise clean stopped or
+completed project (`cairn/frontend/src/projectLifecycle.js:341,399–413`). It
+fails closed (an unavailable lifecycle view, never false Resume permission).
+Do not synthesize a legacy blocker to make it pass. This affects the held path
+only, which is not in use before enrollment; the coordinated release must land
+the P8 consumer before deployment/enrollment.
 
 A committed claim or receipt is not permission to launch or renew while
 held. A hold does not perform Stop or prove that a process exited. Cleanup

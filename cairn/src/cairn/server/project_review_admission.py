@@ -113,6 +113,28 @@ def _review_time(ledger: ReviewLedger, *, not_before: str | None = None) -> str:
     return now
 
 
+def _observed_work_check(
+    conn: sqlite3.Connection, project_id: str, ledger: ReviewLedger,
+) -> tuple[tuple[str, ...], str, ClaimBudgetTrip | ElapsedProgressTrip | None]:
+    roots = _unresolved_roots(conn, project_id)
+    now = _review_time(ledger)
+    return roots, now, evaluate_progress_trip(ledger, unresolved_roots=roots, now=now)
+
+
+def project_review_blocks_fresh_work(conn: sqlite3.Connection, project_id: str) -> bool:
+    """Read the admission brake without recording a hold or preparing a write."""
+    try:
+        ledger = _read_governed_ledger(conn, project_id)
+        if ledger is None:
+            return False
+        if ledger.state != "observed":
+            return True
+        _, _, trip = _observed_work_check(conn, project_id, ledger)
+        return trip is not None
+    except (_AdmissionFault, ReviewStateError, sqlite3.Error):
+        return True
+
+
 def _record_trip(conn: sqlite3.Connection, project_id: str, trip: ClaimBudgetTrip | ElapsedProgressTrip) -> None:
     # The basis carries due time; detection is the sampled wall time. Operator
     # visibility requires a separate observation after this transaction commits.
@@ -146,9 +168,7 @@ class ProjectReviewAdmission:
         self._governed = True
         if ledger.state == "held":
             raise _HeldForReview
-        roots = _unresolved_roots(conn, project_id)
-        now = _review_time(ledger)
-        trip = evaluate_progress_trip(ledger, unresolved_roots=roots, now=now)
+        roots, now, trip = _observed_work_check(conn, project_id, ledger)
         if trip is not None:
             _record_trip(conn, project_id, trip)
             raise _HeldForReview
