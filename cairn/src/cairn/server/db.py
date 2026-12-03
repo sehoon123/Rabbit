@@ -829,7 +829,6 @@ V12_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V13_SCHEMA_VERSION = 13
-LATEST_SCHEMA_VERSION = V13_SCHEMA_VERSION
 V13_SOURCE_ID = "rabbit:step-test-identity:v13"
 # Same storage bounds as the V12 Fact identity; Steps do not have a test result.
 V13_MIGRATION_STATEMENTS = (
@@ -849,6 +848,124 @@ V13_MIGRATION_STATEMENTS = (
 )
 V13_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V13_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
+V14_SCHEMA_VERSION = 14
+LATEST_SCHEMA_VERSION = V14_SCHEMA_VERSION
+V14_SOURCE_ID = "rabbit:project-review-overlay:v14"
+# WITHOUT ROWID leaves no extra replacement path outside the guarded unique keys.
+V14_MIGRATION_STATEMENTS = (
+    """CREATE TABLE project_review (
+        project_id TEXT NOT NULL PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        review_revision INTEGER NOT NULL
+            CHECK (typeof(review_revision) = 'integer' AND review_revision BETWEEN 0 AND 9007199254740991),
+        state TEXT NOT NULL CHECK (state IN ('observed', 'held', 'under_review', 'closed')),
+        coverage_started_utc TEXT NOT NULL
+            CHECK (typeof(coverage_started_utc) = 'text' AND length(CAST(coverage_started_utc AS BLOB)) = 20),
+        coverage_start_event_seq INTEGER NOT NULL
+            CHECK (typeof(coverage_start_event_seq) = 'integer' AND coverage_start_event_seq BETWEEN 0 AND 9007199254740991),
+        fresh_claims_since_coverage INTEGER NOT NULL
+            CHECK (typeof(fresh_claims_since_coverage) = 'integer' AND fresh_claims_since_coverage BETWEEN 0 AND 9007199254740991),
+        last_evaluated_utc TEXT NOT NULL
+            CHECK (typeof(last_evaluated_utc) = 'text' AND length(CAST(last_evaluated_utc AS BLOB)) = 20
+                   AND last_evaluated_utc >= coverage_started_utc),
+        CHECK (state = 'observed' OR review_revision > 0)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE project_review_records (
+        project_id TEXT NOT NULL REFERENCES project_review(project_id) ON DELETE CASCADE,
+        review_revision INTEGER NOT NULL
+            CHECK (typeof(review_revision) = 'integer' AND review_revision BETWEEN 1 AND 9007199254740991),
+        actor_id TEXT NOT NULL CHECK (typeof(actor_id) = 'text' AND length(CAST(actor_id AS BLOB)) BETWEEN 1 AND 256),
+        recorded_at TEXT NOT NULL CHECK (typeof(recorded_at) = 'text' AND length(CAST(recorded_at AS BLOB)) = 20),
+        kind TEXT NOT NULL
+            CHECK (kind IN ('hold', 'review_started', 'criterion_verified', 'criterion_revoked', 'work_disposition', 'review_closed')),
+        details_json TEXT NOT NULL
+            CHECK (CASE WHEN typeof(details_json) = 'text' AND length(CAST(details_json AS BLOB)) BETWEEN 2 AND 4096
+                         AND instr(CAST(details_json AS BLOB), x'00') = 0 AND json_valid(details_json)
+                        THEN json_type(details_json) = 'object' ELSE 0 END),
+        submission_key_sha256 TEXT CHECK (submission_key_sha256 IS NULL OR (
+            typeof(submission_key_sha256) = 'text' AND length(submission_key_sha256) = 64
+            AND length(CAST(submission_key_sha256 AS BLOB)) = 64 AND submission_key_sha256 NOT GLOB '*[^0-9a-f]*')),
+        request_hash TEXT CHECK (request_hash IS NULL OR (
+            typeof(request_hash) = 'text' AND length(request_hash) = 64
+            AND length(CAST(request_hash AS BLOB)) = 64 AND request_hash NOT GLOB '*[^0-9a-f]*')),
+        CHECK ((submission_key_sha256 IS NULL) = (request_hash IS NULL)),
+        PRIMARY KEY (project_id, review_revision),
+        UNIQUE (project_id, actor_id, submission_key_sha256)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE project_review_holds (
+        project_id TEXT NOT NULL,
+        reason TEXT NOT NULL
+            CHECK (reason IN ('no_verified_progress', 'context_capacity_exhausted', 'reconciliation_required',
+                              'storage_high_water', 'review_state_invalid')),
+        review_revision INTEGER NOT NULL
+            CHECK (typeof(review_revision) = 'integer' AND review_revision BETWEEN 1 AND 9007199254740991),
+        detected_at TEXT NOT NULL CHECK (typeof(detected_at) = 'text' AND length(CAST(detected_at AS BLOB)) = 20),
+        project_epoch INTEGER NOT NULL
+            CHECK (typeof(project_epoch) = 'integer' AND project_epoch BETWEEN 0 AND 9007199254740991),
+        event_seq INTEGER NOT NULL CHECK (typeof(event_seq) = 'integer' AND event_seq BETWEEN 0 AND 9007199254740991),
+        PRIMARY KEY (project_id, reason),
+        UNIQUE (project_id, review_revision),
+        FOREIGN KEY (project_id, review_revision) REFERENCES project_review_records(project_id, review_revision) ON DELETE CASCADE
+    ) WITHOUT ROWID""",
+    """CREATE TRIGGER project_review_insert_guard
+        BEFORE INSERT ON project_review
+        WHEN EXISTS (SELECT 1 FROM project_review WHERE project_id = NEW.project_id)
+        BEGIN SELECT RAISE(ABORT, 'project review head already exists'); END""",
+    # The latch verifies the audit and hold; this guard only permits the head's first transition.
+    """CREATE TRIGGER project_review_update_guard
+        BEFORE UPDATE ON project_review
+        WHEN NOT (
+            OLD.state IS 'observed' AND NEW.state IS 'held'
+            AND OLD.review_revision IS 0 AND NEW.review_revision IS 1
+            AND typeof(OLD.review_revision) = 'integer' AND typeof(NEW.review_revision) = 'integer'
+            AND NEW.project_id IS OLD.project_id AND typeof(NEW.project_id) = typeof(OLD.project_id)
+            AND NEW.coverage_started_utc IS OLD.coverage_started_utc
+            AND typeof(NEW.coverage_started_utc) = typeof(OLD.coverage_started_utc)
+            AND NEW.coverage_start_event_seq IS OLD.coverage_start_event_seq
+            AND typeof(NEW.coverage_start_event_seq) = typeof(OLD.coverage_start_event_seq)
+            AND NEW.fresh_claims_since_coverage IS OLD.fresh_claims_since_coverage
+            AND typeof(NEW.fresh_claims_since_coverage) = typeof(OLD.fresh_claims_since_coverage)
+            AND NEW.last_evaluated_utc >= OLD.last_evaluated_utc
+        )
+        BEGIN SELECT RAISE(ABORT, 'invalid project review head transition'); END""",
+    """CREATE TRIGGER project_review_delete_guard
+        BEFORE DELETE ON project_review
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+        BEGIN SELECT RAISE(ABORT, 'project review head is retained until project deletion'); END""",
+    """CREATE TRIGGER project_review_records_insert_guard
+        BEFORE INSERT ON project_review_records
+        WHEN EXISTS (
+            SELECT 1 FROM project_review_records WHERE project_id = NEW.project_id
+              AND (review_revision = NEW.review_revision
+                   OR (actor_id = NEW.actor_id AND submission_key_sha256 = NEW.submission_key_sha256))
+        )
+        BEGIN SELECT RAISE(ABORT, 'project review records are immutable'); END""",
+    """CREATE TRIGGER project_review_records_immutable
+        BEFORE UPDATE ON project_review_records
+        BEGIN SELECT RAISE(ABORT, 'project review records are immutable'); END""",
+    """CREATE TRIGGER project_review_records_delete_guard
+        BEFORE DELETE ON project_review_records
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+        BEGIN SELECT RAISE(ABORT, 'project review records are retained until project deletion'); END""",
+    """CREATE TRIGGER project_review_holds_insert_guard
+        BEFORE INSERT ON project_review_holds
+        WHEN EXISTS (
+            SELECT 1 FROM project_review_holds WHERE project_id = NEW.project_id
+              AND (reason = NEW.reason OR review_revision = NEW.review_revision)
+        )
+        BEGIN SELECT RAISE(ABORT, 'project review holds are immutable'); END""",
+    """CREATE TRIGGER project_review_holds_immutable
+        BEFORE UPDATE ON project_review_holds
+        BEGIN SELECT RAISE(ABORT, 'project review holds are immutable'); END""",
+    """CREATE TRIGGER project_review_holds_delete_guard
+        BEFORE DELETE ON project_review_holds
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+        BEGIN SELECT RAISE(ABORT, 'project review holds are retained until project deletion'); END""",
+)
+V14_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V14_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
 
@@ -874,6 +991,7 @@ MIGRATIONS = (
     Migration(V11_SCHEMA_VERSION, V11_SOURCE_ID, V11_MIGRATION_CHECKSUM, "_execute_v11_migration"),
     Migration(V12_SCHEMA_VERSION, V12_SOURCE_ID, V12_MIGRATION_CHECKSUM, "_execute_v12_migration"),
     Migration(V13_SCHEMA_VERSION, V13_SOURCE_ID, V13_MIGRATION_CHECKSUM, "_execute_v13_migration"),
+    Migration(V14_SCHEMA_VERSION, V14_SOURCE_ID, V14_MIGRATION_CHECKSUM, "_execute_v14_migration"),
 )
 
 
@@ -1073,6 +1191,11 @@ def _execute_v12_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v13_migration(conn: sqlite3.Connection) -> None:
     for statement in V13_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v14_migration(conn: sqlite3.Connection) -> None:
+    for statement in V14_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 

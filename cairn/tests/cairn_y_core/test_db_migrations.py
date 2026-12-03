@@ -229,8 +229,9 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v13_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
-    assert db.V13_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 13
+def test_fresh_migration_records_ordered_v1_through_v14_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+    assert db.V13_SCHEMA_VERSION == 13
+    assert db.V14_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 14
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -288,7 +289,12 @@ def test_fresh_migration_records_ordered_v1_through_v13_and_reapply_is_noop(tmp_
     assert db.V13_MIGRATION_CHECKSUM == (
         "f2f6f8d6015f9b991a47610a8872541eb5ad51982c2c6612aacf4cd00219d9d2"
     )
-    path = tmp_path / "v13.db"
+    assert db.V14_SOURCE_ID == "rabbit:project-review-overlay:v14"
+    assert len(db.V14_MIGRATION_STATEMENTS) == 12
+    assert db.V14_MIGRATION_CHECKSUM == (
+        "70f7863e65b6edb713386948f596620922af62537f345d14bbd0ec6fb323ec90"
+    )
+    path = tmp_path / "v14.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -297,7 +303,7 @@ def test_fresh_migration_records_ordered_v1_through_v13_and_reapply_is_noop(tmp_
             "SELECT * FROM schema_migrations ORDER BY version"
         ).fetchall()
         schema_before = conn.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name"
+            "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger') ORDER BY name"
         ).fetchall()
         columns = {
             table: {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -307,7 +313,7 @@ def test_fresh_migration_records_ordered_v1_through_v13_and_reapply_is_noop(tmp_
     assert {
         "schema_migrations", "executions", "events", "receipts", "artifacts",
         "fact_artifacts", "fact_sources", "evidence_condition_versions",
-        "fact_condition_assertions",
+        "fact_condition_assertions", "project_review", "project_review_records", "project_review_holds",
     } <= {row["name"] for row in schema_before}
     assert "fact_sources_by_source" in {row["name"] for row in schema_before}
     assert {
@@ -341,6 +347,7 @@ def test_fresh_migration_records_ordered_v1_through_v13_and_reapply_is_noop(tmp_
         (db.V11_SCHEMA_VERSION, db.V11_SOURCE_ID, db.V11_MIGRATION_CHECKSUM),
         (db.V12_SCHEMA_VERSION, db.V12_SOURCE_ID, db.V12_MIGRATION_CHECKSUM),
         (db.V13_SCHEMA_VERSION, db.V13_SOURCE_ID, db.V13_MIGRATION_CHECKSUM),
+        (db.V14_SCHEMA_VERSION, db.V14_SOURCE_ID, db.V14_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -350,10 +357,122 @@ def test_fresh_migration_records_ordered_v1_through_v13_and_reapply_is_noop(tmp_
             "SELECT * FROM schema_migrations ORDER BY version"
         ).fetchall()
         schema_after = conn.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name"
+            "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger') ORDER BY name"
         ).fetchall()
     assert [dict(row) for row in second] == [dict(row) for row in first]
     assert [tuple(row) for row in schema_after] == [tuple(row) for row in schema_before]
+
+
+@pytest.fixture
+def v13_project_review_db(tmp_path, monkeypatch):
+    path = tmp_path / "project-review-v13.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    with monkeypatch.context() as prefix:
+        prefix.setattr(db, "MIGRATIONS", db.MIGRATIONS[:-1])
+        assert db.migrate(path)
+    return path
+
+
+def test_v14_project_review_upgrade_preserves_v13_authority(v13_project_review_db, monkeypatch) -> None:
+    path = v13_project_review_db
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO projects (id, title, created_at) VALUES ('p', 'Café', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute("INSERT INTO facts (id, project_id, description) VALUES ('origin', 'p', 'fixture')")
+        conn.execute(
+            "INSERT INTO steps (id, project_id, description, creator, created_at, reconciliation_required, "
+            "test_key, test_question, test_method, test_condition_fact_ids) "
+            "VALUES ('s001', 'p', 'Read fixture', 'operator', '2026-01-01T00:00:00Z', 1, "
+            "'read', 'Recorded?', 'Inspect existing evidence', '[]')"
+        )
+        conn.execute("INSERT INTO step_sources VALUES ('s001', 'p', 'origin')")
+
+    def claim():
+        return automation.claim_decision(
+            project_id="p", actor_id="test", submission_key="claim",
+            body=DecideClaimRequest(worker="planner", trigger="manual"),
+        )
+
+    original = claim()
+    assert not original.replayed
+    history_sql = "SELECT * FROM schema_migrations ORDER BY version"
+    schema_sql = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+
+    def authority_rows(conn):
+        queries = {
+            table: f"SELECT * FROM {table} ORDER BY rowid"
+            for table in ("projects", "steps", "facts", "step_sources", "goals", "events", "counters", "scoped_counters")
+        }
+        queries["executions"] = "SELECT *, CAST(input_snapshot_json AS BLOB) FROM executions ORDER BY rowid"
+        queries["receipts"] = (
+            "SELECT *, CAST(response_body_json AS BLOB), CAST(response_meta_json AS BLOB) FROM receipts ORDER BY rowid"
+        )
+        return {table: conn.execute(sql).fetchall() for table, sql in queries.items()}
+
+    with sqlite3.connect(path) as conn:
+        before = authority_rows(conn)
+        history_before = conn.execute(history_sql).fetchall()
+        schema_before = conn.execute(schema_sql).fetchall()
+        snapshot, digest = conn.execute(
+            "SELECT CAST(input_snapshot_json AS BLOB), input_snapshot_sha256 FROM executions "
+            "WHERE kind = 'decide' AND status = 'claimed'"
+        ).fetchone()
+        assert snapshot and hashlib.sha256(snapshot).hexdigest() == digest
+        assert conn.execute("SELECT type FROM events ORDER BY event_seq").fetchall() == [("decision.claimed",)]
+        assert len(before["receipts"]) == 1
+    assert [row[0] for row in history_before] == list(range(1, 14))
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with pytest.raises(db.SchemaMigrationError, match="migration 14 is pending"):
+        db.configure(path)
+    assert db._db_path is None
+    with sqlite3.connect(path) as conn:
+        assert authority_rows(conn) == before
+        assert conn.execute(history_sql).fetchall() == history_before
+        assert conn.execute(schema_sql).fetchall() == schema_before
+
+    assert db.migrate(path) is True
+    with sqlite3.connect(path) as conn:
+        assert authority_rows(conn) == before
+        history_after = conn.execute(history_sql).fetchall()
+        assert history_after[:-1] == history_before
+        assert history_after[-1][0] == 14
+        for table in ("project_review", "project_review_records", "project_review_holds"):
+            assert conn.execute(f"SELECT * FROM {table}").fetchall() == []
+
+    replay = claim()
+    assert replay.replayed and replay.project == original.project and replay.metadata == original.metadata
+    with sqlite3.connect(path) as conn:
+        assert authority_rows(conn) == before
+
+
+def test_v14_project_review_migration_rolls_back_on_history_failure(v13_project_review_db) -> None:
+    path = v13_project_review_db
+    history_sql = "SELECT * FROM schema_migrations ORDER BY version"
+    schema_sql = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TRIGGER skip_v14 BEFORE INSERT ON schema_migrations WHEN NEW.version = 14 "
+            "BEGIN SELECT RAISE(IGNORE); END"
+        )
+        history_before = conn.execute(history_sql).fetchall()
+        schema_before = conn.execute(schema_sql).fetchall()
+
+    with pytest.raises(db.SchemaMigrationError, match="migration 14 history was not recorded exactly"):
+        db.migrate(path)
+    assert db._db_path is None
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(history_sql).fetchall() == history_before
+        assert conn.execute(schema_sql).fetchall() == schema_before
+        conn.execute("DROP TRIGGER skip_v14")
+
+    assert db.migrate(path) is True
+    assert db.migrate(path) is False
+    with sqlite3.connect(path) as conn:
+        history_after = conn.execute(history_sql).fetchall()
+    assert history_after[:-1] == history_before
+    assert history_after[-1][0] == 14
 
 
 def test_v12_fact_test_columns_enforce_kind_and_storage_bounds(tmp_path, monkeypatch) -> None:
@@ -2377,6 +2496,8 @@ def test_migration_history_corruption_fails_closed(tmp_path, monkeypatch) -> Non
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 12", "wrong-v12", "source identifier"),
         ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 13", "c" * 64, "checksum"),
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 13", "wrong-v13", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 14", "d" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 14", "wrong-v14", "source identifier"),
     ]
     for statement, value, message in corruptions:
         copy = tmp_path / f"corrupt-{value[:8]}-{message.replace(' ', '-')}.db"
