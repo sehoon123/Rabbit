@@ -382,12 +382,12 @@ def migrate_vulnerability_identity_material_v9(conn) -> None:
     _ensure_vulnerability_identity_columns(conn)
     from cairn.server.finding_projection import (
         migrate_legacy_vulnerabilities,
-        sync_all_findings,
+        reproject_v9_findings,
     )
 
     migrate_legacy_vulnerabilities(conn)
     _seed_vulnerability_identity_material(conn)
-    sync_all_findings(conn)
+    reproject_v9_findings(conn)
 
 
 def configure_product_db() -> None:

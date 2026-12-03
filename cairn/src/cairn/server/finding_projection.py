@@ -8,12 +8,95 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from typing import Any
+from urllib.parse import urlsplit
 
 
 VULNERABILITY_KINDS = {"security_vulnerability", "vulnerability"}
 REPORTABLE_SEVERITIES = {"critical", "high", "medium", "low"}
+FINDING_COHORT_PREFIX = "finding-v1:"
+
+
+def _finding_problem_identity(data: dict[str, Any]) -> tuple[str | int | None, ...] | None:
+    """Only an explicit Finding-owned endpoint, class and discriminator can link evidence."""
+    endpoint = data.get("endpoint")
+    if not isinstance(endpoint, str) or any(
+        c.isspace() or ord(c) < 32 or ord(c) == 127 or c == "\\" for c in endpoint
+    ):
+        return None
+    try:
+        url = urlsplit(endpoint)
+        port = url.port
+    except ValueError:
+        return None
+    if (
+        url.scheme not in {"http", "https"} or not url.hostname or not url.path.startswith("/")
+        or not re.fullmatch(r"(?:\[[^\]]+\]|[^\[\]:@]+)(?::[0-9]+)?", url.netloc)
+        or port == 0
+    ):
+        return None
+    vulnerability_class = data.get("vulnerability_class")
+    input_point = data.get("input_point")
+    condition = data.get("permission_condition")
+    location = data.get("affected_location")
+    if vulnerability_class is None or (input_point is None and condition is None):
+        return None
+    for value in (vulnerability_class, input_point, condition, location):
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            return None
+    return (
+        url.scheme, url.hostname, port or (443 if url.scheme == "https" else 80),
+        url.path, url.query, url.fragment, vulnerability_class, location, input_point, condition,
+    )
+
+
+def _finding_cohort_id(project_id: str, finding_id: str, data_json: str) -> str:
+    problem = _finding_problem_identity(_json_object(data_json))
+    identity = (
+        (project_id, "problem", problem) if problem is not None else (project_id, "singleton", finding_id)
+    )
+    encoded = json.dumps(identity, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return FINDING_COHORT_PREFIX + hashlib.sha256(encoded).hexdigest()
+
+
+def assign_finding_cohorts(conn: sqlite3.Connection, project_id: str) -> None:
+    """Freeze strict membership in the caller's write transaction, including older projections."""
+    rows = conn.execute(
+        "SELECT m.finding_id, m.cohort_id, f.data_json FROM vulnerability_identity_material m "
+        "JOIN findings f ON f.project_id = m.project_id AND f.id = m.finding_id "
+        "WHERE m.project_id = ? AND (m.cohort_id IS NULL OR m.cohort_id NOT GLOB ?)",
+        (project_id, FINDING_COHORT_PREFIX + "*"),
+    )
+    assignments: list[tuple[str, str, str]] = []
+    old_to_new: dict[str, set[str]] = {}
+    new_to_old: dict[str, set[str]] = {}
+    for row in rows:
+        finding_id = row["finding_id"]
+        cohort = _finding_cohort_id(project_id, finding_id, row["data_json"])
+        assignments.append((cohort, project_id, finding_id))
+        old = row["cohort_id"]
+        if old is not None:
+            old_to_new.setdefault(old, set()).add(cohort)
+            new_to_old.setdefault(cohort, set()).add(old)
+    conn.executemany(
+        "UPDATE vulnerability_identity_material SET cohort_id = ? WHERE project_id = ? AND finding_id = ?",
+        assignments,
+    )
+    # Carry a scoped review across a one-to-one rekey, never across a split or
+    # ambiguous merge. Keep old decisions and individual evidence rows intact.
+    for old, destinations in old_to_new.items():
+        if len(destinations) != 1:
+            continue
+        new, = destinations
+        if len(new_to_old[new]) == 1:
+            conn.execute(
+                "INSERT OR IGNORE INTO vulnerability_review_status (project_id, identity_key, status, updated_at) "
+                "SELECT project_id, ?, status, updated_at FROM vulnerability_review_status "
+                "WHERE project_id = ? AND identity_key = ?",
+                (f"cohort:{new}", project_id, f"cohort:{old}"),
+            )
 
 
 def _json_object(raw: str | None) -> dict[str, Any]:
@@ -125,7 +208,7 @@ def _finding_owned_identity_material(
     return title, description, _evidence(description, _json_object(row["data_json"]))
 
 
-def sync_finding(
+def _sync_finding_projection(
     conn: sqlite3.Connection, project_id: str, finding_id: str
 ) -> bool:
     row = conn.execute(
@@ -233,7 +316,14 @@ def sync_finding(
     return True
 
 
-def sync_project_findings(conn: sqlite3.Connection, project_id: str) -> int:
+def sync_finding(conn: sqlite3.Connection, project_id: str, finding_id: str) -> bool:
+    projected = _sync_finding_projection(conn, project_id, finding_id)
+    if projected:
+        assign_finding_cohorts(conn, project_id)
+    return projected
+
+
+def _sync_project_projections(conn: sqlite3.Connection, project_id: str) -> int:
     rows = conn.execute(
         "SELECT id FROM findings WHERE project_id = ? ORDER BY created_at",
         (project_id,),
@@ -241,7 +331,7 @@ def sync_project_findings(conn: sqlite3.Connection, project_id: str) -> int:
     keep: list[str] = []
     for row in rows:
         finding_id = str(row["id"])
-        if sync_finding(conn, project_id, finding_id):
+        if _sync_finding_projection(conn, project_id, finding_id):
             keep.append(finding_id)
     if keep:
         placeholders = ",".join("?" for _ in keep)
@@ -311,8 +401,13 @@ def migrate_legacy_vulnerabilities(conn: sqlite3.Connection) -> int:
     return migrated
 
 
-def sync_all_findings(conn: sqlite3.Connection) -> int:
-    total = 0
-    for row in conn.execute("SELECT id FROM projects ORDER BY created_at").fetchall():
-        total += sync_project_findings(conn, str(row["id"]))
+def sync_project_findings(conn: sqlite3.Connection, project_id: str) -> int:
+    total = _sync_project_projections(conn, project_id)
+    assign_finding_cohorts(conn, project_id)
     return total
+
+
+def reproject_v9_findings(conn: sqlite3.Connection) -> None:
+    """V9 froze display inputs but deliberately left cohort assignment pending."""
+    for row in conn.execute("SELECT id FROM projects ORDER BY created_at").fetchall():
+        _sync_project_projections(conn, str(row["id"]))

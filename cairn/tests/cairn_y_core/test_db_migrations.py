@@ -1616,6 +1616,12 @@ def test_v8_collision_owner_uses_legacy_merged_report_score(tmp_path, monkeypatc
                 ("finding-b", "组乙", "已成功验证，已确认", "f3", "2026-01-01T00:00:03Z"),
             ],
         )
+        # This legacy group really does map to one strict problem. Title alone cannot establish it.
+        conn.execute(
+            "UPDATE findings SET data_json = ? WHERE project_id = 'p1' AND id IN ('finding-a1', 'finding-a2')",
+            (json.dumps({"endpoint": "https://fixture.test/summary", "vulnerability_class": "exposure",
+                         "permission_condition": "public"}),),
+        )
         conn.executemany(
             "INSERT INTO vulnerabilities "
             "(id, project_id, fact_id, finding_id, title, description, severity, "

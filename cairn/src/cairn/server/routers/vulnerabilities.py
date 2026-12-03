@@ -22,6 +22,7 @@ import json
 import re
 import zipfile
 import uuid
+from collections import Counter
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape as xml_escape
 
@@ -33,6 +34,7 @@ from datetime import datetime, timezone
 
 from cairn.server.activity_service import record_audit, record_notification
 from cairn.server.db import get_conn
+from cairn.server.finding_projection import FINDING_COHORT_PREFIX, assign_finding_cohorts
 from cairn.server.report_composer_models import VulnerabilityNarrativeReport
 from cairn.server.services import check_project_mutable
 from cairn.server.report_composer_service import (
@@ -194,10 +196,9 @@ def _load_finding_identity_materials(
             batch = ordered_ids[offset : offset + 500]
             placeholders = ",".join("?" for _ in batch)
             rows = conn.execute(
-                "SELECT project_id, finding_id, title, description, evidence_json, "
-                "severity, discovered_at, legacy_order, is_pre_v9, cohort_id "
-                "FROM vulnerability_identity_material "
-                f"WHERE project_id = ? AND finding_id IN ({placeholders})",
+                "SELECT m.*, f.rowid AS finding_order FROM vulnerability_identity_material m "
+                "JOIN findings f ON f.project_id = m.project_id AND f.id = m.finding_id "
+                f"WHERE m.project_id = ? AND m.finding_id IN ({placeholders})",
                 (project_id, *batch),
             ).fetchall()
             for row in rows:
@@ -216,6 +217,7 @@ def _load_finding_identity_materials(
                     "severity": str(row["severity"]),
                     "discovered_at": str(row["discovered_at"]),
                     "legacy_order": int(row["legacy_order"]),
+                    "finding_order": int(row["finding_order"]),
                     "is_pre_v9": bool(row["is_pre_v9"]),
                     "cohort_id": (
                         str(row["cohort_id"])
@@ -249,16 +251,7 @@ def _vulnerability_class(text: str) -> str | None:
 
 
 def _vulnerability_anchors(text: str) -> frozenset[str]:
-    """Concrete observables identifying a vulnerability instance.
-
-    CVE ids, service ports (from URL netlocs or "port/端口 N" mentions; the
-    host is deliberately dropped so a public IP and its 127.0.0.1 rewrite
-    still match), and non-trivial endpoint paths.  Abstract vulnerability
-    classes are NOT anchors: one project routinely confirms several unrelated
-    vulnerabilities of the same class, and class-only grouping collapsed them
-    into a single mixed report item.  Local filesystem paths are excluded via
-    the same prefix list the endpoint extractor uses.
-    """
+    """Legacy public URL and review-key inputs; never used to group Findings."""
     anchors: set[str] = set()
     for cve in _CVE_RE.findall(text):
         anchors.add(f"cve:{cve.upper()}")
@@ -291,12 +284,7 @@ def _identity_base_key(text: str, title: str) -> str:
 def _group_review_identity_keys(
     members: list[int], identities: list[dict]
 ) -> tuple[set[str], set[str], set[str]]:
-    """Return concrete review keys and compatible legacy wildcard fallbacks.
-
-    Anchored services must not share mutable review state merely because both
-    are RCE (or another broad class). Old wildcard rows remain a fallback until
-    that concrete service receives its own decision.
-    """
+    """Legacy review keys are fallbacks only if they resolve to one strict cohort."""
     cohorts: set[str] = set()
     concrete: set[str] = set()
     fallback: set[str] = set()
@@ -779,24 +767,11 @@ def _record_review_status(members: list[Vulnerability], status: VulnerabilitySta
     update itself; the row-level status written by
     ``_apply_merged_vulnerability_status`` still applies.
     """
-    keys: set[str] = set()
-    identity_materials = _load_finding_identity_materials(members)
-    cohort_keys = {
+    keys = {
         f"cohort:{material['cohort_id']}"
-        for material in identity_materials.values()
-        if material["cohort_id"] is not None
+        for material in _load_finding_identity_materials(members).values()
+        if str(material["cohort_id"]).startswith(FINDING_COHORT_PREFIX)
     }
-    if cohort_keys:
-        keys.update(cohort_keys)
-    else:
-        for member in members:
-            identity_title, text = _identity_title_and_text(member, identity_materials)
-            base = _identity_base_key(text, identity_title)
-            anchors = _vulnerability_anchors(text)
-            if anchors:
-                keys.update(f"{base}|{anchor}" for anchor in anchors)
-            else:
-                keys.add(f"{base}|*")
     now = datetime.now(timezone.utc).isoformat()
     try:
         with get_conn() as conn:
@@ -810,58 +785,6 @@ def _record_review_status(members: list[Vulnerability], status: VulnerabilitySta
                 )
     except Exception:
         pass
-
-
-def _identity_matches(left: dict, right: dict) -> bool:
-    shared = left["anchors"] & right["anchors"]
-    if any(anchor.startswith("cve:") for anchor in shared):
-        return True
-    if left["class"] is not None and left["class"] == right["class"] and shared:
-        return True
-    return (
-        not left["anchors"]
-        and not right["anchors"]
-        and left["title"] == right["title"]
-    )
-
-
-def _identity_components(indexes: list[int], identities: list[dict]) -> list[list[int]]:
-    parent = {index: index for index in indexes}
-
-    def find(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    for position, left_index in enumerate(indexes):
-        for right_index in indexes[position + 1:]:
-            if not _identity_matches(
-                identities[left_index], identities[right_index]
-            ):
-                continue
-            left_root, right_root = find(left_index), find(right_index)
-            if left_root != right_root:
-                parent[right_root] = left_root
-
-    components: dict[int, list[int]] = {}
-    for index in indexes:
-        components.setdefault(find(index), []).append(index)
-    return list(components.values())
-
-
-def _new_cohort_id(
-    project_id: str,
-    indexes: list[int],
-    vulnerabilities: list[Vulnerability],
-) -> str:
-    sources = sorted(
-        vulnerabilities[index].finding_id or vulnerabilities[index].id
-        for index in indexes
-    )
-    cohort_material = "\0".join([project_id, *sources])
-    digest = hashlib.sha256(cohort_material.encode("utf-8")).hexdigest()
-    return f"cohort:{digest}"
 
 
 def _build_identity_descriptors(
@@ -902,6 +825,7 @@ def _build_identity_descriptors(
                     if material is not None
                     else input_order
                 ),
+                "finding_order": int(material["finding_order"]) if material is not None else input_order,
                 "is_pre_v9": (
                     bool(material["is_pre_v9"])
                     if material is not None
@@ -940,79 +864,9 @@ def _freeze_identity_cohorts(
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         vulnerabilities = _load_scope_vulnerabilities(conn, project_scope)
-        identity_materials = _load_finding_identity_materials(
-            vulnerabilities, conn=conn
-        )
-        identities = _build_identity_descriptors(
-            vulnerabilities, identity_materials
-        )
-        projects: dict[str, list[int]] = {}
-        for index, vulnerability in enumerate(vulnerabilities):
-            if vulnerability.finding_id is not None:
-                projects.setdefault(vulnerability.project_id, []).append(index)
-
-        assignments: dict[int, str] = {}
-        for project_id, project_indexes in projects.items():
-            # Reconstruct V8 groups first, so post-upgrade Findings cannot
-            # bridge owners that existed before migration.
-            unassigned_pre_v9 = [
-                index
-                for index in project_indexes
-                if identities[index]["is_pre_v9"]
-                and identities[index]["cohort_id"] is None
-            ]
-            for component in _identity_components(unassigned_pre_v9, identities):
-                cohort_id = _new_cohort_id(project_id, component, vulnerabilities)
-                for index in component:
-                    identities[index]["cohort_id"] = cohort_id
-                    assignments[index] = cohort_id
-
-            # A fresh component can join exactly one frozen owner. If it would
-            # bridge multiple owners, preserve it as a separate report.
-            unassigned_fresh = [
-                index
-                for index in project_indexes
-                if not identities[index]["is_pre_v9"]
-                and identities[index]["cohort_id"] is None
-            ]
-            for component in _identity_components(unassigned_fresh, identities):
-                matched_cohorts = {
-                    str(identities[existing_index]["cohort_id"])
-                    for existing_index in project_indexes
-                    if identities[existing_index]["cohort_id"] is not None
-                    and existing_index not in component
-                    and any(
-                        _identity_matches(
-                            identities[member_index], identities[existing_index]
-                        )
-                        for member_index in component
-                    )
-                }
-                cohort_id = (
-                    next(iter(matched_cohorts))
-                    if len(matched_cohorts) == 1
-                    else _new_cohort_id(project_id, component, vulnerabilities)
-                )
-                for index in component:
-                    identities[index]["cohort_id"] = cohort_id
-                    assignments[index] = cohort_id
-
-        for index, cohort_id in assignments.items():
-            vulnerability = vulnerabilities[index]
-            cursor = conn.execute(
-                "UPDATE vulnerability_identity_material SET cohort_id = ? "
-                "WHERE project_id = ? AND finding_id = ? AND cohort_id IS NULL",
-                (cohort_id, vulnerability.project_id, vulnerability.finding_id),
-            )
-            if cursor.rowcount != 1:
-                raise RuntimeError("vulnerability identity cohort changed during assignment")
-            material = identity_materials.get(
-                (vulnerability.project_id, vulnerability.finding_id)
-            )
-            if material is None:
-                raise RuntimeError("vulnerability identity material is missing")
-            material["cohort_id"] = cohort_id
-        return vulnerabilities, identity_materials
+        for project_id in {item.project_id for item in vulnerabilities}:
+            assign_finding_cohorts(conn, project_id)
+        return vulnerabilities, _load_finding_identity_materials(vulnerabilities, conn=conn)
 
 
 def _merge_vulnerabilities(
@@ -1022,15 +876,7 @@ def _merge_vulnerabilities(
     _cohorts_frozen: bool = False,
     _identity_materials: dict[tuple[str, str], dict[str, object]] | None = None,
 ) -> list[Vulnerability]:
-    """Group projections into report items by shared concrete identity.
-
-    Two projections merge only when they share a CONCRETE observable — a CVE
-    id, a service port, or an endpoint path — and the same vulnerability class
-    (CVEs alone link regardless of class).  Anchor-less projections keep the
-    legacy identical-normalized-title merge.  Abstract class equality alone
-    ("both are RCE") never merges: that collapsed unrelated vulnerabilities
-    on different services into one mixed report item.
-    """
+    """Present the earliest Finding of each persisted strict cohort with its evidence."""
     identity_materials = (
         _identity_materials
         if _identity_materials is not None
@@ -1039,7 +885,7 @@ def _merge_vulnerabilities(
     identities = _build_identity_descriptors(vulnerabilities, identity_materials)
     has_unassigned_finding = any(
         vulnerability.finding_id is not None
-        and identities[index]["cohort_id"] is None
+        and not str(identities[index]["cohort_id"]).startswith(FINDING_COHORT_PREFIX)
         for index, vulnerability in enumerate(vulnerabilities)
     )
     if has_unassigned_finding:
@@ -1055,39 +901,19 @@ def _merge_vulnerabilities(
             _identity_materials=locked_identity_materials,
         )
 
-    parent = list(range(len(vulnerabilities)))
-
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    def union(i: int, j: int) -> None:
-        root_i, root_j = find(i), find(j)
-        if root_i != root_j:
-            parent[root_j] = root_i
-
-    by_project: dict[str, list[int]] = {}
+    clusters: dict[tuple[str, str], list[int]] = {}
     for index, vuln in enumerate(vulnerabilities):
-        by_project.setdefault(vuln.project_id, []).append(index)
-
-    for indexes in by_project.values():
-        for pos, i in enumerate(indexes):
-            for j in indexes[pos + 1:]:
-                a, b = identities[i], identities[j]
-                if a["cohort_id"] is not None and b["cohort_id"] is not None:
-                    if a["cohort_id"] == b["cohort_id"]:
-                        union(i, j)
-                    continue
-                if _identity_matches(a, b):
-                    union(i, j)
-
-    clusters: dict[int, list[int]] = {}
-    for index in range(len(vulnerabilities)):
-        clusters.setdefault(find(index), []).append(index)
+        cohort = identities[index]["cohort_id"] or f"projection:{vuln.id}"
+        clusters.setdefault((vuln.project_id, cohort), []).append(index)
 
     review_status = _load_review_status({vuln.project_id for vuln in vulnerabilities})
+    review_keys = {
+        group: _group_review_identity_keys(members, identities) for group, members in clusters.items()
+    }
+    legacy_key_owners = Counter(
+        (project_id, key) for (project_id, _), (_, concrete, fallback) in review_keys.items()
+        for key in concrete | fallback
+    )
 
     merged_candidates: list[
         tuple[
@@ -1099,7 +925,7 @@ def _merge_vulnerabilities(
             tuple[int, int, str, int, str],
         ]
     ] = []
-    for members in clusters.values():
+    for group, members in clusters.items():
         ordered_member_indexes = sorted(
             members, key=lambda index: int(identities[index]["legacy_order"])
         )
@@ -1108,10 +934,9 @@ def _merge_vulnerabilities(
         ]
         resolver_member_indexes = pre_v9_member_indexes or ordered_member_indexes
         items = [vulnerabilities[index] for index in members]
-        winner_index = max(
-            ordered_member_indexes,
-            key=lambda index: identities[index]["score"],
-        )
+        winner_index = min(members, key=lambda index: (
+            vulnerabilities[index].discovered_at, identities[index]["finding_order"],
+        ))
         resolver_winner_index = max(
             resolver_member_indexes,
             key=lambda index: identities[index]["score"],
@@ -1148,14 +973,15 @@ def _merge_vulnerabilities(
             non_cve = sorted(a for a in group_anchors if not a.startswith("cve:"))
             signature = f"{group_class}:{'+'.join(non_cve[:2])}"
         else:
-            signature = "title:" + identities[resolver_winner_index]["title"]
+            title_index = resolver_winner_index if pre_v9_member_indexes else signature_member_indexes[0]
+            signature = "title:" + identities[title_index]["title"]
 
         status = "confirmed" if any(item.status == "confirmed" for item in items) else "ignored"
         (
             cohort_review_keys,
             concrete_review_keys,
             fallback_review_keys,
-        ) = _group_review_identity_keys(members, identities)
+        ) = review_keys[group]
         review_hits = [
             review_status[(winner.project_id, key)]
             for key in cohort_review_keys
@@ -1165,13 +991,13 @@ def _merge_vulnerabilities(
             review_hits = [
                 review_status[(winner.project_id, key)]
                 for key in concrete_review_keys
-                if (winner.project_id, key) in review_status
+                if legacy_key_owners[winner.project_id, key] == 1 and (winner.project_id, key) in review_status
             ]
         if not review_hits:
             review_hits = [
                 review_status[(winner.project_id, key)]
                 for key in fallback_review_keys
-                if (winner.project_id, key) in review_status
+                if legacy_key_owners[winner.project_id, key] == 1 and (winner.project_id, key) in review_status
             ]
         if review_hits:
             review_hits.sort(key=lambda pair: pair[1])
@@ -1181,7 +1007,7 @@ def _merge_vulnerabilities(
         if len(items) > 1:
             description = (
                 f"{description} 같은 프로젝트의 관련 탐색 사실 {len(items)}개"
-                f"({', '.join(related_fact_ids)})를 병합했으며 최종 확인된 사실은 {winner.fact_id}입니다."
+                f"({', '.join(related_fact_ids)})를 함께 표시합니다. 대표 사실은 {winner.fact_id}입니다."
             )
 
         public_id = (

@@ -90,6 +90,13 @@ HIGH_DESC = "Reflected XSS in the search parameter of the results page"
 MEDIUM_DESC = "Information disclosure via verbose API responses"
 LOW_DESC = "Missing security header: X-Frame-Options not set"
 BENIGN_DESC = "The homepage renders a static marketing banner"
+FINDING_IDENTITY = {
+    "endpoint": "https://records.example.test:8443/profile",
+    "vulnerability_class": "information-disclosure",
+    "affected_location": "profile_view",
+    "input_point": "profile_id",
+    "permission_condition": "guest",
+}
 
 
 def _insert_finding(
@@ -936,7 +943,7 @@ def test_display_projection_preserves_legacy_public_identity(client, temp_db):
     assert client.get(f"/api/vulnerabilities/{before[0]['id']}/report").status_code == 200
 
 
-def test_upgrade_freezes_legacy_merge_winner_across_localized_refresh(client, temp_db):
+def test_upgrade_splits_port_only_findings_across_localized_refresh(client, temp_db):
     _insert_project("p1", "Stable winner")
     _insert_fact("f1", "p1", "첫 번째 사실")
     _insert_fact("f2", "p1", "두 번째 사실")
@@ -987,9 +994,9 @@ def test_upgrade_freezes_legacy_merge_winner_across_localized_refresh(client, te
     configure_product_db()
 
     before = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
-    assert len(before) == 1
-    assert (before[0]["fact_id"], before[0]["severity"]) == ("f1", "critical")
-    public_id = before[0]["id"]
+    assert {item["fact_id"]: item["severity"] for item in before} == {"f1": "critical", "f2": "high"}
+    public_ids = {item["fact_id"]: item["id"] for item in before}
+    assert len(set(public_ids.values())) == 2
 
     with db.get_conn() as conn:
         rows = conn.execute(
@@ -1008,9 +1015,7 @@ def test_upgrade_freezes_legacy_merge_winner_across_localized_refresh(client, te
         sync_project_findings(conn, "p1")
 
     after = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
-    assert len(after) == 1
-    assert after[0]["id"] == public_id
-    assert (after[0]["fact_id"], after[0]["severity"]) == ("f1", "critical")
+    assert {item["fact_id"]: item["id"] for item in after} == public_ids
 
 
 def test_unicode_public_identity_collisions_are_disambiguated(client, temp_db):
@@ -1162,7 +1167,7 @@ def test_cohort_freeze_reloads_findings_committed_after_initial_read(
     _insert_finding(
         "finding-x", "p1", "f3",
         "RCE bridge http://example.test/a http://example.test/x",
-        "medium", title="Bridge X",
+        "medium", title="Bridge X", data=FINDING_IDENTITY,
     )
     with db.get_conn() as conn:
         stale_rows = conn.execute(
@@ -1174,12 +1179,15 @@ def test_cohort_freeze_reloads_findings_committed_after_initial_read(
     _insert_finding(
         "finding-y", "p1", "f4",
         "RCE bridge http://example.test/x http://example.test/b",
-        "medium", title="Bridge Y",
+        "medium", title="Bridge Y", data=FINDING_IDENTITY,
     )
+    # Model a V12 database carrying the old transitive cohort at first view.
+    with db.get_conn() as conn:
+        conn.execute("UPDATE vulnerability_identity_material SET cohort_id = 'cohort:old' WHERE project_id = 'p1'")
     merged = _merge_vulnerabilities(stale_projection, project_scope={"p1"})
     bridge = next(item for item in merged if set(item.related_fact_ids) == {"f3", "f4"})
     assert len(merged) == 3
-    assert bridge.title in {"Bridge X", "Bridge Y"}
+    assert bridge.finding_id == "finding-x"
 
     with db.get_conn() as conn:
         cohorts = {
@@ -1391,7 +1399,7 @@ def test_distinct_services_sharing_one_fact_have_exact_review_membership(
     assert [item["id"] for item in export_body["vulnerabilities"]] == [second["id"]]
 
 
-def test_legacy_class_wildcard_is_fallback_until_service_is_reviewed(
+def test_legacy_review_keys_only_apply_when_unambiguous(
     client, temp_db
 ):
     _insert_project("p1", "Legacy review wildcard")
@@ -1418,19 +1426,16 @@ def test_legacy_class_wildcard_is_fallback_until_service_is_reviewed(
             "INSERT INTO vulnerability_review_status "
             "(project_id, identity_key, status, updated_at) "
             "VALUES ('p1', 'class:remote-command-execution|*', 'ignored', "
-            "'2026-01-01T00:00:00+00:00')"
+            "'2026-01-01T00:00:00+00:00'), "
+            "('p1', 'class:remote-command-execution|port:8088', 'ignored', '2026-01-01T00:00:00+00:00')"
         )
 
     ignored = client.get(
         "/api/vulnerabilities",
         params={"project_id": "p1", "status": "ignored"},
     ).json()
-    assert {item["title"] for item in ignored} == {
-        "Service one RCE",
-        "Service two RCE",
-    }
-    first = next(item for item in ignored if item["title"] == "Service one RCE")
-    second = next(item for item in ignored if item["title"] == "Service two RCE")
+    assert [item["title"] for item in ignored] == ["Service one RCE"]
+    first, = ignored
     assert client.patch(
         f"/api/vulnerabilities/{first['id']}/status",
         json={"status": "confirmed"},
@@ -1443,12 +1448,12 @@ def test_legacy_class_wildcard_is_fallback_until_service_is_reviewed(
         "/api/vulnerabilities",
         params={"project_id": "p1", "status": "ignored"},
     ).json()
-    assert [item["id"] for item in confirmed] == [first["id"]]
-    assert [item["id"] for item in still_ignored] == [second["id"]]
+    assert {item["title"] for item in confirmed} == {"Service one RCE", "Service two RCE"}
+    assert not still_ignored
 
 
-def test_same_service_port_merges_across_host_rewrites(client, temp_db):
-    """Findings for the same service merge even when one recorded the loopback rewrite."""
+def test_same_port_does_not_establish_a_host_rewrite(client, temp_db):
+    """A public address and loopback are not an explicit target mapping."""
     _insert_project("p1", "Rewrite")
     _insert_fact("f1", "p1", "公网入口利用成功")
     _insert_fact("f2", "p1", "本机复测利用成功")
@@ -1465,12 +1470,11 @@ def test_same_service_port_merges_across_host_rewrites(client, temp_db):
 
     body = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
 
-    assert len(body) == 1
-    assert set(body[0]["related_fact_ids"]) == {"f1", "f2"}
+    assert sorted(item["related_fact_ids"] for item in body) == [["f1"], ["f2"]]
 
 
-def test_same_cve_merges_regardless_of_wording(client, temp_db):
-    """A shared CVE id links findings even when classes and titles differ."""
+def test_shared_cve_does_not_identify_an_affected_location(client, temp_db):
+    """A CVE reference identifies neither the service nor its affected function."""
     _insert_project("p1", "CVE")
     _insert_fact("f1", "p1", "指纹确认")
     _insert_fact("f2", "p1", "利用成功")
@@ -1487,7 +1491,7 @@ def test_same_cve_merges_regardless_of_wording(client, temp_db):
 
     body = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
 
-    assert len(body) == 1
+    assert sorted(item["related_fact_ids"] for item in body) == [["f1"], ["f2"]]
 
 
 def test_review_decision_survives_new_finding_in_same_group(client, temp_db):
@@ -1496,8 +1500,8 @@ def test_review_decision_survives_new_finding_in_same_group(client, temp_db):
     _insert_fact("f1", "p1", "首次利用")
     _insert_finding(
         "finding-a", "p1", "f1",
-        "fastjson RCE 已验证 http://10.0.0.5:8088/ whoami=root",
-        "critical", title="Fastjson 反序列化 RCE",
+        "First observation from the saved record",
+        "medium", title="Initial observation", data=FINDING_IDENTITY,
     )
 
     listed = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
@@ -1509,15 +1513,95 @@ def test_review_decision_survives_new_finding_in_same_group(client, temp_db):
     _insert_fact("f2", "p1", "二次利用")
     _insert_finding(
         "finding-b", "p1", "f2",
-        "fastjson RCE 复测依旧成立 http://10.0.0.5:8088/",
-        "critical", title="fastjson jar 协议命令执行复测",
+        "Additional evidence from a different saved record",
+        "high", title="Second observation", data=FINDING_IDENTITY,
     )
 
     refreshed = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
 
     assert len(refreshed) == 1
     assert refreshed[0]["status"] == "ignored"
+    assert (refreshed[0]["id"], refreshed[0]["finding_id"], refreshed[0]["fact_id"]) == (
+        listed[0]["id"], "finding-a", "f1",
+    )
     assert set(refreshed[0]["related_fact_ids"]) == {"f1", "f2"}
+    assert client.get("/api/vulnerabilities/summary").json() == {"critical": 0, "high": 0, "medium": 1, "low": 0}
+    assert client.get("/api/vulnerabilities/export", params={"format": "json"}).json()["vulnerabilities"] == refreshed
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("endpoint", "https://other.example.test:8443/profile"),
+    ("endpoint", "https://records.example.test:9443/profile"),
+    ("endpoint", "http://records.example.test:8443/profile"),
+    ("endpoint", "https://records.example.test:8443/profile/"),
+    ("endpoint", "https://records.example.test:8443/profile?view=private"),
+    ("vulnerability_class", "incorrect-permissions"), ("affected_location", "profile_export"),
+    ("input_point", "account_id"), ("permission_condition", "staff"),
+])
+def test_finding_cohorts_distinguish_every_problem_identity_field(client, field, value):
+    _insert_project("p1", "Records")
+    for number, data in enumerate((FINDING_IDENTITY, FINDING_IDENTITY | {field: value}), 1):
+        fact_id = f"f{number}"
+        _insert_fact(fact_id, "p1", fact_id)
+        _insert_finding(f"finding-{number}", "p1", fact_id, "Same text, port 8443", "low", title="Same title", data=data)
+
+    rows = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    assert sorted(item["related_fact_ids"] for item in rows) == [["f1"], ["f2"]]
+    assert len({row["id"] for row in rows}) == 2
+
+
+@pytest.mark.parametrize("data", [
+    {"report_enrichment": FINDING_IDENTITY},
+    FINDING_IDENTITY | {"endpoint": "/profile"},
+    FINDING_IDENTITY | {"endpoint": "https://records.example.test:8443"},
+    FINDING_IDENTITY | {"endpoint": "https://records.example.test:bad/profile"},
+    FINDING_IDENTITY | {"endpoint": "https://user@records.example.test/profile"},
+    FINDING_IDENTITY | {"vulnerability_class": None},
+    FINDING_IDENTITY | {"input_point": None, "permission_condition": None},
+    FINDING_IDENTITY | {"input_point": []},
+], ids=["enrichment-only", "relative-path", "missing-path", "invalid-port", "userinfo", "no-class",
+        "no-discriminator", "malformed-discriminator"])
+def test_incomplete_finding_identity_is_always_a_singleton(client, data):
+    _insert_project("p1", "Records")
+    _insert_fact("f1", "p1", "one saved record")
+    for finding_id in ("finding-a", "finding-b"):
+        _insert_finding(finding_id, "p1", "f1", "Same location and text", "low", title="Same title", data=data)
+
+    rows = client.get("/api/vulnerabilities").json()
+    assert {item["finding_id"] for item in rows} == {"finding-a", "finding-b"}
+
+
+def test_strict_finding_cohort_is_project_scoped(client):
+    for project_id in ("p1", "p2"):
+        _insert_project(project_id, project_id)
+        _insert_fact("f1", project_id, "saved record")
+        _insert_finding("v1", project_id, "f1", "finding", "low", data=FINDING_IDENTITY)
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(DISTINCT cohort_id) FROM vulnerability_identity_material").fetchone()[0] == 2
+    assert {item["project_id"] for item in client.get("/api/vulnerabilities").json()} == {"p1", "p2"}
+
+
+def test_legacy_cohort_review_rekeys_only_when_membership_is_unambiguous(client):
+    _insert_project("p1", "Review migration")
+    for number, host in enumerate(("a", "b", "c", "c"), 1):
+        fact_id = f"f{number}"
+        _insert_fact(fact_id, "p1", fact_id)
+        data = FINDING_IDENTITY | {"endpoint": f"https://{host}.example.test/profile"}
+        _insert_finding(f"v{number}", "p1", fact_id, fact_id, "low", data=data)
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE vulnerability_identity_material SET cohort_id = CASE "
+            "WHEN finding_id IN ('v1', 'v2') THEN 'cohort:split' ELSE 'cohort:intact' END WHERE project_id = 'p1'"
+        )
+        conn.executemany(
+            "INSERT INTO vulnerability_review_status VALUES ('p1', ?, 'ignored', '2026-01-01T00:00:00Z')",
+            [("cohort:cohort:split",), ("cohort:cohort:intact",)],
+        )
+    rows = client.get("/api/vulnerabilities").json()
+    assert {item["finding_id"]: item["status"] for item in rows} == {"v1": "confirmed", "v2": "confirmed", "v3": "ignored"}
+    representative = next(item for item in rows if item["finding_id"] == "v3")
+    assert set(representative["related_fact_ids"]) == {"f3", "f4"}
+    assert client.get(f"/api/vulnerabilities/{representative['id']}/report").status_code == 200
 
 
 def test_review_decision_does_not_propagate_across_classes(client, temp_db):

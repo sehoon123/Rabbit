@@ -45,6 +45,11 @@ def _seed_and_claim(
     )
     assert project.status_code == 201, project.text
     project_id = project.json()["project"]["id"]
+    step_id, claim = _create_and_claim_step(client, project_id, key, step_description)
+    return project_id, step_id, claim
+
+
+def _create_and_claim_step(client: TestClient, project_id: str, key: str, step_description: str):
     with db.get_conn() as conn:
         step_id = next_step_id(conn, project_id)
         conn.execute(
@@ -62,7 +67,7 @@ def _seed_and_claim(
         json={"worker": "executor"},
     )
     assert claim.status_code == 200, claim.text
-    return project_id, step_id, claim
+    return step_id, claim
 
 
 def _headers(claim, key: str) -> dict[str, str]:
@@ -254,6 +259,50 @@ def test_conclude_commits_provenance_revisions_event_projection_and_receipt(clie
     assert tuple(finding) == ("candidate", fact["id"])
     assert tuple(projection) == ("confirmed", result["finding"]["id"], fact["id"])
     assert receipt["execution_id"] == execution_id and receipt["status_code"] == 200
+
+
+def test_conclude_links_repeated_findings_before_read_without_changing_receipts(client) -> None:
+    project_id, step_id, claim = _seed_and_claim(client)
+    receipts = []
+    fact_ids = []
+    finding_ids = []
+    for number in (1, 2):
+        if number == 2:
+            step_id, claim = _create_and_claim_step(client, project_id, "second-claim", "Read second saved record")
+        body = _body(f"Saved record {number}", finding=True)
+        body["finding"]["title"] = f"Observation {number}"
+        body["finding"]["data"] = {
+            "endpoint": "https://archive.example.test/summary", "vulnerability_class": "exposure",
+            "permission_condition": "reader", "evidence": [f"record-{number}"],
+        }
+        path = f"/projects/{project_id}/steps/{step_id}/conclude"
+        headers = _headers(claim, f"conclude-{number}")
+        response = client.post(path, headers=headers, json=body)
+        assert response.status_code == 200, response.text
+        receipts.append((path, headers, body, response.content))
+        fact_ids.append(response.json()["fact"]["id"])
+        finding_ids.append(response.json()["finding"]["id"])
+        confirm_test_execution_cleanup(client, project_id, claim)
+
+    # Both membership links are already durable, not assigned by the report GET.
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT f.id, f.fact_id, m.cohort_id FROM findings f JOIN vulnerability_identity_material m "
+            "ON m.project_id = f.project_id AND m.finding_id = f.id WHERE f.project_id = ? ORDER BY f.rowid",
+            (project_id,),
+        ).fetchall()
+    assert [(row["id"], row["fact_id"]) for row in rows] == list(zip(finding_ids, fact_ids, strict=True))
+    assert len(set(fact_ids)) == len(set(finding_ids)) == 2
+    assert rows[0]["cohort_id"] and rows[0]["cohort_id"] == rows[1]["cohort_id"]
+    representative, = client.get("/api/vulnerabilities", params={"project_id": project_id}).json()
+    assert (representative["finding_id"], representative["fact_id"]) == (finding_ids[0], fact_ids[0])
+    assert set(representative["related_fact_ids"]) == set(fact_ids)
+    assert {"record-1", "record-2"} <= set(representative["evidence"])
+    for path, headers, body, original in receipts:
+        replay = client.post(path, headers=headers, json=body)
+        assert replay.status_code == 200, replay.text
+        assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+        assert replay.content == original
 
 
 def test_same_key_replays_original_and_changed_body_or_new_key_conflicts(client) -> None:
@@ -992,6 +1041,7 @@ def test_conclude_receipt_then_failure_rolls_back_every_write(client, monkeypatc
         ).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM findings WHERE project_id = ?", (project_id,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM vulnerabilities WHERE project_id = ?", (project_id,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM vulnerability_identity_material WHERE project_id = ?", (project_id,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM events WHERE type = 'step.finished'").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM receipts WHERE path LIKE '%/conclude'").fetchone()[0] == 0
     assert tuple(step) == (None, execution_id, None)
