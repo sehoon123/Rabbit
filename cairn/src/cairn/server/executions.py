@@ -868,8 +868,7 @@ def publish_fact_command(
         "generation": generation,
     }
     request_hash = _request_hash(path=path, body=body, identity=identity)
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         execution = _execute_binding(
             conn,
             project_id=project_id,
@@ -931,6 +930,7 @@ def publish_fact_command(
             if artifact["media_type"] == EXECUTION_TRACE_MEDIA_TYPE:
                 raise HTTPException(409, "Diagnostic execution traces cannot authorize Facts")
 
+        review.prepare_fresh_work()
         fact_id = next_fact_id(conn, project_id)
         conn.execute(
             "INSERT INTO facts "
@@ -1137,8 +1137,7 @@ def finish_step_command(
         "generation": generation,
     }
     request_hash = _request_hash(path=path, body=body, identity=identity)
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         execution = _execute_binding(
             conn,
             project_id=project_id,
@@ -1191,6 +1190,7 @@ def finish_step_command(
             raise HTTPException(404, f"Fact {body.outcome_fact_id} not found")
         if fact["producer_step_id"] != step_id or fact["producer_execution_id"] != execution_id:
             raise HTTPException(409, "Outcome Fact was not produced by this execution")
+        review.prepare_fresh_work()
         step_update = conn.execute(
             "UPDATE steps SET to_fact_id = ?, active_execution_id = NULL, "
             "last_heartbeat_at = ?, concluded_at = ? "

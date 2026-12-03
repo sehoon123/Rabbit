@@ -1716,7 +1716,7 @@ def claim_project_decide(project_id: str, body: DecideClaimRequest):
 
 @router.post("/projects/{project_id}/decide/heartbeat", response_model=ProjectMeta)
 def heartbeat_project_decide(project_id: str, body: HeartbeatRequest):
-    with get_conn() as conn:
+    with review_write_transaction(project_id) as (conn, review):
         check_project_active(conn, project_id)
         expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
@@ -1728,6 +1728,7 @@ def heartbeat_project_decide(project_id: str, body: HeartbeatRequest):
         if current_worker != body.worker:
             raise HTTPException(409, f"Project decide is currently claimed by {current_worker}")
 
+        review.prepare_fresh_work()
         now = utcnow()
         conn.execute(
             "UPDATE projects SET decide_last_heartbeat_at = ? WHERE id = ?",
@@ -1781,8 +1782,7 @@ def complete_project(
 ):
     """Legacy endpoint backed by real Goal completion, without a synthetic Step."""
     actor_id = require_authenticated_actor(request)
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         check_project_active(conn, project_id)
         expire_decide_leases(conn, project_id)
         validate_facts_exist(conn, project_id, body.from_)
@@ -1796,6 +1796,7 @@ def complete_project(
         if goal is None:
             raise HTTPException(409, "No active goal to complete")
 
+        review.prepare_fresh_work()
         now = utcnow()
         completed_goal = conn.execute(
             "UPDATE goals SET status = 'completed', completed_at = ?, completion_description = ?, completed_by = ? "

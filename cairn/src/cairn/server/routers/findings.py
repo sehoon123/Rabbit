@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from cairn.server.db import get_conn
 from cairn.server.finding_projection import sync_finding
 from cairn.server.models import CreateFindingRequest, Finding
+from cairn.server.project_review_admission import review_write_transaction
 from cairn.server.services import (
     build_findings,
     check_project_active,
@@ -22,11 +23,12 @@ router = APIRouter(tags=["findings"])
     status_code=201,
 )
 def create_finding(project_id: str, body: CreateFindingRequest):
-    with get_conn() as conn:
+    with review_write_transaction(project_id) as (conn, review):
         check_project_active(conn, project_id)
         if body.fact_id is not None:
             validate_facts_exist(conn, project_id, [body.fact_id])
 
+        review.prepare_fresh_work()
         now = utcnow()
         vid = next_finding_id(conn, project_id)
         conn.execute(

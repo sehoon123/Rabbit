@@ -1,4 +1,4 @@
-"""Fresh-work admission and independent elapsed review for P3 server paths."""
+"""Transactional fresh-work admission and independent elapsed review."""
 
 from __future__ import annotations
 
@@ -125,6 +125,7 @@ def _record_trip(conn: sqlite3.Connection, project_id: str, trip: ClaimBudgetTri
 class _PreparedWork:
     review_revision: int
     checked_at: str
+    unresolved_roots: tuple[str, ...]
     claim_kind: _ClaimKind | None
     goal_id: str | None
 
@@ -152,7 +153,7 @@ class ProjectReviewAdmission:
             _record_trip(conn, project_id, trip)
             raise _HeldForReview
         conn.execute(f"SAVEPOINT {_SAVEPOINT}")
-        self._prepared = _PreparedWork(ledger.review_revision, now, claim_kind, goal_id)
+        self._prepared = _PreparedWork(ledger.review_revision, now, roots, claim_kind, goal_id)
 
     def _finish(self) -> None:
         work = self._prepared
@@ -162,7 +163,8 @@ class ProjectReviewAdmission:
         ledger = _read_governed_ledger(conn, project_id)
         if ledger is None or ledger.state != "observed" or ledger.review_revision != work.review_revision:
             raise _AdmissionFault("coverage_unavailable")
-        roots = _unresolved_roots(conn, project_id)
+        # A staged completion cannot remove an unresolved root from its own check.
+        roots = work.unresolved_roots
         root = _claim_root(conn, project_id, work.goal_id)
         # Sample time after preparation and receipt verification, at the final
         # grant boundary. Provisional work is not allowed to survive a late trip.

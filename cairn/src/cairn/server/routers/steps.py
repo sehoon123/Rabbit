@@ -570,8 +570,7 @@ def update_step(
     project_id: str, step_id: str, body: UpdateStepRequest, request: Request
 ):
     actor_id = require_authenticated_actor(request)
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         check_project_active(conn, project_id)
         current = get_step_or_404(conn, project_id, step_id)
         if current["to_fact_id"] is not None or current["concluded_at"] is not None:
@@ -581,8 +580,15 @@ def update_step(
         if current["worker"] is not None:
             raise HTTPException(409, "Claimed steps cannot be updated")
 
+        priority_changed = body.priority is not None and body.priority != current["priority"]
+        goal_changed = body.goal_id is not None and body.goal_id != current["goal_id"]
+        if body.goal_id is not None:
+            validate_goal_active(conn, project_id, body.goal_id)
+        if priority_changed or goal_changed:
+            review.prepare_fresh_work()
+
         changed_fields: list[str] = []
-        if body.priority is not None and body.priority != current["priority"]:
+        if priority_changed:
             updated = conn.execute(
                 "UPDATE steps SET priority = ? WHERE id = ? AND project_id = ?",
                 (body.priority, step_id, project_id),
@@ -590,16 +596,14 @@ def update_step(
             if updated.rowcount != 1:
                 raise HTTPException(409, "Step changed concurrently")
             changed_fields.append("priority")
-        if body.goal_id is not None:
-            validate_goal_active(conn, project_id, body.goal_id)
-            if body.goal_id != current["goal_id"]:
-                updated = conn.execute(
-                    "UPDATE steps SET goal_id = ? WHERE id = ? AND project_id = ?",
-                    (body.goal_id, step_id, project_id),
-                )
-                if updated.rowcount != 1:
-                    raise HTTPException(409, "Step changed concurrently")
-                changed_fields.append("goal_id")
+        if goal_changed:
+            updated = conn.execute(
+                "UPDATE steps SET goal_id = ? WHERE id = ? AND project_id = ?",
+                (body.goal_id, step_id, project_id),
+            )
+            if updated.rowcount != 1:
+                raise HTTPException(409, "Step changed concurrently")
+            changed_fields.append("goal_id")
         if body.abandoned is not None and bool(current["abandoned"]) != body.abandoned:
             if current["reconciliation_required"] == 1:
                 raise HTTPException(
@@ -997,8 +1001,7 @@ def heartbeat_transition(
         raise HTTPException(422, "Request cannot be canonicalized") from exc
 
     replayed = False
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         now = utcnow()
         active_execution = require_active_execute(
             conn,
@@ -1116,6 +1119,7 @@ def heartbeat_transition(
             metadata = receipt.response_meta
             replayed = True
         else:
+            review.prepare_fresh_work()
             pre_project = conn.execute(
                 "SELECT * FROM projects WHERE id = ?", (project_id,),
             ).fetchone()
@@ -2179,8 +2183,7 @@ def conclude_transition(
         raise HTTPException(422, "Request cannot be canonicalized") from exc
 
     replayed = False
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         owned = conn.execute(
             "SELECT e.* FROM executions e "
             "JOIN projects p ON p.id = e.project_id "
@@ -2258,6 +2261,7 @@ def conclude_transition(
         else:
             if body.finding is not None and body.finding.fact_id is not None:
                 raise HTTPException(422, "Conclude Finding cannot select a Fact")
+            review.prepare_fresh_work()
             fact_row, step_row, finding_row, metadata, accepted_at = conclude_execute(
                 conn,
                 project_id=project_id,

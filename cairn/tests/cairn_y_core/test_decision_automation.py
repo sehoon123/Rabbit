@@ -29,7 +29,7 @@ from cairn.dispatcher.protocol.client import (
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.tasks import decide
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
-from cairn.server import automation, commands, db
+from cairn.server import automation, commands, db, project_review_admission
 from cairn.server.app import app
 from cairn.server.automation import expire_decision_executions
 from cairn.server.commands import canonical_request_hash
@@ -1074,7 +1074,7 @@ def test_decision_heartbeat_writes_only_small_mutable_state(
             conn.set_trace_callback(trace)
             yield conn
 
-    monkeypatch.setattr(automation, "get_conn", trace_heartbeat_writes)
+    monkeypatch.setattr(project_review_admission, "get_conn", trace_heartbeat_writes)
     for i in range(3):
         response = client.post(
             f"/projects/{project_id}/decisions/{execution_id}/heartbeat",

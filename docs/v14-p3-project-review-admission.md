@@ -1,4 +1,4 @@
-# V14 package 3: project review admission
+# V14 packages 3–4: project review admission and writes
 
 This is a server authority brake, not a launch interlock. V16 installs the
 server-owned membership marker but enrolls no project. The coordinated release
@@ -8,7 +8,7 @@ of the review ledger. An absent marker after a successful lookup preserves legac
 behavior; unreadable membership or missing/invalid governed coverage denies fresh
 work. An `observed` head is not itself authorization.
 
-## Server route matrix
+## P3 server route matrix
 
 All paths retain their existing authentication, request identity and state checks.
 Here “replay” means one accepted by the **existing** receipt/fence rules, not any
@@ -40,6 +40,66 @@ sample in the serialized evaluation; this can lag due time. An operator-visible
 time requires a separate post-commit observation, not an estimate fabricated by
 the brake. No watchdog result substitutes for the admission recheck.
 
-P4/P5 close the remaining server write/lifecycle seams, P6 owns process-launch
-suppression (an accepted claim or receipt is not permission to launch after a
-hold), and P8 owns operator review. Do not deploy the partial brake.
+## P4 server write route matrix
+
+Source anchors below are relative to `cairn/src/cairn/`. The P3 fences above
+also cover both direct Step creation routes (`server/routers/steps.py:create_step`
+and `server/routers/intents.py:create_intent`), artifact registration
+(`server/artifacts.py:register_artifact`) and both retry-authorizing reconciliation
+routes (`server/executions.py:reconcile_step_retry_safe_command`). P4 does not
+charge claims. It reuses `server/project_review_admission.py:review_write_transaction`
+for the fresh write and its receipt, if any. The final elapsed check uses the
+unresolved roots from **before** staging: completing a Goal in the pending
+transaction cannot remove it from that transaction's review check. If the
+cutoff is due, the staged fresh writes roll back before the hold is recorded.
+
+| Server path | Fresh authority denied under review | Replay / preservation when held | Source anchor |
+| --- | --- | --- | --- |
+| `POST /projects/{id}/decisions/{execution}/apply` | Every unapplied PlanDelta, including Step creation, completion and no-op results | Exact committed Apply replay only, with existing claim, frozen-basis and receipt validation | `server/automation.py:apply_plan_delta` |
+| `POST /projects/{id}/decisions/{execution}/heartbeat` | New Decide lease extension and heartbeat commitment | Existing exact receipt/heartbeat-chain replay, never a lease extension | `server/automation.py:heartbeat_decision` |
+| `POST /projects/{id}/steps/{step}/facts` | New worker Fact publication | Existing exact publication replay | `server/executions.py:publish_fact_command` |
+| `POST /projects/{id}/steps/{step}/finish` | Finish even if the outcome Fact was already published | Existing exact finish replay | `server/executions.py:finish_step_command` |
+| `POST /projects/{id}/steps/{step}/conclude`, `/intents/{step}/conclude` | New conclusion, Fact and optional Finding | Existing exact conclude replay, including alias-specific request binding | `server/routers/steps.py:conclude_transition`, `server/routers/intents.py:conclude` |
+| `POST /projects/{id}/steps/{step}/heartbeat`, `/intents/{step}/heartbeat` | New Execute lease extension and heartbeat commitment | Existing exact receipt/heartbeat-chain replay, with current execution checks; no lease extension | `server/routers/steps.py:heartbeat_transition`, `server/routers/intents.py:heartbeat` |
+| `POST /projects/{id}/decide/heartbeat`, `/reason/heartbeat` | Every compatibility Decide lease refresh | No heartbeat receipt; same-worker **claim** readback remains a no-refresh operation | `server/routers/projects.py:heartbeat_project_decide`, `heartbeat_project_reason` |
+| `POST /projects/{id}/complete`, `/goals/{goal}/complete` | Legacy and explicit Goal completion outside Apply, including any project completion/cancellation it would trigger | No completion receipt; authenticated Stop and actual cancellation evidence remain separate | `server/routers/projects.py:complete_project`, `server/routers/goals.py:complete_goal` |
+| `POST /projects/{id}/goals` | New root or sub-Goal | No creation receipt | `server/routers/goals.py:create_goal` |
+| `POST /projects/{id}/findings` | Direct Finding publication | No publication receipt; existing Finding reads unchanged | `server/routers/findings.py:create_finding` |
+| `PATCH /projects/{id}/goals/{goal}` | Changed priority or description | No-op readback unchanged | `server/routers/goals.py:update_goal` |
+| `PATCH /projects/{id}/steps/{step}` | Changed priority or Goal binding, including changes submitted together with abandonment | No-op readback and pure abandonment unchanged; no bypass for quarantine | `server/routers/steps.py:update_step` |
+
+Host-bound commands keep host-only ownership checks. The compatibility,
+completion, creation, publication and PATCH routes that already accept both
+host and session credentials enforce the same refusal for both. Receipt
+validation stays ahead of the fresh-work check; replay neither clears a hold
+nor grants another write. Ungoverned projects retain their existing behavior.
+
+### Preserved release, evidence and negative-only lanes
+
+| Server path | Existing behavior while held | Source anchor |
+| --- | --- | --- |
+| Decide/Execute `/release`, Intent `/release`, compatibility `/decide/release` and `/reason/release` | Valid releases and historical replay where supported keep existing ownership and quarantine checks | `server/automation.py:release_decision`, `server/routers/steps.py:release_transition`, `server/routers/intents.py:release`, `server/routers/projects.py:release_project_decide` / `release_project_reason` |
+| Project list, detail, lifecycle, export and campaign reads; Decision `/state` | Existing strict and compatibility expiry still materializes where already supported; expiry is not cleanup proof | `server/routers/projects.py:list_projects` / `get_project` / `get_project_lifecycle`, `server/routers/export.py:_load_project_data`, `server/campaign_service.py:build_campaign_synthesis`, `server/automation.py:get_decision_state` / `expire_decision_executions`, `server/services.py:expire_workers` / `expire_decide_leases` |
+| Execute `/claim/receipt`, Decide `/snapshot` and execution state reads | Existing proof-only lookup and owner/receipt checks; an absent receipt never allocates work | `server/routers/steps.py:claim`, `server/automation.py:get_decision_snapshot` / `get_decision_state`, `server/routers/runtime_events.py:get_execute_execution_state` |
+| `PUT /projects/{id}/status` with `stopped` | Authenticated Stop and its existing receipt are unchanged; Stop fences epoch and quarantines uncertain work | `server/routers/projects.py:update_project_status` / `_stop_project` |
+| `POST /projects/{id}/executions/{execution}/events` | `runtime_terminal` (including cancellation) and `cleanup_confirmed` still accept valid owned evidence and exactly replay receipts; terminal evidence alone does not confirm cleanup | `server/routers/runtime_events.py:record_runtime_lifecycle_event` |
+| `PUT /projects/{id}/executions/{execution}/trace` | Terminal, owner-bound diagnostic upload and replay; does not grant authority for a Fact | `server/execution_traces.py:put_execution_trace`, `server/executions.py:publish_fact_command` |
+| Offline cleanup attestations | Existing exact attestation predicates and replay; no synthetic Stop, outcome or cleanup confirmation | `server/cleanup_recovery.py:attest_host_reboot` / `attest_process_absence` / `exact_cleanup_attestation` |
+| `DELETE /projects/{id}/goals/{goal}`, pure Step abandonment, `POST /projects/{id}/steps/{step}/retry-decline` | Only unused active sub-Goal deletion, ordinary Step abandonment and existing execution-bound no-retry/retirement under their own checks | `server/routers/goals.py:delete_sub_goal`, `server/routers/steps.py:update_step` / `decline_step_retry` |
+| `POST /projects/{id}/hints` | Existing hint creation and receipts for review, including stopped/completed projects; no hold reset | `server/routers/hints.py:create_hint` |
+| `POST /projects/{id}/evidence/commands` | Existing session-only evidence commands (including supersession and retraction); not verified progress or authorization to resume | `server/routers/evidence.py:submit_evidence_command` |
+| Report Finding status, screenshot attachment and refresh | Existing report projection/enrichment only; does not create native Findings, register execution artifacts, or issue work | `server/routers/vulnerabilities.py:update_vulnerability_status` / `batch_update_vulnerability_status` / `upload_vulnerability_screenshot` / `refresh_vulnerabilities`, `server/finding_projection.py:sync_project_findings` |
+| `POST /projects`, project title and whole-project deletion | New project instance, presentation-only edit, and existing authorized lifetime/deletion rules are not fresh work on a held instance | `server/routers/projects.py:create_project` / `update_project_title` / `delete_project` |
+
+### Deferred authority and operator paths
+
+| Owner | Deliberately unchanged in P4 | Source anchor |
+| --- | --- | --- |
+| P5 | Fresh Resume on `PUT /projects/{id}/status` (before the resume plan can reconcile/quarantine-clear) and `POST /projects/{id}/reopen` (including its external-feedback Step and Goal reactivation). Preserve existing status replay and Stop. | `server/routers/projects.py:update_project_status` / `_resume_project` / `_build_resume_plan` / `reopen_project` |
+| P6 | Dispatcher initial launches, in-flight containment through authenticated Stop, recovery relaunches and fallback summarization. Keep receipt-only and cleanup recovery separate from process launch. | `dispatcher/scheduler/loop.py:_try_dispatch_project` / `_try_dispatch_runtime_event`, `dispatcher/tasks/decide.py:_run_decide_task` / `run_decision_receipt_recovery` / `run_decision_cleanup_recovery`, `dispatcher/tasks/execute.py:run_execute_task` / `_try_conclude_fallback` |
+| P7 | Completed-Goal claim filter and availability/quarantine parity, without changing frozen plan predicates. | `server/executions.py:check_execute_claim_target`, `server/routers/projects.py:get_project_lifecycle` |
+| P8 | Compact operator report, revision- and receipt-bound review transitions, and irrevocable review dispositions; no review action re-arms work. Existing lifecycle projection is unchanged. | `server/project_review.py:read_review_ledger`, `server/routers/projects.py:get_project_lifecycle`, `server/routers/steps.py:decline_step_retry` |
+
+A committed claim or receipt is not permission to launch or renew while
+held. A hold does not perform Stop or prove that a process exited. Cleanup
+remains unconfirmed without trusted evidence. Do not deploy the partial brake.

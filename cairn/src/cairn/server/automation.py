@@ -1649,8 +1649,7 @@ def heartbeat_decision(
         project_epoch=project_epoch,
         generation=generation,
     )
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         require_owned_decision(
             conn,
             project_id=project_id,
@@ -1748,6 +1747,7 @@ def heartbeat_decision(
             UnicodeError, ValueError, ValidationError,
         ) as exc:
             raise _invalid_receipt("heartbeat") from exc
+        review.prepare_fresh_work()
         expected_execution_storage = dict(pre_execution)
         expected_execution_storage.update({
             "status": "running",
@@ -6350,8 +6350,7 @@ def apply_plan_delta(
     except rfc8785.CanonicalizationError as exc:
         raise _apply_error(422, "INVALID_PLAN_DELTA", "Request cannot be canonicalized") from exc
 
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         try:
             receipt = load_receipt(
                 conn,
@@ -6494,6 +6493,7 @@ def apply_plan_delta(
                 "STALE_DECISION_FENCE",
                 "PlanDelta basis does not match the stored Decision input",
             )
+        review.prepare_fresh_work()
         # Caller authority is determined solely from the frozen snapshot.  Do
         # this before reading mutable graph storage so an unknown submitted ID
         # cannot be misreported as Project corruption.

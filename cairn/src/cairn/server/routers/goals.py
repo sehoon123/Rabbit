@@ -8,6 +8,7 @@ from cairn.server.models import (
     Goal,
     UpdateGoalRequest,
 )
+from cairn.server.project_review_admission import review_write_transaction
 from cairn.server.services import (
     bounded_id_metadata,
     check_project_active,
@@ -32,11 +33,12 @@ router = APIRouter(tags=["goals"])
 )
 def create_goal(project_id: str, body: CreateGoalRequest, request: Request):
     actor_id = require_authenticated_actor(request)
-    with get_conn() as conn:
+    with review_write_transaction(project_id) as (conn, review):
         check_project_active(conn, project_id)
         if body.parent_goal_id is not None:
             validate_goal_active(conn, project_id, body.parent_goal_id)
 
+        review.prepare_fresh_work()
         now = utcnow()
         gid = next_goal_id(conn, project_id)
         conn.execute(
@@ -71,15 +73,19 @@ def update_goal(
     project_id: str, goal_id: str, body: UpdateGoalRequest, request: Request
 ):
     actor_id = require_authenticated_actor(request)
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         check_project_active(conn, project_id)
         goal = get_goal_or_404(conn, project_id, goal_id)
         if goal["status"] == "completed":
             raise HTTPException(409, "Completed goals cannot be updated")
 
+        priority_changed = body.priority is not None and body.priority != goal["priority"]
+        description_changed = body.description is not None and body.description != goal["description"]
+        if priority_changed or description_changed:
+            review.prepare_fresh_work()
+
         changed_fields: list[str] = []
-        if body.priority is not None and body.priority != goal["priority"]:
+        if priority_changed:
             updated = conn.execute(
                 "UPDATE goals SET priority = ? WHERE id = ? AND project_id = ?",
                 (body.priority, goal_id, project_id),
@@ -87,7 +93,7 @@ def update_goal(
             if updated.rowcount != 1:
                 raise HTTPException(409, "Goal changed concurrently")
             changed_fields.append("priority")
-        if body.description is not None and body.description != goal["description"]:
+        if description_changed:
             updated = conn.execute(
                 "UPDATE goals SET description = ? WHERE id = ? AND project_id = ?",
                 (body.description, goal_id, project_id),
@@ -163,14 +169,14 @@ def complete_goal(
     project_id: str, goal_id: str, body: CompleteGoalRequest, request: Request
 ):
     actor_id = require_authenticated_actor(request)
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         check_project_active(conn, project_id)
         goal = get_goal_or_404(conn, project_id, goal_id)
         if goal["status"] == "completed":
             raise HTTPException(409, "Goal already completed")
         validate_facts_exist(conn, project_id, body.from_)
 
+        review.prepare_fresh_work()
         now = utcnow()
         completed_goal = conn.execute(
             "UPDATE goals SET status = 'completed', completed_at = ?, completion_description = ?, completed_by = ? "

@@ -158,7 +158,10 @@ def _hold_basis(project_id):
 def _authority(project_id):
     with db.get_conn() as conn:
         results = {"projects": conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchall()}
-        for table in ("steps", "step_sources", "scoped_counters", "executions", "events", "receipts", "artifacts"):
+        for table in (
+            "steps", "step_sources", "goals", "goal_sources", "facts", "fact_sources", "fact_artifacts",
+            "findings", "scoped_counters", "executions", "events", "receipts", "artifacts",
+        ):
             results[table] = conn.execute(f"SELECT * FROM {table} WHERE project_id = ? ORDER BY rowid", (project_id,)).fetchall()
         return {table: [tuple(row) for row in rows] for table, rows in results.items()}
 
