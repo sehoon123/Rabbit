@@ -269,15 +269,49 @@ def test_project_review_start_and_close_at_k_zero_keep_all_fresh_admission_fence
     assert _authority(project_id) == authority_before
 
 
+def _evidence_command(operator, project_id, key, command, **payload):
+    result = operator.post(f"/projects/{project_id}/evidence/commands", headers={"Idempotency-Key": key}, json={
+        "command": command, "expected_project_epoch": 0, "reason": "Independent fixture evidence", **payload,
+    })
+    assert result.status_code == 200, result.text
+    return result.json()
+
+
 def _bind_evidence(operator, project_id, fact_id, at, monkeypatch):
     with monkeypatch.context() as clock:
         clock.setattr(services, "utcnow", lambda: at)
-        result = operator.post(f"/projects/{project_id}/evidence/commands", headers={"Idempotency-Key": f"bind-{fact_id}"}, json={
-            "command": "bind", "expected_project_epoch": 0, "reason": "Independent fixture evidence",
-            "fact_id": fact_id, "expected_assertion_event_seq": None, "new_scope_label": fact_id,
-        })
-    assert result.status_code == 200, result.text
-    return result.json()["event_seq"]
+        return _evidence_command(operator, project_id, f"bind-{fact_id}", "bind", fact_id=fact_id,
+                                 expected_assertion_event_seq=None, new_scope_label=fact_id)["event_seq"]
+
+
+def test_project_review_verify_refuses_retracted_binding_even_after_same_condition_rebound(clients, monkeypatch):
+    internal, operator = clients
+    project_id = _project(internal)
+    evidence_at = "2026-01-01T01:00:00Z"
+    monkeypatch.setattr(services, "utcnow", lambda: evidence_at)
+    bound = _evidence_command(operator, project_id, "bind", "bind", fact_id="origin",
+                              expected_assertion_event_seq=None, new_scope_label="original")
+    start = _checked_command(operator, project_id, "start", _latch(project_id), "review_started")
+    revision = start.json()["review_revision"]
+    criterion = {"root_incarnation": "g001", "criterion_id": "policy-check", "criterion_statement": "Policy matches fixture."}
+
+    def refuse_original_binding():
+        before = _ledger(project_id)
+        refused = _command(operator, project_id, "verify", revision, "criterion_verified",
+                           **criterion, evidence_event_seq=bound["event_seq"])
+        _code(refused, "PROJECT_REVIEW_COMMAND_REFUSED")
+        assert not before.verifications and _ledger(project_id) == before
+
+    retracted = _evidence_command(operator, project_id, "retract", "retract", fact_id="origin",
+                                  expected_assertion_event_seq=bound["event_seq"])
+    refuse_original_binding()
+    rebound = _evidence_command(operator, project_id, "rebind", "bind", fact_id="origin",
+                                expected_assertion_event_seq=retracted["event_seq"], condition_ref=bound["condition_ref"])
+    refuse_original_binding()
+    _checked_command(operator, project_id, "verify", revision, "criterion_verified",
+                     **criterion, evidence_event_seq=rebound["event_seq"])
+    verified, = _ledger(project_id).verifications
+    assert (verified.basis_ref, verified.evidence_at) == (rebound["event_seq"], evidence_at)
 
 
 def test_project_review_verify_and_revoke_use_p2_evidence_time_and_actor_receipts(clients, monkeypatch):
@@ -312,8 +346,8 @@ def test_project_review_verify_and_revoke_use_p2_evidence_time_and_actor_receipt
         response = _command(operator, project_id, key, revision, "criterion_verified", **(first | {"evidence_event_seq": event}))
         _code(response, "PROJECT_REVIEW_CRITERION_UNCHANGED")
         assert response.json()["detail"]["reason"] == reason
-    _checked_command(operator, project_id, "verify-2", revision, "criterion_verified", **second,
-                     changed={"evidence_event_seq": first_event})
+    second_response = _checked_command(operator, project_id, "verify-2", revision, "criterion_verified", **second,
+                                       changed={"evidence_event_seq": first_event})
     second_revision = revision + 1
     revision = second_revision
 
@@ -322,6 +356,15 @@ def test_project_review_verify_and_revoke_use_p2_evidence_time_and_actor_receipt
 
     assert progress() == {"root_incarnation": root, "status": "active", "last_verified_progress_at": second_time,
                           "seconds_since_verified_progress": 10800, "observation_age_seconds": 18000}
+    assert _authority(project_id) == before
+    monkeypatch.setattr(services, "utcnow", lambda: _REVIEWED)
+    _evidence_command(operator, project_id, "retract-2", "retract", fact_id="f001", expected_assertion_event_seq=second_event)
+    before = _authority(project_id)
+    # A receipt still describes its original commit; citing that event for a fresh criterion is different.
+    replay = _command(operator, project_id, "verify-2", second_revision - 1, "criterion_verified", **second)
+    assert replay.content == second_response.content and replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    _code(_command(operator, project_id, "fresh-citation", revision, "criterion_verified",
+                   **(second | {"criterion_id": "new-check"})), "PROJECT_REVIEW_COMMAND_REFUSED")
     _checked_command(operator, project_id, "false-positive-2", revision, "criterion_revoked", verified_revision=second_revision,
                      changed={"verified_revision": first_revision})
     revision += 1

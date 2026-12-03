@@ -9,7 +9,7 @@ from starlette.requests import ClientDisconnect
 
 from cairn.server.commands import IdempotencyConflict, canonical_json_bytes, strict_json_loads
 from cairn.server.db import get_conn
-from cairn.server.evidence import read_operator_evidence_time
+from cairn.server.evidence import read_operator_review_evidence
 from cairn.server.project_review import (
     CriterionAttestation,
     MAX_CLOSURE_DISPOSITION_BYTES,
@@ -248,14 +248,12 @@ def _apply_review_command(
                 (project_id, body.root_incarnation),
             ).fetchone() is None:
                 raise ReviewStateError("criterion verification requires a root in this project under review")
-            # The authenticated reviewer attests the criterion and current relevance. The cited
-            # existing event, not this command or the operator's clock, determines evidence time.
-            evidence_at = read_operator_evidence_time(conn, project_id, body.evidence_event_seq)
+            evidence_at, validity = read_operator_review_evidence(conn, project_id, body.evidence_event_seq)
             outcome = verify_criterion(
                 conn, project_id=project_id, actor_id=actor_id, recorded_at=recorded_at, submission=submission,
                 attestation=CriterionAttestation(
                     project_id, body.root_incarnation, body.criterion_id, evidence_at,
-                    "authenticated_event", body.evidence_event_seq, "current", body.criterion_statement,
+                    "authenticated_event", body.evidence_event_seq, validity, body.criterion_statement,
                 ),
             )
         else:

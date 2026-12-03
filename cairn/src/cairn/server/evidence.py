@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -443,15 +443,29 @@ def _load_event(
     return _decode_operator_event(stored, project_id, event_seq)
 
 
-def read_operator_evidence_time(conn: sqlite3.Connection, project_id: str, event_seq: int) -> str:
-    """Read the committed time of a scoped evidence event, not a new operator assertion time."""
+def read_operator_review_evidence(
+    conn: sqlite3.Connection, project_id: str, event_seq: int,
+) -> tuple[str, Literal["current", "retracted", "superseded"]]:
+    """Read the cited event time and binding validity in the review command transaction."""
     try:
-        row, _ = _load_event(conn, project_id, event_seq)
+        row, payload = _load_event(conn, project_id, event_seq)
     except _EvidenceStorageDecodingError as exc:
         raise _invalid_projection() from exc
     if row["type"] == _EVENT_TYPES["retract"]:
         raise HTTPException(409, "A retraction cannot establish verified progress")
-    return row["created_at"]
+    if isinstance(payload, BindConditionEventPayload):
+        # The first successor ends this binding, even if the Fact is later rebound to the same condition.
+        assertions = conn.execute(
+            "SELECT event_seq, scope_id, generation FROM fact_condition_assertions "
+            "WHERE project_id = ? AND fact_id = ? AND event_seq >= ? ORDER BY event_seq LIMIT 2",
+            (project_id, payload.fact_id, event_seq),
+        ).fetchall()
+        cited_binding = (event_seq, payload.condition_ref.scope_id, payload.condition_ref.generation)
+        if not assertions or tuple(assertions[0]) != cited_binding:
+            raise _invalid_projection()
+        if len(assertions) == 2:
+            return row["created_at"], "retracted" if assertions[1]["scope_id"] is None else "superseded"
+    return row["created_at"], "current"
 
 
 def _decode_model_event(
