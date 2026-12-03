@@ -40,7 +40,7 @@ from cairn.dispatcher.scheduler.loop import (
 )
 from cairn.server import db
 from cairn.server.app import app
-from cairn.server.models import DecisionState, ProjectDecide, ProjectDetail, ProjectMeta, ProjectSummary, Step
+from cairn.server.models import DecisionState, Hint, ProjectDecide, ProjectDetail, ProjectMeta, ProjectSummary, Step
 
 from conftest import (
     FakeClient,
@@ -1104,15 +1104,14 @@ def test_generation_format_controls_archival_authority_during_full_admission(
     assert loop._scheduling_ordinary_step_generations[project.project.id] == (
         {step.id: 3} if authoritative else {}
     )
+    assert exported == []  # Export is deferred to the real dispatcher after worker selection.
     if authoritative:
         assert admitted is True
-        assert exported == [project.project.id]
-        assert len(dispatched) == 1
+        assert dispatched == [((project, None, step), {"fresh_claim_allowed": True})]
         assert store.load(project.project.id, step.id) is None
         assert len(list(root.glob("archived-*.json"))) == 1
     else:
         assert admitted is False
-        assert exported == []
         assert dispatched == []
         assert store._path(project.project.id, step.id).read_bytes() == before
         assert not list(root.glob("archived-*.json"))
@@ -1404,6 +1403,7 @@ def _decision_queue_loop(
         for index in range(1, ready_count + 1)
     ]
     project = make_project(steps=steps)
+    project.hints.clear()
     generations = {step.id: 0 for step in steps}
     scheduling = SchedulingProjectDetail(
         project, ready_count, 0, (), trigger, generations, generations, True,
@@ -1492,6 +1492,56 @@ def test_observed_hint_replans_promptly_with_sufficient_ready_work() -> None:
     loop._observe_decision_knowledge([newer])
     assert loop._try_dispatch_project(newer)
     assert dispatched == ["execute", "knowledge"]
+
+
+def test_hint_added_between_summary_and_scheduling_detail_precedes_execute() -> None:
+    loop, dispatched = _decision_queue_loop(2)
+    summary = _summary(knowledge_revision=2, acknowledged_knowledge_revision=2, hint_count=0)
+    loop._observe_decision_knowledge([summary])
+    scheduling = loop.client.get_project_for_scheduling(summary.id)
+    scheduling.project.hints.append(Hint(
+        id="hint-1", content="Review the fixture again", creator="operator",
+        created_at="2026-01-01T00:00:10Z",
+    ))
+
+    assert loop._try_dispatch_project(summary)
+    assert dispatched == ["knowledge"]
+
+
+@pytest.mark.parametrize("trigger", ["knowledge", None])
+def test_zero_execute_slots_never_defer_decide_or_export_graph(trigger, caplog) -> None:
+    loop, dispatched = _decision_queue_loop(1, trigger=trigger)
+    loop._dispatch_execute = DispatcherLoop._dispatch_execute.__get__(loop)
+    loop.config.workers[0].task_types = ["decide"]
+    exported = []
+    loop.client.export_project = lambda pid: exported.append(pid) or "graph"
+    summary = _summary(knowledge_revision=2, acknowledged_knowledge_revision=1)
+    loop._observe_decision_knowledge([summary])
+
+    with caplog.at_level(logging.INFO):
+        assert loop._try_dispatch_project(summary) is (trigger is not None)
+    assert dispatched == ([trigger] if trigger is not None else [])
+    assert exported == []
+    assert "Decide deferred: sufficient ready work" not in caplog.text
+
+
+def test_partial_knowledge_acknowledgement_does_not_reset_staleness(monkeypatch) -> None:
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    loop, dispatched = _decision_queue_loop(2)
+    summary = _summary(knowledge_revision=5, acknowledged_knowledge_revision=1)
+    loop._observe_decision_knowledge([summary])
+    assert loop._try_dispatch_project(summary)
+
+    now = DECIDE_MAX_KNOWLEDGE_WAIT_SECONDS - 1
+    partial = summary.model_copy(update={"acknowledged_knowledge_revision": 2})
+    loop._observe_decision_knowledge([partial])
+    assert loop._try_dispatch_project(partial)
+    now += 1
+    loop._observe_decision_knowledge([partial])
+    assert loop._try_dispatch_project(partial)
+
+    assert dispatched == ["execute", "execute", "knowledge"]
 
 
 def test_pending_knowledge_forces_decide_at_max_wait_without_reset(monkeypatch, caplog) -> None:
@@ -1668,7 +1718,8 @@ def test_execute_summary_pending_server_cancelled_is_admitted_only_once(tmp_path
     assert heartbeats == [409]
     assert outcomes == ["needs_attention"]
     saved = store.load(pid, sid)
-    assert saved["status"] == "needs_attention"
+    assert saved["status"] == "runtime_event_pending"
+    assert saved["post_event_status"] == "needs_attention"
     assert saved["reason"] == "recovery_authority_lost"
     assert saved["summary_attempts"] == 1
     assert saved["retry_after"] == 0
@@ -3580,6 +3631,81 @@ def test_shutdown_at_final_claim_gate_leaves_claim_for_recovery(monkeypatch, tmp
     )
     assert saved.get("cleanup_observation") is None
     assert saved.get("cleanup_payload") is None
+
+
+@pytest.mark.parametrize("task_type", ["execute", "decide"])
+def test_shutdown_during_cancellation_construction_leaves_queued_runtime_unstarted(
+    monkeypatch, tmp_path, task_type,
+) -> None:
+    from cairn.dispatcher.scheduler import loop as scheduler
+
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step] if task_type == "execute" else [])
+    pid = project.project.id
+    snapshot = project.model_dump_json(by_alias=True).encode()
+    identity = replace(make_decision_identity(), snapshot_sha256=hashlib.sha256(snapshot).hexdigest())
+    loop, decisions, _worker, state = _decision_dispatch_loop(tmp_path, project, identity)
+    loop.step_recovery = StepRecoveryStore(tmp_path / "steps")
+    backend_calls = []
+    loop.container_manager = SimpleNamespace(
+        ensure_running=lambda *args: backend_calls.append(args) or "fixture",
+    )
+    heartbeat_calls = []
+
+    class Client(FakeClient):
+        def claim_decision(self, *_args):
+            return ApiResult(200, DecisionClaim(project.project, identity))
+
+        def get_decision_state(self, *_args):
+            return ApiResult(200, state)
+
+        def get_decision_snapshot(self, *_args):
+            return snapshot
+
+        def step_heartbeat(self, *args):
+            heartbeat_calls.append(args)
+            return ApiResult(409)
+
+        def heartbeat_decision(self, *args):
+            if loop._shutdown_requested:
+                heartbeat_calls.append(args)
+                return ApiResult(409)
+            return super().heartbeat_decision(*args)
+
+    client = loop.client = Client(project)
+    outcomes = []
+
+    def submit(fn, *args, **kwargs):
+        future = Future()
+        result = fn(*args, **kwargs)
+        future.set_result(result)
+        outcomes.append(result)
+        return future
+
+    loop.executor = SimpleNamespace(submit=submit)
+    make_cancellation = scheduler.TaskCancellation
+
+    def shutdown_during_construction(*args, **kwargs):
+        cancellation = make_cancellation(*args, **kwargs)
+        loop.request_shutdown()
+        return cancellation
+
+    monkeypatch.setattr(scheduler, "TaskCancellation", shutdown_during_construction)
+    if task_type == "execute":
+        loop._dispatch_execute(project, "graph", step, fresh_claim_allowed=True)
+        saved = loop.step_recovery.load(pid, step.id)
+        assert saved["status"] == "submit_pending"
+    else:
+        loop._dispatch_decision(project, _summary(), "initial")
+        saved = decisions.load(pid)
+        assert saved["status"] == "running"
+        assert saved.get("authority_attempts", 0) == 0
+
+    assert loop._shutdown_requested
+    assert outcomes in ([], ["cancelled"])
+    assert heartbeat_calls == backend_calls == []
+    assert client.released == client.released_decisions == client.runtime_events == []
+    assert saved.get("cleanup_observation") is None
 
 
 def test_snapshot_checkpoint_survives_pin_save_cut_without_second_get(

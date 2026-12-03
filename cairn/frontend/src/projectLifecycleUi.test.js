@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 
+import { errorMessageDescriptor } from "./i18n/core.js";
 import * as projectLifecycle from "./projectLifecycle.js";
 import { startSerialRefresh } from "./traceRefresh.js";
 
@@ -46,7 +47,7 @@ test("project workspace renders authoritative blocked lifecycle and separate ret
   );
   assert.match(
     appSource,
-    /setDetailRequestState\(\(current\) => failProjectDetailRequest\(current, generation\)\)/,
+    /setDetailRequestState\(\(current\) => failProjectDetailRequest\(current, generation, error\?\.status\)\)/,
   );
   assert.match(appSource, /preserveLifecycle \? current : INITIAL_LIFECYCLE_REQUEST_STATE/);
   assert.match(
@@ -158,7 +159,7 @@ for (const [name, rejectTimeline] of [
     });
     let timeline;
     const bindings = {
-      ...projectLifecycle,
+      ...projectLifecycle, errorMessageDescriptor,
       actorId,
       projectId,
       authController: { capture: () => ({ actorId }), isCurrent: () => true },
@@ -218,7 +219,7 @@ for (const [name, rejectTimeline] of [
     finishTimeline();
     await Promise.all([timerRead, overviewReadGate.current]);
     assert.deepEqual(overviewRequests, [timelinePath, campaignPath, timelinePath, campaignPath]);
-    assert.deepEqual(timeline, ["completed"]);
+    assert.deepEqual(timeline, { events: ["completed"] });
   });
 }
 
@@ -227,7 +228,7 @@ test("project list foreground and silent refresh share a timeout-backed read gat
   assert.match(projectsSource, /const load = useCallback\(\(\{ silent = false \}[\s\S]*?return projectReadGate\.run\(async \(\) =>/);
   assert.match(projectsSource, /await requestProjectRead\("\/projects"\)/);
   assert.match(projectsSource, /onClick=\{load\}/);
-  assert.match(projectsSource, /startSerialRefresh\(\(\) => load\(\{ silent: true \}\)\)/);
+  assert.match(projectsSource, /startSerialRefresh\(\(\) => projectReadGate\.current \?\? load\(\{ silent: true \}\)\)/);
 });
 
 
@@ -248,12 +249,13 @@ test("stopped and completed card Delete and completed Reopen check the latest cl
     projectsSource.indexOf("const deleteProject ="), projectsSource.indexOf("const stopProject ="),
   );
   assert.match(listReopen, /projectsRef\.current\.find\(\(candidate\) => candidate\.id === reopenTarget\.id\)/);
-  assert.match(projectsSource, /const listActionBlocked = \(project\) =>[\s\S]*?\|\| projectCleanupPending\(project\)/);
-  assert.match(listReopen, /if \(listActionBlocked\(currentProject\)\)[\s\S]*?return;[\s\S]*?buildProjectReopenRequest/);
-  assert.match(listDelete, /await confirmAction\([\s\S]*?projectsRef\.current\.find\([\s\S]*?listActionBlocked\(currentProject\)[\s\S]*?return;[\s\S]*?await executeAuthFencedDelete/);
-  assert.match(cardSource, /const cleanupPending = projectCleanupPending\(project\);/);
-  assert.match(cardSource, /t\("lifecycle\.unsettledActionBlocked"\)/);
-  assert.equal(cardSource.match(/onClick=\{on(?:Reopen|Delete)\}\s*disabled=\{cleanupPending\}\s*title=\{cleanupBlockedTitle\}/g)?.length, 4);
+  assert.match(projectsSource, /projectListActionBlockReason\(project, action, isListStale\(\)\)/);
+  assert.match(listReopen, /listActionBlockReason\(currentProject, "reopen"\);\s*if \(blocked\)[\s\S]*?return;[\s\S]*?buildProjectReopenRequest/);
+  assert.match(listDelete, /await confirmAction\([\s\S]*?projectsRef\.current\.find\([\s\S]*?listActionBlockReason\(currentProject, "delete"\)[\s\S]*?if \(blocked\)[\s\S]*?return;[\s\S]*?await executeAuthFencedDelete/);
+  assert.match(projectsSource, /<ProjectCard\b[^>]*listStale=\{listStale\}/);
+  for (const action of ["delete", "reopen"]) {
+    assert.ok(cardSource.includes(`projectListActionBlockReason(project, "${action}", listStale)`));
+  }
 });
 
 

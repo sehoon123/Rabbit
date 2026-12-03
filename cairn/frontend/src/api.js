@@ -1,19 +1,33 @@
-function clientMessageError(messageKey, messageParams = {}) {
-  const error = new Error();
+function clientMessageError(messageKey, messageParams = {}, cause) {
+  const error = new Error(cause?.message, { cause });
   error.messageKey = messageKey;
   error.messageParams = messageParams;
   return error;
 }
 
 export async function apiRequest(path, options = {}) {
-  const {
-    method = "GET",
-    body,
-    headers = {},
-    receiptBacked = false,
-    timeoutMs = null,
-  } = options;
-  const signal = timeoutMs === null ? undefined : AbortSignal.timeout(timeoutMs);
+  const { timeoutMs } = options;
+  if (timeoutMs == null) return fetchPayload(path, options);
+
+  let signal, timer;
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    signal = AbortSignal.timeout(timeoutMs);
+  } else {
+    const controller = new AbortController();
+    signal = controller.signal;
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+  try {
+    return await fetchPayload(path, options, signal);
+  } catch (error) {
+    if (signal.aborted) throw clientMessageError("api.readTimedOut", {}, error);
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function fetchPayload(path, { method = "GET", body, headers = {}, receiptBacked = false }, signal) {
   const response = await fetch(path, {
     method,
     credentials: "same-origin",
@@ -35,8 +49,8 @@ export async function apiRequest(path, options = {}) {
   if (mediaType === "application/json" || mediaType.endsWith("+json")) {
     try {
       payload = await response.json();
-    } catch {
-      signal?.throwIfAborted();
+    } catch (readError) {
+      if (signal?.aborted) throw readError;
       if (response.ok) {
         const error = clientMessageError(
           receiptBacked ? "api.incompleteReceipt" : "api.incompleteUncertain",
@@ -48,8 +62,8 @@ export async function apiRequest(path, options = {}) {
       payload = null;
     }
   } else {
-    payload = await response.text().catch(() => {
-      signal?.throwIfAborted();
+    payload = await response.text().catch((error) => {
+      if (signal?.aborted) throw error;
       return "";
     });
   }

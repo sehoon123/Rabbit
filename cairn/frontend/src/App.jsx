@@ -107,14 +107,15 @@ import {
   hasCurrentProjectDetail,
   isDefinitiveRetryApprovalError,
   isRetryApprovalReceiptUnverifiable,
+  isTerminalProjectReadStatus,
   lifecycleMatchesProjectView,
   lifecycleProgressMeta,
   needsInactiveReconciliationFollowUp,
   projectBecameInactive,
-  projectCleanupPending,
   projectDetailMatchesLifecycle,
   projectLifecycleAuthority,
   projectLifecycleViewAuthority,
+  projectListActionBlockReason,
   projectSummaryCounts,
   projectSummaryProgressMeta,
   projectSummaryProgressState,
@@ -542,6 +543,7 @@ export default function App() {
             statusController={statusController}
             submitProjectStatus={submitProjectStatus}
             statusRefreshRegistry={statusRefreshRegistry}
+            publishStatusRefresh={publishStatusRefresh}
             runAction={runAction}
             setToast={setToast}
             confirmAction={confirmAction}
@@ -1632,6 +1634,7 @@ function ProjectsPage({
   statusController,
   submitProjectStatus,
   statusRefreshRegistry,
+  publishStatusRefresh,
   runAction,
   setToast,
   confirmAction,
@@ -1639,6 +1642,7 @@ function ProjectsPage({
   const { t } = useI18n();
   const [projects, setProjects] = useState([]);
   const projectsRef = useRef(projects);
+  const [listReadTerminal, setListReadTerminal] = useState(false);
   const [campaignByProjectId, setCampaignByProjectId] = useState({});
   const [campaignLoadingByProjectId, setCampaignLoadingByProjectId] = useState({});
   const [loading, setLoading] = useState(true);
@@ -1652,7 +1656,9 @@ function ProjectsPage({
   const [projectReadGate] = useState(createSerialReadGate);
   const statusRefreshSequence = statusRefreshRegistry.getActorSequence(actorId);
   const lastStatusRefreshSequence = useRef(statusRefreshSequence);
-  const listConfirmationSequence = useRef(null);
+  const listConfirmationSequence = useRef(0);
+  const isListStale = () =>
+    listConfirmationSequence.current !== statusRefreshRegistry.getActorConfirmationSequence(actorId);
 
   const load = useCallback(({ silent = false } = {}) => {
     const snapshot = authController.capture();
@@ -1674,12 +1680,14 @@ function ProjectsPage({
         const nextProjects = await requestProjectRead("/projects");
         if (isCurrentRequest()) {
           projectsRef.current = nextProjects;
-          setProjects(nextProjects);
           listConfirmationSequence.current = confirmationAtIssue;
+          setProjects(nextProjects);
+          setListReadTerminal(false);
         }
       } catch (error) {
-        if (!silent && isCurrentRequest()) {
-          setToast(pageLoadErrorDescriptor(error, "projects.loadFailed"));
+        if (isCurrentRequest()) {
+          setListReadTerminal(isTerminalProjectReadStatus(error?.status));
+          if (!silent) setToast(pageLoadErrorDescriptor(error, "projects.loadFailed"));
         }
       } finally {
         if (isCurrentRequest()) setLoading(false);
@@ -1702,10 +1710,11 @@ function ProjectsPage({
   }, [load, statusRefreshSequence]);
 
   const watchingCleanup = projects.some((project) => project.execution_cleanup_pending === true);
+  const listStale = isListStale();
   useEffect(() => {
-    if (loading || !watchingCleanup) return undefined;
-    return startSerialRefresh(() => load({ silent: true }));
-  }, [load, loading, watchingCleanup]);
+    if (loading || listReadTerminal || (!watchingCleanup && !listStale)) return undefined;
+    return startSerialRefresh(() => projectReadGate.current ?? load({ silent: true }));
+  }, [listReadTerminal, listStale, load, loading, projectReadGate, watchingCleanup]);
 
   useEffect(() => {
     const preset = consumeRoutePreset(PROJECT_PRESET_STORAGE_KEY);
@@ -1803,9 +1812,8 @@ function ProjectsPage({
     { key: "stopped", label: t("projects.stopped"), tone: "warning" },
   ];
 
-  const listActionBlocked = (project) =>
-    listConfirmationSequence.current !== statusRefreshRegistry.getActorConfirmationSequence(actorId)
-    || projectCleanupPending(project);
+  const listActionBlockReason = (project, action) =>
+    projectListActionBlockReason(project, action, isListStale());
 
   const deleteProject = async (project) => {
     const ok = await confirmAction({
@@ -1816,11 +1824,11 @@ function ProjectsPage({
     });
     if (!ok) return;
     const currentProject = projectsRef.current.find((candidate) => candidate.id === project.id);
-    if (!currentProject || listActionBlocked(currentProject)) {
-      setToast({
-        type: "danger",
-        messageKey: currentProject ? "lifecycle.unsettledActionBlocked" : "workspace.unavailable",
-      });
+    const blocked = currentProject
+      ? listActionBlockReason(currentProject, "delete")
+      : { messageKey: "workspace.unavailable" };
+    if (blocked) {
+      setToast({ type: "danger", ...blocked });
       return;
     }
     const snapshot = authController.capture();
@@ -1870,18 +1878,22 @@ function ProjectsPage({
   const submitReopen = async (description) => {
     if (!reopenTarget) return;
     const currentProject = projectsRef.current.find((candidate) => candidate.id === reopenTarget.id);
-    if (listActionBlocked(currentProject)) {
-      setToast({ type: "danger", messageKey: "lifecycle.unsettledActionBlocked" });
+    const blocked = listActionBlockReason(currentProject, "reopen");
+    if (blocked) {
+      setToast({ type: "danger", ...blocked });
       return;
     }
     if (!currentProject || currentProject.status !== "completed") {
       setToast({ type: "danger", messageKey: "common.operationFailed" });
       return;
     }
+    const snapshot = authController.capture();
+    if (snapshot.actorId !== actorId || !authController.isCurrent(snapshot)) return;
     const request = buildProjectReopenRequest(currentProject.id, description);
     await runAction({ messageKey: "projects.reopened" }, () => apiRequest(request.path, request.options));
+    if (!authController.isCurrent(snapshot)) return;
+    publishStatusRefresh(snapshot, currentProject.id, { confirmed: true });
     setReopenTarget(null);
-    await load();
   };
 
   return (
@@ -1986,6 +1998,7 @@ function ProjectsPage({
                 <ProjectCard
                   key={project.id}
                   project={project}
+                  listStale={listStale}
                   campaign={campaignByProjectId[project.id]}
                   campaignLoading={Boolean(campaignLoadingByProjectId[project.id])}
                   pendingStatus={pendingStatus}
@@ -2080,6 +2093,7 @@ function ProjectsPage({
 
 function ProjectCard({
   project,
+  listStale,
   campaign,
   campaignLoading,
   pendingStatus,
@@ -2099,10 +2113,8 @@ function ProjectCard({
     : pendingStatus?.targetStatus === "active"
       ? t("projects.resumeAction")
       : pendingStatus?.targetStatus;
-  const cleanupPending = projectCleanupPending(project);
-  const cleanupBlockedTitle = cleanupPending
-    ? t("lifecycle.unsettledActionBlocked")
-    : undefined;
+  const reopenBlock = projectListActionBlockReason(project, "reopen", listStale);
+  const deleteBlock = projectListActionBlockReason(project, "delete", listStale);
   return (
     <article className="project-card">
       <div className="project-card-head">
@@ -2157,8 +2169,8 @@ function ProjectCard({
                   <button
                     type="button"
                     onClick={onReopen}
-                    disabled={cleanupPending}
-                    title={cleanupBlockedTitle}
+                    disabled={Boolean(reopenBlock)}
+                    title={reopenBlock && resolveLocalizedMessage(reopenBlock, t)}
                   >
                     <RefreshCw size={15} />
                     {t("projects.reopenProject")}
@@ -2170,8 +2182,8 @@ function ProjectCard({
               type="button"
               className="danger"
               onClick={onDelete}
-              disabled={cleanupPending}
-              title={cleanupBlockedTitle}
+              disabled={Boolean(deleteBlock)}
+              title={deleteBlock && resolveLocalizedMessage(deleteBlock, t)}
             >
               <Trash2 size={15} />
               {t("projects.deleteProject")}
@@ -2251,8 +2263,8 @@ function ProjectCard({
                 className="ghost-button compact project-action-button"
                 type="button"
                 onClick={onReopen}
-                disabled={cleanupPending}
-                title={cleanupBlockedTitle}
+                disabled={Boolean(reopenBlock)}
+                title={reopenBlock && resolveLocalizedMessage(reopenBlock, t)}
               >
                 <RefreshCw size={16} />
                 {t("projects.reopen")}
@@ -2264,8 +2276,8 @@ function ProjectCard({
           className="ghost-button compact danger project-action-button"
           type="button"
           onClick={onDelete}
-          disabled={cleanupPending}
-          title={cleanupBlockedTitle}
+          disabled={Boolean(deleteBlock)}
+          title={deleteBlock && resolveLocalizedMessage(deleteBlock, t)}
         >
           <Trash2 size={16} />
           {t("projects.delete")}
@@ -2417,6 +2429,7 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
 
 function ProjectLifecyclePanel({
   lifecycle,
+  executionTraces,
   authorityAvailable,
   replayAuthorityAvailable,
   canDeclineRetry,
@@ -2430,6 +2443,9 @@ function ProjectLifecyclePanel({
   onOpenTrace,
 }) {
   const { t } = useI18n();
+  const traceExecutionIds = useMemo(
+    () => new Set(executionTraces.map((trace) => trace.execution_id)), [executionTraces],
+  );
   const progress = lifecycleProgressMeta(t, lifecycle);
   const retryExecutions = lifecycle.executions.filter((execution) => execution.retry_approval_required);
   const pendingReceiptRetries = pendingRetryApprovalCommands(lifecycle, approvalCommands);
@@ -2544,7 +2560,7 @@ function ProjectLifecyclePanel({
                     <Badge tone={uncertain ? "danger" : "neutral"}>
                       {uncertain ? t("lifecycle.uncertain") : execution.status}
                     </Badge>
-                    {execution.trace_available ? (
+                    {execution.trace_available || traceExecutionIds.has(execution.execution_id) ? (
                       <button
                         className="ghost-button compact"
                         type="button"
@@ -2666,7 +2682,7 @@ function ProjectWorkspace({
   );
   const detail = detailRequestState.value;
   const [campaign, setCampaign] = useState(null);
-  const [timeline, setTimeline] = useState([]);
+  const [timeline, setTimeline] = useState(null);
   const [lifecycleRequestState, setLifecycleRequestState] = useState(
     INITIAL_LIFECYCLE_REQUEST_STATE,
   );
@@ -2728,15 +2744,24 @@ function ProjectWorkspace({
       && authController.isCurrent(snapshot);
     return overviewReadGate.run(async () => {
       if (!isCurrentView()) return;
-      const [events, synthesis] = await Promise.all([
-        requestProjectRead(`/api/projects/${projectId}/timeline`).catch(() => []),
+      const [nextTimeline, synthesis] = await Promise.all([
+        requestProjectRead(`/api/projects/${projectId}/timeline`).then(
+          (events) => ({ events }),
+          (error) => ({ error: errorMessageDescriptor(error, { messageKey: "inspector.timelineLoadFailed" }) }),
+        ),
         requestProjectRead(`/api/projects/${projectId}/campaign`).catch(() => null),
       ]);
       if (!isCurrentView() || overviewRequestGeneration.current !== generation) return;
-      setTimeline(events);
+      setTimeline(nextTimeline);
       setCampaign(synthesis);
     });
   }, [actorId, authController, overviewReadGate, projectId]);
+
+  const retryOverview = () => {
+    if (overviewReadGate.current) return overviewReadGate.current;
+    setTimeline(null);
+    return loadOverview();
+  };
 
   const load = useCallback(({
     finishLoading = false,
@@ -2792,7 +2817,7 @@ function ProjectWorkspace({
         }
       } catch (error) {
         if (isCurrentRequest()) {
-          setDetailRequestState((current) => failProjectDetailRequest(current, generation));
+          setDetailRequestState((current) => failProjectDetailRequest(current, generation, error?.status));
           if (!silent) setToast(pageLoadErrorDescriptor(error, "workspace.loadFailed"));
         }
       } finally {
@@ -2836,7 +2861,7 @@ function ProjectWorkspace({
     setLoading(true);
     setDetailRequestState(INITIAL_PROJECT_DETAIL_REQUEST_STATE);
     setCampaign(null);
-    setTimeline([]);
+    setTimeline(null);
     setLifecycleRequestState(INITIAL_LIFECYCLE_REQUEST_STATE);
     setRetryNotes({});
     setExecutionTraces([]);
@@ -2892,7 +2917,9 @@ function ProjectWorkspace({
   const viewedEpoch = detail?.project?.project_epoch;
   const viewedProjectId = detail?.project?.id;
   const detailUnavailable = detailRequestState.status === "unavailable";
+  const detailReadTerminal = isTerminalProjectReadStatus(detailRequestState.httpStatus);
   useEffect(() => {
+    if (detailReadTerminal) return undefined;
     if (loading || (pendingStatusSubmission && viewedProjectId === projectId && !detailUnavailable)) {
       return undefined;
     }
@@ -2942,7 +2969,7 @@ function ProjectWorkspace({
       stop();
       if (stopStatusPoll.current === stop) stopStatusPoll.current = null;
     };
-  }, [detailUnavailable, load, loading, loadExecutionTraces, pendingStatusSubmission, pollRecoveryGeneration,
+  }, [detailReadTerminal, detailUnavailable, load, loading, loadExecutionTraces, pendingStatusSubmission, pollRecoveryGeneration,
     projectId, refreshInactiveLifecycle, viewedStatus, viewedEpoch, viewedProjectId, workspaceReadGate]);
 
   useEffect(() => {
@@ -3224,10 +3251,16 @@ function ProjectWorkspace({
       setToast({ type: "danger", messageKey: "common.operationFailed" });
       return;
     }
+    const snapshot = authController.capture();
+    if (snapshot.actorId !== actorId || !authController.isCurrent(snapshot)) return;
     const request = buildProjectReopenRequest(authority.projectId, description);
     await runAction({ messageKey: "projects.reopened" }, () => apiRequest(request.path, request.options));
+    if (!authController.isCurrent(snapshot)) return;
+    // Fence the retained panel and any pre-Reopen GET before the refresh effect runs.
+    detailRequestGeneration.current += 1;
+    clearLifecycleAuthorities();
+    publishStatusRefresh(snapshot, authority.projectId, { confirmed: true });
     setModal(null);
-    await load();
   };
 
   const deleteProject = async () => {
@@ -3396,6 +3429,7 @@ function ProjectWorkspace({
         {lifecycle && (
           <ProjectLifecyclePanel
             lifecycle={lifecycle}
+            executionTraces={executionTraces}
             authorityAvailable={lifecycleAuthorityAvailable}
             replayAuthorityAvailable={lifecycleViewAuthorityAvailable}
             canDeclineRetry={(execution) => Boolean(currentRetryDeclineAuthority(execution))}
@@ -3458,6 +3492,7 @@ function ProjectWorkspace({
           tab={tab}
           setTab={setTab}
           timeline={timeline}
+          onRetryOverview={retryOverview}
           executionTraces={executionTraces}
           executionTraceError={executionTraceError}
           onRefresh={load}
@@ -4355,7 +4390,7 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title }) {
   );
 }
 
-function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timeline, executionTraces, executionTraceError, onRefresh, runAction }) {
+function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timeline, onRetryOverview, executionTraces, executionTraceError, onRefresh, runAction }) {
   const { t, formatDateTime } = useI18n();
   const facts = detail.facts;
   const steps = detail.steps;
@@ -4373,7 +4408,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
     ["details", t("inspector.details"), null],
     ["hints", t("inspector.hints"), detail.hints.length],
     ["logs", t("trace.title"), executionTraces.length],
-    ["timeline", t("workspace.timeline"), timeline.length],
+    ["timeline", t("workspace.timeline"), timeline?.events?.length ?? null],
   ];
 
   const claimStep = async () => {
@@ -4554,10 +4589,22 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
         )}
         {tab === "timeline" && (
           <div className="timeline-list">
-            {timeline.length === 0 ? (
+            {timeline === null ? (
+              <EmptyState icon={Loader2} title={t("common.loading")} />
+            ) : timeline.error ? (
+              <EmptyState
+                icon={AlertTriangle}
+                title={resolveLocalizedMessage(timeline.error, t)}
+                action={
+                  <button className="primary-outline compact" type="button" onClick={onRetryOverview}>
+                    {t("common.refresh")}
+                  </button>
+                }
+              />
+            ) : timeline.events.length === 0 ? (
               <EmptyState title={t("inspector.noTimeline")} />
             ) : (
-              timeline.map((event) => (
+              timeline.events.map((event) => (
                 <InspectorListItem
                   key={event.id}
                   title={event.event_type}

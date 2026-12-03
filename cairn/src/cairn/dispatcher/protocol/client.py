@@ -1464,6 +1464,7 @@ class CairnClient:
             identity,
             key,
             require_display=True,
+            allow_redirects=False,
         )
 
     def release_decision(
@@ -1548,11 +1549,15 @@ class CairnClient:
         idempotency_key: str,
         *,
         require_display: bool,
+        allow_redirects: bool = True,
     ) -> ApiResult:
         headers = identity.request_headers() | {"Idempotency-Key": idempotency_key}
 
         def request() -> ApiResult:
-            result = self._request_json("POST", path, json=body, headers=headers)
+            result = (
+                self._request_json("POST", path, json=body, headers=headers) if allow_redirects
+                else self._post_without_redirects(path, json=body, headers=headers)
+            )
             if result.ok:
                 try:
                     project, _returned = validate_decision_project_response(

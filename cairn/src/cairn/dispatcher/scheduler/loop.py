@@ -69,6 +69,7 @@ from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.dispatcher.tasks.decide import (
     decision_cleanup_verification_available,
+    legacy_linux_decision_cleanup_ledger,
     prior_decision_cleanup_unconfirmed,
     run_decide_task,
     run_decision_cleanup_recovery,
@@ -139,6 +140,7 @@ class WorkerSelection:
 class DecisionKnowledgeObservation:
     created_at: str
     acknowledged_revision: int
+    observed_revision: int
     pending_since: float | None
     hint_count: int
     hint_revision_upper_bound: int
@@ -1094,6 +1096,7 @@ class DispatcherLoop:
             and record.get("cleanup_delivery_blocked") is not True
             and record.get("cleanup_retry_after", 0) <= time.time()
             and not is_linux_cleanup_payload(record.get("cleanup_payload"))
+            and not legacy_linux_decision_cleanup_ledger(record, linux_store)
         )
         if domain_status and not domain_pending:
             return False
@@ -1788,13 +1791,8 @@ class DispatcherLoop:
                 recovery_steps.append(step)
             if recovery_steps:
                 recovery_steps.sort(key=lambda s: (-s.priority, s.created_at))
-                selected = recovery_steps[0]
-                export_yaml = self.client.export_project(summary.id)
                 return self._dispatch_execute(
-                    project,
-                    export_yaml,
-                    selected,
-                    fresh_claim_allowed=False,
+                    project, None, recovery_steps[0], fresh_claim_allowed=False,
                 )
 
         pending_decision = decision_record and decision_record.get("status") in {
@@ -1823,7 +1821,7 @@ class DispatcherLoop:
                 decision_record.get("reason") == "prior_decision_cleanup_unconfirmed"
                 and not decision_record.get("cleanup_delivery_blocked")
                 and not self._project_has_running_decide(summary.id)
-                and self._decision_cleanup_attested(summary.id, decision_record)
+                and self._decision_cleanup_resolved(summary.id, decision_record)
                 and decision_store.archive(summary.id, expected_record=decision_record)
             ):
                 decision_record = None
@@ -1843,6 +1841,24 @@ class DispatcherLoop:
             # A running journal instead re-enters Decision authority recovery above.
             return False
 
+        if (
+            decision_record and (budget_failure := decision_record.get("context_budget_failure"))
+            and (
+                summary.created_at != project.project.created_at
+                or (
+                    summary.knowledge_revision <= decision_record["knowledge_revision"]
+                    and summary.planning_revision <= decision_record["planning_revision"]
+                )
+            )
+        ):
+            # Release advances the event sequence, not the graph revisions that
+            # determine whether the mandatory context can fit on the next claim.
+            self._log_changed(
+                f"decision-recovery:{summary.id}", logging.ERROR,
+                "Decide context budget blocks dispatch project=%s: %s", summary.id, budget_failure,
+            )
+            return False
+
         if not metadata_available:
             return False
 
@@ -1858,7 +1874,8 @@ class DispatcherLoop:
             if project.project.decide is not None:
                 return False
             reasons = decide_trigger.split(",")
-            hint_pending = (
+            observed_hints = knowledge.hint_count if knowledge is not None else summary.hint_count
+            hint_pending = len(project.hints) > observed_hints or (
                 knowledge is not None
                 and knowledge.hint_revision_upper_bound > knowledge.acknowledged_revision
             )
@@ -1890,8 +1907,9 @@ class DispatcherLoop:
         unclaimed_steps: list[Step] | None = None
         if decide_trigger is not None:
             unclaimed_steps = claimable_steps()
-            sufficient = bool(unclaimed_steps) and len(unclaimed_steps) >= (
-                self._available_execute_slots(summary.id) + DECIDE_READY_STEP_MARGIN
+            execute_slots = self._available_execute_slots(summary.id) if unclaimed_steps else 0
+            sufficient = execute_slots > 0 and (
+                len(unclaimed_steps) >= execute_slots + DECIDE_READY_STEP_MARGIN
             )
             if not sufficient:
                 return self._dispatch_decision(
@@ -1996,12 +2014,8 @@ class DispatcherLoop:
                     )
                     store.save(record)
                     return False
-                export_yaml = self.client.export_project(summary.id)
                 return self._dispatch_execute(
-                    project,
-                    export_yaml,
-                    step,
-                    fresh_claim_allowed=fresh_claim_admitted(step.id),
+                    project, None, step, fresh_claim_allowed=fresh_claim_admitted(step.id),
                 )
 
         # Unclaimed steps → Execute. Both the server display and an unreaped
@@ -2013,12 +2027,8 @@ class DispatcherLoop:
                 return False
             # Sort by priority (desc) then created_at (asc)
             unclaimed_steps.sort(key=lambda s: (-s.priority, s.created_at, s.id))
-            export_yaml = self.client.export_project(summary.id)
             return self._dispatch_execute(
-                project,
-                export_yaml,
-                unclaimed_steps[0],
-                fresh_claim_allowed=True,
+                project, None, unclaimed_steps[0], fresh_claim_allowed=True,
             )
 
         if deferred_receipt_steps:
@@ -2037,19 +2047,13 @@ class DispatcherLoop:
                 )
                 store.save(record)
                 return False
-            export_yaml = self.client.export_project(summary.id)
-            return self._dispatch_execute(
-                project,
-                export_yaml,
-                step,
-                fresh_claim_allowed=False,
-            )
+            return self._dispatch_execute(project, None, step, fresh_claim_allowed=False)
 
         return False
 
     # ── Decide dispatch ────────────────────────────────────────────────
 
-    def _decision_cleanup_attested(self, project_id: str, record: dict) -> bool:
+    def _decision_cleanup_resolved(self, project_id: str, record: dict) -> bool:
         try:
             identity = self.decision_recovery.identity(record)
             result = self.client.get_decision_state(project_id, identity)
@@ -2058,7 +2062,7 @@ class DispatcherLoop:
         if not isinstance(result, ApiResult) or result.status_code != 200 or not result.ok:
             return False
         state = result.data
-        return (
+        if not (
             isinstance(state, DecisionState)
             and state.project_id == project_id
             and state.execution_id == identity.execution_id
@@ -2066,9 +2070,23 @@ class DispatcherLoop:
             and state.project_epoch == identity.project_epoch
             and state.generation == identity.generation
             and not state.current
-            and state.status in {"succeeded", "failed", "rejected", "cancelled", "expired"}
-            and state.cleanup_resolution in {"host_reboot_attestation", "process_absence_attestation"}
-        )
+            and state.status in {"succeeded", "failed", "rejected", "cancelled", "expired", "uncertain"}
+        ):
+            return False
+        if state.cleanup_resolution in {"host_reboot_attestation", "process_absence_attestation"}:
+            return state.status != "uncertain"
+        if (
+            state.cleanup_resolution != "trusted_supervisor"
+            or record.get("status") != "needs_attention"
+            or record.get("reason") != "prior_decision_cleanup_unconfirmed"
+            or record.get("cleanup_confirmed") is not True
+        ):
+            return False
+        payload = record.get("cleanup_payload")
+        linux_store = getattr(self.container_manager, "linux_supervisor_store", None)
+        return is_linux_cleanup_payload(payload) and verified_cleanup_payload(
+            record, "decide", linux_store, payload,
+        ) is not None
 
     def _dispatch_decision(
         self,
@@ -2093,7 +2111,7 @@ class DispatcherLoop:
             if (
                 self.config.runtime.execution == "local"
                 and prior_decision_cleanup_unconfirmed(record, linux_store)
-                and not self._decision_cleanup_attested(project.project.id, record)
+                and not self._decision_cleanup_resolved(project.project.id, record)
             ):
                 self._log_changed(
                     f"project:{project.project.id}:decision_cleanup", logging.WARNING,
@@ -2430,6 +2448,7 @@ class DispatcherLoop:
                 detail = str(exc) if isinstance(exc, DecisionContextBudgetError) else type(exc).__name__
                 if isinstance(exc, DecisionContextBudgetError):
                     LOG.warning("Decide context does not fit project=%s: %s", project.project.id, detail)
+                    record["context_budget_failure"] = detail
                 record.update(
                     version=2,
                     status="release_pending",
@@ -2463,7 +2482,7 @@ class DispatcherLoop:
 
         if self._shutdown_requested:
             return False
-        cancellation = TaskCancellation()
+        cancellation = TaskCancellation(shutdown_requested=lambda: self._shutdown_requested)
         try:
             future = self.executor.submit(
                 run_decide_task,
@@ -2527,11 +2546,12 @@ class DispatcherLoop:
             if last is not None and last.created_at != summary.created_at:
                 last = None
             acknowledged = summary.acknowledged_knowledge_revision
+            observed = max(summary.knowledge_revision, last.observed_revision if last is not None else 0)
             pending_since = None
             hint_revision_upper_bound = 0
-            if summary.knowledge_revision > acknowledged:
-                # New facts and unrelated events do not move the deadline.
-                if last is not None and last.acknowledged_revision == acknowledged:
+            if observed > acknowledged:
+                # A partial acknowledgement leaves the previously observed gap open.
+                if last is not None and acknowledged < last.observed_revision:
                     pending_since = last.pending_since
                 if pending_since is None:
                     pending_since = now
@@ -2541,11 +2561,11 @@ class DispatcherLoop:
                     # Hints are append-only, but their revisions are not exposed.
                     # Acknowledge the observed tip before dropping hint priority.
                     if summary.hint_count > last.hint_count:
-                        hint_revision_upper_bound = summary.knowledge_revision
+                        hint_revision_upper_bound = observed
             else:
                 self._clear_log_state(f"project:{summary.id}:decision_queue_policy")
             observations[summary.id] = DecisionKnowledgeObservation(
-                summary.created_at, acknowledged, pending_since,
+                summary.created_at, acknowledged, observed, pending_since,
                 summary.hint_count, hint_revision_upper_bound,
             )
         for project_id in previous.keys() - observations.keys():
@@ -2608,6 +2628,7 @@ class DispatcherLoop:
         self,
         replay_claim: Callable[..., ApiResult],
         record: dict,
+        checkpoint_digest: str,
         *,
         expected_identity: ExecuteIdentity | None = None,
     ) -> ApiResult | None:
@@ -2617,8 +2638,9 @@ class DispatcherLoop:
         expected_epoch = record["claim_project_epoch"]
 
         def defer_read() -> None:
-            record["retry_after"] = time.time() + max(2, self.config.runtime.interval + 1)
-            self.step_recovery.save(record)
+            self.step_recovery.save_if_digest({
+                **record, "retry_after": time.time() + max(2, self.config.runtime.interval + 1),
+            }, checkpoint_digest)
 
         try:
             receipt = replay_claim(*args, expected_project_epoch=expected_epoch)
@@ -2643,8 +2665,6 @@ class DispatcherLoop:
         ):
             defer_read()
             return None
-        if not legacy:
-            return receipt
         if receipt.ok:
             try:
                 identity = ExecuteIdentity.from_headers(receipt.headers)
@@ -2661,14 +2681,20 @@ class DispatcherLoop:
         elif not 400 <= receipt.status_code < 500:
             defer_read()
             return None
-        record.update(status="needs_attention", reason="legacy_claim_receipt_mismatch", retry_after=0)
-        self.step_recovery.save(record)
+        elif not legacy and expected_identity is None:
+            # A claim_pending journal has not accepted an execution yet. Its
+            # caller still distinguishes a missing receipt from a rejected one.
+            return receipt
+        self.step_recovery.save_if_digest({
+            **record, "status": "needs_attention", "retry_after": 0,
+            "reason": "legacy_claim_receipt_mismatch" if legacy else "claim_receipt_mismatch",
+        }, checkpoint_digest)
         return None
 
     def _dispatch_execute(
         self,
         project: ProjectDetail,
-        export_yaml: str,
+        export_yaml: str | None,
         step: Step,
         *,
         fresh_claim_allowed: bool,
@@ -2745,21 +2771,13 @@ class DispatcherLoop:
                 replay_claim = getattr(self.client, "replay_step_claim_receipt", None)
                 if not callable(replay_claim):
                     return False
-                receipt = self._replay_execute_claim_receipt(
-                    replay_claim, record, expected_identity=identity,
-                )
-                if (
-                    receipt is None or not receipt.ok or receipt.status_code != 200
-                    or receipt.headers.get("X-Rabbit-Receipt-Replayed") != "true"
-                ):
-                    return False
-                try:
-                    if ExecuteIdentity.from_headers(receipt.headers) != identity:
-                        return False
-                except ValueError:
-                    return False
                 expected_submit_digest = self._checkpoint_digest_for_record(store, record)
                 if expected_submit_digest is None:
+                    return False
+                receipt = self._replay_execute_claim_receipt(
+                    replay_claim, record, expected_submit_digest, expected_identity=identity,
+                )
+                if receipt is None or self._checkpoint_digest_for_record(store, record) != expected_submit_digest:
                     return False
             try:
                 if self._shutdown_requested:
@@ -2767,10 +2785,11 @@ class DispatcherLoop:
                 tool_recovery_path = self._tool_recovery_path(identity, worker)
                 if self._shutdown_requested:
                     return False
+                cancellation = TaskCancellation(shutdown_requested=lambda: self._shutdown_requested)
                 future = self.executor.submit(
                     run_execute_task, self.config, self.client, self.container_manager,
-                    project, export_yaml, step, worker, identity, release_key,
-                    record["commit_key"], cancellation := TaskCancellation(),
+                    project, record["graph_yaml"], step, worker, identity, release_key,
+                    record["commit_key"], cancellation,
                     recovery_store=store,
                     tool_recovery_path=tool_recovery_path,
                     resolved_local_command=resolved_local_command,
@@ -2779,7 +2798,10 @@ class DispatcherLoop:
             except Exception:
                 LOG.exception("提交执行恢复任务失败 项目=%s 步骤=%s", project.project.id, step.id)
                 record.update(status="needs_attention", reason="recovery_submit_failed")
-                store.save(record)
+                if expected_submit_digest is None:
+                    store.save(record)
+                else:
+                    store.save_if_digest(record, expected_submit_digest)
                 return False
             self.futures[future] = RunningTask(
                 project.project.id,
@@ -2803,6 +2825,9 @@ class DispatcherLoop:
             return False
 
         if record is None or record.get("status") != "claim_pending":
+            # Only a selected worker needs a graph; receipt recovery uses its frozen copy.
+            if export_yaml is None:
+                export_yaml = self.client.export_project(project.project.id)
             record = {
                 **(record or {}),
                 "project_id": project.project.id,
@@ -2847,6 +2872,7 @@ class DispatcherLoop:
         self._clear_log_state(f"project:{project.project.id}:worker:execute")
         if self._shutdown_requested:
             return False
+        receipt_digest = None
         if fresh_claim_allowed:
             claim = self.client.claim_step(
                 project.project.id,
@@ -2869,7 +2895,10 @@ class DispatcherLoop:
                 if store:
                     store.save(record)
                 return False
-            claim = self._replay_execute_claim_receipt(replay_claim, record)
+            receipt_digest = self._checkpoint_digest_for_record(store, record)
+            if receipt_digest is None:
+                return False
+            claim = self._replay_execute_claim_receipt(replay_claim, record, receipt_digest)
             if claim is None:
                 return False
         if not claim.ok:
@@ -2933,7 +2962,9 @@ class DispatcherLoop:
                     last_claim_status=claim.status_code,
                     retry_after=0,
                 )
-            if store:
+            if receipt_digest is not None:
+                store.save_if_digest(record, receipt_digest)
+            elif store:
                 store.save(record)
             return False
         try:
@@ -2997,7 +3028,11 @@ class DispatcherLoop:
         )
         expected_submit_digest = None
         if store:
-            store.save(record)  # Bind the accepted identity before task submission.
+            # Bind the accepted identity before task submission.
+            if receipt_digest is None:
+                store.save(record)
+            elif not store.save_if_digest(record, receipt_digest):
+                return False
             if self._shutdown_requested:
                 return False
             expected_submit_digest = self._checkpoint_digest_for_record(store, record)
@@ -3009,10 +3044,11 @@ class DispatcherLoop:
             tool_recovery_path = self._tool_recovery_path(identity, worker)
             if self._shutdown_requested:
                 return False
+            cancellation = TaskCancellation(shutdown_requested=lambda: self._shutdown_requested)
             future = self.executor.submit(
                 run_execute_task, self.config, self.client, self.container_manager,
-                project, export_yaml, step, worker, identity, release_key,
-                record["commit_key"], cancellation := TaskCancellation(),
+                project, record["graph_yaml"], step, worker, identity, release_key,
+                record["commit_key"], cancellation,
                 tool_recovery_path=tool_recovery_path,
                 resolved_local_command=resolved_local_command,
                 **({

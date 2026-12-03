@@ -26,7 +26,9 @@ from cairn.dispatcher.runtime.cleanup_delivery import (
     deliver_cleanup_record,
 )
 from cairn.dispatcher.runtime.cleanup_recovery import reconcile_current_linux_cleanup
-from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
+from cairn.dispatcher.runtime.decision_recovery import (
+    DecisionRecoveryStore, persist_decision_admission_failure,
+)
 from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorStore
 from cairn.dispatcher.runtime.runtime_terminal import (
     cleanup_owner_digest,
@@ -42,7 +44,7 @@ from cairn.dispatcher.runtime.startup_healthcheck import (    StartupHealthcheck
 )
 from cairn.server import db
 from cairn.server.models import PlanDeltaRequest, ProjectDetail, ProjectSummary
-from conftest import make_project, make_step
+from conftest import make_config, make_project, make_step
 
 
 def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch) -> None:
@@ -1119,6 +1121,42 @@ def test_runtime_event_single_attempt_real_adapter_preserves_location_classifica
     assert adapter.requests[0].url.endswith(
         "/projects/proj_001/executions/00000000-0000-4000-8000-000000000001/events"
     )
+
+
+def test_decision_heartbeat_redirect_does_not_quarantine_authority(tmp_path) -> None:
+    identity = DecisionIdentity.from_headers(_decision_headers())
+    client = CairnClient("http://server/")
+    session = client._session()
+    gateway = _RuntimeRedirectAdapter(307, None, location="http://gateway.invalid/auth")
+    auth = _RuntimeRedirectAdapter(403, {"detail": "forbidden"})
+    session.mount("http://server/", gateway)
+    session.mount("http://gateway.invalid/", auth)
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project().project
+    worker = make_config().workers[0]
+    record = store.new_record(project, worker, "initial", "worker-id")
+    record.update(status="snapshot_pending", **{
+        "execution_id": identity.execution_id,
+        "lease_expires_at": identity.lease_expires_at,
+        **identity.basis(),
+        "project_epoch": identity.project_epoch,
+        "generation": identity.generation,
+    })
+
+    try:
+        result = client.heartbeat_decision(project.id, worker.name, identity, "heartbeat-key")
+    finally:
+        client.close()
+    persist_decision_admission_failure(
+        store, record, reason=f"authority_heartbeat_unresolved:{result.status_code}", heartbeat=result,
+    )
+
+    saved = store.load(project.id)
+    assert saved["status"] == "snapshot_pending", saved["reason"]
+    assert saved["reason"] == "authority_heartbeat_unresolved:307"
+    assert saved["authority_attempts"] == 1 and saved["retry_after"] > time.time()
+    assert len(gateway.requests) == 1 and gateway.requests[0].method == "POST"
+    assert auth.requests == []
 
 
 def test_decision_state_get_real_adapter_does_not_follow_redirect() -> None:

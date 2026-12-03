@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { apiRequest } from "./api.js";
+import { createTranslator, resolveLocalizedMessage } from "./i18n/core.js";
+import { pageLoadErrorDescriptor, traceLoadErrorDescriptor } from "./utils.js";
 
 
 test("apiRequest does not add a deadline to mutations that do not opt in", async (t) => {
@@ -33,7 +35,18 @@ test("apiRequest passes an opt-in timeout to fetch and rejects an expired GET", 
 
   const request = apiRequest("/project", { timeoutMs: 15000 });
   controller.abort(timeout);
-  await assert.rejects(request, (error) => error === timeout);
+  await assert.rejects(request, (error) => {
+    for (const descriptor of [
+      pageLoadErrorDescriptor(error, "projects.loadFailed"),
+      traceLoadErrorDescriptor(error, "trace.listLoadFailed"),
+      traceLoadErrorDescriptor(error, "trace.documentLoadFailed"),
+    ]) {
+      assert.equal(descriptor.messageKey, "api.readTimedOut");
+      assert.match(resolveLocalizedMessage(descriptor, createTranslator("en")), /timed out/i);
+      assert.match(resolveLocalizedMessage(descriptor, createTranslator("ko-KR")), /시간/);
+    }
+    return true;
+  });
 });
 
 
@@ -54,10 +67,78 @@ test("apiRequest does not turn an aborted response body into a successful or unc
       text: readBody,
     }));
     try {
-      await assert.rejects(apiRequest("/project", { timeoutMs: 15000 }), (error) => error === timeout);
+      await assert.rejects(apiRequest("/project", { timeoutMs: 15000 }), (error) => {
+        assert.equal(error.messageKey, "api.readTimedOut");
+        assert.ok(!error.uncertain);
+        return true;
+      });
     } finally {
       stubFetch.mock.restore();
       stubTimeout.mock.restore();
     }
   }
+});
+
+function withoutNativeDeadline(t) {
+  const timeout = Object.getOwnPropertyDescriptor(AbortSignal, "timeout");
+  const throwIfAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "throwIfAborted");
+  delete AbortSignal.timeout;
+  delete AbortSignal.prototype.throwIfAborted;
+  t.after(() => {
+    if (timeout) Object.defineProperty(AbortSignal, "timeout", timeout);
+    if (throwIfAborted) Object.defineProperty(AbortSignal.prototype, "throwIfAborted", throwIfAborted);
+  });
+}
+
+test("project reads reach fetch without AbortSignal.timeout and clear the timer only after the body", async (t) => {
+  withoutNativeDeadline(t);
+  let finishBody;
+  const body = new Promise((resolve) => { finishBody = resolve; });
+  const timer = t.mock.method(globalThis, "setTimeout", (_callback, delay) => {
+    assert.equal(delay, 15000);
+    return 123;
+  });
+  const clear = t.mock.method(globalThis, "clearTimeout", (id) => assert.equal(id, 123));
+  const fetch = t.mock.method(globalThis, "fetch", async (_path, { signal }) => {
+    assert.ok(signal instanceof AbortSignal);
+    return { status: 200, ok: true, headers: new Headers({ "Content-Type": "application/json" }), json: () => body };
+  });
+  const read = apiRequest("/projects", { timeoutMs: 15000 });
+  await Promise.resolve();
+  assert.equal(clear.mock.callCount(), 0, "receiving headers must not clear the body deadline");
+  finishBody([{ id: "project-1" }]);
+  assert.deepEqual(await read, [{ id: "project-1" }]);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(timer.mock.callCount(), 1);
+  assert.equal(clear.mock.callCount(), 1);
+});
+
+test("a fallback deadline interrupts the response body without throwIfAborted", async (t) => {
+  withoutNativeDeadline(t);
+  let expire;
+  t.mock.method(globalThis, "setTimeout", (callback) => { expire = callback; return 123; });
+  const clear = t.mock.method(globalThis, "clearTimeout", () => {});
+  t.mock.method(globalThis, "fetch", async (_path, { signal }) => ({
+    status: 200, ok: true, headers: new Headers({ "Content-Type": "text/plain" }),
+    text: () => new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(new TypeError("body interrupted")), { once: true });
+      expire();
+    }),
+  }));
+  await assert.rejects(apiRequest("/projects", { timeoutMs: 15000 }), { messageKey: "api.readTimedOut" });
+  assert.equal(clear.mock.callCount(), 1);
+});
+
+test("a server timeout detail is not translated as the app read deadline", async (t) => {
+  const message = "TimeoutError: upstream returned {deadline}";
+  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ detail: message }), {
+    status: 504, headers: { "Content-Type": "application/json" },
+  }));
+  await assert.rejects(apiRequest("/projects", { timeoutMs: 15000 }), (error) => {
+    assert.equal(error.status, 504);
+    for (const descriptor of [pageLoadErrorDescriptor(error, "projects.loadFailed"), traceLoadErrorDescriptor(error, "trace.listLoadFailed")]) {
+      assert.equal(resolveLocalizedMessage(descriptor, createTranslator("ko-KR")), message);
+    }
+    return true;
+  });
 });

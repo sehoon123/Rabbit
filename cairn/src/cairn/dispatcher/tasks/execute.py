@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 import time
@@ -51,6 +52,7 @@ from cairn.dispatcher.runtime.runtime_terminal import (
     report_runtime_terminal,
     report_runtime_terminal_best_effort,
     rollback_rejected_cleanup_attempt,
+    runtime_terminal_checkpoint,
     terminal_payload,
 )
 from cairn.dispatcher.tasks.common import (
@@ -74,6 +76,7 @@ LOG = logging.getLogger(__name__)
 
 MAX_TRACE_SWEEP_ATTEMPTS_PER_KIND = 2
 _TRACE_KINDS = ("execute", "decide")
+_SUBMIT_ADMISSION_RETRY = "submit_admission_retry"
 _SUMMARY_ADMISSION_RETRY = "summary_admission_retry"
 _RECOVERY_AUTHORITY_LOST = "recovery_authority_lost"
 
@@ -249,6 +252,8 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
                      tool_recovery_path=None,
                      resolved_local_command: tuple[str, ...] | None = None,
                      expected_submit_digest: str | None = None) -> str:
+    if cancellation is not None and cancellation.shutdown_requested:
+        return "cancelled"
     trace_recorder = TraceRecorder(worker)
     trace_spool = (
         prepare_trace_spool_best_effort(
@@ -298,7 +303,7 @@ def run_execute_task(config, client, container_manager, project, export_yaml, st
             spool=trace_spool,
             upload=(
                 outcome is not None
-                and outcome != "summary_pending"
+                and outcome not in {"submit_pending", "summary_pending"}
                 and (
                     trace_recorder.phase_count > initial_phase_count
                     or restored_sealed
@@ -423,14 +428,16 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
         )
         return result
 
-    record = recovery_store.for_step(project, step)
     if expected_submit_digest is not None:
-        stored, digest = recovery_store.load_with_digest(pid, step.id)
+        record, digest = recovery_store.load_with_digest(pid, step.id)
         if (
-            record is None or record.get("status") != "submit_pending"
-            or digest != expected_submit_digest or stored != record
+            digest != expected_submit_digest or record is None
+            or record.get("status") != "submit_pending"
+            or record.get("instance") != [project.project.created_at, step.created_at]
         ):
             return "needs_attention"
+    else:
+        record = recovery_store.for_step(project, step)
     if record is not None and isinstance(record.get("cleanup_observation"), dict):
         runtime_observation["cleanup_observation"] = dict(record["cleanup_observation"])
     if record is not None and record.get("reason") == "checkpoint_unreadable":
@@ -524,18 +531,25 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
     if record is not None and record.get("commit_key") != commit_key:
         checkpoint(status="needs_attention", reason="commit_key_changed")
         return "needs_attention"
+    submit_running_digest = None
     if record is not None and record.get("status") == "submit_pending":
         if expected_submit_digest is None or record["release_key"] != release_key:
             return "needs_attention"
+        running = {**record, "status": "running", "retry_after": 0}
+        if running.get("reason") == "submit_admission_heartbeat_unresolved":
+            running.pop("reason")
         # Only a still-exact pre-launch record may cross this boundary. No
         # backend work or heartbeat may start unless this write succeeds.
         try:
-            if not recovery_store.save_if_digest({**record, "status": "running"}, expected_submit_digest):
+            submit_running_digest = hashlib.sha256(recovery_store.encoded_checkpoint(running)).hexdigest()
+            if cancellation.shutdown_requested:
+                return "cancelled"
+            if not recovery_store.save_if_digest(running, expected_submit_digest):
                 return "needs_attention"
         except Exception:
             LOG.exception("Execute running checkpoint failed project=%s step=%s", pid, step.id)
             return "needs_attention"
-        record["status"] = "running"
+        record = running
     if record is None:
         if task_worker_identity is None:
             best_effort_release(
@@ -589,6 +603,7 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
             resolved_local_command=resolved_local_command,
             runtime_observation=runtime_observation,
             trace_recorder=trace_recorder,
+            pristine_submission=submit_running_digest is not None,
         )
     except Exception:
         LOG.exception("步骤检查点任务失败 项目=%s 步骤=%s", pid, step.id)
@@ -597,6 +612,38 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
         else:
             best_effort_release(client, pid, step.id, worker.name, identity, release_key)
             result = "failed"
+
+    if result == _SUBMIT_ADMISSION_RETRY and submit_running_digest is not None:
+        # This outcome is possible only at the initial heartbeat, before backend
+        # setup. Reopen just the pristine submission, never a replaced journal.
+        attempts = record.get("submit_admission_attempts", 0) + 1
+        cancelled = cancellation.is_cancelled
+        retry = not cancelled and attempts < config.tasks.execute.recovery_attempts
+        updated = {
+            **record,
+            "status": "submit_pending" if retry else "needs_attention",
+            "submit_admission_attempts": attempts,
+            "reason": (
+                "submit_admission_heartbeat_unresolved" if retry
+                else "submit_admission_cancelled" if cancelled
+                else "submit_admission_attempts_exhausted"
+            ),
+            "retry_after": time.time() + execute_recovery_retry_delay(attempts) if retry else 0,
+        }
+        try:
+            if not recovery_store.save_if_digest(updated, submit_running_digest):
+                return "needs_attention"
+        except Exception:
+            LOG.exception("Execute admission checkpoint failed project=%s step=%s", pid, step.id)
+            return "needs_attention"
+        if retry:
+            return "submit_pending"
+        record = updated
+        try:
+            best_effort_release(client, pid, step.id, worker.name, identity, release_key)
+        except Exception:
+            LOG.exception("Execute admission release failed project=%s step=%s", pid, step.id)
+        result = "cancelled" if cancelled else "failed"
 
     if result in {_SUMMARY_ADMISSION_RETRY, _RECOVERY_AUTHORITY_LOST}:
         # The pre-launch gate may have failed after the summary attempt was saved.
@@ -618,11 +665,15 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
                 pid, step.id, attempts, delay,
             )
             return "summary_pending"
-        # Keep the previous cleanup evidence and fence retries before best-effort release.
-        checkpoint(
-            status="needs_attention", reason=reason, summary_attempts=attempts,
-            retry_after=0, last_outcome="failed",
+        # Freeze the terminal event before release so a crash cannot lose it.
+        # Only the event journal is new; summary admission proves no cleanup.
+        terminal_updates = (
+            {"status": "needs_attention", "retry_after": 0} if record["runtime_terminal_recorded"]
+            else runtime_terminal_checkpoint(
+                record["runtime_seq"], terminal_payload("failed", reason), "needs_attention", "failed",
+            )
         )
+        checkpoint(**terminal_updates, reason=reason, summary_attempts=attempts, last_outcome="failed")
         try:
             release = best_effort_release(client, pid, step.id, worker.name, identity, release_key)
             release_outcome = {"status_code": release.status_code, "uncertain": release.uncertain}
@@ -774,6 +825,7 @@ def _run_pi_sdk_task(
     tool_recovery_store,
     tool_recovery_path,
     runtime_observation: dict[str, dict[str, object | None]],
+    pristine_submission: bool = False,
 ) -> str:
     lease = HeartbeatLease.for_step(
         client,
@@ -784,6 +836,8 @@ def _run_pi_sdk_task(
         config.runtime.interval,
     )
     if cancellation.is_cancelled or not lease.admit() or cancellation.is_cancelled:
+        if pristine_submission and not cancellation.is_cancelled and not _execute_heartbeat_authority_lost(lease):
+            return _SUBMIT_ADMISSION_RETRY
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
     lease.start()
@@ -994,11 +1048,13 @@ def _run_pi_sdk_task(
             lease.stop()
 
 
-def _summary_admission_failure(lease: HeartbeatLease) -> str:
+def _execute_heartbeat_authority_lost(lease: HeartbeatLease) -> bool:
     failure = lease.failure
-    if failure is not None and is_definitive_heartbeat_rejection(failure):
-        return _RECOVERY_AUTHORITY_LOST
-    return _SUMMARY_ADMISSION_RETRY
+    return failure is not None and is_definitive_heartbeat_rejection(failure)
+
+
+def _summary_admission_failure(lease: HeartbeatLease) -> str:
+    return _RECOVERY_AUTHORITY_LOST if _execute_heartbeat_authority_lost(lease) else _SUMMARY_ADMISSION_RETRY
 
 
 def _run_execute_task_once(
@@ -1018,6 +1074,7 @@ def _run_execute_task_once(
     resolved_local_command: tuple[str, ...] | None,
     runtime_observation=None,
     trace_recorder: TraceRecorder,
+    pristine_submission: bool = False,
 ) -> str:
     if recovery and recovery.get("payload"):
         checkpoint(commit_attempts=recovery.get("commit_attempts", 0) + 1)
@@ -1038,6 +1095,7 @@ def _run_execute_task_once(
             tool_recovery_store=tool_recovery_store,
             tool_recovery_path=tool_recovery_path,
             runtime_observation=runtime_observation if runtime_observation is not None else {},
+            pristine_submission=pristine_submission,
         )
 
     lease = HeartbeatLease.for_step(
@@ -1053,8 +1111,11 @@ def _run_execute_task_once(
     )
     # A replayed receipt was current before the running checkpoint CAS, not necessarily now.
     if cancellation.is_cancelled or not lease.admit() or cancellation.is_cancelled:
-        if recovering_summary and not cancellation.is_cancelled:
-            return _summary_admission_failure(lease)
+        if not cancellation.is_cancelled:
+            if recovering_summary:
+                return _summary_admission_failure(lease)
+            if pristine_submission and not _execute_heartbeat_authority_lost(lease):
+                return _SUBMIT_ADMISSION_RETRY
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
 

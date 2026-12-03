@@ -458,6 +458,22 @@ def reconcile_linux_cleanup_observation(observation: dict[str, Any], store) -> b
     return changed
 
 
+def runtime_terminal_checkpoint(
+    runtime_seq: int,
+    payload: dict[str, object | None],
+    post_event_status: str,
+    task_outcome: str,
+) -> dict[str, Any]:
+    return {
+        "status": "runtime_event_pending",
+        "runtime_event": {"runtime_seq": runtime_seq + 1, "type": "runtime_terminal", "payload": payload},
+        "post_event_status": post_event_status,
+        "runtime_event_outcome": task_outcome,
+        "runtime_delivery_blocked": False,
+        "retry_after": 0,
+    }
+
+
 def report_runtime_terminal(
     client: CairnClient,
     project_id: str,
@@ -471,21 +487,8 @@ def report_runtime_terminal(
     if record["runtime_terminal_recorded"]:
         raise ValueError("runtime terminal already recorded")
     if record.get("status") != "runtime_event_pending":
-        event = {
-            "runtime_seq": record["runtime_seq"] + 1,
-            "type": "runtime_terminal",
-            "payload": payload,
-        }
-        checkpoint(
-            status="runtime_event_pending",
-            runtime_event=event,
-            post_event_status=post_event_status,
-            runtime_event_outcome=task_outcome,
-            runtime_delivery_blocked=False,
-            retry_after=0,
-        )
-    else:
-        event = record["runtime_event"]
+        checkpoint(**runtime_terminal_checkpoint(record["runtime_seq"], payload, post_event_status, task_outcome))
+    event = record["runtime_event"]
 
     result = client.record_runtime_event(
         project_id,
@@ -511,9 +514,12 @@ def report_runtime_terminal(
             last_runtime_event_status=result.status_code,
         )
     else:
+        # A failed delivery must not erase the quarantine that the event records.
+        reason = record.get("reason")
+        quarantine = record["post_event_status"] == "needs_attention" and reason == event["payload"].get("reason")
         checkpoint(
             status="needs_attention",
-            reason="runtime_event_rejected",
+            reason=reason if quarantine and reason else "runtime_event_rejected",
             runtime_delivery_blocked=True,
             retry_after=0,
             last_runtime_event_status=result.status_code,

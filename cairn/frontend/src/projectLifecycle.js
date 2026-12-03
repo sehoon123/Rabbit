@@ -42,13 +42,19 @@ export function completeProjectDetailRequest(value, requestGeneration = 0) {
   return { status: "available", value, requestGeneration };
 }
 
+export function isTerminalProjectReadStatus(status) {
+  return status === 401 || status === 403 || status === 404;
+}
+
 export function failProjectDetailRequest(
   previous = INITIAL_PROJECT_DETAIL_REQUEST_STATE,
   requestGeneration = previous?.requestGeneration ?? 0,
+  httpStatus = null,
 ) {
   return {
     status: "unavailable",
-    value: previous?.value ?? null,
+    httpStatus,
+    value: isTerminalProjectReadStatus(httpStatus) ? null : previous?.value ?? null,
     requestGeneration,
   };
 }
@@ -598,6 +604,18 @@ export function projectCleanupPending(project) {
     && project.execution_cleanup_pending === true;
 }
 
+function projectHasWorkingStep(project) {
+  const count = project?.working_step_count ?? project?.working_intent_count;
+  return Number.isSafeInteger(count) && count > 0;
+}
+
+export function projectListActionBlockReason(project, action, listStale) {
+  if (listStale) return { messageKey: "projects.listRefreshPending" };
+  if (projectCleanupPending(project)) return { messageKey: "lifecycle.unsettledActionBlocked" };
+  if (action === "delete" && projectHasWorkingStep(project)) return { messageKey: "projects.deleteWorkingStep" };
+  return null;
+}
+
 export function needsInactiveReconciliationFollowUp(lifecycle) {
   return Boolean(lifecycle
     && !hasUnsettledExecution(lifecycle)
@@ -632,11 +650,10 @@ export function projectSummaryProgressState(project) {
   if (project?.status === "completed") return "completed";
   if (project?.status === "stopped") return "stopped";
   if (project?.status !== "active") return null;
-  const workingCount = project.working_step_count ?? project.working_intent_count ?? 0;
   const unclaimedCount = project.unclaimed_step_count ?? project.unclaimed_intent_count ?? 0;
   if (
     (project.decide !== null && project.decide !== undefined)
-    || (Number.isSafeInteger(workingCount) && workingCount > 0)
+    || projectHasWorkingStep(project)
   ) return "running";
   const knowledgeRevision = project.knowledge_revision;
   const acknowledgedKnowledgeRevision = project.acknowledged_knowledge_revision;

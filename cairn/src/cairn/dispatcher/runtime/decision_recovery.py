@@ -73,7 +73,7 @@ _ALLOWED_FIELDS = {
     "context_sha256", "cleanup_observation", "cleanup_payload",
     "cleanup_event_key", "cleanup_confirmed", "cleanup_event",
     "cleanup_post_event_status", "cleanup_retry_after",
-    "cleanup_delivery_blocked", "last_cleanup_event_status",
+    "cleanup_delivery_blocked", "last_cleanup_event_status", "context_budget_failure",
 }
 
 
@@ -391,6 +391,13 @@ class DecisionRecoveryStore:
         release_outcome = value.get("release_outcome")
         if release_outcome is not None and release_outcome not in _RELEASE_OUTCOMES:
             raise ValueError("invalid release_outcome")
+        if "context_budget_failure" in value and (
+            release_outcome != "snapshot_rejected"
+            or status not in {"release_pending", "authority_pending", "needs_attention", "done"}
+            or type(value["context_budget_failure"]) is not str
+            or not 1 <= len(value["context_budget_failure"]) <= _MAX_REASON
+        ):
+            raise ValueError("invalid context budget failure")
         authority_context = value.get("authority_context")
         if status == "authority_pending":
             if (

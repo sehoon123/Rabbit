@@ -68,6 +68,7 @@ from cairn.dispatcher.workers.health import HealthResult
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.tasks import common, decide, execute
 from cairn.dispatcher.tasks.common import write_conclude_result_with_fact_id
+from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 
 from conftest import (
     FakeClient,
@@ -2319,6 +2320,34 @@ def test_decision_with_unverifiable_legacy_cleanup_can_launch(monkeypatch, tmp_p
     assert caplog.text.count("Decision cleanup cannot be verified on this platform") == 1
 
 
+def test_decision_cleanup_sender_rejects_restored_legacy_linux_ledger(tmp_path) -> None:
+    config = make_config()
+    project = make_project()
+    _snapshot, identity, store, record = _decision_context(tmp_path, project, config)
+    legacy = {
+        "process_count": 1, "confirmed_count": 1, "confirmed_empty": True,
+        "pipes_drained": True, "supervisor_id": WINDOWS_JOB_CLEANUP_SUPERVISOR,
+    }
+    record.update(status="done", cleanup_observation=legacy, cleanup_payload=cleanup_payload(legacy))
+    store.save(record)
+
+    class Client(FakeClient):
+        def get_decision_state(self, project_id, identity):
+            return ApiResult(200, DecisionState(
+                project_id=project_id, execution_id=identity.execution_id,
+                owner_actor="service:dispatcher", project_epoch=identity.project_epoch,
+                generation=identity.generation, status="cancelled", current=False, project_status="active",
+            ))
+
+    client = Client(project)
+    decide.run_decision_receipt_recovery(
+        client, store, record, linux_store=LinuxSupervisorStore(tmp_path / "linux"),
+    )
+
+    assert client.runtime_events == []
+    assert store.load(project.project.id)["cleanup_confirmed"] is False
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="native Linux recovery")
 def test_native_decision_v1_cleanup_recovery_is_durably_quarantined(tmp_path) -> None:
     config = make_config()
@@ -3359,14 +3388,58 @@ def test_execute_summary_admission_retry_persists_backoff_and_exhausts_attempts(
             assert client.released == []
             now = saved["retry_after"]
         else:
-            assert saved["status"] == outcome == "needs_attention"
+            assert outcome == "needs_attention"
+            assert saved["status"] == "runtime_event_pending"
+            assert saved["post_event_status"] == "needs_attention"
             assert saved["reason"] == "recovery_attempts_exhausted"
             assert saved["retry_after"] == 0
-            assert not store.eligible(saved)
 
     assert client.released == [(pid, step.id, worker.name)]
     assert saved["release_outcome"] == {"status_code": 200, "uncertain": False}
     assert client.concluded == []
+
+
+@pytest.mark.parametrize(("heartbeat_status", "reason"), [
+    (409, "recovery_authority_lost"),
+    (503, "recovery_attempts_exhausted"),
+])
+@pytest.mark.parametrize("delivery_status", [200, 403, 503])
+def test_final_summary_admission_disposition_freezes_event_without_cleanup(
+    tmp_path, heartbeat_status, reason, delivery_status,
+) -> None:
+    config, project, identity, store, record = _execute_summary_recovery(tmp_path)
+    config.tasks.execute.recovery_attempts = 1
+    pid, step = project.project.id, project.steps[0]
+    worker = config.workers[0]
+    client = FakeClient(project)
+    client.step_heartbeat = lambda *_args: ApiResult(heartbeat_status)
+    containers = SimpleNamespace(ensure_running=lambda *_args: pytest.fail("must not start worker"))
+
+    assert execute.run_execute_task(
+        config, client, containers, project, "graph", step, worker, identity,
+        record["release_key"], record["commit_key"], TaskCancellation(), recovery_store=store,
+    ) == "needs_attention"
+    saved = store.load(pid, step.id)
+    assert saved["status"] == "runtime_event_pending"
+    assert saved["reason"] == reason
+    assert saved["post_event_status"] == "needs_attention"
+    assert saved["runtime_event"] == {
+        "runtime_seq": 1, "type": "runtime_terminal",
+        "payload": {"outcome": "failed", "exit_code": None, "reason": reason},
+    }
+    assert client.runtime_events == []
+
+    delivered = []
+    client.record_runtime_event = lambda *args: delivered.append(args) or ApiResult(delivery_status)
+    assert run_runtime_event_task(client, pid, step.id, store) == {
+        200: "delivered", 403: "needs_attention", 503: "pending",
+    }[delivery_status]
+    assert delivered == [(pid, identity, 1, "runtime_terminal", saved["runtime_event"]["payload"], record["runtime_terminal_key"])]
+    final = store.load(pid, step.id)
+    assert final["status"] == ("runtime_event_pending" if delivery_status == 503 else "needs_attention")
+    assert final["reason"] == reason
+    assert final["runtime_terminal_recorded"] is (delivery_status == 200)
+    assert final.get("cleanup_confirmed", False) is False
 
 
 @pytest.mark.parametrize("final_heartbeat_status", [200, 403, 409])
@@ -3423,7 +3496,8 @@ def test_execute_summary_recovery_runs_only_the_saved_session(
     assert saved["summary_attempts"] == 1
     if final_heartbeat_status != 200:
         assert outcome == "needs_attention"
-        assert saved["status"] == "needs_attention"
+        assert saved["status"] == "runtime_event_pending"
+        assert saved["post_event_status"] == "needs_attention"
         assert saved["reason"] == "recovery_authority_lost"
         assert saved.get("cleanup_observation") is None
         assert launched == []

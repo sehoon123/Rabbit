@@ -190,7 +190,7 @@ export function pageLoadErrorDescriptor(error, fallbackKey) {
 }
 
 export function traceLoadErrorDescriptor(error, fallbackKey) {
-  return error?.message
+  return error?.message && error.messageKey !== "api.readTimedOut"
     ? { message: error.message, uncertain: error.uncertain }
     : errorMessageDescriptor(error, { messageKey: fallbackKey });
 }

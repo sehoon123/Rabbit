@@ -694,6 +694,11 @@ def _restore_decision_cleanup_observation(
         runtime_observation["cleanup_observation"] = deepcopy(stored_observation)
 
 
+def legacy_linux_decision_cleanup_ledger(record: dict, linux_store) -> bool:
+    observation = record.get("cleanup_observation")
+    return linux_store is not None and isinstance(observation, dict) and observation.get("version") != 2
+
+
 def _deliver_decision_cleanup(
     client: CairnClient,
     store: DecisionRecoveryStore,
@@ -708,7 +713,7 @@ def _deliver_decision_cleanup(
     payload = record.get("cleanup_payload")
     if payload is None or record.get("cleanup_confirmed") is True:
         return "delivered"
-    if record.get("cleanup_delivery_blocked") is True:
+    if record.get("cleanup_delivery_blocked") is True or legacy_linux_decision_cleanup_ledger(record, linux_store):
         return "needs_attention"
     if record.get("status") in {
         "commit_pending", "release_pending", "authority_pending",
@@ -896,6 +901,8 @@ def run_decide_task(
     recovery_store: DecisionRecoveryStore,
     resolved_local_command: tuple[str, ...] | None = None,
 ) -> str:
+    if cancellation is not None and cancellation.shutdown_requested:
+        return "cancelled"
     trace_recorder = TraceRecorder(worker)
     trace_spool = prepare_trace_spool_best_effort(
         trace_recorder,
@@ -985,18 +992,14 @@ def _run_decide_task(
     _restore_decision_cleanup_observation(record, runtime_observation)
     observation = record.get("cleanup_observation")
     linux_store = getattr(container_manager, "linux_supervisor_store", None)
-    if (
-        isinstance(observation, dict) and observation.get("version") != 2 and linux_store is not None
-        and not (record["status"] == "running" and cancellation.is_cancelled)
-    ):
-        record.update(
-            status="needs_attention",
-            reason="legacy_cleanup_observation_unresolved",
-            retry_after=0,
-            cleanup_delivery_blocked=True,
-        )
-        recovery_store.save(record)
-        return "needs_attention"
+    if legacy_linux_decision_cleanup_ledger(record, linux_store):
+        record["cleanup_delivery_blocked"] = True
+        if not (record["status"] == "running" and cancellation.is_cancelled):
+            record.update(status="needs_attention", reason="legacy_cleanup_observation_unresolved", retry_after=0)
+            recovery_store.save(record)
+            return "needs_attention"
+        # An exact cancellation may still release authority. _release_pending
+        # saves the delivery block before making the release request.
     if record.get("release_key") != release_key or record.get("commit_key") != commit_key:
         record.update(status="needs_attention", reason="recovery_key_changed")
         recovery_store.save(record)

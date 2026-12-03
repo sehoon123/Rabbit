@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { createTranslator, DICTIONARIES, resolveLocalizedMessage } from "./core.js";
+import { projectListActionBlockReason } from "../projectLifecycle.js";
 import {
   TASK_TYPES,
   auditRowModel,
@@ -590,7 +591,7 @@ test("project and campaign evidence models preserve raw identity without pretran
   assert.strictEqual(campaignModel.lead, campaign.lead);
   assert.deepEqual(project, projectBefore);
   assert.deepEqual(campaign, campaignBefore);
-  assert.match(projectsSource, /if \(isCurrentRequest\(\)\) \{\s*projectsRef\.current = nextProjects;\s*setProjects\(nextProjects\);/);
+  assert.match(projectsSource, /if \(isCurrentRequest\(\)\) \{\s*projectsRef\.current = nextProjects;\s*listConfirmationSequence\.current = confirmationAtIssue;\s*setProjects\(nextProjects\);/);
   assert.match(projectsSource, /const evidence = projectCardEvidenceModel\(project\);/);
   assert.match(projectsSource, /<strong>\{evidence\.title\}<\/strong>/);
   assert.match(projectsSource, /id: evidence\.id,/);
@@ -667,7 +668,12 @@ test("ProjectsPage, ProjectCard, and ProjectCampaignPreview use literal dictiona
   const literalReferencedKeys = [...projectsSource.matchAll(/["']([A-Za-z][A-Za-z0-9_.]*\.[A-Za-z0-9_.]+)["']/g)]
     .map((match) => match[1])
     .filter((key) => Object.hasOwn(DICTIONARIES.en, key) || Object.hasOwn(DICTIONARIES["ko-KR"], key));
-  const keys = [...new Set([...literalCallKeys, ...descriptorKeys, ...literalReferencedKeys])];
+  const actionKeys = [
+    projectListActionBlockReason({}, "reopen", true),
+    projectListActionBlockReason({ status: "completed", execution_cleanup_pending: true }, "reopen", false),
+    projectListActionBlockReason({ working_step_count: 1 }, "delete", false),
+  ].map((reason) => reason.messageKey);
+  const keys = [...new Set([...literalCallKeys, ...descriptorKeys, ...literalReferencedKeys, ...actionKeys])];
   const requiredDescriptorKeys = [
     "projects.loadFailed",
     "projects.deleteTitle",
@@ -675,6 +681,8 @@ test("ProjectsPage, ProjectCard, and ProjectCampaignPreview use literal dictiona
     "projects.deleteConfirm",
     "projects.deleted",
     "projects.reopened",
+    "projects.listRefreshPending",
+    "projects.deleteWorkingStep",
     "lifecycle.unsettledActionBlocked",
   ];
 

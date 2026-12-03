@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
 import threading
 
@@ -10,17 +11,28 @@ LOG = logging.getLogger(__name__)
 
 
 class TaskCancellation:
-    def __init__(self) -> None:
+    def __init__(self, *, shutdown_requested: Callable[[], bool] | None = None) -> None:
         self._lock = threading.Lock()
         self._process: ExecProcess | None = None
         self._reason: str | None = None
+        self._shutdown_requested = shutdown_requested
+
+    @property
+    def shutdown_requested(self) -> bool:
+        return self._shutdown_requested is not None and self._shutdown_requested()
+
+    def _reason_locked(self) -> str | None:
+        if self._reason is not None:
+            return self._reason
+        return "dispatcher_shutdown" if self.shutdown_requested else None
 
     def attach_process(self, process: ExecProcess | None) -> None:
         with self._lock:
             self._process = process
-            if process is not None and self._reason is not None:
+            reason = self._reason_locked()
+            if process is not None and reason is not None:
                 # Latch the process-local veto before exposing the attachment.
-                process.cancel(self._reason)
+                process.cancel(reason)
 
     def cancel(self, reason: str) -> bool:
         with self._lock:
@@ -50,4 +62,4 @@ class TaskCancellation:
     @property
     def reason(self) -> str | None:
         with self._lock:
-            return self._reason
+            return self._reason_locked()

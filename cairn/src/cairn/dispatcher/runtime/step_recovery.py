@@ -49,6 +49,14 @@ _SDK_FINISH_PRE_EVENT_ATTENTION_REASONS = {
 }
 
 
+def _wire_safe_idempotency_key(value: object) -> bool:
+    return (
+        isinstance(value, str) and 1 <= len(value) <= 128 and value == value.strip()
+        and all(character == '\t' or ' ' <= character <= '~' or '\x80' <= character <= '\xff'
+                for character in value)
+    )
+
+
 def execute_recovery_retry_delay(attempts: int) -> int:
     return min(300, 5 * (2 ** min(attempts, 6)))
 
@@ -272,10 +280,12 @@ class StepRecoveryStore:
                 or type(value['project_epoch']) is not int
                 or type(value['generation']) is not int
                 or type(value.get('graph_yaml')) is not str
-                or any(len(value[key]) > 128 for key in ('submission_key', 'release_key', 'commit_key'))
-                or ('cleanup_event_key' in value and (
-                    type(value['cleanup_event_key']) is not str or not 1 <= len(value['cleanup_event_key']) <= 128
+                or any(not _wire_safe_idempotency_key(value[key]) for key in (
+                    'submission_key', 'release_key', 'commit_key', 'runtime_terminal_key',
                 ))
+                or ('cleanup_event_key' in value and not _wire_safe_idempotency_key(value['cleanup_event_key']))
+                or type(value.get('submit_admission_attempts', 0)) is not int
+                or value.get('submit_admission_attempts', 0) < 0
                 or runtime_seq != 0 or value['runtime_terminal_recorded'] or has_cleanup_evidence(value)
                 or value.get('summary_attempts', 0) != 0 or value.get('commit_attempts', 0) != 0
                 or any(value.get(field) is not None for field in (
