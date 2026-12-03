@@ -30,7 +30,7 @@ CapacityPolicy = Literal[
     "rabbit:decision-context:selected-v4", "rabbit:decision-context:selected-v5",
     "rabbit:decision-snapshot:freeze-v1", "rabbit:evidence-projection:capacity-v1",
 ]
-CapacitySource = Literal["freeze", "retained_apply", "prospective_apply", "dispatcher"]
+CapacitySource = Literal["freeze", "retained_apply", "prospective_apply", "dispatcher", "scheduling_read"]
 
 Counter = Annotated[int, Field(ge=0, le=2**53 - 1)]
 SnapshotDigest = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
@@ -89,11 +89,15 @@ class CapacityBasis(CapacityMeasurement):
         if self.policy != EVIDENCE_CAPACITY_POLICY and self.snapshot_sha256 is None:
             raise ValueError("serialized capacity basis requires a snapshot digest")
         execution = (self.execution_id, self.generation, self.input_snapshot_sha256)
-        if self.source == "freeze":
+        if self.source in ("freeze", "scheduling_read"):
             if any(value is not None for value in execution) or self.policy == SELECTED_DECISION_CONTEXT_POLICY:
-                raise ValueError("freeze basis does not name an execution or selected policy")
+                raise ValueError("pre-claim basis does not name an execution or selected policy")
         elif any(value is None for value in execution):
             raise ValueError("capacity basis requires an execution identity")
+        if self.source == "scheduling_read" and (
+            self.policy != EVIDENCE_CAPACITY_POLICY or self.snapshot_sha256 is not None
+        ):
+            raise ValueError("scheduling read basis requires an unserialized evidence projection refusal")
         if (self.source == "prospective_apply") != (self.apply_request_sha256 is not None):
             raise ValueError("prospective capacity basis requires an Apply request digest")
         if self.source == "dispatcher" and (
@@ -113,4 +117,18 @@ class DecisionCapacityReport(BaseModel):
     def validate_policy(self) -> "DecisionCapacityReport":
         if self.measurement.policy != SELECTED_DECISION_CONTEXT_POLICY:
             raise ValueError("only selected-v4 capacity can be reported")
+        return self
+
+
+class SchedulingCapacityReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    project_created_at: Annotated[str, Field(min_length=1, max_length=64)]
+    project_epoch: Counter
+    measurement: CapacityMeasurement
+
+    @model_validator(mode="after")
+    def validate_policy(self) -> "SchedulingCapacityReport":
+        if self.measurement.policy != EVIDENCE_CAPACITY_POLICY:
+            raise ValueError("only evidence projection capacity can be reported before claim")
         return self

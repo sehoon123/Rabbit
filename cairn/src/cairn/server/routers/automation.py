@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 
-from cairn.context_capacity import DecisionCapacityReport
+from cairn.context_capacity import DecisionCapacityReport, SchedulingCapacityReport
 from cairn.server.automation import (
     DecisionCommandResult,
     PlanCommitResult,
@@ -34,7 +34,10 @@ from cairn.server.models import (
     PlanDeltaRequest,
     ProjectMeta,
 )
-from cairn.server.project_review_admission import capacity_review_refusal
+from cairn.server.project_review_admission import (
+    capacity_review_refusal,
+    report_scheduling_capacity,
+)
 
 _MAX_APPLY_BODY_BYTES = 1024 * 1024
 _MAX_CAPACITY_REPORT_BYTES = 1024
@@ -398,6 +401,20 @@ async def capacity_report(
         report_decision_capacity, project_id=project_id, execution_id=execution, actor_id=actor_id,
         project_epoch=project_epoch, generation=generation, report=report,
     )
+    return Response(status_code=204)
+
+
+@router.post("/projects/{project_id}/scheduling/capacity-report", status_code=204)
+async def scheduling_capacity_report(project_id: str, request: Request):
+    _require_internal_actor(request)
+    try:
+        body_bytes = await _read_bounded_body(request, _MAX_CAPACITY_REPORT_BYTES)
+        if body_bytes is None:
+            raise ValueError("capacity report exceeds its byte limit")
+        report = SchedulingCapacityReport.model_validate(strict_json_loads(body_bytes))
+    except (ClientDisconnect, RecursionError, TypeError, ValueError) as exc:
+        raise capacity_review_refusal() from exc
+    await run_in_threadpool(report_scheduling_capacity, project_id=project_id, report=report)
     return Response(status_code=204)
 
 

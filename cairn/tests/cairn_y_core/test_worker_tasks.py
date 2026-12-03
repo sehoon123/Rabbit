@@ -2279,6 +2279,7 @@ def test_decide_final_admission_renews_before_start_and_commit_clears_attempts(
             "X-Rabbit-Planning-Revision": str(renewed.planning_revision),
             "X-Rabbit-Event-Seq": str(renewed.event_seq),
             "X-Rabbit-Snapshot-SHA256": renewed.snapshot_sha256,
+            "X-Rabbit-Receipt-Replayed": "false",
         })
 
     client.heartbeat_decision = heartbeat  # type: ignore[method-assign]
@@ -2512,6 +2513,7 @@ def test_live_decision_renewed_lease_publishes_linux_cleanup_before_return(
             "X-Rabbit-Planning-Revision": str(renewed.planning_revision),
             "X-Rabbit-Event-Seq": str(renewed.event_seq),
             "X-Rabbit-Snapshot-SHA256": renewed.snapshot_sha256,
+            "X-Rabbit-Receipt-Replayed": "false",
         })
 
     client.heartbeat_decision = heartbeat  # type: ignore[method-assign]
@@ -2638,6 +2640,7 @@ def test_decide_post_renewal_veto_during_final_lease_save_never_starts_process(
             "X-Rabbit-Planning-Revision": str(renewed.planning_revision),
             "X-Rabbit-Event-Seq": str(renewed.event_seq),
             "X-Rabbit-Snapshot-SHA256": renewed.snapshot_sha256,
+            "X-Rabbit-Receipt-Replayed": "false",
         })
 
     client.heartbeat_decision = heartbeat  # type: ignore[method-assign]

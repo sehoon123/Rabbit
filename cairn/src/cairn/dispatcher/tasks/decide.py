@@ -643,8 +643,10 @@ def _admit_running_decision(
     store: DecisionRecoveryStore,
     record: dict,
     identity: DecisionIdentity,
+    *,
+    require_fresh: bool = False,
 ) -> DecisionIdentity | None:
-    """Synchronously renew and durably bind fresh authority before worker setup."""
+    """Durably bind a renewed lease; process admission also requires a fresh receipt."""
     try:
         heartbeat = client.heartbeat_decision(
             record["project_id"], record["worker"], identity,
@@ -658,6 +660,12 @@ def _admit_running_decision(
 
     if heartbeat is None or not heartbeat.ok:
         persist_decision_admission_failure(store, record, reason=failure_reason, heartbeat=heartbeat)
+        return None
+    if require_fresh and (
+        heartbeat.status_code != 200 or heartbeat.headers.get("X-Rabbit-Receipt-Replayed") != "false"
+    ):
+        # A replay proves a past renewal, not authority to release a process now.
+        persist_decision_admission_failure(store, record, reason="admission_heartbeat_not_fresh")
         return None
 
     try:
@@ -1268,7 +1276,7 @@ def _run_decide_task(
                     )
                     return False
                 final_identity = _admit_running_decision(
-                    client, recovery_store, record, identity,
+                    client, recovery_store, record, identity, require_fresh=True,
                 )
                 if final_identity is None:
                     pre_start_outcome = (

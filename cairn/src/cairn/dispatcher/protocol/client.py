@@ -19,7 +19,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 
-from cairn.context_capacity import DecisionCapacityReport
+from cairn.context_capacity import DecisionCapacityReport, SchedulingCapacityReport
 from cairn.dispatcher.runtime.project_review import (
     ProjectInstance,
     ProjectReviewInterlock,
@@ -711,12 +711,15 @@ class ProjectEvidenceHistoryInvalid(ProjectEvidenceProjectionUnavailable):
 
 
 class ProjectEvidenceProjectionTooLarge(ProjectEvidenceProjectionUnavailable):
-    def __init__(self, project_id: str):
+    def __init__(
+        self, project_id: str, *, capacity_report: SchedulingCapacityReport | None = None,
+    ):
         super().__init__(
             project_id,
             status_code=413,
             code="EVIDENCE_PROJECTION_TOO_LARGE",
         )
+        self.capacity_report = capacity_report
 
 
 def validate_scheduling_project_response(
@@ -1129,15 +1132,18 @@ def _project_evidence_projection_unavailable(
     data: Any,
     project_id: str,
 ) -> ProjectEvidenceProjectionUnavailable | None:
-    code = (
-        data["detail"].get("code")
-        if isinstance(data, dict) and isinstance(data.get("detail"), dict)
-        else None
-    )
+    detail = data.get("detail") if isinstance(data, dict) else None
+    if not isinstance(detail, dict):
+        return None
+    code = detail.get("code")
     if status_code == 409 and code == "INVALID_EVIDENCE_HISTORY":
         return ProjectEvidenceHistoryInvalid(project_id)
     if status_code == 413 and code == "EVIDENCE_PROJECTION_TOO_LARGE":
-        return ProjectEvidenceProjectionTooLarge(project_id)
+        try:
+            report = SchedulingCapacityReport.model_validate(detail.get("capacity_report"))
+        except ValueError:
+            report = None
+        return ProjectEvidenceProjectionTooLarge(project_id, capacity_report=report)
     return None
 
 
@@ -1258,12 +1264,8 @@ class CairnClient:
             timeout=self._timeout,
         )
         if response.status_code in {409, 413}:
-            try:
-                body = response.json()
-            except (TypeError, ValueError, RecursionError):
-                body = None
             projection_error = _project_evidence_projection_unavailable(
-                response.status_code, body, project_id
+                response.status_code, self._response_json(response).data, project_id,
             )
             if projection_error is not None:
                 raise projection_error
@@ -1281,6 +1283,14 @@ class CairnClient:
 
     def get_project_for_scheduling(self, project_id: str) -> SchedulingProjectDetail:
         return self._get_project_scheduling_page(project_id)
+
+    def report_scheduling_capacity(
+        self, project_id: str, report: SchedulingCapacityReport,
+    ) -> ApiResult:
+        return self._post_without_redirects(
+            f"/projects/{project_id}/scheduling/capacity-report",
+            json=report.model_dump(mode="json"), headers={},
+        )
 
     def get_project_scheduling_page(
         self,

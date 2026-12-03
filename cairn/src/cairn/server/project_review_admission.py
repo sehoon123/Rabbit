@@ -12,7 +12,7 @@ from typing import Literal
 import anyio
 from fastapi import HTTPException
 
-from cairn.context_capacity import CapacityBasis, CapacityMeasurement
+from cairn.context_capacity import CapacityBasis, CapacityMeasurement, SchedulingCapacityReport
 from cairn.server.db import get_conn
 from cairn.server.project_review import (
     ClaimBudgetTrip,
@@ -35,7 +35,7 @@ from cairn.server.project_review_storage import (
     remember_storage_observation,
     storage_policy,
 )
-from cairn.server.services import utcnow
+from cairn.server.services import build_project_detail, get_project_or_404, utcnow
 
 LOG = logging.getLogger(__name__)
 
@@ -312,6 +312,32 @@ def review_write_transaction(project_id: str) -> Iterator[tuple[sqlite3.Connecti
         raise _review_refusal("storage_unavailable") from exc
     if denial is not None:
         raise denial
+
+
+def report_scheduling_capacity(*, project_id: str, report: SchedulingCapacityReport) -> None:
+    """Reproduce the scheduling projection's refusal without entering fresh-work admission."""
+    with review_write_transaction(project_id) as (conn, review):
+        try:
+            project = get_project_or_404(conn, project_id)
+            if (
+                project["status"] != "active"
+                or (project["created_at"], project["project_epoch"])
+                != (report.project_created_at, report.project_epoch)
+            ):
+                raise ValueError("scheduling capacity report is not for the current active project instance")
+            build_project_detail(conn, project_id, project_row=project)
+        except ProjectionCapacityError as exc:
+            measurement = exc.measurement
+        except (HTTPException, KeyError, RecursionError, sqlite3.Error, TypeError, ValueError) as exc:
+            raise capacity_review_refusal() from exc
+        else:
+            raise capacity_review_refusal()
+        if measurement != report.measurement:
+            raise capacity_review_refusal()
+        review.refuse_capacity(CapacityBasis(
+            **measurement.model_dump(), source="scheduling_read",
+            project_created_at=project["created_at"], snapshot_sha256=None,
+        ))
 
 
 @dataclass(frozen=True, slots=True)

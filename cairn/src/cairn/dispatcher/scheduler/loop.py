@@ -36,6 +36,7 @@ from cairn.dispatcher.protocol.client import (
     DecisionIdentity,
     ExecuteExecutionState,
     ExecuteIdentity,
+    ProjectEvidenceProjectionTooLarge,
     ProjectEvidenceProjectionUnavailable,
     ProtocolError,
     SchedulingMetadataUnavailable,
@@ -1201,6 +1202,16 @@ class DispatcherLoop:
             try:
                 scheduling = self.client.get_project_for_scheduling(summary.id)
             except ProjectEvidenceProjectionUnavailable as exc:
+                if (
+                    isinstance(exc, ProjectEvidenceProjectionTooLarge)
+                    and (report := exc.capacity_report) is not None
+                    and summary.status == "active"
+                    and not summary.project_review_held
+                    and not self._project_review_blocks(summary)
+                    and (report.project_created_at, report.project_epoch)
+                    == (summary.created_at, summary.project_epoch)
+                ):
+                    self.client.report_scheduling_capacity(summary.id, report)
                 self._log_changed(
                     f"project:{summary.id}:evidence_projection_unavailable",
                     logging.ERROR,

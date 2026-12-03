@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 import rfc8785
 
+from cairn.context_capacity import EVIDENCE_CAPACITY_POLICY, SchedulingCapacityReport
 from cairn.project_context_files import ensure_project_context_file
 from cairn.server.automation import (
     _STATUS_EVENT_TIMESTAMP_PROJECTION,
@@ -67,6 +68,7 @@ from cairn.server.models import (
     UpdateProjectStatusRequest,
 )
 from cairn.server.project_review_admission import (
+    ProjectionCapacityError,
     project_review_blocks_fresh_work,
     review_write_transaction,
 )
@@ -449,6 +451,7 @@ def _read_project_work_availability(
 @router.get("/projects/{project_id}", response_model=LiveProjectDetail)
 def get_project(
     project_id: str,
+    request: Request,
     response: Response,
     include_evidence: bool = True,
     scheduling_step_offset: str | None = None,
@@ -473,9 +476,25 @@ def get_project(
         expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
         project = get_project_or_404(conn, project_id)
-        detail = build_project_detail(
-            conn, project_id, project_row=project, include_evidence=include_evidence
-        )
+        try:
+            detail = build_project_detail(
+                conn, project_id, project_row=project, include_evidence=include_evidence
+            )
+        except ProjectionCapacityError as exc:
+            if (
+                page_offset == 0 and project["status"] == "active"
+                and getattr(request.state, "auth_kind", None) == "internal"
+                and exc.measurement.policy == EVIDENCE_CAPACITY_POLICY
+                and isinstance(exc.detail, dict)
+            ):
+                report = SchedulingCapacityReport(
+                    project_created_at=project["created_at"], project_epoch=project["project_epoch"],
+                    measurement=exc.measurement,
+                )
+                raise HTTPException(exc.status_code, exc.detail | {
+                    "capacity_report": report.model_dump(mode="json"),
+                }) from exc
+            raise
         scheduling = conn.execute(f"""
             SELECT
                 COUNT(*) FILTER (WHERE {EXECUTE_CANDIDATE_SQL}) AS unclaimed_step_count,

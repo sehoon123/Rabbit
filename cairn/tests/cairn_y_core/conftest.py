@@ -337,6 +337,7 @@ class FakeClient:
             "X-Rabbit-Planning-Revision": str(identity.planning_revision),
             "X-Rabbit-Event-Seq": str(identity.event_seq),
             "X-Rabbit-Snapshot-SHA256": identity.snapshot_sha256,
+            "X-Rabbit-Receipt-Replayed": "false",
         })
 
     def apply_plan(
