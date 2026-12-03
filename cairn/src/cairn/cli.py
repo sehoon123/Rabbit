@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import signal
+import sqlite3
 
 import click
 import uvicorn
@@ -77,6 +78,41 @@ def migrate(db_path: str):
         raise click.ClickException(str(exc)) from exc
     state = "applied" if applied else "already current"
     click.echo(f"Database migration {db.LATEST_SCHEMA_VERSION} {state}.")
+
+
+@main.command("enroll-project-review")
+@click.option("--db-path", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
+@click.option("--project-id", required=True)
+@click.option(
+    "--coverage-start-event-seq", type=click.IntRange(min=0), required=True,
+    help="Attested current event sequence at quiescence",
+)
+@click.option("--coverage-started-utc", required=True, help="Attested cut time (YYYY-MM-DDTHH:MM:SSZ)")
+@click.option(
+    "--confirm-dispatch-quiescent", is_flag=True, required=True,
+    help="Attest dispatch is quiescent, other writers are stopped, and no claims occurred since the cut",
+)
+def enroll_project_review(
+    db_path: Path, project_id: str, coverage_start_event_seq: int,
+    coverage_started_utc: str, confirm_dispatch_quiescent: bool,
+):
+    """Enroll one project offline as the local database owner; stop all writers first."""
+    from cairn.server.project_review import ReviewStateError
+    from cairn.server.project_review_enrollment import enroll_project_review_offline
+
+    try:
+        ledger = enroll_project_review_offline(
+            db_path=db_path, project_id=project_id, coverage_started_utc=coverage_started_utc,
+            coverage_start_event_seq=coverage_start_event_seq, confirm_dispatch_quiescent=confirm_dispatch_quiescent,
+        )
+    except (db.SchemaMigrationError, ReviewStateError, OSError, sqlite3.Error, UnicodeError) as exc:
+        raise click.ClickException(f"Project review enrollment refused: {exc}") from exc
+    click.echo(json.dumps({
+        "project_id": ledger.project_id, "project_epoch": ledger.project_epoch, "event_seq": ledger.event_seq,
+        "previous_state": "unprotected", "state": ledger.state, "review_revision": ledger.review_revision,
+        "coverage_started_utc": ledger.coverage_started_utc, "coverage_start_event_seq": ledger.coverage_start_event_seq,
+        "enrolled_at": ledger.last_evaluated_utc, "fresh_claims_since_coverage": ledger.fresh_claims_since_coverage,
+    }, indent=2))
 
 
 @main.command()

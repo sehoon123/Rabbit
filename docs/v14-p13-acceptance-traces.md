@@ -20,6 +20,14 @@ Finding numbers refer to Astra's V14 challenge. Test modules below are under
 | Same milestone test, `[corrected]` and `[old_evidence_delayed_approval]` | F4, F12 | Revocation removes credit without adding a later anchor. Delayed approval of old evidence uses that evidence's timestamp, not the newer approval. Both give elapsed holds at their corresponding cutoffs without issuing the next claim. |
 | `test_project_review_acceptance_controls.py::test_89_90_goal_boundary_uses_typed_capacity_not_silent_denial[89-fit]` and `[90-refuse]` | F11, F12 | Both server freezes succeed. In the shared growth fixture (10,000 Facts and one open Step), the 89-Goal required prefix fits at 32,735 UTF-8 bytes without omitting required Goals or work. At 90 Goals the first refusal is `global_progress_overview` at 32,897 bytes against 32,768. The host reports it against the frozen digest; the server independently records and returns a typed `context_capacity_exhausted` refusal without another grant or any evidence change. The same report and claim receipts can be recovered without extending authority. This is not a universal Goal count limit. |
 
+**Milestone result, not a shipped pre-hold workflow.** The milestone fixture
+writes its attestation directly to the ledger. Verified progress cannot be
+recorded through shipped operator surfaces while work is eligible:
+`criterion_verified` requires `under_review`, and entering review requires a
+hold. Even with credible progress evidence, four hours on an unresolved root
+on the shipped path measures observation age, not proven stagnation. See
+[enrollment day](v14-release-procedure.md#enrollment-day-explicit-opt-in-offline).
+
 ## What the 66-hour shape establishes
 
 Both fixtures have **230 Fact rows, 241 Step rows spanning 66 hours, one open

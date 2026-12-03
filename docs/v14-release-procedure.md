@@ -31,6 +31,118 @@ rehearsal performed after the initial release.
    origin cannot serve while the writers are stopped), and the dispatcher log.
 10. Record the rollback pair: the database backup path and the release commit.
 
+## Enrollment day (explicit opt-in, offline)
+
+Installing or migrating the brake enrolls **no** projects, and project creation
+still does not enroll one. A project without membership is **unprotected by
+this brake**. A session-authenticated `GET /projects/{id}/review/v1` returns 404
+for an existing, unenrolled project; a false `project_review_held` summary does
+not distinguish unenrolled from observed. Enroll one selected instance before
+relying on the brake. Rehearse the command and readback on an isolated copy.
+
+1. **Establish quiescence before taking the cut.** Disable new dispatch first;
+   keep it off when creating a new project for enrollment. For existing work,
+   drain in-flight Decide and Execute work and any compatibility leases through
+   the normal release, Stop, and cleanup paths as applicable. Verify there are
+   no pending launches or still-running external workers for the selected
+   project. Stop the dispatcher, API server, and all other database writers;
+   keep them stopped through the offline write. Take a consistent backup of the selected
+   database including WAL. A stopped service, a Stop receipt, and expiry are
+   not process-exit or cleanup proof.
+2. **Attest the cut yourself.** As the local POSIX account that owns the database
+   file, with SQLite write access to the database and its directory, select the
+   explicit deployment database path. Keep that path under operator control;
+   do not give workers access. With writers still off, independently verify the
+   project ID and instance (`created_at`) and read that project's current
+   `projects.event_seq`. Record the trusted UTC time of this quiescent cut to the
+   second, and confirm zero fresh claims after it. For example (replace the path
+   and project ID with the checked ones):
+
+   ```sh
+   DB=/absolute/deployment/path/rabbit.sqlite
+   sqlite3 -readonly -header "$DB" \
+     "SELECT id, created_at, project_epoch, event_seq FROM projects WHERE id = 'proj_001';"
+   date -u +%Y-%m-%dT%H:%M:%SZ
+   ```
+
+   Require exactly the intended row. Use the recorded sequence and time, not a
+   guess, a historical graph snapshot, or a value derived from Facts, Steps or
+   prior work. The event-sequence comparison is a fence, not proof there were
+   no claims; some compatibility grants do not emit a graph claim event. The
+   operator attests coverage and quiescence, which the database cannot prove.
+3. **Write and verify while offline.** Use the release CLI with the explicitly
+   checked `CUT_EVENT_SEQ` and `CUT_UTC` values from step 2:
+
+   ```sh
+   cairn enroll-project-review --db-path "$DB" --project-id proj_001 \
+     --coverage-start-event-seq "$CUT_EVENT_SEQ" --coverage-started-utc "$CUT_UTC" \
+     --confirm-dispatch-quiescent
+   ```
+
+   There is no HTTP or worker-token enrollment action. The CLI requires a
+   current migrated database; it refuses a busy writer, a recorded undrained
+   execution/lease, a changed sequence, an invalid cut, or any existing marker
+   or head (including a partial overlay). It does not repair, replace, re-arm,
+   or backfill. Under one `BEGIN IMMEDIATE` the CLI writes the membership marker
+   and zero-claim head and reads both back. A failed write or readback rolls back
+   both. Record the success JSON **after commit**: `previous_state: unprotected`
+   → `state: observed`, `review_revision: 0`, `fresh_claims_since_coverage: 0`,
+   and the matching `project_id`, `project_epoch`, `event_seq`,
+   `coverage_start_event_seq`, `coverage_started_utc`, and `enrolled_at`. No
+   pre-cut claim or progress is credited. Repeating the invocation refuses
+   without changing the cut, count, revision, or state. On failure, keep dispatch
+   off and investigate; do not just substitute the latest sequence after a
+   mismatch. Re-establish and attest a quiescent cut if enrollment did not commit.
+4. **Confirm the live view before enabling dispatch.** Start only the API server
+   on the verified database first, with other clients/dispatch still quiescent.
+   Using a session operator (not a worker token), read `GET /projects/{id}/review/v1`.
+   Match the returned project and coverage fields to the committed JSON. An
+   unchanged cut has `observed` at revision 0, no holds, and zero fresh claims.
+   The watchdog can already record a due hold, including after downtime; if
+   held, use review below. If missing, different or unavailable, keep dispatch
+   off and investigate. Observed means the brake is measuring covered work,
+   **not** that dispatch or any action is authorized.
+
+### Before the first hold
+
+The operator can read the compact review report and record ordinary operator
+evidence. **Verified progress cannot be recorded through shipped operator
+surfaces while work is eligible.** `criterion_verified` requires `under_review`,
+and `review_started` requires `held`. Ordinary evidence, a worker conclusion
+(including `supported`), or a worker's self-assessment is not a verification.
+The [independent milestone fixture](v14-p13-acceptance-traces.md#scenario-matrix)
+shows that an independently attested criterion can shift the elapsed anchor to
+its evidence time, but it writes the attestation directly; it is not an operator
+invocation. For an unresolved root on the shipped path, `last_verified_progress_at`
+is unknown before the first hold, and the four-hour clock measures **observation
+age since the cut**, including downtime, even if the operator already has
+credible progress evidence. An observation-age hold is a review prompt, not a
+finding of stagnation or an unreachable goal.
+
+### At and after the first hold
+
+The twelfth fresh claim project-wide commits its charge and the hold together
+if the elapsed cutoff is not already due. Its receipt is not permission to launch.
+At four hours for an unresolved root, the watchdog or a fresh admission check
+can latch the elapsed hold; if due when checking a prospective twelfth claim,
+including equality, elapsed wins and the claim is refused. Capacity,
+reconciliation or configured storage can hold earlier. Due time, server detection,
+and human observation are distinct. Use the report's hold reason, typed basis,
+and times; `hold_persisted: false` is a refusal without a confirmed durable hold.
+
+Fresh work and renewal are fenced. The dispatcher suppresses dispatch and may
+request cancellation and submit an epoch-bound Stop for a confirmed active hold.
+Verify lifecycle and cleanup independently; if Stop is unconfirmed, use the
+existing authenticated Stop/escalation path. Neither a hold nor Stop proves an
+external process exited. Valid historical receipt and cleanup paths remain.
+
+From `held`, the session operator can inspect the report and audit, issue
+`review_started`, and use the [P8 review commands](v14-p3-project-review-admission.md#p8-operator-review-route-matrix)
+to attest or revoke a criterion under review, record dispositions and close.
+Use the current `expected_review_revision` and the command's `Idempotency-Key`.
+`held` → `under_review` → `closed` never clears the hold or re-arms admission;
+verified evidence and closure do not permit Resume or fresh work.
+
 ## Matched-restore rehearsal (performed on isolated copies)
 
 - Restored `rabbit.sqlite.release-backup-v13` to a scratch path: schema V1–V13,

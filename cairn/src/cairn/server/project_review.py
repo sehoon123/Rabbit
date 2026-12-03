@@ -1,8 +1,7 @@
 """Review storage and policy for explicitly enrolled project instances.
 
-Migration enrolls nothing. Production enrollment belongs to the coordinated
-release procedure and later operator tooling; the enrollment writer has only
-fixture callers in this package.
+Migration enrolls nothing. The offline operator CLI establishes coverage
+explicitly under the release procedure.
 """
 
 from __future__ import annotations
@@ -803,8 +802,8 @@ def read_review_membership(conn: sqlite3.Connection, *, project_id: str) -> str 
 def enroll_project_review(
     conn: sqlite3.Connection, *, project_id: str, enrolled_at: str,
     coverage_started_utc: str, coverage_start_event_seq: int,
-) -> None:
-    """Initialize an explicitly attested cut; the caller owns BEGIN IMMEDIATE and rollback.
+) -> ReviewLedger:
+    """Initialize and read back an attested cut; the caller owns BEGIN IMMEDIATE and rollback.
 
     The caller must establish coverage independently (including zero claims since
     the cut). This cannot infer or backfill history from the graph or a migration.
@@ -835,10 +834,12 @@ def enroll_project_review(
     if (
         read_review_membership(conn, project_id=project_id) != enrolled_at
         or ledger.state != "observed" or ledger.review_revision != 0
+        or ledger.event_seq != coverage_start_event_seq
         or ledger.coverage_started_utc != coverage_started_utc or ledger.coverage_start_event_seq != coverage_start_event_seq
         or ledger.last_evaluated_utc != enrolled_at
     ):
         raise ReviewStateError("project review enrollment readback mismatch")
+    return ledger
 
 
 def _command_receipt(conn: sqlite3.Connection, submission: ReviewSubmission) -> ReviewCommandReceipt | None:

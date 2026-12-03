@@ -2,9 +2,9 @@
 
 The server admission brake owns authority. The dispatcher interlock below adds
 suppression, not permission. V16 installs the server-owned membership marker
-but enrolls no project. The coordinated release
-procedure (and later operator tooling) owns explicit enrollment with a verified
-coverage cut. Membership survives until whole-project deletion and is independent
+but enrolls no project. The [offline enrollment procedure](v14-release-procedure.md#enrollment-day-explicit-opt-in-offline)
+owns explicit enrollment with an operator-attested coverage cut.
+Membership survives until whole-project deletion and is independent
 of the review ledger. An absent marker after a successful lookup preserves legacy
 behavior; unreadable membership or missing/invalid governed coverage denies fresh
 work. An `observed` head is not itself authorization.
