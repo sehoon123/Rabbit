@@ -1,24 +1,34 @@
 """Typed, text-free measurements of Decision capacity refusals."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v4"
+FINDING_SUMMARY_DECISION_CONTEXT_POLICY: Final[Literal["rabbit:decision-context:selected-v4"]] = (
+    "rabbit:decision-context:selected-v4"
+)
+REVIEW_SHEET_DECISION_CONTEXT_POLICY: Final[Literal["rabbit:decision-context:selected-v5"]] = (
+    "rabbit:decision-context:selected-v5"
+)
+SELECTED_DECISION_CONTEXT_POLICY = FINDING_SUMMARY_DECISION_CONTEXT_POLICY
+MAX_DECISION_CONTEXT_UTF8_BYTES = 32 * 1024
+MAX_DECISION_RETRIEVAL_UTF8_BYTES = 16 * 1024
+MAX_DECISION_REVIEW_UTF8_BYTES = 6_144
+MAX_DECISION_REVIEW_HISTORY_INITIAL_UTF8_BYTES = 2 * 1024
 SNAPSHOT_CAPACITY_POLICY = "rabbit:decision-snapshot:freeze-v1"
 EVIDENCE_CAPACITY_POLICY = "rabbit:evidence-projection:capacity-v1"
 
 CapacityComponent = Literal[
     "origin_and_project_metadata", "top_level_goals", "global_progress_overview",
     "open_steps", "unresolved_failures", "evidence_corrections_and_reviews", "inconclusive_tests",
-    "context_index", "fact_originals_index", "snapshot_bytes", "evidence_entries",
+    "decision_review", "context_index", "fact_originals_index", "snapshot_bytes", "evidence_entries",
     "evidence_review_entries", "evidence_path_ids", "evidence_condition_transitions", "evidence_condition_history",
 ]
 
 CapacityUnit = Literal["utf8_bytes", "entries", "path_ids"]
 CapacityPolicy = Literal[
-    "rabbit:decision-context:selected-v4", "rabbit:decision-snapshot:freeze-v1",
-    "rabbit:evidence-projection:capacity-v1",
+    "rabbit:decision-context:selected-v4", "rabbit:decision-context:selected-v5",
+    "rabbit:decision-snapshot:freeze-v1", "rabbit:evidence-projection:capacity-v1",
 ]
 CapacitySource = Literal["freeze", "retained_apply", "prospective_apply", "dispatcher"]
 
@@ -47,8 +57,14 @@ class CapacityMeasurement(BaseModel):
             policy, unit = EVIDENCE_CAPACITY_POLICY, "path_ids"
         elif self.component == "evidence_condition_history":
             policy, unit = EVIDENCE_CAPACITY_POLICY, "utf8_bytes"
+        elif self.component == "decision_review":
+            policy, unit = REVIEW_SHEET_DECISION_CONTEXT_POLICY, "utf8_bytes"
         else:
-            policy, unit = SELECTED_DECISION_CONTEXT_POLICY, "utf8_bytes"
+            policy = (
+                REVIEW_SHEET_DECISION_CONTEXT_POLICY if self.policy == REVIEW_SHEET_DECISION_CONTEXT_POLICY
+                else FINDING_SUMMARY_DECISION_CONTEXT_POLICY
+            )
+            unit = "utf8_bytes"
         if (self.policy, self.unit) != (policy, unit) or self.observed_value <= self.limit:
             raise ValueError("invalid capacity measurement")
         return self
@@ -68,6 +84,8 @@ class CapacityBasis(CapacityMeasurement):
 
     @model_validator(mode="after")
     def validate_basis(self) -> "CapacityBasis":
+        if self.policy == REVIEW_SHEET_DECISION_CONTEXT_POLICY:
+            raise ValueError("selected-v5 capacity is shadow-only")
         if self.policy != EVIDENCE_CAPACITY_POLICY and self.snapshot_sha256 is None:
             raise ValueError("serialized capacity basis requires a snapshot digest")
         execution = (self.execution_id, self.generation, self.input_snapshot_sha256)

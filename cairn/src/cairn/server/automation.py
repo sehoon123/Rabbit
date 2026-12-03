@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from cairn.server.evidence import _EvidenceCommitmentPrefix
 
 from cairn.context_capacity import CapacityBasis, CapacityMeasurement, DecisionCapacityReport, SNAPSHOT_CAPACITY_POLICY
+from cairn.decision_review import ReviewResourcePin, ShadowDecisionSnapshot
 from cairn.dispatcher.decision_context_selection import (
     DecisionContextBudgetError,
     build_selected_decision_context,
@@ -43,6 +44,7 @@ from cairn.server.commands import (
     strict_json_loads,
 )
 from cairn.server.db import get_conn
+from cairn.server.decision_review_snapshot import ReviewClaimAuthority, project_frozen_decision_review
 from cairn.server.event_storage import (
     EVENT_STORAGE_ALIAS_PROBE_QUERY as _APPLY_EVENT_STORAGE_ALIAS_PROBE_QUERY,
     MODEL_CHILD_EVENT_SEQS_QUERY as _MODEL_CHILD_EVENT_SEQS_QUERY,
@@ -539,6 +541,28 @@ def build_decision_snapshot(
         project_row=project_row,
         evidence_commitment_prefix=evidence_commitment_prefix,
     )
+    content, snapshot_sha256 = _serialize_decision_snapshot(detail)
+    return content, snapshot_sha256, detail
+
+
+def freeze_shadow_decision_snapshot(
+    conn: sqlite3.Connection, *, authority: ReviewClaimAuthority, resources: ReviewResourcePin,
+) -> tuple[bytes, str]:
+    """Freeze an explicit offline claim inside its caller-owned claim transaction; grant nothing."""
+    if not conn.in_transaction:
+        raise ValueError("shadow review freeze requires the caller's claim transaction")
+    basis = authority.basis
+    row = conn.execute("SELECT * FROM projects WHERE id = ?", (basis.project_id,)).fetchone()
+    if row is None or (row["knowledge_revision"], row["planning_revision"], row["event_seq"]) != (
+        basis.knowledge_revision, basis.planning_revision, basis.basis_seq,
+    ):
+        raise ValueError("shadow review authority does not match the claim revision fence")
+    detail = build_project_detail(conn, basis.project_id, project_row=row)
+    review = project_frozen_decision_review(detail, authority, resources)
+    return _serialize_decision_snapshot(ShadowDecisionSnapshot(**dict(detail), decision_review=review))
+
+
+def _serialize_decision_snapshot(detail: ProjectDetail) -> tuple[bytes, str]:
     try:
         content = canonical_json_bytes(detail.model_dump(mode="json", by_alias=True))
     except rfc8785.CanonicalizationError as exc:
@@ -549,7 +573,7 @@ def build_decision_snapshot(
             policy=SNAPSHOT_CAPACITY_POLICY, component="snapshot_bytes", observed_value=len(content),
             unit="utf8_bytes", limit=_MAX_SNAPSHOT_BYTES, is_lower_bound=False, item_count=None,
         ), snapshot_sha256=snapshot_sha256)
-    return content, snapshot_sha256, detail
+    return content, snapshot_sha256
 
 
 def _metadata_from_execution(row: sqlite3.Row, *, lease_expires_at: str | None = None) -> dict[str, Any]:

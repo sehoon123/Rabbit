@@ -6,9 +6,25 @@ from dataclasses import dataclass
 import hashlib
 from itertools import batched, chain, islice
 import json
-from typing import Any, Literal, TYPE_CHECKING
+from typing import Any, Final, Literal, TYPE_CHECKING
 
-from cairn.context_capacity import CapacityComponent, CapacityMeasurement, SELECTED_DECISION_CONTEXT_POLICY
+from cairn.context_capacity import (
+    FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
+    MAX_DECISION_CONTEXT_UTF8_BYTES,
+    MAX_DECISION_RETRIEVAL_UTF8_BYTES,
+    MAX_DECISION_REVIEW_HISTORY_INITIAL_UTF8_BYTES,
+    MAX_DECISION_REVIEW_UTF8_BYTES,
+    REVIEW_SHEET_DECISION_CONTEXT_POLICY,
+    SELECTED_DECISION_CONTEXT_POLICY,
+    CapacityComponent,
+    CapacityMeasurement,
+)
+from cairn.decision_review import FrozenDecisionReview
+from cairn.dispatcher.decision_review_sheet import (
+    DECISION_REVIEW_FILENAME,
+    decision_review_budget_material_sha256,
+    fit_decision_review_sheet,
+)
 from cairn.dispatcher.prompting import step_evidence_path
 from cairn.server.models import (
     ConfirmConflictView,
@@ -25,15 +41,41 @@ if TYPE_CHECKING:
     from cairn.dispatcher.decision_context import EvidenceAssessment, FrozenDecisionSnapshot
 
 
-LEGACY_SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v1"
-GROUPED_HISTORY_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v2"
-ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v3"
+LEGACY_SELECTED_DECISION_CONTEXT_POLICY: Final[Literal["rabbit:decision-context:selected-v1"]] = (
+    "rabbit:decision-context:selected-v1"
+)
+GROUPED_HISTORY_DECISION_CONTEXT_POLICY: Final[Literal["rabbit:decision-context:selected-v2"]] = (
+    "rabbit:decision-context:selected-v2"
+)
+ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY: Final[Literal["rabbit:decision-context:selected-v3"]] = (
+    "rabbit:decision-context:selected-v3"
+)
 SelectedDecisionContextPolicy = Literal[
     "rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2",
     "rabbit:decision-context:selected-v3", "rabbit:decision-context:selected-v4",
+    "rabbit:decision-context:selected-v5",
 ]
-MAX_DECISION_CONTEXT_UTF8_BYTES = 32 * 1024
-MAX_DECISION_RETRIEVAL_UTF8_BYTES = 16 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedDecisionCapabilities:
+    reuse_evidence: bool
+    history: Literal["none", "grouped", "lookup"]
+    finding_summary: bool = False
+    review_sheet: bool = False
+
+
+# Fixed capabilities, not comparisons to the live default: old journals reconstruct their original bytes.
+SELECTED_DECISION_CAPABILITIES: Final[dict[SelectedDecisionContextPolicy, SelectedDecisionCapabilities]] = {
+    LEGACY_SELECTED_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(False, "none"),
+    GROUPED_HISTORY_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(True, "grouped"),
+    ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(True, "lookup"),
+    FINDING_SUMMARY_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(True, "lookup", finding_summary=True),
+    REVIEW_SHEET_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(
+        True, "lookup", finding_summary=True, review_sheet=True,
+    ),
+}
+
 MAX_DECISION_FACT_ORIGINALS_UTF8_BYTES = 64 * 1024
 MAX_DECISION_FACT_ORIGINAL_FILE_UTF8_BYTES = 32 * 1024
 MAX_DECISION_FACT_ORIGINAL_FILES = 8
@@ -86,7 +128,7 @@ def _selected_budget_error(
     size: int, limit: int, *, item_count: int | None, is_lower_bound: bool = False,
 ) -> DecisionContextBudgetError:
     measurement = None
-    if policy == SELECTED_DECISION_CONTEXT_POLICY:
+    if policy in (FINDING_SUMMARY_DECISION_CONTEXT_POLICY, REVIEW_SHEET_DECISION_CONTEXT_POLICY):
         measurement = CapacityMeasurement(
             policy=policy, component=component, observed_value=size, unit="utf8_bytes", limit=limit,
             item_count=item_count, is_lower_bound=is_lower_bound,
@@ -110,12 +152,21 @@ class DecisionContextPackage:
     test_history_manifest: bytes = b""
     test_history_lookup_files: tuple[tuple[str, bytes], ...] = ()
     legacy_test_history: tuple[tuple[str, bytes], ...] = ()
+    review_sheet: bytes = b""
 
     def __post_init__(self) -> None:
         if len(self.context) > MAX_DECISION_CONTEXT_UTF8_BYTES:
             raise DecisionContextBudgetError("Decide context exceeds its UTF-8 byte budget")
-        if len(self.annex) + len(self.index) > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
-            raise DecisionContextBudgetError("Decide annex and index exceed their UTF-8 byte budget")
+        if len(self.review_sheet) > MAX_DECISION_REVIEW_UTF8_BYTES:
+            raise DecisionContextBudgetError("Decide review sheet exceeds its UTF-8 byte budget")
+        if len(self.review_sheet) + len(self.annex) + len(self.index) > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
+            raise DecisionContextBudgetError("Decide review, annex and index exceed their UTF-8 byte budget")
+        if self.review_sheet and (self.test_history_manifest or self.test_history_lookup_files):
+            if not self.test_history_manifest or not self.test_history_lookup_files or (
+                json.loads(self.test_history_manifest).get("lookup_files_sha256") !=
+                _lookup_files_sha256(self.test_history_lookup_files)
+            ):
+                raise ValueError("selected-v5 lookup files do not match the manifest")
         if len(self.fact_originals_index) > MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES:
             raise DecisionContextBudgetError("required Decide Fact originals index exceeds its UTF-8 byte budget")
         if (
@@ -143,6 +194,8 @@ class DecisionContextPackage:
             (DECISION_ANNEX_FILENAME, self.annex),
             (DECISION_INDEX_FILENAME, self.index),
         )
+        if self.review_sheet:
+            files += ((DECISION_REVIEW_FILENAME, self.review_sheet),)
         if self.fact_originals_index:
             files += ((DECISION_FACT_ORIGINALS_INDEX_FILENAME, self.fact_originals_index),)
         if self.test_history_manifest:
@@ -249,11 +302,13 @@ def _selected_project_metadata(detail: ProjectDetail) -> dict[str, str]:
     return {"id": detail.project.id, "title": detail.project.title, "status": detail.project.status}
 
 
-def decision_context_budget_inputs_sha256(project: ProjectDetail) -> str:
-    """Fingerprint required v4 material, not the per-claim snapshot reference or lease."""
+def decision_context_budget_inputs_sha256(
+    project: ProjectDetail, *, review: FrozenDecisionReview | None = None,
+) -> str:
+    """Fingerprint material that can affect fit, not the snapshot reference or lease."""
     inputs = _SelectedDecisionInputs(project, decision_open_steps(project))
     required_components_sha256 = hashlib.sha256(_json_bytes({
-        key: rows for key, rows, *_ in inputs.required_components(include_inconclusive=True)
+        key: rows for key, rows, *_ in inputs.required_components(include_inconclusive=review is None)
     })).hexdigest()
     evidence = project.evidence
     condition_binding_tip = None
@@ -268,10 +323,13 @@ def decision_context_budget_inputs_sha256(project: ProjectDetail) -> str:
                 for row in evidence.fact_assessments if row.bound_ref is not None and row.assertion_event is not None
             ],
         }
-    return hashlib.sha256(_json_bytes([
-        SELECTED_DECISION_CONTEXT_POLICY, _selected_project_metadata(project),
-        condition_binding_tip, required_components_sha256,
-    ])).hexdigest()
+    material = [
+        FINDING_SUMMARY_DECISION_CONTEXT_POLICY if review is None else REVIEW_SHEET_DECISION_CONTEXT_POLICY,
+        _selected_project_metadata(project), condition_binding_tip, required_components_sha256,
+    ]
+    if review is not None:
+        material.append(decision_review_budget_material_sha256(project, review))
+    return hashlib.sha256(_json_bytes(material)).hexdigest()
 
 
 def build_selected_decision_context(
@@ -296,9 +354,12 @@ def _build_selected_decision_context(
     frozen: FrozenDecisionSnapshot, *, policy: SelectedDecisionContextPolicy, required_only: bool,
     on_required_prefix: Callable[[DecisionRequiredPrefix], None] | None = None,
 ) -> DecisionContextPackage | DecisionRequiredPrefix:
-    # Older journals must still reconstruct their original pinned bytes.
-    reuse_enabled = policy != LEGACY_SELECTED_DECISION_CONTEXT_POLICY
-    history_lookup_enabled = policy in (ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY)
+    capabilities = SELECTED_DECISION_CAPABILITIES[policy]
+    reuse_enabled = capabilities.reuse_evidence
+    history_lookup_enabled = capabilities.history == "lookup"
+    review = frozen.review
+    if capabilities.review_sheet != (review is not None):
+        raise ValueError("selected-v5 requires its frozen review projection and cannot downgrade it")
     snapshot = frozen.detail
     inputs = _SelectedDecisionInputs(snapshot, frozen.open_steps)
     context: dict[str, Any] = {
@@ -314,7 +375,9 @@ def _build_selected_decision_context(
 
     component_counts: dict[CapacityComponent, int] = {}
     context_size = 0
-    for key, value, component, label, count in inputs.required_components(include_inconclusive=reuse_enabled):
+    for key, value, component, label, count in inputs.required_components(
+        include_inconclusive=reuse_enabled and review is None,
+    ):
         context[key] = value
         context_size = len(_json_bytes(context))
         if context_size > MAX_DECISION_CONTEXT_UTF8_BYTES:
@@ -325,8 +388,18 @@ def _build_selected_decision_context(
         component_counts[component] = count
     if required_only:
         return DecisionRequiredPrefix(context_size, component_counts)
-    if policy == SELECTED_DECISION_CONTEXT_POLICY and on_required_prefix is not None:
+    if policy in (FINDING_SUMMARY_DECISION_CONTEXT_POLICY, REVIEW_SHEET_DECISION_CONTEXT_POLICY) and on_required_prefix is not None:
         on_required_prefix(DecisionRequiredPrefix(context_size, component_counts))
+
+    review_sheet = b""
+    if review is not None:
+        review_sheet, item_count = fit_decision_review_sheet(snapshot, review)
+        if len(review_sheet) > MAX_DECISION_REVIEW_UTF8_BYTES:
+            raise _selected_budget_error(
+                policy, "decision_review", "required decision-review.json exceeds its UTF-8 byte budget",
+                len(review_sheet), MAX_DECISION_REVIEW_UTF8_BYTES, item_count=item_count,
+            )
+    retrieval_limit = MAX_DECISION_RETRIEVAL_UTF8_BYTES - len(review_sheet)
 
     steps_by_id, facts_by_id, assessments = inputs.steps_by_id, inputs.facts_by_id, inputs.assessments
     open_ids, goals, superseded_ids = inputs.open_ids, inputs.goals, inputs.superseded_ids
@@ -338,8 +411,13 @@ def _build_selected_decision_context(
         row.fact_id for row in assessments.values()
         if row.reason_codes[-1] in {"bound_generation_stale", "condition_retracted"}
     )
+    relevant_ids = urgent_ids | depth_by_fact.keys()
+    if review is not None:
+        relevant_ids.update(review.completion_witness_fact_ids)
+        relevant_ids.update(attempt.fact_id for attempt in review.recent)
+        relevant_ids.update(fact_id for candidate in review.cards for fact_id in candidate.card.sources)
     ranked = _rank_facts(snapshot.facts, urgent_ids, depth_by_fact)
-    if reuse_enabled:
+    if reuse_enabled and review is None:
         if (gaps := context.get("inconclusive_tests")) is not None:
             inconclusive = (fact for fact in ranked if fact.test_result == "inconclusive" and fact.id not in superseded_ids)
             gaps["rows"] = _bounded_rows(({
@@ -372,12 +450,12 @@ def _build_selected_decision_context(
         context["test_history_initial"] = {}
         history_initial, history_manifest, history_lookup_files = _test_history_lookup(
             chain(ranked, () if origin is None else (origin,)), superseded_ids,
-            relevant_ids=urgent_ids | depth_by_fact.keys(),
+            relevant_ids=relevant_ids,
             focus_conditions={frozenset(row.from_) for row in chain(
                 (goal for goal in goals if goal.status == "active"), frozen.open_steps,
             )},
             initial_budget=min(
-                MAX_DECISION_TEST_HISTORY_INITIAL_UTF8_BYTES,
+                MAX_DECISION_TEST_HISTORY_INITIAL_UTF8_BYTES if review is None else MAX_DECISION_REVIEW_HISTORY_INITIAL_UTF8_BYTES,
                 2 + MAX_DECISION_CONTEXT_UTF8_BYTES - len(_json_bytes(context)),
             ),
         )
@@ -390,7 +468,10 @@ def _build_selected_decision_context(
     truncated_selected_facts: list[Fact] = []
     unselected_facts: list[Fact] = []
     for fact in ranked:
-        row = _fact_row(fact, steps_by_id, assessments, full_text=False)
+        if review is not None and fact.id not in relevant_ids:
+            unselected_facts.append(fact)
+            continue
+        row = _fact_row(fact, steps_by_id, assessments, full_text=False, include_producer_question=review is None)
         cost = _list_item_size(selected_facts, row)
         if context_size + cost > MAX_DECISION_CONTEXT_UTF8_BYTES:
             unselected_facts.append(fact)
@@ -429,15 +510,12 @@ def _build_selected_decision_context(
     test_results = _test_result_index(test_result_facts, superseded_ids)
     if test_results:
         index["test_results"] = test_results
-    finding_summary = (
-        _finding_summary_index(snapshot.findings)
-        if policy == SELECTED_DECISION_CONTEXT_POLICY else []
-    )
+    finding_summary = _finding_summary_index(snapshot.findings) if capabilities.finding_summary else []
     if finding_summary:
         index["finding_summary"] = finding_summary
     legacy_test_history = (
         _legacy_grouped_test_history(snapshot.facts, superseded_ids)
-        if policy == GROUPED_HISTORY_DECISION_CONTEXT_POLICY else ()
+        if capabilities.history == "grouped" else ()
     )
     if history_manifest or legacy_test_history:
         index["test_history"] = DECISION_TEST_HISTORY_INDEX_FILENAME
@@ -447,10 +525,16 @@ def _build_selected_decision_context(
         index["fact_originals"] = DECISION_FACT_ORIGINALS_INDEX_FILENAME
     # Excluded counts only shrink as rows are admitted, so this reserves their largest encoding.
     retrieval_base_size = len(_json_bytes(annex)) + len(_json_bytes(index))
-    if retrieval_base_size > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
+    if review is not None:
+        for optional in ("finding_summary", "test_results"):
+            if retrieval_base_size <= retrieval_limit:
+                break
+            index.pop(optional, None)
+            retrieval_base_size = len(_json_bytes(annex)) + len(_json_bytes(index))
+    if retrieval_base_size > retrieval_limit:
         raise _selected_budget_error(
             policy, "context_index", "required Decide index exceeds its UTF-8 byte budget",
-            retrieval_base_size, MAX_DECISION_RETRIEVAL_UTF8_BYTES, item_count=None,
+            retrieval_base_size + len(review_sheet), MAX_DECISION_RETRIEVAL_UTF8_BYTES, item_count=None,
         )
     retrieval_size = retrieval_base_size
     annex_candidates = chain(
@@ -467,11 +551,11 @@ def _build_selected_decision_context(
             summary["reread_of_selected"] = True
         summary_size = len(_json_bytes(summary))
         entry_overhead = summary_size + 2 * bool(annex_facts)  # One comma in each list.
-        remaining_budget = MAX_DECISION_RETRIEVAL_UTF8_BYTES - retrieval_size - entry_overhead
+        remaining_budget = retrieval_limit - retrieval_size - entry_overhead
         if remaining_budget <= 0 and not reuse_enabled:
             continue
-        standalone_budget = MAX_DECISION_RETRIEVAL_UTF8_BYTES - retrieval_base_size - summary_size
-        row = _fact_row(fact, steps_by_id, assessments, full_text=True)
+        standalone_budget = retrieval_limit - retrieval_base_size - summary_size
+        row = _fact_row(fact, steps_by_id, assessments, full_text=True, include_producer_question=review is None)
         if reread_of_selected:
             row["reread_of_selected"] = True
         row_size = _fit_annex_fact_row(
@@ -506,7 +590,7 @@ def _build_selected_decision_context(
     for artifact_id in artifact_ids:
         entry = {"artifact_id": artifact_id}
         cost = _list_item_size(artifact_index, entry)
-        if retrieval_size + cost <= MAX_DECISION_RETRIEVAL_UTF8_BYTES:
+        if retrieval_size + cost <= retrieval_limit:
             artifact_index.append(entry)
             retrieval_size += cost
 
@@ -517,7 +601,7 @@ def _build_selected_decision_context(
     return DecisionContextPackage(
         context=_json_bytes(context), annex=_json_bytes(annex), index=_json_bytes(index),
         fact_originals_index=originals_index, fact_originals=originals, test_history_manifest=history_manifest,
-        test_history_lookup_files=history_lookup_files, legacy_test_history=legacy_test_history,
+        test_history_lookup_files=history_lookup_files, legacy_test_history=legacy_test_history, review_sheet=review_sheet,
     )
 
 
@@ -817,13 +901,17 @@ def _test_history_manifest(
                  for chunk in batched(ranges, _TEST_HISTORY_MANIFEST_FANOUT)]
 
     lookup_files = (*index_files, *pages)
+    return _json_bytes({
+        **nodes[0][2], "columns": _TEST_HISTORY_COLUMNS, "page_count": len(pages),
+        "lookup_files_sha256": _lookup_files_sha256(lookup_files),
+    }), lookup_files
+
+
+def _lookup_files_sha256(lookup_files: tuple[tuple[str, bytes], ...]) -> str:
     digest = hashlib.sha256()
     for name, content in lookup_files:
         digest.update(name.encode("ascii") + b"\0" + hashlib.sha256(content).digest())
-    return _json_bytes({
-        **nodes[0][2], "columns": _TEST_HISTORY_COLUMNS, "page_count": len(pages),
-        "lookup_files_sha256": digest.hexdigest(),
-    }), lookup_files
+    return digest.hexdigest()
 
 
 def _legacy_grouped_test_history(facts: list[Fact], superseded_ids: set[str]) -> tuple[tuple[str, bytes], ...]:
@@ -918,6 +1006,7 @@ def _fact_originals(
 
 def _fact_row(
     fact: Fact, steps: dict[str, Step], assessments: dict[str, EvidenceAssessment], *, full_text: bool,
+    include_producer_question: bool = True,
 ) -> dict[str, Any]:
     row = fact.model_dump(mode="json")
     if not full_text:
@@ -936,7 +1025,7 @@ def _fact_row(
                 "root_fact_id": assessment.review.root_fact_id,
             }
         row["assessment"] = assessment_row
-    if fact.producer_step_id is not None and (step := steps.get(fact.producer_step_id)) is not None:
+    if include_producer_question and fact.producer_step_id is not None and (step := steps.get(fact.producer_step_id)) is not None:
         row["producer_question"] = _excerpt("description", step.description, _MAX_STEP_EXCERPT_BYTES)
     return row
 

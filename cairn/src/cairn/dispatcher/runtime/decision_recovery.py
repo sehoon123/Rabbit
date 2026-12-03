@@ -1,6 +1,7 @@
 """Durable, project-instance-scoped recovery for automated Decisions."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import json
 import logging
@@ -15,7 +16,9 @@ import uuid
 from pydantic import ValidationError
 
 from cairn.context_capacity import DecisionCapacityReport
-from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICIES
+from cairn.decision_review import ReviewResourcePin, has_shadow_decision_review, load_shadow_decision_snapshot
+from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICIES, DecisionContextPin, derive_decision_context_pin
+from cairn.dispatcher.decision_context_selection import DecisionContextBudgetError, decision_context_budget_inputs_sha256
 from cairn.dispatcher.protocol.client import ApiResult, DecisionIdentity
 from cairn.dispatcher.runtime.cleanup_recovery import cleanup_event_matches
 from cairn.dispatcher.runtime.fs import (
@@ -76,7 +79,7 @@ _ALLOWED_FIELDS = {
     "cleanup_event_key", "cleanup_confirmed", "cleanup_event",
     "cleanup_post_event_status", "cleanup_retry_after",
     "cleanup_delivery_blocked", "last_cleanup_event_status", "context_budget_failure",
-    "context_budget_inputs_sha256", "context_capacity_report",
+    "context_budget_inputs_sha256", "context_capacity_report", "shadow_review_pin",
 }
 
 
@@ -117,8 +120,9 @@ def persist_decision_admission_failure(
 
 
 class DecisionRecoveryStore:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, shadow_only: bool = False):
         self.root = root
+        self._shadow_only = shadow_only
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         restrict_private_directory(root)
         self._lock = threading.RLock()
@@ -169,6 +173,35 @@ class DecisionRecoveryStore:
     def load(self, project_id: str) -> dict | None:
         record, _digest = self.load_with_digest(project_id)
         return record
+
+    def recover_shadow_context(
+        self, project_id: str, *, read_resource: Callable[[str, str], bytes], contract: bytes,
+    ) -> tuple[DecisionContextPin, bytes]:
+        """Rebuild a snapshot_pending opt-in using the frozen bytes, never a live snapshot or worker."""
+        record, digest = self.load_with_digest(project_id)
+        if not self._shadow_only or digest is None or record["status"] != "snapshot_pending" or "snapshot_json" not in record:
+            raise ValueError("no frozen shadow review snapshot pending")
+        snapshot = record["snapshot_json"].encode("utf-8")
+        resource_pin = ReviewResourcePin.model_validate(record["shadow_review_pin"])
+        try:
+            prompt = resource_pin.read_prompt(read_resource, contract=contract)
+            pin = derive_decision_context_pin(
+                snapshot, self.identity(record), project_id=project_id, project_created_at=record["project_instance"][0],
+                policy=resource_pin.policy,
+            )
+        except DecisionContextBudgetError as exc:
+            frozen = load_shadow_decision_snapshot(snapshot)
+            record.update(
+                status="needs_attention", reason="shadow_review_context_capacity", context_budget_failure=str(exc),
+                context_budget_inputs_sha256=decision_context_budget_inputs_sha256(frozen, review=frozen.decision_review),
+            )
+            self.save_if_digest(record, digest)
+            raise
+        except (OSError, ValueError):
+            record.update(status="needs_attention", reason="shadow_review_pin_mismatch")
+            self.save_if_digest(record, digest)
+            raise
+        return pin, prompt
 
     def for_project(self, project: ProjectMeta | ProjectDetail) -> dict | None:
         meta = project.project if isinstance(project, ProjectDetail) else project
@@ -313,7 +346,7 @@ class DecisionRecoveryStore:
     def eligible(record: dict | None) -> bool:
         return (
             record is None
-            or record.get("status") in {
+            or "shadow_review_pin" not in record and record.get("status") in {
                 "claim_pending", "snapshot_pending", "running",
                 "commit_pending", "release_pending", "authority_pending",
                 "cleanup_event_pending",
@@ -353,6 +386,14 @@ class DecisionRecoveryStore:
             or status not in _STATUSES
         ):
             raise ValueError("invalid Decision checkpoint")
+        shadow = "shadow_review_pin" in value
+        if shadow != self._shadow_only or shadow and (
+            version != 2 or status not in {"snapshot_pending", "needs_attention"}
+            or any(key in value for key in ("context_policy", "context_capacity_report", "release_outcome"))
+        ):
+            raise ValueError("shadow policy is not allowed in this Decision checkpoint lane")
+        if shadow:
+            ReviewResourcePin.model_validate(value["shadow_review_pin"])
         if not isinstance(value.get("project_instance"), list) or len(value["project_instance"]) != 1:
             raise ValueError("invalid project instance")
         if not isinstance(value["project_instance"][0], str) or not value["project_instance"][0]:
@@ -404,7 +445,7 @@ class DecisionRecoveryStore:
         if release_outcome is not None and release_outcome not in _RELEASE_OUTCOMES:
             raise ValueError("invalid release_outcome")
         if "context_budget_failure" in value and (
-            release_outcome != "snapshot_rejected"
+            (not shadow and release_outcome != "snapshot_rejected")
             or status not in {"release_pending", "authority_pending", "needs_attention", "done"}
             or type(value["context_budget_failure"]) is not str
             or not 1 <= len(value["context_budget_failure"]) <= _MAX_REASON
@@ -620,7 +661,14 @@ class DecisionRecoveryStore:
         content = snapshot_json.encode("utf-8")
         if hashlib.sha256(content).hexdigest() != value.get("snapshot_sha256"):
             raise ValueError("Decision snapshot digest mismatch")
-        snapshot = ProjectDetail.model_validate_json(content, strict=True)
+        if self._shadow_only:
+            snapshot = load_shadow_decision_snapshot(content)
+            if snapshot.decision_review.resources != ReviewResourcePin.model_validate(value["shadow_review_pin"]):
+                raise ValueError("frozen review snapshot does not match its claim-time resource pin")
+        else:
+            if has_shadow_decision_review(content):
+                raise ValueError("shadow review snapshot cannot enter live Decision recovery")
+            snapshot = ProjectDetail.model_validate_json(content, strict=True)
         if match_identity and (
             snapshot.project.id != value["project_id"]
             or snapshot.project.created_at != value["project_instance"][0]

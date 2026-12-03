@@ -11,11 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 import rfc8785
 import yaml
 
+from cairn.decision_review import FrozenDecisionReview, has_shadow_decision_review, load_shadow_decision_snapshot
 from cairn.dispatcher.decision_context_selection import (
+    FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
     GROUPED_HISTORY_DECISION_CONTEXT_POLICY,
     LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
     ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY,
-    SELECTED_DECISION_CONTEXT_POLICY,
+    REVIEW_SHEET_DECISION_CONTEXT_POLICY,
     DecisionContextPackage,
     DecisionRequiredPrefix,
     SelectedDecisionContextPolicy,
@@ -44,10 +46,11 @@ from cairn.server.models import (
 
 
 DECISION_CONTEXT_POLICY = "rabbit:decision-context:full-v1"
+# Live recovery accepts only the established policies. V5 has a separate offline checkpoint lane.
 DECISION_CONTEXT_POLICIES = frozenset({
     DECISION_CONTEXT_POLICY, LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
     GROUPED_HISTORY_DECISION_CONTEXT_POLICY, ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY,
-    SELECTED_DECISION_CONTEXT_POLICY,
+    FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
 })
 DecisionContextPolicy = Literal["rabbit:decision-context:full-v1", SelectedDecisionContextPolicy]
 _IJSON_MAX_INTEGER = 2**53 - 1
@@ -168,6 +171,7 @@ class FrozenDecisionSnapshot:
     reference: SnapshotRef
     detail: ProjectDetail
     open_steps: tuple[Step, ...]
+    review: FrozenDecisionReview | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +258,7 @@ def _load_frozen_decision_snapshot(
     *,
     project_id: str,
     project_created_at: str,
+    shadow: bool = False,
 ) -> FrozenDecisionSnapshot:
     if not isinstance(snapshot_bytes, bytes):
         raise TypeError("snapshot_bytes must be bytes")
@@ -261,7 +266,23 @@ def _load_frozen_decision_snapshot(
     if snapshot_sha256 != identity.snapshot_sha256:
         raise ValueError("Decision snapshot SHA-256 does not match identity")
 
-    snapshot = ProjectDetail.model_validate_json(snapshot_bytes, strict=True)
+    review = None
+    if shadow:
+        snapshot = load_shadow_decision_snapshot(snapshot_bytes)
+        review = snapshot.decision_review
+        basis = review.basis
+        if (
+            basis.project_id, basis.project_created_at, basis.execution_id, basis.project_epoch,
+            basis.generation, basis.knowledge_revision, basis.planning_revision, basis.basis_seq,
+        ) != (
+            project_id, project_created_at, identity.execution_id, identity.project_epoch,
+            identity.generation, identity.knowledge_revision, identity.planning_revision, identity.event_seq,
+        ):
+            raise ValueError("frozen review basis does not match Decision identity")
+    else:
+        if has_shadow_decision_review(snapshot_bytes):
+            raise ValueError("cannot downgrade a selected-v5 snapshot")
+        snapshot = ProjectDetail.model_validate_json(snapshot_bytes, strict=True)
     if snapshot.project.id != project_id:
         raise ValueError("Decision snapshot project ID does not match")
     if snapshot.project.created_at != project_created_at:
@@ -293,6 +314,7 @@ def _load_frozen_decision_snapshot(
         ),
         detail=snapshot,
         open_steps=decision_open_steps(snapshot),
+        review=review,
     )
 
 
@@ -447,14 +469,16 @@ def derive_decision_context_pin(
     policy: DecisionContextPolicy = DECISION_CONTEXT_POLICY,
     on_required_prefix: Callable[[DecisionRequiredPrefix], None] | None = None,
 ) -> DecisionContextPin:
-    """Derive the requested policy's pin; new claims explicitly select the current policy."""
-    if policy not in DECISION_CONTEXT_POLICIES:
+    """Derive historical bytes or an explicitly pinned offline selected-v5 package."""
+    shadow = policy == REVIEW_SHEET_DECISION_CONTEXT_POLICY
+    if not shadow and policy not in DECISION_CONTEXT_POLICIES:
         raise ValueError("unsupported Decision context policy")
     frozen = _load_frozen_decision_snapshot(
         snapshot_bytes,
         identity,
         project_id=project_id,
         project_created_at=project_created_at,
+        shadow=shadow,
     )
     context: DecisionContext | DecisionContextPackage
     if policy == DECISION_CONTEXT_POLICY:

@@ -2147,7 +2147,10 @@ class DispatcherLoop:
         *,
         record: dict | None = None,
     ) -> bool:
-        if self._shutdown_requested or summary.project_review_held or self._project_review_blocks(project.project):
+        if (
+            self._shutdown_requested or summary.project_review_held or self._project_review_blocks(project.project)
+            or record is not None and "shadow_review_pin" in record
+        ):
             return False
         store = self.decision_recovery
         if (
