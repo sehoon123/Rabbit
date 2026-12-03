@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from cairn.dispatcher.output_parser import extract_json_object
 from cairn.server.models import (
     ArtifactEvidenceRef,
+    ConcludeTestIdentity,
     ConcludeTestMetadata,
     EvidenceViewV2,
     FactEvidenceRef,
@@ -17,6 +18,7 @@ from cairn.server.models import (
 
 if TYPE_CHECKING:
     from cairn.dispatcher.decision_context import DecisionContext
+    from cairn.dispatcher.shadow_plan import EvidenceReview
 
 
 def parse_json_output(stdout: str) -> dict[str, Any]:
@@ -43,6 +45,9 @@ class ParsedDecide:
     kind: str
     data: dict[str, Any] | None
     conflict_candidates: tuple[ModelConflictCandidate, ...] = ()
+    review: EvidenceReview | None = None
+    # In proposal order, derived from frozen cards, never from model-supplied test metadata.
+    step_test_identities: tuple[ConcludeTestIdentity, ...] = ()
 
     def __iter__(self):
         """Retain the historical ``kind, data = parsed`` call shape."""

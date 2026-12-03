@@ -14,6 +14,7 @@ from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.decision_context import FrozenDecisionSnapshot, derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import DecisionContextBudgetError, DecisionContextPackage
 from cairn.dispatcher.contracts import (
+    ParsedDecide,
     parse_json_output,
     validate_decide_payload,
     validate_frozen_candidate_authority,
@@ -89,13 +90,22 @@ def derive_candidate_model_source(
 
 
 def normalize_plan_delta(
-    kind: str,
-    data: dict | None,
-    identity: DecisionIdentity,
+    kind: str | ParsedDecide,
+    data: dict | None = None,
+    identity: DecisionIdentity | None = None,
     *,
     conflict_candidates: tuple[ModelConflictCandidate, ...] = (),
     candidate_model: CandidateModelSource | None = None,
 ) -> PlanDeltaRequest:
+    """Normalize a complete parsed review, or the historical kind/data call shape."""
+    if identity is None:
+        raise ValueError("a frozen Decision identity is required")
+    parsed = kind if isinstance(kind, ParsedDecide) else None
+    if parsed is not None:
+        if data is not None or conflict_candidates:
+            raise ValueError("do not replace members of a parsed Decision")
+        kind, data = parsed
+        conflict_candidates = parsed.conflict_candidates
     value: dict[str, object] = {"basis": identity.basis()}
     if kind == "complete":
         value["completion"] = data
@@ -118,6 +128,15 @@ def normalize_plan_delta(
     if conflict_candidates:
         value["conflict_candidates"] = list(conflict_candidates)
         value["candidate_model"] = candidate_model
+    if parsed is not None and parsed.review is not None:
+        from cairn.dispatcher.shadow_plan import EvidenceReview, ShadowPlanDeltaRequest
+
+        if not isinstance(parsed.review, EvidenceReview):
+            raise ValueError("shadow normalization requires a validated review")
+        value["review"] = parsed.review
+        for step, test in zip(value.get("steps", []), parsed.step_test_identities, strict=True):
+            step.update({f"test_{key}": member for key, member in test.model_dump().items()})
+        return ShadowPlanDeltaRequest.model_validate(value, strict=True)
     return PlanDeltaRequest.model_validate(value, strict=True)
 
 

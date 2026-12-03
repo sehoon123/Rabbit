@@ -182,6 +182,41 @@ else:
 """.strip()
 
 
+def mock_shadow_decide_output(prompt: str) -> str:
+    """Replay the versioned mock template in-process, without a worker or legacy mock outcome."""
+    from cairn.dispatcher.shadow_decide import SHADOW_CONTRACT, designated_check, recent_echo
+    from cairn.server.commands import strict_json_loads
+
+    fixture = strict_json_loads(prompt)
+    if fixture["phase"] != "decide" or fixture["contract"] != SHADOW_CONTRACT:
+        raise ValueError("expected the pinned shadow mock template")
+    sheet = fixture["sheet"]
+    goal = sheet["goal_id"]
+    gap = sheet["gap_ref"] or goal
+    recent = [recent_echo(row) for row in sheet["recent"]]
+    evidence = recent[0]["fact_id"] + " 기준으로 " if recent else ""
+    witnesses = sheet["completion_witness_fact_ids"]
+    statement = f"{evidence}{gap}의 기준 충족이 확인되었다." if witnesses else f"{evidence}{gap}의 충족은 아직 확인되지 않았다."
+    data = {"review": {**{key: sheet[key] for key in ("goal_id", "window", "missing", "gap_ref")},
+                       "recent": recent, "statement": statement}}
+    # fact_count can select a fixture, never the disposition. Only the pinned sheet supplies a witness.
+    if witnesses:
+        data["complete"] = {"goal_id": goal, "from": witnesses, "description": f"동결된 기록이 {goal} 기준을 입증한다."}
+    elif sheet["frontier"]["focus_open_step_ids"]:
+        pass  # review alone: wait on existing focus work
+    elif sheet["cards"] and fixture["max_steps"] > 0 and sheet["coverage"]["remaining_allowance"] != 0:
+        card = sheet["cards"][0]
+        check = designated_check(card)
+        comparison = " ".join(check[key] for key in ("prior_step_id", "change_ref") if key in check)
+        check["why"] = f"{comparison} 기록을 근거로 {check['card_ref']}의 판정 조건을 확인한다.".lstrip()
+        data["steps"] = [{**{key: card[key] for key in ("goal_id", "from", "description")}, "check": check}]
+    elif sheet["blockers"]:
+        data["terminal_limitation"] = {**sheet["blockers"][0], "description": f"{gap}을 판정할 기록이나 검토 처분이 필요하다."}
+    else:
+        raise ValueError("no warranted shadow mock disposition")
+    return json.dumps({"accepted": True, "data": data}, ensure_ascii=False)
+
+
 class MockDriver(SeedSessionDriver):
     type_name = "mock"
 
