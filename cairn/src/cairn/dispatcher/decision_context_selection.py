@@ -28,7 +28,8 @@ LEGACY_SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v1"
 GROUPED_HISTORY_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v2"
 SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v4"
 SelectedDecisionContextPolicy = Literal[
-    "rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2", "rabbit:decision-context:selected-v3",
+    "rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2",
+    "rabbit:decision-context:selected-v3", "rabbit:decision-context:selected-v4",
 ]
 MAX_DECISION_CONTEXT_UTF8_BYTES = 32 * 1024
 MAX_DECISION_RETRIEVAL_UTF8_BYTES = 16 * 1024
@@ -152,7 +153,7 @@ def build_selected_decision_context(
 ) -> DecisionContextPackage:
     # Older journals must still reconstruct their original pinned bytes.
     reuse_enabled = policy != LEGACY_SELECTED_DECISION_CONTEXT_POLICY
-    history_lookup_enabled = policy == SELECTED_DECISION_CONTEXT_POLICY
+    history_lookup_enabled = policy in ("rabbit:decision-context:selected-v3", SELECTED_DECISION_CONTEXT_POLICY)
     snapshot = frozen.detail
     steps_by_id = {step.id: step for step in snapshot.steps}
     facts_by_id = {fact.id: fact for fact in snapshot.facts}
@@ -331,7 +332,10 @@ def build_selected_decision_context(
     test_results = _test_result_index(test_result_facts, superseded_ids)
     if test_results:
         index["test_results"] = test_results
-    finding_summary = _finding_summary_index(snapshot.findings)
+    finding_summary = (
+        _finding_summary_index(snapshot.findings)
+        if policy == SELECTED_DECISION_CONTEXT_POLICY else []
+    )
     if finding_summary:
         index["finding_summary"] = finding_summary
     legacy_test_history = (

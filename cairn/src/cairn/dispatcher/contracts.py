@@ -90,7 +90,10 @@ def _validate_steps(value: Any, max_steps: int) -> list[dict[str, Any]]:
     for index, step in enumerate(value):
         if not isinstance(step, dict):
             raise ValueError(f"steps[{index}] must be an object")
-        extra = set(step) - {"from", "description", "goal_id", "priority"}
+        extra = set(step) - {
+            "from", "description", "goal_id", "priority",
+            "test_key", "test_question", "test_method", "test_condition_fact_ids",
+        }
         if extra or "from" not in step or "description" not in step:
             raise ValueError(f"invalid step at index {index}")
         item: dict[str, Any] = {
@@ -101,6 +104,13 @@ def _validate_steps(value: Any, max_steps: int) -> list[dict[str, Any]]:
         if goal_id is not None:
             item["goal_id"] = _non_empty_string(goal_id, f"steps[{index}].goal_id")
         item["priority"] = _integer(step.get("priority", 0), f"steps[{index}].priority")
+        for field in ("test_key", "test_question", "test_method"):
+            value = step.get(field)
+            if value is not None:
+                item[field] = _non_empty_string(value, f"steps[{index}].{field}")
+        conditions = step.get("test_condition_fact_ids")
+        if conditions is not None:
+            item["test_condition_fact_ids"] = _fact_ids(conditions, f"steps[{index}].test_condition_fact_ids")
         result.append(item)
     return result
 
