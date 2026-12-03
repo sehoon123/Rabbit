@@ -1,4 +1,4 @@
-# V14 packages 3–8: project review authority fences, live availability and operator review
+# V14 packages 3–9: project review authority fences, availability, operator review and capacity
 
 The server admission brake owns authority. The dispatcher interlock below adds
 suppression, not permission. V16 installs the server-owned membership marker
@@ -212,3 +212,29 @@ No artificial resume blocker or new UI workflow is introduced.
 A committed claim or receipt is not permission to launch or renew while
 held. A hold does not perform Stop or prove that a process exited. Cleanup
 remains unconfirmed without trusted evidence. Do not deploy the partial brake.
+
+## P9 Decision capacity route matrix
+
+| Server path | Capacity refusal or diagnostic | Replay / preservation |
+| --- | --- | --- |
+| `POST /projects/{id}/decisions/claim` | The existing 8 MiB snapshot and enabled evidence projection ceilings retain their check order. A measured hard refusal on a governed instance records `context_capacity_exhausted` before responding. | No new lease, charge or receipt. Exact prior claim replay is unchanged. No new v4 check at freeze. |
+| `POST /projects/{id}/decisions/{execution}/apply` | A verified retained projection refusal can record before staging. A governed staged snapshot, evidence or v4 required-prefix refusal rolls back all Apply work first. A separate writer transaction rechecks the project instance, retained projection, current execution and immutable input before recording a `prospective_apply` basis. | Prospective does not mean the retained graph exceeded the cap. A stale recheck gives an unconfirmed denial. Exact prior Apply replay and ungoverned Apply are unchanged. |
+| `POST /projects/{id}/decisions/{execution}/capacity-report` | A host-only, at most 1 KiB report names the stored Decision identity, SHA-256, selected-v4 policy and typed first refusal. The server reproduces the measurement from the stored snapshot before accepting it. Invalid or stale reports return `409 PROJECT_REVIEW_REQUIRED` with `hold_persisted: false`; a verified report outside governed coverage returns `204` without a hold. | No grant, graph write, lease refresh or command receipt. A verified current repeat does not append another hold. The dispatcher journals and submits the report before releasing; pin mismatches are not reports. |
+| `GET /projects/{id}/review/v1` | The compact report reads the first committed capacity hold without loading the refusing graph. | Operator-only, non-mutating; valid historical review commands, release, Stop and cleanup still use their own fences. |
+
+V18 adds only `context_capacity_exhausted` to the monotone review head guard's
+hold allowlist. Prior migrations and all other transition/fence rules are intact.
+The refusal uses the existing non-retryable `PROJECT_REVIEW_REQUIRED` contract.
+`hold_persisted: true` is returned only after commit. The first occurrence is
+immutable and is never cleared by a restart, input edit or smaller projection.
+The report's `basis.capacity` gives `basis_version`, `source`, `component`,
+`observed_value`, `unit`, `limit`, `is_lower_bound`, `item_count`, `policy`, and
+`project_created_at`, plus the measured `snapshot_sha256` when available and the
+execution/generation, input snapshot SHA and Apply request digest where applicable.
+It contains no planner or evidence text.
+
+A governed staged Apply emits an advisory server warning at **26,214 UTF-8
+bytes**, using the selected-v4 cumulative required prefix with component counts
+before optional fitting. This does not change required or optional planner
+bytes, change a limit, or itself record a hold. Dispatcher warning measurement
+is P10; retained storage and audit paging are P11.

@@ -18,6 +18,7 @@ from cairn.server.project_review import (
     _FRESH_CLAIM_LIMIT,
     _REVIEW_POLICY,
     _SYSTEM_ACTOR,
+    _capacity_basis_from_details,
     _decode_record_details,
     _hold_details,
     _is_canonical_utc_second,
@@ -57,7 +58,9 @@ def _hold_reports(conn: sqlite3.Connection, head: ReviewHead, observed_at: str |
         details = _decode_record_details(raw)
         trigger, due_at = details.get("trigger"), details.get("due_at")
         basis = None
-        if reason == "reconciliation_required":
+        if reason == "context_capacity_exhausted":
+            basis = _capacity_basis_from_details(details)
+        elif reason == "reconciliation_required":
             basis = ReconciliationBasis(details.get("observed_count"), details.get("sample_complete"))
         elif reason == "no_verified_progress":
             if revision == 1 and raw in _DETAILS_BY_TRIGGER.values():

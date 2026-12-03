@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import sqlite3
 import uuid
 from typing import TYPE_CHECKING, Any
@@ -13,8 +16,16 @@ from pydantic import ValidationError
 import rfc8785
 
 if TYPE_CHECKING:
+    from cairn.dispatcher.decision_context import FrozenDecisionSnapshot
     from cairn.server.evidence import _EvidenceCommitmentPrefix
 
+from cairn.context_capacity import CapacityBasis, CapacityMeasurement, DecisionCapacityReport, SNAPSHOT_CAPACITY_POLICY
+from cairn.dispatcher.decision_context_selection import (
+    DecisionContextBudgetError,
+    build_selected_decision_context,
+    decision_open_steps,
+    measure_selected_decision_required_prefix,
+)
 from cairn.server.cleanup_recovery import cleanup_attestation_resolution
 from cairn.server.commands import (
     APPLY_RECEIPT_JSON_CODEC,
@@ -69,7 +80,9 @@ from cairn.server.models import (
     Step,
     _reduce_evidence_relation_sequence,
 )
-from cairn.server.project_review_admission import review_write_transaction
+from cairn.server.project_review_admission import (
+    ProjectReviewAdmission, ProjectionCapacityError, capacity_review_refusal, review_write_transaction,
+)
 from cairn.server.services import (
     MAX_PLANNING_EVENT_PAYLOAD_BYTES,
     PLANNING_EVENT_ID_SAMPLE_LIMIT,
@@ -84,8 +97,11 @@ from cairn.server.services import (
     utcnow,
 )
 
+LOG = logging.getLogger(__name__)
+
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
+_REQUIRED_CONTEXT_WARNING_BYTES = 26_214
 _MAX_PLAN_BODY_BYTES = 1024 * 1024
 _MAX_DECISION_EVENT_PAYLOAD_BYTES = 16 * 1024
 _MAX_AUTHORITY_RECEIPT_JSON_BYTES = AUTHORITY_RECEIPT_JSON_CODEC.maximum_bytes
@@ -527,9 +543,13 @@ def build_decision_snapshot(
         content = canonical_json_bytes(detail.model_dump(mode="json", by_alias=True))
     except rfc8785.CanonicalizationError as exc:
         raise HTTPException(422, "Project snapshot cannot be canonicalized") from exc
+    snapshot_sha256 = hashlib.sha256(content).hexdigest()
     if len(content) > _MAX_SNAPSHOT_BYTES:
-        raise HTTPException(413, "Project snapshot exceeds 8 MiB")
-    return content, hashlib.sha256(content).hexdigest(), detail
+        raise ProjectionCapacityError("Project snapshot exceeds 8 MiB", CapacityMeasurement(
+            policy=SNAPSHOT_CAPACITY_POLICY, component="snapshot_bytes", observed_value=len(content),
+            unit="utf8_bytes", limit=_MAX_SNAPSHOT_BYTES, is_lower_bound=False, item_count=None,
+        ), snapshot_sha256=snapshot_sha256)
+    return content, snapshot_sha256, detail
 
 
 def _metadata_from_execution(row: sqlite3.Row, *, lease_expires_at: str | None = None) -> dict[str, Any]:
@@ -1308,7 +1328,15 @@ def claim_decision(
             )
         stored_generation = claim_fence.decide_generation
         stored_event_seq = claim_fence.event_seq
-        snapshot, snapshot_sha256, _detail = build_decision_snapshot(conn, project)
+        try:
+            snapshot, snapshot_sha256, _detail = build_decision_snapshot(conn, project)
+        except ProjectionCapacityError as exc:
+            if review.governed:
+                review.refuse_capacity(CapacityBasis(
+                    **exc.measurement.model_dump(), source="freeze", project_created_at=project["created_at"],
+                    snapshot_sha256=exc.snapshot_sha256,
+                ))
+            raise
         execution_id = str(uuid.uuid4())
         generation = stored_generation + 1
         input_event_seq = stored_event_seq + 1
@@ -6316,6 +6344,150 @@ def _validate_apply_replay(
     return commit, validated_metadata
 
 
+def _capacity_frozen_snapshot(
+    detail: ProjectDetail, *, execution_id: str, generation: int, snapshot_sha256: str,
+    knowledge_revision: int, planning_revision: int, event_seq: int,
+) -> FrozenDecisionSnapshot:
+    from cairn.dispatcher.decision_context import FrozenDecisionSnapshot, SnapshotRef
+
+    return FrozenDecisionSnapshot(
+        reference=SnapshotRef(
+            project_id=detail.project.id, project_created_at=detail.project.created_at,
+            execution_id=execution_id, project_epoch=detail.project.project_epoch, generation=generation,
+            knowledge_revision=knowledge_revision, planning_revision=planning_revision,
+            event_seq=event_seq, snapshot_sha256=snapshot_sha256,
+        ),
+        detail=detail, open_steps=decision_open_steps(detail),
+    )
+
+
+def _load_current_capacity_execution(
+    conn: sqlite3.Connection, *, project_id: str, execution_id: str, actor_id: str,
+    project_epoch: int, generation: int, fence: _ProjectFence,
+) -> dict[str, Any]:
+    execution = _load_apply_execution(
+        conn, project_id=project_id, execution_id=execution_id, actor_id=actor_id,
+        project_epoch=project_epoch, generation=generation,
+    )
+    display = _validate_live_project_authority_storage(conn, project_id)
+    _validate_live_execution_authority(conn, execution, display, fence)
+    require_active_decision(
+        conn, project_id=project_id, execution_id=execution_id, project_epoch=project_epoch,
+        generation=generation, owner_actor=actor_id, worker=execution["worker"], now=utcnow(),
+    )
+    return execution
+
+
+def report_decision_capacity(
+    *, project_id: str, execution_id: str, actor_id: str, project_epoch: int, generation: int,
+    report: DecisionCapacityReport,
+) -> None:
+    """Recheck a negative-only report against the current execution's stored snapshot."""
+    from cairn.dispatcher.decision_context import _require_unique_ids
+    from cairn.server.evidence import _load_frozen_snapshot
+
+    with review_write_transaction(project_id) as (conn, review):
+        try:
+            fence = _load_project_fence(conn, project_id)
+            execution = _load_current_capacity_execution(
+                conn, project_id=project_id, execution_id=execution_id, actor_id=actor_id,
+                project_epoch=project_epoch, generation=generation, fence=fence,
+            )
+            if (
+                report.snapshot_sha256 != execution["input_snapshot_sha256"]
+                or fence.knowledge_revision != execution["input_knowledge_revision"]
+                or fence.planning_revision != execution["input_planning_revision"]
+                or fence.event_seq < execution["input_event_seq"]
+            ):
+                raise ValueError("stale capacity report fence")
+            snapshot = _load_frozen_snapshot(
+                conn, project_id=project_id, execution_id=execution_id, expected_sha256=report.snapshot_sha256,
+            )
+            instance = conn.execute("SELECT created_at, title FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if (
+                instance is None or snapshot.project.id != project_id or snapshot.project.project_epoch != project_epoch
+                or tuple(instance) != (snapshot.project.created_at, snapshot.project.title)
+            ):
+                raise ValueError("stale capacity report instance")
+            for name in ("goals", "facts", "steps", "findings", "hints"):
+                _require_unique_ids(getattr(snapshot, name), name)
+            frozen = _capacity_frozen_snapshot(
+                snapshot, execution_id=execution_id, generation=generation, snapshot_sha256=report.snapshot_sha256,
+                knowledge_revision=execution["input_knowledge_revision"],
+                planning_revision=execution["input_planning_revision"], event_seq=execution["input_event_seq"],
+            )
+            try:
+                if report.measurement.component in ("context_index", "fact_originals_index"):
+                    build_selected_decision_context(frozen)
+                else:
+                    measure_selected_decision_required_prefix(frozen)
+            except DecisionContextBudgetError as exc:
+                if exc.measurement is None or exc.measurement != report.measurement:
+                    raise ValueError("capacity report differs from the measured refusal") from exc
+            else:
+                raise ValueError("stored snapshot does not reproduce the reported refusal")
+            require_active_decision(
+                conn, project_id=project_id, execution_id=execution_id, project_epoch=project_epoch,
+                generation=generation, owner_actor=actor_id, worker=execution["worker"], now=utcnow(),
+            )
+            basis = CapacityBasis(
+                **report.measurement.model_dump(), source="dispatcher", project_created_at=snapshot.project.created_at,
+                snapshot_sha256=report.snapshot_sha256, execution_id=execution_id, generation=generation,
+                input_snapshot_sha256=report.snapshot_sha256,
+            )
+        except (HTTPException, AssertionError, KeyError, RecursionError, sqlite3.Error, TypeError, ValueError) as exc:
+            raise capacity_review_refusal() from exc
+        review.refuse_capacity(basis)
+
+
+class _ProspectiveCapacityRefusal(Exception):
+    def __init__(self, basis: CapacityBasis, fence: _ProjectFence, retained_snapshot_sha256: str):
+        self.basis = basis
+        self.fence = fence
+        self.retained_snapshot_sha256 = retained_snapshot_sha256
+
+
+@contextmanager
+def _apply_review_transaction(
+    project_id: str, actor_id: str,
+) -> Iterator[tuple[sqlite3.Connection, ProjectReviewAdmission]]:
+    try:
+        with review_write_transaction(project_id) as transaction:
+            yield transaction
+    except _ProspectiveCapacityRefusal as exc:
+        from cairn.server.evidence import _load_frozen_snapshot
+
+        # The Apply connection has rolled back and closed before we reacquire the writer lock.
+        basis = exc.basis
+        assert basis.execution_id is not None and basis.input_snapshot_sha256 is not None
+        with review_write_transaction(project_id) as (conn, review):
+            try:
+                project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+                fence = _load_project_fence(conn, project_id)
+                if project is None or project["created_at"] != basis.project_created_at or fence != exc.fence:
+                    raise ValueError("project changed before the capacity hold")
+                execution = _load_current_capacity_execution(
+                    conn, project_id=project_id, execution_id=basis.execution_id, actor_id=actor_id,
+                    project_epoch=fence.project_epoch, generation=fence.decide_generation, fence=fence,
+                )
+                if execution["input_snapshot_sha256"] != basis.input_snapshot_sha256:
+                    raise ValueError("Decision input changed before the capacity hold")
+                _load_frozen_snapshot(
+                    conn, project_id=project_id, execution_id=basis.execution_id, expected_sha256=basis.input_snapshot_sha256,
+                )
+                _, retained_sha256, _ = build_decision_snapshot(conn, project)
+                if retained_sha256 != exc.retained_snapshot_sha256:
+                    raise ValueError("retained projection changed before the capacity hold")
+                require_active_decision(
+                    conn, project_id=project_id, execution_id=basis.execution_id, project_epoch=fence.project_epoch,
+                    generation=fence.decide_generation, owner_actor=actor_id, worker=execution["worker"], now=utcnow(),
+                )
+            except (HTTPException, KeyError, RecursionError, sqlite3.Error, TypeError, ValueError) as check_error:
+                raise capacity_review_refusal() from check_error
+            review.refuse_capacity(basis)
+            raise capacity_review_refusal()
+
+
 def apply_plan_delta(
     *,
     project_id: str,
@@ -6350,7 +6522,7 @@ def apply_plan_delta(
     except rfc8785.CanonicalizationError as exc:
         raise _apply_error(422, "INVALID_PLAN_DELTA", "Request cannot be canonicalized") from exc
 
-    with review_write_transaction(project_id) as (conn, review):
+    with _apply_review_transaction(project_id, actor_id) as (conn, review):
         try:
             receipt = load_receipt(
                 conn,
@@ -6793,12 +6965,22 @@ def apply_plan_delta(
             ).fetchone()
             if live_project_row is None:
                 raise ValueError("Project disappeared during live projection")
-            build_decision_snapshot(
+            _, retained_snapshot_sha256, _ = build_decision_snapshot(
                 conn,
                 live_project_row,
                 evidence_commitment_prefix=live_relation_history.commitment_prefix,
             )
         except HTTPException as exc:
+            if (
+                isinstance(exc, ProjectionCapacityError) and review.governed
+                and not decision_authority_stale and execute_overlap_stale is None
+                and not relation_basis_changed and not planning_basis_changed
+            ):
+                review.refuse_capacity(CapacityBasis(
+                    **exc.measurement.model_dump(), source="retained_apply", project_created_at=live_project_row["created_at"],
+                    snapshot_sha256=exc.snapshot_sha256, execution_id=execution_id, generation=generation,
+                    input_snapshot_sha256=basis["snapshot_sha256"],
+                ))
             detail = exc.detail if isinstance(exc.detail, dict) else {}
             projection_code = detail.get("code")
             if projection_code == "EVIDENCE_PROJECTION_TOO_LARGE":
@@ -7399,9 +7581,18 @@ def apply_plan_delta(
             raise _apply_error(
                 409, "INVALID_PROJECT_HISTORY", "Project disappeared during Decision apply"
             )
+        def prospective_refusal(measurement: CapacityMeasurement, snapshot_sha256: str | None) -> _ProspectiveCapacityRefusal:
+            return _ProspectiveCapacityRefusal(CapacityBasis(
+                **measurement.model_dump(), source="prospective_apply", project_created_at=live_project_row["created_at"],
+                snapshot_sha256=snapshot_sha256, execution_id=execution_id, generation=generation,
+                input_snapshot_sha256=basis["snapshot_sha256"], apply_request_sha256=request_hash,
+            ), pre_cas_fence, retained_snapshot_sha256)
+
         try:
-            build_decision_snapshot(conn, staged_project)
+            _, staged_sha256, staged_detail = build_decision_snapshot(conn, staged_project)
         except HTTPException as exc:
+            if isinstance(exc, ProjectionCapacityError) and review.governed:
+                raise prospective_refusal(exc.measurement, exc.snapshot_sha256) from exc
             detail = exc.detail if isinstance(exc.detail, dict) else {}
             projection_code = detail.get("code")
             if projection_code == "INVALID_EVIDENCE_HISTORY":
@@ -7417,6 +7608,26 @@ def apply_plan_delta(
                 code = "INVALID_PROSPECTIVE_PROJECTION"
                 message = "Prospective Decision projection is invalid"
             raise _apply_error(exc.status_code, code, message) from exc
+
+        if review.governed:
+            try:
+                prefix = measure_selected_decision_required_prefix(_capacity_frozen_snapshot(
+                    staged_detail, execution_id=execution_id, generation=generation, snapshot_sha256=staged_sha256,
+                    knowledge_revision=final_fence.knowledge_revision, planning_revision=final_fence.planning_revision,
+                    event_seq=final_fence.event_seq,
+                ))
+            except DecisionContextBudgetError as exc:
+                if exc.measurement is not None:
+                    raise prospective_refusal(exc.measurement, staged_sha256) from exc
+                raise _apply_error(422, "INVALID_PROSPECTIVE_PROJECTION", "Prospective Decision context is invalid") from exc
+            except (KeyError, TypeError, ValueError) as exc:
+                raise _apply_error(422, "INVALID_PROSPECTIVE_PROJECTION", "Prospective Decision context is invalid") from exc
+            if prefix.utf8_bytes >= _REQUIRED_CONTEXT_WARNING_BYTES:
+                LOG.warning(
+                    "Decision context capacity warning project=%s source=prospective_apply snapshot_sha256=%s "
+                    "required_utf8_bytes=%d warning_utf8_bytes=%d component_counts=%s",
+                    project_id, staged_sha256, prefix.utf8_bytes, _REQUIRED_CONTEXT_WARNING_BYTES, prefix.component_counts,
+                )
 
         staged_active_goals_remain = conn.execute(
             "SELECT 1 FROM goals WHERE project_id = ? AND status = 'active' LIMIT 1",

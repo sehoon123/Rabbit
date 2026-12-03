@@ -1057,7 +1057,6 @@ V16_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V17_SCHEMA_VERSION = 17
-LATEST_SCHEMA_VERSION = V17_SCHEMA_VERSION
 V17_SOURCE_ID = "rabbit:project-review-operator-commands:v17"
 V17_MIGRATION_STATEMENTS = (
     "DROP TRIGGER project_review_update_guard",
@@ -1107,6 +1106,21 @@ V17_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 
+V18_SCHEMA_VERSION = 18
+LATEST_SCHEMA_VERSION = V18_SCHEMA_VERSION
+V18_SOURCE_ID = "rabbit:project-review-context-capacity:v18"
+V18_MIGRATION_STATEMENTS = (
+    V17_MIGRATION_STATEMENTS[0],
+    V17_MIGRATION_STATEMENTS[1].replace(
+        "h.reason IN ('no_verified_progress', 'reconciliation_required')",
+        "h.reason IN ('no_verified_progress', 'reconciliation_required', 'context_capacity_exhausted')",
+    ),
+)
+V18_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V18_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -1133,6 +1147,7 @@ MIGRATIONS = (
     Migration(V15_SCHEMA_VERSION, V15_SOURCE_ID, V15_MIGRATION_CHECKSUM, "_execute_v15_migration"),
     Migration(V16_SCHEMA_VERSION, V16_SOURCE_ID, V16_MIGRATION_CHECKSUM, "_execute_v16_migration"),
     Migration(V17_SCHEMA_VERSION, V17_SOURCE_ID, V17_MIGRATION_CHECKSUM, "_execute_v17_migration"),
+    Migration(V18_SCHEMA_VERSION, V18_SOURCE_ID, V18_MIGRATION_CHECKSUM, "_execute_v18_migration"),
 )
 
 
@@ -1352,6 +1367,11 @@ def _execute_v16_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v17_migration(conn: sqlite3.Connection) -> None:
     for statement in V17_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v18_migration(conn: sqlite3.Connection) -> None:
+    for statement in V18_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 

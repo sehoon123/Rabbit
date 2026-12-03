@@ -8,6 +8,7 @@ from itertools import batched, chain, islice
 import json
 from typing import Any, Literal, TYPE_CHECKING
 
+from cairn.context_capacity import CapacityComponent, CapacityMeasurement, SELECTED_DECISION_CONTEXT_POLICY
 from cairn.dispatcher.prompting import step_evidence_path
 from cairn.server.models import (
     ConfirmConflictView,
@@ -27,7 +28,6 @@ if TYPE_CHECKING:
 LEGACY_SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v1"
 GROUPED_HISTORY_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v2"
 ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v3"
-SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v4"
 SelectedDecisionContextPolicy = Literal[
     "rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2",
     "rabbit:decision-context:selected-v3", "rabbit:decision-context:selected-v4",
@@ -75,6 +75,29 @@ _MAX_INLINE_FACT_REFS = 4
 
 class DecisionContextBudgetError(ValueError):
     """A required Decide component cannot fit in the model-facing package."""
+
+    def __init__(self, message: str, measurement: CapacityMeasurement | None = None):
+        super().__init__(message)
+        self.measurement = measurement
+
+
+def _selected_budget_error(
+    policy: SelectedDecisionContextPolicy, component: CapacityComponent, message: str,
+    size: int, limit: int, *, item_count: int | None, is_lower_bound: bool = False,
+) -> DecisionContextBudgetError:
+    measurement = None
+    if policy == SELECTED_DECISION_CONTEXT_POLICY:
+        measurement = CapacityMeasurement(
+            policy=policy, component=component, observed_value=size, unit="utf8_bytes", limit=limit,
+            item_count=item_count, is_lower_bound=is_lower_bound,
+        )
+    return DecisionContextBudgetError(message, measurement)
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionRequiredPrefix:
+    utf8_bytes: int
+    component_counts: dict[CapacityComponent, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +175,21 @@ def decision_context_budget_inputs_sha256(project: ProjectDetail) -> str:
 def build_selected_decision_context(
     frozen: FrozenDecisionSnapshot, *, policy: SelectedDecisionContextPolicy = SELECTED_DECISION_CONTEXT_POLICY,
 ) -> DecisionContextPackage:
+    result = _build_selected_decision_context(frozen, policy=policy, required_only=False)
+    assert isinstance(result, DecisionContextPackage)
+    return result
+
+
+def measure_selected_decision_required_prefix(frozen: FrozenDecisionSnapshot) -> DecisionRequiredPrefix:
+    """Run the selected-v4 required checks, without ranking or fitting optional rows."""
+    result = _build_selected_decision_context(frozen, policy=SELECTED_DECISION_CONTEXT_POLICY, required_only=True)
+    assert isinstance(result, DecisionRequiredPrefix)
+    return result
+
+
+def _build_selected_decision_context(
+    frozen: FrozenDecisionSnapshot, *, policy: SelectedDecisionContextPolicy, required_only: bool,
+) -> DecisionContextPackage | DecisionRequiredPrefix:
     # Older journals must still reconstruct their original pinned bytes.
     reuse_enabled = policy != LEGACY_SELECTED_DECISION_CONTEXT_POLICY
     history_lookup_enabled = policy in (ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY)
@@ -187,27 +225,32 @@ def build_selected_decision_context(
         "retrieval": {"index": DECISION_INDEX_FILENAME, "annex": DECISION_ANNEX_FILENAME},
     }
 
-    def required(key: str, value: Any, *, component: str) -> int:
+    component_counts: dict[CapacityComponent, int] = {}
+
+    def required(key: str, value: Any, component: CapacityComponent, label: str, count: int) -> int:
         context[key] = value
         size = len(_json_bytes(context))
         if size > MAX_DECISION_CONTEXT_UTF8_BYTES:
-            raise DecisionContextBudgetError(
-                f"required Decide {component} exceeds {MAX_DECISION_CONTEXT_UTF8_BYTES} UTF-8 bytes"
+            raise _selected_budget_error(
+                policy, component, f"required Decide {label} exceeds {MAX_DECISION_CONTEXT_UTF8_BYTES} UTF-8 bytes",
+                size, MAX_DECISION_CONTEXT_UTF8_BYTES, item_count=count,
             )
+        component_counts[component] = count
         return size
 
     origin = facts_by_id.get("origin")
     selected_facts = [] if origin is None else [_fact_row(origin, steps_by_id, assessments, full_text=True)]
-    required("facts", selected_facts, component="origin and project metadata")
+    required("facts", selected_facts, "origin_and_project_metadata", "origin and project metadata", len(selected_facts))
     top_level_goals = [
         goal.model_dump(by_alias=True, mode="json") for goal in goals if goal.parent_goal_id is None
     ]
-    required("top_level_goals", top_level_goals, component="top-level goals")
+    required("top_level_goals", top_level_goals, "top_level_goals", "top-level goals", len(top_level_goals))
     required(
         "progress", _progress(goals, frozen.open_steps, snapshot.reconciliation_required_step_ids),
-        component="global progress overview",
+        "global_progress_overview", "global progress overview", len(goals),
     )
-    required("open_steps", [_step_row(step) for step in frozen.open_steps], component="open steps")
+    required("open_steps", [_step_row(step) for step in frozen.open_steps],
+             "open_steps", "open steps", len(frozen.open_steps))
     required("unresolved_failures", [
         {
             "fact_id": fact.id,
@@ -217,8 +260,8 @@ def build_selected_decision_context(
             **_excerpt("description", fact.description, _MAX_SIGNAL_EXCERPT_BYTES),
         }
         for fact in failure_facts
-    ], component="unresolved failures")
-    context_size = required("evidence", None if evidence is None else {
+    ], "unresolved_failures", "unresolved failures", len(failure_facts))
+    required_evidence = None if evidence is None else {
         "policy": evidence.policy,
         "relations": relation_rows,
         "open_step_reviews": [
@@ -232,7 +275,23 @@ def build_selected_decision_context(
             if row.fact_id not in superseded_ids
             and row.reason_codes[-1] in {"bound_generation_stale", "condition_retracted"}
         ],
-    }, component="evidence corrections and reviews")
+    }
+    evidence_count = 0 if required_evidence is None else sum(
+        len(required_evidence[key]) for key in ("relations", "open_step_reviews", "unresolved_conditions")
+    )
+    context_size = required("evidence", required_evidence,
+                            "evidence_corrections_and_reviews", "evidence corrections and reviews", evidence_count)
+
+    def require_inconclusive(gaps: dict[str, Any]) -> int:
+        return required("inconclusive_tests", gaps, "inconclusive_tests", "inconclusive test overview", gaps["count"])
+
+    if required_only:
+        # Ranking excludes origin but otherwise preserves the inventory used for this required shell.
+        inconclusive_count = sum(fact.id != "origin" and fact.test_result == "inconclusive"
+                                 and fact.id not in superseded_ids for fact in snapshot.facts)
+        if inconclusive_count:
+            context_size = require_inconclusive({"count": inconclusive_count, "rows": []})
+        return DecisionRequiredPrefix(context_size, component_counts)
 
     depth_by_fact = _premise_depths(goals, frozen.open_steps, facts_by_id)
     urgent_ids = {fact.id for fact in failure_facts} | relation_fact_ids
@@ -245,7 +304,7 @@ def build_selected_decision_context(
         inconclusive = [fact for fact in ranked if fact.test_result == "inconclusive" and fact.id not in superseded_ids]
         if inconclusive:
             gaps: dict[str, Any] = {"count": len(inconclusive), "rows": []}
-            context_size = required("inconclusive_tests", gaps, component="inconclusive test overview")
+            context_size = require_inconclusive(gaps)
             gaps["rows"] = _bounded_rows(({
                 "fact_id": fact.id, "test_key": fact.test_key,
                 **_excerpt("summary", fact.description, _MAX_SIGNAL_EXCERPT_BYTES),
@@ -352,7 +411,10 @@ def build_selected_decision_context(
     # Excluded counts only shrink as rows are admitted, so this reserves their largest encoding.
     retrieval_base_size = len(_json_bytes(annex)) + len(_json_bytes(index))
     if retrieval_base_size > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
-        raise DecisionContextBudgetError("required Decide index exceeds its UTF-8 byte budget")
+        raise _selected_budget_error(
+            policy, "context_index", "required Decide index exceeds its UTF-8 byte budget",
+            retrieval_base_size, MAX_DECISION_RETRIEVAL_UTF8_BYTES, item_count=None,
+        )
     retrieval_size = retrieval_base_size
     annex_candidates = chain(
         ((fact, True) for fact in truncated_selected_facts),
@@ -412,7 +474,7 @@ def build_selected_decision_context(
             retrieval_size += cost
 
     index["excluded"]["facts_by_kind"] = dict(excluded_kinds)
-    originals_index, originals = _fact_originals(oversized)
+    originals_index, originals = _fact_originals(oversized, policy=policy)
     if reuse_enabled and not originals_index:
         del index["fact_originals"]
     return DecisionContextPackage(
@@ -779,9 +841,12 @@ def _legacy_grouped_test_history(facts: list[Fact], superseded_ids: set[str]) ->
     return ((DECISION_TEST_HISTORY_INDEX_FILENAME, _json_bytes(manifest)), *pages)
 
 
-def _fact_originals(oversized: list[tuple[Fact, int]]) -> tuple[bytes, tuple[tuple[str, bytes], ...]]:
+def _fact_originals(
+    oversized: list[tuple[Fact, int]], *, policy: SelectedDecisionContextPolicy,
+) -> tuple[bytes, tuple[tuple[str, bytes], ...]]:
     # Store exact UTF-8 text, not a second JSON-escaped copy. The index can be read by line.
     index = bytearray()
+    entry_count = 0
     originals: list[tuple[str, bytes]] = []
     remaining = MAX_DECISION_FACT_ORIGINALS_UTF8_BYTES
     for fact, visible_bytes in oversized:
@@ -803,8 +868,13 @@ def _fact_originals(oversized: list[tuple[Fact, int]]) -> tuple[bytes, tuple[tup
             "description_original_utf8_bytes": len(original),
             "description_omitted_utf8_bytes": omitted_bytes,
         })
-        if len(index) + len(entry) + 1 > MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES:
-            raise DecisionContextBudgetError("required Decide Fact originals index exceeds its UTF-8 byte budget")
+        entry_count += 1
+        size = len(index) + len(entry) + 1
+        if size > MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES:
+            raise _selected_budget_error(
+                policy, "fact_originals_index", "required Decide Fact originals index exceeds its UTF-8 byte budget",
+                size, MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES, item_count=entry_count, is_lower_bound=True,
+            )
         index.extend(entry + b"\n")
     return bytes(index), tuple(originals)
 

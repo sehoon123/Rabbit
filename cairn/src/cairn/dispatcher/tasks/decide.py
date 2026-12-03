@@ -9,6 +9,7 @@ import sys
 import time
 import uuid
 
+from cairn.context_capacity import DecisionCapacityReport
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.decision_context import FrozenDecisionSnapshot, derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import DecisionContextBudgetError, DecisionContextPackage
@@ -263,6 +264,25 @@ def _release_pending(
         record.update(status="needs_attention", reason="release_outcome_changed", retry_after=0)
         store.save(record)
         return "needs_attention"
+    if "context_capacity_report" in record:
+        report = DecisionCapacityReport.model_validate(record["context_capacity_report"])
+        response = client.report_decision_capacity(record["project_id"], identity, report)
+        refusal = project_review_refusal(response.status_code, response.data)
+        confirmed_capacity = (
+            refusal is not None and refusal.hold_persisted
+            and response.data["detail"].get("reason") == "context_capacity_exhausted"
+        )
+        if not response.uncertain and (response.status_code == 204 or confirmed_capacity):
+            del record["context_capacity_report"]
+        else:
+            uncertain = response.uncertain or response.status_code == 0 or response.status_code >= 500
+            record.update(
+                status="release_pending" if uncertain else "needs_attention",
+                reason=f"context_capacity_report_unconfirmed:{response.status_code}",
+                retry_after=time.time() + 5 if uncertain else 0,
+            )
+            store.save(record)
+            return "release_pending" if uncertain else "needs_attention"
     account_failure = outcome in _FAILURE_RELEASE_OUTCOMES and not record.get(
         "failure_accounted", False,
     )
@@ -489,7 +509,7 @@ def run_decision_receipt_recovery(
     linux_store=None,
     cleanup_grant=None,
 ) -> str:
-    """Replay only a journaled apply/release; never starts worker runtime."""
+    """Deliver a journaled apply, capacity report or release; never starts worker runtime."""
     if cleanup_grant is not None:
         cleanup_outcome = run_decision_cleanup_recovery(
             client, store, cleanup_grant.project_id,

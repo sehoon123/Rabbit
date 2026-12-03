@@ -18,6 +18,7 @@ from pathlib import Path
 
 import requests
 
+from cairn.context_capacity import DecisionCapacityReport
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
 from cairn.dispatcher.contracts import validate_execute_payload
 from cairn.dispatcher.decision_context import derive_decision_context_pin
@@ -1783,6 +1784,8 @@ class DispatcherLoop:
         running_step_ids = self._project_running_execute_steps(summary.id)
         decision_store = getattr(self, "decision_recovery", None)
         decision_record = decision_store.for_project(project) if decision_store else None
+        if decision_record and "context_capacity_report" in decision_record:
+            return False  # Only the report/release lane may run while the report is unresolved.
 
         def dispatch_decision_when_execute_idle(trigger: str) -> bool:
             if any(self._project_running_execute_tasks(summary.id)):
@@ -2499,6 +2502,10 @@ class DispatcherLoop:
                     record["context_budget_inputs_sha256"] = decision_context_budget_inputs_sha256(
                         ProjectDetail.model_validate_json(snapshot_bytes, strict=True),
                     )
+                    if exc.measurement is not None:
+                        record["context_capacity_report"] = DecisionCapacityReport(
+                            snapshot_sha256=identity.snapshot_sha256, measurement=exc.measurement,
+                        ).model_dump(mode="json")
                 record.update(
                     version=2,
                     status="release_pending",

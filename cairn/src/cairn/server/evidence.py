@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 import rfc8785
 
+from cairn.context_capacity import CapacityComponent, CapacityMeasurement, CapacityUnit, EVIDENCE_CAPACITY_POLICY
 from cairn.server.commands import (
     IdempotencyConflict,
     canonical_request_hash,
@@ -95,6 +96,7 @@ from cairn.server.models import (
     _reduce_evidence_relation_sequence,
     _summarize_evidence_reasons,
 )
+from cairn.server.project_review_admission import ProjectionCapacityError
 from cairn.server.services import record_planning_change
 
 _IJSON_MAX_INTEGER = 2**53 - 1
@@ -1273,14 +1275,24 @@ def _invalid_projection() -> HTTPException:
     )
 
 
+_PROJECTION_TOO_LARGE = {
+    "code": "EVIDENCE_PROJECTION_TOO_LARGE",
+    "message": "Evidence projection exceeds the bounded read policy",
+}
+
+
 def _projection_too_large() -> HTTPException:
-    return HTTPException(
-        413,
-        {
-            "code": "EVIDENCE_PROJECTION_TOO_LARGE",
-            "message": "Evidence projection exceeds the bounded read policy",
-        },
-    )
+    return HTTPException(413, dict(_PROJECTION_TOO_LARGE))
+
+
+def _evidence_capacity_error(
+    component: CapacityComponent, observed_value: int, limit: int, unit: CapacityUnit, *,
+    item_count: int, is_lower_bound: bool = False,
+) -> ProjectionCapacityError:
+    return ProjectionCapacityError(dict(_PROJECTION_TOO_LARGE), CapacityMeasurement(
+        policy=EVIDENCE_CAPACITY_POLICY, component=component, observed_value=observed_value,
+        limit=limit, unit=unit, item_count=item_count, is_lower_bound=is_lower_bound,
+    ))
 
 
 def _projection_audit_ref(
@@ -1683,7 +1695,10 @@ def _build_evidence_view(
             (project_id, MAX_EVIDENCE_CONDITION_TRANSITIONS + 1),
         ).fetchall()
         if len(stored_event_ids) > MAX_EVIDENCE_CONDITION_TRANSITIONS:
-            raise _projection_too_large()
+            raise _evidence_capacity_error(
+                "evidence_condition_transitions", len(stored_event_ids), MAX_EVIDENCE_CONDITION_TRANSITIONS,
+                "entries", item_count=len(stored_event_ids), is_lower_bound=True,
+            )
     else:
         stored_event_ids = conn.execute(condition_event_query, (project_id,)).fetchall()
 
@@ -1988,7 +2003,10 @@ def _build_evidence_view(
         except (TypeError, UnicodeError, rfc8785.CanonicalizationError) as exc:
             raise _invalid_projection() from exc
         if len(history_bytes) > MAX_EVIDENCE_CONDITION_HISTORY_BYTES:
-            raise _projection_too_large()
+            raise _evidence_capacity_error(
+                "evidence_condition_history", len(history_bytes), MAX_EVIDENCE_CONDITION_HISTORY_BYTES,
+                "utf8_bytes", item_count=len(condition_history),
+            )
 
     reason_summaries: dict[str, Any] = {}
     root_reasons: dict[str, str] = {}
@@ -2065,12 +2083,18 @@ def _build_evidence_view(
     path_ids = sum(state[0] + 1 for state in reached.values()) + sum(
         state[0] + 1 for _, _, state in step_causes
     )
-    if (
-        output_entries > _MAX_EVIDENCE_OUTPUT_ENTRIES
-        or review_entries > _MAX_EVIDENCE_REVIEW_ENTRIES
-        or path_ids > _MAX_EVIDENCE_PATH_IDS
-    ):
-        raise _projection_too_large()
+    if output_entries > _MAX_EVIDENCE_OUTPUT_ENTRIES:
+        raise _evidence_capacity_error(
+            "evidence_entries", output_entries, _MAX_EVIDENCE_OUTPUT_ENTRIES, "entries", item_count=output_entries,
+        )
+    if review_entries > _MAX_EVIDENCE_REVIEW_ENTRIES:
+        raise _evidence_capacity_error(
+            "evidence_review_entries", review_entries, _MAX_EVIDENCE_REVIEW_ENTRIES, "entries", item_count=review_entries,
+        )
+    if path_ids > _MAX_EVIDENCE_PATH_IDS:
+        raise _evidence_capacity_error(
+            "evidence_path_ids", path_ids, _MAX_EVIDENCE_PATH_IDS, "path_ids", item_count=review_entries,
+        )
 
     def review_path(fact_id: str) -> list[str]:
         path: list[str] = []

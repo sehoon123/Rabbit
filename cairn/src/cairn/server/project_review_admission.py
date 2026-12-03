@@ -12,6 +12,7 @@ from typing import Literal
 import anyio
 from fastapi import HTTPException
 
+from cairn.context_capacity import CapacityBasis, CapacityMeasurement
 from cairn.server.db import get_conn
 from cairn.server.project_review import (
     ClaimBudgetTrip,
@@ -54,6 +55,29 @@ class _AdmissionFault(Exception):
 
 class _HeldForReview(Exception):
     """The surrounding transaction must commit before reporting a durable hold."""
+
+    def __init__(self, denial: HTTPException | None = None):
+        self.denial = denial
+
+
+class ProjectionCapacityError(HTTPException):
+    """A known projection guard fired; the HTTP message is not measurement authority."""
+
+    def __init__(self, detail: str | dict, measurement: CapacityMeasurement, *, snapshot_sha256: str | None = None):
+        super().__init__(413, detail)
+        self.measurement = measurement
+        self.snapshot_sha256 = snapshot_sha256
+
+
+def capacity_review_refusal(basis: CapacityBasis | None = None) -> HTTPException:
+    return HTTPException(409, {
+        "code": "PROJECT_REVIEW_REQUIRED",
+        "message": "Decision capacity requires project review",
+        "reason": "context_capacity_exhausted" if basis is not None else "capacity_basis_unverified",
+        "retryable": False,
+        "hold_persisted": basis is not None,
+        **({"capacity": basis.model_dump(mode="json")} if basis is not None else {}),
+    })
 
 
 def _review_refusal(reason: _Fault | Literal["held"]) -> HTTPException:
@@ -159,6 +183,26 @@ class ProjectReviewAdmission:
         self._prepared: _PreparedWork | None = None
         self._governed = False
 
+    @property
+    def governed(self) -> bool:
+        return self._governed
+
+    def refuse_capacity(self, basis: CapacityBasis) -> None:
+        """Only call before graph staging or after the staging transaction has rolled back."""
+        ledger = _read_governed_ledger(self._conn, self._project_id)
+        if ledger is None:
+            return
+        self._governed = True
+        reason = "context_capacity_exhausted"
+        already_held = reason in ledger.hold_reasons
+        if not already_held and ledger.state not in ("observed", "held"):
+            raise capacity_review_refusal()
+        record_review_hold(
+            self._conn, project_id=self._project_id, reason=reason, basis=basis,
+            detected_at=ledger.last_evaluated_utc if already_held else _review_time(ledger),
+        )
+        raise _HeldForReview(capacity_review_refusal(basis))
+
     def prepare_fresh_work(self, *, claim_kind: _ClaimKind | None = None, goal_id: str | None = None) -> None:
         """Check after replay discrimination, before staging any fresh writes."""
         project_id, conn = self._project_id, self._conn
@@ -210,7 +254,7 @@ class ProjectReviewAdmission:
 def review_write_transaction(project_id: str) -> Iterator[tuple[sqlite3.Connection, ProjectReviewAdmission]]:
     """Serialize initial reads and writes; an ordinary error still rolls back everything."""
     admission = None
-    held = False
+    denial = None
     try:
         with get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -218,8 +262,8 @@ def review_write_transaction(project_id: str) -> Iterator[tuple[sqlite3.Connecti
             try:
                 yield conn, admission
                 admission._finish()
-            except _HeldForReview:
-                held = True
+            except _HeldForReview as exc:
+                denial = exc.denial or _review_refusal("held")
     except _AdmissionFault as exc:
         raise _review_refusal(exc.reason) from exc
     except (ReviewStateError, sqlite3.Error) as exc:
@@ -227,8 +271,8 @@ def review_write_transaction(project_id: str) -> Iterator[tuple[sqlite3.Connecti
             raise
         LOG.warning("Project review write transaction failed (%s)", type(exc).__name__)
         raise _review_refusal("storage_unavailable") from exc
-    if held:
-        raise _review_refusal("held")
+    if denial is not None:
+        raise denial
 
 
 @dataclass(frozen=True, slots=True)

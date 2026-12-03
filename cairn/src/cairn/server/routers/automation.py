@@ -9,9 +9,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 
+from cairn.context_capacity import DecisionCapacityReport
 from cairn.server.automation import (
     DecisionCommandResult,
     PlanCommitResult,
@@ -21,6 +23,7 @@ from cairn.server.automation import (
     get_decision_state,
     heartbeat_decision,
     release_decision,
+    report_decision_capacity,
 )
 from cairn.server.commands import strict_json_loads
 from cairn.server.models import (
@@ -31,8 +34,10 @@ from cairn.server.models import (
     PlanDeltaRequest,
     ProjectMeta,
 )
+from cairn.server.project_review_admission import capacity_review_refusal
 
 _MAX_APPLY_BODY_BYTES = 1024 * 1024
+_MAX_CAPACITY_REPORT_BYTES = 1024
 _INVALID_APPLY = {
     "detail": {"code": "INVALID_PLAN_DELTA", "message": "Invalid PlanDelta request"}
 }
@@ -172,11 +177,11 @@ def _uses_json_body(content_type: bytes) -> bool:
     return _MediaTypeParser(content_type).uses_json_body()
 
 
-async def _read_bounded_apply_body(request: Request) -> bytes | None:
+async def _read_bounded_body(request: Request, maximum_bytes: int) -> bytes | None:
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
-            if int(content_length) > _MAX_APPLY_BODY_BYTES:
+            if int(content_length) > maximum_bytes:
                 return None
         except ValueError:
             pass
@@ -184,7 +189,7 @@ async def _read_bounded_apply_body(request: Request) -> bytes | None:
     size = 0
     async for chunk in request.stream():
         size += len(chunk)
-        if size > _MAX_APPLY_BODY_BYTES:
+        if size > maximum_bytes:
             return None
         chunks.append(chunk)
     body = b"".join(chunks)
@@ -217,7 +222,7 @@ class _AutomationValidationRoute(APIRoute):
                     )
             if is_apply:
                 try:
-                    body_bytes = await _read_bounded_apply_body(request)
+                    body_bytes = await _read_bounded_body(request, _MAX_APPLY_BODY_BYTES)
                 except ClientDisconnect:
                     return JSONResponse(status_code=400, content=_INVALID_APPLY)
                 if body_bytes is None:
@@ -247,6 +252,8 @@ class _AutomationValidationRoute(APIRoute):
             except RequestValidationError:
                 if is_apply:
                     return JSONResponse(status_code=422, content=_INVALID_APPLY)
+                if request.scope.get("path", "").endswith("/capacity-report"):
+                    raise capacity_review_refusal() from None
                 raise
 
         return validated_route_handler
@@ -367,6 +374,31 @@ def snapshot(
             "X-Rabbit-Snapshot-SHA256": str(metadata["snapshot_sha256"]),
         },
     )
+
+
+@router.post("/projects/{project_id}/decisions/{execution_id}/capacity-report", status_code=204)
+async def capacity_report(
+    project_id: str,
+    execution_id: UUID,
+    request: Request,
+    header_execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
+    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**53 - 1)],
+    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**53 - 1)],
+):
+    actor_id = _require_internal_actor(request)
+    try:
+        execution = _require_matching_execution(execution_id, header_execution_id)
+        body_bytes = await _read_bounded_body(request, _MAX_CAPACITY_REPORT_BYTES)
+        if body_bytes is None:
+            raise ValueError("capacity report exceeds its byte limit")
+        report = DecisionCapacityReport.model_validate(strict_json_loads(body_bytes))
+    except (ClientDisconnect, HTTPException, RecursionError, TypeError, ValueError) as exc:
+        raise capacity_review_refusal() from exc
+    await run_in_threadpool(
+        report_decision_capacity, project_id=project_id, execution_id=execution, actor_id=actor_id,
+        project_epoch=project_epoch, generation=generation, report=report,
+    )
+    return Response(status_code=204)
 
 
 @router.post(

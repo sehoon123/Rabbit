@@ -17,6 +17,7 @@ from conftest import (
     rewind_v14_test_project_review_schema,
     rewind_v16_test_project_review_membership,
     rewind_v17_test_project_review_operator_commands,
+    rewind_v18_test_project_review_context_capacity,
 )
 
 
@@ -236,12 +237,13 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v17_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+def test_fresh_migration_records_ordered_v1_through_v18_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
     assert db.V13_SCHEMA_VERSION == 13
     assert db.V14_SCHEMA_VERSION == 14
     assert db.V15_SCHEMA_VERSION == 15
     assert db.V16_SCHEMA_VERSION == 16
-    assert db.V17_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 17
+    assert db.V17_SCHEMA_VERSION == 17
+    assert db.V18_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 18
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -319,7 +321,12 @@ def test_fresh_migration_records_ordered_v1_through_v17_and_reapply_is_noop(tmp_
     assert db.V17_MIGRATION_CHECKSUM == (
         "af99fb069e92684ebfc371719c1162b7bc355aecb8e90437ca514ceecfd9d7a0"
     )
-    path = tmp_path / "v17.db"
+    assert db.V18_SOURCE_ID == "rabbit:project-review-context-capacity:v18"
+    assert len(db.V18_MIGRATION_STATEMENTS) == 2
+    assert db.V18_MIGRATION_CHECKSUM == (
+        "3b8e8dfe7c9154da65413e4127f97659cb289157bb41885538e74147812cfc56"
+    )
+    path = tmp_path / "v18.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -377,6 +384,7 @@ def test_fresh_migration_records_ordered_v1_through_v17_and_reapply_is_noop(tmp_
         (db.V15_SCHEMA_VERSION, db.V15_SOURCE_ID, db.V15_MIGRATION_CHECKSUM),
         (db.V16_SCHEMA_VERSION, db.V16_SOURCE_ID, db.V16_MIGRATION_CHECKSUM),
         (db.V17_SCHEMA_VERSION, db.V17_SOURCE_ID, db.V17_MIGRATION_CHECKSUM),
+        (db.V18_SCHEMA_VERSION, db.V18_SOURCE_ID, db.V18_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -695,8 +703,10 @@ def test_v17_review_head_guard_upgrade_preserves_held_prefix_and_rolls_back_on_f
         assert conn.execute(history).fetchall() == history_before
         assert rows(conn) == before
         conn.execute("DROP TRIGGER skip_v17")
-    assert db.migrate(path)
-    assert not db.migrate(path)
+    with monkeypatch.context() as prefix:
+        prefix.setattr(db, "MIGRATIONS", db.MIGRATIONS[:db.V17_SCHEMA_VERSION])
+        assert db.migrate(path)
+        assert not db.migrate(path)
     with sqlite3.connect(path) as conn:
         assert conn.execute(history).fetchall()[:-1] == history_before
         assert conn.execute(schema).fetchall() == schema_before
@@ -706,6 +716,56 @@ def test_v17_review_head_guard_upgrade_preserves_held_prefix_and_rolls_back_on_f
                      (detected, '{"disposition":"skipped review"}', "a" * 64, "b" * 64))
         with pytest.raises(sqlite3.IntegrityError, match="invalid project review head transition"):
             conn.execute("UPDATE project_review SET state = 'closed', review_revision = 2 WHERE project_id = 'p'")
+        conn.rollback()
+
+
+def test_v18_capacity_guard_upgrade_is_atomic_and_only_enables_capacity_reason(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "capacity-review.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path)
+    at = "2026-01-01T00:00:00Z"
+    history = "SELECT * FROM schema_migrations ORDER BY version"
+    guard = "SELECT sql FROM sqlite_master WHERE name = 'project_review_update_guard'"
+    schema = "SELECT type, name, sql FROM sqlite_master WHERE name != 'project_review_update_guard' ORDER BY type, name"
+
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rewind_v18_test_project_review_context_capacity(conn)
+        conn.execute("INSERT INTO projects (id, title, created_at) VALUES ('p', 'fixture', ?)", (at,))
+        conn.execute("INSERT INTO project_review_membership VALUES ('p', ?)", (at,))
+        conn.execute("INSERT INTO project_review VALUES ('p', 0, 'observed', ?, 0, 0, ?)", (at, at))
+        record_review_hold(conn, project_id="p", reason="reconciliation_required", detected_at=at,
+                           basis=ReconciliationBasis(65, False))
+        head = [tuple(row) for row in conn.execute("SELECT * FROM project_review")]
+        holds = [tuple(row) for row in conn.execute("SELECT * FROM project_review_holds")]
+        audit = [tuple(row) for row in conn.execute("SELECT * FROM project_review_records")]
+        previous = [tuple(row) for row in conn.execute(history)]
+        schema_before = [tuple(row) for row in conn.execute(schema)]
+        conn.execute("CREATE TRIGGER skip_v18 BEFORE INSERT ON schema_migrations WHEN NEW.version = 18 "
+                     "BEGIN SELECT RAISE(IGNORE); END")
+    monkeypatch.setattr(db, "_db_path", None)
+    with pytest.raises(db.SchemaMigrationError, match="migration 18 is pending"):
+        db.configure(path)
+    with pytest.raises(db.SchemaMigrationError, match="migration 18 history was not recorded exactly"):
+        db.migrate(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(guard).fetchone()[0] == db.V17_MIGRATION_STATEMENTS[-1]
+        assert conn.execute(history).fetchall() == previous
+        conn.execute("DROP TRIGGER skip_v18")
+    assert db.migrate(path)
+    assert not db.migrate(path)
+    with sqlite3.connect(path) as conn:
+        updated = conn.execute(guard).fetchone()[0]
+        assert updated.replace(", 'context_capacity_exhausted'", "") == db.V17_MIGRATION_STATEMENTS[-1]
+        assert conn.execute(schema).fetchall() == schema_before
+        assert conn.execute(history).fetchall()[:-1] == previous
+        assert conn.execute("SELECT * FROM project_review").fetchall() == head
+        assert conn.execute("SELECT * FROM project_review_holds").fetchall() == holds
+        assert conn.execute("SELECT * FROM project_review_records").fetchall() == audit
+        conn.execute("INSERT INTO project_review_records VALUES ('p', 2, 'system:project-review', ?, 'hold', '{}', NULL, NULL)", (at,))
+        conn.execute("INSERT INTO project_review_holds VALUES ('p', 'storage_high_water', 2, ?, 0, 0)", (at,))
+        with pytest.raises(sqlite3.IntegrityError, match="invalid project review head transition"):
+            conn.execute("UPDATE project_review SET review_revision = 2 WHERE project_id = 'p'")
         conn.rollback()
 
 

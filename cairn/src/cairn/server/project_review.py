@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal, TypeGuard
 
+from cairn.context_capacity import CapacityBasis
 from cairn.server.commands import IdempotencyConflict, canonical_json_bytes, strict_json_loads
 
 
@@ -193,7 +194,7 @@ def record_no_verified_progress_hold(
 _FRESH_CLAIM_LIMIT = 12
 _ELAPSED_LIMIT = timedelta(hours=4)
 _REVIEW_POLICY = "project-review:v1"
-HoldReason = Literal["no_verified_progress", "reconciliation_required"]
+HoldReason = Literal["no_verified_progress", "reconciliation_required", "context_capacity_exhausted"]
 ReviewState = Literal["observed", "held", "under_review", "closed"]
 ReviewCommandKind = Literal[
     "review_started", "criterion_verified", "criterion_revoked", "work_disposition", "review_closed",
@@ -451,7 +452,8 @@ _RECORD_SQL = (
     "FROM project_review_records WHERE project_id = ?"
 )
 _HOLD_SQL = (
-    "SELECT project_id, CASE WHEN reason IN ('no_verified_progress', 'reconciliation_required') THEN reason END, "
+    "SELECT project_id, CASE WHEN reason IN ("
+    "'no_verified_progress', 'reconciliation_required', 'context_capacity_exhausted') THEN reason END, "
     "review_revision, CASE WHEN typeof(detected_at) = 'text' THEN CAST(detected_at AS BLOB) END, project_epoch, event_seq "
     "FROM project_review_holds WHERE project_id = ?"
 )
@@ -531,7 +533,8 @@ def _is_claim_details(details: dict) -> bool:
 
 
 def _hold_details(
-    coverage_started: str, coverage_seq: int, basis: ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis,
+    coverage_started: str, coverage_seq: int,
+    basis: ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis | CapacityBasis,
 ) -> dict:
     cut = {"policy": _REVIEW_POLICY, "coverage_started_utc": coverage_started, "coverage_start_event_seq": coverage_seq}
     if isinstance(basis, ClaimBudgetTrip):
@@ -541,6 +544,8 @@ def _hold_details(
             "trigger": "elapsed_limit", "due_at": basis.due_at, "root_incarnation": basis.root_incarnation,
             "anchor_kind": basis.anchor_kind, "anchor_at": basis.anchor_at,
         }
+    if isinstance(basis, CapacityBasis):
+        return cut | {"capacity": basis.model_dump(mode="json")}
     if (
         not _is_counter(basis.observed_quarantined_steps) or type(basis.sample_complete) is not bool
         or (basis.sample_complete and basis.observed_quarantined_steps == 0)
@@ -552,10 +557,19 @@ def _hold_details(
     }
 
 
+def _capacity_basis_from_details(details: dict) -> CapacityBasis:
+    try:
+        return CapacityBasis.model_validate(details.get("capacity"))
+    except ValueError as exc:
+        raise ReviewStateError("invalid context capacity basis") from exc
+
+
 def _hold_basis_from_prefix(
     reason: HoldReason, details: dict, *, coverage_started: str, claim_due_at: str | None,
     active: Iterable[VerifiedCriterion], recorded_at: str,
-) -> ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis:
+) -> ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis | CapacityBasis:
+    if reason == "context_capacity_exhausted":
+        return _capacity_basis_from_details(details)
     if reason == "reconciliation_required":
         return ReconciliationBasis(details.get("observed_count"), details.get("sample_complete"))
     if details.get("trigger") == "elapsed_limit":
@@ -1053,7 +1067,7 @@ def charge_fresh_claim(
 
 def record_review_hold(
     conn: sqlite3.Connection, *, project_id: str, reason: HoldReason, detected_at: str,
-    basis: ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis,
+    basis: ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis | CapacityBasis,
 ) -> Literal["recorded", "already_held"]:
     """Persist a typed first occurrence in the caller-owned BEGIN IMMEDIATE.
 
@@ -1062,7 +1076,7 @@ def record_review_hold(
     the caller's transaction; the outcome is provisional until caller commit.
     """
     _require_write_transaction(conn)
-    if reason not in ("no_verified_progress", "reconciliation_required") or not _is_canonical_utc_second(detected_at):
+    if reason not in ("no_verified_progress", "reconciliation_required", "context_capacity_exhausted") or not _is_canonical_utc_second(detected_at):
         raise ReviewStateError("invalid hold reason or detection time")
     ledger = read_review_ledger(conn, project_id=project_id)
     if reason in ledger.hold_reasons:
@@ -1071,6 +1085,9 @@ def record_review_hold(
         roots = (basis.root_incarnation,) if isinstance(basis, ElapsedProgressTrip) else ()
         if evaluate_progress_trip(ledger, unresolved_roots=roots, now=detected_at) != basis:
             raise ReviewStateError("first-trip basis does not match the current ledger")
+    elif reason == "context_capacity_exhausted" and isinstance(basis, CapacityBasis):
+        if ledger.state not in ("observed", "held"):
+            raise ReviewStateError("cannot append a capacity hold after review has started")
     elif reason != "reconciliation_required" or not isinstance(basis, ReconciliationBasis):
         raise ReviewStateError("missing typed project review hold basis")
     _append_review_event(

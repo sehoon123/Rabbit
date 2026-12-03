@@ -315,6 +315,12 @@ class InProcessClient:
                 return result
         return result
 
+    def report_decision_capacity(self, project_id, identity, report) -> ApiResult:
+        return self._post(
+            f"/projects/{project_id}/decisions/{identity.execution_id}/capacity-report",
+            report.model_dump(mode="json"), headers=identity.request_headers(),
+        )
+
     def release_decision(
         self, project_id: str, worker: str, identity: DecisionIdentity,
         idempotency_key: str,
@@ -2586,6 +2592,72 @@ def test_decision_context_budget_block_outlives_release_until_context_inputs_cha
             "SELECT status FROM executions WHERE project_id = ? AND kind = 'decide' ORDER BY generation", (pid,),
         ).fetchall()
     assert [row["status"] for row in decisions] == ["cancelled", "running"]
+
+
+@pytest.mark.parametrize("delivery", ["confirmed", "response_lost", "stale"])
+def test_dispatcher_delivers_v4_capacity_report_before_release_without_model_dispatch(
+    http_client, tmp_path, monkeypatch, delivery,
+):
+    from cairn.server import project_review_admission
+    from test_project_review_admission import _BEFORE, _enroll, _ledger
+    from test_project_review_capacity import _seed_steps
+
+    monkeypatch.setattr(project_review_admission, "utcnow", lambda: _BEFORE)
+    pid = _create_project(http_client)
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _enroll(conn, pid)
+    _seed_steps(pid, 65)
+    calls = []
+
+    class CapacityClient(InProcessClient):
+        def report_decision_capacity(self, project_id, identity, report):
+            calls.append("report")
+            response = super().report_decision_capacity(project_id, identity, report)
+            assert response.status_code == 409 and response.data["detail"]["retryable"] is False
+            assert response.data["detail"]["hold_persisted"] is (delivery != "stale")
+            if delivery == "response_lost" and calls == ["report"]:
+                return ApiResult(status_code=0)
+            return response
+
+        def release_decision(self, *args):
+            assert "context_capacity_exhausted" in _ledger(pid).hold_reasons
+            calls.append("release")
+            return super().release_decision(*args)
+
+    client = CapacityClient(http_client)
+    loop = _prepare_execute_loop(client, tmp_path / "steps")
+    loop.decision_recovery = DecisionRecoveryStore(tmp_path / "decisions")
+    assert not loop._try_dispatch_project(client.list_projects()[0])
+    record = loop.decision_recovery.load(pid)
+    assert record["status"] == "release_pending" and record["context_budget_failure"]
+    assert record["context_capacity_report"]["snapshot_sha256"] == record["snapshot_sha256"]
+    assert not loop.executor.calls and not calls
+    if delivery == "stale":
+        assert http_client.put(f"/projects/{pid}/title", json={"title": "Changed fixture"}).status_code == 200
+    assert loop._try_dispatch_decision_receipt(client.list_projects()[0])
+    [(args, kwargs)] = loop.executor.calls
+    args[0](*args[1:], **kwargs)
+    after = loop.decision_recovery.load(pid)
+    if delivery == "stale":
+        assert calls == ["report"] and after["status"] == "needs_attention"
+        assert after["context_capacity_report"] == record["context_capacity_report"]
+        assert _ledger(pid).hold_reasons == frozenset()
+    elif delivery == "response_lost":
+        assert calls == ["report"] and after["status"] == "release_pending"
+        restarted = _prepare_execute_loop(client, loop.step_recovery.root)
+        restarted.decision_recovery = DecisionRecoveryStore(loop.decision_recovery.root)
+        monkeypatch.setattr(time, "time", lambda: after["retry_after"] + 1)
+        assert restarted._try_dispatch_decision_receipt(client.list_projects()[0])
+        [(args, kwargs)] = restarted.executor.calls
+        args[0](*args[1:], **kwargs)
+        assert calls == ["report", "report", "release"]
+    else:
+        assert calls == ["report", "release"] and "context_capacity_report" not in after
+    restarted = _prepare_execute_loop(client, loop.step_recovery.root)
+    restarted.decision_recovery = DecisionRecoveryStore(loop.decision_recovery.root)
+    assert not restarted._try_dispatch_project(client.list_projects()[0])
+    assert not restarted.executor.calls
 
 
 @pytest.mark.parametrize(("status", "container_state", "terminal_pending"), [

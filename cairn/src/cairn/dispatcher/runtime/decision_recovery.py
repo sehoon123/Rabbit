@@ -14,6 +14,7 @@ import uuid
 
 from pydantic import ValidationError
 
+from cairn.context_capacity import DecisionCapacityReport
 from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICIES
 from cairn.dispatcher.protocol.client import ApiResult, DecisionIdentity
 from cairn.dispatcher.runtime.cleanup_recovery import cleanup_event_matches
@@ -75,7 +76,7 @@ _ALLOWED_FIELDS = {
     "cleanup_event_key", "cleanup_confirmed", "cleanup_event",
     "cleanup_post_event_status", "cleanup_retry_after",
     "cleanup_delivery_blocked", "last_cleanup_event_status", "context_budget_failure",
-    "context_budget_inputs_sha256",
+    "context_budget_inputs_sha256", "context_capacity_report",
 }
 
 
@@ -416,6 +417,14 @@ class DecisionRecoveryStore:
                 or len(budget_inputs) != 64 or any(ch not in "0123456789abcdef" for ch in budget_inputs)
             ):
                 raise ValueError("invalid context budget inputs SHA-256")
+        if "context_capacity_report" in value:
+            report = DecisionCapacityReport.model_validate(value["context_capacity_report"])
+            if (
+                version != 2 or "context_budget_failure" not in value or "snapshot_json" not in value
+                or "context_policy" in value or status not in {"release_pending", "needs_attention"}
+                or report.snapshot_sha256 != value.get("snapshot_sha256")
+            ):
+                raise ValueError("invalid pending Decision capacity report")
         authority_context = value.get("authority_context")
         if status == "authority_pending":
             if (

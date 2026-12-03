@@ -19,6 +19,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 
+from cairn.context_capacity import DecisionCapacityReport
 from cairn.dispatcher.runtime.project_review import (
     ProjectInstance,
     ProjectReviewInterlock,
@@ -1502,6 +1503,14 @@ class CairnClient:
             key,
             require_display=True,
             allow_redirects=False,
+        )
+
+    def report_decision_capacity(
+        self, project_id: str, identity: DecisionIdentity, report: DecisionCapacityReport,
+    ) -> ApiResult:
+        return self._post_without_redirects(
+            f"/projects/{project_id}/decisions/{identity.execution_id}/capacity-report",
+            json=report.model_dump(mode="json"), headers=identity.request_headers(),
         )
 
     def release_decision(
