@@ -1156,7 +1156,20 @@ def test_interrupted_step_evidence_survives_conclude_and_is_readable_by_next_exe
     project = make_project(steps=[step])
     client = FakeClient(project)
     driver = FakeDriver()
-    backend = LocalBackend(config.local)
+
+    class FakeWorkspaceBackend:
+        def ensure_running(self, project_id: str) -> str:
+            workspace = tmp_path / "workspace" / project_id
+            workspace.mkdir(parents=True, exist_ok=True)
+            return str(workspace)
+
+        def write_text_file(self, _workspace: str, path: str, content: str) -> None:
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+    backend = FakeWorkspaceBackend()
+    monkeypatch.setattr(common, "GRAPH_SNAPSHOT_ROOT", str(tmp_path / "prompts"))
     note_path = "evidence/s001.md"
     confirmed = "The fixture has a status header."
     evidence_note = (

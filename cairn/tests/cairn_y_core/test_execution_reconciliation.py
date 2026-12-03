@@ -1414,6 +1414,7 @@ def test_lifecycle_projection_separates_cleanup_retry_approval_and_resume(
             "step_abandoned": False,
             "step_reconciliation_required": True,
             "retry_decline_allowed": False,
+            "retire_allowed": False,
             "worker": "executor",
             "generation": 1,
             "status": "cancelled",
@@ -1431,6 +1432,7 @@ def test_lifecycle_projection_separates_cleanup_retry_approval_and_resume(
     cleaned = client.get(f"/projects/{project_id}/lifecycle").json()
     assert cleaned["resume_blockers"] == ["reconciliation_required"]
     assert cleaned["executions"][0]["retry_approval_required"] is True
+    assert cleaned["executions"][0]["retire_allowed"] is False
     assert cleaned["executions"][0]["cleanup_confirmed"] is True
     assert cleaned["executions"][0]["cleanup_resolution"] == "trusted_supervisor"
 
@@ -1645,6 +1647,7 @@ def test_active_quarantined_step_is_review_pending_not_globally_blocked(
     assert interrupted["step_abandoned"] is False
     assert interrupted["step_reconciliation_required"] is True
     assert interrupted["retry_decline_allowed"] is True
+    assert interrupted["retire_allowed"] is False
     assert interrupted["blockers"] == [
         "cleanup_unconfirmed", "reconciliation_required",
     ]
@@ -1767,13 +1770,14 @@ def test_retry_decline_retires_fact_producing_cancelled_execute_and_unblocks_res
         assert published.status_code == 200, published.text
         assert published.json()["id"] == fact_id
 
+    live = client.get(f"/projects/{project_id}/lifecycle").json()["executions"][0]
+    assert live["execution_id"] == execution_id
+    assert live["retire_allowed"] is False
     stopped = _policy_status(client, project_id, "stopped", "retire-stop", 0)
     assert stopped.status_code == 200, stopped.text
+    unclean = client.get(f"/projects/{project_id}/lifecycle").json()["executions"][0]
+    assert unclean["retire_allowed"] is False
     assert _cleanup(client, project_id, claim).status_code == 200
-    lifecycle = client.get(f"/projects/{project_id}/lifecycle").json()
-    assert lifecycle["resume_blockers"] == ["reconciliation_required"]
-    assert lifecycle["can_resume"] is False
-    assert lifecycle["auto_retry_candidate_count"] == 0
     assert _status(client, project_id, "active", "retire-resume", 1).status_code == 409
 
     def stored_evidence():
@@ -1785,32 +1789,53 @@ def test_retry_decline_retires_fact_producing_cancelled_execute_and_unblocks_res
                 for table in ("facts", "fact_sources", "fact_artifacts", "receipts", "executions")
             }
 
-    decline_headers = {
-        "X-Rabbit-Expected-Project-Epoch": "1",
-        "X-Rabbit-Execution-Id": execution_id,
-        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
-    }
     before = stored_evidence()
     with _operator_client() as operator:
+        lifecycle = operator.get(f"/projects/{project_id}/lifecycle").json()
+        assert lifecycle["resume_blockers"] == ["reconciliation_required"]
+        assert lifecycle["can_resume"] is False
+        assert lifecycle["auto_retry_candidate_count"] == 0
+        (eligible,) = lifecycle["executions"]
+        assert eligible["execution_id"] == execution_id
+        assert eligible["retire_allowed"] is True
+        assert eligible["retry_approval_required"] is False
+        assert eligible["retry_decline_allowed"] is False
+        detail = operator.get(f"/projects/{project_id}").json()
+        assert detail["project"]["project_epoch"] == lifecycle["project_epoch"]
+        assert eligible["step_id"] in detail["reconciliation_required_step_ids"]
+        assert {fact["id"] for fact in detail["facts"] if (
+            fact["producer_execution_id"] == eligible["execution_id"]
+            and fact["producer_step_id"] == eligible["step_id"]
+        )} == {"f999", "f1000"}
+        decline_path = f"/projects/{lifecycle['project_id']}/steps/{eligible['step_id']}/retry-decline"
+        decline_headers = {
+            "X-Rabbit-Expected-Project-Epoch": str(lifecycle["project_epoch"]),
+            "X-Rabbit-Execution-Id": eligible["execution_id"],
+            "X-Rabbit-Generation": str(eligible["generation"]),
+        }
         approval = operator.post(
             f"{path}/retry-approval",
             headers=decline_headers | {"Idempotency-Key": "retire-retry-approval"},
             json={"note": "Check that published evidence still prevents retry."},
         )
         assert approval.status_code == 409, approval.text
-        assert client.post(f"{path}/retry-decline", headers=decline_headers).status_code == 403
+        assert client.post(decline_path, headers=decline_headers).status_code == 403
         stale = operator.post(
-            f"{path}/retry-decline",
-            headers=decline_headers | {"X-Rabbit-Expected-Project-Epoch": "0"},
+            decline_path, headers=decline_headers | {"X-Rabbit-Expected-Project-Epoch": "0"},
         )
         assert stale.status_code == 409, stale.text
 
-        retired = operator.post(f"{path}/retry-decline", headers=decline_headers)
+        retired = operator.post(decline_path, headers=decline_headers)
         assert retired.status_code == 200, retired.text
         assert retired.json()["to"] == "f1000"
         assert retired.json()["concluded_at"] is not None
         assert retired.json()["abandoned"] is False
-        assert operator.post(f"{path}/retry-decline", headers=decline_headers).status_code == 409
+        assert operator.post(decline_path, headers=decline_headers).status_code == 409
+        ready = operator.get(f"/projects/{project_id}/lifecycle").json()
+        assert ready["project_status"] == "stopped"
+        assert ready["can_resume"] is True
+        assert ready["resume_blockers"] == []
+        assert ready["executions"] == []
 
     assert stored_evidence() == before
     with db.get_conn() as conn:
@@ -1835,10 +1860,6 @@ def test_retry_decline_retires_fact_producing_cancelled_execute_and_unblocks_res
         assert payload["fact_id"] == "f1000"
         assert not decision_event_pending(conn, project_id, event["event_seq"] - 1)
 
-    ready = client.get(f"/projects/{project_id}/lifecycle").json()
-    assert ready["project_status"] == "stopped"
-    assert ready["can_resume"] is True
-    assert ready["resume_blockers"] == []
     resumed = _status(client, project_id, "active", "retire-resume", 1)
     assert resumed.status_code == 200, resumed.text
     assert resumed.json()["project_epoch"] == 2
@@ -1869,6 +1890,7 @@ def test_retry_decline_fact_producing_expired_execute_requires_exact_cleanup_att
         )
     expired = client.get(f"/projects/{project_id}/lifecycle").json()["executions"][0]
     assert expired["status"] == "expired"
+    assert expired["retire_allowed"] is False
     assert _status(client, project_id, "stopped", "retire-expired-stop", 0).status_code == 200
     decline_headers = {
         "X-Rabbit-Expected-Project-Epoch": "1",
@@ -1900,17 +1922,60 @@ def test_retry_decline_fact_producing_expired_execute_requires_exact_cleanup_att
                 "SELECT response_body_json FROM receipts WHERE scope_key = ?", (scope,),
             ).fetchone()[0]
             conn.execute("UPDATE receipts SET response_body_json = '{}' WHERE scope_key = ?", (scope,))
+        broken = client.get(f"/projects/{project_id}/lifecycle").json()["executions"][0]
+        assert broken["cleanup_resolution"] == "unresolved"
+        assert broken["retire_allowed"] is False
         broken_attestation = operator.post(f"{path}/retry-decline", headers=decline_headers)
         assert broken_attestation.status_code == 409, broken_attestation.text
         with db.get_conn() as conn:
             conn.execute(
                 "UPDATE receipts SET response_body_json = ? WHERE scope_key = ?", (receipt_body, scope),
             )
-        assert client.get(f"/projects/{project_id}/lifecycle").json()["can_resume"] is False
+        lifecycle = client.get(f"/projects/{project_id}/lifecycle").json()
+        assert lifecycle["can_resume"] is False
+        (eligible,) = lifecycle["executions"]
+        assert eligible["cleanup_confirmed"] is False
+        assert eligible["cleanup_resolution"] == "host_reboot_attestation"
+        assert eligible["retire_allowed"] is True
         retired = operator.post(f"{path}/retry-decline", headers=decline_headers)
         assert retired.status_code == 200, retired.text
         assert retired.json()["to"] == published.json()["id"]
     assert _status(client, project_id, "active", "retire-expired-resume", 1).status_code == 200
+
+
+@pytest.mark.parametrize("ineligible_update", [
+    "UPDATE facts SET producer_step_id = NULL WHERE project_id = ? AND id = 'f002'",
+    "UPDATE executions SET project_epoch = 1 WHERE project_id = ?",
+    "UPDATE steps SET active_execution_id = 'other-execution' WHERE project_id = ?",
+    "UPDATE steps SET generation = generation + 1 WHERE project_id = ?",
+    "UPDATE projects SET protocol_mode = 'legacy' WHERE id = ?",
+], ids=["latest-fact-provenance", "historical-epoch", "active-pointer", "fenced-generation", "protocol"])
+def test_lifecycle_retire_allowed_matches_disposition_fences(
+    client: TestClient, ineligible_update: str,
+) -> None:
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id)
+    path = f"/projects/{project_id}/steps/{step_id}"
+    for fact_id in ("f001", "f002"):
+        published = client.post(
+            f"{path}/facts", headers=_identity(claim, f"publish-{fact_id}"),
+            json={"description": "evidence", "kind": "inference", "source_fact_ids": ["origin"]},
+        )
+        assert published.json()["id"] == fact_id
+    assert _status(client, project_id, "stopped", "stop", 0).status_code == 200
+    assert _cleanup(client, project_id, claim).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(ineligible_update, (project_id,))
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle").json()
+    assert not any(execution["retire_allowed"] for execution in lifecycle["executions"])
+    with _operator_client() as operator:
+        response = operator.post(f"{path}/retry-decline", headers={
+            "X-Rabbit-Expected-Project-Epoch": str(lifecycle["project_epoch"]),
+            "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        })
+        assert response.status_code == 409, response.text
 
 
 def test_delayed_retry_decline_cannot_abandon_an_approved_successor(

@@ -27,7 +27,11 @@ from cairn.server.commands import (
     receipt_authority_digest,
     record_receipt,
 )
-from cairn.server.cleanup_recovery import cleanup_attestation_resolution, exact_cleanup_attestation
+from cairn.server.cleanup_recovery import (
+    _canonical_uuid,
+    cleanup_attestation_resolution,
+    exact_cleanup_attestation,
+)
 from cairn.server.db import get_conn
 from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
 from cairn.server.execution_traces import (
@@ -837,6 +841,37 @@ def _lifecycle_resume_blockers(conn: sqlite3.Connection, project_id: str) -> lis
     return list(_build_resume_plan(conn, project=project).blockers)
 
 
+def _fenced_execute_can_retire(
+    conn: sqlite3.Connection, project: sqlite3.Row, execution: sqlite3.Row, cleanup_resolution: str,
+) -> bool:
+    if (
+        project["status"] != "stopped"
+        or project["protocol_mode"] != "strict_v1"
+        or not execution["execution_produced_fact"]
+        or type(project["project_epoch"]) is not int
+        or type(execution["project_epoch"]) is not int
+        or not 0 <= execution["project_epoch"] < project["project_epoch"] <= 2**53 - 1
+        or type(execution["step_generation"]) is not int
+        or type(execution["generation"]) is not int
+        or not 1 <= execution["generation"] <= 2**53 - 2
+        or type(execution["cleanup_confirmed"]) is not int
+        or cleanup_resolution == "unresolved"
+        or not _canonical_uuid(execution["execution_id"])
+    ):
+        return False
+    # retry-decline concludes with the numerically latest Fact; an older match is not enough.
+    fact = conn.execute(
+        "SELECT id, producer_step_id FROM facts WHERE project_id = ? AND producer_execution_id = ? "
+        "ORDER BY CAST(substr(id, 2) AS INTEGER) DESC, id DESC LIMIT 1",
+        (project["id"], execution["execution_id"]),
+    ).fetchone()
+    return (
+        fact is not None
+        and type(fact["id"]) is str
+        and fact["producer_step_id"] == execution["step_id"]
+    )
+
+
 @router.get(
     "/projects/{project_id}/lifecycle",
     response_model=ProjectLifecycleStatus,
@@ -989,7 +1024,7 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                 and cleanup_resolution == "unresolved"
             ):
                 blockers.append("cleanup_unconfirmed")
-            manual_retry_candidate = (
+            fenced_interrupted_execute = (
                 row["kind"] == "execute"
                 and row["status"] in {"cancelled", "expired"}
                 and row["step_reconciliation_required"] == 1
@@ -999,7 +1034,10 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                 and row["step_concluded_at"] is None
                 and row["step_abandoned"] == 0
                 and row["step_active_execution_id"] is None
-                and row["execution_produced_fact"] == 0
+            )
+            manual_retry_candidate = fenced_interrupted_execute and row["execution_produced_fact"] == 0
+            retire_allowed = fenced_interrupted_execute and _fenced_execute_can_retire(
+                conn, project, row, cleanup_resolution,
             )
             auto_retry_on_resume = row["execution_id"] in auto_retry_execution_ids
             retry_approval_required = (
@@ -1027,7 +1065,7 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                     and row["step_concluded_at"] is None
                     and row["step_abandoned"] == 0
                 )
-            include = bool(blockers) or latest_open_failure
+            include = bool(blockers) or latest_open_failure or retire_allowed
             if not include:
                 continue
             cleanup_needs_attention = (
@@ -1063,6 +1101,7 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
                     row["step_reconciliation_required"]
                 ),
                 retry_decline_allowed=retry_decline_allowed,
+                retire_allowed=retire_allowed,
                 worker=row["worker"],
                 generation=row["generation"],
                 status=row["status"],

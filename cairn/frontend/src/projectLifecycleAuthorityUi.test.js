@@ -157,7 +157,7 @@ const detailFor = (value) => ({ project: { id: projectId, status: value.project_
 
 // Run the workspace read/submit closures and the poll effect, applying its actual dependency
 // list on each render. GET completion and timer ticks are independently controlled by the test.
-function workspaceView(initial, requestProjectRead, apiRequest = assert.fail) {
+function workspaceView(initial, requestProjectRead, apiRequest = assert.fail, confirmAction = assert.fail) {
   const state = {
     detailRequestState: lifecycle.completeProjectDetailRequest(detailFor(initial), 1),
     lifecycleRequestState: lifecycle.completeLifecycleRequest(initial, 1),
@@ -167,11 +167,11 @@ function workspaceView(initial, requestProjectRead, apiRequest = assert.fail) {
   const timers = new Set(), toasts = [];
   let dependencies, cleanup;
   const bindings = {
-    ...lifecycle, ...submission, actorId, projectId, useCallback, runAction, requestProjectRead, apiRequest,
+    ...lifecycle, ...submission, actorId, projectId, useCallback, runAction, requestProjectRead, apiRequest, confirmAction,
     currentProjectId: ref(projectId), workspaceViewGeneration: ref(0), detailRequestGeneration: ref(1),
     detailRequestStateRef: ref(null), lastWorkspaceProject: ref(detailFor(initial).project), stopStatusPoll: ref(null),
     settledLifecycleRef: ref(state.lifecycleRequestState), lifecycleViewAuthorityRef: ref(null),
-    lifecycleAuthorityRef: ref(null), retryDeclineAuthorityRef: ref(null),
+    lifecycleAuthorityRef: ref(null), retryDeclineAuthorityRef: ref(null), retireAuthorityRef: ref(null),
     workspaceReadGate: lifecycle.createSerialReadGate(), authController: { capture: () => ({ actorId }), isCurrent: () => true },
     setDetailRequestState: setter("detailRequestState"), setLifecycleRequestState: setter("lifecycleRequestState"),
     setPollRecoveryGeneration: setter("pollRecoveryGeneration"), loadOverview: noop, loadExecutionTraces: noop,
@@ -201,10 +201,11 @@ function workspaceView(initial, requestProjectRead, apiRequest = assert.fail) {
     return handlers([
       section(workspace, "const project = detail?.project;", "  const facts ="),
       section(workspace, "const viewedStatus =", "  useEffect(() => {\n    const currentStatus = viewedStatus"),
+      section(workspace, "const submitRetryDisposition =", "  const retryPendingApproval ="),
       section(workspace, "const validateExecutionAction =", "  const deleteProject ="),
       state.detailRequestState.value ? section(workspace, "const executionActionBlocked =", "  const executionActionBlockedTitle =")
         : "const executionActionBlocked = true;",
-    ].join("\n"), "{ reopenProject, executionActionBlocked }", {
+    ].join("\n"), "{ reopenProject, executionActionBlocked, retireInterruptedStep }", {
       ...bindings, ...state, lifecycleRequestState, detail: state.detailRequestState.value, lifecycle: lifecycleRequestState.value,
     });
   };
@@ -216,6 +217,55 @@ function workspaceView(initial, requestProjectRead, apiRequest = assert.fail) {
   };
   return { state, load: bindings.load, gate: bindings.workspaceReadGate, render, tick, timers, toasts };
 }
+
+test("Conclude with evidence rechecks confirmation, posts the reviewed execution and refreshes without resuming", async () => {
+  const fact = { id: "f001", producer_step_id: "s001", producer_execution_id: "execution-1" };
+  const execution = { execution_id: "execution-1", kind: "execute", step_id: "s001", step_description: "review",
+    step_abandoned: false, step_reconciliation_required: true, worker: "worker", generation: 3,
+    status: "cancelled", reason: "project_stopped", cleanup_confirmed: true, trace_available: false,
+    retire_allowed: true, retry_approval_required: false, blockers: [] };
+  const ready = snapshot("stopped", 4);
+  const pending = { ...ready, can_resume: false, progress_state: "attention_required",
+    resume_blockers: ["reconciliation_required"], executions: [execution] };
+  const posts = [], reads = [];
+  let confirmation;
+  const view = workspaceView(pending, async (path) => {
+    reads.push(path);
+    if (path.endsWith("/lifecycle")) return posts.length ? ready : pending;
+    return { ...detailFor(pending), facts: [fact], reconciliation_required_step_ids: posts.length ? [] : ["s001"],
+      steps: [{ id: "s001", worker: null, abandoned: false, to: posts.length ? fact.id : null,
+        concluded_at: posts.length ? "2026-01-01T00:00:00Z" : null }] };
+  }, async (path, options) => { posts.push([path, options]); }, (options) => {
+    assert.equal(options.confirmLabel.messageKey, "lifecycle.retire");
+    assert.equal(options.message.messageKey, "lifecycle.retireHelp");
+    return confirmation.promise;
+  });
+  await view.load();
+  const { retireInterruptedStep } = view.render();
+  confirmation = deferred();
+  const cancelled = retireInterruptedStep(execution);
+  confirmation.resolve(false);
+  await cancelled;
+  confirmation = deferred();
+  const stale = retireInterruptedStep(execution);
+  const refresh = view.load(); // Fence the reviewed panel while confirmation is open.
+  confirmation.resolve(true);
+  await Promise.all([stale, refresh]);
+  assert.deepEqual(posts, []);
+
+  confirmation = deferred();
+  reads.length = 0;
+  const confirmed = view.render().retireInterruptedStep(execution);
+  confirmation.resolve(true);
+  await confirmed;
+  assert.deepEqual(posts, [[`/projects/${projectId}/steps/s001/retry-decline`, { method: "POST", headers: {
+    "X-Rabbit-Expected-Project-Epoch": "4", "X-Rabbit-Execution-Id": "execution-1", "X-Rabbit-Generation": "3",
+  } }]]);
+  assert.deepEqual(reads, [`/projects/${projectId}`, `/projects/${projectId}/lifecycle`]);
+  assert.equal(view.state.detailRequestState.value.steps[0].to, fact.id);
+  assert.equal(view.state.lifecycleRequestState.value.can_resume, true);
+  assert.equal(view.state.lifecycleRequestState.value.project_status, "stopped");
+});
 
 test("a confirmed workspace Reopen queued behind an inactive GET cannot submit a second Reopen", async () => {
   const completed = snapshot("completed", 4), active = snapshot("active", 5);

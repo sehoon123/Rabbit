@@ -28,6 +28,7 @@ import {
   projectSummaryProgressState,
   projectWorkspaceRequests,
   resumeAuthorityRemainsCurrent,
+  retireAuthority,
   retryApprovalCommandMatchesExecution,
   retryDeclineAuthority,
   retryDeclineAuthorityRemainsCurrent,
@@ -393,6 +394,80 @@ test("consistent retry authority remains a valid lifecycle response", () => {
     }, "project-1"),
     /invalid project lifecycle response/,
   );
+});
+
+
+function stoppedRetireLifecycle(executionFields = {}) {
+  return validLifecycle({
+    progress_state: "attention_required",
+    can_resume: false,
+    resume_blockers: ["reconciliation_required"],
+    executions: [{
+      execution_id: "execution-1", kind: "execute", step_id: "step-1", step_description: "review",
+      step_abandoned: false, step_reconciliation_required: true, retry_decline_allowed: false,
+      retire_allowed: true, worker: "pi-local", generation: 1, status: "cancelled", reason: "project_stopped",
+      cleanup_confirmed: true, cleanup_resolution: "trusted_supervisor", trace_available: false,
+      blockers: [], retry_approval_required: false, auto_retry_on_resume: false, ...executionFields,
+    }],
+  });
+}
+
+
+test("retire_allowed is optional and distinct from retry and requires resolved cleanup", () => {
+  const validate = (payload) => validateProjectLifecyclePayload(payload, "project-1");
+  const legacy = stoppedRetireLifecycle();
+  delete legacy.executions[0].retire_allowed;
+  for (const payload of [legacy, stoppedRetireLifecycle(), stoppedRetireLifecycle({ retire_allowed: false }),
+    ...["host_reboot_attestation", "process_absence_attestation"].map((resolution) => stoppedRetireLifecycle({
+      status: "expired", cleanup_confirmed: false, cleanup_resolution: resolution,
+    })),
+  ]) assert.strictEqual(validate(payload), payload);
+
+  for (const invalid of [
+    ...[null, "true", 1].map((retire_allowed) => stoppedRetireLifecycle({ retire_allowed })),
+    { ...stoppedRetireLifecycle({ cleanup_confirmed: false, cleanup_resolution: "unresolved", blockers: ["cleanup_unconfirmed"] }),
+      resume_blockers: ["cleanup_unconfirmed", "reconciliation_required"] },
+    stoppedRetireLifecycle({ retry_approval_required: true, blockers: ["reconciliation_required"] }),
+    stoppedRetireLifecycle({ retry_decline_allowed: true }),
+    stoppedRetireLifecycle({ auto_retry_on_resume: true }),
+    stoppedRetireLifecycle({ step_reconciliation_required: false }),
+    stoppedRetireLifecycle({ step_abandoned: true }),
+    stoppedRetireLifecycle({ status: "succeeded" }),
+    stoppedRetireLifecycle({ kind: "decide" }),
+    stoppedRetireLifecycle({ generation: 0 }),
+    { ...stoppedRetireLifecycle(), project_status: "active" },
+    { ...stoppedRetireLifecycle(), project_status: "completed" },
+    { ...stoppedRetireLifecycle(), resume_blockers: [], can_resume: true },
+  ]) assert.throws(() => validate(invalid), /invalid project lifecycle response/);
+});
+
+
+test("retire authority joins the stopped lifecycle, quarantined Step and published Fact", () => {
+  const payload = stoppedRetireLifecycle();
+  const [execution] = payload.executions;
+  const step = { id: "step-1", to: null, concluded_at: null, abandoned: false, worker: null };
+  const fact = { id: "f001", producer_execution_id: execution.execution_id, producer_step_id: step.id };
+  const detail = { project: { id: "project-1", status: "stopped", project_epoch: 2 }, steps: [step],
+    reconciliation_required_step_ids: [step.id], facts: [fact] };
+  const authorityFor = (snapshot, view = payload, rendered = execution, generation = 7) => retireAuthority(
+    completeProjectDetailRequest(snapshot, 7), completeLifecycleRequest(view, 7), "project-1", rendered, generation,
+  );
+  assert.deepEqual(authorityFor(detail), {
+    projectId: "project-1", projectEpoch: 2, executionId: "execution-1", stepId: "step-1", generation: 1,
+  });
+  for (const stale of [
+    { project: { ...detail.project, project_epoch: 3 } }, { project: { ...detail.project, id: "other" } },
+    { steps: [] }, { steps: [{ ...step, to: "f001" }] }, { reconciliation_required_step_ids: [] },
+    { facts: [] }, { facts: [{ ...fact, producer_execution_id: "other" }] },
+    { facts: [{ ...fact, producer_step_id: "other" }] },
+  ]) assert.equal(authorityFor({ ...detail, ...stale }), null);
+  for (const flag of [undefined, false]) {
+    assert.equal(authorityFor(detail, stoppedRetireLifecycle({ retire_allowed: flag })), null);
+  }
+  assert.equal(authorityFor(detail, payload, { ...execution, generation: 2 }), null);
+  assert.equal(authorityFor(detail, payload, execution, 8), null);
+  assert.equal(authorityFor({ ...detail, project: { ...detail.project, status: "active" } },
+    { ...payload, project_status: "active" }), null);
 });
 
 

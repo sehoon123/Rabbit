@@ -76,6 +76,25 @@ test("a settled lifecycle card offers only matching late traces from the inspect
   assert.match(app, /<ProjectLifecyclePanel\b[^>]*executionTraces=\{executionTraces\}/s);
 });
 
+test("lifecycle panel offers Conclude with evidence only for an eligible stopped execution", async () => {
+  const render = await componentRenderer("ProjectLifecyclePanel", "ProjectWorkspace");
+  const card = (status, retireAllowed, allowed) => render({
+    lifecycle: { project_status: status, progress_state: "attention_required", resume_blockers: ["reconciliation_required"],
+      executions: [{ execution_id: "execution-1", step_id: "s001", status: "expired", blockers: [], retire_allowed: retireAllowed }] },
+    canRetire: () => allowed, notes: {}, executionTraces: [], approvalCommands: {}, approvingSteps: {},
+  });
+  const eligible = card("stopped", true, true);
+  assert.doesNotMatch(button(eligible, t("lifecycle.retire")), /\bdisabled\b/);
+  assert.ok(eligible.includes(t("lifecycle.retireHelp")));
+  assert.ok(!eligible.includes(t("lifecycle.abandonRetry")) && !eligible.includes(t("lifecycle.approveRetry")));
+  assert.match(app, /onClick=\{\(\) => onRetire\(execution\)\}/);
+  assert.match(app, /onRetire=\{retireInterruptedStep\}/);
+  for (const html of [card("stopped", false, true), card("stopped", undefined, true),
+    card("stopped", true, false), card("active", true, true), card("completed", true, true)]) {
+    assert.ok(!html.includes(t("lifecycle.retire")));
+  }
+});
+
 test("a failed stopped timeline offers a gated overview retry, not an empty history", async () => {
   const gate = lifecycle.createSerialReadGate();
   let timeline, requests = 0, releaseRetry;

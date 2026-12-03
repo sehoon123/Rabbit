@@ -11,6 +11,7 @@ import rfc8785
 import yaml
 
 from cairn.dispatcher.decision_context_selection import (
+    GROUPED_HISTORY_DECISION_CONTEXT_POLICY,
     LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
     SELECTED_DECISION_CONTEXT_POLICY,
     DecisionContextPackage,
@@ -40,7 +41,8 @@ from cairn.server.models import (
 
 DECISION_CONTEXT_POLICY = "rabbit:decision-context:full-v1"
 DECISION_CONTEXT_POLICIES = frozenset({
-    DECISION_CONTEXT_POLICY, LEGACY_SELECTED_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY,
+    DECISION_CONTEXT_POLICY, LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
+    GROUPED_HISTORY_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY,
 })
 DecisionContextPolicy = Literal["rabbit:decision-context:full-v1", SelectedDecisionContextPolicy]
 _IJSON_MAX_INTEGER = 2**53 - 1
@@ -465,7 +467,7 @@ def derive_decision_context_pin(
         canonical_bytes = canonical_decision_context_bytes(context)
     else:
         context = build_selected_decision_context(frozen, policy=policy)
-        # Bind every exact staged file, including optional retrieval, not just the primary context.
+        # The history manifest binds the lookup files by digest without expanding the pin.
         canonical_bytes = rfc8785.dumps({
             name: content.decode("utf-8") for name, content in context.files()
         })

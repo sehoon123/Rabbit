@@ -125,6 +125,7 @@ import {
   projectWorkspaceRequests,
   requestProjectLifecycle,
   resumeAuthorityRemainsCurrent,
+  retireAuthority,
   retryApprovalCommandMatchesExecution,
   retryDeclineAuthority,
   retryDeclineAuthorityRemainsCurrent,
@@ -2433,12 +2434,14 @@ function ProjectLifecyclePanel({
   authorityAvailable,
   replayAuthorityAvailable,
   canDeclineRetry,
+  canRetire,
   notes,
   approvalCommands,
   approvingSteps,
   onNoteChange,
   onApproveRetry,
   onAbandonRetry,
+  onRetire,
   onRetryPendingApproval,
   onOpenTrace,
 }) {
@@ -2575,6 +2578,21 @@ function ProjectLifecyclePanel({
                   </div>
                 </div>
                 {execution.reason && <small className="lifecycle-execution-reason">{execution.reason}</small>}
+                {lifecycle.project_status === "stopped" && execution.retire_allowed === true && canRetire(execution) && (
+                  <div className="retry-approval-form">
+                    <small>{t("lifecycle.retireHelp")}</small>
+                    <div className="button-row">
+                      <button
+                        className="primary-outline compact"
+                        type="button"
+                        disabled={approving}
+                        onClick={() => onRetire(execution)}
+                      >
+                        {t("lifecycle.retire")}
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {execution.retry_approval_required && (
                   <div className="retry-approval-form">
                     <label>
@@ -2716,6 +2734,7 @@ function ProjectWorkspace({
   const lifecycleAuthorityRef = useRef(null);
   const lifecycleViewAuthorityRef = useRef(null);
   const retryDeclineAuthorityRef = useRef(null);
+  const retireAuthorityRef = useRef(null);
   currentProjectId.current = projectId;
   const pendingStatusSubmission = statusController.getPending(actorId, projectId);
   const statusSubmissionInFlight = statusController.isInFlight(actorId, projectId);
@@ -2725,6 +2744,7 @@ function ProjectWorkspace({
     lifecycleAuthorityRef.current = null;
     lifecycleViewAuthorityRef.current = null;
     retryDeclineAuthorityRef.current = null;
+    retireAuthorityRef.current = null;
   }, []);
 
   const acceptLifecycleRead = useCallback((value, generation) => {
@@ -3005,14 +3025,17 @@ function ProjectWorkspace({
   );
   lifecycleViewAuthorityRef.current = lifecycleViewAuthority;
   lifecycleAuthorityRef.current = lifecycleAuthority;
-  const currentRetryDeclineAuthority = (execution) => retryDeclineAuthority(
+  const currentExecutionAuthority = (authorityFor, execution) => authorityFor(
     detailRequestState,
     lifecycleForSubmission,
     projectId,
     execution,
     detailRequestGeneration.current,
   );
+  const currentRetryDeclineAuthority = (execution) => currentExecutionAuthority(retryDeclineAuthority, execution);
+  const currentRetireAuthority = (execution) => currentExecutionAuthority(retireAuthority, execution);
   retryDeclineAuthorityRef.current = currentRetryDeclineAuthority;
+  retireAuthorityRef.current = currentRetireAuthority;
   const lifecycleViewAuthorityAvailable = Boolean(lifecycleViewAuthority);
   const lifecycleAuthorityAvailable = Boolean(lifecycleAuthority);
   const facts = detail?.facts || [];
@@ -3164,21 +3187,11 @@ function ProjectWorkspace({
     await submitRetryApprovalCommand(storedCommand);
   };
 
-  const abandonInterruptedStep = async (renderedExecution) => {
-    const reviewedAuthority = retryDeclineAuthorityRef.current?.(renderedExecution);
-    if (!reviewedAuthority || reviewedAuthority.projectId !== project.id) return;
-    const ok = await confirmAction({
-      title: { messageKey: "lifecycle.abandonRetryConfirmTitle" },
-      message: { messageKey: "lifecycle.abandonRetryConfirmMessage" },
-      confirmLabel: { messageKey: "lifecycle.abandonRetry" },
-      tone: "danger",
-    });
-    if (!ok) return;
-    const currentAuthority = retryDeclineAuthorityRef.current?.(renderedExecution);
+  const submitRetryDisposition = async (reviewedAuthority, currentAuthority, messageKey) => {
     if (!retryDeclineAuthorityRemainsCurrent(reviewedAuthority, currentAuthority)) return;
-    await runAction({ messageKey: "lifecycle.abandonRetryRecorded" }, async () => {
+    await runAction({ messageKey }, async () => {
       await apiRequest(
-        `/projects/${project.id}/steps/${reviewedAuthority.stepId}/retry-decline`,
+        `/projects/${reviewedAuthority.projectId}/steps/${reviewedAuthority.stepId}/retry-decline`,
         {
           method: "POST",
           headers: {
@@ -3190,6 +3203,33 @@ function ProjectWorkspace({
       );
       await load();
     });
+  };
+
+  const abandonInterruptedStep = async (renderedExecution) => {
+    const reviewedAuthority = retryDeclineAuthorityRef.current?.(renderedExecution);
+    if (!reviewedAuthority || reviewedAuthority.projectId !== project.id) return;
+    const ok = await confirmAction({
+      title: { messageKey: "lifecycle.abandonRetryConfirmTitle" },
+      message: { messageKey: "lifecycle.abandonRetryConfirmMessage" },
+      confirmLabel: { messageKey: "lifecycle.abandonRetry" },
+      tone: "danger",
+    });
+    if (!ok) return;
+    const currentAuthority = retryDeclineAuthorityRef.current?.(renderedExecution);
+    await submitRetryDisposition(reviewedAuthority, currentAuthority, "lifecycle.abandonRetryRecorded");
+  };
+
+  const retireInterruptedStep = async (renderedExecution) => {
+    const reviewedAuthority = retireAuthorityRef.current?.(renderedExecution);
+    if (!reviewedAuthority || reviewedAuthority.projectId !== project.id) return;
+    const ok = await confirmAction({
+      title: { messageKey: "lifecycle.retireConfirmTitle", messageParams: { step: reviewedAuthority.stepId } },
+      message: { messageKey: "lifecycle.retireHelp" },
+      confirmLabel: { messageKey: "lifecycle.retire" },
+    });
+    if (!ok) return;
+    const currentAuthority = retireAuthorityRef.current?.(renderedExecution);
+    await submitRetryDisposition(reviewedAuthority, currentAuthority, "lifecycle.retireRecorded");
   };
 
   const retryPendingApproval = async (renderedCommand) => {
@@ -3433,12 +3473,14 @@ function ProjectWorkspace({
             authorityAvailable={lifecycleAuthorityAvailable}
             replayAuthorityAvailable={lifecycleViewAuthorityAvailable}
             canDeclineRetry={(execution) => Boolean(currentRetryDeclineAuthority(execution))}
+            canRetire={(execution) => Boolean(currentRetireAuthority(execution))}
             notes={retryNotes}
             approvalCommands={approvalCommands}
             approvingSteps={approvingSteps}
             onNoteChange={(stepId, note) => setRetryNotes((current) => ({ ...current, [stepId]: note }))}
             onApproveRetry={approveRetry}
             onAbandonRetry={abandonInterruptedStep}
+            onRetire={retireInterruptedStep}
             onRetryPendingApproval={retryPendingApproval}
             onOpenTrace={openLifecycleTrace}
           />

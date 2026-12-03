@@ -255,6 +255,7 @@ class ProjectLifecycleExecution(BaseModel):
     step_abandoned: bool = False
     step_reconciliation_required: bool = False
     retry_decline_allowed: bool = False
+    retire_allowed: bool = False
     worker: str
     generation: int = Field(ge=0)
     status: Literal[

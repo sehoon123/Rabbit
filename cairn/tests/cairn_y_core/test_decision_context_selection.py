@@ -16,6 +16,7 @@ from cairn.dispatcher.decision_context_selection import (
     DECISION_FACT_ORIGINALS_INDEX_FILENAME,
     DECISION_INDEX_FILENAME,
     DECISION_TEST_HISTORY_INDEX_FILENAME,
+    GROUPED_HISTORY_DECISION_CONTEXT_POLICY,
     LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
     MAX_DECISION_CONTEXT_UTF8_BYTES,
     MAX_DECISION_FACT_ORIGINAL_FILES,
@@ -26,11 +27,14 @@ from cairn.dispatcher.decision_context_selection import (
     MAX_DECISION_PACKAGE_UTF8_BYTES,
     MAX_DECISION_RETRIEVAL_UTF8_BYTES,
     MAX_DECISION_STEP_EVIDENCE_REFS_UTF8_BYTES,
-    MAX_DECISION_TEST_HISTORY_FILE_UTF8_BYTES,
-    MAX_DECISION_TEST_HISTORY_UTF8_BYTES,
+    MAX_DECISION_TEST_HISTORY_INITIAL_KEYS,
+    MAX_DECISION_TEST_HISTORY_INITIAL_RECORDS_PER_KEY,
+    MAX_DECISION_TEST_HISTORY_INITIAL_UTF8_BYTES,
+    MAX_DECISION_TEST_HISTORY_LOOKUP_RECORDS,
+    MAX_DECISION_TEST_HISTORY_LOOKUP_UTF8_BYTES,
+    MAX_DECISION_TEST_HISTORY_MANIFEST_UTF8_BYTES,
     SELECTED_DECISION_CONTEXT_POLICY,
     _MAX_PARTIAL_ANNEX_FACT_ROW_UTF8_BYTES,
-    _MAX_TEST_RESULT_INDEX_UTF8_BYTES,
     DecisionContextBudgetError,
     build_selected_decision_context,
 )
@@ -90,12 +94,37 @@ def _assert_read_budget(files: dict[str, bytes]) -> None:
         expected.update([index["fact_originals"], *originals])
     if "test_history" in index:
         assert index["test_history"] == DECISION_TEST_HISTORY_INDEX_FILENAME
-        history_index = files[DECISION_TEST_HISTORY_INDEX_FILENAME]
-        history_paths = [index["test_history"], *(page["file"] for page in json.loads(history_index)["pages"])]
-        assert all(len(files[path]) <= MAX_DECISION_TEST_HISTORY_FILE_UTF8_BYTES for path in history_paths)
-        assert sum(len(files[path]) for path in history_paths) <= MAX_DECISION_TEST_HISTORY_UTF8_BYTES
-        expected.update(history_paths)
+        assert len(files[DECISION_TEST_HISTORY_INDEX_FILENAME]) <= MAX_DECISION_TEST_HISTORY_MANIFEST_UTF8_BYTES
+        expected.add(DECISION_TEST_HISTORY_INDEX_FILENAME)
     assert set(files) == expected
+
+
+def _history_key(files: dict[str, bytes], key: str) -> dict:
+    node = json.loads(files[DECISION_TEST_HISTORY_INDEX_FILENAME])
+    while "ranges" in node:
+        [entry] = [row for row in node["ranges"] if row["first_key"] <= key <= row["last_key"]]
+        assert len(files[entry["file"]]) <= MAX_DECISION_TEST_HISTORY_MANIFEST_UTF8_BYTES
+        node = json.loads(files[entry["file"]])
+    return node["keys"][key]
+
+
+def _read_history(files: dict[str, bytes], key: str, cursor: dict | None) -> tuple[list, set[str]]:
+    rows: list = []
+    visited: set[str] = set()
+    while cursor is not None:
+        file = cursor["file"]
+        assert file not in visited
+        visited.add(file)
+        assert len(files[file]) <= MAX_DECISION_TEST_HISTORY_LOOKUP_UTF8_BYTES
+        groups = json.loads(files[file])["groups"]
+        assert sum(len(group["records"]) for group in groups.values()) <= MAX_DECISION_TEST_HISTORY_LOOKUP_RECORDS
+        group = groups[key]
+        offset = cursor["record_offset"]
+        assert 0 <= offset < len(group["records"])
+        rows.extend(group["records"][offset:])
+        cursor = group["next_cursor"]
+        assert group["more_available"] is (cursor is not None)
+    return rows, visited
 
 
 @pytest.mark.parametrize("count", [100, 1_000, 3_000])
@@ -161,8 +190,9 @@ def test_negative_results_at_scale_do_not_grow_mandatory_context() -> None:
     assert json.loads(package.index)["excluded"]["facts_by_kind"]["negative_result"] > 0
 
 
-def test_retrieval_index_summarizes_omitted_test_records_within_budget() -> None:
+def test_test_history_initial_prefers_matching_conditions_over_more_recent_results() -> None:
     project = _scaled_project(300)
+    project.goals[0].from_ = ["origin", "fact-0001"]
     question = "가" * 150
     for fact in project.facts[4:201]:
         fact.kind = "negative_result"
@@ -170,23 +200,18 @@ def test_retrieval_index_summarizes_omitted_test_records_within_budget() -> None
         fact.test_question = question
         fact.test_result = "not_observed"
         fact.test_condition_fact_ids = ["origin", "fact-0000"]
+    relevant = project.facts[4]
+    relevant.test_condition_fact_ids = ["fact-0001", "origin"]
 
     _, _, pin = _pin(project)
     package = pin.model_package()
     _assert_read_budget(dict(package.files()))
-    assert package.files() == build_selected_decision_context(pin.frozen).files()
-    staged = {
-        row["id"] for content in (package.context, package.annex) for row in json.loads(content)["facts"]
-    }
-    rows = json.loads(package.index)["test_results"]
-    assert len(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()) <= _MAX_TEST_RESULT_INDEX_UTF8_BYTES
-    assert 0 < len(rows) < 197
-    sample = rows[0]
-    assert sample["fact_id"] == "fact-0199" and sample["fact_id"] not in staged
-    assert (sample["test_key"], sample["test_result"], sample["test_condition_fact_ids"]) == (
-        "fixture-ready", "not_observed", ["origin", "fact-0000"],
-    )
-    assert sample["test_question_truncated"] and sample["test_question"] == question[:42]
+    group = json.loads(package.context)["test_history_initial"]["fixture-ready"]
+    assert group["records"][0] == [relevant.id, "not_observed", question, None, ["fact-0001", "origin"], False]
+    assert group["more_available"] is True
+    files = dict(package.staged_files())
+    remainder, _ = _read_history(files, "fixture-ready", group["next_cursor"])
+    assert len({row[0] for row in group["records"] + remainder}) == 197
 
 
 def test_truncated_selected_fact_takes_annex_budget_before_unselected_facts() -> None:
@@ -276,49 +301,96 @@ def test_selected_context_stages_prioritized_oversized_fact_originals() -> None:
 
 
 @pytest.mark.parametrize("count", [100, 1_000, 3_000])
-def test_grouped_test_history_covers_all_keys_with_deterministic_bytes(count: int) -> None:
+def test_test_history_lookup_keeps_decide_package_bounded_and_deterministic_at_scale(count: int) -> None:
     project = _scaled_project(count)
-    expected = {}
     for index, fact in enumerate(project.facts[1:]):
-        fact.test_key = f"fixture-check-{index:04d}"
-        fact.test_result = "inconclusive" if index == count - 1 else "supported"
-        fact.test_question = f"Is the recorded status present in fixture row {index}?"
-        fact.test_method = "Read the recorded fixture snapshot without changing it."
+        fact.test_key = "fixture-ready" if index < count - 1 else "fixture-other"
+        fact.test_result = "supported"
+        fact.test_question = "Q" * 512
+        fact.test_method = "M" * 512
         fact.test_condition_fact_ids = ["origin", "fact-0000"]
-        expected[fact.test_key] = [[fact.id, fact.test_result, fact.test_question, fact.test_method,
-                                    fact.test_condition_fact_ids, False]]
-    project.facts[-1].description = "The last fixture row was missing its status column."
 
     _, _, pin = _pin(project)
     package = pin.model_package()
     files = dict(package.files())
-    manifest_path = json.loads(package.index)["test_history"]
-    manifest = json.loads(files[manifest_path])
+    staged = dict(package.staged_files())
+    _assert_read_budget(files)
+    initial = json.loads(package.context)["test_history_initial"]
+    assert len(initial) <= MAX_DECISION_TEST_HISTORY_INITIAL_KEYS
+    initial_ids = {row[0] for group in initial.values() for row in group["records"]}
+    assert {row["fact_id"] for row in json.loads(package.index)["test_results"]} == initial_ids
+    assert len(json.dumps(initial, ensure_ascii=False, separators=(",", ":")).encode()) <= (
+        MAX_DECISION_TEST_HISTORY_INITIAL_UTF8_BYTES
+    )
+    first = initial["fixture-ready"]
+    assert 0 < len(first["records"]) <= MAX_DECISION_TEST_HISTORY_INITIAL_RECORDS_PER_KEY
+    assert first["more_available"] is True and first["next_cursor"] is not None
+    assert first["next_cursor"]["file"] not in files
+    remainder, pages = _read_history(staged, "fixture-ready", first["next_cursor"])
+    rows = first["records"] + remainder
+    assert len(rows) == count - 1
+    assert {row[0] for row in rows} == {fact.id for fact in project.facts[1:-1]}
+    assert all(row[1:] == ["supported", "Q" * 512, "M" * 512, ["origin", "fact-0000"], False] for row in rows)
+    assert first["page_count"] == _history_key(staged, "fixture-ready")["page_count"] == len(pages)
+    assert initial["fixture-other"]["more_available"] is False
+    assert initial["fixture-other"]["next_cursor"] is None
+
+    manifest_size = len(files[DECISION_TEST_HISTORY_INDEX_FILENAME])
+    mandatory_size = sum(map(len, files.values()))
+    lookup_size = sum(len(content) for name, content in staged.items() if name not in files)
+    print(
+        f"{count:,} test records (512-byte questions/methods): base={len(package.context):,}, "
+        f"manifest={manifest_size:,}, package={mandatory_size:,}, lookup={lookup_size:,}, "
+        f"staged={mandatory_size + lookup_size:,} bytes"
+    )
+    assert package.staged_files() == build_selected_decision_context(pin.frozen).staged_files()
+    assert _pin(project)[2].sha256 == pin.sha256
+    assert json.loads(pin.canonical_bytes) == {name: content.decode() for name, content in files.items()}
+
+
+def test_test_history_manifest_routes_to_keys_outside_initial_selection() -> None:
+    project = _scaled_project(3_000)
+    for index, fact in enumerate(project.facts[1:]):
+        fact.test_key = f"{'fixture-' * 7}{index:08d}"
+        fact.test_question = "Is READY recorded?"
+        fact.test_condition_fact_ids = ["origin"]
+
+    package = _pin(project)[2].model_package()
+    files = dict(package.staged_files())
+    _assert_read_budget(dict(package.files()))
+    initial = json.loads(package.context)["test_history_initial"]
+    assert len(initial) == MAX_DECISION_TEST_HISTORY_INITIAL_KEYS
+    manifest = json.loads(files[DECISION_TEST_HISTORY_INDEX_FILENAME])
     assert manifest["columns"] == [
         "fact_id", "test_result", "test_question", "test_method", "test_condition_fact_ids", "superseded",
     ]
-    recorded = {}
-    page_paths = []
-    for page in manifest["pages"]:
-        page_paths.append(page["file"])
-        groups = json.loads(files[page["file"]])
-        assert (min(groups), max(groups)) == (page["first_key"], page["last_key"])
-        assert not recorded.keys() & groups.keys()
-        recorded.update(groups)
-    assert list(recorded) == sorted(expected)
-    assert recorded == expected
-    gaps = json.loads(package.context)["inconclusive_tests"]
-    assert gaps == {"count": 1, "rows": [{
-        "fact_id": project.facts[-1].id,
-        "test_key": project.facts[-1].test_key,
-        "summary": project.facts[-1].description,
-    }]}
-    history_size = sum(len(files[path]) for path in [manifest_path, *page_paths])
-    print(f"{count:,} test records/keys: history={history_size:,}, total={sum(map(len, files.values())):,} bytes")
-    assert package.files() == build_selected_decision_context(pin.frozen).files()
-    assert _pin(project)[2].sha256 == pin.sha256
-    assert json.loads(pin.canonical_bytes) == {name: content.decode() for name, content in files.items()}
-    _assert_read_budget(files)
+    assert "ranges" in manifest
+    for fact in [project.facts[3], project.facts[1_500], project.facts[-4]]:
+        assert fact.test_key not in initial
+        key = _history_key(files, fact.test_key)
+        rows, pages = _read_history(files, fact.test_key, key["first_cursor"])
+        assert rows == [[fact.id, None, fact.test_question, None, ["origin"], False]]
+        assert key["page_count"] == len(pages) == 1
+
+
+def test_test_history_lookup_paginates_by_serialized_utf8_bytes_before_record_limit() -> None:
+    project = _scaled_project(30)
+    for fact in project.facts[1:]:
+        fact.test_key = "escaped-status"
+        fact.test_question = "Q" + "\x01" * 511
+        fact.test_method = "M" + "\x01" * 511
+        fact.test_condition_fact_ids = ["origin"]
+
+    package = _pin(project)[2].model_package()
+    files = dict(package.staged_files())
+    first = json.loads(package.context)["test_history_initial"]["escaped-status"]
+    assert len(first["records"]) == 1 < MAX_DECISION_TEST_HISTORY_INITIAL_RECORDS_PER_KEY
+    key = _history_key(files, "escaped-status")
+    rows, pages = _read_history(files, "escaped-status", key["first_cursor"])
+    assert len(rows) == 30
+    assert key["page_count"] == len(pages) > 2
+    assert all(row[2:4] == [project.facts[1].test_question, project.facts[1].test_method] for row in rows)
+    assert first["records"] + _read_history(files, "escaped-status", first["next_cursor"])[0] == rows
 
 
 def test_oversized_annex_fact_retains_text_when_provenance_alone_would_exceed_cap() -> None:
@@ -383,7 +455,7 @@ def _add_evidence_correction(project: ProjectDetail) -> None:
     }, strict=True)
 
 
-def test_grouped_test_history_covers_split_keys_and_keeps_historical_records() -> None:
+def test_test_history_lookup_preserves_superseded_unkeyed_and_unfinished_records() -> None:
     project = _scaled_project(100)
     _add_evidence_correction(project)
     corrected, unkeyed = project.facts[3:5]
@@ -400,19 +472,19 @@ def test_grouped_test_history_covers_split_keys_and_keeps_historical_records() -
         fact.test_result = "inconclusive"
     _, _, pin = _pin(project)
     package = pin.model_package()
-    files = dict(package.files())
-    _assert_read_budget(files)
-    manifest = json.loads(files[json.loads(package.index)["test_history"]])
-    assert manifest["record_count"] == len(keyed) + 1
-    key_pages = [page["file"] for page in manifest["pages"] if page["first_key"] <= "fixture-ready" <= page["last_key"]]
-    assert len(key_pages) > 1
-    rows = [row for page in key_pages for row in json.loads(files[page])["fixture-ready"]]
-    assert [row[0] for row in rows] == sorted(fact.id for fact in keyed)
-    assert rows[0] == [corrected.id, "not_observed", corrected.test_question, corrected.test_method,
-                       ["origin", "fact-0000"], True]
-    assert rows[1][1] is None
-    first_page = json.loads(files[manifest["pages"][0]["file"]])
-    assert first_page[""] == [[unkeyed.id, "inconclusive", None, None, None, False]]
+    files = dict(package.staged_files())
+    _assert_read_budget(dict(package.files()))
+    key = _history_key(files, "fixture-ready")
+    rows, pages = _read_history(files, "fixture-ready", key["first_cursor"])
+    assert len(pages) == key["page_count"] > 1
+    by_id = {row[0]: row for row in rows}
+    assert len(rows) == len(by_id) == len(keyed)
+    assert by_id.keys() == {fact.id for fact in keyed}
+    assert by_id[corrected.id] == [corrected.id, "not_observed", corrected.test_question, corrected.test_method,
+                                  ["origin", "fact-0000"], True]
+    assert by_id[keyed[1].id][1] is None
+    unkeyed_rows, _ = _read_history(files, "", _history_key(files, "")["first_cursor"])
+    assert unkeyed_rows == [[unkeyed.id, "inconclusive", None, None, None, False]]
     gaps = json.loads(package.context)["inconclusive_tests"]
     assert 0 < len(gaps["rows"]) < gaps["count"] == len(keyed) - 1
     assert len(json.dumps(gaps, ensure_ascii=False, separators=(",", ":")).encode()) <= (
@@ -438,25 +510,20 @@ def test_step_evidence_refs_are_bounded_and_offer_pending_steps_without_produced
     )
 
 
-@pytest.mark.parametrize(("limit", "component"), [
-    ("MAX_DECISION_TEST_HISTORY_UTF8_BYTES", "test history"),
-    ("MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES", "Fact originals index"),
-])
-def test_required_retrieval_metadata_over_budget_names_failure(monkeypatch, limit: str, component: str) -> None:
+def test_required_fact_originals_index_over_budget_names_failure(monkeypatch) -> None:
     project = make_project()
-    fact = project.facts[1]
-    fact.description = "가" * 6_000
-    fact.test_key = "fixture-ready"
-    fact.test_question = "Is the fixture ready?"
-    fact.test_condition_fact_ids = ["origin"]
-    monkeypatch.setattr(decision_context_selection, limit, 16)
-    with pytest.raises(DecisionContextBudgetError, match=f"required Decide {component}.*UTF-8 byte budget"):
+    project.facts[1].description = "가" * 6_000
+    monkeypatch.setattr(decision_context_selection, "MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES", 16)
+    with pytest.raises(DecisionContextBudgetError, match="required Decide Fact originals index.*UTF-8 byte budget"):
         _pin(project)
 
 
 def test_decide_prompt_uses_test_history_and_distinguishes_evidence_gaps_from_absence() -> None:
     prompt = load_prompt("default", "decide.md")
-    assert "every available `test_history` page whose range covers the key" in prompt
+    assert "`test_history_initial` for the relevant key and conditions first" in prompt
+    assert "Look up more history only if needed" in prompt
+    assert "With `more_available`, use `next_cursor.file`" in prompt
+    assert "every available `test_history` page" not in prompt
     assert "`test_method` alongside `test_condition_fact_ids`" in prompt
     assert "Verify common conditions and differences first" in prompt
     assert "Never copy a prior result onto a new feature" in prompt
@@ -493,7 +560,9 @@ def test_large_staged_package_preserves_open_steps_constraints_and_frozen_candid
     project.facts[2].test_question = "Were the fixture conditions recorded?"
     project.facts[2].test_result = "supported"
     project.facts[2].test_condition_fact_ids = ["origin"]
+    project.facts[2].test_method = "Read the frozen fixture."
     snapshot, identity, pin = _pin(project)
+    project.facts[2].test_method = "Live revision method must not be staged."
     config = make_config()
     config.runtime.execution = "local"
     config.container = None
@@ -517,8 +586,11 @@ def test_large_staged_package_preserves_open_steps_constraints_and_frozen_candid
         directory = Path(match.group(1)).parent
         package_directories.append(directory)
         files = {path.name: path.read_bytes() for path in directory.iterdir()}
-        assert files == dict(pin.model_package().files())
-        _assert_read_budget(files)
+        assert files == dict(pin.model_package().staged_files())
+        _assert_read_budget(dict(pin.model_package().files()))
+        key = _history_key(files, "fixture-conditions")
+        [record], _ = _read_history(files, "fixture-conditions", key["first_cursor"])
+        assert record[3] == "Read the frozen fixture."
         assert all(str(directory / name) in prompt for name in (
             DECISION_CONTEXT_FILENAME, DECISION_ANNEX_FILENAME, DECISION_INDEX_FILENAME,
         ))
@@ -608,6 +680,23 @@ def test_legacy_decision_context_pins_preserve_in_flight_journal_bytes() -> None
     assert full_v1.model_package().files() == selected_v1.model_package().files()
     assert len(selected_v1.model_package().files()) == 3
     assert json.loads(selected_v1.model_package().context)["policy"] == LEGACY_SELECTED_DECISION_CONTEXT_POLICY
+
+
+def test_selected_v2_reconstructs_pinned_grouped_history_bytes() -> None:
+    project = _scaled_project(3)
+    fact = project.facts[2]
+    fact.test_key = "fixture-ready"
+    fact.test_result = "supported"
+    fact.test_question = "Was the fixture ready?"
+    fact.test_method = "Read the snapshot."
+    fact.test_condition_fact_ids = ["origin"]
+
+    _, _, pin = _pin(project, policy=GROUPED_HISTORY_DECISION_CONTEXT_POLICY)
+    assert pin.sha256 == "9ad9225738cc2576d375b2d4e05b2e6b4852c27a55534592febcbd607bd180ed"
+    files = dict(pin.model_package().staged_files())
+    assert json.loads(pin.canonical_bytes) == {name: content.decode() for name, content in files.items()}
+    manifest = json.loads(files[DECISION_TEST_HISTORY_INDEX_FILENAME])
+    assert manifest["record_count"] == 1 and manifest["pages"][0]["first_key"] == fact.test_key
 
 
 def test_mock_inline_decide_keeps_frozen_fact_count_without_shipping_all_ids() -> None:

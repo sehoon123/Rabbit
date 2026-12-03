@@ -126,6 +126,9 @@ function executionBlockersAreConsistent(execution) {
   const blockers = new Set(execution.blockers);
   const isActive = execution.status === "claimed" || execution.status === "running";
   const retryRequired = execution.retry_approval_required;
+  const interruptedExecute = execution.kind === "execute"
+    && (execution.status === "cancelled" || execution.status === "expired")
+    && isNonEmptyString(execution.step_id);
   const autoRetry = execution.auto_retry_on_resume ?? false;
   const cleanupResolution = execution.cleanup_resolution
     ?? (execution.cleanup_confirmed ? "trusted_supervisor" : "unresolved");
@@ -162,15 +165,24 @@ function executionBlockersAreConsistent(execution) {
       )
     )
     && (
+      execution.retire_allowed !== true
+      || (
+        interruptedExecute
+        && execution.step_reconciliation_required === true
+        && execution.step_abandoned === false
+        && execution.generation >= 1 && execution.generation < Number.MAX_SAFE_INTEGER
+        && !retryRequired && !autoRetry
+        && cleanupResolution !== "unresolved"
+      )
+    )
+    && (
       !retryRequired
       || execution.step_reconciliation_required !== false
     )
     && (
       !(retryRequired || autoRetry)
       || (
-        execution.kind === "execute"
-        && (execution.status === "cancelled" || execution.status === "expired")
-        && isNonEmptyString(execution.step_id)
+        interruptedExecute
         && execution.generation <= Number.MAX_SAFE_INTEGER - 2
         && (
           !autoRetry
@@ -205,6 +217,7 @@ export function validateProjectLifecyclePayload(value, projectId) {
       execution.retry_decline_allowed === undefined
       || typeof execution.retry_decline_allowed === "boolean"
     )
+    && (execution.retire_allowed === undefined || typeof execution.retire_allowed === "boolean")
     && isNonEmptyString(execution.worker)
     && Number.isSafeInteger(execution.generation)
     && execution.generation >= 0
@@ -268,6 +281,13 @@ export function validateProjectLifecyclePayload(value, projectId) {
   const executionIds = new Set();
   const stepProjection = new Map();
   for (const execution of value.executions) {
+    if (execution.retire_allowed === true && (
+      value.project_status !== "stopped"
+      || value.project_epoch === 0
+      || !projectBlockers.has("reconciliation_required")
+    )) {
+      throw new Error("invalid project lifecycle response");
+    }
     if (executionIds.has(execution.execution_id)) {
       throw new Error("invalid project lifecycle response");
     }
@@ -480,24 +500,9 @@ export function projectLifecycleAuthority(
   };
 }
 
-export function retryDeclineAuthority(
-  detailRequestState,
-  lifecycleRequestState,
-  routeProjectId,
-  execution,
-  latestRequestGeneration = lifecycleRequestState?.requestGeneration,
-) {
-  const view = projectLifecycleViewAuthority(
-    detailRequestState,
-    lifecycleRequestState,
-    routeProjectId,
-    latestRequestGeneration,
-  );
-  const detail = detailRequestState?.value;
+function quarantinedStepAuthority(view, detail, execution, isAllowed) {
   if (
-    !view
-    || view.lifecycle.project_status !== "active"
-    || !isNonEmptyString(execution?.execution_id)
+    !isNonEmptyString(execution?.execution_id)
     || !isNonEmptyString(execution?.step_id)
     || !Number.isSafeInteger(execution?.generation)
   ) return null;
@@ -506,8 +511,7 @@ export function retryDeclineAuthority(
     candidate.execution_id === execution.execution_id
     && candidate.step_id === execution.step_id
     && candidate.generation === execution.generation
-    && candidate.retry_approval_required === true
-    && candidate.retry_decline_allowed === true
+    && isAllowed(candidate)
   ));
   const detailMatches = Array.isArray(detail?.steps)
     ? detail.steps.filter((step) => step?.id === execution.step_id)
@@ -533,6 +537,40 @@ export function retryDeclineAuthority(
     stepId: execution.step_id,
     generation: execution.generation,
   };
+}
+
+export function retryDeclineAuthority(
+  detailRequestState,
+  lifecycleRequestState,
+  routeProjectId,
+  execution,
+  latestRequestGeneration = lifecycleRequestState?.requestGeneration,
+) {
+  const view = projectLifecycleViewAuthority(
+    detailRequestState, lifecycleRequestState, routeProjectId, latestRequestGeneration,
+  );
+  if (view?.lifecycle.project_status !== "active") return null;
+  return quarantinedStepAuthority(view, detailRequestState.value, execution, (candidate) => (
+    candidate.retry_approval_required === true && candidate.retry_decline_allowed === true
+  ));
+}
+
+export function retireAuthority(
+  detailRequestState,
+  lifecycleRequestState,
+  routeProjectId,
+  execution,
+  latestRequestGeneration = lifecycleRequestState?.requestGeneration,
+) {
+  const view = projectLifecycleAuthority(
+    detailRequestState, lifecycleRequestState, routeProjectId, latestRequestGeneration,
+  );
+  if (!view || execution?.retire_allowed !== true) return null;
+  const detail = detailRequestState.value;
+  if (!Array.isArray(detail.facts) || !detail.facts.some((fact) => (
+    fact?.producer_execution_id === execution.execution_id && fact?.producer_step_id === execution.step_id
+  ))) return null;
+  return quarantinedStepAuthority(view, detail, execution, (candidate) => candidate.retire_allowed === true);
 }
 
 export function retryDeclineAuthorityRemainsCurrent(reviewed, current) {

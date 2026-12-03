@@ -3,7 +3,8 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from itertools import chain
+import hashlib
+from itertools import batched, chain, islice
 import json
 from typing import Any, Literal, TYPE_CHECKING
 
@@ -23,28 +24,39 @@ if TYPE_CHECKING:
 
 
 LEGACY_SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v1"
-SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v2"
-SelectedDecisionContextPolicy = Literal["rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2"]
+GROUPED_HISTORY_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v2"
+SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v3"
+SelectedDecisionContextPolicy = Literal[
+    "rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2", "rabbit:decision-context:selected-v3",
+]
 MAX_DECISION_CONTEXT_UTF8_BYTES = 32 * 1024
 MAX_DECISION_RETRIEVAL_UTF8_BYTES = 16 * 1024
 MAX_DECISION_FACT_ORIGINALS_UTF8_BYTES = 64 * 1024
 MAX_DECISION_FACT_ORIGINAL_FILE_UTF8_BYTES = 32 * 1024
 MAX_DECISION_FACT_ORIGINAL_FILES = 8
 MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES = 128 * 1024
-MAX_DECISION_TEST_HISTORY_UTF8_BYTES = 1024 * 1024
-MAX_DECISION_TEST_HISTORY_FILE_UTF8_BYTES = 32 * 1024
+_LEGACY_MAX_DECISION_TEST_HISTORY_UTF8_BYTES = 1024 * 1024
+MAX_DECISION_TEST_HISTORY_LOOKUP_UTF8_BYTES = 32 * 1024
+MAX_DECISION_TEST_HISTORY_LOOKUP_RECORDS = 16
+MAX_DECISION_TEST_HISTORY_MANIFEST_UTF8_BYTES = 8 * 1024
+MAX_DECISION_TEST_HISTORY_INITIAL_UTF8_BYTES = 8 * 1024
+MAX_DECISION_TEST_HISTORY_INITIAL_KEYS = 4
+MAX_DECISION_TEST_HISTORY_INITIAL_RECORDS_PER_KEY = 2
 MAX_DECISION_STEP_EVIDENCE_REFS_UTF8_BYTES = 2 * 1024
 MAX_DECISION_INCONCLUSIVE_TESTS_UTF8_BYTES = 2 * 1024
 MAX_DECISION_PACKAGE_UTF8_BYTES = (
     MAX_DECISION_CONTEXT_UTF8_BYTES + MAX_DECISION_RETRIEVAL_UTF8_BYTES
     + MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES + MAX_DECISION_FACT_ORIGINALS_UTF8_BYTES
-    + MAX_DECISION_TEST_HISTORY_UTF8_BYTES
+    + MAX_DECISION_TEST_HISTORY_MANIFEST_UTF8_BYTES
 )
 DECISION_CONTEXT_FILENAME = "decision-context.json"
 DECISION_ANNEX_FILENAME = "decision-evidence-annex.json"
 DECISION_INDEX_FILENAME = "decision-index.json"
 DECISION_FACT_ORIGINALS_INDEX_FILENAME = "decision-fact-originals.jsonl"
 DECISION_TEST_HISTORY_INDEX_FILENAME = "decision-test-history.json"
+_TEST_HISTORY_COLUMNS = ("fact_id", "test_result", "test_question", "test_method", "test_condition_fact_ids", "superseded")
+# A node of 32 entries fits even if every key is 64 bytes and neither endpoint shares a prefix.
+_TEST_HISTORY_MANIFEST_FANOUT = 32
 _MAX_PREMISE_DEPTH = 2
 _RECENT_FACTS = 8
 _MAX_FACT_EXCERPT_BYTES = 1024
@@ -69,7 +81,9 @@ class DecisionContextPackage:
     index: bytes
     fact_originals_index: bytes = b""
     fact_originals: tuple[tuple[str, bytes], ...] = ()
-    test_history: tuple[tuple[str, bytes], ...] = ()
+    test_history_manifest: bytes = b""
+    test_history_lookup_files: tuple[tuple[str, bytes], ...] = ()
+    legacy_test_history: tuple[tuple[str, bytes], ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.context) > MAX_DECISION_CONTEXT_UTF8_BYTES:
@@ -84,12 +98,17 @@ class DecisionContextPackage:
             or any(len(content) > MAX_DECISION_FACT_ORIGINAL_FILE_UTF8_BYTES for _, content in self.fact_originals)
         ):
             raise DecisionContextBudgetError("Decide Fact originals exceed their UTF-8 byte budget")
-        if (
-            sum(len(content) for _, content in self.test_history) > MAX_DECISION_TEST_HISTORY_UTF8_BYTES
-            or any(len(content) > MAX_DECISION_TEST_HISTORY_FILE_UTF8_BYTES for _, content in self.test_history)
-        ):
-            raise DecisionContextBudgetError("required Decide test history exceeds its UTF-8 byte budget")
-        if sum(len(content) for _, content in self.files()) > MAX_DECISION_PACKAGE_UTF8_BYTES:
+        if len(self.test_history_manifest) > MAX_DECISION_TEST_HISTORY_MANIFEST_UTF8_BYTES:
+            raise DecisionContextBudgetError("Decide test history manifest exceeds its UTF-8 byte budget")
+        package_limit = MAX_DECISION_PACKAGE_UTF8_BYTES
+        if self.legacy_test_history:
+            package_limit += _LEGACY_MAX_DECISION_TEST_HISTORY_UTF8_BYTES - MAX_DECISION_TEST_HISTORY_MANIFEST_UTF8_BYTES
+            if (
+                sum(len(content) for _, content in self.legacy_test_history) > _LEGACY_MAX_DECISION_TEST_HISTORY_UTF8_BYTES
+                or any(len(content) > MAX_DECISION_TEST_HISTORY_LOOKUP_UTF8_BYTES for _, content in self.legacy_test_history)
+            ):
+                raise DecisionContextBudgetError("required Decide test history exceeds its UTF-8 byte budget")
+        if sum(len(content) for _, content in self.files()) > package_limit:
             raise DecisionContextBudgetError("Decide package exceeds its total UTF-8 byte budget")
 
     def files(self) -> tuple[tuple[str, bytes], ...]:
@@ -100,14 +119,20 @@ class DecisionContextPackage:
         )
         if self.fact_originals_index:
             files += ((DECISION_FACT_ORIGINALS_INDEX_FILENAME, self.fact_originals_index),)
-        return files + self.fact_originals + self.test_history
+        if self.test_history_manifest:
+            files += ((DECISION_TEST_HISTORY_INDEX_FILENAME, self.test_history_manifest),)
+        return files + self.fact_originals + self.legacy_test_history
+
+    def staged_files(self) -> tuple[tuple[str, bytes], ...]:
+        return self.files() + self.test_history_lookup_files
 
 
 def build_selected_decision_context(
     frozen: FrozenDecisionSnapshot, *, policy: SelectedDecisionContextPolicy = SELECTED_DECISION_CONTEXT_POLICY,
 ) -> DecisionContextPackage:
-    # Running selected-v1 journals must still reconstruct their original three files.
-    reuse_enabled = policy == SELECTED_DECISION_CONTEXT_POLICY
+    # Older journals must still reconstruct their original pinned bytes.
+    reuse_enabled = policy != LEGACY_SELECTED_DECISION_CONTEXT_POLICY
+    history_lookup_enabled = policy == SELECTED_DECISION_CONTEXT_POLICY
     snapshot = frozen.detail
     steps_by_id = {step.id: step for step in snapshot.steps}
     facts_by_id = {fact.id: fact for fact in snapshot.facts}
@@ -221,6 +246,28 @@ def build_selected_decision_context(
             context_size = len(_json_bytes(context))
         else:
             del context["step_evidence"]
+
+    history_initial: dict[str, Any] = {}
+    history_manifest = b""
+    history_lookup_files: tuple[tuple[str, bytes], ...] = ()
+    if history_lookup_enabled:
+        context["test_history_initial"] = {}
+        history_initial, history_manifest, history_lookup_files = _test_history_lookup(
+            chain(ranked, () if origin is None else (origin,)), superseded_ids,
+            relevant_ids=urgent_ids | depth_by_fact.keys(),
+            focus_conditions={frozenset(row.from_) for row in chain(
+                (goal for goal in goals if goal.status == "active"), frozen.open_steps,
+            )},
+            initial_budget=min(
+                MAX_DECISION_TEST_HISTORY_INITIAL_UTF8_BYTES,
+                2 + MAX_DECISION_CONTEXT_UTF8_BYTES - len(_json_bytes(context)),
+            ),
+        )
+        if history_initial:
+            context["test_history_initial"] = history_initial
+            context_size = len(_json_bytes(context))
+        else:
+            del context["test_history_initial"]
     excluded_kinds = Counter(fact.kind for fact in ranked)
     truncated_selected_facts: list[Fact] = []
     unselected_facts: list[Fact] = []
@@ -257,11 +304,18 @@ def build_selected_decision_context(
             "Unstaged text and records are unavailable; omission is not absence."
         ),
     }
-    test_results = _test_result_index(ranked, superseded_ids)
+    test_result_facts: Iterable[Fact] = ranked
+    if history_lookup_enabled:
+        # Keep the summary index compatible without exposing any additional history rows.
+        test_result_facts = (facts_by_id[row[0]] for group in history_initial.values() for row in group["records"])
+    test_results = _test_result_index(test_result_facts, superseded_ids)
     if test_results:
         index["test_results"] = test_results
-    test_history = _grouped_test_history(snapshot.facts, superseded_ids) if reuse_enabled else ()
-    if test_history:
+    legacy_test_history = (
+        _legacy_grouped_test_history(snapshot.facts, superseded_ids)
+        if policy == GROUPED_HISTORY_DECISION_CONTEXT_POLICY else ()
+    )
+    if history_manifest or legacy_test_history:
         index["test_history"] = DECISION_TEST_HISTORY_INDEX_FILENAME
     oversized: list[tuple[Fact, int]] = []
     if reuse_enabled:
@@ -335,7 +389,8 @@ def build_selected_decision_context(
         del index["fact_originals"]
     return DecisionContextPackage(
         context=_json_bytes(context), annex=_json_bytes(annex), index=_json_bytes(index),
-        fact_originals_index=originals_index, fact_originals=originals, test_history=test_history,
+        fact_originals_index=originals_index, fact_originals=originals, test_history_manifest=history_manifest,
+        test_history_lookup_files=history_lookup_files, legacy_test_history=legacy_test_history,
     )
 
 
@@ -473,7 +528,7 @@ def _rank_facts(facts: list[Fact], urgent_ids: set[str], depths: dict[str, int])
     return sorted(newest, key=rank)
 
 
-def _test_result_index(ranked: list[Fact], superseded_ids: set[str]) -> list[dict[str, Any]]:
+def _test_result_index(ranked: Iterable[Fact], superseded_ids: set[str]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     remaining = _MAX_TEST_RESULT_INDEX_UTF8_BYTES - 2  # Array brackets.
     for fact in ranked:
@@ -493,7 +548,128 @@ def _test_result_index(ranked: list[Fact], superseded_ids: set[str]) -> list[dic
     return rows
 
 
-def _grouped_test_history(facts: list[Fact], superseded_ids: set[str]) -> tuple[tuple[str, bytes], ...]:
+def _test_history_row(fact: Fact, superseded_ids: set[str]) -> list[Any]:
+    return [fact.id, fact.test_result, fact.test_question, fact.test_method,
+            fact.test_condition_fact_ids, fact.id in superseded_ids]
+
+
+def _test_history_page_name(page: int) -> str:
+    return f"decision-test-history-{page:04d}.json"
+
+
+def _test_history_cursor(page: int, record_offset: int = 0) -> dict[str, Any]:
+    return {"file": _test_history_page_name(page), "record_offset": record_offset}
+
+
+def _test_history_group(records: list[list[Any]], next_cursor: dict[str, Any] | None) -> dict[str, Any]:
+    return {"records": records, "more_available": next_cursor is not None, "next_cursor": next_cursor}
+
+
+def _test_history_lookup(
+    ranked: Iterable[Fact], superseded_ids: set[str], *, relevant_ids: set[str],
+    focus_conditions: set[frozenset[str]], initial_budget: int,
+) -> tuple[dict[str, Any], bytes, tuple[tuple[str, bytes], ...]]:
+    records = [fact for fact in ranked if fact.test_key is not None or fact.test_result is not None]
+    if not records:
+        return {}, b"", ()
+
+    conditions_by_key: dict[str, set[frozenset[str]]] = defaultdict(set)
+    for fact in records:
+        if fact.test_key is not None and fact.test_condition_fact_ids is not None and fact.id in relevant_ids:
+            conditions_by_key[fact.test_key].add(frozenset(fact.test_condition_fact_ids))
+
+    def priority(fact: Fact) -> tuple[bool, bool, bool]:
+        matches = fact.id in relevant_ids
+        if fact.test_condition_fact_ids is not None:
+            conditions = frozenset(fact.test_condition_fact_ids)
+            matches = matches or conditions in focus_conditions or conditions in conditions_by_key.get(fact.test_key or "", ())
+        return fact.test_key is None, not matches, fact.id in superseded_ids
+
+    # Within the relevant conditions, keep the existing Fact ranking as the tie-breaker.
+    grouped: dict[str, list[list[Any]]] = defaultdict(list)
+    for fact in sorted(records, key=priority):
+        grouped[fact.test_key or ""].append(_test_history_row(fact, superseded_ids))
+    initial_keys = tuple(islice(grouped, MAX_DECISION_TEST_HISTORY_INITIAL_KEYS))
+    initial_positions: dict[str, list[dict[str, Any]]] = {}
+    directory: dict[str, Any] = {}
+    pages: list[tuple[str, bytes]] = []
+    groups: dict[str, Any] = {}
+    page_records = 0
+
+    def flush_page() -> None:
+        nonlocal page_records
+        content = _json_bytes({"groups": groups})
+        # Stored Fact IDs are generated by the server; a single row with validated test metadata fits.
+        assert len(content) <= MAX_DECISION_TEST_HISTORY_LOOKUP_UTF8_BYTES
+        pages.append((_test_history_page_name(len(pages) + 1), content))
+        groups.clear()
+        page_records = 0
+
+    for key, rows in sorted(grouped.items()):
+        positions = []
+        for offset, row in enumerate(rows):
+            previous = groups[key]["records"] if key in groups else []
+            more = offset + 1 < len(rows)
+            group = _test_history_group([*previous, row], _test_history_cursor(len(pages) + 2) if more else None)
+            if page_records and (
+                page_records == MAX_DECISION_TEST_HISTORY_LOOKUP_RECORDS
+                or len(_json_bytes({"groups": groups | {key: group}})) > MAX_DECISION_TEST_HISTORY_LOOKUP_UTF8_BYTES
+            ):
+                flush_page()
+                previous = []
+                group = _test_history_group([row], _test_history_cursor(len(pages) + 2) if more else None)
+            page_number = len(pages) + 1
+            if offset == 0:
+                first_page = page_number
+            if offset <= MAX_DECISION_TEST_HISTORY_INITIAL_RECORDS_PER_KEY:
+                positions.append(_test_history_cursor(page_number, len(previous)))
+            groups[key] = group
+            page_records += 1
+        directory[key] = {"page_count": page_number - first_page + 1, "first_cursor": positions[0]}
+        if key in initial_keys:
+            initial_positions[key] = positions
+    flush_page()
+
+    initial: dict[str, Any] = {}
+    for key in initial_keys:
+        rows = grouped[key]
+        for count in range(min(len(rows), MAX_DECISION_TEST_HISTORY_INITIAL_RECORDS_PER_KEY), -1, -1):
+            cursor = initial_positions[key][count] if count < len(rows) else None
+            group = {**_test_history_group(rows[:count], cursor), "page_count": directory[key]["page_count"]}
+            if len(_json_bytes(initial | {key: group})) <= initial_budget:
+                initial[key] = group
+                break
+    manifest, lookup_files = _test_history_manifest(directory, pages)
+    return initial, manifest, lookup_files
+
+
+def _test_history_manifest(
+    directory: dict[str, Any], pages: list[tuple[str, bytes]],
+) -> tuple[bytes, tuple[tuple[str, bytes], ...]]:
+    # Partition the directory so even a snapshot with many distinct keys has a bounded root.
+    nodes = [(chunk[0][0], chunk[-1][0], {"keys": dict(chunk)})
+             for chunk in batched(directory.items(), _TEST_HISTORY_MANIFEST_FANOUT)]
+    index_files = []
+    while len(nodes) > 1:
+        ranges = []
+        for first, last, node in nodes:
+            name = f"decision-test-history-index-{len(index_files) + 1:04d}.json"
+            index_files.append((name, _json_bytes(node)))
+            ranges.append({"first_key": first, "last_key": last, "file": name})
+        nodes = [(chunk[0]["first_key"], chunk[-1]["last_key"], {"ranges": chunk})
+                 for chunk in batched(ranges, _TEST_HISTORY_MANIFEST_FANOUT)]
+
+    lookup_files = (*index_files, *pages)
+    digest = hashlib.sha256()
+    for name, content in lookup_files:
+        digest.update(name.encode("ascii") + b"\0" + hashlib.sha256(content).digest())
+    return _json_bytes({
+        **nodes[0][2], "columns": _TEST_HISTORY_COLUMNS, "page_count": len(pages),
+        "lookup_files_sha256": digest.hexdigest(),
+    }), lookup_files
+
+
+def _legacy_grouped_test_history(facts: list[Fact], superseded_ids: set[str]) -> tuple[tuple[str, bytes], ...]:
     records = sorted(
         (fact for fact in facts if fact.test_key is not None or fact.test_result is not None),
         key=lambda fact: (fact.test_key or "", fact.id),
@@ -508,7 +684,7 @@ def _grouped_test_history(facts: list[Fact], superseded_ids: set[str]) -> tuple[
 
     def flush_page() -> None:
         nonlocal page_size, staged_size
-        name = f"decision-test-history-{len(pages) + 1:04d}.json"
+        name = _test_history_page_name(len(pages) + 1)
         content = _json_bytes(groups)
         pages.append((name, content))
         ranges.append({"file": name, "first_key": next(iter(groups)), "last_key": next(reversed(groups))})
@@ -518,23 +694,22 @@ def _grouped_test_history(facts: list[Fact], superseded_ids: set[str]) -> tuple[
 
     for fact in records:
         key = fact.test_key or ""
-        row = [fact.id, fact.test_result, fact.test_question, fact.test_method,
-               fact.test_condition_fact_ids, fact.id in superseded_ids]
+        row = _test_history_row(fact, superseded_ids)
         row_size = len(_json_bytes(row))
         new_group_overhead = len(_json_bytes(key)) + 3  # Colon and array brackets.
         cost = row_size + (1 if key in groups else new_group_overhead + bool(groups))
-        if groups and page_size + cost > MAX_DECISION_TEST_HISTORY_FILE_UTF8_BYTES:
+        if groups and page_size + cost > MAX_DECISION_TEST_HISTORY_LOOKUP_UTF8_BYTES:
             flush_page()
             cost = row_size + new_group_overhead
-        if page_size + cost > MAX_DECISION_TEST_HISTORY_FILE_UTF8_BYTES:
+        if page_size + cost > MAX_DECISION_TEST_HISTORY_LOOKUP_UTF8_BYTES:
             raise DecisionContextBudgetError("required Decide test history row exceeds its UTF-8 byte budget")
-        if staged_size + page_size + cost > MAX_DECISION_TEST_HISTORY_UTF8_BYTES:
+        if staged_size + page_size + cost > _LEGACY_MAX_DECISION_TEST_HISTORY_UTF8_BYTES:
             raise DecisionContextBudgetError("required Decide test history exceeds its UTF-8 byte budget")
         groups.setdefault(key, []).append(row)
         page_size += cost
     flush_page()
     manifest = {
-        "columns": ["fact_id", "test_result", "test_question", "test_method", "test_condition_fact_ids", "superseded"],
+        "columns": _TEST_HISTORY_COLUMNS,
         "record_count": len(records),
         "pages": ranges,
         "advisory": (

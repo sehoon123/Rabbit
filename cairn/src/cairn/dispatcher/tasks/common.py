@@ -174,7 +174,7 @@ def _private_decision_package(
         if any(resolved_directory.is_relative_to(root.resolve()) for root in excluded_roots):
             raise OSError("private Decision package overlaps a runtime root")
         restrict_private_directory(directory)
-        for name, content in package.files():
+        for name, content in package.staged_files():
             _write_private_file(directory / name, content)
         fsync_directory_if_supported(directory)
         yield directory
@@ -198,7 +198,7 @@ def write_decision_context_reference(
             yield _decision_context_reference(directory)
         return
     directory = PurePosixPath(GRAPH_SNAPSHOT_ROOT) / f"decide-{uuid.uuid4().hex[:12]}"
-    for name, content in package.files():
+    for name, content in package.staged_files():
         container_manager.write_text_file(container_name, str(directory / name), content.decode("utf-8"))
     yield _decision_context_reference(directory)
 
