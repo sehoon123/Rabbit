@@ -23,6 +23,7 @@ from cairn.server.project_review import (
     charge_fresh_claim,
     evaluate_progress_trip,
     governed_coverage_status,
+    read_review_head,
     read_review_ledger,
     read_review_membership,
     record_review_hold,
@@ -150,6 +151,19 @@ def _observed_work_check(
     roots = _unresolved_roots(conn, project_id)
     now = _review_time(ledger)
     return roots, now, evaluate_progress_trip(ledger, unresolved_roots=roots, now=now)
+
+
+def project_review_hold_confirmed(conn: sqlite3.Connection, project_id: str) -> bool:
+    """Only a verified membership and held head can authorize summary-based containment."""
+    try:
+        enrolled_at = read_review_membership(conn, project_id=project_id)
+        if enrolled_at is None:
+            return False
+        head = read_review_head(conn, project_id=project_id)
+        return head.state != "observed" and head.coverage_started_utc <= enrolled_at <= head.last_evaluated_utc
+    except (ReviewStateError, sqlite3.Error, UnicodeError):
+        # Cannot confirm a durable hold. The fresh-work fence denies independently.
+        return False
 
 
 def project_review_blocks_fresh_work(conn: sqlite3.Connection, project_id: str) -> bool:

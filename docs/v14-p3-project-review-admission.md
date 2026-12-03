@@ -116,20 +116,24 @@ review and closure, which do not require Decide and must also work at K=0.
 ## P6 dispatcher interlock matrix
 
 The server fence remains the authority. `/projects` adds a negative-only
-`project_review_held` field to `ProjectSummary`: persisted `held`,
-`under_review` and `closed` suppress dispatch; `false` or absent never grants
-it. A typed `409 PROJECT_REVIEW_REQUIRED` with `retryable: false`
-latches denial for that project instance even before the next summary. It is
-not `STALE_DECISION_FENCE`, a worker rejection, or a retryable transport error.
-`hold_persisted: false` still suppresses dispatch but does not establish a hold.
+`project_review_held` field to `ProjectSummary`: a persisted `held`,
+`under_review` or `closed` head suppresses dispatch only with verified membership.
+A retained V14/V15 head does not enroll a project. `false` or absent never grants
+work. A typed `409 PROJECT_REVIEW_REQUIRED` with `retryable: false` denies that
+operation; it is not `STALE_DECISION_FENCE`, a worker rejection, or a retryable
+transport error. `hold_persisted: true` latches the project instance. An
+unpersisted refusal suppresses work during a counted backoff (capped at 60
+seconds), without establishing a durable hold. After backoff, ordinary server
+admission or a healthy scheduling projection for a scheduling-capacity refusal
+can resolve the transient block; a false summary alone cannot.
 
 | Dispatcher path | Decision under review | Proof / preservation | Source anchor |
 | --- | --- | --- | --- |
-| Fresh Decide and Execute claims | Skip known blocked instances; a typed refusal makes the exact claim journal terminal without backoff or a new key | Existing claim receipt identity and server checks unchanged | `dispatcher/scheduler/loop.py:_try_dispatch_project` / `_dispatch_decision` / `_dispatch_execute` |
+| Fresh Decide and Execute claims | Skip known blocked instances. A durable refusal leaves a terminal claim journal. A definite unpersisted denial before any execution is acquired keeps the original claim key, retry count and deadline for a fresh server admission check. | No receipt-only retry of a definitively denied claim; acquired executions and pending commits keep their existing recovery rules. | `dispatcher/scheduler/loop.py:_try_dispatch_project` / `_dispatch_decision` / `_dispatch_execute` |
 | Decide snapshot/running recovery and Execute submit/summary recovery | No recovery launch or lease renewal after known denial; each process start still requires fresh fenced admission | A successful claim receipt only binds an execution. The final Decide heartbeat must explicitly say `X-Rabbit-Receipt-Replayed: false`; replay remains historical proof only, even when the lease in the receipt is unexpired. | `dispatcher/tasks/decide.py:_run_decide_task` / `_admit_running_decision`, `dispatcher/tasks/execute.py:_run_execute_task_once` / `_run_pi_sdk_task`, `dispatcher/runtime/heartbeat.py:HeartbeatLease` |
 | Execute fallback summary and format repair | No model launch under review, even for summarization; the pre-spawn server check is also required here | Frozen output can still use the existing receipt recovery below | `dispatcher/tasks/execute.py:_try_conclude_fallback` / `_run_process` |
 | Pending Decide Apply/Release, Execute Conclude, runtime terminal and cleanup | No process, heartbeat, or new claim in these lanes | Historically valid exact receipts and trusted proof retain their checks. Fresh Apply/Conclude with no receipt can still receive a terminal refusal; retain the original journal, do not retry the write. | `dispatcher/scheduler/loop.py:_try_dispatch_decision_receipt` / `_try_dispatch_execute_commit_replay` / `_try_dispatch_runtime_event`, `dispatcher/tasks/decide.py:_apply_pending`, `dispatcher/tasks/execute.py:run_execute_commit_replay` |
-| Existing in-flight work | Request local cancellation. For an active project with a confirmed hold, use the existing authenticated, epoch-bound Stop route once per instance/epoch in the dispatcher, with a stable idempotency key | Neither Stop, a returned task, nor lease expiry proves exit. The internal status `project_reviews` exposes `cleanup_unconfirmed` until proof-aware status clears it; an unacknowledged cancellation remains an escalation. | `dispatcher/scheduler/loop.py:_contain_project_reviews`, `dispatcher/internal_api.py:build_status_snapshot`, `server/routers/projects.py:list_projects` / `update_project_status` |
+| Existing in-flight work | A confirmed hold requests local cancellation and, when active, uses the existing authenticated, epoch-bound Stop route once per instance/epoch, with a stable idempotency key. An unpersisted refusal does not cancel unrelated tasks or send Stop. | Neither Stop, a returned task, nor lease expiry proves exit. The internal status `project_reviews` exposes `cleanup_unconfirmed` until proof-aware status clears it; an unacknowledged cancellation remains an escalation. | `dispatcher/scheduler/loop.py:_contain_project_reviews`, `dispatcher/internal_api.py:build_status_snapshot`, `server/routers/projects.py:list_projects` / `update_project_status` |
 
 Between a server hold commit and dispatcher observation, an old summary,
 current execution state or successful receipt still gives no new authority.
@@ -245,7 +249,7 @@ paging are P11.
 | Dispatcher path | Capacity handling | Preservation |
 | --- | --- | --- |
 | Selected-v4 snapshot pin build (`dispatcher/scheduler/loop.py:_dispatch_decision`) | The shared serializer measures cumulative required UTF-8 bytes before optional fitting. At **26,214 bytes** or more the dispatcher warning log includes exact bytes and component counts. A hard refusal logs its typed first overflowing component and never starts a model. | Advisory only: no hold for the warning, no new planner input, no omission or reordering to fit. A pin mismatch is not a capacity report. |
-| Decision receipt recovery (`dispatcher/tasks/decide.py:_release_pending`) → `POST /projects/{id}/decisions/{execution}/capacity-report` → Decision `/release` | Journal the selected-v4 refusal with its stored execution, snapshot SHA-256 and policy. Send it via the existing host-authenticated, 1 KiB P9 route **before** release. A verified 204 (ungoverned) or confirmed durable capacity hold permits the existing release; uncertain delivery can retry the same report, while a stale or invalid basis is unconfirmed and does not release. | No model, new lease or graph write for reporting. An unchanged, already handled build refusal does not submit another report. The server’s recorded hold remains in force regardless of input changes. |
+| Decision receipt recovery (`dispatcher/tasks/decide.py:_release_pending`) → `POST /projects/{id}/decisions/{execution}/capacity-report` → Decision `/release` | Journal the selected-v4 refusal with its stored execution, snapshot SHA-256 and policy. Send it via the existing host-authenticated, 1 KiB P9 route **before** release. A verified 204 (ungoverned) or confirmed durable capacity hold permits the existing release; uncertain delivery can retry the same report, while a rejected report does not release. For a rejected report, the exact Decision state read can prove its execution terminal and retire the delivery block, retaining the report and the existing input-change check. | No model, new lease or graph write for reporting. Terminal proof is not cleanup or hold clearance. An unchanged, already handled build refusal does not submit another report. The server’s recorded hold remains in force regardless of input changes. |
 | Fresh dispatch after a released local budget block (`dispatcher/scheduler/loop.py:_try_dispatch_project`) | Keep the instance and revision checks. Compare the digest of the shared required component rows and the selected-v4 evidence condition heads/assertion bindings, not the claim identity, lease or release event sequence. Changed material is rechecked; unchanged inputs remain blocked across restarts. | No selected-v5 sheet or substitute package. Pre-P10 journals with a stored snapshot can be compared against the same material without retrying an unchanged refusal. Ungoverned reports do not enroll or hold the project. |
 
 ## P11 retained storage and operator audit route matrix

@@ -40,6 +40,10 @@ from cairn.server.models import (
 
 LOG = logging.getLogger(__name__)
 _DECISION_ADMISSION_ATTEMPT_LIMIT = 3
+DECISION_CAPACITY_REPORT_UNCONFIRMED = "context_capacity_report_unconfirmed"
+DECISION_TERMINAL_STATES = {
+    "succeeded", "failed", "rejected", "cancelled", "expired", "uncertain",
+}
 
 _STATUSES = {
     "claim_pending",
@@ -81,6 +85,13 @@ _ALLOWED_FIELDS = {
     "cleanup_delivery_blocked", "last_cleanup_event_status", "context_budget_failure",
     "context_budget_inputs_sha256", "context_capacity_report", "shadow_review_pin",
 }
+
+
+def decision_capacity_report_needs_terminal_proof(record: dict) -> bool:
+    return (
+        record.get("status") == "needs_attention" and "context_capacity_report" in record
+        and record.get("reason", "").startswith(DECISION_CAPACITY_REPORT_UNCONFIRMED + ":")
+    )
 
 
 def mark_decision_review_required(store: DecisionRecoveryStore, record: dict) -> str:
@@ -460,12 +471,16 @@ class DecisionRecoveryStore:
                 raise ValueError("invalid context budget inputs SHA-256")
         if "context_capacity_report" in value:
             report = DecisionCapacityReport.model_validate(value["context_capacity_report"])
+            terminal_proof = status == "done" and value.get("reason") in {
+                f"authority_terminal:{state}" for state in DECISION_TERMINAL_STATES
+            }
             if (
                 version != 2 or "context_budget_failure" not in value or "snapshot_json" not in value
-                or "context_policy" in value or status not in {"release_pending", "needs_attention"}
+                or "context_policy" in value
+                or (status not in {"release_pending", "needs_attention"} and not terminal_proof)
                 or report.snapshot_sha256 != value.get("snapshot_sha256")
             ):
-                raise ValueError("invalid pending Decision capacity report")
+                raise ValueError("invalid Decision capacity report checkpoint")
         authority_context = value.get("authority_context")
         if status == "authority_pending":
             if (

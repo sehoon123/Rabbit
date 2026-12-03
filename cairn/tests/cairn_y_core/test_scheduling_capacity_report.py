@@ -7,8 +7,8 @@ import pytest
 
 from cairn.server import db, evidence
 
-from test_dispatcher_project_review import _dispatcher, _review_status
-from test_dispatcher_project_review_races import _poll, no_external_transport
+from test_dispatcher_project_review import _dispatcher, _review_status, advance_review_retry_clock
+from test_dispatcher_project_review_races import _poll, _responses, no_external_transport
 from test_execution_reconciliation import _operator_client
 from test_project_review_admission import _authority, _enrolled, _ledger, _project, client as server, clock
 from test_project_review_capacity import _capacity_denial, _enable_evidence, _saved_capacity
@@ -65,7 +65,7 @@ def test_scheduling_read_records_measured_capacity_hold_without_claim(tmp_path, 
 
 @pytest.mark.parametrize("case", ["untyped-413", "changed-measurement", "stale-epoch", "now-fits", "ungoverned"])
 def test_scheduling_capacity_report_cannot_latch_an_unverified_or_ungoverned_hold(
-    tmp_path, server, clock, monkeypatch, case,
+    tmp_path, server, clock, advance_review_retry_clock, monkeypatch, case,
 ):
     project_id = _project(server) if case == "ungoverned" else _enrolled(server)
     with closing(_operator_client()) as operator:
@@ -113,4 +113,17 @@ def test_scheduling_capacity_report_cannot_latch_an_unverified_or_ungoverned_hol
             assert _capacity_denial(result, persisted=False)["reason"] == "capacity_basis_unverified"
     assert _saved_capacity(project_id) is None and _authority(project_id) == before
     assert not loop.executor.queued
+    if case == "now-fits":
+        healthy = _poll(loop)
+        loop._contain_project_reviews([healthy])
+        loop._dispatch_available([healthy])
+        assert not _responses(transport, "/claim") and not _responses(transport, "/status")
+        assert _review_status(loop)[0]["retry_after_seconds"] == 2
+        advance_review_retry_clock(2)
+        loop._dispatch_available([_poll(loop)])
+        recovered, = _responses(transport, "/decisions/claim")
+        assert recovered.status_code == 200 and recovered.headers["X-Rabbit-Receipt-Replayed"] == "false"
+        assert len(loop.executor.queued) == 1 and _ledger(project_id).fresh_claims_since_coverage == 1
+        assert not _review_status(loop) and _saved_capacity(project_id) is None
+        assert len(_responses(transport, "/capacity-report")) == 1 and not _responses(transport, "/status")
     loop.client.close()

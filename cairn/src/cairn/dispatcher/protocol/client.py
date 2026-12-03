@@ -2443,11 +2443,13 @@ class CairnClient:
             return self._project_review.instance_for_project(path.split("/", 3)[2])
         return None
 
-    def _observe_project_review_refusal(self, instance: ProjectInstance | None, result: ApiResult) -> None:
+    def _observe_project_review_refusal(
+        self, instance: ProjectInstance | None, result: ApiResult, *, scheduling_capacity: bool = False,
+    ) -> None:
         if instance is not None and self._project_review is not None:
             refusal = project_review_refusal(result.status_code, result.data)
             if refusal is not None:
-                self._project_review.record_refusal(instance, refusal)
+                self._project_review.record_refusal(instance, refusal, scheduling_capacity=scheduling_capacity)
 
     def _post_without_redirects(
         self, path: str, *, json: dict[str, Any], headers: Mapping[str, str],
@@ -2530,7 +2532,9 @@ class CairnClient:
             )
         else:
             result = self._response_json(response)
-        self._observe_project_review_refusal(review_instance, result)
+        self._observe_project_review_refusal(
+            review_instance, result, scheduling_capacity=path.endswith("/scheduling/capacity-report"),
+        )
         return result
 
     @staticmethod

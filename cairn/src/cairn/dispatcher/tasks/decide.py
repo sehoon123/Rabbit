@@ -9,6 +9,8 @@ import sys
 import time
 import uuid
 
+import requests
+
 from cairn.context_capacity import DecisionCapacityReport
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.decision_context import FrozenDecisionSnapshot, derive_decision_context_pin
@@ -20,12 +22,15 @@ from cairn.dispatcher.contracts import (
     validate_frozen_candidate_authority,
 )
 from cairn.dispatcher.prompting import load_prompt, operator_context, render_prompt
-from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity
+from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity, ProtocolError
 from cairn.dispatcher.runtime.cleanup_recovery import is_linux_cleanup_payload, verified_cleanup_payload
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.decision_recovery import (
+    DECISION_CAPACITY_REPORT_UNCONFIRMED,
+    DECISION_TERMINAL_STATES,
     DecisionRecoveryStore,
+    decision_capacity_report_needs_terminal_proof,
     mark_decision_review_required,
     persist_decision_admission_failure,
 )
@@ -59,6 +64,7 @@ from cairn.dispatcher.workers.base import WorkerDriver
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.server.models import (
     CandidateModelSource,
+    DecisionState,
     ModelConflictCandidate,
     PlanCommit,
     PlanDeltaRequest,
@@ -158,9 +164,6 @@ def _error_code(response) -> str | None:
     return detail.get("code") if isinstance(detail, dict) and isinstance(detail.get("code"), str) else None
 
 
-_TERMINAL_DECISION_STATES = {
-    "succeeded", "failed", "rejected", "cancelled", "expired", "uncertain",
-}
 _FAILURE_RELEASE_OUTCOMES = {
     "invalid_plan", "heartbeat_failed", "provider_failed", "parse_failed",
     "runtime_exception", "snapshot_rejected", "executor_submit_failed",
@@ -225,7 +228,7 @@ def _authority_pending(
     state = state_result.data if state_result.ok else None
     terminal = bool(
         state is not None
-        and state.status in _TERMINAL_DECISION_STATES
+        and state.status in DECISION_TERMINAL_STATES
         and not state.current
     )
     authority_code = _definitive_authority_rejection(state_result)
@@ -305,7 +308,7 @@ def _release_pending(
             uncertain = response.uncertain or response.status_code == 0 or response.status_code >= 500
             record.update(
                 status="release_pending" if uncertain else "needs_attention",
-                reason=f"context_capacity_report_unconfirmed:{response.status_code}",
+                reason=f"{DECISION_CAPACITY_REPORT_UNCONFIRMED}:{response.status_code}",
                 retry_after=time.time() + 5 if uncertain else 0,
             )
             store.save(record)
@@ -333,7 +336,7 @@ def _release_pending(
         state = state_result.data if state_result.ok else None
         if (
             state is not None
-            and state.status in _TERMINAL_DECISION_STATES
+            and state.status in DECISION_TERMINAL_STATES
             and not state.current
         ):
             record.update(
@@ -527,6 +530,35 @@ def run_decision_cleanup_recovery(
     )
 
 
+def _recover_rejected_capacity_report(
+    client: CairnClient, store: DecisionRecoveryStore, record: dict,
+) -> str:
+    project_id = record["project_id"]
+    current, digest = store.load_with_digest(project_id)
+    if digest is None or current != record or record["retry_after"] > time.time():
+        return "needs_attention"
+    identity = store.identity(record)
+    try:
+        result = client.get_decision_state(project_id, identity)
+    except (ProtocolError, requests.RequestException):
+        result = None
+    state = result.data if result is not None and result.status_code == 200 and result.ok else None
+    if (
+        isinstance(state, DecisionState) and not state.current and state.status in DECISION_TERMINAL_STATES
+        and (state.project_id, state.execution_id, state.owner_actor, state.project_epoch, state.generation)
+        == (project_id, identity.execution_id, "service:dispatcher", identity.project_epoch, identity.generation)
+    ):
+        # Retire only the report delivery block. Keep its evidence and the input
+        # budget guard; terminal authority is neither cleanup nor hold clearance.
+        resolved = {**record, "status": "done", "reason": f"authority_terminal:{state.status}", "retry_after": 0}
+        return "continue" if store.save_if_digest(resolved, digest) else "needs_attention"
+    attempts = record.get("authority_attempts", 0) + 1
+    store.save_if_digest({
+        **record, "authority_attempts": attempts, "retry_after": time.time() + min(60, 2 ** min(attempts, 6)),
+    }, digest)
+    return "needs_attention"
+
+
 def run_decision_receipt_recovery(
     client: CairnClient,
     store: DecisionRecoveryStore,
@@ -536,13 +568,15 @@ def run_decision_receipt_recovery(
     linux_store=None,
     cleanup_grant=None,
 ) -> str:
-    """Deliver a journaled apply, capacity report or release; never starts worker runtime."""
+    """Deliver a journaled command or recheck its terminal state; never starts worker runtime."""
     if cleanup_grant is not None:
         cleanup_outcome = run_decision_cleanup_recovery(
             client, store, cleanup_grant.project_id,
             linux_store=linux_store, cleanup_grant=cleanup_grant,
         )
         return "continue" if cleanup_outcome == "delivered" else cleanup_outcome
+    if decision_capacity_report_needs_terminal_proof(record):
+        return _recover_rejected_capacity_report(client, store, record)
     identity = store.identity(record)
     try:
         if record["status"] == "commit_pending":
@@ -846,7 +880,7 @@ def _deliver_decision_cleanup(
         if (
             state is None
             or state.current
-            or state.status not in _TERMINAL_DECISION_STATES
+            or state.status not in DECISION_TERMINAL_STATES
         ):
             persist({"cleanup_retry_after": time.time() + 5})
             return "cleanup_waiting"

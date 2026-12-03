@@ -70,6 +70,7 @@ from cairn.server.models import (
 from cairn.server.project_review_admission import (
     ProjectionCapacityError,
     project_review_blocks_fresh_work,
+    project_review_hold_confirmed,
     review_write_transaction,
 )
 from cairn.server.services import (
@@ -165,7 +166,7 @@ def list_projects():
                 (SELECT COUNT(*) FROM findings WHERE project_id = p.id) AS finding_count,
                 (SELECT COUNT(*) FROM hints WHERE project_id = p.id) AS hint_count,
                 EXISTS(SELECT 1 FROM project_review r WHERE r.project_id = p.id
-                       AND r.state IN ('held', 'under_review', 'closed')) AS project_review_held,
+                       AND r.state IN ('held', 'under_review', 'closed')) AS has_held_review_head,
                 (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND reconciliation_required = 1) AS reconciliation_required_count,
                 (SELECT json_group_array(id) FROM (
                     SELECT id FROM steps
@@ -182,8 +183,10 @@ def list_projects():
             FROM projects p
             ORDER BY p.created_at
         """, (now, now, *RELEVANT_DECISION_EVENT_TYPES)).fetchall()
-        return [
-            ProjectSummary(
+        summaries = []
+        for row in rows:
+            review_held = bool(row["has_held_review_head"]) and project_review_hold_confirmed(conn, row["id"])
+            summaries.append(ProjectSummary(
                 id=row["id"],
                 title=row["title"],
                 status=row["status"],
@@ -208,18 +211,17 @@ def list_projects():
                 acknowledged_decision_event_seq=row["acknowledged_decision_event_seq"],
                 decide_generation=row["decide_generation"],
                 decision_event_pending=bool(row["decision_event_pending"]),
-                project_review_held=bool(row["project_review_held"]),
+                project_review_held=review_held,
                 execution_cleanup_pending=(
-                    (row["status"] != "active" or row["project_review_held"] == 1)
+                    (row["status"] != "active" or review_held)
                     and _project_execution_cleanup_blocker(conn, row) is not None
                 ),
                 reconciliation_required_count=row["reconciliation_required_count"],
                 reconciliation_required_step_ids=json.loads(
                     row["reconciliation_required_step_ids"]
                 ),
-            )
-            for row in rows
-        ]
+            ))
+        return summaries
 
 
 @router.post("/projects", response_model=ProjectDetail, status_code=201)

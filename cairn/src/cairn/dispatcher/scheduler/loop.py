@@ -57,7 +57,7 @@ from cairn.dispatcher.runtime.cleanup_recovery import (
 )
 from cairn.dispatcher.runtime.decision_recovery import (
     DecisionRecoveryStore,
-    mark_decision_review_required,
+    decision_capacity_report_needs_terminal_proof,
     persist_decision_admission_failure,
 )
 from cairn.dispatcher.runtime.fs import local_dispatcher_lock
@@ -67,8 +67,10 @@ from cairn.dispatcher.runtime.project_review import (
     PROJECT_REVIEW_REQUIRED,
     ProjectInstance,
     ProjectReviewInterlock,
+    ProjectReviewRefusal,
     project_instance,
     project_review_refusal,
+    project_review_retry_delay,
 )
 from cairn.dispatcher.runtime.runtime_terminal import cleanup_payload
 from cairn.dispatcher.runtime.startup_healthcheck import (
@@ -1125,10 +1127,13 @@ class DispatcherLoop:
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
             return False
         linux_store = getattr(getattr(self, "container_manager", None), "linux_supervisor_store", None)
-        domain_status = record.get("status") in {
+        capacity_terminal_proof = decision_capacity_report_needs_terminal_proof(record)
+        domain_status = capacity_terminal_proof or record.get("status") in {
             "commit_pending", "release_pending", "authority_pending",
         }
-        domain_pending = domain_status and store.eligible(record)
+        domain_pending = domain_status and (
+            record["retry_after"] <= time.time() if capacity_terminal_proof else store.eligible(record)
+        )
         cleanup_due = (
             record.get("status") not in {"claim_pending", "snapshot_pending", "running"}
             and record.get("cleanup_payload") is not None
@@ -1142,7 +1147,7 @@ class DispatcherLoop:
             return False
         if not domain_pending and not cleanup_due:
             return False
-        configured_worker = next(
+        configured_worker = None if capacity_terminal_proof else next(
             (worker for worker in self.config.workers if worker.name == record.get("worker")),
             None,
         )
@@ -1157,6 +1162,7 @@ class DispatcherLoop:
                 identity_changed = True
         if (
             not cleanup_only
+            and not capacity_terminal_proof
             and record["status"] != "authority_pending"
             and identity_changed
         ):
@@ -1199,6 +1205,9 @@ class DispatcherLoop:
         if not hasattr(self.client, "get_project_for_scheduling"):
             view = (self.client.get_project(summary.id), None, True)
         else:
+            review = getattr(self, "_project_review", None)
+            instance = project_instance(summary)
+            recheck_at = review.recheck_deadline(instance, scheduling_capacity=True) if review is not None else None
             try:
                 scheduling = self.client.get_project_for_scheduling(summary.id)
             except ProjectEvidenceProjectionUnavailable as exc:
@@ -1238,6 +1247,8 @@ class DispatcherLoop:
                 )
                 view = None
             else:
+                if recheck_at is not None and project_instance(scheduling.project.project) == instance:
+                    review.confirm_recheck(instance, recheck_at)
                 self._clear_log_state(f"project:{summary.id}:evidence_projection_unavailable")
                 self._clear_log_state(f"project:{summary.id}:scheduling_metadata_unavailable")
                 self._clear_log_state(f"project:{summary.id}:scheduling_metadata_invalid")
@@ -1809,8 +1820,8 @@ class DispatcherLoop:
         running_step_ids = self._project_running_execute_steps(summary.id)
         decision_store = getattr(self, "decision_recovery", None)
         decision_record = decision_store.for_project(project) if decision_store else None
-        if decision_record and "context_capacity_report" in decision_record:
-            return False  # Only the report/release lane may run while the report is unresolved.
+        if decision_record and "context_capacity_report" in decision_record and decision_record["status"] != "done":
+            return False  # Only the receipt/proof lane may run while the report is unresolved.
 
         def dispatch_decision_when_execute_idle(trigger: str) -> bool:
             if any(self._project_running_execute_tasks(summary.id)):
@@ -2045,8 +2056,8 @@ class DispatcherLoop:
                     fresh_claim_admitted(step.id)
                     or (
                         claim_receipt_replay_available
-                        and step_record.get("reason")
-                            not in deferred_receipt_reasons
+                        and step_record.get("reason") != PROJECT_REVIEW_REQUIRED
+                        and step_record.get("reason") not in deferred_receipt_reasons
                         and (
                             step_record.get("claim_project_epoch") is None
                             or (
@@ -2250,6 +2261,8 @@ class DispatcherLoop:
 
         status = record["status"]
         if status == "claim_pending":
+            if not store.eligible(record):
+                return False
             record.update(
                 claim_attempts=record.get("claim_attempts", 0) + 1,
                 retry_after=0,
@@ -2257,14 +2270,18 @@ class DispatcherLoop:
             store.save(record)
             if self._shutdown_requested or self._project_review_blocks(project.project):
                 return False
+            review = getattr(self, "_project_review", None)
+            instance = project_instance(project.project)
+            recheck_at = review.recheck_deadline(instance) if review is not None else None
             claim = self.client.claim_decision(
                 project.project.id,
                 worker.name,
                 record["trigger"],
                 record["claim_key"],
             )
-            if self._record_project_review_refusal(project_instance(project.project), claim):
-                mark_decision_review_required(store, record)
+            if (refusal := self._record_project_review_refusal(instance, claim)) is not None:
+                self._record_claim_review_denial(record, refusal, uncertain=claim.uncertain)
+                store.save(record)
                 return False
             if not claim.ok:
                 detail = claim.data.get("detail") if isinstance(claim.data, dict) else None
@@ -2316,6 +2333,11 @@ class DispatcherLoop:
                 record.update(status="needs_attention", reason="decision_identity_changed")
                 store.save(record)
                 return False
+            if (
+                recheck_at is not None and project_instance(claim.data.project) == instance
+                and claim.headers.get("X-Rabbit-Receipt-Replayed") == "false"
+            ):
+                review.confirm_recheck(instance, recheck_at)
             record.update(
                 status="snapshot_pending",
                 execution_id=identity.execution_id,
@@ -2929,7 +2951,10 @@ class DispatcherLoop:
 
         if (
             not fresh_claim_allowed
-            and (record is None or record.get("status") != "claim_pending")
+            and (
+                record is None or record.get("status") != "claim_pending"
+                or record.get("reason") == PROJECT_REVIEW_REQUIRED
+            )
         ):
             return False
 
@@ -2982,6 +3007,9 @@ class DispatcherLoop:
         if self._shutdown_requested or self._project_review_blocks(project.project):
             return False
         receipt_digest = None
+        review = getattr(self, "_project_review", None)
+        instance = project_instance(project.project)
+        recheck_at = review.recheck_deadline(instance) if review is not None and fresh_claim_allowed else None
         if fresh_claim_allowed:
             claim = self.client.claim_step(
                 project.project.id,
@@ -3014,11 +3042,9 @@ class DispatcherLoop:
             uncertain = claim.status_code == 0 or claim.uncertain or claim.status_code >= 500
             detail = claim.data.get("detail", claim.data) if isinstance(claim.data, dict) else None
             code = detail.get("code") if isinstance(detail, dict) else None
-            if self._record_project_review_refusal(project_instance(project.project), claim):
-                record.update(
-                    status="needs_attention", reason=PROJECT_REVIEW_REQUIRED,
-                    last_claim_status=claim.status_code, retry_after=0,
-                )
+            if (refusal := self._record_project_review_refusal(instance, claim)) is not None:
+                self._record_claim_review_denial(record, refusal, uncertain=claim.uncertain)
+                record["last_claim_status"] = claim.status_code
             elif uncertain:
                 delay = (
                     0
@@ -3133,6 +3159,8 @@ class DispatcherLoop:
                 )
             return False
 
+        if recheck_at is not None and claim.headers.get("X-Rabbit-Receipt-Replayed") == "false":
+            review.confirm_recheck(instance, recheck_at)
         record.update(
             status="submit_pending",
             execution_id=identity.execution_id,
@@ -3719,21 +3747,35 @@ class DispatcherLoop:
         review = getattr(self, "_project_review", None)
         return review is not None and review.blocks(project_instance(project))
 
-    def _record_project_review_refusal(self, instance: ProjectInstance, result: ApiResult) -> bool:
+    def _record_project_review_refusal(
+        self, instance: ProjectInstance, result: ApiResult,
+    ) -> ProjectReviewRefusal | None:
         refusal = project_review_refusal(result.status_code, result.data)
-        if refusal is None:
-            return False
         review = getattr(self, "_project_review", None)
-        if review is not None:
+        if refusal is not None and review is not None:
             review.record_refusal(instance, refusal)
-        return True
+        return refusal
+
+    @staticmethod
+    def _record_claim_review_denial(record: dict, refusal: ProjectReviewRefusal, *, uncertain: bool) -> None:
+        # Only a definite denial before acquiring authority can re-enter ordinary
+        # admission, with the original key. This is not recovery of a granted execution.
+        recheck = (
+            refusal.hold_persisted is False and not uncertain
+            and record["status"] == "claim_pending" and record.get("execution_id") is None
+        )
+        record.update(
+            status="claim_pending" if recheck else "needs_attention",
+            reason=PROJECT_REVIEW_REQUIRED,
+            retry_after=time.time() + project_review_retry_delay(record["claim_attempts"]) if recheck else 0,
+        )
 
     def _task_cancellation(self, project: ProjectMeta) -> TaskCancellation:
         review = getattr(self, "_project_review", None)
         instance = project_instance(project)
         return TaskCancellation(
             shutdown_requested=lambda: self._shutdown_requested,
-            project_review_required=(lambda: review.blocks(instance)) if review is not None else None,
+            project_review_required=(lambda: review.has_hold(instance)) if review is not None else None,
         )
 
     def _cancel_reviewed_tasks(self) -> None:

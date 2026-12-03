@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import Future
+import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -12,6 +13,7 @@ from requests.structures import CaseInsensitiveDict
 
 from cairn.dispatcher.internal_api import build_status_snapshot
 from cairn.dispatcher.protocol.client import ApiResult, CairnClient
+from cairn.dispatcher.runtime import project_review as review_runtime
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.process import ProcessResult
@@ -142,9 +144,24 @@ def _hold(clock):
     assert project_review_admission.sweep_project_review().recorded == 1
 
 
+@pytest.fixture
+def advance_review_retry_clock(monkeypatch):
+    wall_start, elapsed = time.time(), 0
+    monkeypatch.setattr(review_runtime, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(time, "time", lambda: wall_start + elapsed)
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    return advance
+
+
 @pytest.mark.parametrize("kind", ["decide", "execute"])
 @pytest.mark.parametrize("persisted", [True, False])
-def test_fresh_claim_project_review_refusal_is_terminal_for_the_instance(tmp_path, server, clock, kind, persisted):
+def test_fresh_claim_project_review_refusal_distinguishes_hold_and_backoff(
+    tmp_path, server, clock, advance_review_retry_clock, kind, persisted,
+):
     project_id = _enrolled(server)
     step_id = _step(server, project_id)
     other_id = _project(server, "unheld")
@@ -165,14 +182,20 @@ def test_fresh_claim_project_review_refusal_is_terminal_for_the_instance(tmp_pat
     else:
         assert not loop._dispatch_execute(view, "graph", step, fresh_claim_allowed=True)
         saved = loop.step_recovery.load(project_id, step_id)
-    assert (saved["status"], saved["reason"], saved["retry_after"]) == (
-        "needs_attention", PROJECT_REVIEW_REQUIRED, 0,
-    )
+    assert saved["reason"] == PROJECT_REVIEW_REQUIRED and saved["claim_attempts"] == 1
+    assert saved.get("execution_id") is None
+    if persisted:
+        assert (saved["status"], saved["retry_after"]) == ("needs_attention", 0)
+        advance_review_retry_clock(120)
+        loop._project_review.observe_summaries(summaries)  # A stale false bit cannot erase the hold.
+    else:
+        assert (saved["status"], saved["retry_after"]) == ("claim_pending", time.time() + 2)
     assert _events(project_id) == before
     assert _ledger(project_id).state == ("held" if persisted else "observed")
     assert _review_status(loop) == [{
         "project_id": project_id, "reason": PROJECT_REVIEW_REQUIRED,
         "hold_persisted": persisted, "cleanup_unconfirmed": True, "stop_attempted_epoch": None,
+        **({} if persisted else {"refusal_attempts": 1, "retry_after_seconds": 2}),
     }]
 
     before_requests = len(adapter.requests)
@@ -496,4 +519,5 @@ def test_project_review_heartbeat_stops_immediately_without_another_renewal(know
     assert not lease.admit()
     assert project_review_refusal(409, {"detail": {"code": "STALE_DECISION_FENCE", "retryable": False}}) is None
     assert project_review_refusal(409, {"detail": {"code": PROJECT_REVIEW_REQUIRED, "retryable": True}}) is None
+    assert project_review_refusal(409, {"detail": {"code": PROJECT_REVIEW_REQUIRED, "retryable": False}}).hold_persisted is None
     assert project_review_refusal(503, response.data) is None

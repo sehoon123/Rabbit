@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import threading
+from time import monotonic
 
 from cairn.server.models import ProjectMeta, ProjectSummary
 
@@ -17,7 +18,7 @@ def project_instance(project: ProjectMeta) -> ProjectInstance:
 
 @dataclass(frozen=True, slots=True)
 class ProjectReviewRefusal:
-    hold_persisted: bool
+    hold_persisted: bool | None
 
 
 def project_review_refusal(status_code: int | None, data: object) -> ProjectReviewRefusal | None:
@@ -30,7 +31,12 @@ def project_review_refusal(status_code: int | None, data: object) -> ProjectRevi
         or detail.get("retryable") is not False
     ):
         return None
-    return ProjectReviewRefusal(hold_persisted=detail.get("hold_persisted") is True)
+    persisted = detail.get("hold_persisted")
+    return ProjectReviewRefusal(hold_persisted=persisted if type(persisted) is bool else None)
+
+
+def project_review_retry_delay(attempts: int) -> int:
+    return min(60, 2 ** min(attempts, 6))
 
 
 @dataclass(slots=True)
@@ -38,6 +44,9 @@ class _ReviewBlock:
     hold_persisted: bool
     cleanup_unconfirmed: bool = True
     stop_attempted_epoch: int | None = None
+    refusal_attempts: int = 0
+    retry_at: float = 0
+    scheduling_capacity: bool = False
 
 
 class ProjectReviewInterlock:
@@ -67,17 +76,52 @@ class ProjectReviewInterlock:
                     # Only these summaries include the server's cleanup-proof check.
                     block.cleanup_unconfirmed = summary.execution_cleanup_pending
 
-    def record_refusal(self, instance: ProjectInstance, refusal: ProjectReviewRefusal) -> None:
+    def record_refusal(
+        self, instance: ProjectInstance, refusal: ProjectReviewRefusal, *, scheduling_capacity: bool = False,
+    ) -> None:
         with self._lock:
             # A delayed result from a deleted/replaced project cannot stop its replacement.
             if self._instances.get(instance[0]) != instance:
                 return
-            block = self._blocks.setdefault(instance, _ReviewBlock(refusal.hold_persisted))
-            block.hold_persisted |= refusal.hold_persisted
+            block = self._blocks.setdefault(instance, _ReviewBlock(False))
+            if refusal.hold_persisted is True:
+                block.hold_persisted = True
+            if not block.hold_persisted:
+                now = monotonic()
+                if now >= block.retry_at:
+                    block.refusal_attempts += 1
+                    block.retry_at = now + project_review_retry_delay(block.refusal_attempts)
+                    block.scheduling_capacity = scheduling_capacity
+                elif not scheduling_capacity:
+                    # A healthy scheduling read cannot resolve another command's fault.
+                    block.scheduling_capacity = False
 
     def blocks(self, instance: ProjectInstance) -> bool:
         with self._lock:
-            return instance in self._blocks
+            block = self._blocks.get(instance)
+            return block is not None and (block.hold_persisted or monotonic() < block.retry_at)
+
+    def has_hold(self, instance: ProjectInstance) -> bool:
+        with self._lock:
+            block = self._blocks.get(instance)
+            return block is not None and block.hold_persisted
+
+    def recheck_deadline(self, instance: ProjectInstance, *, scheduling_capacity: bool = False) -> float | None:
+        with self._lock:
+            block = self._blocks.get(instance)
+            if (
+                block is not None and not block.hold_persisted and block.retry_at <= monotonic()
+                and (not scheduling_capacity or block.scheduling_capacity)
+            ):
+                return block.retry_at
+            return None
+
+    def confirm_recheck(self, instance: ProjectInstance, deadline: float) -> None:
+        with self._lock:
+            block = self._blocks.get(instance)
+            # A newer refusal or a durable hold wins over an older successful recheck.
+            if block is not None and not block.hold_persisted and block.retry_at == deadline:
+                del self._blocks[instance]
 
     def note_cleanup_unconfirmed(self, project_id: str) -> None:
         with self._lock:
@@ -105,6 +149,10 @@ class ProjectReviewInterlock:
                     "hold_persisted": block.hold_persisted,
                     "cleanup_unconfirmed": block.cleanup_unconfirmed,
                     "stop_attempted_epoch": block.stop_attempted_epoch,
+                    **({
+                        "refusal_attempts": block.refusal_attempts,
+                        "retry_after_seconds": max(0.0, block.retry_at - monotonic()),
+                    } if not block.hold_persisted else {}),
                 }
                 for instance, block in sorted(self._blocks.items())
             ]
