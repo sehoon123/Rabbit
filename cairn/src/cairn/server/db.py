@@ -1033,7 +1033,11 @@ def _execute_v11_migration(conn: sqlite3.Connection) -> None:
                 f"invalid Decision heartbeat envelope in execution row {row['execution_rowid']}"
             ) from exc
         updated = conn.execute(store_split, (snapshot.decode("utf-8"), tip_json, row["execution_rowid"]))
-        if updated.rowcount != 1:
+        if updated.rowcount != 1 or conn.execute(
+            "SELECT 1 FROM executions WHERE rowid = ? AND typeof(input_snapshot_json) = 'text' "
+            "AND CAST(input_snapshot_json AS BLOB) = ? AND decision_heartbeat_tip_json = ?",
+            (row["execution_rowid"], snapshot, tip_json),
+        ).fetchone() is None:
             raise SchemaMigrationError("Decision heartbeat envelope was not migrated")
 
 

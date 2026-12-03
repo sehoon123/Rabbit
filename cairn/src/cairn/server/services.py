@@ -34,7 +34,7 @@ RELEVANT_DECISION_EVENT_TYPES = (
     "decision.continue_required",
 )
 MAX_PLANNING_EVENT_PAYLOAD_BYTES = 16 * 1024
-_PLANNING_EVENT_ID_SAMPLE_LIMIT = 32
+PLANNING_EVENT_ID_SAMPLE_LIMIT = 32
 
 
 def bounded_id_metadata(ids: Iterable[str]) -> dict[str, int | list[str]]:
@@ -42,7 +42,7 @@ def bounded_id_metadata(ids: Iterable[str]) -> dict[str, int | list[str]]:
     sorted_ids = sorted(ids)
     return {
         "total_count": len(sorted_ids),
-        "sample": sorted_ids[:_PLANNING_EVENT_ID_SAMPLE_LIMIT],
+        "sample": sorted_ids[:PLANNING_EVENT_ID_SAMPLE_LIMIT],
     }
 
 
@@ -691,7 +691,13 @@ def expire_workers(conn: sqlite3.Connection, project_id: str | None = None) -> N
             ),
         )
 
-    # Compatibility only: timestamps may clear a worker that has no strict execution pointer.
+    expire_compatibility_step_leases(conn, project_id, now=now)
+
+
+def expire_compatibility_step_leases(
+    conn: sqlite3.Connection, project_id: str | None, *, now: str,
+) -> None:
+    """Only a pointer-free worker lease can be cleared from its Step heartbeat."""
     timeout = get_step_timeout(conn)
     legacy_query = """
         UPDATE steps

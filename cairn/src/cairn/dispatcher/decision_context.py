@@ -11,8 +11,10 @@ import rfc8785
 import yaml
 
 from cairn.dispatcher.decision_context_selection import (
+    LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
     SELECTED_DECISION_CONTEXT_POLICY,
     DecisionContextPackage,
+    SelectedDecisionContextPolicy,
     build_selected_decision_context,
 )
 from cairn.dispatcher.protocol.client import DecisionIdentity
@@ -37,8 +39,10 @@ from cairn.server.models import (
 
 
 DECISION_CONTEXT_POLICY = "rabbit:decision-context:full-v1"
-DECISION_CONTEXT_POLICIES = frozenset({DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY})
-DecisionContextPolicy = Literal["rabbit:decision-context:full-v1", "rabbit:decision-context:selected-v1"]
+DECISION_CONTEXT_POLICIES = frozenset({
+    DECISION_CONTEXT_POLICY, LEGACY_SELECTED_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY,
+})
+DecisionContextPolicy = Literal["rabbit:decision-context:full-v1", SelectedDecisionContextPolicy]
 _IJSON_MAX_INTEGER = 2**53 - 1
 _YAML_ESCAPED_BREAKS = frozenset(("\u0085", "\u2028", "\u2029"))
 FailureConditionReason = ConditionReasonCode | Literal["condition_unrecorded"]
@@ -173,8 +177,8 @@ class DecisionContextPin:
     def model_package(self) -> DecisionContextPackage:
         if isinstance(self.context, DecisionContextPackage):
             return self.context
-        # The full-v1 pin is accepted for recovery, never for worker staging.
-        return build_selected_decision_context(self.frozen)
+        # Full-v1 is a recovery pin; retain its historical selected-v1 staging path.
+        return build_selected_decision_context(self.frozen, policy=LEGACY_SELECTED_DECISION_CONTEXT_POLICY)
 
 
 def _require_unique_ids(rows: list[Any], collection: str) -> None:
@@ -446,7 +450,7 @@ def derive_decision_context_pin(
     project_created_at: str,
     policy: DecisionContextPolicy = DECISION_CONTEXT_POLICY,
 ) -> DecisionContextPin:
-    """Derive the requested policy's pin; new claims explicitly select selected-v1."""
+    """Derive the requested policy's pin; new claims explicitly select the current policy."""
     if policy not in DECISION_CONTEXT_POLICIES:
         raise ValueError("unsupported Decision context policy")
     frozen = _load_frozen_decision_snapshot(
@@ -460,8 +464,8 @@ def derive_decision_context_pin(
         context = _build_full_decision_context(frozen)
         canonical_bytes = canonical_decision_context_bytes(context)
     else:
-        context = build_selected_decision_context(frozen)
-        # Bind all three exact model-facing files, not just the primary context.
+        context = build_selected_decision_context(frozen, policy=policy)
+        # Bind every exact staged file, including optional retrieval, not just the primary context.
         canonical_bytes = rfc8785.dumps({
             name: content.decode("utf-8") for name, content in context.files()
         })

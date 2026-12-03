@@ -13,7 +13,7 @@ from cairn.dispatcher.execute_context import (
     FullGraphReread,
     compose_execute_prompt,
 )
-from cairn.dispatcher.prompting import load_prompt, render_prompt, serialize_graph
+from cairn.dispatcher.prompting import load_prompt, render_prompt, serialize_graph, step_evidence_path
 from cairn.dispatcher.runtime.diagnostics import response_failure_reason
 from cairn.dispatcher.protocol.client import CairnClient, ExecuteIdentity
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -1117,6 +1117,7 @@ def _run_execute_task_once(
             task_prompt = render_prompt(
                 load_prompt(config.runtime.prompt_group, "execute.md"),
                 {
+                    "step_evidence_path": step_evidence_path(step.id) or "Not assigned",
                     "graph_yaml": graph_reference,
                     "step_id": step.id,
                     "step_description": step.description,
@@ -1365,6 +1366,7 @@ def _try_conclude_fallback(
         task_prompt = render_prompt(
             load_prompt(config.runtime.prompt_group, "execute_conclude.md"),
             {
+                "step_evidence_path": step_evidence_path(step.id) or "Not assigned",
                 "graph_yaml": graph_reference,
                 "step_id": step.id,
                 "step_description": step.description,

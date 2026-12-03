@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 import hashlib
 import json
 import re
@@ -13,12 +14,12 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from cairn.server import db
+from cairn.server import cleanup_recovery, db
 from cairn.server.app import app
 from cairn.server.automation import _status_retry_authority_digest
 from cairn.server.models import ReconcileStepRequest, ReconcileStepResponse
 from cairn.server.routers import steps
-from cairn.server.services import next_step_id, utcnow
+from cairn.server.services import decision_event_pending, next_step_id, utcnow
 from conftest import configure_authenticated_test_client, confirm_test_execution_cleanup, rewind_v12_test_fact_schema
 
 
@@ -1729,6 +1730,187 @@ def test_active_quarantined_step_is_review_pending_not_globally_blocked(
         headers={"Idempotency-Key": "replacement-successor"},
         json={"worker": "executor"},
     ).status_code == 200
+
+
+def test_retry_decline_retires_fact_producing_cancelled_execute_and_unblocks_resume(
+    client: TestClient,
+) -> None:
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    path = f"/projects/{project_id}/steps/{step_id}"
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO scoped_counters (project_id, kind, value) VALUES (?, 'fact', 998)",
+            (project_id,),
+        )
+        conn.execute(
+            "INSERT INTO artifacts (artifact_id, project_id, execution_id, kind, media_type, "
+            "byte_length, sha256, content, redaction, created_at) "
+            "VALUES ('retire-artifact', ?, ?, 'tool_output', 'text/plain', 0, ?, X'', 'none', ?)",
+            (project_id, execution_id, hashlib.sha256(b"").hexdigest(), utcnow()),
+        )
+    drafts = (
+        ("f999", ["origin"], ["retire-artifact"]),
+        ("f1000", ["f999"], []),
+    )
+    for fact_id, sources, artifacts in drafts:
+        published = client.post(
+            f"{path}/facts",
+            headers=_identity(claim, f"publish-{fact_id}"),
+            json={
+                "description": f"evidence {fact_id}", "kind": "inference",
+                "source_fact_ids": sources, "artifact_ids": artifacts,
+            },
+        )
+        assert published.status_code == 200, published.text
+        assert published.json()["id"] == fact_id
+
+    stopped = _policy_status(client, project_id, "stopped", "retire-stop", 0)
+    assert stopped.status_code == 200, stopped.text
+    assert _cleanup(client, project_id, claim).status_code == 200
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle").json()
+    assert lifecycle["resume_blockers"] == ["reconciliation_required"]
+    assert lifecycle["can_resume"] is False
+    assert lifecycle["auto_retry_candidate_count"] == 0
+    assert _status(client, project_id, "active", "retire-resume", 1).status_code == 409
+
+    def stored_evidence():
+        with db.get_conn() as conn:
+            return {
+                table: [tuple(row) for row in conn.execute(
+                    f"SELECT * FROM {table} WHERE project_id = ? ORDER BY rowid", (project_id,),
+                )]
+                for table in ("facts", "fact_sources", "fact_artifacts", "receipts", "executions")
+            }
+
+    decline_headers = {
+        "X-Rabbit-Expected-Project-Epoch": "1",
+        "X-Rabbit-Execution-Id": execution_id,
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    before = stored_evidence()
+    with _operator_client() as operator:
+        approval = operator.post(
+            f"{path}/retry-approval",
+            headers=decline_headers | {"Idempotency-Key": "retire-retry-approval"},
+            json={"note": "Check that published evidence still prevents retry."},
+        )
+        assert approval.status_code == 409, approval.text
+        assert client.post(f"{path}/retry-decline", headers=decline_headers).status_code == 403
+        stale = operator.post(
+            f"{path}/retry-decline",
+            headers=decline_headers | {"X-Rabbit-Expected-Project-Epoch": "0"},
+        )
+        assert stale.status_code == 409, stale.text
+
+        retired = operator.post(f"{path}/retry-decline", headers=decline_headers)
+        assert retired.status_code == 200, retired.text
+        assert retired.json()["to"] == "f1000"
+        assert retired.json()["concluded_at"] is not None
+        assert retired.json()["abandoned"] is False
+        assert operator.post(f"{path}/retry-decline", headers=decline_headers).status_code == 409
+
+    assert stored_evidence() == before
+    with db.get_conn() as conn:
+        step = conn.execute(
+            "SELECT to_fact_id, concluded_at, abandoned, reconciliation_required, generation, "
+            "active_execution_id FROM steps WHERE project_id = ? AND id = ?",
+            (project_id, step_id),
+        ).fetchone()
+        events = conn.execute(
+            "SELECT event_seq, actor_id, created_at, payload_json FROM events "
+            "WHERE project_id = ? AND type = 'step.retired'",
+            (project_id,),
+        ).fetchall()
+        assert len(events) == 1
+        event = events[0]
+        assert tuple(step) == ("f1000", event["created_at"], 0, 0, 2, None)
+        assert event["actor_id"].startswith("user:")
+        payload = json.loads(event["payload_json"])
+        assert payload["disposition"] == "retired_without_retry"
+        assert payload["execution_id"] == execution_id
+        assert payload["step_id"] == step_id
+        assert payload["fact_id"] == "f1000"
+        assert not decision_event_pending(conn, project_id, event["event_seq"] - 1)
+
+    ready = client.get(f"/projects/{project_id}/lifecycle").json()
+    assert ready["project_status"] == "stopped"
+    assert ready["can_resume"] is True
+    assert ready["resume_blockers"] == []
+    resumed = _status(client, project_id, "active", "retire-resume", 1)
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["project_epoch"] == 2
+    claim_again = client.post(
+        f"{path}/claim", headers={"Idempotency-Key": "retired-step-claim"},
+        json={"worker": "executor"},
+    )
+    assert claim_again.status_code == 409, claim_again.text
+
+
+def test_retry_decline_fact_producing_expired_execute_requires_exact_cleanup_attestation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id)
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    path = f"/projects/{project_id}/steps/{step_id}"
+    published = client.post(
+        f"{path}/facts", headers=_identity(claim, "publish-before-expiry"),
+        json={"description": "evidence", "kind": "inference", "source_fact_ids": ["origin"]},
+    )
+    assert published.status_code == 200, published.text
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at = '2000-01-01T00:00:00Z' WHERE execution_id = ?",
+            (execution_id,),
+        )
+    expired = client.get(f"/projects/{project_id}/lifecycle").json()["executions"][0]
+    assert expired["status"] == "expired"
+    assert _status(client, project_id, "stopped", "retire-expired-stop", 0).status_code == 200
+    decline_headers = {
+        "X-Rabbit-Expected-Project-Epoch": "1",
+        "X-Rabbit-Execution-Id": execution_id,
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    with _operator_client() as operator:
+        unclean = operator.post(f"{path}/retry-decline", headers=decline_headers)
+        assert unclean.status_code == 409, unclean.text
+        with db.get_conn() as conn:
+            finished_at = conn.execute(
+                "SELECT finished_at FROM executions WHERE execution_id = ?", (execution_id,),
+            ).fetchone()[0]
+        boot = cleanup_recovery.HostBoot(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            datetime.fromisoformat(finished_at) + timedelta(seconds=1),
+        )
+        monkeypatch.setattr(cleanup_recovery, "current_linux_boot", lambda: boot)
+        monkeypatch.setattr(cleanup_recovery, "utcnow", lambda: boot.booted_at.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        attested = cleanup_recovery.attest_host_reboot(
+            execution_id=execution_id, expected_project_id=project_id, expected_boot_id=boot.boot_id,
+            operator_id="operator:test", idempotency_key="attest-retire-expired",
+            note="host boundary verified", confirm_host_boundary=True,
+        )
+        assert attested["cleanup_confirmed"] is False
+        scope = f"cleanup-recovery:{execution_id}"
+        with db.get_conn() as conn:
+            receipt_body = conn.execute(
+                "SELECT response_body_json FROM receipts WHERE scope_key = ?", (scope,),
+            ).fetchone()[0]
+            conn.execute("UPDATE receipts SET response_body_json = '{}' WHERE scope_key = ?", (scope,))
+        broken_attestation = operator.post(f"{path}/retry-decline", headers=decline_headers)
+        assert broken_attestation.status_code == 409, broken_attestation.text
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE receipts SET response_body_json = ? WHERE scope_key = ?", (receipt_body, scope),
+            )
+        assert client.get(f"/projects/{project_id}/lifecycle").json()["can_resume"] is False
+        retired = operator.post(f"{path}/retry-decline", headers=decline_headers)
+        assert retired.status_code == 200, retired.text
+        assert retired.json()["to"] == published.json()["id"]
+    assert _status(client, project_id, "active", "retire-expired-resume", 1).status_code == 200
 
 
 def test_delayed_retry_decline_cannot_abandon_an_approved_successor(

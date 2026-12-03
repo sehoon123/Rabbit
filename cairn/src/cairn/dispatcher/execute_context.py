@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import yaml
 
-from cairn.dispatcher.prompting import operator_context
+from cairn.dispatcher.prompting import operator_context, step_evidence_path
 from cairn.server.models import (
     ArtifactEvidenceRef,
     ConflictCandidateView,
@@ -25,6 +25,7 @@ EXECUTE_WORKING_CONTEXT_POLICY = "rabbit:execute-working-context:v1"
 MAX_WORKING_CONTEXT_UTF8_BYTES = 16 * 1024
 MAX_WORKING_CONTEXT_ENTITIES = 32
 MAX_RAW_REREAD_REFS = 64
+_MAX_EXECUTE_STEP_EVIDENCE_REFS = 4
 COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES = 128 * 1024 - 1
 _MAX_ID_UTF8_BYTES = 256
 _MAX_INLINE_FROM_IDS = 4
@@ -605,6 +606,24 @@ def _render_working_context(
         raw_artifact_candidates=raw_artifact_candidates,
         unresolved_candidates=unresolved_candidates,
     )
+    if full_graph.kind == "staged":
+        producer_ids = dict.fromkeys(
+            facts_by_id[fact_id].producer_step_id for fact_id in direct_ids if fact_id in facts_by_id
+        )
+        paths = []
+        for producer_id in producer_ids:
+            if len(paths) >= _MAX_EXECUTE_STEP_EVIDENCE_REFS:
+                break
+            if producer_id == current_step.id or producer_id not in steps_by_id:
+                continue
+            if (path := step_evidence_path(producer_id)) is None:
+                continue
+            paths.append(path)
+            payload["raw_reread"]["step_evidence_paths"] = paths
+            if _utf8_size(_serialize(payload)) > byte_limit:
+                paths.pop()
+                if not paths:
+                    del payload["raw_reread"]["step_evidence_paths"]
     rendered = _serialize(payload)
     # The reference fitter only removes low-priority reference rows. A selected core that fit
     # before reference bookkeeping is never discarded because references grew.

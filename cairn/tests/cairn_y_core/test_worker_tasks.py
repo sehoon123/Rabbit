@@ -27,6 +27,7 @@ from cairn.dispatcher.decision_context_selection import (
     DECISION_ANNEX_FILENAME,
     DECISION_CONTEXT_FILENAME,
     DECISION_INDEX_FILENAME,
+    LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
     SELECTED_DECISION_CONTEXT_POLICY,
 )
 from cairn.dispatcher.models import RunningTask
@@ -36,9 +37,10 @@ from cairn.server.models import (
     EvidenceFactAssessment,
     EvidenceView,
     EvidenceViewV2,
+    Fact,
     Hint,
 )
-from cairn.dispatcher.prompting import operator_context
+from cairn.dispatcher.prompting import operator_context, serialize_graph
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.cleanup_delivery import CleanupDeliveryStore
 from cairn.dispatcher.runtime.cleanup_recovery import reconcile_current_linux_cleanup
@@ -611,7 +613,9 @@ def test_decide_package_excludes_frozen_condition_history(tmp_path) -> None:
     assert json.loads(pin.model_package().index)["artifacts"] == [{"artifact_id": "visible-artifact"}]
 
 
-@pytest.mark.parametrize("policy", [DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY])
+@pytest.mark.parametrize("policy", [
+    DECISION_CONTEXT_POLICY, LEGACY_SELECTED_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY,
+])
 def test_decide_recovers_versioned_pin_stages_bounded_context_and_applies_one_plan(
     monkeypatch, tmp_path, policy,
 ) -> None:
@@ -662,7 +666,7 @@ def test_decide_recovers_versioned_pin_stages_bounded_context_and_applies_one_pl
     assert all(path.startswith("/tmp/cairn-prompts/decide-") for path in paths.values())
     contents = {Path(path).name: content for _, path, content in containers.writes}
     selected = json.loads(contents[DECISION_CONTEXT_FILENAME])
-    assert selected["policy"] == SELECTED_DECISION_CONTEXT_POLICY
+    assert selected["policy"] == (LEGACY_SELECTED_DECISION_CONTEXT_POLICY if policy == DECISION_CONTEXT_POLICY else policy)
     assert selected["project"]["title"] == "test"
     assert selected["evidence"]["policy"] == "rabbit:evidence-current-use:v1"
     [excerpt] = [row for row in selected["facts"] if row["id"] == "f001"]
@@ -1137,6 +1141,100 @@ def test_execute_conclude_nonmock_uses_no_optional_evidence_lookup_and_keeps_ses
     assert "An unmade observation is not a negative result" in conclude_prompt
     assert driver.conclude_sessions == ["session-001"]
     assert client.concluded == [("proj_001", "s001", "test-worker", summary)]
+
+
+def test_interrupted_step_evidence_survives_conclude_and_is_readable_by_next_execute(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    config.runtime.execution = "local"
+    config.container = None
+    config.local = LocalConfig(workspace_root=str(tmp_path / "workspace"))
+    worker = config.workers[0].model_copy(update={"type": "claudecode"})
+    step = make_step().model_copy(update={"goal_id": "g001", "description": "Read the fixture header.\nDo not change it."})
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    driver = FakeDriver()
+    backend = LocalBackend(config.local)
+    note_path = "evidence/s001.md"
+    confirmed = "The fixture has a status header."
+    evidence_note = (
+        f"# Confirmed observations\n{confirmed}\n# Conditions\nFixture revision 2.\n"
+        "# Evidence file locations\nfixture-v2.csv\n# What remains unconfirmed\nREADY row count.\n"
+        "# Next questions worth checking\nAre any rows READY?\n"
+    )
+
+    def interrupted_worker(_backend, cwd, *_args, phase, **_kwargs):
+        note = Path(cwd) / note_path
+        if phase == "execute":
+            [prompt] = driver.execute_prompts
+            assert note_path in prompt
+            assert "Maintain" in prompt and "what remains unconfirmed" in prompt
+            note.parent.mkdir()
+            note.write_text(evidence_note, encoding="utf-8")
+            return ProcessResult(-1, "", "", timed_out=True)
+        assert phase == "execute_conclude"
+        [prompt] = driver.conclude_prompts
+        assert note_path in prompt
+        assert "Available tool: read only" in prompt and "Never create a file" in prompt
+        assert note.read_text(encoding="utf-8") == evidence_note
+        return ProcessResult(0, json.dumps({"accepted": True, "data": {"description": confirmed}}), "")
+
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", lambda *_a, **_k: FakeLease())
+    monkeypatch.setattr(execute, "_run_process", interrupted_worker)
+    assert execute.run_execute_task(
+        config, client, backend, project, serialize_graph(project), step, worker,
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(),
+    ) == "success"
+    assert client.concluded == [(project.project.id, step.id, worker.name, confirmed)]
+    # Mirror the successful server conclusion in the in-process client.
+    step.worker = None
+    step.to = "f002"
+    step.concluded_at = step.created_at
+    project.facts.append(Fact(id="f002", description=confirmed, producer_step_id=step.id))
+    _, identity, store, record = _decision_context(tmp_path, project, config)
+
+    def decide_from_note(_backend, cwd, *_args, **_kwargs):
+        prompt = driver.execute_prompts[-1]
+        context_path = re.search(r"^(.+/decision-context\.json)$", prompt, re.MULTILINE)
+        assert context_path is not None
+        context = json.loads(Path(context_path.group(1)).read_bytes())
+        assert context["step_evidence"] == [{
+            "step_id": step.id, "path": note_path, "summary": "Read the fixture header. Do not change it.",
+        }]
+        assert "include its evidence path in the Step description" in prompt
+        assert "READY row count" not in json.dumps(context)
+        assert (Path(cwd) / note_path).read_text(encoding="utf-8") == evidence_note
+        return ProcessResult(0, json.dumps({"accepted": True, "data": {"steps": [{
+            "from": ["f002"], "description": f"Read {note_path} before reviewing the recorded row count.",
+        }]}}), "")
+
+    monkeypatch.setattr(decide, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", lambda *_a, **_k: FakeLease())
+    monkeypatch.setattr(decide, "run_worker_process", decide_from_note)
+    assert decide.run_decide_task(
+        config, client, backend, project.project.id, config.workers[0], identity,
+        record["release_key"], record["commit_key"], TaskCancellation(), store,
+    ) == "success"
+    [planned] = client.applied_plans[0][2].steps
+    next_step = make_step("s002").model_copy(update={"from_": planned.from_, "description": planned.description})
+    project.steps.append(next_step)
+
+    def execute_from_note(_backend, cwd, *_args, phase, **_kwargs):
+        assert phase == "execute"
+        prompt = driver.execute_prompts[-1]
+        assert next_step.description in prompt and "evidence/s002.md" in prompt
+        assert f'"step_evidence_paths":["{note_path}"]' in prompt
+        assert (Path(cwd) / note_path).read_text(encoding="utf-8") == evidence_note
+        assert len(prompt.encode("utf-8")) <= COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
+        return ProcessResult(0, '{"accepted":true,"data":{"description":"Reviewed the prior evidence."}}', "")
+
+    monkeypatch.setattr(execute, "_run_process", execute_from_note)
+    assert execute.run_execute_task(
+        config, client, backend, project, serialize_graph(project), next_step, worker,
+        make_execute_identity(), "release-key-2", "commit-key-2", TaskCancellation(),
+    ) == "success"
 
 
 def test_execute_conclude_uses_matching_advisory_evidence_and_latest_hint_baseline(

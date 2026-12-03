@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import chain
 import json
-from typing import Any, TYPE_CHECKING
+from typing import Any, Literal, TYPE_CHECKING
 
+from cairn.dispatcher.prompting import step_evidence_path
 from cairn.server.models import (
     ConfirmConflictView,
     EvidenceRelationView,
@@ -21,13 +22,29 @@ if TYPE_CHECKING:
     from cairn.dispatcher.decision_context import EvidenceAssessment, FrozenDecisionSnapshot
 
 
-SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v1"
+LEGACY_SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v1"
+SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v2"
+SelectedDecisionContextPolicy = Literal["rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2"]
 MAX_DECISION_CONTEXT_UTF8_BYTES = 32 * 1024
 MAX_DECISION_RETRIEVAL_UTF8_BYTES = 16 * 1024
-MAX_DECISION_PACKAGE_UTF8_BYTES = 48 * 1024
+MAX_DECISION_FACT_ORIGINALS_UTF8_BYTES = 64 * 1024
+MAX_DECISION_FACT_ORIGINAL_FILE_UTF8_BYTES = 32 * 1024
+MAX_DECISION_FACT_ORIGINAL_FILES = 8
+MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES = 128 * 1024
+MAX_DECISION_TEST_HISTORY_UTF8_BYTES = 1024 * 1024
+MAX_DECISION_TEST_HISTORY_FILE_UTF8_BYTES = 32 * 1024
+MAX_DECISION_STEP_EVIDENCE_REFS_UTF8_BYTES = 2 * 1024
+MAX_DECISION_INCONCLUSIVE_TESTS_UTF8_BYTES = 2 * 1024
+MAX_DECISION_PACKAGE_UTF8_BYTES = (
+    MAX_DECISION_CONTEXT_UTF8_BYTES + MAX_DECISION_RETRIEVAL_UTF8_BYTES
+    + MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES + MAX_DECISION_FACT_ORIGINALS_UTF8_BYTES
+    + MAX_DECISION_TEST_HISTORY_UTF8_BYTES
+)
 DECISION_CONTEXT_FILENAME = "decision-context.json"
 DECISION_ANNEX_FILENAME = "decision-evidence-annex.json"
 DECISION_INDEX_FILENAME = "decision-index.json"
+DECISION_FACT_ORIGINALS_INDEX_FILENAME = "decision-fact-originals.jsonl"
+DECISION_TEST_HISTORY_INDEX_FILENAME = "decision-test-history.json"
 _MAX_PREMISE_DEPTH = 2
 _RECENT_FACTS = 8
 _MAX_FACT_EXCERPT_BYTES = 1024
@@ -50,24 +67,47 @@ class DecisionContextPackage:
     context: bytes
     annex: bytes
     index: bytes
+    fact_originals_index: bytes = b""
+    fact_originals: tuple[tuple[str, bytes], ...] = ()
+    test_history: tuple[tuple[str, bytes], ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.context) > MAX_DECISION_CONTEXT_UTF8_BYTES:
             raise DecisionContextBudgetError("Decide context exceeds its UTF-8 byte budget")
         if len(self.annex) + len(self.index) > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
             raise DecisionContextBudgetError("Decide annex and index exceed their UTF-8 byte budget")
-        if len(self.context) + len(self.annex) + len(self.index) > MAX_DECISION_PACKAGE_UTF8_BYTES:
+        if len(self.fact_originals_index) > MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES:
+            raise DecisionContextBudgetError("required Decide Fact originals index exceeds its UTF-8 byte budget")
+        if (
+            len(self.fact_originals) > MAX_DECISION_FACT_ORIGINAL_FILES
+            or sum(len(content) for _, content in self.fact_originals) > MAX_DECISION_FACT_ORIGINALS_UTF8_BYTES
+            or any(len(content) > MAX_DECISION_FACT_ORIGINAL_FILE_UTF8_BYTES for _, content in self.fact_originals)
+        ):
+            raise DecisionContextBudgetError("Decide Fact originals exceed their UTF-8 byte budget")
+        if (
+            sum(len(content) for _, content in self.test_history) > MAX_DECISION_TEST_HISTORY_UTF8_BYTES
+            or any(len(content) > MAX_DECISION_TEST_HISTORY_FILE_UTF8_BYTES for _, content in self.test_history)
+        ):
+            raise DecisionContextBudgetError("required Decide test history exceeds its UTF-8 byte budget")
+        if sum(len(content) for _, content in self.files()) > MAX_DECISION_PACKAGE_UTF8_BYTES:
             raise DecisionContextBudgetError("Decide package exceeds its total UTF-8 byte budget")
 
     def files(self) -> tuple[tuple[str, bytes], ...]:
-        return (
+        files = (
             (DECISION_CONTEXT_FILENAME, self.context),
             (DECISION_ANNEX_FILENAME, self.annex),
             (DECISION_INDEX_FILENAME, self.index),
         )
+        if self.fact_originals_index:
+            files += ((DECISION_FACT_ORIGINALS_INDEX_FILENAME, self.fact_originals_index),)
+        return files + self.fact_originals + self.test_history
 
 
-def build_selected_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionContextPackage:
+def build_selected_decision_context(
+    frozen: FrozenDecisionSnapshot, *, policy: SelectedDecisionContextPolicy = SELECTED_DECISION_CONTEXT_POLICY,
+) -> DecisionContextPackage:
+    # Running selected-v1 journals must still reconstruct their original three files.
+    reuse_enabled = policy == SELECTED_DECISION_CONTEXT_POLICY
     snapshot = frozen.detail
     steps_by_id = {step.id: step for step in snapshot.steps}
     facts_by_id = {fact.id: fact for fact in snapshot.facts}
@@ -86,7 +126,7 @@ def build_selected_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionC
     )
 
     context: dict[str, Any] = {
-        "policy": SELECTED_DECISION_CONTEXT_POLICY,
+        "policy": policy,
         "advisory": (
             "Bounded advisory context: omission is not absence. Progress and open Step IDs "
             "cover the frozen snapshot; evidence detail is selective. Operator hints are in the prompt."
@@ -154,6 +194,33 @@ def build_selected_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionC
         if row.reason_codes[-1] in {"bound_generation_stale", "condition_retracted"}
     )
     ranked = _rank_facts(snapshot.facts, urgent_ids, depth_by_fact)
+    if reuse_enabled:
+        inconclusive = [fact for fact in ranked if fact.test_result == "inconclusive" and fact.id not in superseded_ids]
+        if inconclusive:
+            gaps: dict[str, Any] = {"count": len(inconclusive), "rows": []}
+            context_size = required("inconclusive_tests", gaps, component="inconclusive test overview")
+            gaps["rows"] = _bounded_rows(({
+                "fact_id": fact.id, "test_key": fact.test_key,
+                **_excerpt("summary", fact.description, _MAX_SIGNAL_EXCERPT_BYTES),
+            } for fact in inconclusive), 2 + min(
+                MAX_DECISION_CONTEXT_UTF8_BYTES - context_size,
+                MAX_DECISION_INCONCLUSIVE_TESTS_UTF8_BYTES - len(_json_bytes(gaps)),
+            ))
+            context_size = len(_json_bytes(context))
+        evidence_refs = _step_evidence_refs(
+            steps_by_id, ranked, urgent_ids | depth_by_fact.keys(),
+            active_goal_ids={goal.id for goal in goals if goal.status == "active"},
+        )
+        context["step_evidence"] = []
+        refs = _bounded_rows(evidence_refs, min(
+            MAX_DECISION_STEP_EVIDENCE_REFS_UTF8_BYTES,
+            2 + MAX_DECISION_CONTEXT_UTF8_BYTES - len(_json_bytes(context)),
+        ))
+        if refs:
+            context["step_evidence"] = refs
+            context_size = len(_json_bytes(context))
+        else:
+            del context["step_evidence"]
     excluded_kinds = Counter(fact.kind for fact in ranked)
     truncated_selected_facts: list[Fact] = []
     unselected_facts: list[Fact] = []
@@ -193,6 +260,13 @@ def build_selected_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionC
     test_results = _test_result_index(ranked, superseded_ids)
     if test_results:
         index["test_results"] = test_results
+    test_history = _grouped_test_history(snapshot.facts, superseded_ids) if reuse_enabled else ()
+    if test_history:
+        index["test_history"] = DECISION_TEST_HISTORY_INDEX_FILENAME
+    oversized: list[tuple[Fact, int]] = []
+    if reuse_enabled:
+        # Reserve the pointer before fitting the annex; remove it if there are no originals to index.
+        index["fact_originals"] = DECISION_FACT_ORIGINALS_INDEX_FILENAME
     # Excluded counts only shrink as rows are admitted, so this reserves their largest encoding.
     retrieval_base_size = len(_json_bytes(annex)) + len(_json_bytes(index))
     if retrieval_base_size > MAX_DECISION_RETRIEVAL_UTF8_BYTES:
@@ -213,16 +287,27 @@ def build_selected_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionC
         summary_size = len(_json_bytes(summary))
         entry_overhead = summary_size + 2 * bool(annex_facts)  # One comma in each list.
         remaining_budget = MAX_DECISION_RETRIEVAL_UTF8_BYTES - retrieval_size - entry_overhead
-        if remaining_budget <= 0:
+        if remaining_budget <= 0 and not reuse_enabled:
             continue
+        standalone_budget = MAX_DECISION_RETRIEVAL_UTF8_BYTES - retrieval_base_size - summary_size
         row = _fact_row(fact, steps_by_id, assessments, full_text=True)
         if reread_of_selected:
             row["reread_of_selected"] = True
         row_size = _fit_annex_fact_row(
-            row,
-            standalone_budget=MAX_DECISION_RETRIEVAL_UTF8_BYTES - retrieval_base_size - summary_size,
-            remaining_budget=remaining_budget,
-        )
+            row, standalone_budget=standalone_budget, remaining_budget=remaining_budget,
+        ) if remaining_budget > 0 else None
+        if reuse_enabled and (
+            row.get("description_truncated")
+            or row_size is None and (
+                len(fact.description.encode("utf-8")) > _MAX_PARTIAL_ANNEX_FACT_ROW_UTF8_BYTES
+                or len(_json_bytes(row)) > standalone_budget
+            )
+        ):
+            selected_bytes = len(_excerpt("description", fact.description, _MAX_FACT_EXCERPT_BYTES)[
+                "description"
+            ].encode("utf-8")) if reread_of_selected else 0
+            annex_bytes = len(row["description"].encode("utf-8")) if row_size is not None else 0
+            oversized.append((fact, max(selected_bytes, annex_bytes)))
         if row_size is None:
             continue
         annex_facts.append(row)
@@ -245,7 +330,13 @@ def build_selected_decision_context(frozen: FrozenDecisionSnapshot) -> DecisionC
             retrieval_size += cost
 
     index["excluded"]["facts_by_kind"] = dict(excluded_kinds)
-    return DecisionContextPackage(_json_bytes(context), _json_bytes(annex), _json_bytes(index))
+    originals_index, originals = _fact_originals(oversized)
+    if reuse_enabled and not originals_index:
+        del index["fact_originals"]
+    return DecisionContextPackage(
+        context=_json_bytes(context), annex=_json_bytes(annex), index=_json_bytes(index),
+        fact_originals_index=originals_index, fact_originals=originals, test_history=test_history,
+    )
 
 
 def _excerpt(field: str, value: str, limit: int) -> dict[str, Any]:
@@ -264,6 +355,26 @@ def _step_row(step: Step) -> dict[str, Any]:
         "from": step.from_,
         **_excerpt("description", step.description, _MAX_STEP_EXCERPT_BYTES),
     }
+
+
+def _step_evidence_refs(
+    steps: dict[str, Step], ranked: list[Fact], relevant_fact_ids: set[str], *, active_goal_ids: set[str],
+) -> Iterator[dict[str, Any]]:
+    # A release can clear the worker/heartbeat on an interrupted Step without adding a Fact.
+    # After direct premise producers, offer recent Step paths even without a known result.
+    recent_steps = sorted(steps.values(), key=lambda step: (
+        step.goal_id in active_goal_ids, step.concluded_at or step.last_heartbeat_at or step.created_at, step.id,
+    ), reverse=True)
+    for step_id in dict.fromkeys(chain(
+        (fact.producer_step_id for fact in ranked if fact.id in relevant_fact_ids),
+        (step.id for step in recent_steps),
+    )):
+        if step_id is None or (step := steps.get(step_id)) is None or (path := step_evidence_path(step_id)) is None:
+            continue
+        yield {
+            "step_id": step_id, "path": path,
+            **_excerpt("summary", " ".join(step.description.split()), _MAX_INDEX_EXCERPT_BYTES),
+        }
 
 
 def _counts(open_steps: Sequence[Step]) -> dict[str, int]:
@@ -382,6 +493,89 @@ def _test_result_index(ranked: list[Fact], superseded_ids: set[str]) -> list[dic
     return rows
 
 
+def _grouped_test_history(facts: list[Fact], superseded_ids: set[str]) -> tuple[tuple[str, bytes], ...]:
+    records = sorted(
+        (fact for fact in facts if fact.test_key is not None or fact.test_result is not None),
+        key=lambda fact: (fact.test_key or "", fact.id),
+    )
+    if not records:
+        return ()
+    pages: list[tuple[str, bytes]] = []
+    ranges: list[dict[str, str]] = []
+    groups: dict[str, list[list[Any]]] = {}
+    page_size = 2  # Object braces.
+    staged_size = 0
+
+    def flush_page() -> None:
+        nonlocal page_size, staged_size
+        name = f"decision-test-history-{len(pages) + 1:04d}.json"
+        content = _json_bytes(groups)
+        pages.append((name, content))
+        ranges.append({"file": name, "first_key": next(iter(groups)), "last_key": next(reversed(groups))})
+        staged_size += len(content)
+        groups.clear()
+        page_size = 2
+
+    for fact in records:
+        key = fact.test_key or ""
+        row = [fact.id, fact.test_result, fact.test_question, fact.test_method,
+               fact.test_condition_fact_ids, fact.id in superseded_ids]
+        row_size = len(_json_bytes(row))
+        new_group_overhead = len(_json_bytes(key)) + 3  # Colon and array brackets.
+        cost = row_size + (1 if key in groups else new_group_overhead + bool(groups))
+        if groups and page_size + cost > MAX_DECISION_TEST_HISTORY_FILE_UTF8_BYTES:
+            flush_page()
+            cost = row_size + new_group_overhead
+        if page_size + cost > MAX_DECISION_TEST_HISTORY_FILE_UTF8_BYTES:
+            raise DecisionContextBudgetError("required Decide test history row exceeds its UTF-8 byte budget")
+        if staged_size + page_size + cost > MAX_DECISION_TEST_HISTORY_UTF8_BYTES:
+            raise DecisionContextBudgetError("required Decide test history exceeds its UTF-8 byte budget")
+        groups.setdefault(key, []).append(row)
+        page_size += cost
+    flush_page()
+    manifest = {
+        "columns": ["fact_id", "test_result", "test_question", "test_method", "test_condition_fact_ids", "superseded"],
+        "record_count": len(records),
+        "pages": ranges,
+        "advisory": (
+            "Read every page whose inclusive key range covers the requested key. A key may span pages. "
+            "The empty key holds results recorded without an identity; null means not recorded. "
+            "History is not current evidence authority."
+        ),
+    }
+    return ((DECISION_TEST_HISTORY_INDEX_FILENAME, _json_bytes(manifest)), *pages)
+
+
+def _fact_originals(oversized: list[tuple[Fact, int]]) -> tuple[bytes, tuple[tuple[str, bytes], ...]]:
+    # Store exact UTF-8 text, not a second JSON-escaped copy. The index can be read by line.
+    index = bytearray()
+    originals: list[tuple[str, bytes]] = []
+    remaining = MAX_DECISION_FACT_ORIGINALS_UTF8_BYTES
+    for fact, visible_bytes in oversized:
+        original = fact.description.encode("utf-8")
+        omitted_bytes = len(original) - visible_bytes
+        if omitted_bytes == 0:
+            continue
+        name = None
+        if (
+            len(originals) < MAX_DECISION_FACT_ORIGINAL_FILES
+            and len(original) <= min(remaining, MAX_DECISION_FACT_ORIGINAL_FILE_UTF8_BYTES)
+        ):
+            name = f"decision-fact-original-{len(originals) + 1:04d}.txt"
+            originals.append((name, original))
+            remaining -= len(original)
+        entry = _json_bytes({
+            "fact_id": fact.id,
+            "original_file": name,
+            "description_original_utf8_bytes": len(original),
+            "description_omitted_utf8_bytes": omitted_bytes,
+        })
+        if len(index) + len(entry) + 1 > MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES:
+            raise DecisionContextBudgetError("required Decide Fact originals index exceeds its UTF-8 byte budget")
+        index.extend(entry + b"\n")
+    return bytes(index), tuple(originals)
+
+
 def _fact_row(
     fact: Fact, steps: dict[str, Step], assessments: dict[str, EvidenceAssessment], *, full_text: bool,
 ) -> dict[str, Any]:
@@ -460,3 +654,16 @@ def _json_bytes(value: Any) -> bytes:
 
 def _list_item_size(items: list[dict[str, Any]], value: dict[str, Any]) -> int:
     return len(_json_bytes(value)) + bool(items)  # A comma precedes each non-first row.
+
+
+def _bounded_rows(candidates: Iterable[dict[str, Any]], byte_budget: int) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    remaining = byte_budget - 2
+    for row in candidates:
+        if remaining <= 0:
+            break
+        cost = _list_item_size(rows, row)
+        if cost <= remaining:
+            rows.append(row)
+            remaining -= cost
+    return rows

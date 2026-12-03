@@ -1242,10 +1242,13 @@ def test_scan_fails_closed_when_no_safe_scratch_parent_is_writable(
     assert _source_snapshot(temp_db) == before
 
 
+@pytest.mark.parametrize("finished_at", ["2020-01-01T00:00:00Z", "2020-01-01T00:00:00.123456+00:00"])
 def test_scan_is_read_only_and_attestation_preserves_supervisor_cleanup_bit(
-    temp_db, monkeypatch,
+    temp_db, monkeypatch, finished_at,
 ) -> None:
     _seed()
+    with get_conn() as conn:
+        conn.execute("UPDATE executions SET finished_at=? WHERE execution_id=?", (finished_at, EXECUTION_ID))
     monkeypatch.setattr(
         cleanup_recovery,
         "current_linux_boot",
@@ -1409,7 +1412,10 @@ def test_click_attest_invocation_records_exact_replayable_attestation(
     assert scan_cleanup_candidates() == []
 
 
-@pytest.mark.parametrize("corruption", ["non_integer_version", "invalid_json", "payload_json", "actor_id", "created_at", "submission_key", "oversized"])
+@pytest.mark.parametrize("corruption", [
+    "non_integer_version", "invalid_json", "payload_json", "actor_id", "created_at", "submission_key",
+    "oversized", "execution_finished_at",
+])
 def test_malformed_attestation_event_is_unresolved_even_with_committed_receipt(
     temp_db, monkeypatch, corruption,
 ) -> None:
@@ -1432,6 +1438,8 @@ def test_malformed_attestation_event_is_unresolved_even_with_committed_receipt(
         payload["version"] = True
         if corruption in {"payload_json", "actor_id", "created_at"}:
             conn.execute(f"UPDATE events SET {corruption}=CAST(x'FF' AS TEXT) WHERE project_id='p1' AND event_seq=?", (row["event_seq"],))
+        elif corruption == "execution_finished_at":
+            conn.execute("UPDATE executions SET finished_at=CAST(x'FF' AS TEXT) WHERE execution_id=?", (EXECUTION_ID,))
         elif corruption == "submission_key":
             conn.execute("UPDATE receipts SET submission_key=CAST(x'FF' AS TEXT) WHERE submission_key='key'")
         elif corruption == "oversized":
@@ -1443,7 +1451,6 @@ def test_malformed_attestation_event_is_unresolved_even_with_committed_receipt(
             )
         # Leave no other Resume blocker to hide an accepted attestation.
         conn.execute("UPDATE steps SET reconciliation_required=0 WHERE project_id='p1'")
-    assert [item["execution_id"] for item in scan_cleanup_candidates()] == [EXECUTION_ID]
     headers = configure_authenticated_test_client(monkeypatch)
     with TestClient(app, headers=headers) as client:
         other = client.post("/projects", headers={"Idempotency-Key": "other"}, json={"title": "other", "origin": "start", "goal": "finish"})
@@ -1461,6 +1468,7 @@ def test_malformed_attestation_event_is_unresolved_even_with_committed_receipt(
         )
         assert resume.status_code == 409
         assert resume.json() == {"detail": "Project requires cleanup or reconciliation before resume"}
+    assert [item["execution_id"] for item in scan_cleanup_candidates()] == [EXECUTION_ID]
 
 
 def test_attestation_is_explicit_bounded_and_rejects_changed_key_body(

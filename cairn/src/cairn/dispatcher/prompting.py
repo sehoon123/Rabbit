@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import yaml
 from importlib import resources
 from typing import Any
@@ -15,6 +16,13 @@ def render_prompt(template: str, replacements: dict[str, str]) -> str:
     for key, value in replacements.items():
         text = text.replace("{" + key + "}", value)
     return text
+
+
+def step_evidence_path(step_id: str) -> str | None:
+    # A Step ID must be a single portable path component, not a path from model output.
+    if re.fullmatch(r"s[a-z0-9_-]{1,63}", step_id) is None:
+        return None
+    return f"evidence/{step_id}.md"
 
 
 def format_project_detail_yaml(project) -> str:

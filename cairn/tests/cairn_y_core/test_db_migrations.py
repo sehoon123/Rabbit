@@ -375,7 +375,8 @@ def test_v12_fact_test_columns_enforce_kind_and_storage_bounds(tmp_path, monkeyp
                 conn.execute(f"UPDATE facts SET {column} = ? WHERE id = 'f001'", (invalid,))
 
 
-def test_v11_split_rolls_back_and_replays_exact_v10_decision_receipts(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("failure", ["after-backfill", "restored-envelope", "rewritten-tip"])
+def test_v11_split_rolls_back_and_replays_exact_v10_decision_receipts(tmp_path, monkeypatch, failure) -> None:
     path = tmp_path / "v10-heartbeat.db"
     monkeypatch.setattr(db, "_db_path", None)
     assert db.migrate(path) is True
@@ -443,15 +444,29 @@ def test_v11_split_rolls_back_and_replays_exact_v10_decision_receipts(tmp_path, 
         assert tuple(conn.execute(storage_query).fetchone()) == (snapshot, tip)
         raise RuntimeError("injected failure after splitting V10 envelope")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(db, "_execute_v11_migration", fail_after_backfill)
-        with pytest.raises(RuntimeError, match="after splitting V10 envelope"):
+    if failure == "after-backfill":
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "_execute_v11_migration", fail_after_backfill)
+            with pytest.raises(RuntimeError, match="after splitting V10 envelope"):
+                db.migrate(path)
+    else:
+        rewrite = (
+            "input_snapshot_json = OLD.input_snapshot_json" if failure == "restored-envelope"
+            else "decision_heartbeat_tip_json = '{}'"
+        )
+        with sqlite3.connect(path) as conn:
+            conn.execute(
+                "CREATE TRIGGER rewrite_v11_split AFTER UPDATE OF input_snapshot_json ON executions "
+                f"BEGIN UPDATE executions SET {rewrite} WHERE rowid = NEW.rowid; END"
+            )
+        with pytest.raises(db.SchemaMigrationError, match="not migrated"):
             db.migrate(path)
     assert db._db_path is None
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (10,)
         assert "decision_heartbeat_tip_json" not in {r[1] for r in conn.execute("PRAGMA table_info(executions)")}
         assert conn.execute("SELECT CAST(input_snapshot_json AS BLOB) FROM executions").fetchone() == (envelope,)
+        conn.execute("DROP TRIGGER IF EXISTS rewrite_v11_split")
 
     assert db.migrate(path) is True
     assert db.migrate(path) is False

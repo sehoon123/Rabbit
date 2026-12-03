@@ -63,6 +63,7 @@ from cairn.server.services import (
     check_project_mutable,
     clear_project_decide,
     decision_event_pending,
+    expire_compatibility_step_leases,
     expire_decide_leases,
     expire_workers,
     fact_to_model,
@@ -848,7 +849,9 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
         expire_decide_leases(conn, project_id)
         project = get_project_or_404(conn, project_id)
         rows = conn.execute(
-            "SELECT e.*, s.description AS step_description, "
+            "SELECT e.execution_id, e.kind, e.step_id, e.worker, e.generation, e.project_epoch, "
+            "e.status, e.reason, e.lease_expires_at, e.revoked_at, e.cleanup_confirmed, "
+            "s.description AS step_description, "
             "s.reconciliation_required AS step_reconciliation_required, "
             "s.generation AS step_generation, "
             "s.to_fact_id AS step_to_fact_id, s.concluded_at AS step_concluded_at, "
@@ -1105,10 +1108,17 @@ def get_project_lifecycle(project_id: str) -> ProjectLifecycleStatus:
 def delete_project(project_id: str):
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        project = check_project_mutable(conn, project_id)
+        check_project_mutable(conn, project_id)
         expire_decide_leases(conn, project_id)
+        expire_compatibility_step_leases(conn, project_id, now=utcnow())
         project = get_project_or_404(conn, project_id)
         _require_project_execution_cleanup(conn, project)
+        if conn.execute(
+            "SELECT 1 FROM steps WHERE project_id = ? AND active_execution_id IS NULL "
+            "AND to_fact_id IS NULL AND concluded_at IS NULL AND abandoned = 0 "
+            "AND worker IS NOT NULL LIMIT 1", (project_id,),
+        ).fetchone() is not None:
+            raise HTTPException(409, "Project has an active Step lease. Stop it before deleting.")
         conn.execute(
             "UPDATE receipts SET project_id = NULL "
             "WHERE scope_key = 'project-create' AND project_id = ?",

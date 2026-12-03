@@ -9,6 +9,7 @@ from pydantic import ValidationError
 import rfc8785
 from starlette.concurrency import run_in_threadpool
 
+from cairn.server.cleanup_recovery import exact_cleanup_attestation
 from cairn.server.commands import (
     AUTHORITY_RECEIPT_JSON_CODEC,
     IdempotencyConflict,
@@ -668,19 +669,13 @@ def decline_step_retry(
             "AND step_id = ? AND kind = 'execute' AND generation = ? LIMIT 2",
             (execution_id, project_id, step_id, reviewed_generation),
         ).fetchall()
-        produced_fact = conn.execute(
-            "SELECT 1 FROM facts WHERE project_id = ? "
-            "AND producer_execution_id = ? LIMIT 1",
-            (project_id, execution_id),
-        ).fetchone()
         if len(project) != 1 or len(step) != 1 or len(executions) != 1:
             raise conflict
         project_row = project[0]
         step_row = step[0]
         execution = executions[0]
         if (
-            project_row["status"] != "active"
-            or project_row["epoch_type"] != "integer"
+            project_row["epoch_type"] != "integer"
             or project_row["project_epoch"] != expected_project_epoch
             or type(step_row["generation"]) is not int
             or step_row["generation"] != reviewed_generation + 1
@@ -691,37 +686,81 @@ def decline_step_retry(
             or step_row["abandoned"] != 0
             or step_row["reconciliation_required"] != 1
             or type(execution["project_epoch"]) is not int
-            or execution["project_epoch"] != expected_project_epoch
             or type(execution["generation"]) is not int
             or execution["generation"] != reviewed_generation
             or execution["status"] not in {"cancelled", "expired"}
-            or produced_fact is not None
         ):
             raise conflict
 
+        # Published Fact IDs have a monotonic numeric suffix within the project.
+        produced_fact = conn.execute(
+            "SELECT id, producer_step_id FROM facts WHERE project_id = ? "
+            "AND producer_execution_id = ? "
+            "ORDER BY CAST(substr(id, 2) AS INTEGER) DESC, id DESC LIMIT 1",
+            (project_id, execution_id),
+        ).fetchone()
+        if produced_fact is None:
+            if (
+                project_row["status"] != "active"
+                or execution["project_epoch"] != expected_project_epoch
+            ):
+                raise conflict
+            assignments = "abandoned = 1"
+            assignment_values: tuple[str, ...] = ()
+            concluded_at = None
+            event_type = "step.retry_declined"
+            event_details: dict[str, Any] = {
+                "changed_fields": ["abandoned", "reconciliation_required"],
+            }
+        else:
+            if (
+                project_row["status"] != "stopped"
+                or not 0 <= execution["project_epoch"] < expected_project_epoch
+                or produced_fact["producer_step_id"] != step_id
+                or type(produced_fact["id"]) is not str
+                or type(execution["cleanup_confirmed"]) is not int
+                or not (
+                    execution["cleanup_confirmed"] == 1
+                    or exact_cleanup_attestation(conn, project_id, execution_id)
+                )
+            ):
+                raise conflict
+            fact_id = produced_fact["id"]
+            concluded_at = utcnow()
+            assignments = "to_fact_id = ?, concluded_at = ?"
+            assignment_values = (fact_id, concluded_at)
+            event_type = "step.retired"
+            event_details = {
+                "changed_fields": ["concluded_at", "reconciliation_required", "to_fact_id"],
+                "disposition": "retired_without_retry",
+                "fact_id": fact_id,
+                "historical_project_epoch": execution["project_epoch"],
+            }
+
         updated = conn.execute(
-            "UPDATE steps SET abandoned = 1, reconciliation_required = 0 "
+            f"UPDATE steps SET {assignments}, reconciliation_required = 0 "
             "WHERE project_id = ? AND id = ? AND generation = ? "
             "AND to_fact_id IS NULL AND concluded_at IS NULL "
             "AND worker IS NULL AND active_execution_id IS NULL "
             "AND abandoned = 0 AND reconciliation_required = 1",
-            (project_id, step_id, reviewed_generation + 1),
+            (*assignment_values, project_id, step_id, reviewed_generation + 1),
         )
         if updated.rowcount != 1:
             raise conflict
         record_planning_change(
             conn,
             project_id,
-            "step.retry_declined",
+            event_type,
             actor_id,
             {
                 "action": "decline_retry",
-                "changed_fields": ["abandoned", "reconciliation_required"],
                 "execution_id": execution_id,
                 "generation": reviewed_generation,
                 "project_epoch": expected_project_epoch,
                 "step_id": step_id,
+                **event_details,
             },
+            created_at=concluded_at,
         )
         stored = conn.execute(
             "SELECT * FROM steps WHERE project_id = ? AND id = ?",
@@ -1750,6 +1789,21 @@ def release(
     )
 
 
+def _conclude_test_metadata(fact: Fact) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if fact.test_result is not None:
+        fields["test_result"] = fact.test_result
+    if fact.test_key is not None:
+        test = {
+            "key": fact.test_key, "question": fact.test_question,
+            "condition_fact_ids": fact.test_condition_fact_ids,
+        }
+        if fact.test_method is not None:
+            test["method"] = fact.test_method
+        fields["test"] = test
+    return fields
+
+
 def validate_execute_conclude_commitment(
     conn: Any,
     *,
@@ -1791,23 +1845,11 @@ def validate_execute_conclude_commitment(
             data=result.finding.data,
             fact_id=None,
         )
-    test_fields: dict[str, Any] = {}
-    if result.fact.test_result is not None:
-        test_fields["test_result"] = result.fact.test_result
-    if result.fact.test_key is not None:
-        test = {
-            "key": result.fact.test_key,
-            "question": result.fact.test_question,
-            "condition_fact_ids": result.fact.test_condition_fact_ids,
-        }
-        if result.fact.test_method is not None:
-            test["method"] = result.fact.test_method
-        test_fields["test"] = test
     committed_request = ConcludeRequest(
         worker=result.step.worker or "",
         description=result.fact.description,
         finding=committed_finding,
-        **test_fields,
+        **_conclude_test_metadata(result.fact),
     )
     authority_execution, terminal_lease, committed_heartbeat = (
         _require_execute_committed_authority(
@@ -2221,8 +2263,13 @@ def conclude_transition(
                 test_result=body.test_result,
                 test=body.test,
             )
+            fact = fact_to_model(conn, fact_row)
+            if not _strict_json_equal(
+                _conclude_test_metadata(fact), body.model_dump(mode="json", include={"test_result", "test"}),
+            ):
+                raise HTTPException(409, "Execute conclude transition is invalid")
             result = ConcludeResponse(
-                fact=fact_to_model(conn, fact_row),
+                fact=fact,
                 step=step_to_model(conn, step_row, project_id),
                 finding=finding_to_model(finding_row) if finding_row is not None else None,
             )

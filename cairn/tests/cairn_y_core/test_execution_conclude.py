@@ -401,6 +401,40 @@ def test_conclude_commits_classified_test_and_exposes_it_in_decide_package(
     )
 
 
+@pytest.mark.parametrize(("column", "replacement"), [
+    ("test_result", "inconclusive"), ("test_key", "other-fixture"), ("test_question", "Other question?"),
+    ("test_method", "Other method"), ("test_condition_fact_ids", "[]"),
+])
+def test_fresh_conclude_rejects_rewritten_fact_test_metadata(client, column, replacement):
+    project_id, step_id, claim = _seed_and_claim(client)
+    path = f"/projects/{project_id}/steps/{step_id}/conclude"
+    headers = _headers(claim, "test-metadata")
+    body = _body() | {"test_result": "supported", "test": {
+        "key": "fixture-ready", "question": "Is the fixture ready?", "condition_fact_ids": ["origin"],
+    }}
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER rewrite_fact_test AFTER INSERT ON facts WHEN NEW.test_result='supported' "
+            f"BEGIN UPDATE facts SET {column}='{replacement}' WHERE rowid=NEW.rowid; END"
+        )
+
+    rejected = client.post(path, headers=headers, json=body)
+
+    assert rejected.status_code == 409, rejected.text
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT 1 FROM receipts WHERE submission_key='test-metadata'").fetchone() is None
+        assert conn.execute("SELECT 1 FROM facts WHERE producer_execution_id=?", (headers["X-Rabbit-Execution-Id"],)).fetchone() is None
+        conn.execute("DROP TRIGGER rewrite_fact_test")
+    # The failed terminalization consumed neither the Step, its revisions, nor the key.
+    fresh = client.post(path, headers=headers, json=body)
+    assert fresh.status_code == 200, fresh.text
+    assert fresh.json()["fact"]["id"] == "f001"
+    assert fresh.headers["X-Rabbit-Receipt-Replayed"] == "false"
+    replay = client.post(path, headers=headers, json=body)
+    assert replay.status_code == 200 and replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == fresh.content
+
+
 def test_decide_can_plan_and_conclude_same_test_with_changed_conditions(client) -> None:
     project_id, step_id, claim = _seed_and_claim(client, step_description="Check fixture readiness")
     project_path = f"/projects/{project_id}"

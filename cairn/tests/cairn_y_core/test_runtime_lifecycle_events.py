@@ -209,6 +209,34 @@ def test_completion_cancels_execute_and_preserves_unconfirmed_cleanup(client, by
     assert client.post(f"{root}/reopen", json=reopen).status_code == 200
 
 
+@pytest.mark.parametrize("by_goal", [False, True], ids=["project-complete", "goal-complete"])
+def test_complete_rejects_cancelling_an_execute_with_published_facts(client, by_goal):
+    project_id = _project(client)
+    root = f"/projects/{project_id}"
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "partial-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    published = client.post(
+        f"{root}/steps/{step_id}/facts", headers=_identity(claim, "partial-fact"),
+        json={"description": "partial result", "kind": "inference", "source_fact_ids": ["origin"], "artifact_ids": []},
+    )
+    assert published.status_code == 200, published.text
+    before = client.get(root).json()
+    before_runtime = _runtime_storage_state(project_id, execution_id)
+    path = f"{root}/goals/{before['goals'][0]['id']}/complete" if by_goal else f"{root}/complete"
+    completion = {"from": ["origin"], "description": "done", "worker": "operator"}
+
+    rejected = client.post(path, json=completion)
+
+    assert rejected.status_code == 409, rejected.text
+    assert client.get(root).json() == before
+    assert _runtime_storage_state(project_id, execution_id) == before_runtime
+    # A published Fact is not by itself a blocker: only cancelling its still-open Execute is.
+    _conclude(client, project_id, step_id, claim, "finish-partial")
+    completed = client.post(path, json=completion)
+    assert completed.status_code == 200, completed.text
+
+
 @pytest.mark.parametrize("operation", ["complete", "stop"])
 @pytest.mark.parametrize("damage", ["cleared", "foreign", "missing-step", "older-generation"])
 def test_project_cancellation_rolls_back_on_inconsistent_execute_step(client, operation, damage):
@@ -377,6 +405,47 @@ def test_complete_rolls_back_when_goal_completed_event_is_not_exactly_written(
     assert step_storage() == before_step
 
 
+@pytest.mark.parametrize("rewrite", ["step-quarantine", "terminal-reason", "premature-fence"])
+def test_complete_rolls_back_when_cancellation_fence_is_rewritten(client, rewrite):
+    project_id = _project(client)
+    root = f"/projects/{project_id}"
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "complete-fence-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    before = client.get(root).json()
+    before_runtime = _runtime_storage_state(project_id, execution_id)
+    with db.get_conn() as conn:
+        before_step = tuple(conn.execute(
+            "SELECT * FROM steps WHERE project_id=? AND id=?", (project_id, step_id),
+        ).fetchone())
+        conn.execute({
+            "step-quarantine": (
+                "CREATE TRIGGER rewrite_step_fence AFTER UPDATE OF active_execution_id ON steps "
+                "WHEN OLD.active_execution_id IS NOT NULL AND NEW.active_execution_id IS NULL "
+                "BEGIN UPDATE steps SET reconciliation_required=0 WHERE rowid=NEW.rowid; END"
+            ),
+            "terminal-reason": (
+                "CREATE TRIGGER rewrite_cancelled AFTER UPDATE OF status ON executions WHEN NEW.status='cancelled' "
+                "BEGIN UPDATE executions SET reason='other' WHERE rowid=NEW.rowid; END"
+            ),
+            "premature-fence": (
+                "CREATE TRIGGER rewrite_claim AFTER UPDATE OF status ON executions WHEN NEW.status='cancelled' "
+                "BEGIN UPDATE steps SET generation=generation+1, active_execution_id=NULL WHERE project_id=NEW.project_id "
+                "AND id=NEW.step_id; END"
+            ),
+        }[rewrite])
+
+    with pytest.raises(RuntimeError, match="cancellation"):
+        client.post(f"{root}/complete", json={"from": ["origin"], "description": "done", "worker": "operator"})
+
+    assert client.get(root).json() == before
+    assert _runtime_storage_state(project_id, execution_id) == before_runtime
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(
+            "SELECT * FROM steps WHERE project_id=? AND id=?", (project_id, step_id),
+        ).fetchone()) == before_step
+
+
 def test_stop_rolls_back_when_execution_fence_is_not_written(client):
     project_id = _project(client)
     step_id = _step(project_id)
@@ -463,6 +532,36 @@ def test_delete_expires_only_stale_compatibility_decide_leases(
         assert project is None
     else:
         assert project["decide_worker"] == "legacy-decider"
+
+
+@pytest.mark.parametrize("expired", [True, False], ids=["expired", "fresh"])
+def test_delete_expires_only_stale_compatibility_step_leases(client, expired):
+    project_id = _project(client)
+    root = f"/projects/{project_id}"
+    claimed = client.post(f"{root}/steps", json={
+        "from": ["origin"], "description": "in progress", "creator": "operator", "worker": "legacy-worker",
+    })
+    assert claimed.status_code == 201, claimed.text
+    step = claimed.json()
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT 1 FROM executions WHERE project_id=?", (project_id,)).fetchone() is None
+        if expired:
+            conn.execute(
+                "UPDATE steps SET last_heartbeat_at='2000-01-01T00:00:00Z' WHERE project_id=? AND id=?",
+                (project_id, step["id"]),
+            )
+
+    deleted = client.delete(root)
+
+    assert deleted.status_code == (204 if expired else 409), deleted.text
+    with db.get_conn() as conn:
+        stored = conn.execute(
+            "SELECT worker, last_heartbeat_at FROM steps WHERE project_id=? AND id=?", (project_id, step["id"]),
+        ).fetchone()
+    if expired:
+        assert stored is None
+    else:
+        assert tuple(stored) == ("legacy-worker", step["last_heartbeat_at"])
 
 
 def _terminal_receipt(client: TestClient, key: str) -> tuple[str, object, str, dict]:

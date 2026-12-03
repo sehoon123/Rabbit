@@ -3296,6 +3296,62 @@ def test_reopened_execute_cancellation_binds_final_goal_completed_in_same_second
         assert set(applied.json()["created_steps"]) == {"replacement"}
 
 
+@pytest.mark.parametrize("damage", ["borrow-later", "swap-terminals", "duplicate-earlier"])
+def test_completion_cancellation_rejects_cross_cycle_decision_member(client, monkeypatch, damage):
+    from cairn.server.routers import goals as goals_router
+
+    project_id = _create_project(client, title="two completion batches")
+    root = f"/projects/{project_id}"
+    goal_id = client.get(root).json()["goals"][0]["id"]
+    step = client.post(f"{root}/steps", json={
+        "from": ["origin"], "description": "old work", "creator": "operator",
+    })
+    assert step.status_code == 201, step.text
+    execute = _claim_execute(client, project_id, step.json()["id"], "old-execute")
+    with db.get_conn() as conn:
+        claim_clock = automation._now_and_expiry(automation.get_decide_timeout(conn))
+    monkeypatch.setattr(automation, "_now_and_expiry", lambda _: claim_clock)
+    monkeypatch.setattr(goals_router, "utcnow", lambda: claim_clock[0])
+    decision_ids = []
+    for cycle in (1, 2):
+        decision = _claim(client, project_id, f"decision-{cycle}")
+        assert decision.status_code == 200, decision.text
+        decision_ids.append(decision.headers["X-Rabbit-Execution-Id"])
+        completed = client.post(f"{root}/goals/{goal_id}/complete", json={
+            "from": ["origin"], "description": "done", "worker": "operator",
+        })
+        assert completed.status_code == 200, completed.text
+        if cycle == 1:
+            confirm_test_execution_cleanup(client, project_id, execute)
+        confirm_test_execution_cleanup(client, project_id, decision)
+        reopened = client.post(f"{root}/reopen", json={"description": "more", "creator": "operator"})
+        assert reopened.status_code == 200, reopened.text
+
+    decision = _claim(client, project_id, "review-two-completions")
+    assert decision.status_code == 200, decision.text
+    first_id, second_id = decision_ids
+    first_member, second_member = {
+        "borrow-later": (second_id, second_id),
+        "swap-terminals": (second_id, first_id),
+        "duplicate-earlier": (first_id, first_id),
+    }[damage]
+    with db.get_conn() as conn:
+        # Both rows have the same actor, timestamp, type, payload and terminal state.
+        # Swapping leaves each terminal unique; duplicating the earlier ID leaves its claim in order.
+        updated = conn.execute(
+            "UPDATE events SET execution_id=CASE WHEN execution_id=? THEN ? ELSE ? END "
+            "WHERE project_id=? AND type='decision.cancelled'",
+            (first_id, first_member, second_member, project_id),
+        )
+        assert updated.rowcount == 2
+
+    rejected = _apply(client, project_id, decision, {"steps": [{
+        "client_key": "later", "from": ["origin"], "description": "review history",
+    }]})
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "INVALID_PROJECT_HISTORY"
+
+
 @pytest.mark.parametrize(
     ("completion_route", "tamper_completion"),
     [
@@ -3303,6 +3359,25 @@ def test_reopened_execute_cancellation_binds_final_goal_completed_in_same_second
         pytest.param("goal", None, id="goal-complete"),
         pytest.param("goal", ("actor_id", "user:mismatched"), id="mismatched-completion-actor"),
         pytest.param("goal", ("payload_json", "{}"), id="empty-completion-payload"),
+        pytest.param("project", ("payload_json", '{"action":"complete","goal_id":"g001"}'), id="missing-source-facts"),
+        *[
+            pytest.param("goal", ("payload_json", json.dumps({
+                "action": "complete", "goal_id": "g001", "source_facts": sources,
+            })), id=f"invalid-source-facts-{case}")
+            for case, sources in (
+                ("type", "origin"), ("count-type", {"total_count": True, "sample": ["origin"]}),
+                ("empty", {"total_count": 0, "sample": []}),
+                ("short", {"total_count": 2, "sample": ["origin"]}),
+                ("unordered", {"total_count": 2, "sample": ["origin", "f001"]}),
+                ("duplicate", {"total_count": 2, "sample": ["origin", "origin"]}),
+                ("sample-type", {"total_count": 1, "sample": [1]}),
+                ("oversize", {"total_count": 33, "sample": [f"f{i:03}" for i in range(33)]}),
+                ("extra-key", {"total_count": 1, "sample": ["origin"], "extra": 0}),
+            )
+        ],
+        pytest.param("project", ("payload_json", json.dumps({
+            "action": "complete", "goal_id": "g001", "source_facts": {"total_count": 1, "sample": ["origin"]}, "extra": 0,
+        })), id="extra-completion-key"),
         pytest.param(
             "goal", ("payload_json", '{"action":"complete","goal_id":"g001","goal_id":"g001"}'),
             id="duplicate-completion-payload-member",

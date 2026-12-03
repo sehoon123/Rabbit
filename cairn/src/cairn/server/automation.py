@@ -70,6 +70,7 @@ from cairn.server.models import (
 )
 from cairn.server.services import (
     MAX_PLANNING_EVENT_PAYLOAD_BYTES,
+    PLANNING_EVENT_ID_SAMPLE_LIMIT,
     build_project_detail,
     check_project_active,
     clear_project_decide,
@@ -1458,8 +1459,10 @@ def cancel_project_executions(
 ) -> None:
     """Revoke live leases without treating cancellation as cleanup evidence."""
     executions = conn.execute(
-        "SELECT execution_id, kind, step_id, generation FROM executions "
-        "WHERE project_id = ? AND status IN ('claimed', 'running') ORDER BY rowid",
+        "SELECT e.execution_id, e.kind, e.step_id, e.generation, e.cleanup_confirmed, "
+        "s.generation AS step_generation, s.active_execution_id FROM executions e "
+        "LEFT JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
+        "WHERE e.project_id = ? AND e.status IN ('claimed', 'running') ORDER BY e.rowid",
         (project_id,),
     ).fetchall()
     # A pointerless Step is a compatibility claim only if no live Execute owns it.
@@ -1484,16 +1487,13 @@ def cancel_project_executions(
             raise RuntimeError("execution changed during project cancellation")
         step_id = execution["step_id"]
         if execution["kind"] == "execute":
-            step = conn.execute(
-                "SELECT generation, active_execution_id FROM steps WHERE id = ? AND project_id = ?",
-                (step_id, project_id),
-            ).fetchone()
-            if step is None:
+            step_generation = execution["step_generation"]
+            if step_generation is None:
                 raise RuntimeError("missing active execution Step during cancellation")
-            if type(step["generation"]) is not int or type(execution["generation"]) is not int:
+            if type(step_generation) is not int or type(execution["generation"]) is not int:
                 raise RuntimeError("invalid active execution generation during cancellation")
-            if step["active_execution_id"] == execution_id:
-                if step["generation"] != execution["generation"]:
+            if execution["active_execution_id"] == execution_id:
+                if step_generation != execution["generation"]:
                     raise RuntimeError("active execution generation mismatch during cancellation")
                 fenced = conn.execute(
                     "UPDATE steps SET generation = generation + 1, active_execution_id = NULL, "
@@ -1503,7 +1503,7 @@ def cancel_project_executions(
                 )
                 if fenced.rowcount != 1:
                     raise RuntimeError("active execution pointer changed during cancellation")
-            elif step["generation"] <= execution["generation"]:
+            elif step_generation <= execution["generation"]:
                 raise RuntimeError("active execution pointer mismatch during cancellation")
         _record_decision_event(
             conn,
@@ -1516,11 +1516,38 @@ def cancel_project_executions(
             payload={"reason": reason, **({"step_id": step_id} if step_id else {})},
         )
     clear_project_decide(conn, project_id)
+    # Rowcount describes the matched row, not the state left by storage triggers.
+    for execution in executions:
+        if conn.execute(
+            "SELECT 1 FROM executions WHERE project_id = ? AND execution_id = ? "
+            "AND kind = ? AND step_id IS ? AND generation = ? AND cleanup_confirmed = ? "
+            "AND status = 'cancelled' AND finished_at = ? AND revoked_at = ? AND reason = ?",
+            (project_id, execution["execution_id"], execution["kind"], execution["step_id"],
+             execution["generation"], execution["cleanup_confirmed"], now, now, reason),
+        ).fetchone() is None:
+            raise RuntimeError("terminal execution state changed during cancellation")
+        if execution["active_execution_id"] == execution["execution_id"] and conn.execute(
+            "SELECT 1 FROM steps WHERE project_id = ? AND id = ? AND generation = ? "
+            "AND active_execution_id IS NULL AND worker IS NULL AND last_heartbeat_at IS NULL "
+            "AND reconciliation_required = 1",
+            (project_id, execution["step_id"], execution["generation"] + 1),
+        ).fetchone() is None:
+            raise RuntimeError("Step fence changed during cancellation")
 
 
 def finish_project(
     conn: sqlite3.Connection, *, project_id: str, actor_id: str, now: str,
 ) -> None:
+    # Unlike Stop, Complete must not create a quarantine that can neither be
+    # retried nor declined after Reopen. A concluded or superseded claim is not fenced.
+    if conn.execute(
+        "SELECT 1 FROM executions e JOIN steps s ON s.project_id = e.project_id AND s.id = e.step_id "
+        "JOIN facts f ON f.project_id = e.project_id AND f.producer_execution_id = e.execution_id "
+        "WHERE e.project_id = ? AND e.kind = 'execute' AND e.status IN ('claimed', 'running') "
+        "AND s.active_execution_id = e.execution_id AND s.generation = e.generation LIMIT 1",
+        (project_id,),
+    ).fetchone() is not None:
+        raise HTTPException(409, "Cannot complete project while an unfinished Execute has published Facts.")
     cancel_project_executions(
         conn, project_id=project_id, actor_id=actor_id, now=now, reason="project_completed",
     )
@@ -3123,6 +3150,49 @@ def _validate_execute_project_stop_cancellation(
     )
 
 
+def _has_completion_member_event_pair(
+    conn: sqlite3.Connection, *, project_id: str, execution_id: str,
+    cancellation_type: str, cancellation_seq: int, batch_start_seq: int,
+) -> bool:
+    rows = conn.execute(
+        "SELECT type, execution_id, CASE WHEN typeof(event_seq)='integer' THEN event_seq END AS seq "
+        "FROM events WHERE project_id = ? AND execution_id IN (?, CAST(? AS BLOB)) "
+        "AND CAST(type AS TEXT) IN ('execution.claimed', 'decision.claimed', "
+        "'execution.cancelled', 'decision.cancelled', 'execution.expired', 'decision.expired', "
+        "'decision.released', 'decision.applied', 'decision.incomplete', 'step.finished') "
+        "ORDER BY event_seq LIMIT 3",
+        (project_id, execution_id, execution_id),
+    ).fetchall()
+    claim_type = "decision.claimed" if cancellation_type == "decision.cancelled" else "execution.claimed"
+    return (
+        len(rows) == 2
+        and rows[0]["type"] == claim_type and rows[0]["execution_id"] == execution_id
+        and rows[0]["seq"] is not None and 0 < rows[0]["seq"] < batch_start_seq
+        and rows[1]["type"] == cancellation_type and rows[1]["execution_id"] == execution_id
+        and rows[1]["seq"] == cancellation_seq
+    )
+
+
+def _valid_goal_completion_payload(payload: object) -> bool:
+    if (
+        type(payload) is not dict
+        or set(payload) != {"action", "goal_id", "source_facts"}
+        or payload["action"] != "complete"
+        or type(payload["goal_id"]) is not str or not payload["goal_id"].strip()
+    ):
+        return False
+    sources = payload["source_facts"]
+    if type(sources) is not dict or set(sources) != {"total_count", "sample"}:
+        return False
+    count, sample = sources["total_count"], sources["sample"]
+    return (
+        type(count) is int and 1 <= count <= _IJSON_MAX_INTEGER
+        and type(sample) is list and len(sample) == min(count, PLANNING_EVENT_ID_SAMPLE_LIMIT)
+        and all(type(fact_id) is str and fact_id and fact_id == fact_id.strip() for fact_id in sample)
+        and sample == sorted(set(sample))
+    )
+
+
 def _validate_execute_lifecycle_drift(
     conn: sqlite3.Connection,
     *,
@@ -3346,6 +3416,11 @@ def _validate_execute_lifecycle_drift(
         # batch. Do not skip a missing or malformed event to find another completion.
         expected_seq = terminal["event_seq"] + 1
         seen_execution_ids = {execution_id}
+        if not _has_completion_member_event_pair(
+            conn, project_id=project_id, execution_id=execution_id, cancellation_type=terminal_type,
+            cancellation_seq=terminal["event_seq"], batch_start_seq=terminal["event_seq"],
+        ):
+            return False
         try:
             for event in following_events:
                 if (
@@ -3376,6 +3451,11 @@ def _validate_execute_lifecycle_drift(
                     (project_id, event_execution_id, kind, member_step, finished_at, finished_at),
                 ).fetchone() is None:
                     return False
+                if not _has_completion_member_event_pair(
+                    conn, project_id=project_id, execution_id=event_execution_id, cancellation_type=event_type,
+                    cancellation_seq=expected_seq, batch_start_seq=terminal["event_seq"],
+                ):
+                    return False
                 seen_execution_ids.add(event_execution_id)
                 expected_seq += 1
             else:
@@ -3388,10 +3468,7 @@ def _validate_execute_lifecycle_drift(
         if (
             not claim["event_seq"] < terminal["event_seq"] < expected_seq <= live_event_seq
             or live_project_epoch <= execution_project_epoch
-            or type(completed_payload) is not dict
-            or completed_payload.get("action") != "complete"
-            or type(completed_payload.get("goal_id")) is not str
-            or not completed_payload["goal_id"].strip()
+            or not _valid_goal_completion_payload(completed_payload)
         ):
             return False
     terminal_payload_valid = (

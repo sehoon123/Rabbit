@@ -37,6 +37,7 @@ Do not invent a Finding or execute additional work during conclusion.
 # Rules
 - In `description`, retain verified observations, including partial ones, and their scope. Compare with the Step's expected or discriminating observation or completion criterion, if stated. Say what the evidence supports, refutes, or leaves inconclusive within the tested scope.
 - Report the dispatcher's specific interruption reason and any verified execution limitation separately from domain evidence. Name any decisive check that remains unverified. If no observation was obtained at all, say that too. An unmade observation is not a negative result; do not guess.
+- During exploration, maintain the assigned workspace note (`{step_evidence_path}`): confirmed observations, conditions, evidence file locations, what remains unconfirmed, and next questions. Here, only read the existing note if useful; do not edit it, act on follow-ups, or report unconfirmed content as Facts.
 - Keep decision-relevant new information inline; reference only existing readable files for longer evidence. Never create a file or recap the graph.
 
 # Context

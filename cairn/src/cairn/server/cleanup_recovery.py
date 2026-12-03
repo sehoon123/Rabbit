@@ -74,6 +74,7 @@ def current_linux_boot() -> HostBoot:
 
 
 _ATTESTATION_RECEIPT_CODEC = ReceiptJsonCodec(4096)
+_MAX_ATTESTATION_EVENT_BYTES = 32 * 1024
 
 
 def _attestation_request_hash(execution_id: str, project_id: str, boot_id: str, actor: str, note: str) -> str:
@@ -99,6 +100,18 @@ def _attestation_text_column(name: str, maximum_bytes: int) -> str:
     )
 
 
+# Historical timestamps may include fractional seconds or an offset. Any timestamp
+# too large for the attestation event itself cannot belong to a verified receipt.
+_FINISHED_AT_COLUMN = _attestation_text_column("finished_at", _MAX_ATTESTATION_EVENT_BYTES)
+
+
+def _decode_attestation_text(raw: bytes) -> str | None:
+    try:
+        return raw.decode("utf-8") or None
+    except UnicodeDecodeError:
+        return None
+
+
 def exact_cleanup_attestation(
     conn, project_id: str, execution_id: str, *, replay_receipt: StoredReceipt | None = None,
 ) -> bool:
@@ -114,18 +127,20 @@ def cleanup_attestation_resolution(
     if not _canonical_uuid(execution_id):
         return None
     execution = conn.execute(
-        "SELECT status,finished_at FROM executions WHERE project_id = ? AND execution_id = ?",
+        f"SELECT {_attestation_text_column('status', 16)}, {_FINISHED_AT_COLUMN} "
+        "FROM executions WHERE project_id = ? AND execution_id = ?",
         (project_id, execution_id),
     ).fetchone()
-    if execution is None or execution["status"] not in _TERMINAL:
+    if execution is None or _decode_attestation_text(execution["status"]) not in _TERMINAL:
         return None
-    finished = _parse_utc(execution["finished_at"])
+    finished_at = _decode_attestation_text(execution["finished_at"])
+    finished = _parse_utc(finished_at)
     if finished is None:
         return None
     scope = f"cleanup-recovery:{execution_id}"
     events = conn.execute(
         f"SELECT event_seq, type, {_attestation_text_column('actor_id', 4 * 256)}, "
-        f"{_attestation_text_column('created_at', 20)}, {_attestation_text_column('payload_json', 32 * 1024)} "
+        f"{_attestation_text_column('created_at', 20)}, {_attestation_text_column('payload_json', _MAX_ATTESTATION_EVENT_BYTES)} "
         "FROM events WHERE project_id = ? AND execution_id = ? AND typeof(event_seq) = 'integer' "
         "AND type IN ('cleanup.recovery_attested', ?) ORDER BY event_seq",
         (project_id, execution_id, _PROCESS_ABSENCE_EVENT),
@@ -144,7 +159,7 @@ def cleanup_attestation_resolution(
             type(payload) is not dict or not common_fields <= payload.keys()
             or type(payload["version"]) is not int or payload["version"] != 1
             or payload["execution_id"] != execution_id
-            or payload["execution_finished_at"] != execution["finished_at"]
+            or payload["execution_finished_at"] != finished_at
             or not actor.strip() or len(actor) > 256
             or type(payload["note"]) is not str or not payload["note"].strip() or len(payload["note"]) > 4096
             or payload["observed_at"] != created_at
@@ -1076,14 +1091,15 @@ def scan_cleanup_candidates(db_path: Path | None = None) -> list[dict[str, objec
                 )
                 rows = conn.execute(
                     "SELECT e.execution_id, e.project_id, e.kind, e.step_id, e.status, "
-                    "e.finished_at, e.project_epoch, e.generation, p.status AS project_status "
+                    f"{_FINISHED_AT_COLUMN}, e.project_epoch, e.generation, p.status AS project_status "
                     "FROM executions e JOIN projects p ON p.id = e.project_id "
                     "WHERE e.status NOT IN ('claimed','running') AND e.cleanup_confirmed = 0 "
                     "ORDER BY e.project_id, e.finished_at, e.execution_id"
                 ).fetchall()
-                result = [dict(row) for row in rows if not exact_cleanup_attestation(
-                    conn, row["project_id"], row["execution_id"],
-                )]
+                result = [
+                    dict(row) | {"finished_at": _decode_attestation_text(row["finished_at"])}
+                    for row in rows if not exact_cleanup_attestation(conn, row["project_id"], row["execution_id"])
+                ]
             finally:
                 conn.close()
             if _source_image_state(source) != captured:
