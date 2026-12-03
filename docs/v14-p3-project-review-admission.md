@@ -1,4 +1,4 @@
-# V14 packages 3–11: project review authority fences, availability, operator review and capacity
+# V14 packages 3–12: project review authority fences, availability, operator review and capacity
 
 The server admission brake owns authority. The dispatcher interlock below adds
 suppression, not permission. V16 installs the server-owned membership marker
@@ -310,3 +310,20 @@ rows. Discarding a transient page projection does not discard any source
 record, file or cleanup evidence. V19 adds **only** `storage_high_water` to
 V18's review-head guard allowlist. It does not modify earlier DDL or add a
 persistent copy table/index.
+
+## P12 offline pause intake matrix
+
+| Path / seam | Accepted operation | Replay / preservation |
+| --- | --- | --- |
+| Offline copy only: `server/project_review_pause_intake.py:initialize_no_progress_store` / `record_no_progress_request` | An already reviewed, focus-specific `no_progress_requested` names `(project_id, project_created_at, execution_id, applied_event_seq)`, its frozen basis and attempt window, and a typed limitation and review prerequisite. The caller supplies the real Apply event; intake checks the existing terminal Decision and its stored basis on first delivery. | In the caller's `BEGIN IMMEDIATE`, retain the canonical request and exact reviewed group (separate 8 KiB byte bound) in one immutable row. Exact delivery returns the original; either request or payload change conflicts. No acknowledgement, planning event, Step, Fact, hold or authority. |
+| Offline P8 report rendering: `server/project_review_report.py:render_review_report` | An offline caller can pass a bounded selection of retained referrals as the separate `no_progress_requests` item class, without including reviewed payload or model prose. | No referral scan or change to `GET /projects/{id}/review/v1` live bytes. No new endpoint, live schema migration, production intake caller, admission rule or authority. |
+
+The request SHA-256 commits the RFC 8785 request bytes, including the payload's
+SHA-256. Replay compares both original byte strings. The offline extension is
+installed explicitly, not by Rabbit startup or migration. Focus/root, anchor
+and blocker come from the caller's checked frozen review inputs. Intake validates
+their typed representation and causal window, not v5 evidence or history.
+`resume_on` is a necessary human/evidence condition for review, not permission
+to continue; a referral is not proof that even the focus is impossible, much
+less that every project goal is blocked. The mechanism still owns project-wide
+trip decisions. Invalid reviews or historical vetoes are not model stops.

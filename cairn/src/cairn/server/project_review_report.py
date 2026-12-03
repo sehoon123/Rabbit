@@ -1,8 +1,12 @@
 """Bounded operator-only projections of a committed project review snapshot."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import datetime
 import sqlite3
+from typing import TYPE_CHECKING
 
 from cairn.server.commands import canonical_json_bytes
 from cairn.server.executions import EXECUTE_STEP_GOAL_BLOCKER_SQL, UNCLAIMED_EXECUTE_STEP_SQL
@@ -31,6 +35,9 @@ from cairn.server.project_review import (
 )
 from cairn.server.project_review_audit import AUDIT_CAPTURE_PATH, AUDIT_PAGE_PATH, AUDIT_WORK_CLASSES
 from cairn.server.project_review_storage import retained_storage_report
+
+if TYPE_CHECKING:
+    from cairn.server.project_review_pause_intake import NoProgressReferral
 
 REVIEW_REPORT_MAX_BYTES = 32 * 1024
 REVIEW_REPORT_SAMPLE_LIMIT = 16
@@ -184,12 +191,13 @@ def _step_blocker_reports(conn: sqlite3.Connection, head: ReviewHead) -> dict:
 def render_review_report(
     conn: sqlite3.Connection, head: ReviewHead, *, project_status: str, project_created_at: str,
     lifecycle_blockers: list[str], now: str | None,
+    no_progress_requests: Sequence[NoProgressReferral] = (),
 ) -> bytes:
-    """Render only bounded projections; no lifecycle materialization or authority replay."""
+    """Render bounded projections. Only offline callers can supply referrals."""
     observed_at = now if _is_review_clock(now, head) else None
     if project_status not in ("active", "stopped", "completed"):
         raise ReviewStateError("invalid project status")
-    result = canonical_json_bytes({
+    report = {
         "api_version": 1,
         **asdict(head),
         "project_status": project_status,
@@ -208,7 +216,25 @@ def render_review_report(
         "root_progress": _root_reports(conn, head, observed_at),
         "step_blockers": _step_blocker_reports(conn, head),
         "lifecycle_blockers": lifecycle_blockers,
-    })
+    }
+    if no_progress_requests:
+        if len(no_progress_requests) > REVIEW_REPORT_SAMPLE_LIMIT:
+            raise ReviewStateError("too many no-progress referrals for the compact report")
+        items = []
+        for referral in no_progress_requests:
+            request = referral.request
+            if (
+                request.project_id != head.project_id or request.project_created_at != project_created_at
+                or request.applied_event_seq > head.event_seq
+            ):
+                raise ReviewStateError("no-progress referral belongs to another report snapshot")
+            items.append({
+                "kind": request.kind, "execution_id": request.execution_id, "applied_event_seq": request.applied_event_seq,
+                "goal_id": request.goal_id, "root_goal_id": request.root_goal_id, "code": request.code,
+                "blocker_ref": request.blocker_ref, "resume_on": request.resume_on, "request_sha256": referral.request_sha256,
+            })
+        report["no_progress_requests"] = items
+    result = canonical_json_bytes(report)
     if len(result) > REVIEW_REPORT_MAX_BYTES:
         raise ReviewStateError("project review report exceeds its byte limit")
     return result
