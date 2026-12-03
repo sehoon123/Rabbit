@@ -700,6 +700,7 @@ export function lifecycleProgressMeta(t, lifecycle) {
 }
 
 export function projectSummaryProgressState(project) {
+  if (project?.project_review_held === true) return "attention_required";
   if (project?.execution_cleanup_pending === true) return "attention_required";
   if (project?.status === "completed") return "completed";
   if (project?.status === "stopped") return "stopped";

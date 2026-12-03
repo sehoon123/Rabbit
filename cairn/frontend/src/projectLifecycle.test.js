@@ -1405,6 +1405,36 @@ test("project summary reports running only while a Worker is executing", () => {
 });
 
 
+test("projectSummaryProgressState shows attention for a clean stopped project under review hold", () => {
+  const project = {
+    status: "stopped",
+    execution_cleanup_pending: false,
+    project_review_held: false,
+  };
+  assert.equal(projectSummaryProgressState(project), "stopped");
+  assert.equal(
+    projectSummaryProgressState({ ...project, project_review_held: true }),
+    "attention_required",
+  );
+});
+
+
+test("projectSummaryProgressState shows attention for an active project with queued work under review hold", () => {
+  const project = {
+    status: "active",
+    execution_cleanup_pending: false,
+    decide_generation: 1,
+    unclaimed_step_count: 1,
+    project_review_held: false,
+  };
+  assert.equal(projectSummaryProgressState(project), "ready");
+  assert.equal(
+    projectSummaryProgressState({ ...project, project_review_held: true }),
+    "attention_required",
+  );
+});
+
+
 test("projectSummaryCounts classifies cleanup-pending projects like the filter without changing raw totals", () => {
   const projects = [
     { status: "active", decide: { worker: "planner" } },
