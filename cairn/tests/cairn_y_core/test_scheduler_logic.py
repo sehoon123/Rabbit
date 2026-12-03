@@ -1492,6 +1492,56 @@ def test_knowledge_decide_dispatches_on_next_idle_pass_with_empty_queue() -> Non
     assert dispatched == ["knowledge"]
 
 
+@pytest.mark.parametrize("trigger", ["initial", "event", "knowledge"])
+def test_scheduler_defers_decision_until_all_project_execute_futures_are_reaped(trigger) -> None:
+    loop, dispatched = _decision_queue_loop(0, trigger=trigger)
+    loop.config.runtime.max_project_workers = 3
+    loop.worker_failure_counts = {}
+    summary = _summary(knowledge_revision=1)
+    project_futures = [Future(), Future()]
+    for future in project_futures:
+        loop.futures[future] = RunningTask(
+            summary.id, "execute", "test-worker", None,
+            execution_identity=make_execute_identity(), release_key="release-key",
+        )
+    loop.futures[Future()] = RunningTask(
+        "other-project", "execute", "other-worker", None, step_id="s001",
+        execution_identity=make_execute_identity(), release_key="peer-release-key",
+    )
+
+    assert not loop._try_dispatch_project(summary)
+    project_futures[0].set_result("success")
+    loop._reap_futures()
+    assert not loop._try_dispatch_project(summary)
+    assert dispatched == []
+
+    project_futures[1].set_result("success")
+    loop._reap_futures()
+    assert loop._try_dispatch_project(summary)
+    assert dispatched == [trigger]
+
+
+@pytest.mark.parametrize("wait_reason", ["local_execute", "executions_active"])
+def test_sufficient_ready_work_still_dispatches_execute_while_decision_waits(tmp_path, wait_reason) -> None:
+    loop, dispatched = _decision_queue_loop(2)
+    summary = _summary(knowledge_revision=1, working_step_count=1, unclaimed_step_count=2)
+    if wait_reason == "local_execute":
+        loop.futures[Future()] = RunningTask(
+            summary.id, "execute", "other-worker", None, step_id="running-step",
+            execution_identity=make_execute_identity(), release_key="release-key",
+        )
+    else:
+        store = loop.decision_recovery = DecisionRecoveryStore(tmp_path / "decisions")
+        project = loop.client.get_project_for_scheduling(summary.id).project
+        worker = loop.config.workers[0]
+        record = store.new_record(project.project, worker, "knowledge", worker_identity(worker))
+        record.update(reason=wait_reason, claim_attempts=1)
+        store.save(record)
+
+    assert loop._try_dispatch_project(summary)
+    assert dispatched == ["execute"]
+
+
 @pytest.mark.parametrize(("trigger", "summary_changes"), [
     ("initial", {"decide_generation": 0, "knowledge_revision": 1}),
     ("event", {"event_seq": 1, "decision_event_pending": True}),
@@ -5035,14 +5085,15 @@ def test_projection_failure_is_project_local_across_prepass_and_admission(
 
 
 @pytest.mark.parametrize(
-    ("status_code", "code"),
+    ("status_code", "code", "expected_reason"),
     [
-        (409, "INVALID_EVIDENCE_HISTORY"),
-        (413, "EVIDENCE_PROJECTION_TOO_LARGE"),
+        (409, "INVALID_EVIDENCE_HISTORY", "claim_projection_unavailable:INVALID_EVIDENCE_HISTORY"),
+        (413, "EVIDENCE_PROJECTION_TOO_LARGE", "claim_projection_unavailable:EVIDENCE_PROJECTION_TOO_LARGE"),
+        (409, "EXECUTIONS_ACTIVE", "executions_active"),
     ],
 )
-def test_decision_claim_projection_failure_retries_same_key_then_succeeds(
-    tmp_path, monkeypatch, status_code, code,
+def test_retryable_decision_claim_failure_reuses_same_key_then_succeeds(
+    tmp_path, monkeypatch, status_code, code, expected_reason,
 ) -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
@@ -5142,11 +5193,14 @@ def test_decision_claim_projection_failure_retries_same_key_then_succeeds(
     assert loop._dispatch_decision(project, summary, "knowledge") is False
     record = store.for_project(project)
     assert record["status"] == "claim_pending"
-    assert record["reason"] == f"claim_projection_unavailable:{code}"
-    assert monotonic_now < record["retry_after"] <= monotonic_now + 60
+    assert record["reason"] == expected_reason
+    if code == "EXECUTIONS_ACTIVE":
+        assert record["retry_after"] == 0  # Eligible to retry on the next pass.
+    else:
+        assert monotonic_now < record["retry_after"] <= monotonic_now + 60
+        record["retry_after"] = 0
+        store.save(record)
     stable_key = record["claim_key"]
-    record["retry_after"] = 0
-    store.save(record)
 
     assert loop._dispatch_decision(
         project, summary, "knowledge", record=record

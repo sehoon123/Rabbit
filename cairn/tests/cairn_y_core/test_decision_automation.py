@@ -1994,6 +1994,90 @@ def test_apply_mixed_delta_is_one_atomic_planning_commit_and_exact_replay(client
     assert summary["decision_event_pending"] is False
 
 
+def test_apply_keeps_first_step_for_identical_goal_description_and_sorted_sources(client) -> None:
+    project_id = _create_project(client, title="within-plan dedup")
+    _install_candidate_fact(project_id, "peer")
+    goal_id = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
+    claim = _claim(client, project_id)
+    assert claim.status_code == 200, claim.text
+    first = {
+        "client_key": "first", "from": ["origin", "peer"], "description": "Count rows",
+        "goal_id": goal_id, "priority": 1,
+    }
+    body = {"steps": [
+        first,
+        first | {"client_key": "duplicate", "from": ["peer", "origin"], "priority": 2},
+        first | {"client_key": "different-text", "description": "Count rows "},
+        first | {"client_key": "different-sources", "from": ["origin"]},
+        first | {"client_key": "different-goal", "goal_id": None},
+    ]}
+    applied = _apply(client, project_id, claim, body)
+    assert applied.status_code == 200, applied.text
+    commit = applied.json()
+    assert set(commit["created_steps"]) == {"first", "different-text", "different-sources", "different-goal"}
+    assert commit["skipped_duplicate_step_keys"] == ["duplicate"]
+    assert commit["planning_revision"] == _basis(claim)["planning_revision"] + 1
+    steps = {step["id"]: step for step in client.get(f"/projects/{project_id}").json()["steps"]}
+    assert set(steps) == set(commit["created_steps"].values())
+    assert steps[commit["created_steps"]["first"]]["priority"] == 1
+
+    validated, _identity = validate_plan_commit_response(
+        commit, applied.headers, project_id=project_id,
+        identity=DecisionIdentity.from_headers(claim.headers),
+        delta=PlanDeltaRequest.model_validate({"basis": _basis(claim)} | body),
+    )
+    assert validated.skipped_duplicate_step_keys == ["duplicate"]
+
+
+@pytest.mark.parametrize("closed_state", ["abandoned", "concluded"])
+def test_apply_skips_a_step_from_a_prior_plan_only_while_it_is_open(client, closed_state: str) -> None:
+    project_id = _create_project(client, title="prior-plan dedup")
+    _install_candidate_fact(project_id, "peer")
+    claim = _claim(client, project_id)
+    assert claim.status_code == 200, claim.text
+    open_step = {"client_key": "open", "from": ["origin", "peer"], "description": "Count rows"}
+    closed_step = open_step | {"client_key": "closed", "description": "Count columns"}
+    first = _apply(client, project_id, claim, {"steps": [open_step, closed_step]})
+    assert first.status_code == 200, first.text
+    first_ids = first.json()["created_steps"]
+    assert "skipped_duplicate_step_keys" not in first.json()
+    closed_id = first_ids["closed"]
+    closed_url = f"/projects/{project_id}/steps/{closed_id}"
+    if closed_state == "abandoned":
+        closed = client.patch(closed_url, json={"abandoned": True})
+    else:
+        execute = _claim_execute(client, project_id, closed_id, "execute-closed")
+        closed = client.post(
+            f"{closed_url}/conclude",
+            headers=_identity_headers(execute, key="conclude-closed"),
+            json={"worker": "executor", "description": "Counted columns"},
+        )
+    assert closed.status_code == 200, closed.text
+
+    later_claim = _claim(client, project_id, "later-claim")
+    assert later_claim.status_code == 200, later_claim.text
+    body = {"steps": [
+        open_step | {"client_key": "repeat-open", "from": ["peer", "origin"]},
+        closed_step | {"client_key": "repeat-closed"},
+    ]}
+    later = _apply(client, project_id, later_claim, body, "later-apply")
+    assert later.status_code == 200, later.text
+    commit = later.json()
+    assert set(commit["created_steps"]) == {"repeat-closed"}
+    assert commit["skipped_duplicate_step_keys"] == ["repeat-open"]
+    steps = {step["id"]: step for step in client.get(f"/projects/{project_id}").json()["steps"]}
+    assert set(steps) == set(first_ids.values()) | set(commit["created_steps"].values())
+    if closed_state == "abandoned":
+        assert steps[closed_id]["abandoned"]
+    else:
+        assert steps[closed_id]["concluded_at"] and steps[closed_id]["to"]
+
+    replay = _apply(client, project_id, later_claim, body, "later-apply")
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.json() == commit
+
+
 @pytest.mark.parametrize("failure_point", ["event", "receipt"])
 def test_apply_failure_after_counter_and_writes_rolls_back_everything(client, monkeypatch, failure_point) -> None:
     project_id = _create_project(client, title=f"apply-rollback-{failure_point}")
@@ -2887,6 +2971,34 @@ def _claim_execute(client: TestClient, project_id: str, step_id: str, key: str):
     return response
 
 
+@contextmanager
+def seed_historical_execute_decision_overlap(execution_id: str):
+    """Freeze a Decision as older servers could, then restore the in-flight Execute."""
+    with db.get_conn() as conn:
+        hidden = conn.execute(
+            "UPDATE executions SET status = 'cancelled' WHERE execution_id = ? "
+            "AND kind = 'execute' AND status = 'claimed'",
+            (execution_id,),
+        )
+        assert hidden.rowcount == 1
+    try:
+        yield
+    finally:
+        with db.get_conn() as conn:
+            restored = conn.execute(
+                "UPDATE executions SET status = 'claimed' WHERE execution_id = ? AND status = 'cancelled'",
+                (execution_id,),
+            )
+            assert restored.rowcount == 1
+
+
+def _claim_historical_overlap(client: TestClient, project_id: str, execute, key: str):
+    with seed_historical_execute_decision_overlap(execute.headers["X-Rabbit-Execution-Id"]):
+        decision = _claim(client, project_id, key)
+    assert decision.status_code == 200, decision.text
+    return decision
+
+
 def _release_execute(client: TestClient, project_id: str, step_id: str, claim, key: str):
     return client.post(
         f"/projects/{project_id}/steps/{step_id}/release",
@@ -3001,36 +3113,27 @@ def test_fresh_execute_claim_materializes_expired_decision_under_same_lock(clien
     assert execute.headers["X-Rabbit-Execution-Id"] != decision_id
 
 
-def test_decision_claim_preserves_already_running_execute_authority(client) -> None:
-    project_id = _create_project(client, title="execute before decision remains valid")
+def test_decision_claim_replays_committed_receipt_with_active_execute(client) -> None:
+    project_id = _create_project(client, title="replay Decision claim during Execute")
     step = client.post(
         f"/projects/{project_id}/steps",
-        json={"from": ["origin"], "description": "already running", "creator": "operator"},
+        json={"from": ["origin"], "description": "work to Execute", "creator": "operator"},
     ).json()
-    execute = _claim_execute(client, project_id, step["id"], "execute-before-decision")
-
-    decision = _claim(client, project_id, "decision-after-execute")
+    decision = _claim(client, project_id, "decision-before-execute")
     assert decision.status_code == 200, decision.text
-    heartbeat = client.post(
-        f"/projects/{project_id}/steps/{step['id']}/heartbeat",
-        headers=_identity_headers(execute, key="execute-heartbeat-during-decision"),
-        json={"worker": "executor"},
+    released = client.post(
+        f"/projects/{project_id}/decisions/{decision.headers['X-Rabbit-Execution-Id']}/release",
+        headers=_identity_headers(decision, key="release-before-execute"),
+        json={"worker": "planner"},
     )
+    assert released.status_code == 200, released.text
+    _claim_execute(client, project_id, step["id"], "execute-after-decision")
 
-    assert heartbeat.status_code == 200, heartbeat.text
-    assert heartbeat.json()["worker"] == "executor"
-    with db.get_conn() as conn:
-        execution = conn.execute(
-            "SELECT status, generation FROM executions WHERE execution_id = ?",
-            (execute.headers["X-Rabbit-Execution-Id"],),
-        ).fetchone()
-        stored_step = conn.execute(
-            "SELECT active_execution_id, generation FROM steps WHERE project_id = ? AND id = ?",
-            (project_id, step["id"]),
-        ).fetchone()
-    assert execution["status"] == "running"
-    assert stored_step["active_execution_id"] == execute.headers["X-Rabbit-Execution-Id"]
-    assert stored_step["generation"] == execution["generation"]
+    replay = _claim(client, project_id, "decision-before-execute")
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert _identity_headers(replay) == _identity_headers(decision)
+    assert replay.json() == decision.json()
 
 
 def test_apply_frontier_uses_live_execute_quarantine_state(client) -> None:
@@ -3040,7 +3143,7 @@ def test_apply_frontier_uses_live_execute_quarantine_state(client) -> None:
         json={"from": ["origin"], "description": "only work", "priority": 0, "creator": "operator"},
     ).json()
     execute = _claim_execute(client, project_id, step["id"], "quarantine-execute")
-    decision = _claim(client, project_id, "quarantine-decision")
+    decision = _claim_historical_overlap(client, project_id, execute, "quarantine-decision")
     assert _release_execute(
         client, project_id, step["id"], execute, "quarantine-release"
     ).status_code == 200
@@ -3058,8 +3161,8 @@ def test_apply_frontier_uses_live_execute_quarantine_state(client) -> None:
         f"/projects/{running_project}/steps",
         json={"from": ["origin"], "description": "running work", "priority": 0, "creator": "operator"},
     ).json()
-    _claim_execute(client, running_project, running_step["id"], "running-execute")
-    running_decision = _claim(client, running_project, "running-decision")
+    running_execute = _claim_execute(client, running_project, running_step["id"], "running-execute")
+    running_decision = _claim_historical_overlap(client, running_project, running_execute, "running-decision")
     accepted = _apply(
         client,
         running_project,
@@ -3197,9 +3300,10 @@ def test_reopened_execute_cancellation_binds_final_goal_completed_in_same_second
     )
     assert step.status_code == 201, step.text
     execute = _claim_execute(client, project_id, step.json()["id"], "same-second-execute")
-    prior_decision = _claim(client, project_id, "same-batch-decision") if cancel_decision else None
-    if prior_decision is not None:
-        assert prior_decision.status_code == 200, prior_decision.text
+    prior_decision = (
+        _claim_historical_overlap(client, project_id, execute, "same-batch-decision")
+        if cancel_decision else None
+    )
     completion_second = utcnow()
     monkeypatch.setattr(goals_router, "utcnow", lambda: completion_second)
     completed_goal_ids = [child.json()["id"], goal_id]
@@ -3314,7 +3418,10 @@ def test_completion_cancellation_rejects_cross_cycle_decision_member(client, mon
     monkeypatch.setattr(goals_router, "utcnow", lambda: claim_clock[0])
     decision_ids = []
     for cycle in (1, 2):
-        decision = _claim(client, project_id, f"decision-{cycle}")
+        decision = (
+            _claim_historical_overlap(client, project_id, execute, "decision-1")
+            if cycle == 1 else _claim(client, project_id, "decision-2")
+        )
         assert decision.status_code == 200, decision.text
         decision_ids.append(decision.headers["X-Rabbit-Execution-Id"])
         completed = client.post(f"{root}/goals/{goal_id}/complete", json={
@@ -4746,7 +4853,7 @@ def test_retry_decline_after_decision_freeze_is_releasable_staleness(client) -> 
         json={"from": ["origin"], "description": "race", "priority": 0, "creator": "operator"},
     ).json()
     execute = _claim_execute(client, project_id, step["id"], "retry-decline-race-execute")
-    decision = _claim(client, project_id, "retry-decline-race-decision")
+    decision = _claim_historical_overlap(client, project_id, execute, "retry-decline-race-decision")
     assert _release_execute(
         client, project_id, step["id"], execute, "retry-decline-race-release"
     ).status_code == 200
@@ -4853,8 +4960,8 @@ def test_decision_cannot_update_execute_that_was_running_in_frozen_snapshot(
         f"/projects/{project_id}/steps",
         json={"from": ["origin"], "description": "backup frontier", "priority": 0, "creator": "operator"},
     )
-    _claim_execute(client, project_id, step["id"], f"overlap-{next(iter(step_update))}-execute")
-    decision = _claim(client, project_id, f"overlap-{next(iter(step_update))}-decision")
+    execute = _claim_execute(client, project_id, step["id"], f"overlap-{next(iter(step_update))}-execute")
+    decision = _claim_historical_overlap(client, project_id, execute, f"overlap-{next(iter(step_update))}-decision")
     before = _fresh_apply_state(project_id, decision.headers["X-Rabbit-Execution-Id"])
     rejected = _apply(
         client,
@@ -4881,13 +4988,9 @@ def test_apply_step_update_blocks_partial_execute_overlap(
         f"/projects/{project_id}/steps",
         json={"from": ["origin"], "description": "backup", "priority": 0, "creator": "operator"},
     )
-    execute = (
-        _claim_execute(client, project_id, step["id"], f"partial-{corruption}-execute")
-        if corruption == "claim_event" else None
-    )
-    decision = _claim(client, project_id, f"partial-{corruption}-decision")
     if corruption == "claim_event":
-        assert execute is not None
+        execute = _claim_execute(client, project_id, step["id"], f"partial-{corruption}-execute")
+        decision = _claim_historical_overlap(client, project_id, execute, f"partial-{corruption}-decision")
         with db.get_conn() as conn:
             conn.execute(
                 "UPDATE events SET payload_json = ? WHERE execution_id = ? "
@@ -4895,6 +4998,7 @@ def test_apply_step_update_blocks_partial_execute_overlap(
                 (json.dumps({"step_id": step["id"], "worker": "other"}), execute.headers["X-Rabbit-Execution-Id"]),
             )
     else:
+        decision = _claim(client, project_id, f"partial-{corruption}-decision")
         with db.get_conn() as conn:
             if corruption == "worker_only":
                 conn.execute(
@@ -4933,7 +5037,7 @@ def test_completion_treats_post_freeze_execute_release_as_inert_quarantine(clien
         json={"from": ["origin"], "description": "quarantine me", "priority": 0, "creator": "operator"},
     ).json()
     execute = _claim_execute(client, project_id, step["id"], "completion-quarantine-execute")
-    decision = _claim(client, project_id, "completion-quarantine-decision")
+    decision = _claim_historical_overlap(client, project_id, execute, "completion-quarantine-decision")
     with db.get_conn() as conn:
         claim_event = conn.execute(
             "SELECT event_seq FROM events WHERE project_id = ? AND execution_id = ? "
@@ -5095,7 +5199,7 @@ def test_max_operations_with_escaped_client_keys_keep_event_and_receipt_replayab
             {
                 "client_key": escaped_key("s", index),
                 "from": ["origin"],
-                "description": "work",
+                "description": f"work {index}",
                 "priority": 0,
             }
             for index in range(32)
@@ -9656,7 +9760,7 @@ def test_decision_cannot_update_execute_from_frozen_snapshot_after_lifecycle_cha
         json={"from": ["origin"], "description": "backup", "priority": 0, "creator": "operator"},
     )
     execute = _claim_execute(client, project_id, step["id"], f"lifecycle-{terminal}-execute")
-    decision = _claim(client, project_id, f"lifecycle-{terminal}-decision")
+    decision = _claim_historical_overlap(client, project_id, execute, f"lifecycle-{terminal}-decision")
     if terminal == "release":
         assert _release_execute(
             client, project_id, step["id"], execute, f"lifecycle-{terminal}-terminal"

@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
@@ -1758,6 +1758,12 @@ class DispatcherLoop:
         running_step_ids = self._project_running_execute_steps(summary.id)
         decision_store = getattr(self, "decision_recovery", None)
         decision_record = decision_store.for_project(project) if decision_store else None
+
+        def dispatch_decision_when_execute_idle(trigger: str) -> bool:
+            if any(self._project_running_execute_tasks(summary.id)):
+                return False
+            return self._dispatch_decision(project, summary, trigger, record=decision_record)
+
         store = getattr(self, "step_recovery", None)
         quarantined_step_ids = set(
             scheduling.reconciliation_required_step_ids
@@ -1802,7 +1808,13 @@ class DispatcherLoop:
             "commit_pending", "release_pending", "authority_pending",
             "cleanup_event_pending",
         }
-        if pending_decision:
+        # EXECUTIONS_ACTIVE guarantees there is no new claim to recover. Recheck
+        # the ordinary queue policy before retrying that key on the next pass.
+        waiting_for_executions = (
+            pending_decision and decision_record.get("status") == "claim_pending"
+            and decision_record.get("reason") == "executions_active"
+        )
+        if pending_decision and not waiting_for_executions:
             if self._project_has_running_decide(project.project.id):
                 return False
             if decision_record.get("status") == "claim_pending" and not metadata_available:
@@ -1813,10 +1825,7 @@ class DispatcherLoop:
             }:
                 return False  # The scheduler-wide receipt pass owns these states.
             if decision_store.eligible(decision_record):
-                return self._dispatch_decision(
-                    project, summary, decision_record.get("trigger", "recovery"),
-                    record=decision_record,
-                )
+                return dispatch_decision_when_execute_idle(decision_record.get("trigger", "recovery"))
             return False
         if decision_record and decision_record.get("status") == "needs_attention":
             if (
@@ -1884,9 +1893,7 @@ class DispatcherLoop:
                 and knowledge.hint_revision_upper_bound > knowledge.acknowledged_revision
             )
             if "initial" in reasons or "knowledge" not in reasons or hint_pending:
-                return self._dispatch_decision(
-                    project, summary, decide_trigger, record=decision_record,
-                )
+                return dispatch_decision_when_execute_idle(decide_trigger)
 
         if scheduling is not None:
             scheduling, fresh_admission_available = (
@@ -1916,17 +1923,13 @@ class DispatcherLoop:
                 len(unclaimed_steps) >= execute_slots + DECIDE_READY_STEP_MARGIN
             )
             if not sufficient:
-                return self._dispatch_decision(
-                    project, summary, decide_trigger, record=decision_record,
-                )
+                return dispatch_decision_when_execute_idle(decide_trigger)
             scope = f"project:{summary.id}:decision_queue_policy"
             if (
                 knowledge is not None and knowledge.pending_since is not None
                 and time.monotonic() - knowledge.pending_since >= DECIDE_MAX_KNOWLEDGE_WAIT_SECONDS
             ):
-                dispatched = self._dispatch_decision(
-                    project, summary, decide_trigger, record=decision_record,
-                )
+                dispatched = dispatch_decision_when_execute_idle(decide_trigger)
                 if dispatched:
                     self._log_changed(
                         scope, logging.INFO,
@@ -2206,10 +2209,16 @@ class DispatcherLoop:
                 record["claim_key"],
             )
             if not claim.ok:
+                detail = claim.data.get("detail") if isinstance(claim.data, dict) else None
                 projection_error = _project_evidence_projection_unavailable(
                     claim.status_code, claim.data, project.project.id
                 )
-                if projection_error is not None:
+                if (
+                    claim.status_code == 409 and isinstance(detail, dict)
+                    and detail.get("code") == "EXECUTIONS_ACTIVE"
+                ):
+                    record.update(status="claim_pending", reason="executions_active", retry_after=0)
+                elif projection_error is not None:
                     record.update(
                         status="claim_pending",
                         reason=f"claim_projection_unavailable:{projection_error.code}",
@@ -3277,13 +3286,17 @@ class DispatcherLoop:
     def _claim_pending_worker_available(self, project_id: str, record: dict) -> bool:
         return self._select_worker(project_id, "execute", preferred_worker=record["worker"]).worker is not None
 
-    def _project_running_execute_steps(self, project_id: str) -> set[str]:
-        return {
-            task.step_id
-            for task in self.futures.values()
+    def _project_running_execute_tasks(self, project_id: str) -> Iterator[RunningTask]:
+        return (
+            task for task in self.futures.values()
             if task.project_id == project_id
             and task.task_type in {"execute", "execute_commit_replay", "runtime_event"}
-            and task.step_id is not None
+        )
+
+    def _project_running_execute_steps(self, project_id: str) -> set[str]:
+        return {
+            task.step_id for task in self._project_running_execute_tasks(project_id)
+            if task.step_id is not None
         }
 
     # ── Worker selection ───────────────────────────────────────────────

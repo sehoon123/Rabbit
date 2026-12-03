@@ -42,7 +42,8 @@ MAX_TEST_KEY_LENGTH = 64
 MAX_TEST_TEXT_UTF8_BYTES = 512
 MAX_TEST_CONDITION_FACT_IDS = 8
 MAX_TEST_CONDITION_FACT_ID_UTF8_BYTES = 128
-FACT_TEST_FIELDS = frozenset({"test_result", "test_key", "test_question", "test_method", "test_condition_fact_ids"})
+TEST_IDENTITY_FIELDS = frozenset({"test_key", "test_question", "test_method", "test_condition_fact_ids"})
+FACT_TEST_FIELDS = TEST_IDENTITY_FIELDS | {"test_result"}
 
 
 def fact_kind_for_test_result(
@@ -82,6 +83,23 @@ _TestConditionFactIds = Annotated[
     Field(strict=True, max_length=MAX_TEST_CONDITION_FACT_IDS),
     AfterValidator(_validate_test_condition_fact_ids),
 ]
+
+
+def _validate_optional_test_identity(record: Fact | Step) -> None:
+    if record.test_key is None:
+        fields = (record.test_question, record.test_method, record.test_condition_fact_ids)
+        if any(value is not None for value in fields):
+            raise ValueError("test identity requires a test_key")
+    elif record.test_question is None or record.test_condition_fact_ids is None:
+        raise ValueError("test identity requires a question and condition Fact IDs")
+
+
+def _omit_null_test_fields(data: dict[str, Any], fields: frozenset[str]) -> dict[str, Any]:
+    # Legacy receipts and frozen snapshots must keep their original wire bytes.
+    for field in fields:
+        if data.get(field) is None:
+            data.pop(field, None)
+    return data
 
 
 class ConcludeTestIdentity(BaseModel):
@@ -128,21 +146,12 @@ class Fact(BaseModel):
     def validate_test_record(self) -> "Fact":
         if self.test_result is not None and self.kind != fact_kind_for_test_result(self.test_result):
             raise ValueError("Fact kind does not match test_result")
-        if self.test_key is None:
-            if any(value is not None for value in (self.test_question, self.test_method, self.test_condition_fact_ids)):
-                raise ValueError("test identity requires a test_key")
-        elif self.test_question is None or self.test_condition_fact_ids is None:
-            raise ValueError("test identity requires a question and condition Fact IDs")
+        _validate_optional_test_identity(self)
         return self
 
     @model_serializer(mode="wrap")
     def serialize_test_record(self, handler):
-        data = handler(self)
-        # Preserve legacy receipt and frozen snapshot bytes when no test was recorded.
-        for field in FACT_TEST_FIELDS:
-            if data.get(field) is None:
-                data.pop(field, None)
-        return data
+        return _omit_null_test_fields(handler(self), FACT_TEST_FIELDS)
 
 
 class Goal(BaseModel):
@@ -162,7 +171,13 @@ class Goal(BaseModel):
 
 
 class Step(BaseModel):
-    """A step describing how to produce new facts from existing facts."""
+    """A Step describes how to produce new Facts from existing Facts.
+
+    The optional audit identity records a stable ``test_key``, the ``test_question``,
+    an optional ``test_method``, and the relevant ``test_condition_fact_ids``. An
+    empty list means no condition Facts; omitting the identity means none was
+    recorded. The result belongs to the Fact, not the Step.
+    """
     id: str
     from_: list[str] = Field(alias="from")
     to: str | None = None
@@ -175,8 +190,21 @@ class Step(BaseModel):
     created_at: str
     concluded_at: str | None = None
     abandoned: bool = False
+    test_key: _TestKey | None = None
+    test_question: _TestText | None = None
+    test_method: _TestText | None = None
+    test_condition_fact_ids: _TestConditionFactIds | None = None
 
     model_config = {"populate_by_name": True}
+
+    @model_validator(mode="after")
+    def validate_test_identity(self) -> "Step":
+        _validate_optional_test_identity(self)
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_test_identity(self, handler):
+        return _omit_null_test_fields(handler(self), TEST_IDENTITY_FIELDS)
 
 
 class Finding(BaseModel):
@@ -2238,6 +2266,7 @@ class PlanCommit(_StrictPlanModel):
     event_seq: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
     acknowledged_knowledge_revision: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
     acknowledged_decision_event_seq: int = Field(ge=0, le=_IJSON_MAX_INTEGER)
+    skipped_duplicate_step_keys: list[str] | None = Field(default=None, min_length=1, max_length=64)
     conflict_candidate_results: list[ConflictCandidateCommitResult] | None = Field(
         default=None, min_length=1, max_length=8
     )
@@ -2266,6 +2295,17 @@ class PlanCommit(_StrictPlanModel):
             raise ValueError("created ids must not contain duplicates")
         return value
 
+    @model_validator(mode="after")
+    def validate_skipped_duplicate_step_keys(self) -> "PlanCommit":
+        keys = self.skipped_duplicate_step_keys
+        if keys is not None:
+            unique_keys = set(keys)
+            if any(not key.strip() or len(key) > 256 for key in keys):
+                raise ValueError("skipped duplicate Step keys must be non-blank and at most 256 characters")
+            if len(unique_keys) != len(keys) or self.created_steps.keys() & unique_keys:
+                raise ValueError("skipped duplicate Step keys must be unique and disjoint from created keys")
+        return self
+
     @field_validator("conflict_candidate_results")
     @classmethod
     def validate_conflict_candidate_results(
@@ -2283,6 +2323,8 @@ class PlanCommit(_StrictPlanModel):
         data = handler(self)
         if self.conflict_candidate_results is None:
             data.pop("conflict_candidate_results", None)
+        if self.skipped_duplicate_step_keys is None:
+            data.pop("skipped_duplicate_step_keys", None)
         return data
 
 

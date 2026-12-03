@@ -27,7 +27,14 @@ def configure_authenticated_test_client(monkeypatch) -> dict[str, str]:
     return {"X-Cairn-Internal-Token": TEST_INTERNAL_TOKEN}
 
 
+def rewind_v13_test_step_schema(conn: sqlite3.Connection) -> None:
+    for column in ("test_condition_fact_ids", "test_method", "test_question", "test_key"):
+        conn.execute(f"ALTER TABLE steps DROP COLUMN {column}")
+    conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V13_SCHEMA_VERSION,))
+
+
 def rewind_v12_test_fact_schema(conn: sqlite3.Connection) -> None:
+    rewind_v13_test_step_schema(conn)
     for column in ("test_condition_fact_ids", "test_method", "test_question", "test_key", "test_result"):
         conn.execute(f"ALTER TABLE facts DROP COLUMN {column}")
     conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V12_SCHEMA_VERSION,))

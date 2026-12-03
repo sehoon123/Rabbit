@@ -57,6 +57,7 @@ from cairn.server.models import (
     NormalizedEvidenceRelation,
     PlanCommit,
     PlanDeltaRequest,
+    PlanStepCreate,
     PlanStepUpdate,
     PlanSubGoalCreate,
     PlanSubGoalDelete,
@@ -1282,6 +1283,12 @@ def claim_decision(
         ).fetchone()
         if active is not None:
             raise HTTPException(409, "Project already has an active automated Decision")
+        if conn.execute(
+            "SELECT 1 FROM executions WHERE project_id = ? AND kind = 'execute' "
+            "AND status IN ('claimed', 'running') LIMIT 1",
+            (project_id,),
+        ).fetchone() is not None:
+            raise _apply_error(409, "EXECUTIONS_ACTIVE", "Project still has active Execute executions")
 
         try:
             claim_fence = _load_project_fence(conn, project_id)
@@ -4990,12 +4997,53 @@ def _executemany_graph_write(
         ) from exc
 
 
+def _partition_step_creates(
+    conn: sqlite3.Connection,
+    project_id: str,
+    steps: list[PlanStepCreate],
+) -> tuple[list[PlanStepCreate], list[str]]:
+    seen: set[tuple[str, str | None, str, tuple[str, ...]]] = set()
+    steps_to_create: list[PlanStepCreate] = []
+    skipped_keys: list[str] = []
+    for proposed in steps:
+        sources = tuple(sorted(proposed.from_))
+        key = (project_id, proposed.goal_id, proposed.description, sources)
+        if key in seen:
+            skipped_keys.append(proposed.client_key)
+            continue
+        seen.add(key)
+        open_steps = conn.execute(
+            "SELECT id FROM steps WHERE project_id = ? AND goal_id IS ? AND description = ? "
+            "AND to_fact_id IS NULL AND concluded_at IS NULL AND abandoned = 0",
+            (project_id, proposed.goal_id, proposed.description),
+        )
+        if any(
+            tuple(source["fact_id"] for source in conn.execute(
+                "SELECT fact_id FROM step_sources WHERE project_id = ? AND step_id = ? ORDER BY fact_id",
+                (project_id, step["id"]),
+            )) == sources
+            for step in open_steps
+        ):
+            skipped_keys.append(proposed.client_key)
+        else:
+            steps_to_create.append(proposed)
+    return steps_to_create, skipped_keys
+
+
+def _is_duplicate_only_plan(delta: PlanDeltaRequest, skipped_keys: list[str] | None) -> bool:
+    return bool(
+        skipped_keys and len(skipped_keys) == len(delta.steps)
+        and not delta.step_updates and not delta.sub_goals
+    )
+
+
 def _verify_applied_graph_mutations(
     conn: sqlite3.Connection,
     *,
     project_id: str,
     snapshot: ProjectDetail,
     delta: PlanDeltaRequest,
+    steps_to_create: list[PlanStepCreate],
     created_steps: dict[str, str],
     created_goals: dict[str, str],
     worker: str,
@@ -5004,7 +5052,7 @@ def _verify_applied_graph_mutations(
 ) -> None:
     """Verify every requested graph value and link survived storage triggers exactly."""
     frozen_steps = {step.id: step for step in snapshot.steps}
-    for proposed in delta.steps:
+    for proposed in steps_to_create:
         step_id = created_steps.get(proposed.client_key)
         rows = conn.execute(
             "SELECT * FROM steps WHERE project_id = ? AND id = ? LIMIT 2",
@@ -5888,12 +5936,18 @@ def _validate_apply_replay(
     ):
         raise _invalid_apply_receipt()
 
+    skipped_keys = commit.skipped_duplicate_step_keys
+    reported_step_keys = commit.created_steps.keys() | set(skipped_keys or [])
+    if reported_step_keys != {step.client_key for step in delta.steps}:
+        raise _invalid_apply_receipt()
     result_kind = metadata.get("result_kind")
     expected_result_kind = (
         "completion"
         if delta.completion is not None
         else delta.no_op.kind
         if delta.no_op is not None
+        else "work_remains"
+        if _is_duplicate_only_plan(delta, skipped_keys)
         else "mutations"
     )
     if (
@@ -5968,6 +6022,8 @@ def _validate_apply_replay(
         "result_project": commit.project.model_dump(mode="json"),
         "response_sha256": response_sha256,
     }
+    if skipped_keys is not None:
+        validated_metadata["skipped_duplicate_step_keys"] = skipped_keys
     if delta.conflict_candidates:
         validated_metadata.update({
             "conflict_candidates": [
@@ -6605,7 +6661,13 @@ def apply_plan_delta(
         # Frozen caller validity was established once above.  A proved live
         # lifecycle may make that valid request stale, but cannot retroactively
         # turn it into an invalid PlanDelta.
-        result_kind = frozen_result_kind
+        try:
+            steps_to_create, skipped_keys = _partition_step_creates(conn, project_id, body.steps)
+        except sqlite3.Error as exc:
+            raise _apply_error(409, "INVALID_PROJECT_HISTORY", "Open Steps cannot be checked for duplicates") from exc
+        duplicate_only = _is_duplicate_only_plan(body, skipped_keys)
+        # A duplicates-only result acknowledges the snapshot without mutating the graph.
+        result_kind = "work_remains" if duplicate_only else frozen_result_kind
 
         completed_goal_id = (
             body.completion.goal_id if body.completion is not None else None
@@ -6670,8 +6732,8 @@ def apply_plan_delta(
         except (sqlite3.Error, TypeError, ValueError) as exc:
             raise _apply_error(409, "GRAPH_WRITE_BLOCKED", "Project scoped counters are invalid") from exc
         expected_counters = dict(prewrite_counters)
-        if body.steps:
-            expected_counters["step"] = expected_counters.get("step", 0) + len(body.steps)
+        if steps_to_create:
+            expected_counters["step"] = expected_counters.get("step", 0) + len(steps_to_create)
         created_goal_count = sum(
             isinstance(change, PlanSubGoalCreate) for change in body.sub_goals
         )
@@ -6906,7 +6968,7 @@ def apply_plan_delta(
         created_goals: dict[str, str] = {}
         project_completed = False
         if result_kind == "mutations":
-            for proposed in body.steps:
+            for proposed in steps_to_create:
                 step_id = _allocate_graph_id(next_step_id, conn, project_id)
                 created_steps[proposed.client_key] = step_id
                 _execute_graph_write(
@@ -7025,6 +7087,7 @@ def apply_plan_delta(
                 project_id=project_id,
                 snapshot=snapshot,
                 delta=body,
+                steps_to_create=steps_to_create,
                 created_steps=created_steps,
                 created_goals=created_goals,
                 worker=execution["worker"],
@@ -7204,6 +7267,7 @@ def apply_plan_delta(
             event_seq=result_event_seq,
             acknowledged_knowledge_revision=basis["knowledge_revision"],
             acknowledged_decision_event_seq=basis["event_seq"],
+            skipped_duplicate_step_keys=skipped_keys or None,
             conflict_candidate_results=candidate_results,
         )
         response_sha256 = hashlib.sha256(
@@ -7355,6 +7419,8 @@ def apply_plan_delta(
             "result_project": project.model_dump(mode="json"),
             "response_sha256": response_sha256,
         }
+        if skipped_keys:
+            metadata["skipped_duplicate_step_keys"] = skipped_keys
         if body.conflict_candidates:
             metadata.update({
                 "conflict_candidates": [
@@ -7496,6 +7562,7 @@ def apply_plan_delta(
                 project_id=project_id,
                 snapshot=snapshot,
                 delta=body,
+                steps_to_create=steps_to_create,
                 created_steps=created_steps,
                 created_goals=created_goals,
                 worker=execution["worker"],
@@ -7575,7 +7642,10 @@ def apply_plan_delta(
                     or continuation_required != (not useful_frontier_remains)
                 ):
                     raise ValueError("active completion continuation predicate changed")
-            elif result_kind in {"mutations", "work_remains"} and not useful_frontier_remains:
+            elif (
+                result_kind in {"mutations", "work_remains"}
+                and not duplicate_only and not useful_frontier_remains
+            ):
                 raise ValueError("Decision result lost its useful frontier")
         except (
             HTTPException, IdempotencyConflict, KeyError, RecursionError, sqlite3.Error,

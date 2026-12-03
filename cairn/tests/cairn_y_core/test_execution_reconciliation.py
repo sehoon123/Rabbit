@@ -21,6 +21,7 @@ from cairn.server.models import ReconcileStepRequest, ReconcileStepResponse
 from cairn.server.routers import steps
 from cairn.server.services import decision_event_pending, next_step_id, utcnow
 from conftest import configure_authenticated_test_client, confirm_test_execution_cleanup, rewind_v12_test_fact_schema
+from test_decision_automation import seed_historical_execute_decision_overlap
 
 
 @pytest.fixture
@@ -993,7 +994,8 @@ def test_auto_retry_projection_waits_for_unrelated_decision_cleanup(
     project_id = _project(client, "mixed-cleanup-auto-resume")
     step_id = _step(project_id)
     execute_claim = _claim(client, project_id, step_id, "mixed-execute-claim")
-    decision_claim = _decision_claim(client, project_id, "mixed-decision-claim")
+    with seed_historical_execute_decision_overlap(execute_claim.headers["X-Rabbit-Execution-Id"]):
+        decision_claim = _decision_claim(client, project_id, "mixed-decision-claim")
     stopped = _policy_status(client, project_id, "stopped", "mixed-stop", 0)
     assert stopped.status_code == 200, stopped.text
     execute_cleanup = _cleanup(

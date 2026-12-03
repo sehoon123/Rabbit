@@ -10,7 +10,7 @@ import pytest
 from cairn.server import automation, db
 from cairn.server.finding_projection import sync_project_findings
 from cairn.server.models import DecideClaimRequest, HeartbeatRequest
-from conftest import rewind_v12_test_fact_schema
+from conftest import rewind_v12_test_fact_schema, rewind_v13_test_step_schema
 
 
 def test_migrate_adds_bootstrap_enabled_to_legacy_projects_table(tmp_path, monkeypatch) -> None:
@@ -229,8 +229,8 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v12_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
-    assert db.V12_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 12
+def test_fresh_migration_records_ordered_v1_through_v13_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+    assert db.V13_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 13
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -284,7 +284,11 @@ def test_fresh_migration_records_ordered_v1_through_v12_and_reapply_is_noop(tmp_
     assert db.V12_MIGRATION_CHECKSUM == (
         "fda99bb55c37ec694e904d21348ebcb1c34d7f5f4cafc5910e7d9378fb53bcbb"
     )
-    path = tmp_path / "v12.db"
+    assert db.V13_SOURCE_ID == "rabbit:step-test-identity:v13"
+    assert db.V13_MIGRATION_CHECKSUM == (
+        "f2f6f8d6015f9b991a47610a8872541eb5ad51982c2c6612aacf4cd00219d9d2"
+    )
+    path = tmp_path / "v13.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -312,7 +316,11 @@ def test_fresh_migration_records_ordered_v1_through_v12_and_reapply_is_noop(tmp_
         "authority_commitment_cutover_status",
         "authority_commitment_cutover_project_epoch",
     } <= columns["projects"]
-    assert {"generation", "active_execution_id", "reconciliation_required"} <= columns["steps"]
+    assert {
+        "generation", "active_execution_id", "reconciliation_required",
+        "test_key", "test_question", "test_method", "test_condition_fact_ids",
+    } <= columns["steps"]
+    assert "test_result" not in columns["steps"]
     assert "decision_heartbeat_tip_json" in columns["executions"]
     assert {
         "producer_step_id", "producer_execution_id", "kind", "created_at",
@@ -332,6 +340,7 @@ def test_fresh_migration_records_ordered_v1_through_v12_and_reapply_is_noop(tmp_
         (db.V10_SCHEMA_VERSION, db.V10_SOURCE_ID, db.V10_MIGRATION_CHECKSUM),
         (db.V11_SCHEMA_VERSION, db.V11_SOURCE_ID, db.V11_MIGRATION_CHECKSUM),
         (db.V12_SCHEMA_VERSION, db.V12_SOURCE_ID, db.V12_MIGRATION_CHECKSUM),
+        (db.V13_SCHEMA_VERSION, db.V13_SOURCE_ID, db.V13_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -402,6 +411,76 @@ def test_v12_history_must_be_exact_before_committing_columns(tmp_path, monkeypat
         conn.execute("DROP TRIGGER damage_v12_history")
     assert db.migrate(path) is True
     assert db.migrate(path) is False
+
+
+def test_v13_step_test_identity_storage_bounds(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(tmp_path / "step-test-identity.db")
+    # Eight distinct 128-byte IDs made entirely of characters escaped in JSON.
+    condition_ids = json.dumps(['\\' * i + '"' * (128 - i) for i in range(8)], separators=(",", ":"))
+    assert len(condition_ids.encode("utf-8")) == 2073
+    metadata = ("x" * 64, "é" * 256, None, condition_ids)
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO projects (id, title, created_at) VALUES ('p', 'test', '2026-01-01T00:00:00Z')")
+        conn.execute(
+            "INSERT INTO steps (id, project_id, description, creator, created_at, "
+            "test_key, test_question, test_method, test_condition_fact_ids) "
+            "VALUES ('s001', 'p', 'Read fixture', 'operator', '2026-01-01T00:00:00Z', ?, ?, ?, ?)",
+            metadata,
+        )
+        assert tuple(conn.execute(
+            "SELECT test_key, test_question, test_method, test_condition_fact_ids FROM steps WHERE id = 's001'"
+        ).fetchone()) == metadata
+        for column, invalid in (
+            ("test_key", None), ("test_key", ""), ("test_key", "x" * 65),
+            ("test_question", None), ("test_question", "가" * 171),
+            ("test_method", b"blob"), ("test_method", "y" * 513),
+            ("test_condition_fact_ids", None), ("test_condition_fact_ids", "{}"),
+            ("test_condition_fact_ids", "[broken"), ("test_condition_fact_ids", condition_ids + " "),
+            ("test_condition_fact_ids", json.dumps([f"f{i}" for i in range(9)])),
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                conn.execute(f"UPDATE steps SET {column} = ? WHERE id = 's001'", (invalid,))
+
+
+def test_v13_migration_rolls_back_and_preserves_legacy_steps(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "v12-steps.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path)
+    history = "SELECT * FROM schema_migrations ORDER BY version"
+    schema = "SELECT sql FROM sqlite_master WHERE name = 'steps'"
+    steps = "SELECT * FROM steps ORDER BY id"
+    with sqlite3.connect(path) as conn:
+        rewind_v13_test_step_schema(conn)
+        conn.execute("INSERT INTO projects (id, title, created_at) VALUES ('p', 'test', '2026-01-01T00:00:00Z')")
+        conn.execute(
+            "INSERT INTO steps (id, project_id, description, creator, created_at) "
+            "VALUES ('s001', 'p', 'Read fixture', 'operator', '2026-01-01T00:00:00Z')"
+        )
+        legacy_history = conn.execute(history).fetchall()
+        legacy_schema = conn.execute(schema).fetchone()
+        legacy_steps = conn.execute(steps).fetchall()
+        conn.execute(
+            "CREATE TRIGGER skip_v13 BEFORE INSERT ON schema_migrations WHEN NEW.version = 13 "
+            "BEGIN SELECT RAISE(IGNORE); END"
+        )
+
+    monkeypatch.setattr(db, "_db_path", None)
+    with pytest.raises(db.SchemaMigrationError, match="migration 13 is pending"):
+        db.configure(path)
+    with pytest.raises(db.SchemaMigrationError, match="migration 13 history was not recorded exactly"):
+        db.migrate(path)
+    assert db._db_path is None
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(history).fetchall() == legacy_history
+        assert conn.execute(schema).fetchone() == legacy_schema
+        assert conn.execute(steps).fetchall() == legacy_steps
+        conn.execute("DROP TRIGGER skip_v13")
+
+    assert db.migrate(path) is True
+    assert db.migrate(path) is False
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(steps).fetchall() == [row + (None,) * 4 for row in legacy_steps]
 
 
 @pytest.mark.parametrize("failure", ["after-backfill", "restored-envelope", "rewritten-tip", "rewritten-digest", "blob-digest"])
@@ -616,7 +695,7 @@ def _leave_exact_v1_database(path, monkeypatch) -> None:
     assert db._db_path is None
 
 
-def test_v1_prefix_upgrade_applies_v2_through_v12_and_preserves_data(tmp_path, monkeypatch) -> None:
+def test_v1_prefix_upgrade_applies_pending_migrations_and_preserves_data(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v1-upgrade.db"
     _leave_exact_v1_database(path, monkeypatch)
     with sqlite3.connect(path) as conn:
@@ -653,9 +732,7 @@ def test_v1_prefix_upgrade_applies_v2_through_v12_and_preserves_data(tmp_path, m
         sources = conn.execute("SELECT * FROM fact_sources").fetchall()
 
     assert v1_after == v1_before
-    assert versions == [
-        (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,), (12,),
-    ]
+    assert versions == [(version,) for version in range(1, db.LATEST_SCHEMA_VERSION + 1)]
     assert project == ("proj_old", "preserved")
     assert facts == [("f001", "old fact"), ("origin", "old origin")]
     assert sources == []
@@ -725,7 +802,7 @@ def _leave_exact_v2_database(path, monkeypatch) -> None:
     assert db._db_path is None
 
 
-def test_v2_prefix_upgrade_applies_v3_through_v12_and_preserves_prefix(tmp_path, monkeypatch) -> None:
+def test_v2_prefix_upgrade_applies_pending_migrations_and_preserves_prefix(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v2-prefix.db"
     _leave_exact_v2_database(path, monkeypatch)
     with sqlite3.connect(path) as conn:
@@ -763,9 +840,7 @@ def test_v2_prefix_upgrade_applies_v3_through_v12_and_preserves_prefix(tmp_path,
             "SELECT COUNT(*) FROM events WHERE project_id = 'preserved'"
         ).fetchone()[0]
     assert prefix_after == prefix_before
-    assert versions == [
-        (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,), (12,),
-    ]
+    assert versions == [(version,) for version in range(1, db.LATEST_SCHEMA_VERSION + 1)]
     assert fact == ("unchanged",)
     assert project_after == project_before
     assert events_after == events_before == 0
@@ -2300,6 +2375,8 @@ def test_migration_history_corruption_fails_closed(tmp_path, monkeypatch) -> Non
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 11", "wrong-v11", "source identifier"),
         ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 12", "b" * 64, "checksum"),
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 12", "wrong-v12", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 13", "c" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 13", "wrong-v13", "source identifier"),
     ]
     for statement, value, message in corruptions:
         copy = tmp_path / f"corrupt-{value[:8]}-{message.replace(' ', '-')}.db"
@@ -2326,7 +2403,7 @@ def test_migration_history_gap_unknown_and_duplicate_fail_closed(tmp_path, monke
     with sqlite3.connect(gap) as conn:
         conn.execute("DELETE FROM schema_migrations WHERE version = 1")
     with sqlite3.connect(unknown) as conn:
-        conn.execute("UPDATE schema_migrations SET version = 13 WHERE version = 12")
+        conn.execute("UPDATE schema_migrations SET version = version + 1 WHERE version = ?", (db.LATEST_SCHEMA_VERSION,))
     with sqlite3.connect(duplicate) as conn:
         rows = conn.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
         conn.execute("DROP TABLE schema_migrations")

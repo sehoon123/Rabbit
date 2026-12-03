@@ -801,7 +801,6 @@ V11_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V12_SCHEMA_VERSION = 12
-LATEST_SCHEMA_VERSION = V12_SCHEMA_VERSION
 V12_SOURCE_ID = "rabbit:fact-test-record:v12"
 # These limits are frozen for V12. The compact JSON array holds up to eight
 # 128-byte Fact IDs; quotes and backslashes can double an ID's encoded length.
@@ -829,6 +828,30 @@ V12_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 
+V13_SCHEMA_VERSION = 13
+LATEST_SCHEMA_VERSION = V13_SCHEMA_VERSION
+V13_SOURCE_ID = "rabbit:step-test-identity:v13"
+# Same storage bounds as the V12 Fact identity; Steps do not have a test result.
+V13_MIGRATION_STATEMENTS = (
+    "ALTER TABLE steps ADD COLUMN test_key TEXT CHECK(test_key IS NULL OR ("
+    "typeof(test_key) = 'text' AND length(CAST(test_key AS BLOB)) BETWEEN 1 AND 64))",
+    "ALTER TABLE steps ADD COLUMN test_question TEXT CHECK(test_question IS NULL OR ("
+    "typeof(test_question) = 'text' AND length(CAST(test_question AS BLOB)) BETWEEN 1 AND 512))",
+    "ALTER TABLE steps ADD COLUMN test_method TEXT CHECK(test_method IS NULL OR ("
+    "typeof(test_method) = 'text' AND length(CAST(test_method AS BLOB)) BETWEEN 1 AND 512))",
+    "ALTER TABLE steps ADD COLUMN test_condition_fact_ids TEXT CHECK("
+    "(test_condition_fact_ids IS NULL AND test_key IS NULL AND test_question IS NULL AND test_method IS NULL) OR "
+    "(test_key IS NOT NULL AND test_question IS NOT NULL AND CASE "
+    "WHEN typeof(test_condition_fact_ids) = 'text' "
+    "AND length(CAST(test_condition_fact_ids AS BLOB)) BETWEEN 2 AND 2073 "
+    "AND json_valid(test_condition_fact_ids) THEN json_type(test_condition_fact_ids) = 'array' "
+    "AND json_array_length(test_condition_fact_ids) <= 8 ELSE 0 END))",
+)
+V13_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V13_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -850,6 +873,7 @@ MIGRATIONS = (
     Migration(V10_SCHEMA_VERSION, V10_SOURCE_ID, V10_MIGRATION_CHECKSUM, "_execute_v10_migration"),
     Migration(V11_SCHEMA_VERSION, V11_SOURCE_ID, V11_MIGRATION_CHECKSUM, "_execute_v11_migration"),
     Migration(V12_SCHEMA_VERSION, V12_SOURCE_ID, V12_MIGRATION_CHECKSUM, "_execute_v12_migration"),
+    Migration(V13_SCHEMA_VERSION, V13_SOURCE_ID, V13_MIGRATION_CHECKSUM, "_execute_v13_migration"),
 )
 
 
@@ -1044,6 +1068,11 @@ def _execute_v11_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v12_migration(conn: sqlite3.Connection) -> None:
     for statement in V12_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v13_migration(conn: sqlite3.Connection) -> None:
+    for statement in V13_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 

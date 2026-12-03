@@ -13,6 +13,7 @@ from cairn.server.app import app
 from cairn.server.models import PublishFactRequest
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
+from test_decision_automation import seed_historical_execute_decision_overlap
 
 
 @pytest.fixture
@@ -766,11 +767,12 @@ def test_live_fact_during_decision_leaves_knowledge_pending_after_atomic_apply(
 ) -> None:
     project_id = _project(client, "decision")
     step_id, execute_claim = _claim(client, project_id, "decision")
-    decision = client.post(
-        f"/projects/{project_id}/decisions/claim",
-        headers={"Idempotency-Key": "decision-claim"},
-        json={"worker": "decider", "trigger": "test"},
-    )
+    with seed_historical_execute_decision_overlap(execute_claim.headers["X-Rabbit-Execution-Id"]):
+        decision = client.post(
+            f"/projects/{project_id}/decisions/claim",
+            headers={"Idempotency-Key": "decision-claim"},
+            json={"worker": "decider", "trigger": "test"},
+        )
     assert decision.status_code == 200, decision.text
     published = _publish(
         client, project_id, step_id, execute_claim, "decision-live-fact",

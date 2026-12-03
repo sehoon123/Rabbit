@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError, wait
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -49,6 +50,7 @@ from cairn.server.app import app
 from cairn.server.models import DecisionState, DispatcherLocalReapCandidate, Fact, PlanDeltaRequest, ProjectDetail, ProjectMeta, ProjectSummary, Settings, Step
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
+from test_decision_automation import seed_historical_execute_decision_overlap
 
 
 class InProcessClient:
@@ -1349,7 +1351,7 @@ def test_mock_scheduler_runs_decide_execute_decide_complete_chain(http_client: T
     assert cleanup_event_count == cleanup_confirmed_count == 0
 
 
-def test_execute_completion_mid_decide_rejects_new_step_with_stale_decision_fence(
+def test_execute_completion_precedes_fresh_decision_snapshot_and_unrelated_apply(
     http_client: TestClient,
 ) -> None:
     client = InProcessClient(http_client)
@@ -1359,28 +1361,87 @@ def test_execute_completion_mid_decide_rejects_new_step_with_stale_decision_fenc
     step_id = created.data["id"]
     execute = client.claim_step(project_id, step_id, "counter", "claim-count")
     assert execute.ok, execute.text
+    execute_identity = ExecuteIdentity.from_headers(execute.headers)
+    [before] = client.list_projects()
+
+    def assert_decision_waits() -> None:
+        deferred = client.claim_decision(project_id, "planner", "initial", "claim-plan")
+        assert deferred.status_code == 409, deferred.text
+        assert deferred.data["detail"]["code"] == "EXECUTIONS_ACTIVE"
+        [waiting] = client.list_projects()
+        assert waiting.decide_generation == before.decide_generation
+
+    assert_decision_waits()  # Claimed, but the worker has not started yet.
+    heartbeat = client.step_heartbeat(project_id, step_id, "counter", execute_identity)
+    assert heartbeat.ok, heartbeat.text
+    assert_decision_waits()  # Running; existing Execute authority still works.
+    concluded = client.conclude_step(
+        project_id, step_id, "counter", "Counted two rows", execute_identity, "commit-count",
+    )
+    assert concluded.ok, concluded.text
+    [ready] = client.list_projects()
+    assert ready.planning_revision > before.planning_revision
+
+    decision = client.claim_decision(project_id, "planner", "initial", "claim-plan")
+    assert decision.ok and isinstance(decision.data, DecisionClaim), decision.text
+    frozen = decision.data.identity
+    assert frozen.planning_revision == ready.planning_revision
+    snapshot = ProjectDetail.model_validate_json(client.get_decision_snapshot(project_id, frozen))
+    [finished_step] = snapshot.steps
+    assert finished_step.id == step_id and finished_step.to is not None
+    # The proposed Step only references the origin, not the new Fact.
+    plan = PlanDeltaRequest.model_validate({
+        "basis": frozen.basis(),
+        "steps": [{"client_key": "sum", "from": ["origin"], "description": "Sum fixture rows"}],
+    })
+    applied = client.apply_plan(project_id, frozen, plan, "apply-plan")
+    assert applied.ok, applied.text
+    assert set(applied.data.created_steps) == {"sum"}
+
+
+def test_all_duplicate_plan_succeeds_without_retriggering_decision(http_client: TestClient) -> None:
+    client = InProcessClient(http_client)
+    project_id = _create_project(http_client)
+    created = client.create_step(project_id, ["origin"], "Count fixture rows", "operator")
+    assert created.ok, created.text
+    step_id = created.data["id"]
+    execute = client.claim_step(project_id, step_id, "counter", "claim-count")
+    assert execute.ok, execute.text
+    released = client.release_step(
+        project_id, step_id, "counter", ExecuteIdentity.from_headers(execute.headers), "release-count",
+    )
+    assert released.ok, released.text
+    # A quarantined Step is not runnable, but still open for deduplication.
+    assert client.get_project(project_id).reconciliation_required_step_ids == [step_id]
+
     decision = client.claim_decision(project_id, "planner", "initial", "claim-plan")
     assert decision.ok and isinstance(decision.data, DecisionClaim), decision.text
     frozen = decision.data.identity
     plan = PlanDeltaRequest.model_validate({
         "basis": frozen.basis(),
-        "steps": [{"client_key": "sum", "from": ["origin"], "description": "Sum fixture rows"}],
+        "steps": [{"client_key": "retry-count", "from": ["origin"], "description": "Count fixture rows"}],
     })
-
-    # The proposed Step only references the frozen origin, not the new Fact.
-    concluded = client.conclude_step(
-        project_id, step_id, "counter", "Counted two rows",
-        ExecuteIdentity.from_headers(execute.headers), "commit-count",
-    )
-    assert concluded.ok, concluded.text
-    [summary] = client.list_projects()
-    assert summary.planning_revision > frozen.planning_revision
-
     applied = client.apply_plan(project_id, frozen, plan, "apply-plan")
-    assert applied.status_code == 409, applied.text
-    assert applied.data["detail"]["code"] == "STALE_DECISION_FENCE"
-    [only_step] = client.get_project(project_id).steps
-    assert only_step.id == step_id and only_step.to is not None
+    assert applied.ok, applied.text
+    assert applied.data.created_steps == {}
+    assert applied.data.skipped_duplicate_step_keys == ["retry-count"]
+    assert applied.data.planning_revision == frozen.planning_revision
+    replay = client.apply_plan(project_id, frozen, plan, "apply-plan")
+    assert replay.ok and replay.data == applied.data, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+    loop = _loop(
+        _config(decide=_phase("steps"), execute=_phase("fact")), client, LocalContainerManager(),
+    )
+    try:
+        for _ in range(2):
+            _dispatch_and_wait(loop)
+            [summary] = client.list_projects()
+            assert summary.decide_generation == frozen.generation
+            assert not summary.decision_event_pending
+        assert [step.id for step in client.get_project(project_id).steps] == [step_id]
+    finally:
+        loop.close()
 
 
 def test_mock_scheduler_defers_knowledge_decide_until_ready_queue_needs_top_up(
@@ -2466,14 +2527,16 @@ def test_decision_context_budget_block_outlives_release_until_context_inputs_cha
         assert result.ok, result.text
         steps.append(result.data["id"])
     title_path = f"/projects/{pid}/title"
+    execution = None
     if change == "title":
         assert http_client.put(title_path, json={"title": "x" * 3000}).status_code == 200
     elif change == "lease-expiry":
         claimed = client.claim_step(pid, steps[0], "x" * 3000, "execute-claim")
         assert claimed.ok, claimed.text
         execution = ExecuteIdentity.from_headers(claimed.headers)
-    [before_release] = client.list_projects()
-    assert not loop._try_dispatch_project(before_release)
+    with seed_historical_execute_decision_overlap(execution.execution_id) if execution else nullcontext():
+        [before_release] = client.list_projects()
+        assert not loop._try_dispatch_project(before_release)
     oversized = loop.decision_recovery.load(pid)
     assert oversized["status"] == "release_pending"
     assert oversized["context_budget_failure"].startswith("required Decide ")
@@ -2502,6 +2565,7 @@ def test_decision_context_budget_block_outlives_release_until_context_inputs_cha
     elif change == "title":
         assert http_client.put(title_path, json={"title": "short title"}).status_code == 200
     else:
+        assert execution is not None
         _set_clock_past_lease(monkeypatch, execution.lease_expires_at)
     [amended] = client.list_projects()
     if change == "planning":

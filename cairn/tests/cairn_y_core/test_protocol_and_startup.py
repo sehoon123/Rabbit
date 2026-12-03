@@ -20,6 +20,7 @@ from cairn.dispatcher.protocol.client import (
     ProtocolError,
     SchedulingMetadataUnavailable,
     validate_decision_state_response,
+    validate_execute_heartbeat_response,
     validate_scheduling_project_response,
 )
 from cairn.dispatcher.runtime.cleanup_delivery import (
@@ -53,7 +54,7 @@ from cairn.dispatcher.runtime.startup_healthcheck import (    StartupHealthcheck
 )
 from cairn.server import db
 from cairn.server.models import DispatcherLocalReapCandidate, PlanDeltaRequest, ProjectDetail, ProjectSummary
-from conftest import make_config, make_project, make_step
+from conftest import make_config, make_execute_identity, make_project, make_step
 
 
 def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch) -> None:
@@ -65,7 +66,7 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
     second = runner.invoke(main, ["migrate", "--db-path", str(path)])
 
     assert first.exit_code == 0, first.output
-    assert "migration 12 applied" in first.output
+    assert "migration 13 applied" in first.output
     assert second.exit_code == 0, second.output
     assert "already current" in second.output
     with db.get_conn() as conn:
@@ -85,7 +86,26 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
         (db.V10_SCHEMA_VERSION, db.V10_SOURCE_ID, db.V10_MIGRATION_CHECKSUM),
         (db.V11_SCHEMA_VERSION, db.V11_SOURCE_ID, db.V11_MIGRATION_CHECKSUM),
         (db.V12_SCHEMA_VERSION, db.V12_SOURCE_ID, db.V12_MIGRATION_CHECKSUM),
+        (db.V13_SCHEMA_VERSION, db.V13_SOURCE_ID, db.V13_MIGRATION_CHECKSUM),
     ]
+
+
+def test_execute_heartbeat_keeps_exact_legacy_step_projection() -> None:
+    identity = make_execute_identity()
+    headers = identity.request_headers() | {
+        "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,
+        "X-Rabbit-Knowledge-Revision": "0", "X-Rabbit-Planning-Revision": "0",
+        "X-Rabbit-Event-Seq": "1", "X-Rabbit-Receipt-Replayed": "true",
+    }
+    step = make_step()
+    step.last_heartbeat_at = step.created_at
+    body = step.model_dump(mode="json", by_alias=True)
+    args = {"step_id": step.id, "worker": step.worker, "identity": identity}
+    assert validate_execute_heartbeat_response(body, headers, **args) == identity
+
+    for malformed in (body | {"test_key": None}, {key: value for key, value in body.items() if key != "goal_id"}):
+        with pytest.raises(ValueError, match="heartbeat Step fields are malformed"):
+            validate_execute_heartbeat_response(malformed, headers, **args)
 
 
 def test_runtime_root_uses_persistent_override_or_config_directory(tmp_path, monkeypatch) -> None:

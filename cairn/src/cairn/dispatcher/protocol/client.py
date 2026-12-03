@@ -43,6 +43,7 @@ from cairn.server.models import (
     RuntimeLifecycleEventResponse,
     Settings,
     Step,
+    TEST_IDENTITY_FIELDS,
     TestResult,
 )
 
@@ -342,18 +343,19 @@ def validate_plan_commit_response(
     commit = PlanCommit.model_validate(data, strict=True)
     returned = DecisionIdentity.from_headers(headers)
     expected_step_keys = {step.client_key for step in delta.steps}
+    reported_step_keys = commit.created_steps.keys() | set(commit.skipped_duplicate_step_keys or [])
     expected_goal_keys = {
         change.client_key for change in delta.sub_goals if hasattr(change, "client_key")
     }
     is_terminal_limitation = delta.no_op is not None and delta.no_op.kind == "terminal_limitation"
-    advances_planning = bool(delta.steps or delta.step_updates or delta.sub_goals or delta.completion)
+    advances_planning = bool(commit.created_steps or delta.step_updates or delta.sub_goals or delta.completion)
     if (
         not returned.same_fence(identity)
         or commit.execution_id != identity.execution_id
         or commit.project.id != project_id
         or commit.project.decide is not None
         or commit.outcome != ("incomplete" if is_terminal_limitation else "planned")
-        or set(commit.created_steps) != expected_step_keys
+        or reported_step_keys != expected_step_keys
         or set(commit.created_goals) != expected_goal_keys
         or commit.acknowledged_knowledge_revision != identity.knowledge_revision
         or commit.acknowledged_decision_event_seq != identity.event_seq
@@ -519,7 +521,9 @@ def validate_execute_command_headers(
 def validate_execute_heartbeat_response(
     data: Any, headers: Mapping[str, str], *, step_id: str, worker: str, identity: ExecuteIdentity,
 ) -> ExecuteIdentity:
-    if not isinstance(data, dict) or set(data) != {field.alias or name for name, field in Step.model_fields.items()}:
+    # Heartbeats retain their exact Step projection from before audit metadata was added.
+    fields = {field.alias or name for name, field in Step.model_fields.items()} - TEST_IDENTITY_FIELDS
+    if not isinstance(data, dict) or data.keys() != fields:
         raise ValueError("Execute heartbeat Step fields are malformed")
     step = Step.model_validate(data, strict=True)
     _, renewed = validate_execute_command_headers(headers, identity)
