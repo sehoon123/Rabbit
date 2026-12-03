@@ -5003,6 +5003,7 @@ def _partition_step_creates(
     steps: list[PlanStepCreate],
 ) -> tuple[list[PlanStepCreate], list[str]]:
     seen: set[tuple[str, str | None, str, tuple[str, ...]]] = set()
+    seen_test_keys: set[str] = set()
     steps_to_create: list[PlanStepCreate] = []
     skipped_keys: list[str] = []
     for proposed in steps:
@@ -5011,7 +5012,12 @@ def _partition_step_creates(
         if key in seen:
             skipped_keys.append(proposed.client_key)
             continue
+        if proposed.test_key is not None and proposed.test_key in seen_test_keys:
+            skipped_keys.append(proposed.client_key)
+            continue
         seen.add(key)
+        if proposed.test_key is not None:
+            seen_test_keys.add(proposed.test_key)
         open_steps = conn.execute(
             "SELECT id FROM steps WHERE project_id = ? AND goal_id IS ? AND description = ? "
             "AND to_fact_id IS NULL AND concluded_at IS NULL AND abandoned = 0",
@@ -5025,8 +5031,17 @@ def _partition_step_creates(
             for step in open_steps
         ):
             skipped_keys.append(proposed.client_key)
-        else:
-            steps_to_create.append(proposed)
+            continue
+        if proposed.test_key is not None:
+            existing_test = conn.execute(
+                "SELECT id FROM steps WHERE project_id = ? AND test_key = ? "
+                "AND to_fact_id IS NULL AND concluded_at IS NULL AND abandoned = 0 LIMIT 1",
+                (project_id, proposed.test_key),
+            ).fetchone()
+            if existing_test is not None:
+                skipped_keys.append(proposed.client_key)
+                continue
+        steps_to_create.append(proposed)
     return steps_to_create, skipped_keys
 
 
@@ -6975,8 +6990,9 @@ def apply_plan_delta(
                     conn,
                     "INSERT INTO steps "
                     "(id, project_id, to_fact_id, description, goal_id, priority, creator, worker, "
-                    "last_heartbeat_at, created_at, concluded_at, abandoned) "
-                    "VALUES (?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0)",
+                    "last_heartbeat_at, created_at, concluded_at, abandoned, "
+                    "test_key, test_question, test_method, test_condition_fact_ids) "
+                    "VALUES (?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0, ?, ?, ?, ?)",
                     (
                         step_id,
                         project_id,
@@ -6985,6 +7001,11 @@ def apply_plan_delta(
                         proposed.priority,
                         execution["worker"],
                         now,
+                        proposed.test_key,
+                        proposed.test_question,
+                        proposed.test_method,
+                        json.dumps(proposed.test_condition_fact_ids, separators=(",", ":"))
+                        if proposed.test_condition_fact_ids is not None else None,
                     ),
                 )
                 _executemany_graph_write(

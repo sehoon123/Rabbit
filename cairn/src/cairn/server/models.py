@@ -2066,6 +2066,23 @@ class PlanStepCreate(_StrictPlanModel):
     description: str = Field(min_length=1, max_length=16 * 1024)
     goal_id: str | None = Field(default=None, min_length=1, max_length=256)
     priority: int = Field(default=0, ge=-_IJSON_MAX_INTEGER, le=_IJSON_MAX_INTEGER)
+    test_key: _TestKey | None = None
+    test_question: _TestText | None = None
+    test_method: _TestText | None = None
+    test_condition_fact_ids: _TestConditionFactIds | None = None
+
+    @model_validator(mode="after")
+    def validate_step_test_identity(self) -> "PlanStepCreate":
+        if self.test_key is None:
+            if any(value is not None for value in (self.test_question, self.test_method, self.test_condition_fact_ids)):
+                raise ValueError("test identity requires a test_key")
+        elif self.test_question is None or self.test_condition_fact_ids is None:
+            raise ValueError("test identity requires a question and condition Fact IDs")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_test_identity(self, handler):
+        return _omit_null_test_fields(handler(self), TEST_IDENTITY_FIELDS)
 
     @field_validator("client_key", "goal_id")
     @classmethod

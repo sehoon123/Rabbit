@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 LEGACY_SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v1"
 GROUPED_HISTORY_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v2"
-SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v3"
+SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v4"
 SelectedDecisionContextPolicy = Literal[
     "rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2", "rabbit:decision-context:selected-v3",
 ]
@@ -331,6 +331,9 @@ def build_selected_decision_context(
     test_results = _test_result_index(test_result_facts, superseded_ids)
     if test_results:
         index["test_results"] = test_results
+    finding_summary = _finding_summary_index(snapshot.findings)
+    if finding_summary:
+        index["finding_summary"] = finding_summary
     legacy_test_history = (
         _legacy_grouped_test_history(snapshot.facts, superseded_ids)
         if policy == GROUPED_HISTORY_DECISION_CONTEXT_POLICY else ()
@@ -546,6 +549,36 @@ def _rank_facts(facts: list[Fact], urgent_ids: set[str], depths: dict[str, int])
         return 4, 0
 
     return sorted(newest, key=rank)
+
+
+MAX_FINDING_SUMMARY_ENTRIES = 32
+MAX_FINDING_SUMMARY_UTF8_BYTES = 4096
+
+
+def _finding_summary_index(findings: list) -> list[dict[str, Any]]:
+    """Compact identity lines for representative findings, bounded and deterministic."""
+    summary: list[dict[str, Any]] = []
+    total = 0
+    for finding in sorted(findings, key=lambda f: f.id):
+        data = finding.data if isinstance(finding.data, dict) else {}
+        endpoint = data.get("url") or data.get("endpoint") or ""
+        vuln_class = data.get("vulnerability_class") or finding.kind or ""
+        entry = {
+            "finding_id": finding.id,
+            "title": finding.title[:128],
+            "severity": finding.severity,
+            "endpoint": str(endpoint)[:128],
+            "vulnerability_class": str(vuln_class)[:64],
+            "fact_id": finding.fact_id,
+        }
+        entry_size = len(json.dumps(entry, separators=(",", ":")).encode("utf-8"))
+        if total + entry_size > MAX_FINDING_SUMMARY_UTF8_BYTES:
+            break
+        if len(summary) >= MAX_FINDING_SUMMARY_ENTRIES:
+            break
+        summary.append(entry)
+        total += entry_size
+    return summary
 
 
 def _test_result_index(ranked: Iterable[Fact], superseded_ids: set[str]) -> list[dict[str, Any]]:
