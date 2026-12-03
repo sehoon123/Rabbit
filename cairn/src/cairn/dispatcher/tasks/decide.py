@@ -24,9 +24,11 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.decision_recovery import (
     DecisionRecoveryStore,
+    mark_decision_review_required,
     persist_decision_admission_failure,
 )
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
+from cairn.dispatcher.runtime.project_review import PROJECT_REVIEW_REQUIRED, project_review_refusal
 from cairn.dispatcher.runtime.runtime_terminal import (
     begin_cleanup_observation,
     cleanup_owner_digest,
@@ -44,6 +46,7 @@ from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.tasks.common import (
     cancel_reason,
     did_timeout,
+    project_review_blocks_work,
     run_worker_process,
     stage_worker_prompt,
     task_healthcheck_enabled,
@@ -402,6 +405,9 @@ def _apply_pending(
         record.clear()
         record.update(completed)
         return "success"
+    if project_review_refusal(response.status_code, response.data) is not None:
+        # Keep the exact body and key as evidence, but do not release into another Decide.
+        return mark_decision_review_required(store, record)
     if response.status_code == 0 or response.status_code >= 500:
         record.update(
             status="commit_pending",
@@ -1036,6 +1042,8 @@ def _run_decide_task(
             record.update(status="needs_attention", reason="invalid_task_recovery_state")
             recovery_store.save(record)
             return "needs_attention"
+        if project_review_blocks_work(cancellation):
+            return mark_decision_review_required(recovery_store, record)
         if record.get("version") != 2:
             record.update(status="needs_attention", reason="legacy_context_unpinned")
             recovery_store.save(record)
@@ -1065,6 +1073,8 @@ def _run_decide_task(
                 reason="decision_context_pin_mismatch",
             )
 
+        if project_review_blocks_work(cancellation):
+            return mark_decision_review_required(recovery_store, record)
         if cancellation.is_cancelled:
             return _release_pending(client, recovery_store, record, identity, "cancelled")
         if config.runtime.execution == "local":
@@ -1086,19 +1096,20 @@ def _run_decide_task(
             client, recovery_store, record, identity,
         )
         if refreshed_identity is None:
-            return (
-                "needs_attention"
-                if record.get("status") == "needs_attention"
-                else "heartbeat_pending"
-            )
+            if record.get("reason") == PROJECT_REVIEW_REQUIRED:
+                return PROJECT_REVIEW_REQUIRED
+            return "needs_attention" if record.get("status") == "needs_attention" else "heartbeat_pending"
         identity = refreshed_identity
         lease = HeartbeatLease.for_decision(
             client, project_id, worker.name, identity, config.runtime.interval,
+            project_review_required=lambda: project_review_blocks_work(cancellation),
         )
         lease.start()
         lease_started = True
 
         def stop_setup_if_unavailable() -> str | None:
+            if project_review_blocks_work(cancellation, lease):
+                return mark_decision_review_required(recovery_store, record)
             if cancellation.is_cancelled:
                 return _release_pending(
                     client, recovery_store, record, identity, "cancelled",
@@ -1196,6 +1207,9 @@ def _run_decide_task(
 
             def admit_process_start() -> bool:
                 nonlocal identity, pre_start_outcome
+                if project_review_blocks_work(cancellation, lease):
+                    pre_start_outcome = mark_decision_review_required(recovery_store, record)
+                    return False
                 if cancellation.is_cancelled:
                     pre_start_outcome = _release_pending(
                         client, recovery_store, record, identity, "cancelled",
@@ -1211,12 +1225,15 @@ def _run_decide_task(
                 )
                 if final_identity is None:
                     pre_start_outcome = (
-                        "needs_attention"
-                        if record.get("status") == "needs_attention"
+                        PROJECT_REVIEW_REQUIRED if record.get("reason") == PROJECT_REVIEW_REQUIRED
+                        else "needs_attention" if record.get("status") == "needs_attention"
                         else "heartbeat_pending"
                     )
                     return False
                 identity = final_identity
+                if project_review_blocks_work(cancellation, lease):
+                    pre_start_outcome = mark_decision_review_required(recovery_store, record)
+                    return False
                 if cancellation.is_cancelled:
                     pre_start_outcome = _release_pending(
                         client, recovery_store, record, identity, "cancelled",
@@ -1297,6 +1314,8 @@ def _run_decide_task(
                 record.update(cleanup_updates)
                 recovery_store.save(record)
 
+        if project_review_blocks_work(cancellation, lease):
+            return mark_decision_review_required(recovery_store, record)
         cancelled = cancel_reason(result, cancellation)
         if cancelled is not None:
             return _release_pending(
@@ -1353,6 +1372,8 @@ def _run_decide_task(
                 client, recovery_store, record, identity, "parse_failed",
             )
 
+        if project_review_blocks_work(cancellation, lease):
+            return mark_decision_review_required(recovery_store, record)
         # This exact body/key pair is now the only permitted write recovery.
         record.update(
             status="commit_pending",

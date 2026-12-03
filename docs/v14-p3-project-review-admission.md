@@ -1,7 +1,8 @@
-# V14 packages 3–5: project review admission, writes and lifecycle fences
+# V14 packages 3–6: project review authority fences and dispatcher interlock
 
-This is a server authority brake, not a launch interlock. V16 installs the
-server-owned membership marker but enrolls no project. The coordinated release
+The server admission brake owns authority. The dispatcher interlock below adds
+suppression, not permission. V16 installs the server-owned membership marker
+but enrolls no project. The coordinated release
 procedure (and later operator tooling) owns explicit enrollment with a verified
 coverage cut. Membership survives until whole-project deletion and is independent
 of the review ledger. An absent marker after a successful lookup preserves legacy
@@ -112,11 +113,39 @@ Decide trigger after Resume. P5 does not fabricate a Fact, decrement the
 acknowledgement below zero, or emit a synthetic continuation. P8 owns operator
 review and closure, which do not require Decide and must also work at K=0.
 
+## P6 dispatcher interlock matrix
+
+The server fence remains the authority. `/projects` adds a negative-only
+`project_review_held` field to `ProjectSummary`: persisted `held`,
+`under_review` and `closed` suppress dispatch; `false` or absent never grants
+it. A typed `409 PROJECT_REVIEW_REQUIRED` with `retryable: false`
+latches denial for that project instance even before the next summary. It is
+not `STALE_DECISION_FENCE`, a worker rejection, or a retryable transport error.
+`hold_persisted: false` still suppresses dispatch but does not establish a hold.
+
+| Dispatcher path | Decision under review | Proof / preservation | Source anchor |
+| --- | --- | --- | --- |
+| Fresh Decide and Execute claims | Skip known blocked instances; a typed refusal makes the exact claim journal terminal without backoff or a new key | Existing claim receipt identity and server checks unchanged | `dispatcher/scheduler/loop.py:_try_dispatch_project` / `_dispatch_decision` / `_dispatch_execute` |
+| Decide snapshot/running recovery and Execute submit/summary recovery | No recovery launch or lease renewal after known denial; each process start still requires fresh fenced admission | A successful claim receipt only binds an execution. It never permits a launch after the hold. | `dispatcher/tasks/decide.py:_run_decide_task` / `_admit_running_decision`, `dispatcher/tasks/execute.py:_run_execute_task_once` / `_run_pi_sdk_task`, `dispatcher/runtime/heartbeat.py:HeartbeatLease` |
+| Execute fallback summary and format repair | No model launch under review, even for summarization; the pre-spawn server check is also required here | Frozen output can still use the existing receipt recovery below | `dispatcher/tasks/execute.py:_try_conclude_fallback` / `_run_process` |
+| Pending Decide Apply/Release, Execute Conclude, runtime terminal and cleanup | No process, heartbeat, or new claim in these lanes | Historically valid exact receipts and trusted proof retain their checks. Fresh Apply/Conclude with no receipt can still receive a terminal refusal; retain the original journal, do not retry the write. | `dispatcher/scheduler/loop.py:_try_dispatch_decision_receipt` / `_try_dispatch_execute_commit_replay` / `_try_dispatch_runtime_event`, `dispatcher/tasks/decide.py:_apply_pending`, `dispatcher/tasks/execute.py:run_execute_commit_replay` |
+| Existing in-flight work | Request local cancellation. For an active project with a confirmed hold, use the existing authenticated, epoch-bound Stop route once per instance/epoch in the dispatcher, with a stable idempotency key | Neither Stop, a returned task, nor lease expiry proves exit. The internal status `project_reviews` exposes `cleanup_unconfirmed` until proof-aware status clears it; an unacknowledged cancellation remains an escalation. | `dispatcher/scheduler/loop.py:_contain_project_reviews`, `dispatcher/internal_api.py:build_status_snapshot`, `server/routers/projects.py:list_projects` / `update_project_status` |
+
+Between a server hold commit and dispatcher observation, an old summary,
+current execution state or successful receipt still gives no new authority.
+The server refuses the next fresh command, including the independent heartbeat
+immediately before process release. The dispatcher view, latch and cancellation
+are defense in depth, not an atomic fence on an already-started or concurrently
+releasing external process. No Stop or cleanup receipt is manufactured by the
+dispatcher. The Stop reservation is in memory: after an unconfirmed Stop
+and a restart, a still-active held instance may send once with the same key
+and expected epoch. The server can apply the missing transition or replay it
+without another effect. P13 owns the full containment race and restart suite.
+
 ## Deferred authority and operator paths
 
-| Owner | Deliberately unchanged in P5 | Source anchor |
+| Owner | Deliberately unchanged in P6 | Source anchor |
 | --- | --- | --- |
-| P6 | Dispatcher initial launches, in-flight containment through authenticated Stop, recovery relaunches and fallback summarization. Keep receipt-only and cleanup recovery separate from process launch. | `dispatcher/scheduler/loop.py:_try_dispatch_project` / `_try_dispatch_runtime_event`, `dispatcher/tasks/decide.py:_run_decide_task` / `run_decision_receipt_recovery` / `run_decision_cleanup_recovery`, `dispatcher/tasks/execute.py:run_execute_task` / `_try_conclude_fallback` |
 | P7 | Completed-Goal claim filter and availability/quarantine parity, without changing frozen plan predicates. | `server/executions.py:check_execute_claim_target`, `server/routers/projects.py:get_project_lifecycle` |
 | P8 | Compact operator report, revision- and receipt-bound review transitions, and irrevocable review dispositions; no review action re-arms work. Existing lifecycle projection is unchanged. | `server/project_review.py:read_review_ledger`, `server/routers/projects.py:get_project_lifecycle`, `server/routers/steps.py:decline_step_retry` |
 

@@ -25,6 +25,7 @@ from cairn.dispatcher.runtime.fs import (
     restrict_private_directory,
 )
 from cairn.dispatcher.runtime.heartbeat import is_definitive_heartbeat_rejection
+from cairn.dispatcher.runtime.project_review import PROJECT_REVIEW_REQUIRED, project_review_refusal
 from cairn.dispatcher.runtime.runtime_terminal import validate_cleanup_observation
 from cairn.server.models import (
     PlanDeltaRequest,
@@ -78,6 +79,12 @@ _ALLOWED_FIELDS = {
 }
 
 
+def mark_decision_review_required(store: DecisionRecoveryStore, record: dict) -> str:
+    record.update(status="needs_attention", reason=PROJECT_REVIEW_REQUIRED, retry_after=0)
+    store.save(record)
+    return PROJECT_REVIEW_REQUIRED
+
+
 def persist_decision_admission_failure(
     store: DecisionRecoveryStore,
     record: dict,
@@ -85,6 +92,9 @@ def persist_decision_admission_failure(
     reason: str,
     heartbeat: ApiResult | None = None,
 ) -> None:
+    if heartbeat is not None and project_review_refusal(heartbeat.status_code, heartbeat.data) is not None:
+        mark_decision_review_required(store, record)
+        return
     attempts = record.get("authority_attempts", 0) + 1
     authority_lost = heartbeat is not None and is_definitive_heartbeat_rejection(heartbeat)
     exhausted = attempts >= _DECISION_ADMISSION_ATTEMPT_LIMIT

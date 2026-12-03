@@ -54,11 +54,19 @@ from cairn.dispatcher.runtime.cleanup_recovery import (
 )
 from cairn.dispatcher.runtime.decision_recovery import (
     DecisionRecoveryStore,
+    mark_decision_review_required,
     persist_decision_admission_failure,
 )
 from cairn.dispatcher.runtime.fs import local_dispatcher_lock
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.local_process import LocalProcess
+from cairn.dispatcher.runtime.project_review import (
+    PROJECT_REVIEW_REQUIRED,
+    ProjectInstance,
+    ProjectReviewInterlock,
+    project_instance,
+    project_review_refusal,
+)
 from cairn.dispatcher.runtime.runtime_terminal import cleanup_payload
 from cairn.dispatcher.runtime.startup_healthcheck import (
     format_failure_summary,
@@ -90,6 +98,7 @@ from cairn.server.models import (
     PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
     DecisionState,
     ProjectDetail,
+    ProjectMeta,
     ProjectSummary,
     Step,
 )
@@ -154,8 +163,11 @@ class DispatcherLoop:
     def __init__(self, config_path: Path):
         self.config_path = config_path
         self.config = DispatchConfig.load(config_path)
+        self._project_review = ProjectReviewInterlock()
+        self._review_summaries: list[ProjectSummary] = []
         self.client = CairnClient(
             self.config.server,
+            project_review=self._project_review,
             **({"dispatcher_local_reap": True} if self.config.dispatcher_local_reap_enabled else {}),
         )
         namespace = hashlib.sha256(str(self.config.server).encode()).hexdigest()[:16]
@@ -330,7 +342,7 @@ class DispatcherLoop:
             "cancelled": "released",
             "unhealthy": "failed",
         }.get(outcome, outcome)
-        if normalized not in {"success", "failed", "rejected", "released"}:
+        if normalized not in {"success", "failed", "rejected", "released", PROJECT_REVIEW_REQUIRED}:
             normalized = "failed"
         self.task_history.append(
             {
@@ -366,8 +378,11 @@ class DispatcherLoop:
 
     def close(self, *, drain: bool = False) -> None:
         pending = {future for future in self.futures if not future.done()}
-        # --once may finish its batch, but still honors a terminal stop signal.
-        while drain and pending and not self._shutdown_requested:
+        # --once may learn of a review denial from its own in-flight batch.
+        while drain and not self._shutdown_requested:
+            self._contain_project_reviews(getattr(self, "_review_summaries", []))
+            if not pending:
+                break
             _, pending = wait(pending, timeout=0.2)
         self.request_shutdown()
         for future in pending:
@@ -412,9 +427,15 @@ class DispatcherLoop:
                     self._reap_futures()
                     self._reap_cleanup_futures()
                     self._reap_diagnostic_future()
+                    self._cancel_reviewed_tasks()
                     summaries = self.client.list_projects()
                     self._refresh_runtime_projects(summaries)
+                    project_review = getattr(self, "_project_review", None)
+                    if project_review is not None:
+                        project_review.observe_summaries(summaries)
+                        self._review_summaries = summaries
                     self._cancel_inactive_tasks(summaries)
+                    self._contain_project_reviews(summaries)
                     if self._shutdown_requested:
                         break
                     if not self._reconcile_linux_cleanup():
@@ -437,6 +458,7 @@ class DispatcherLoop:
                         )
                     self._queue_container_cleanups(summaries)
                     self._dispatch_available(summaries)
+                    self._contain_project_reviews(summaries)
                     if not self._shutdown_requested:
                         self._queue_execute_trace_sweep()
                 except requests.RequestException as exc:
@@ -1733,6 +1755,9 @@ class DispatcherLoop:
         return True
 
     def _try_dispatch_project(self, summary: ProjectSummary) -> bool:
+        # Scheduler-wide receipt, runtime event and cleanup passes remain separate.
+        if summary.project_review_held or self._project_review_blocks(summary):
+            return False
         container_name = self.container_manager.container_name(summary.id)
         if container_name in self._cleanup_pending:
             return False
@@ -2106,7 +2131,7 @@ class DispatcherLoop:
         *,
         record: dict | None = None,
     ) -> bool:
-        if self._shutdown_requested:
+        if self._shutdown_requested or summary.project_review_held or self._project_review_blocks(project.project):
             return False
         store = self.decision_recovery
         if (
@@ -2200,7 +2225,7 @@ class DispatcherLoop:
                 retry_after=0,
             )
             store.save(record)
-            if self._shutdown_requested:
+            if self._shutdown_requested or self._project_review_blocks(project.project):
                 return False
             claim = self.client.claim_decision(
                 project.project.id,
@@ -2208,6 +2233,9 @@ class DispatcherLoop:
                 record["trigger"],
                 record["claim_key"],
             )
+            if self._record_project_review_refusal(project_instance(project.project), claim):
+                mark_decision_review_required(store, record)
+                return False
             if not claim.ok:
                 detail = claim.data.get("detail") if isinstance(claim.data, dict) else None
                 projection_error = _project_evidence_projection_unavailable(
@@ -2359,6 +2387,8 @@ class DispatcherLoop:
                     )
                 store.save(record)
                 return False
+            if self._project_review_blocks(project.project):
+                return False
             try:
                 heartbeat = self.client.heartbeat_decision(
                     project.project.id, worker.name, identity,
@@ -2369,6 +2399,7 @@ class DispatcherLoop:
                 )
                 return False
             if not heartbeat.ok:
+                self._record_project_review_refusal(project_instance(project.project), heartbeat)
                 persist_decision_admission_failure(
                     store, record, reason=f"authority_heartbeat_unresolved:{heartbeat.status_code}",
                     heartbeat=heartbeat,
@@ -2499,9 +2530,9 @@ class DispatcherLoop:
         else:
             return False
 
-        if self._shutdown_requested:
+        if self._shutdown_requested or self._project_review_blocks(project.project):
             return False
-        cancellation = TaskCancellation(shutdown_requested=lambda: self._shutdown_requested)
+        cancellation = self._task_cancellation(project.project)
         try:
             future = self.executor.submit(
                 run_decide_task,
@@ -2675,6 +2706,11 @@ class DispatcherLoop:
             defer_read()
             return None
 
+        if self._record_project_review_refusal((record["project_id"], record["instance"][0]), receipt):
+            self.step_recovery.save_if_digest({
+                **record, "status": "needs_attention", "reason": PROJECT_REVIEW_REQUIRED, "retry_after": 0,
+            }, checkpoint_digest)
+            return None
         if (
             receipt.uncertain or receipt.status_code in {0, 408, 425, 429} or receipt.status_code >= 500
             or 300 <= receipt.status_code < 400
@@ -2718,7 +2754,7 @@ class DispatcherLoop:
         *,
         fresh_claim_allowed: bool,
     ) -> bool:
-        if self._shutdown_requested:
+        if self._shutdown_requested or self._project_review_blocks(project.project):
             return False
         store = getattr(self, "step_recovery", None)
         record = store.for_step(project, step) if store else None
@@ -2799,12 +2835,12 @@ class DispatcherLoop:
                 if receipt is None or self._checkpoint_digest_for_record(store, record) != expected_submit_digest:
                     return False
             try:
-                if self._shutdown_requested:
+                if self._shutdown_requested or self._project_review_blocks(project.project):
                     return False
                 tool_recovery_path = self._tool_recovery_path(identity, worker)
-                if self._shutdown_requested:
+                if self._shutdown_requested or self._project_review_blocks(project.project):
                     return False
-                cancellation = TaskCancellation(shutdown_requested=lambda: self._shutdown_requested)
+                cancellation = self._task_cancellation(project.project)
                 future = self.executor.submit(
                     run_execute_task, self.config, self.client, self.container_manager,
                     project, record["graph_yaml"], step, worker, identity, release_key,
@@ -2889,7 +2925,7 @@ class DispatcherLoop:
         if store:
             store.save(record)
         self._clear_log_state(f"project:{project.project.id}:worker:execute")
-        if self._shutdown_requested:
+        if self._shutdown_requested or self._project_review_blocks(project.project):
             return False
         receipt_digest = None
         if fresh_claim_allowed:
@@ -2924,7 +2960,12 @@ class DispatcherLoop:
             uncertain = claim.status_code == 0 or claim.uncertain or claim.status_code >= 500
             detail = claim.data.get("detail", claim.data) if isinstance(claim.data, dict) else None
             code = detail.get("code") if isinstance(detail, dict) else None
-            if uncertain:
+            if self._record_project_review_refusal(project_instance(project.project), claim):
+                record.update(
+                    status="needs_attention", reason=PROJECT_REVIEW_REQUIRED,
+                    last_claim_status=claim.status_code, retry_after=0,
+                )
+            elif uncertain:
                 delay = (
                     0
                     if claim.status_code and claim.uncertain
@@ -3057,13 +3098,13 @@ class DispatcherLoop:
             expected_submit_digest = self._checkpoint_digest_for_record(store, record)
             if expected_submit_digest is None:
                 return False
-        if self._shutdown_requested:
+        if self._shutdown_requested or self._project_review_blocks(project.project):
             return False
         try:
             tool_recovery_path = self._tool_recovery_path(identity, worker)
-            if self._shutdown_requested:
+            if self._shutdown_requested or self._project_review_blocks(project.project):
                 return False
-            cancellation = TaskCancellation(shutdown_requested=lambda: self._shutdown_requested)
+            cancellation = self._task_cancellation(project.project)
             future = self.executor.submit(
                 run_execute_task, self.config, self.client, self.container_manager,
                 project, record["graph_yaml"], step, worker, identity, release_key,
@@ -3471,8 +3512,11 @@ class DispatcherLoop:
                     self.worker_failure_counts.pop(failure_key, None)
                     self.worker_failed_until.pop(failure_key, None)
             except Exception:
-                self._record_task_history(task, "failed")
+                review_required = task.cancellation is not None and task.cancellation.project_review_required
+                self._record_task_history(task, PROJECT_REVIEW_REQUIRED if review_required else "failed")
                 LOG.exception("任务崩溃 项目=%s 任务=%s 工人=%s", task.project_id, task.task_type, task.worker_name)
+                if review_required:
+                    continue
                 failure_key = (task.project_id, task.task_type, task.worker_name)
                 failures = self.worker_failure_counts.get(failure_key, 0) + 1
                 delay = min(FAILED_RETRY_MAX_SECONDS, FAILED_RETRY_BASE_SECONDS * (2 ** (failures - 1)))
@@ -3614,6 +3658,59 @@ class DispatcherLoop:
             status = status_by_project.get(task.project_id, "deleted")
             if status != "active":
                 self._cancel_task(task, status)
+
+    # ── Project review interlock ───────────────────────────────────────
+
+    def _project_review_blocks(self, project: ProjectMeta) -> bool:
+        review = getattr(self, "_project_review", None)
+        return review is not None and review.blocks(project_instance(project))
+
+    def _record_project_review_refusal(self, instance: ProjectInstance, result: ApiResult) -> bool:
+        refusal = project_review_refusal(result.status_code, result.data)
+        if refusal is None:
+            return False
+        review = getattr(self, "_project_review", None)
+        if review is not None:
+            review.record_refusal(instance, refusal)
+        return True
+
+    def _task_cancellation(self, project: ProjectMeta) -> TaskCancellation:
+        review = getattr(self, "_project_review", None)
+        instance = project_instance(project)
+        return TaskCancellation(
+            shutdown_requested=lambda: self._shutdown_requested,
+            project_review_required=(lambda: review.blocks(instance)) if review is not None else None,
+        )
+
+    def _cancel_reviewed_tasks(self) -> None:
+        review = getattr(self, "_project_review", None)
+        if review is None:
+            return
+        for future, task in self.futures.items():
+            if not future.done() and task.cancellation is not None and task.cancellation.project_review_required:
+                review.note_cleanup_unconfirmed(task.project_id)
+                self._cancel_task(task, PROJECT_REVIEW_REQUIRED)
+
+    def _contain_project_reviews(self, summaries: list[ProjectSummary]) -> None:
+        review = getattr(self, "_project_review", None)
+        if review is None:
+            return
+        self._cancel_reviewed_tasks()
+        for summary in summaries:
+            if self._shutdown_requested:
+                return
+            if not review.reserve_stop(summary):
+                continue
+            try:
+                result = self.client.stop_project_for_review(summary)
+            except (ProtocolError, requests.RequestException):
+                LOG.warning("Project review Stop unconfirmed project=%s epoch=%s", summary.id, summary.project_epoch)
+                continue
+            if not result.ok:
+                LOG.warning(
+                    "Project review Stop unconfirmed project=%s epoch=%s status=%s",
+                    summary.id, summary.project_epoch, result.status_code,
+                )
 
     # ── Release helpers ────────────────────────────────────────────────
 

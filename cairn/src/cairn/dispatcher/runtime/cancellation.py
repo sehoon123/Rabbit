@@ -5,25 +5,38 @@ import logging
 import threading
 
 from cairn.dispatcher.runtime.process import ExecProcess
+from cairn.dispatcher.runtime.project_review import PROJECT_REVIEW_REQUIRED
 
 
 LOG = logging.getLogger(__name__)
 
 
 class TaskCancellation:
-    def __init__(self, *, shutdown_requested: Callable[[], bool] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        shutdown_requested: Callable[[], bool] | None = None,
+        project_review_required: Callable[[], bool] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._process: ExecProcess | None = None
         self._reason: str | None = None
         self._shutdown_requested = shutdown_requested
+        self._project_review_required = project_review_required
 
     @property
     def shutdown_requested(self) -> bool:
         return self._shutdown_requested is not None and self._shutdown_requested()
 
+    @property
+    def project_review_required(self) -> bool:
+        return self._project_review_required is not None and self._project_review_required()
+
     def _reason_locked(self) -> str | None:
         if self._reason is not None:
             return self._reason
+        if self.project_review_required:
+            return PROJECT_REVIEW_REQUIRED
         return "dispatcher_shutdown" if self.shutdown_requested else None
 
     def attach_process(self, process: ExecProcess | None) -> None:
@@ -37,6 +50,8 @@ class TaskCancellation:
     def cancel(self, reason: str) -> bool:
         with self._lock:
             already_cancelled = self._reason is not None
+            if already_cancelled and reason == PROJECT_REVIEW_REQUIRED:
+                return False
             process = self._process
             # Forward under the same publication lock. Final process release and
             # process.cancel() then race on the process lock with no state where

@@ -19,6 +19,11 @@ import requests
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 
+from cairn.dispatcher.runtime.project_review import (
+    ProjectInstance,
+    ProjectReviewInterlock,
+    project_review_refusal,
+)
 from cairn.server.models import (
     ArtifactMetadata,
     ArtifactProvenance,
@@ -1159,10 +1164,12 @@ class CairnClient:
         internal_token: str | None = None,
         *,
         dispatcher_local_reap: bool = False,
+        project_review: ProjectReviewInterlock | None = None,
     ):
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._dispatcher_local_reap = dispatcher_local_reap
+        self._project_review = project_review
         self._internal_token = (
             internal_token
             if internal_token is not None
@@ -1192,6 +1199,32 @@ class CairnClient:
         response = self._session().get(self._url("/projects"), timeout=self._timeout)
         response.raise_for_status()
         return self._summary_adapter.validate_python(response.json())
+
+    def stop_project_for_review(self, summary: ProjectSummary) -> ApiResult:
+        """Send one ordinary authenticated Stop; a stopped reply is not cleanup proof."""
+        binding = f"{summary.id}\0{summary.created_at}\0{summary.project_epoch}"
+        key = "project-review-stop:" + hashlib.sha256(binding.encode("utf-8")).hexdigest()
+        result = self._request_json(
+            "PUT", f"/projects/{summary.id}/status", json={"status": "stopped"},
+            headers={
+                "Idempotency-Key": key,
+                "X-Rabbit-Expected-Project-Epoch": str(summary.project_epoch),
+            },
+            allow_redirects=False,
+            reconciliation_redirect_policy=True,
+        )
+        if result.ok:
+            try:
+                stopped = ProjectMeta.model_validate(result.data, strict=True)
+                if (
+                    result.status_code != 200 or stopped.id != summary.id
+                    or stopped.created_at != summary.created_at or stopped.status != "stopped"
+                    or stopped.project_epoch != summary.project_epoch + 1
+                ):
+                    raise ValueError("Stop response does not match the held project epoch")
+            except ValueError:
+                result.uncertain = True
+        return result
 
     def get_project(self, project_id: str) -> ProjectDetail:
         response = self._session().get(self._url(f"/projects/{project_id}"), timeout=self._timeout)
@@ -1512,6 +1545,7 @@ class CairnClient:
         }
 
         def request() -> ApiResult:
+            review_instance = self._review_instance_for_path(path)
             try:
                 response = self._session().request(
                     "POST",
@@ -1525,6 +1559,7 @@ class CairnClient:
                 result = ApiResult(status_code=0, text=str(exc))
             else:
                 result = self._response_json(response)
+                self._observe_project_review_refusal(review_instance, result)
             if result.ok:
                 try:
                     commit, _returned = validate_plan_commit_response(
@@ -2384,6 +2419,17 @@ class CairnClient:
 
     # ── HTTP helpers ───────────────────────────────────────────────────
 
+    def _review_instance_for_path(self, path: str) -> ProjectInstance | None:
+        if self._project_review is not None and path.startswith("/projects/"):
+            return self._project_review.instance_for_project(path.split("/", 3)[2])
+        return None
+
+    def _observe_project_review_refusal(self, instance: ProjectInstance | None, result: ApiResult) -> None:
+        if instance is not None and self._project_review is not None:
+            refusal = project_review_refusal(result.status_code, result.data)
+            if refusal is not None:
+                self._project_review.record_refusal(instance, refusal)
+
     def _post_without_redirects(
         self, path: str, *, json: dict[str, Any], headers: Mapping[str, str],
     ) -> ApiResult:
@@ -2411,6 +2457,7 @@ class CairnClient:
         response_deadline: float | None = None,
         max_response_bytes: int | None = None,
     ) -> ApiResult:
+        review_instance = self._review_instance_for_path(path)
         request_headers = dict(headers) if headers is not None else None
         redirect_hook = (
             _reject_reconciliation_redirect
@@ -2458,11 +2505,14 @@ class CairnClient:
             return ApiResult(status_code=0, text=str(exc))
         if response_deadline is not None:
             assert deadline_at is not None and max_response_bytes is not None
-            return self._bounded_response_json(
+            result = self._bounded_response_json(
                 response, deadline_at=deadline_at,
                 max_response_bytes=max_response_bytes,
             )
-        return self._response_json(response)
+        else:
+            result = self._response_json(response)
+        self._observe_project_review_refusal(review_instance, result)
+        return result
 
     @staticmethod
     def _bounded_response_json(

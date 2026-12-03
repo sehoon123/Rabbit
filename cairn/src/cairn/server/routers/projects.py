@@ -149,6 +149,8 @@ def list_projects():
                 (SELECT COUNT(*) FROM goals WHERE project_id = p.id) AS goal_count,
                 (SELECT COUNT(*) FROM findings WHERE project_id = p.id) AS finding_count,
                 (SELECT COUNT(*) FROM hints WHERE project_id = p.id) AS hint_count,
+                EXISTS(SELECT 1 FROM project_review r WHERE r.project_id = p.id
+                       AND r.state IN ('held', 'under_review', 'closed')) AS project_review_held,
                 (SELECT COUNT(*) FROM steps WHERE project_id = p.id AND reconciliation_required = 1) AS reconciliation_required_count,
                 (SELECT json_group_array(id) FROM (
                     SELECT id FROM steps
@@ -191,8 +193,10 @@ def list_projects():
                 acknowledged_decision_event_seq=row["acknowledged_decision_event_seq"],
                 decide_generation=row["decide_generation"],
                 decision_event_pending=bool(row["decision_event_pending"]),
+                project_review_held=bool(row["project_review_held"]),
                 execution_cleanup_pending=(
-                    row["status"] != "active" and _project_execution_cleanup_blocker(conn, row) is not None
+                    (row["status"] != "active" or row["project_review_held"] == 1)
+                    and _project_execution_cleanup_blocker(conn, row) is not None
                 ),
                 reconciliation_required_count=row["reconciliation_required_count"],
                 reconciliation_required_step_ids=json.loads(

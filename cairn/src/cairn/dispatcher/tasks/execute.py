@@ -21,6 +21,7 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.cleanup_recovery import is_linux_cleanup_payload
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease, is_definitive_heartbeat_rejection
+from cairn.dispatcher.runtime.project_review import PROJECT_REVIEW_REQUIRED
 from cairn.dispatcher.runtime.execution_trace import (
     TraceRecorder,
     flush_trace_best_effort,
@@ -61,6 +62,7 @@ from cairn.dispatcher.tasks.common import (
     did_timeout,
     lease_failure_outcome,
     project_allows_conclude_fallback,
+    project_review_blocks_work,
     run_worker_process,
     stage_worker_prompt,
     task_healthcheck_enabled,
@@ -366,10 +368,15 @@ def run_execute_commit_replay(
         checkpoint(status="commit_pending", retry_after=time.time() + 5)
         return result
     post_status = "done" if result == "success" else "needs_attention"
+    event_outcome = result
+    terminal_reason = None
+    if result == PROJECT_REVIEW_REQUIRED:
+        record["reason"] = terminal_reason = PROJECT_REVIEW_REQUIRED
+        event_outcome = "needs_attention"
     if not record.get("runtime_terminal_recorded"):
         report_runtime_terminal(
-            client, project_id, identity, record, terminal_payload(result, None),
-            post_status, result, checkpoint,
+            client, project_id, identity, record, terminal_payload(event_outcome, terminal_reason),
+            post_status, event_outcome, checkpoint,
         )
         # Sequence 1 is a hard boundary on every platform.  A later scheduler
         # tick owns Windows Job sequence 2 just as a later scan owns Linux.
@@ -613,6 +620,11 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
             best_effort_release(client, pid, step.id, worker.name, identity, release_key)
             result = "failed"
 
+    # A known review denial cannot reopen a submission or schedule a summary.
+    # An uncertain exact conclude receipt is still proof recovery, not a launch.
+    if result not in {"success", "commit_pending"} and project_review_blocks_work(cancellation):
+        result = PROJECT_REVIEW_REQUIRED
+
     if result == _SUBMIT_ADMISSION_RETRY and submit_running_digest is not None:
         # This outcome is possible only at the initial heartbeat, before backend
         # setup. Reopen just the pristine submission, never a replaced journal.
@@ -710,9 +722,11 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
     if result == "success":
         pending = "done"
         attempts = 0
-    elif result == "cancelled":
+    elif result in {"cancelled", PROJECT_REVIEW_REQUIRED}:
         pending = "needs_attention"
         attempts = 0
+        if result == PROJECT_REVIEW_REQUIRED:
+            record["reason"] = PROJECT_REVIEW_REQUIRED
     elif record.get("payload"):
         pending = "commit_pending"
         attempts = record.get("commit_attempts", 0)
@@ -742,16 +756,20 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
 
     if not record["runtime_terminal_recorded"]:
         record["last_outcome"] = result
-        reason = record.get("interruption_reason") or cancellation.reason
+        event_outcome = "cancelled" if result == PROJECT_REVIEW_REQUIRED else result
+        reason = (
+            PROJECT_REVIEW_REQUIRED if result == PROJECT_REVIEW_REQUIRED
+            else record.get("interruption_reason") or cancellation.reason
+        )
         try:
             report_runtime_terminal(
                 client,
                 pid,
                 identity,
                 record,
-                runtime_observation.get("payload", terminal_payload(result, reason)),
+                runtime_observation.get("payload", terminal_payload(event_outcome, reason)),
                 pending,
-                result,
+                event_outcome,
                 checkpoint,
             )
         except Exception:
@@ -840,8 +858,11 @@ def _run_pi_sdk_task(
         worker.name,
         identity,
         config.runtime.interval,
+        project_review_required=lambda: project_review_blocks_work(cancellation),
     )
     if cancellation.is_cancelled or not lease.admit() or cancellation.is_cancelled:
+        if project_review_blocks_work(cancellation, lease):
+            return PROJECT_REVIEW_REQUIRED
         if pristine_submission and not cancellation.is_cancelled and not _execute_heartbeat_authority_lost(lease):
             return _SUBMIT_ADMISSION_RETRY
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
@@ -1095,6 +1116,8 @@ def _run_execute_task_once(
             commit_key=commit_key, source="commit_replay", **data,
         )
 
+    if project_review_blocks_work(cancellation):
+        return PROJECT_REVIEW_REQUIRED
     if cancellation.is_cancelled:
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "cancelled"
@@ -1116,9 +1139,12 @@ def _run_execute_task_once(
         worker.name,
         identity,
         config.runtime.interval,
+        project_review_required=lambda: project_review_blocks_work(cancellation),
     )
-    # A replayed receipt was current before the running checkpoint CAS, not necessarily now.
+    # A replayed receipt proves identity, not authority to start a worker.
     if cancellation.is_cancelled or not lease.admit() or cancellation.is_cancelled:
+        if project_review_blocks_work(cancellation, lease):
+            return PROJECT_REVIEW_REQUIRED
         if not cancellation.is_cancelled:
             if _has_saved_summary(recovery):
                 return _summary_admission_failure(lease)
@@ -1243,6 +1269,8 @@ def _run_execute_task_once(
                     driver=driver, trace_recorder=trace_recorder,
                 )
         execute_ms = int((time.perf_counter() - execute_started) * 1000)
+        if project_review_blocks_work(cancellation, lease):
+            return PROJECT_REVIEW_REQUIRED
         session = driver.extract_session(session, first.stdout, first.stderr)
         if checkpoint:
             checkpoint(session=session, status="summary_pending" if session else "needs_attention")
@@ -1281,6 +1309,8 @@ def _run_execute_task_once(
             if kind == "rejected":
                 best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
                 return "rejected"
+            if project_review_blocks_work(cancellation, lease):
+                return PROJECT_REVIEW_REQUIRED
             if checkpoint:
                 checkpoint(payload=data, status="commit_pending", commit_attempts=1)
             return write_conclude_result(
@@ -1311,6 +1341,8 @@ def _run_execute_task_once(
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "failed"
     except WorkerProcessAdmissionError:
+        if project_review_blocks_work(cancellation, lease):
+            return PROJECT_REVIEW_REQUIRED
         if _has_saved_summary(recovery) and lease.failure is not None and not cancellation.is_cancelled:
             return _summary_admission_failure(lease)
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
@@ -1381,6 +1413,8 @@ def _try_conclude_fallback(
     *, task_started=None, checkpoint=None, recovery=None, interruption_reason=None,
     runtime_observation=None, trace_recorder=None,
 ) -> str:
+    if project_review_blocks_work(cancellation, lease):
+        return PROJECT_REVIEW_REQUIRED
     reason = interruption_reason or (recovery or {}).get("interruption_reason", "unknown_interruption")
     if checkpoint:
         checkpoint(interruption_reason=reason)
@@ -1407,6 +1441,8 @@ def _try_conclude_fallback(
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "cancelled"
 
+    if project_review_blocks_work(cancellation, lease):
+        return PROJECT_REVIEW_REQUIRED
     container_name = container_manager.ensure_running(project_id)
     # Summary is read-only, so it can safely use the newest guidance/evidence
     # without replaying any action from the persisted original graph.
@@ -1484,6 +1520,8 @@ def _try_conclude_fallback(
             )
     format_retries = config.tasks.execute.format_retries if worker.type == "pi" else 0
     for attempt in range(format_retries + 1):
+        if project_review_blocks_work(cancellation, lease):
+            return PROJECT_REVIEW_REQUIRED
         cancelled = cancel_reason(result, cancellation)
         if cancelled is not None:
             if checkpoint and cancellation.reason:
@@ -1554,6 +1592,8 @@ def _try_conclude_fallback(
     if kind == "rejected":
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "rejected"
+    if project_review_blocks_work(cancellation, lease):
+        return PROJECT_REVIEW_REQUIRED
     if checkpoint:
         checkpoint(payload=data, status="commit_pending", commit_attempts=1)
     return write_conclude_result(

@@ -607,6 +607,7 @@ def build_status_snapshot(loop: "DispatcherLoop") -> dict[str, Any]:
         )
 
     runtime = loop.config.runtime
+    project_review = getattr(loop, "_project_review", None)
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "now": now,
@@ -621,6 +622,7 @@ def build_status_snapshot(loop: "DispatcherLoop") -> dict[str, Any]:
         "workers": workers_payload,
         "running_tasks": running_payload,
         "task_history": history_payload,
+        "project_reviews": project_review.status() if project_review is not None else [],
         "heartbeats": heartbeats_payload,
         "rejections": rejected_payload,
         "failures": failures_payload,

@@ -34,6 +34,7 @@ from cairn.dispatcher.runtime.process import (
     ProcessResult,
     ProcessStartRejected,
 )
+from cairn.dispatcher.runtime.project_review import PROJECT_REVIEW_REQUIRED, project_review_refusal
 from cairn.dispatcher.runtime.runtime_terminal import (
     CleanupAttempt,
     LegacyCleanupAttempt,
@@ -81,9 +82,18 @@ def cancel_reason(result: ProcessResult, cancellation: TaskCancellation | None =
     return None
 
 
+def project_review_blocks_work(cancellation: TaskCancellation, lease: HeartbeatLease | None = None) -> bool:
+    return (
+        cancellation.project_review_required or cancellation.reason == PROJECT_REVIEW_REQUIRED
+        or (lease is not None and getattr(lease.failure, "project_review_required", False))
+    )
+
+
 def lease_failure_outcome(lease) -> str:
     """An inactive project is cancellation even if its heartbeat wins the race."""
     failure = lease.failure
+    if getattr(failure, "project_review_required", False):
+        return PROJECT_REVIEW_REQUIRED
     return "cancelled" if failure is not None and failure.status_code == 403 else "failed"
 
 
@@ -457,6 +467,8 @@ def write_conclude_result_with_fact_id(
             f"{total_ms}ms" if total_ms is not None else "unknown",
         )
         return ConcludeWriteResult(status="success", fact_id=fact_id)
+    if project_review_refusal(response.status_code, response.data) is not None:
+        return ConcludeWriteResult(status=PROJECT_REVIEW_REQUIRED)
     if response.status_code == 0 or response.uncertain or response.status_code >= 500:
         LOG.warning(
             "步骤总结提交结果不确定，保留相同 key 恢复 项目=%s 步骤=%s 工人=%s 状态=%s",
