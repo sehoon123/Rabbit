@@ -21,13 +21,14 @@ rehearsal performed after the initial release.
    release tree (`python -I`).
 7. **Deploy the UI bundle as one unit**: the built index.html and the matching
    assets/ directory together. The build artifacts are gitignored; a clone does not
-   contain them — copy them explicitly from a verified build of the same commit and
-   verify BOTH referenced asset URLs from the release origin with matching digests.
-   (The initial release verified only the HTML; the assets were missing and the UI
-   could not mount. Repaired and verified post-review.)
+   contain them — copy them explicitly from a verified build of the same commit onto
+   the release tree's filesystem at this step. (The initial release verified only the
+   HTML; the assets were missing and the UI could not mount. Repaired and verified
+   post-review.)
 8. Migrate the live database explicitly; verify schema and integrity.
 9. Reload the services; verify the port, an authenticated API response, BOTH asset
-   URLs, and the dispatcher log.
+   URLs from the release origin with digest comparison (after the reload — the
+   origin cannot serve while the writers are stopped), and the dispatcher log.
 10. Record the rollback pair: the database backup path and the release commit.
 
 ## Matched-restore rehearsal (performed on isolated copies)
