@@ -372,6 +372,12 @@ def step_to_model(conn: sqlite3.Connection, row: sqlite3.Row, project_id: str) -
         created_at=row["created_at"],
         concluded_at=row["concluded_at"],
         abandoned=bool(row["abandoned"]),
+        test_key=row["test_key"],
+        test_question=row["test_question"],
+        test_method=row["test_method"],
+        test_condition_fact_ids=(
+            json.loads(row["test_condition_fact_ids"]) if row["test_condition_fact_ids"] is not None else None
+        ),
     )
 
 

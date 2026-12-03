@@ -13,6 +13,7 @@ import yaml
 from cairn.dispatcher.decision_context_selection import (
     GROUPED_HISTORY_DECISION_CONTEXT_POLICY,
     LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
+    ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY,
     SELECTED_DECISION_CONTEXT_POLICY,
     DecisionContextPackage,
     SelectedDecisionContextPolicy,
@@ -43,7 +44,8 @@ from cairn.server.models import (
 DECISION_CONTEXT_POLICY = "rabbit:decision-context:full-v1"
 DECISION_CONTEXT_POLICIES = frozenset({
     DECISION_CONTEXT_POLICY, LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
-    GROUPED_HISTORY_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY,
+    GROUPED_HISTORY_DECISION_CONTEXT_POLICY, ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY,
+    SELECTED_DECISION_CONTEXT_POLICY,
 })
 DecisionContextPolicy = Literal["rabbit:decision-context:full-v1", SelectedDecisionContextPolicy]
 _IJSON_MAX_INTEGER = 2**53 - 1

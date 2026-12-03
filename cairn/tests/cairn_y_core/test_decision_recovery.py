@@ -1343,6 +1343,19 @@ def test_decision_recovery_v2_pinned_states_require_context_pair(
         store.save(invalid)
 
 
+def test_decision_recovery_v2_loads_selected_v3_context_pair(tmp_path) -> None:
+    store = DecisionRecoveryStore(tmp_path / "decisions")
+    project = make_project()
+    record = _v2_record(store, project, "running", snapshot=True)
+    record.update(
+        context_policy="rabbit:decision-context:selected-v3",
+        context_sha256="a7b924c610b3f09edacb5adca6d6c33c6510470ea5f9739c832360061bd83e55",
+    )
+    store._path(project.project.id).write_text(json.dumps(record), encoding="utf-8")
+
+    assert store.load(project.project.id) == record
+
+
 @pytest.mark.parametrize(
     "mutation",
     [

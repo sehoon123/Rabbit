@@ -45,7 +45,7 @@ from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.tasks import decide
-from cairn.server.models import EvidenceViewV2, Fact, ProjectDetail
+from cairn.server.models import EvidenceViewV2, Fact, Finding, ProjectDetail
 
 from conftest import FakeClient, FakeDriver, FakeLease, make_config, make_decision_identity, make_project, make_step
 
@@ -697,6 +697,24 @@ def test_selected_v2_reconstructs_pinned_grouped_history_bytes() -> None:
     assert json.loads(pin.canonical_bytes) == {name: content.decode() for name, content in files.items()}
     manifest = json.loads(files[DECISION_TEST_HISTORY_INDEX_FILENAME])
     assert manifest["record_count"] == 1 and manifest["pages"][0]["first_key"] == fact.test_key
+
+
+def test_selected_v3_reconstructs_pinned_on_demand_history_bytes() -> None:
+    project = _scaled_project(3)
+    fact = project.facts[2]
+    fact.test_key = "fixture-ready"
+    fact.test_result = "supported"
+    fact.test_question = "Was the fixture ready?"
+    fact.test_method = "Read the snapshot."
+    fact.test_condition_fact_ids = ["origin"]
+    project.findings.append(Finding(
+        id="finding-ready", title="Fixture is ready", description="A fixture observation",
+        fact_id=fact.id, created_at=_CREATED_AT,
+    ))
+
+    _, _, pin = _pin(project, policy="rabbit:decision-context:selected-v3")
+    # Digest from f5430f7, before selected-v4 added findings to the index.
+    assert pin.sha256 == "ac0baa87cecb28c5a791826f7a43e4ef89567fccfe02e6382f08bbac9f308f24"
 
 
 def test_mock_inline_decide_keeps_frozen_fact_count_without_shipping_all_ids() -> None:

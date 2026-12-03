@@ -5083,6 +5083,13 @@ def _verify_applied_graph_mutations(
             "last_heartbeat_at": None, "created_at": applied_at,
             "concluded_at": None, "abandoned": 0, "generation": 0,
             "active_execution_id": None, "reconciliation_required": 0,
+            "test_key": proposed.test_key,
+            "test_question": proposed.test_question,
+            "test_method": proposed.test_method,
+            "test_condition_fact_ids": (
+                json.dumps(proposed.test_condition_fact_ids, separators=(",", ":"))
+                if proposed.test_condition_fact_ids is not None else None
+            ),
         }
         if any(row[name] != value or type(row[name]) is not type(value) for name, value in expected.items()):
             raise ValueError("created Step differs from PlanDelta")

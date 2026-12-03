@@ -9494,6 +9494,66 @@ def test_apply_graph_triggers_cannot_change_or_abort_requested_mutations(
         ).fetchone() is None
 
 
+_STEP_TEST_METADATA = {
+    "test_key": "fixture-ready", "test_question": "Is the fixture ready?",
+    "test_method": "Read fixture status", "test_condition_fact_ids": ["origin"],
+}
+
+
+@pytest.mark.parametrize("metadata", [
+    pytest.param({}, id="legacy"),
+    pytest.param(_STEP_TEST_METADATA, id="nonempty-conditions"),
+    pytest.param(_STEP_TEST_METADATA | {"test_condition_fact_ids": []}, id="empty-conditions"),
+])
+def test_step_to_model_round_trips_decision_test_metadata(client, metadata: dict) -> None:
+    project_id = _create_project(client, title="Step test metadata readback")
+    claim = _claim(client, project_id)
+    assert claim.status_code == 200, claim.text
+    applied = _apply(client, project_id, claim, {"steps": [{
+        "client_key": "check-fixture", "from": ["origin"], "description": "Check fixture status",
+        **metadata,
+    }]})
+    assert applied.status_code == 200, applied.text
+    step_id = applied.json()["created_steps"]["check-fixture"]
+
+    detail = client.get(f"/projects/{project_id}")
+    later_claim = _claim(client, project_id, "readback-claim")
+    assert later_claim.status_code == 200, later_claim.text
+    snapshot = _snapshot(client, project_id, later_claim)
+    for readback in (detail, snapshot):
+        assert readback.status_code == 200, readback.text
+        [step] = [row for row in readback.json()["steps"] if row["id"] == step_id]
+        assert {name: step[name] for name in _STEP_TEST_METADATA if name in step} == metadata
+
+
+@pytest.mark.parametrize(("column", "replacement"), [
+    ("test_key", "other-fixture"),
+    ("test_question", "Different question?"),
+    ("test_method", "Different method"),
+    ("test_condition_fact_ids", "[]"),
+])
+def test_apply_rejects_rewritten_step_test_metadata(client, column: str, replacement: str) -> None:
+    project_id = _create_project(client, title="Step test metadata verification")
+    claim = _claim(client, project_id)
+    assert claim.status_code == 200, claim.text
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER rewrite_step_test_metadata AFTER INSERT ON steps BEGIN "
+            f"UPDATE steps SET {column} = '{replacement}' WHERE rowid = NEW.rowid; END"
+        )
+    before = _fresh_apply_state(project_id, execution_id)
+    rejected = _apply(client, project_id, claim, {"steps": [{
+        "client_key": "check-fixture", "from": ["origin"], "description": "Check fixture status",
+        **_STEP_TEST_METADATA,
+    }]})
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"] == {
+        "code": "GRAPH_WRITE_BLOCKED", "message": "Stored Project graph differs from the PlanDelta",
+    }
+    assert _fresh_apply_state(project_id, execution_id) == before
+
+
 @pytest.mark.parametrize("mutation", ["partial_display", "cleanup_attestation"])
 def test_apply_receipt_trigger_cannot_mutate_raw_authority_storage(
     client, mutation: str,

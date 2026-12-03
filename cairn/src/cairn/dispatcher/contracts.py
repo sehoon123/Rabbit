@@ -71,6 +71,12 @@ def _fact_ids(value: Any, field: str) -> list[str]:
     return result
 
 
+def _test_condition_fact_ids(value: Any, field: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be an array")
+    return _fact_ids(value, field) if value else []
+
+
 def _validate_complete(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != {"goal_id", "from", "description"}:
         raise ValueError("complete must contain only goal_id, from, and description")
@@ -110,7 +116,9 @@ def _validate_steps(value: Any, max_steps: int) -> list[dict[str, Any]]:
                 item[field] = _non_empty_string(value, f"steps[{index}].{field}")
         conditions = step.get("test_condition_fact_ids")
         if conditions is not None:
-            item["test_condition_fact_ids"] = _fact_ids(conditions, f"steps[{index}].test_condition_fact_ids")
+            item["test_condition_fact_ids"] = _test_condition_fact_ids(
+                conditions, f"steps[{index}].test_condition_fact_ids",
+            )
         result.append(item)
     return result
 

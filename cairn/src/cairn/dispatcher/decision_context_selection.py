@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 LEGACY_SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v1"
 GROUPED_HISTORY_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v2"
+ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v3"
 SELECTED_DECISION_CONTEXT_POLICY = "rabbit:decision-context:selected-v4"
 SelectedDecisionContextPolicy = Literal[
     "rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2",
@@ -153,7 +154,7 @@ def build_selected_decision_context(
 ) -> DecisionContextPackage:
     # Older journals must still reconstruct their original pinned bytes.
     reuse_enabled = policy != LEGACY_SELECTED_DECISION_CONTEXT_POLICY
-    history_lookup_enabled = policy in ("rabbit:decision-context:selected-v3", SELECTED_DECISION_CONTEXT_POLICY)
+    history_lookup_enabled = policy in (ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY)
     snapshot = frozen.detail
     steps_by_id = {step.id: step for step in snapshot.steps}
     facts_by_id = {fact.id: fact for fact in snapshot.facts}

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from cairn.dispatcher.contracts import validate_decide_payload, validate_execute_payload
+from cairn.dispatcher.contracts import parse_json_output, validate_decide_payload, validate_execute_payload
 from cairn.server.models import ConcludeRequest
 
 
@@ -28,6 +30,50 @@ def test_decide_accepts_combined_graph_mutations() -> None:
     )
     assert kind == "mutations"
     assert set(data) == {"steps", "step_updates", "sub_goals"}
+
+
+@pytest.mark.parametrize(("conditions", "normalized"), [
+    pytest.param([], [], id="empty-conditions"),
+    pytest.param([" origin "], ["origin"], id="trim-condition-id"),
+])
+def test_decide_normalizes_step_test_condition_fact_ids(conditions: list[str], normalized: list[str]) -> None:
+    step = {
+        "from": ["origin"], "description": "Inspect the fixture",
+        "test_key": "fixture-ready", "test_question": "Is the fixture ready?",
+        "test_condition_fact_ids": conditions,
+    }
+    payload = parse_json_output(json.dumps({"accepted": True, "data": {"steps": [step]}}))
+    kind, data = validate_decide_payload(payload, open_steps_empty=True, max_steps=3)
+
+    assert kind == "steps"
+    assert data["steps"] == [step | {"priority": 0, "test_condition_fact_ids": normalized}]
+
+
+def test_decide_omits_null_or_missing_step_test_condition_fact_ids() -> None:
+    step = {"from": ["origin"], "description": "Inspect the fixture"}
+    _, data = validate_decide_payload(
+        {"accepted": True, "data": {"steps": [step, step | {"test_condition_fact_ids": None}]}},
+        open_steps_empty=True, max_steps=3,
+    )
+    assert data["steps"] == [step | {"priority": 0}] * 2
+
+
+@pytest.mark.parametrize(("override", "error"), [
+    ({"test_condition_fact_ids": [1]}, "test_condition_fact_ids.*must be a non-empty string"),
+    ({"test_condition_fact_ids": "origin"}, "test_condition_fact_ids.*array"),
+    ({"test_condition_fact_ids": ["origin", " origin "]}, "test_condition_fact_ids.*duplicate fact ids"),
+    ({"from": []}, "from must be a non-empty array"),
+])
+def test_decide_rejects_malformed_step_fact_ids(override: dict, error: str) -> None:
+    step = {
+        "from": ["origin"], "description": "Inspect the fixture",
+        "test_key": "fixture-ready", "test_question": "Is the fixture ready?",
+        "test_condition_fact_ids": ["origin"],
+    }
+    with pytest.raises(ValueError, match=error):
+        validate_decide_payload(
+            {"accepted": True, "data": {"steps": [step | override]}}, open_steps_empty=True, max_steps=3,
+        )
 
 
 @pytest.mark.parametrize(
