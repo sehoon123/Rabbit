@@ -15,6 +15,7 @@ from cairn.server.models import (
     EvidenceViewV2,
     Fact,
     Goal,
+    ProjectDetail,
     Step,
     SupersedesView,
 )
@@ -125,6 +126,25 @@ class DecisionContextPackage:
 
     def staged_files(self) -> tuple[tuple[str, bytes], ...]:
         return self.files() + self.test_history_lookup_files
+
+
+def decision_open_steps(project: ProjectDetail) -> tuple[Step, ...]:
+    reconciliation_required = set(project.reconciliation_required_step_ids)
+    return tuple(sorted(
+        (step for step in project.steps if step.id not in reconciliation_required
+         and step.to is None and step.concluded_at is None and not step.abandoned),
+        key=lambda step: step.id,
+    ))
+
+
+def decision_context_budget_inputs_sha256(project: ProjectDetail) -> str:
+    """Key context inputs that can change without a knowledge or planning revision."""
+    return hashlib.sha256(_json_bytes([
+        project.project.title,
+        project.project.status,
+        len(project.reconciliation_required_step_ids),
+        [_step_row(step) for step in decision_open_steps(project)],
+    ])).hexdigest()
 
 
 def build_selected_decision_context(

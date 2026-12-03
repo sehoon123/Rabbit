@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
 
 import requests
 from click.testing import CliRunner
@@ -25,15 +26,23 @@ from cairn.dispatcher.runtime.cleanup_delivery import (
     CleanupDeliveryStore,
     deliver_cleanup_record,
 )
-from cairn.dispatcher.runtime.cleanup_recovery import reconcile_current_linux_cleanup
+from cairn.dispatcher.runtime.cleanup_recovery import (
+    reconcile_current_linux_cleanup,
+    reconcile_dispatcher_local_cleanup,
+    verified_cleanup_payload,
+)
 from cairn.dispatcher.runtime.decision_recovery import (
     DecisionRecoveryStore, persist_decision_admission_failure,
 )
 from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorStore
 from cairn.dispatcher.runtime.runtime_terminal import (
+    CleanupAttempt,
+    DISPATCHER_LOCAL_REAP_SUPERVISOR,
+    begin_cleanup_observation,
     cleanup_owner_digest,
     cleanup_payload,
     reconcile_linux_cleanup_observation,
+    record_cleanup_observation,
 )
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore
 from cairn.dispatcher.scheduler.loop import resolve_runtime_root
@@ -43,7 +52,7 @@ from cairn.dispatcher.runtime.startup_healthcheck import (    StartupHealthcheck
     format_failure_summary,
 )
 from cairn.server import db
-from cairn.server.models import PlanDeltaRequest, ProjectDetail, ProjectSummary
+from cairn.server.models import DispatcherLocalReapCandidate, PlanDeltaRequest, ProjectDetail, ProjectSummary
 from conftest import make_config, make_project, make_step
 
 
@@ -1304,6 +1313,114 @@ def _cleanup_sender_record(kind: str) -> dict:
         "cleanup_observation": observation,
         "cleanup_retry_after": 0,
     }
+
+
+def _complete_local_reap(record: dict, attempt: CleanupAttempt) -> None:
+    from cairn.dispatcher.runtime.process import ProcessResult
+
+    record_cleanup_observation(
+        record,
+        ProcessResult(0, "", "", reaped=True, processes_remaining=0,
+                      cleanup_supervisor_id=DISPATCHER_LOCAL_REAP_SUPERVISOR),
+        attempt=attempt,
+    )
+
+
+@pytest.mark.parametrize("first_attempt_pending", [True, False])
+def test_local_reap_sweep_does_not_use_aggregate_exit_for_unresolved_attempt(
+    tmp_path, first_attempt_pending,
+) -> None:
+    record = _cleanup_sender_record("decide")
+    first = record["cleanup_observation"]["attempts"][0]
+    if not first_attempt_pending:
+        _complete_local_reap(record, CleanupAttempt(first["attempt_id"], first["owner_digest"], None))
+    second = begin_cleanup_observation(record, owner_digest=cleanup_owner_digest(*first["owner_parts"]))
+    _complete_local_reap(record, second)
+    step_store = StepRecoveryStore(tmp_path / "steps")
+    decision_store = DecisionRecoveryStore(tmp_path / "decisions")
+    decision_store.save(record)
+    candidate = DispatcherLocalReapCandidate(
+        project_id=record["project_id"], execution_id=record["execution_id"], kind="decide",
+        project_epoch=1, generation=1, lease_expires_at=record["lease_expires_at"],
+        runtime_seq=1, exit_observed=True,
+    )
+    posted = []
+    client = SimpleNamespace(
+        list_dispatcher_local_reap_candidates=lambda: [candidate],
+        record_runtime_event=lambda *args, **kwargs: posted.append((args, kwargs)) or SimpleNamespace(ok=True),
+    )
+    reconcile_dispatcher_local_cleanup(
+        client=client, step_store=step_store, decision_store=decision_store,
+        active_execution_ids=frozenset(), shutting_down=lambda: False,
+    )
+    if first_attempt_pending:
+        assert posted == []
+    else:
+        [(args, kwargs)] = posted
+        assert args[1].execution_id == candidate.execution_id
+        assert args[2:4] == (1, "cleanup_confirmed")
+        assert kwargs == {"single_attempt": True}
+
+
+@pytest.mark.parametrize("kind", ["decide", "execute"])
+@pytest.mark.parametrize("event_pending", [False, True])
+def test_local_reap_cleanup_proof_must_bind_to_receiving_execution(tmp_path, kind, event_pending) -> None:
+    record = _cleanup_sender_record(kind)
+    attempt = record["cleanup_observation"]["attempts"][0]
+    _complete_local_reap(record, CleanupAttempt(attempt["attempt_id"], attempt["owner_digest"], None))
+    payload = record["cleanup_payload"] = cleanup_payload(record["cleanup_observation"])
+    if event_pending:
+        record.update(
+            status="cleanup_event_pending", cleanup_post_event_status="done", cleanup_confirmed=False,
+            cleanup_event={"runtime_seq": 2 if kind == "execute" else 1,
+                           "type": "cleanup_confirmed", "payload": payload},
+        )
+    assert verified_cleanup_payload(record, kind, None, payload) == payload
+
+    # The imported ledger is consistent on its own, but belongs to execution A, not B.
+    record["execution_id"] = "33333333-3333-4333-8333-333333333333"
+    assert verified_cleanup_payload(record, kind, None, payload) is None
+    if event_pending:
+        if kind == "execute":
+            store = StepRecoveryStore(tmp_path / "steps")
+            key = (record["project_id"], record["step_id"])
+        else:
+            store = DecisionRecoveryStore(tmp_path / "decisions")
+            key = (record["project_id"],)
+        assert not store._path(*key).exists()
+        store._path(*key).write_text(json.dumps({"version": 1, **record}), encoding="utf-8")
+        assert store.load(*key)["reason"] == "checkpoint_unreadable"
+
+
+@pytest.mark.parametrize("variant", ["valid", "redirect", "duplicate-member"])
+def test_local_reap_candidates_require_direct_200_and_unique_members(monkeypatch, variant) -> None:
+    candidate = {
+        "project_id": "project", "execution_id": _CLEANUP_EXECUTION_ID, "kind": "decide",
+        "project_epoch": 1, "generation": 1, "lease_expires_at": None, "runtime_seq": 1, "exit_observed": True,
+    }
+    client = CairnClient("http://server/", dispatcher_local_reap=True)
+    response = requests.Response()
+    response.status_code = 302 if variant == "redirect" else 200
+    response.headers["Content-Type"] = "application/json"
+    body = json.dumps(candidate)
+    if variant == "duplicate-member":
+        body = body[:-1] + ', "exit_observed": false}'
+    response._content = f"[{body}]".encode()
+
+    def get(url, *, timeout, allow_redirects):
+        assert url == "http://server/dispatcher/local-reap-candidates"
+        assert not allow_redirects
+        return response
+
+    monkeypatch.setattr(client._session(), "get", get)
+    try:
+        if variant == "valid":
+            assert client.list_dispatcher_local_reap_candidates() == [DispatcherLocalReapCandidate(**candidate)]
+        else:
+            with pytest.raises(requests.HTTPError):
+                client.list_dispatcher_local_reap_candidates()
+    finally:
+        client.close()
 
 
 def _write_cleanup_helper(linux: LinuxSupervisorStore, record: dict) -> None:

@@ -28,7 +28,7 @@ from cairn.dispatcher.runtime.runtime_terminal import (
     cleanup_payload,
 )
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
-from cairn.dispatcher.runtime import startup_healthcheck
+from cairn.dispatcher.runtime import local_process_absence, startup_healthcheck
 from cairn.dispatcher.scheduler import loop as loop_module
 from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError
 from cairn.dispatcher.tasks import common, execute
@@ -45,6 +45,37 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 # --------------------------------------------------------------------------- LocalProcess
+
+
+def test_process_absence_rechecks_lsof_only_worker_outside_workspace(tmp_path, monkeypatch) -> None:
+    scope = local_process_absence.LocalProcessAbsenceScope(
+        uid=os.geteuid(), runtime_root=tmp_path, workspaces=(tmp_path / "workspace",),
+        commands=(("pi",),),
+    )
+    worker_pid = 990001 if os.getpid() != 990001 else 990002
+    scans = iter([{}, {worker_pid: "/usr/local/bin/pi --print"}])
+    monkeypatch.setattr(local_process_absence, "_live_commands", lambda _uid: next(scans))
+    monkeypatch.setattr(local_process_absence, "_current_directories", lambda _uid: {worker_pid: "/"})
+
+    with pytest.raises(ValueError, match=f"matching live worker/workspace processes: PIDs {worker_pid}"):
+        local_process_absence.observe_local_process_absence(scope)
+
+
+def test_process_absence_rechecks_original_pids_without_extending_observation(tmp_path, monkeypatch) -> None:
+    scope = local_process_absence.LocalProcessAbsenceScope(
+        uid=os.geteuid(), runtime_root=tmp_path, workspaces=(tmp_path / "workspace",),
+        commands=(("pi",),),
+    )
+    observed_pid = 990000 + os.getpid()
+    later_pid = observed_pid + 1
+    scans = iter([{}, {observed_pid: "sleep 1", later_pid: "sleep 1"}])
+    monkeypatch.setattr(local_process_absence, "_live_commands", lambda _uid: next(scans))
+    monkeypatch.setattr(local_process_absence, "_current_directories", lambda _uid: {observed_pid: "/"})
+
+    observation = local_process_absence.observe_local_process_absence(scope)
+
+    assert observation["inspected_count"] == 1
+    assert observation["matching_pids"] == []
 
 
 def test_local_process_captures_stdout_and_exit_code() -> None:

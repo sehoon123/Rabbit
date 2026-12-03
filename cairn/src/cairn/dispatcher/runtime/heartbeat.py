@@ -19,6 +19,20 @@ from cairn.dispatcher.runtime.process import ExecProcess
 
 LOG = logging.getLogger(__name__)
 HEARTBEAT_FAILURE_GRACE_MULTIPLIER = 2
+_AUTHORITY_REJECTION_DETAILS = {
+    403: {
+        "Decision automation requires authenticated host authority",
+        "Execute heartbeat requires authenticated host authority",
+        "Project is stopped",
+        "Project is completed",
+    },
+    409: {
+        "Decision identity is not current",
+        "Decision identity is not owned by this host",
+        "Execute identity is not current",
+        "Project decide is not currently claimed",
+    },
+}
 
 
 @dataclass(slots=True)
@@ -26,11 +40,16 @@ class HeartbeatFailure:
     status_code: int | None
     text: str
     uncertain: bool = False
+    data: object = None
 
 
 def is_definitive_heartbeat_rejection(result: ApiResult | HeartbeatFailure) -> bool:
-    """Only a certain rejection proves the exact execution cannot be renewed."""
-    return not result.uncertain and result.status_code in {403, 409}
+    """Conflict status alone can also mean heartbeat receipt storage failed."""
+    details = _AUTHORITY_REJECTION_DETAILS.get(result.status_code)
+    if result.uncertain or details is None or type(result.data) is not dict or set(result.data) != {"detail"}:
+        return False
+    detail = result.data["detail"]
+    return type(detail) is str and detail in details
 
 
 class HeartbeatLease:
@@ -157,7 +176,7 @@ class HeartbeatLease:
         if result is None:
             return False
         if not result.ok or result.status_code != 200:
-            self._fail(result.status_code or None, result.text, uncertain=result.uncertain)
+            self._fail(result.status_code or None, result.text, uncertain=result.uncertain, data=result.data)
             return False
         return self.failure is None
 
@@ -179,8 +198,8 @@ class HeartbeatLease:
                 return
             if result.ok:
                 continue
-            if result.status_code in (403, 409):
-                self._fail(result.status_code, result.text, uncertain=result.uncertain)
+            if is_definitive_heartbeat_rejection(result):
+                self._fail(result.status_code, result.text, data=result.data)
                 return
             elapsed = time.monotonic() - self._last_success_at
             grace_seconds = max(float(self._interval), float(self._interval * HEARTBEAT_FAILURE_GRACE_MULTIPLIER))
@@ -190,10 +209,12 @@ class HeartbeatLease:
             )
             if elapsed < grace_seconds:
                 continue
-            self._fail(result.status_code or None, result.text, uncertain=result.uncertain)
+            self._fail(result.status_code or None, result.text, uncertain=result.uncertain, data=result.data)
             return
 
-    def _fail(self, status_code: int | None, text: str, *, uncertain: bool = False) -> None:
+    def _fail(
+        self, status_code: int | None, text: str, *, uncertain: bool = False, data: object = None,
+    ) -> None:
         with self._lock:
             if self._failure is not None:
                 return
@@ -205,7 +226,7 @@ class HeartbeatLease:
                     process.kill()
                 except Exception:
                     LOG.exception("Failed to forward heartbeat lease failure to process")
-            self._failure = HeartbeatFailure(status_code, text, uncertain=uncertain)
+            self._failure = HeartbeatFailure(status_code, text, uncertain=uncertain, data=data)
         LOG.warning(
             "心跳失败 scope=%s 工人=%s 状态=%s",
             self._scope, self._worker_name, status_code,

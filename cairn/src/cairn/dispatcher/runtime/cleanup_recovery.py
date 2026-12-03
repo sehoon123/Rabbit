@@ -397,6 +397,13 @@ def reconcile_dispatcher_local_cleanup(
                     deferred.add(execution_id)
                     continue
                 observation = raw.get("cleanup_observation")
+                attempts = observation.get("attempts") if type(observation) is dict else None
+                if type(attempts) is list and any(
+                    type(attempt) is dict and attempt.get("state") == "pending" for attempt in attempts
+                ):
+                    # An aggregate server exit only observes the attempt that produced it.
+                    deferred.add(execution_id)
+                    continue
                 payload = _ledger_cleanup_payload(observation)
                 if payload is None:
                     continue
@@ -415,7 +422,6 @@ def reconcile_dispatcher_local_cleanup(
                     or (event is not None and (
                         type(event) is not dict or event.get("runtime_seq") != candidate.runtime_seq
                     ))
-                    or not _observation_owner_bound(raw, kind, observation)
                     or not _delivery_identity_is_valid(raw, kind)
                     or type(key) is not str or not 0 < len(key) <= 128
                     or not verified_cleanup_payload(raw, kind, None, payload)
@@ -764,6 +770,12 @@ def _ledger_cleanup_payload(observation: object) -> dict | None:
     return cleanup_payload(observation)
 
 
+def _cleanup_owner_matches(record: dict, kind: str, observation: dict, payload: dict) -> bool:
+    return payload["supervisor_id"] not in (
+        LINUX_CLEANUP_SUPERVISOR, DISPATCHER_LOCAL_REAP_SUPERVISOR,
+    ) or _observation_owner_bound(record, kind, observation)
+
+
 def cleanup_event_matches(record: dict, kind: str, event: object) -> bool:
     """Check the exact frozen body and owner binding, without trusting Linux proof on disk yet."""
     observation = record.get("cleanup_observation")
@@ -772,10 +784,8 @@ def cleanup_event_matches(record: dict, kind: str, event: object) -> bool:
         payload is not None
         and _sha(record.get("cleanup_payload")) == _sha(payload)
         and _cleanup_event_matches_payload(event, kind, payload)
-        and (not is_linux_cleanup_payload(payload) or (
-            _observation_owner_bound(record, kind, observation)
-            and (kind != "execute" or has_execute_terminal_predecessor(record))
-        ))
+        and _cleanup_owner_matches(record, kind, observation, payload)
+        and (not is_linux_cleanup_payload(payload) or kind != "execute" or has_execute_terminal_predecessor(record))
     )
 
 
@@ -787,14 +797,14 @@ def verified_cleanup_payload(record: dict, kind: str, linux_store, payload: dict
         derived is None or record.get("cleanup_delivery_blocked") is True
         or _sha(payload) != _sha(derived)
         or (cached is not None and _sha(cached) != _sha(derived))
+        or not _cleanup_owner_matches(record, kind, observation, derived)
     ):
         return None
     event = record.get("cleanup_event")
     if event is not None and not cleanup_event_matches(record, kind, event):
         return None
     if is_linux_cleanup_payload(derived) and (
-        linux_store is None or not _observation_owner_bound(record, kind, observation)
-        or not _all_linux_complete_records_present(observation, linux_store)
+        linux_store is None or not _all_linux_complete_records_present(observation, linux_store)
     ):
         return None
     return derived

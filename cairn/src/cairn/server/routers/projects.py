@@ -529,14 +529,22 @@ def _base_lifecycle_resume_blockers(
 
 
 def _has_unconfirmed_execution_cleanup(conn: sqlite3.Connection, project_id: str) -> bool:
-    return any(
-        not exact_cleanup_attestation(conn, project_id, row["execution_id"])
-        for row in conn.execute(
-            "SELECT execution_id FROM executions WHERE project_id = ? "
-            "AND status NOT IN ('claimed','running') AND cleanup_confirmed = 0",
-            (project_id,),
-        )
+    rows = conn.execute(
+        "SELECT CASE WHEN typeof(execution_id) = 'text' AND length(CAST(execution_id AS BLOB)) = 36 "
+        "THEN CAST(execution_id AS BLOB) END AS id_bytes FROM executions WHERE project_id = ? "
+        "AND status NOT IN ('claimed','running') AND cleanup_confirmed = 0",
+        (project_id,),
     )
+    for row in rows:
+        if row["id_bytes"] is None:
+            return True
+        try:
+            execution_id = row["id_bytes"].decode("utf-8")
+        except UnicodeDecodeError:
+            return True
+        if not exact_cleanup_attestation(conn, project_id, execution_id):
+            return True
+    return False
 
 
 def _project_execution_cleanup_blocker(conn: sqlite3.Connection, project: sqlite3.Row) -> str | None:

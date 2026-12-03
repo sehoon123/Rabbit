@@ -1870,6 +1870,39 @@ def test_retry_decline_retires_fact_producing_cancelled_execute_and_unblocks_res
     assert claim_again.status_code == 409, claim_again.text
 
 
+@pytest.mark.parametrize("rewrite", [
+    "to_fact_id=NULL, concluded_at=NULL", "to_fact_id='origin'", "concluded_at='other'",
+    "generation=generation+1", "reconciliation_required=1", "abandoned=1", "worker='other'",
+    "active_execution_id='other'",
+])
+def test_retirement_rolls_back_if_final_step_differs_from_review(client, rewrite):
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id)
+    path = f"/projects/{project_id}/steps/{step_id}"
+    fact = client.post(f"{path}/facts", headers=_identity(claim, "publish-before-stop"),
+                       json={"description": "evidence", "kind": "inference", "source_fact_ids": ["origin"]})
+    assert fact.status_code == 200, fact.text
+    assert _status(client, project_id, "stopped", "retire-stop", 0).status_code == 200
+    assert _cleanup(client, project_id, claim).status_code == 200
+    with db.get_conn() as conn:
+        before_step = conn.execute("SELECT * FROM steps WHERE id=? AND project_id=?", (step_id, project_id)).fetchone()
+        before_project = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        conn.execute("CREATE TRIGGER rewrite_retirement AFTER INSERT ON events WHEN NEW.type='step.retired' "
+                     f"BEGIN UPDATE steps SET {rewrite} WHERE project_id=NEW.project_id; END")
+
+    with _operator_client() as operator:
+        retired = operator.post(f"{path}/retry-decline", headers={
+            "X-Rabbit-Expected-Project-Epoch": "1", "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        })
+    assert retired.status_code == 409, retired.text
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT * FROM steps WHERE id=? AND project_id=?", (step_id, project_id)).fetchone() == before_step
+        assert conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone() == before_project
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE type='step.retired'").fetchone()[0] == 0
+
+
 def test_retry_decline_fact_producing_expired_execute_requires_exact_cleanup_attestation(
     client: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

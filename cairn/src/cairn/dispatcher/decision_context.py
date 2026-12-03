@@ -17,6 +17,7 @@ from cairn.dispatcher.decision_context_selection import (
     DecisionContextPackage,
     SelectedDecisionContextPolicy,
     build_selected_decision_context,
+    decision_open_steps,
 )
 from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.server.models import (
@@ -274,17 +275,6 @@ def _load_frozen_decision_snapshot(
     for rows, name in collections:
         _require_unique_ids(rows, name)
 
-    reconciliation_required = set(snapshot.reconciliation_required_step_ids)
-    open_steps = sorted(
-        (
-            step for step in snapshot.steps
-            if step.id not in reconciliation_required
-            and step.to is None
-            and step.concluded_at is None
-            and not step.abandoned
-        ),
-        key=lambda step: step.id,
-    )
     return FrozenDecisionSnapshot(
         reference=SnapshotRef(
             project_id=project_id,
@@ -298,7 +288,7 @@ def _load_frozen_decision_snapshot(
             snapshot_sha256=snapshot_sha256,
         ),
         detail=snapshot,
-        open_steps=tuple(open_steps),
+        open_steps=decision_open_steps(snapshot),
     )
 
 

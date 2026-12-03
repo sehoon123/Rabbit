@@ -1455,6 +1455,35 @@ def test_knowledge_decide_counts_only_claimable_ready_steps() -> None:
     assert dispatched == ["knowledge"]
 
 
+@pytest.mark.parametrize("trigger", ["knowledge", None])
+def test_claim_pending_with_busy_bound_worker_does_not_count_or_block_fresh_execute(tmp_path, trigger) -> None:
+    loop, dispatched = _decision_queue_loop(2, trigger=trigger)
+    busy = WorkerConfig(name="busy", type="mock", task_types=["execute"], max_running=1, priority=0)
+    loop.config.workers.append(busy)
+    loop.futures[Future()] = RunningTask(
+        "other-project", "execute", busy.name, None,
+        execution_identity=make_execute_identity(), release_key="existing-release-key",
+    )
+    loop.step_recovery = StepRecoveryStore(tmp_path / "steps")
+    summary = _summary(knowledge_revision=2, step_count=2, unclaimed_step_count=2)
+    project = loop.client.get_project_for_scheduling(summary.id).project
+    step = project.steps[0]
+    loop.step_recovery.save({
+        "project_id": summary.id, "step_id": step.id, "status": "claim_pending",
+        "instance": [project.project.created_at, step.created_at],
+        "claim_project_epoch": project.project.project_epoch,
+        "worker": busy.name, "worker_identity": worker_identity(busy),
+        "submission_key": "submission-key", "release_key": "release-key", "commit_key": "commit-key",
+        "runtime_seq": 0, "runtime_terminal_recorded": False, "runtime_terminal_key": "terminal-key",
+        "graph_yaml": "graph", "created_at": 0,
+    })
+    loop._dispatch_execute = lambda _project, _graph, step, **_kwargs: dispatched.append(step.id) or step.id == "s002"
+    loop._observe_decision_knowledge([summary])
+
+    assert loop._try_dispatch_project(summary)
+    assert dispatched == (["s002"] if trigger is None else ["knowledge"])
+
+
 def test_knowledge_decide_dispatches_on_next_idle_pass_with_empty_queue() -> None:
     loop, dispatched = _decision_queue_loop(0)
 
@@ -2521,6 +2550,9 @@ def test_unreplayable_receipt_journal_yields_to_lower_admitted_step(
     loop._log_state = {}
     loop.step_recovery = store
     loop.decision_recovery = None
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
     loop.container_manager = SimpleNamespace(
         container_name=lambda project_id: project_id,
     )
@@ -3843,7 +3875,7 @@ def test_task_admission_rejects_lease_expired_during_pin_persistence(
             nonlocal heartbeat_calls
             heartbeat_calls += 1
             if pin_persisted:
-                return ApiResult(409, text="lease expired")
+                return ApiResult(409, {"detail": "Decision identity is not current"})
             return ApiResult(200, {}, headers=_decision_headers(identity))
 
     loop.client = Client()
@@ -3882,7 +3914,7 @@ def test_task_admission_rejects_lease_expired_during_pin_persistence(
 @pytest.mark.parametrize(
     ("heartbeat", "expected_attempts", "expected_reason"),
     [
-        (ApiResult(409), 1, "decision_recovery_authority_lost"),
+        (ApiResult(409, {"detail": "Decision identity is not current"}), 1, "decision_recovery_authority_lost"),
         (ApiResult(503), 3, "decision_recovery_attempts_exhausted"),
     ],
     ids=["fenced", "transient"],
@@ -4481,6 +4513,9 @@ def test_claim_pending_waits_for_decision_barriers_then_reuses_same_key(barrier)
     loop._cleanup_pending = set()
     loop._log_state = {}
     loop.futures = {}
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
     project = make_project(steps=[make_step()])
     project.steps[0].worker = None
     if barrier == "server":
@@ -4501,6 +4536,7 @@ def test_claim_pending_waits_for_decision_barriers_then_reuses_same_key(barrier)
         )
     record = {
         "status": "claim_pending",
+        "worker": loop.config.workers[0].name,
         "submission_key": "stable-claim-key",
         "retry_after": 0,
     }

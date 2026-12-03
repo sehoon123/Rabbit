@@ -11,8 +11,10 @@ from pydantic import TypeAdapter
 import rfc8785
 
 from cairn.server.commands import (
+    AUTHORITY_RECEIPT_JSON_CODEC,
     IdempotencyConflict,
     ReceiptJsonCodec,
+    StoredReceipt,
     canonical_request_hash,
     load_receipt,
     record_receipt,
@@ -26,6 +28,7 @@ from cairn.server.models import (
     RuntimeTerminalEvent,
     RuntimeLifecycleEventResponse,
 )
+from cairn.server.routers.steps import validate_execute_conclude_commitment
 from cairn.server.services import utcnow
 
 router = APIRouter(tags=["runtime-events"])
@@ -73,6 +76,16 @@ class RuntimeHistoryEntry:
     project_event_seq: int
     event: RuntimeLifecycleEventRequest
     payload_json: str
+    created_at: str
+
+
+def _runtime_request_hash(
+    path: str, event: RuntimeLifecycleEventRequest, identity: dict[str, str | int],
+) -> str:
+    return canonical_request_hash(
+        method="POST", path=path, body=event.model_dump(mode="json"), identity=identity,
+        expected_planning_revision=None,
+    )
 
 
 def _runtime_payload_json(event: RuntimeLifecycleEventRequest) -> str:
@@ -86,13 +99,18 @@ def _runtime_payload_json(event: RuntimeLifecycleEventRequest) -> str:
     )
 
 
+def _bounded_text_projection(name: str, maximum_bytes: int) -> str:
+    return (
+        f"typeof({name}) AS {name}_type, CASE WHEN length(CAST({name} AS BLOB)) <= {maximum_bytes} "
+        f"THEN CAST({name} AS BLOB) END AS {name}_bytes"
+    )
+
+
 def _bounded_text(row: sqlite3.Row, name: str, maximum_bytes: int) -> str:
     if row[f"{name}_type"] != "text":
         raise ValueError(f"runtime history {name} must use SQLite TEXT storage")
     value = row[f"{name}_bytes"]
-    if type(value) is not bytes:
-        raise ValueError(f"runtime history {name} exceeds its storage bound")
-    if len(value) > maximum_bytes:
+    if type(value) is not bytes or len(value) > maximum_bytes:
         raise ValueError(f"runtime history {name} exceeds its storage bound")
     return value.decode("utf-8")
 
@@ -105,26 +123,15 @@ def _runtime_history(
     # a BLOB alias cannot disappear from history merely because SQLite's IN
     # comparison treats it as distinct from TEXT.
     rows = conn.execute(
-        "SELECT event_seq, typeof(event_seq) AS event_seq_type, "
-        "typeof(execution_id) AS execution_id_type, "
-        "CASE WHEN length(CAST(execution_id AS BLOB)) <= 256 "
-        "THEN CAST(execution_id AS BLOB) ELSE 0 END AS execution_id_bytes, "
-        "typeof(project_id) AS project_id_type, "
-        "CASE WHEN length(CAST(project_id AS BLOB)) <= 256 "
-        "THEN CAST(project_id AS BLOB) ELSE 0 END AS project_id_bytes, "
-        "typeof(actor_id) AS actor_id_type, "
-        "CASE WHEN length(CAST(actor_id AS BLOB)) <= 256 "
-        "THEN CAST(actor_id AS BLOB) ELSE 0 END AS actor_id_bytes, "
-        "typeof(type) AS type_type, "
-        "CASE WHEN length(CAST(type AS BLOB)) <= 64 "
-        "THEN CAST(type AS BLOB) ELSE 0 END AS type_bytes, "
-        "typeof(payload_json) AS payload_json_type, "
-        "CASE WHEN length(CAST(payload_json AS BLOB)) <= ? "
-        "THEN CAST(payload_json AS BLOB) ELSE 0 END AS payload_json_bytes "
+        "SELECT CASE WHEN typeof(event_seq) = 'integer' THEN event_seq END AS event_seq, "
+        f"{_bounded_text_projection('execution_id', 256)}, {_bounded_text_projection('project_id', 256)}, "
+        f"{_bounded_text_projection('actor_id', 256)}, {_bounded_text_projection('type', 64)}, "
+        f"{_bounded_text_projection('created_at', 20)}, "
+        f"{_bounded_text_projection('payload_json', _MAX_RUNTIME_HISTORY_JSON_BYTES)} "
         "FROM events WHERE execution_id = ? OR "
         "(typeof(execution_id) = 'blob' AND execution_id = CAST(? AS BLOB)) "
         "ORDER BY event_seq",
-        (_MAX_RUNTIME_HISTORY_JSON_BYTES, execution_id, execution_id),
+        (execution_id, execution_id),
     ).fetchall()
     history: list[RuntimeHistoryEntry] = []
     lifecycle_types = {b"runtime_terminal", b"cleanup_confirmed"}
@@ -140,9 +147,9 @@ def _runtime_history(
             payload_json = _bounded_text(
                 row, "payload_json", _MAX_RUNTIME_HISTORY_JSON_BYTES
             )
+            created_at = _bounded_text(row, "created_at", 20)
             if (
-                row["event_seq_type"] != "integer"
-                or type(row["event_seq"]) is not int
+                type(row["event_seq"]) is not int
                 or row["event_seq"] < 1
                 or stored_execution_id != execution_id
                 or stored_project_id != project_id
@@ -162,7 +169,7 @@ def _runtime_history(
             )
         except (KeyError, TypeError, UnicodeError, ValueError, RecursionError) as exc:
             raise HTTPException(409, _CONFLICT) from exc
-        history.append(RuntimeHistoryEntry(row["event_seq"], event, payload_json))
+        history.append(RuntimeHistoryEntry(row["event_seq"], event, payload_json, created_at))
     if [entry.event.runtime_seq for entry in history] != list(
         range(1, len(history) + 1)
     ):
@@ -218,17 +225,97 @@ def _set_response_headers(
     response.headers["X-Rabbit-Receipt-Replayed"] = str(replayed).lower()
 
 
-def _has_legacy_conclude(conn: sqlite3.Connection, execution: sqlite3.Row) -> bool:
-    # Both success paths emit step.finished. Only the CLI /conclude receipt
-    # distinguishes it from SDK /finish, which can succeed before the sidecar exits.
-    project_id, step_id = execution["project_id"], execution["step_id"]
-    return conn.execute(
-        "SELECT 1 FROM receipts WHERE scope_key = ? AND project_id = ? AND execution_id = ? "
-        "AND actor_id = ? AND method = 'POST' AND path = ? AND status_code = 200 "
-        "AND created_at = ? LIMIT 1",
-        (f"project:{project_id}", project_id, execution["execution_id"], execution["owner_actor"],
-         f"/projects/{project_id}/steps/{step_id}/conclude", execution["finished_at"]),
-    ).fetchone() is not None
+def _validate_runtime_receipt(
+    receipt: StoredReceipt, body: RuntimeLifecycleEventRequest, history: tuple[RuntimeHistoryEntry, ...],
+    *, project_id: str, actor_id: str, submission_key: str, path: str, request_hash: str,
+    execution_id: str, project_epoch: int, generation: int,
+) -> tuple[RuntimeLifecycleEventResponse, dict[str, object]]:
+    if (
+        receipt.scope_key != f"project:{project_id}" or receipt.project_id != project_id
+        or receipt.actor_id != actor_id or receipt.submission_key != submission_key
+        or receipt.request_hash != request_hash or receipt.method != "POST" or receipt.path != path
+        or receipt.execution_id != execution_id or receipt.status_code != 200
+    ):
+        raise ValueError("runtime receipt request identity does not match")
+    result = _RESPONSE_ADAPTER.validate_python(receipt.response_body, strict=True)
+    if result.execution_id != execution_id or result.runtime_seq != body.runtime_seq or result.type != body.type:
+        raise ValueError("runtime receipt response identity does not match")
+    metadata = _validate_receipt_metadata(
+        receipt.response_meta, execution_id=execution_id, project_epoch=project_epoch,
+        generation=generation, event_seq=result.event_seq,
+    )
+    matching = [entry for entry in history if entry.project_event_seq == result.event_seq]
+    if (
+        len(matching) != 1 or matching[0].event.type != body.type
+        or matching[0].payload_json != _runtime_payload_json(body)
+        or matching[0].created_at != receipt.created_at
+        or (isinstance(body, CleanupConfirmedEvent) and not result.cleanup_confirmed)
+    ):
+        raise ValueError("runtime receipt does not match stored event")
+    return result, metadata
+
+
+def _candidate_receipt(
+    conn: sqlite3.Connection, project_id: str, execution_id: str, actor_id: str, path: str,
+    codec: ReceiptJsonCodec,
+) -> StoredReceipt | None:
+    scope = f"project:{project_id}"
+    rows = conn.execute(
+        f"SELECT {_bounded_text_projection('submission_key', 512)}, {_bounded_text_projection('request_hash', 64)} "
+        "FROM receipts WHERE scope_key=? AND project_id=? AND execution_id=? AND actor_id=? AND path=? LIMIT 2",
+        (scope, project_id, execution_id, actor_id, path),
+    ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError("ambiguous exit receipt")
+    key = _bounded_text(rows[0], "submission_key", 512)
+    if not 1 <= len(key) <= 128:
+        raise ValueError("invalid exit receipt key")
+    return load_receipt(
+        conn, scope_key=scope, actor_id=actor_id, submission_key=key,
+        request_hash=_bounded_text(rows[0], "request_hash", 64), strict_stored_json=True, json_codec=codec,
+    )
+
+
+def _candidate_exit_observed(
+    conn: sqlite3.Connection, row: sqlite3.Row, project_id: str, execution_id: str,
+    actor_id: str, history: tuple[RuntimeHistoryEntry, ...],
+) -> bool:
+    identity = {"execution_id": execution_id, "project_epoch": row["project_epoch"], "generation": row["generation"]}
+    if history:
+        terminal = history[0].event
+        if len(history) != 1 or not isinstance(terminal, RuntimeTerminalEvent):
+            raise ValueError("not an unconfirmed terminal history")
+        path = f"/projects/{project_id}/executions/{execution_id}/events"
+        receipt = _candidate_receipt(conn, project_id, execution_id, actor_id, path, _RUNTIME_RECEIPT_JSON_CODEC)
+        if receipt is None:
+            raise ValueError("missing terminal receipt")
+        replay, _ = _validate_runtime_receipt(
+            receipt, terminal, history, project_id=project_id, actor_id=actor_id,
+            submission_key=receipt.submission_key, path=path, request_hash=_runtime_request_hash(path, terminal, identity),
+            **identity,
+        )
+        if replay.cleanup_confirmed:
+            raise ValueError("terminal receipt is already cleanup-confirmed")
+        if terminal.payload.outcome != "lost" and terminal.payload.exit_code is not None:
+            return True
+
+    if row["status"] != "succeeded":
+        return False
+    if row["kind"] == "decide":
+        return True  # A successful Decision applies a plan parsed from the exited worker's output.
+    # SDK /finish can succeed before the sidecar exits. Only a verified CLI /conclude proves exit.
+    step_id = _bounded_text(row, "step_id", 256)
+    path = f"/projects/{project_id}/steps/{step_id}/conclude"
+    receipt = _candidate_receipt(conn, project_id, execution_id, actor_id, path, AUTHORITY_RECEIPT_JSON_CODEC)
+    if receipt is None:
+        return False
+    validate_execute_conclude_commitment(
+        conn, receipt=receipt, execution=identity, submitted=None, project_id=project_id, step_id=step_id,
+        actor_id=actor_id, submission_key=receipt.submission_key, request_hash=receipt.request_hash, path=path,
+    )
+    return True
 
 
 @router.get("/dispatcher/local-reap-candidates")
@@ -240,35 +327,34 @@ def list_dispatcher_local_reap_candidates(request: Request) -> list[DispatcherLo
     result = []
     with get_conn() as conn:
         conn.execute("BEGIN")
+        # Nested conclude verification also reads historical model rows. Surface invalid UTF-8
+        # there as a per-candidate UnicodeDecodeError, not SQLite's generic OperationalError.
+        conn.text_factory = bytes.decode
         executions = conn.execute(
-            "SELECT * FROM executions WHERE owner_actor = ? AND cleanup_confirmed = 0 "
+            f"SELECT {_bounded_text_projection('execution_id', 36)}, {_bounded_text_projection('project_id', 256)}, "
+            f"{_bounded_text_projection('step_id', 256)}, {_bounded_text_projection('lease_expires_at', 256)}, "
+            "kind, status, project_epoch, generation FROM executions WHERE owner_actor = ? AND cleanup_confirmed = 0 "
+            "AND typeof(project_epoch) = 'integer' AND typeof(generation) = 'integer' AND kind IN ('decide', 'execute') "
             "AND status IN ('succeeded', 'failed', 'rejected', 'cancelled', 'expired', 'uncertain') "
             "ORDER BY project_id, finished_at, execution_id",
             (actor_id,),
         )
         for execution in executions:
-            execution_id, project_id = execution["execution_id"], execution["project_id"]
             try:
-                _require_canonical_uuid(execution_id)
-                history = _runtime_history(conn, execution_id, project_id, actor_id)
-                if len(history) > 1 or (history and not isinstance(history[0].event, RuntimeTerminalEvent)):
-                    continue
-                terminal = history[0].event if history else None
-                exit_observed = bool(
-                    isinstance(terminal, RuntimeTerminalEvent)
-                    and terminal.payload.outcome != "lost" and terminal.payload.exit_code is not None
+                execution_id = _require_canonical_uuid(_bounded_text(execution, "execution_id", 36))
+                project_id = _bounded_text(execution, "project_id", 256)
+                lease = (
+                    None if execution["lease_expires_at_type"] == "null"
+                    else _bounded_text(execution, "lease_expires_at", 256)
                 )
-                if not exit_observed and execution["status"] == "succeeded":
-                    # The local CLI /conclude consumes the exited worker's output;
-                    # a successful Decision likewise applies a plan parsed from that output.
-                    exit_observed = execution["kind"] == "decide" or _has_legacy_conclude(conn, execution)
+                history = _runtime_history(conn, execution_id, project_id, actor_id)
+                exit_observed = _candidate_exit_observed(conn, execution, project_id, execution_id, actor_id, history)
                 result.append(DispatcherLocalReapCandidate(
                     project_id=project_id, execution_id=execution_id, kind=execution["kind"],
                     project_epoch=execution["project_epoch"], generation=execution["generation"],
-                    lease_expires_at=execution["lease_expires_at"], runtime_seq=len(history) + 1,
-                    exit_observed=exit_observed,
+                    lease_expires_at=lease, runtime_seq=len(history) + 1, exit_observed=exit_observed,
                 ))
-            except (HTTPException, TypeError, ValueError):
+            except (HTTPException, KeyError, RecursionError, TypeError, ValueError):
                 # A damaged identity or conflicting lifecycle history isn't proof.
                 continue
     return result
@@ -374,13 +460,7 @@ def record_runtime_lifecycle_event(
     }
     path = request.url.path
     try:
-        request_hash = canonical_request_hash(
-            method="POST",
-            path=path,
-            body=body.model_dump(mode="json"),
-            identity=identity,
-            expected_planning_revision=None,
-        )
+        request_hash = _runtime_request_hash(path, body, identity)
     except rfc8785.CanonicalizationError as exc:
         raise HTTPException(422, "Request cannot be canonicalized") from exc
 
@@ -418,48 +498,10 @@ def record_runtime_lifecycle_event(
                 json_codec=_RUNTIME_RECEIPT_JSON_CODEC,
             )
             if receipt is not None:
-                if (
-                    receipt.scope_key != f"project:{project_id}"
-                    or receipt.project_id != project_id
-                    or receipt.actor_id != actor_id
-                    or receipt.submission_key != submission_key
-                    or receipt.request_hash != request_hash
-                    or receipt.method != "POST"
-                    or receipt.path != path
-                    or receipt.execution_id != execution_id
-                    or receipt.status_code != 200
-                ):
-                    raise ValueError("runtime receipt request identity does not match")
-                result = _RESPONSE_ADAPTER.validate_python(
-                    receipt.response_body, strict=True
+                result, metadata = _validate_runtime_receipt(
+                    receipt, body, history, project_id=project_id, actor_id=actor_id,
+                    submission_key=submission_key, path=path, request_hash=request_hash, **identity,
                 )
-                if (
-                    result.execution_id != execution_id
-                    or result.runtime_seq != body.runtime_seq
-                    or result.type != body.type
-                ):
-                    raise ValueError("runtime receipt response identity does not match")
-                metadata = _validate_receipt_metadata(
-                    receipt.response_meta,
-                    execution_id=execution_id,
-                    project_epoch=project_epoch,
-                    generation=generation,
-                    event_seq=result.event_seq,
-                )
-                matching = [
-                    entry for entry in history
-                    if entry.project_event_seq == result.event_seq
-                ]
-                if (
-                    len(matching) != 1
-                    or matching[0].event.type != body.type
-                    or matching[0].payload_json != _runtime_payload_json(body)
-                    or (
-                        isinstance(body, CleanupConfirmedEvent)
-                        and result.cleanup_confirmed is not True
-                    )
-                ):
-                    raise ValueError("runtime receipt does not match stored event")
         except (
             IdempotencyConflict,
             TypeError,

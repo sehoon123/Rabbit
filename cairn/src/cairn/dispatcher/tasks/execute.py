@@ -621,7 +621,7 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
         retry = not cancelled and attempts < config.tasks.execute.recovery_attempts
         updated = {
             **record,
-            "status": "submit_pending" if retry else "needs_attention",
+            "status": "submit_pending",
             "submit_admission_attempts": attempts,
             "reason": (
                 "submit_admission_heartbeat_unresolved" if retry
@@ -630,6 +630,13 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
             ),
             "retry_after": time.time() + execute_recovery_retry_delay(attempts) if retry else 0,
         }
+        if not retry:
+            result = "cancelled" if cancelled else "failed"
+            # Preserve the exact terminal command in the pre-release CAS.
+            updated.update(runtime_terminal_checkpoint(
+                record["runtime_seq"], terminal_payload(result, cancellation.reason or updated["reason"]),
+                "needs_attention", result,
+            ), last_outcome=result)
         try:
             if not recovery_store.save_if_digest(updated, submit_running_digest):
                 return "needs_attention"
@@ -643,7 +650,6 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
             best_effort_release(client, pid, step.id, worker.name, identity, release_key)
         except Exception:
             LOG.exception("Execute admission release failed project=%s step=%s", pid, step.id)
-        result = "cancelled" if cancelled else "failed"
 
     if result in {_SUMMARY_ADMISSION_RETRY, _RECOVERY_AUTHORITY_LOST}:
         # The pre-launch gate may have failed after the summary attempt was saved.
@@ -968,6 +974,7 @@ def _run_pi_sdk_task(
             pre_start_admission=lease.admit,
             lease=lease,
             linux_supervisor_store=linux_supervisor_store,
+            shutdown_grace_seconds=config.runtime.shutdown_grace_seconds,
         )
         runtime_observation["payload"] = _pi_sdk_runtime_payload(result, cancellation.reason)
         if not process_launch_recorded:
@@ -1057,6 +1064,10 @@ def _summary_admission_failure(lease: HeartbeatLease) -> str:
     return _RECOVERY_AUTHORITY_LOST if _execute_heartbeat_authority_lost(lease) else _SUMMARY_ADMISSION_RETRY
 
 
+def _has_saved_summary(recovery: dict | None) -> bool:
+    return bool(recovery and recovery.get("status") == "summary_pending" and recovery.get("session"))
+
+
 def _run_execute_task_once(
     config: DispatchConfig,
     client: CairnClient,
@@ -1106,13 +1117,10 @@ def _run_execute_task_once(
         identity,
         config.runtime.interval,
     )
-    recovering_summary = bool(
-        recovery and recovery.get("status") == "summary_pending" and recovery.get("session")
-    )
     # A replayed receipt was current before the running checkpoint CAS, not necessarily now.
     if cancellation.is_cancelled or not lease.admit() or cancellation.is_cancelled:
         if not cancellation.is_cancelled:
-            if recovering_summary:
+            if _has_saved_summary(recovery):
                 return _summary_admission_failure(lease)
             if pristine_submission and not _execute_heartbeat_authority_lost(lease):
                 return _SUBMIT_ADMISSION_RETRY
@@ -1145,8 +1153,7 @@ def _run_execute_task_once(
                 export_yaml, project, recovery["session"],
                 lease, cancellation, config.tasks.execute.conclude_timeout,
                 task_started=task_started, checkpoint=checkpoint, recovery=recovery,
-                recovering_summary=recovering_summary, runtime_observation=runtime_observation,
-                trace_recorder=trace_recorder)
+                runtime_observation=runtime_observation, trace_recorder=trace_recorder)
 
         if task_healthcheck_enabled(config):
             LOG.info(
@@ -1304,7 +1311,7 @@ def _run_execute_task_once(
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "failed"
     except WorkerProcessAdmissionError:
-        if recovering_summary and lease.failure is not None and not cancellation.is_cancelled:
+        if _has_saved_summary(recovery) and lease.failure is not None and not cancellation.is_cancelled:
             return _summary_admission_failure(lease)
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
@@ -1372,7 +1379,7 @@ def _try_conclude_fallback(
     identity: ExecuteIdentity, release_key: str, commit_key: str, driver,
     project_id, step, export_yaml, advisory_project, session, lease, cancellation, conclude_timeout,
     *, task_started=None, checkpoint=None, recovery=None, interruption_reason=None,
-    recovering_summary=False, runtime_observation=None, trace_recorder=None,
+    runtime_observation=None, trace_recorder=None,
 ) -> str:
     reason = interruption_reason or (recovery or {}).get("interruption_reason", "unknown_interruption")
     if checkpoint:
@@ -1385,7 +1392,7 @@ def _try_conclude_fallback(
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "failed"
     if lease.failure is not None or cancellation.is_cancelled:
-        if recovering_summary and not cancellation.is_cancelled:
+        if _has_saved_summary(recovery) and not cancellation.is_cancelled:
             return _summary_admission_failure(lease)
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)

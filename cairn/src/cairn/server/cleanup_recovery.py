@@ -1310,6 +1310,30 @@ def _process_absence_receipt_meta(scan: dict) -> dict[str, str]:
     return {"basis": _PROCESS_ABSENCE_BASIS, "scan_sha256": hashlib.sha256(encoded).hexdigest()}
 
 
+def _process_absence_execution(conn: sqlite3.Connection, project_id: str, execution_id: str) -> sqlite3.Row:
+    execution = conn.execute(
+        "SELECT e.execution_id, e.project_id, e.kind, e.step_id, e.worker, e.owner_actor, "
+        "e.project_epoch, e.generation, e.status, e.finished_at, e.cleanup_confirmed, "
+        "p.status AS project_status, p.project_epoch AS current_project_epoch "
+        "FROM executions e JOIN projects p ON p.id = e.project_id "
+        "WHERE e.execution_id = ? AND e.project_id = ?", (execution_id, project_id),
+    ).fetchone()
+    if execution is None:
+        raise CleanupRecoveryError("selected execution does not match the expected project")
+    if execution["project_status"] not in {"stopped", "completed"}:
+        raise CleanupRecoveryError("project must be stopped or completed")
+    if execution["status"] not in _TERMINAL or execution["cleanup_confirmed"] != 0:
+        raise CleanupRecoveryError("execution must be terminal, non-uncertain and unconfirmed")
+    if exact_cleanup_attestation(conn, project_id, execution_id):
+        raise CleanupRecoveryError("execution already has a cleanup attestation")
+    if conn.execute(
+        "SELECT 1 FROM executions WHERE project_id = ? AND status IN ('claimed','running') LIMIT 1",
+        (project_id,),
+    ).fetchone():
+        raise CleanupRecoveryError("project has an active execution")
+    return execution
+
+
 def attest_process_absence(
     *, db_path: Path, config: DispatchConfig, runtime_root: Path, execution_id: str,
     expected_project_id: str, operator_id: str, idempotency_key: str, note: str,
@@ -1337,35 +1361,22 @@ def attest_process_absence(
             execution_id, expected_project_id, scan_scope.signature, operator_id, note,
         )
         with local_dispatcher_lock(scan_scope.runtime_root), _attestation_connection(db_path) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            receipt = load_receipt(
-                conn, scope_key=scope, actor_id=operator_id, submission_key=idempotency_key,
-                request_hash=request_hash, strict_stored_json=True, json_codec=_ATTESTATION_RECEIPT_CODEC,
-            )
-            if receipt is not None:
-                if cleanup_attestation_resolution(
+            def replay_receipt() -> StoredReceipt | None:
+                receipt = load_receipt(
+                    conn, scope_key=scope, actor_id=operator_id, submission_key=idempotency_key,
+                    request_hash=request_hash, strict_stored_json=True, json_codec=_ATTESTATION_RECEIPT_CODEC,
+                )
+                if receipt is not None and cleanup_attestation_resolution(
                     conn, expected_project_id, execution_id, replay_receipt=receipt,
                 ) != "process_absence_attestation":
                     raise CleanupRecoveryError("stored process-absence receipt is invalid")
+                return receipt
+
+            conn.execute("BEGIN")
+            if (receipt := replay_receipt()) is not None:
                 return receipt.response_body
-            execution = conn.execute(
-                "SELECT e.*, p.status AS project_status FROM executions e "
-                "JOIN projects p ON p.id = e.project_id WHERE e.execution_id = ? AND e.project_id = ?",
-                (execution_id, expected_project_id),
-            ).fetchone()
-            if execution is None:
-                raise CleanupRecoveryError("selected execution does not match the expected project")
-            if execution["project_status"] not in {"stopped", "completed"}:
-                raise CleanupRecoveryError("project must be stopped or completed")
-            if execution["status"] not in _TERMINAL or execution["cleanup_confirmed"] != 0:
-                raise CleanupRecoveryError("execution must be terminal, non-uncertain and unconfirmed")
-            if exact_cleanup_attestation(conn, expected_project_id, execution_id):
-                raise CleanupRecoveryError("execution already has a cleanup attestation")
-            if conn.execute(
-                "SELECT 1 FROM executions WHERE project_id = ? AND status IN ('claimed','running') LIMIT 1",
-                (expected_project_id,),
-            ).fetchone():
-                raise CleanupRecoveryError("project has an active execution")
+            execution = _process_absence_execution(conn, expected_project_id, execution_id)
+            conn.commit()  # Keep the dispatcher lock, not a database transaction, during host inspection.
             scan = observe_local_process_absence(scan_scope)
             observed_at = utcnow()
             finished, observed = _parse_utc(execution["finished_at"]), _parse_utc(observed_at)
@@ -1377,6 +1388,11 @@ def attest_process_absence(
                 "execution_finished_at": execution["finished_at"], "observed_at": observed_at,
                 "attestation": _PROCESS_ABSENCE_NOTE, "note": note, "scan": scan,
             }
+            conn.execute("BEGIN IMMEDIATE")
+            if (receipt := replay_receipt()) is not None:
+                return receipt.response_body
+            if _process_absence_execution(conn, expected_project_id, execution_id) != execution:
+                raise CleanupRecoveryError("execution or project changed during process inspection")
             project_event_seq = conn.execute(
                 "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ? RETURNING event_seq",
                 (expected_project_id,),
@@ -1393,13 +1409,25 @@ def attest_process_absence(
                 "event_type": _PROCESS_ABSENCE_EVENT, "cleanup_confirmed": False,
                 "cleanup_resolution": "process_absence_attestation",
             }
-            record_receipt(
+            metadata = _process_absence_receipt_meta(scan)
+            stored = record_receipt(
                 conn, scope_key=scope, project_id=expected_project_id, actor_id=operator_id,
                 submission_key=idempotency_key, request_hash=request_hash, method="POST", path=path,
                 execution_id=execution_id, status_code=200, response_body=response,
-                response_meta=_process_absence_receipt_meta(scan), created_at=observed_at,
-                json_codec=_ATTESTATION_RECEIPT_CODEC,
+                response_meta=metadata, created_at=observed_at, json_codec=_ATTESTATION_RECEIPT_CODEC,
             )
+            if (
+                stored.response_body != response or stored.response_meta != metadata or stored.created_at != observed_at
+                or cleanup_attestation_resolution(
+                    conn, expected_project_id, execution_id, replay_receipt=stored,
+                ) != "process_absence_attestation"
+                or conn.execute(
+                    "SELECT 1 FROM executions e JOIN projects p ON p.id=e.project_id "
+                    "WHERE e.execution_id=? AND e.project_id=? AND e.cleanup_confirmed=0 AND p.event_seq=?",
+                    (execution_id, expected_project_id, project_event_seq),
+                ).fetchone() is None
+            ):
+                raise CleanupRecoveryError("process-absence attestation was not recorded exactly")
             return response
     except CleanupRecoveryError:
         raise

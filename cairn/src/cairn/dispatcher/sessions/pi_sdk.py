@@ -1353,6 +1353,7 @@ def run_pi_sdk_execute(
     adapter_argv: Sequence[str] | None = None,
     linux_supervisor_store: LinuxSupervisorStore | None = None,
     lease: object | None = None,
+    shutdown_grace_seconds: float = _TERM_GRACE_SECONDS,
 ) -> PiSdkRunResult:
     if worker.type != "pi" or worker.pi_execute_backend != "sdk":
         raise PiSdkBridgeError("invalid_sdk_worker")
@@ -1546,7 +1547,10 @@ def run_pi_sdk_execute(
             if process.force_requested:
                 raise PiSdkBridgeError("process_killed")
             if reason is not None and not cancel_sent:
-                cancel_deadline = min(deadline_monotonic, now + _TERM_GRACE_SECONDS)
+                cancel_deadline = (
+                    now + shutdown_grace_seconds if reason == "dispatcher_shutdown"
+                    else min(deadline_monotonic, now + _TERM_GRACE_SECONDS)
+                )
                 process.write(
                     {"v": PROTOCOL_VERSION, "type": "cancel", "reason": "task_cancelled"},
                     deadline_monotonic=cancel_deadline,
@@ -1691,7 +1695,8 @@ def run_pi_sdk_execute(
         ):
             raise PiSdkBridgeError("inconsistent_terminal")
         drain_deadline = min(
-            deadline_monotonic + _TERM_GRACE_SECONDS,
+            cancel_deadline if reason == "dispatcher_shutdown" and cancel_deadline is not None
+            else deadline_monotonic + _TERM_GRACE_SECONDS,
             time.monotonic() + _POST_TERMINAL_DRAIN_SECONDS,
         )
         while True:

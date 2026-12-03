@@ -456,6 +456,76 @@ def test_pi_sdk_process_boundary_does_not_forward_legacy_accounting_token(
     assert captured == [None]
 
 
+@pytest.mark.parametrize(("reason", "grace"), [("dispatcher_shutdown", 4.0), ("stopped", 1.0)])
+def test_execute_sdk_uses_configured_grace_only_for_dispatcher_shutdown(
+    monkeypatch, tmp_path, reason, grace,
+) -> None:
+    config = make_config()
+    config.runtime.shutdown_grace_seconds = 4.0
+    worker = config.workers[0]
+    worker.type = "pi"
+    worker.pi_execute_backend = "sdk"
+    worker.env.update(PI_PROVIDER="test-provider", PI_MODEL="test-model", PI_API_KEY="test-key")
+    step = make_step()
+    project = make_project(steps=[step])
+    cancellation = TaskCancellation()
+    hello = {
+        "v": pi_sdk.PROTOCOL_VERSION, "type": "hello", "pi_package": pi_sdk.PI_PACKAGE,
+        "pi_version": pi_sdk.PI_VERSION, "registry_sha256": pi_sdk.DEFAULT_TOOL_REGISTRY.sha256,
+    }
+    now = 10.0
+    deadlines = []
+    force_stops = []
+
+    class Sidecar:
+        cancel_reason = None
+        force_requested = False
+
+        def __init__(self, *_args, **_kwargs):
+            self.hello_sent = False
+
+        def start(self, admission):
+            assert admission()
+
+        def next_frame(self, _timeout):
+            nonlocal now
+            if not self.hello_sent:
+                self.hello_sent = True
+                return hello
+            now += 1.0
+            return None
+
+        def write(self, frame, *, deadline_monotonic, stopped):
+            assert not stopped()
+            if frame["type"] == "start":
+                cancellation.cancel(reason)
+            else:
+                assert frame["type"] == "cancel"
+                deadlines.append(deadline_monotonic)
+
+        def cancel(self, reason):
+            self.cancel_reason = reason
+
+        def kill(self):
+            force_stops.append(now)
+
+        def finish(self, *, timed_out):
+            return ProcessResult(-9, "", "", cancelled=True, cancel_reason=self.cancel_reason)
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(FakeLease()))
+    monkeypatch.setattr(pi_sdk, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(pi_sdk, "default_adapter_argv", lambda: ("fake-sidecar",))
+    monkeypatch.setattr(pi_sdk, "InteractiveJsonlProcess", Sidecar)
+    client = FakeClient(project)
+    assert execute.run_execute_task(
+        config, client, SimpleNamespace(ensure_running=lambda _pid: tmp_path), project,
+        "graph", step, worker, make_execute_identity(), "release-key", "commit-key", cancellation,
+        tool_recovery_store=ToolRecoveryStore(tmp_path / "tools.sqlite"),
+    ) == "cancelled"
+    assert deadlines == force_stops == [10.0 + grace]
+
+
 def test_worker_process_forwards_only_supervision_cleanup_attempt(tmp_path) -> None:
     backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path)))
     forwarded = []
@@ -2008,7 +2078,7 @@ def test_decide_admission_heartbeat_failure_starts_no_worker(
 
     def heartbeat(*_args, **_kwargs):
         if admission in {"rejected", "uncertain"}:
-            return ApiResult(409, text="expired", uncertain=admission == "uncertain")
+            return ApiResult(409, {"detail": "Decision identity is not current"}, uncertain=admission == "uncertain")
         if admission == "malformed":
             return ApiResult(200, {}, headers={})
         headers = {
@@ -2809,7 +2879,7 @@ def test_decide_final_admission_failure_builds_but_never_starts_process(
         nonlocal heartbeat_calls
         heartbeat_calls += 1
         if heartbeat_calls == 2:
-            return ApiResult(409, text="expired before start")
+            return ApiResult(409, {"detail": "Decision identity is not current"})
         return FakeClient.heartbeat_decision(client, *_args, **_kwargs)
 
     client.heartbeat_decision = heartbeat  # type: ignore[method-assign]
@@ -3331,6 +3401,83 @@ def test_execute_healthcheck_failure_releases_claim(monkeypatch) -> None:
     assert containers.writes == []
 
 
+def test_first_execute_timeout_retries_saved_summary_after_transient_start_heartbeat(
+    monkeypatch, tmp_path,
+) -> None:
+    config = make_config()
+    worker = config.workers[0]
+    worker.type = "pi"
+    step = make_step()
+    project = make_project(steps=[step])
+    pid, identity = project.project.id, make_execute_identity()
+    store = StepRecoveryStore(tmp_path / "steps")
+    client = FakeClient(project)
+    heartbeat = client.step_heartbeat
+    heartbeats = []
+    launches = []
+
+    def fail_first_summary_heartbeat(*args):
+        heartbeats.append(args)
+        if len(heartbeats) == 3:
+            assert store.load(pid, step.id)["status"] == "summary_pending"
+            return ApiResult(503)
+        return heartbeat(*args)
+
+    class Process:
+        def __init__(self, phase):
+            self.phase = phase
+
+        def start(self, admit):
+            if not admit():
+                raise ProcessStartRejected("heartbeat unavailable")
+            launches.append(self.phase)
+
+        def kill(self):
+            pass
+
+        def communicate(self, *, timeout):
+            if self.phase == "execute":
+                return ProcessResult(124, "", "", timed_out=True)
+            return ProcessResult(0, '{"accepted":true,"data":{"description":"saved result"}}', "")
+
+    class Containers(FakeContainerManager):
+        def build_exec_process(self, _name, _env, argv, **_kwargs):
+            return Process(argv[0])
+
+    client.step_heartbeat = fail_first_summary_heartbeat
+    monkeypatch.setattr(execute, "get_driver", lambda *_args: FakeDriver())
+    args = (config, client, Containers(), project, "graph", step, worker, identity, "release-key", "commit-key")
+    assert execute.run_execute_task(*args, TaskCancellation(), recovery_store=store) == "summary_pending"
+    saved = store.load(pid, step.id)
+    assert launches == ["execute"]
+    assert client.released == []
+    assert saved["session"] == "session-001" and saved["summary_attempts"] == 1
+    assert saved["retry_after"] > time.time()
+    monkeypatch.setattr(time, "time", lambda: saved["retry_after"])
+    assert execute.run_execute_task(*args, TaskCancellation(), recovery_store=store) == "success"
+    assert launches == ["execute", "conclude"]
+    assert client.released == []
+
+
+@pytest.mark.parametrize(("detail", "definitive"), [
+    ("Decision heartbeat receipt is invalid", False),
+    ("Decision identity is not current", True),
+])
+def test_running_heartbeat_backs_off_unresolved_conflict_without_killing_worker(detail, definitive) -> None:
+    conflict = ApiResult(409, {"detail": detail})
+    replies = iter((conflict, ApiResult(200)))
+    lease = execute.HeartbeatLease(lambda: next(replies), "decision", "worker", interval=60)
+    waits = iter((False, False, True))
+    lease._stop = SimpleNamespace(wait=lambda _seconds: next(waits))
+    killed = []
+    lease.attach_process(SimpleNamespace(kill=lambda: killed.append(True)))
+
+    lease._run()
+
+    assert bool(killed) is definitive
+    assert (lease.failure is not None) is definitive
+
+
 def _execute_summary_recovery(tmp_path):
     config = make_config()
     worker = config.workers[0]
@@ -3365,8 +3512,8 @@ def _execute_summary_recovery(tmp_path):
 
 @pytest.mark.parametrize(
     "heartbeat",
-    [ApiResult(0), ApiResult(503), ApiResult(409, uncertain=True), ApiResult(403, uncertain=True)],
-    ids=["transport", "503", "uncertain-409", "uncertain-403"],
+    [ApiResult(0), ApiResult(503), ApiResult(409), ApiResult(409, uncertain=True), ApiResult(403, uncertain=True)],
+    ids=["transport", "503", "unresolved-409", "uncertain-409", "uncertain-403"],
 )
 def test_execute_summary_admission_retry_persists_backoff_and_exhausts_attempts(
     monkeypatch, tmp_path, heartbeat,
@@ -3425,7 +3572,9 @@ def test_final_summary_admission_disposition_freezes_event_without_cleanup(
     pid, step = project.project.id, project.steps[0]
     worker = config.workers[0]
     client = FakeClient(project)
-    client.step_heartbeat = lambda *_args: ApiResult(heartbeat_status)
+    client.step_heartbeat = lambda *_args: ApiResult(
+        heartbeat_status, {"detail": "Execute identity is not current"} if heartbeat_status == 409 else None,
+    )
     containers = SimpleNamespace(ensure_running=lambda *_args: pytest.fail("must not start worker"))
 
     assert execute.run_execute_task(
@@ -3469,7 +3618,10 @@ def test_execute_summary_recovery_runs_only_the_saved_session(
     def heartbeat(*args):
         calls.append(args)
         if final_heartbeat_status != 200 and len(calls) == 2:
-            return ApiResult(final_heartbeat_status)
+            return ApiResult(final_heartbeat_status, {"detail": {
+                403: "Execute heartbeat requires authenticated host authority",
+                409: "Execute identity is not current",
+            }[final_heartbeat_status]})
         return FakeClient.step_heartbeat(client, *args)
 
     monkeypatch.setattr(client, "step_heartbeat", heartbeat)

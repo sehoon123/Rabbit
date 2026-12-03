@@ -24,6 +24,7 @@ from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import (
     SELECTED_DECISION_CONTEXT_POLICY,
     DecisionContextBudgetError,
+    decision_context_budget_inputs_sha256,
 )
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
@@ -107,6 +108,7 @@ FAILED_RETRY_BASE_SECONDS = 5
 FAILED_RETRY_MAX_SECONDS = 300
 DECIDE_READY_STEP_MARGIN = 1
 DECIDE_MAX_KNOWLEDGE_WAIT_SECONDS = 120
+_DOCKER_CLEANUP_SUPERVISOR = "docker-container-teardown-v1"
 
 
 def _quarantine_decision_context(
@@ -1848,11 +1850,13 @@ class DispatcherLoop:
                 or (
                     summary.knowledge_revision <= decision_record["knowledge_revision"]
                     and summary.planning_revision <= decision_record["planning_revision"]
+                    and decision_record.get("context_budget_inputs_sha256")
+                    == decision_context_budget_inputs_sha256(project)
                 )
             )
         ):
-            # Release advances the event sequence, not the graph revisions that
-            # determine whether the mandatory context can fit on the next claim.
+            # Release advances the event sequence without changing the context.
+            # Title changes and open-Step lease changes need not advance graph revisions.
             self._log_changed(
                 f"decision-recovery:{summary.id}", logging.ERROR,
                 "Decide context budget blocks dispatch project=%s: %s", summary.id, budget_failure,
@@ -1900,7 +1904,7 @@ class DispatcherLoop:
                 and s.id not in running_step_ids
                 and not s.abandoned
                 and (store is None or self._step_ready(
-                    project.project.id, s.id, project=project, step=s
+                    project.project.id, s.id, project=project, step=s, require_available_worker=True,
                 ))
             ]
 
@@ -2003,20 +2007,23 @@ class DispatcherLoop:
             if pending_steps:
                 if project.project.decide is not None or self._project_has_running_decide(summary.id):
                     return False
-                pending_steps.sort(key=lambda s: (-s.priority, s.created_at, s.id))
-                step = pending_steps[0]
-                record = store.for_step(project, step)
-                if record.get("execution_id") is not None:
-                    record.update(
-                        status="needs_attention",
-                        reason="claim_pending_has_execution_identity",
-                        retry_after=0,
+                for step in sorted(pending_steps, key=lambda s: (-s.priority, s.created_at, s.id)):
+                    record = store.for_step(project, step)
+                    if record is None or record.get("status") != "claim_pending":
+                        continue
+                    if record.get("execution_id") is not None:
+                        record.update(
+                            status="needs_attention",
+                            reason="claim_pending_has_execution_identity",
+                            retry_after=0,
+                        )
+                        store.save(record)
+                        return False
+                    if not self._claim_pending_worker_available(summary.id, record):
+                        continue
+                    return self._dispatch_execute(
+                        project, None, step, fresh_claim_allowed=fresh_claim_admitted(step.id),
                     )
-                    store.save(record)
-                    return False
-                return self._dispatch_execute(
-                    project, None, step, fresh_claim_allowed=fresh_claim_admitted(step.id),
-                )
 
         # Unclaimed steps → Execute. Both the server display and an unreaped
         # local Decide future are admission barriers for a new claim.
@@ -2034,20 +2041,20 @@ class DispatcherLoop:
         if deferred_receipt_steps:
             if project.project.decide is not None or self._project_has_running_decide(summary.id):
                 return False
-            deferred_receipt_steps.sort(
-                key=lambda step: (-step.priority, step.created_at, step.id),
-            )
-            step = deferred_receipt_steps[0]
-            record = store.for_step(project, step)
-            if record.get("execution_id") is not None:
-                record.update(
-                    status="needs_attention",
-                    reason="claim_pending_has_execution_identity",
-                    retry_after=0,
-                )
-                store.save(record)
-                return False
-            return self._dispatch_execute(project, None, step, fresh_claim_allowed=False)
+            for step in sorted(deferred_receipt_steps, key=lambda s: (-s.priority, s.created_at, s.id)):
+                record = store.for_step(project, step)
+                if record is None or record.get("status") != "claim_pending":
+                    continue
+                if record.get("execution_id") is not None:
+                    record.update(
+                        status="needs_attention",
+                        reason="claim_pending_has_execution_identity",
+                        retry_after=0,
+                    )
+                    store.save(record)
+                    return False
+                if self._claim_pending_worker_available(summary.id, record):
+                    return self._dispatch_execute(project, None, step, fresh_claim_allowed=False)
 
         return False
 
@@ -2449,6 +2456,9 @@ class DispatcherLoop:
                 if isinstance(exc, DecisionContextBudgetError):
                     LOG.warning("Decide context does not fit project=%s: %s", project.project.id, detail)
                     record["context_budget_failure"] = detail
+                    record["context_budget_inputs_sha256"] = decision_context_budget_inputs_sha256(
+                        ProjectDetail.model_validate_json(snapshot_bytes, strict=True),
+                    )
                 record.update(
                     version=2,
                     status="release_pending",
@@ -3231,7 +3241,10 @@ class DispatcherLoop:
         )
         return updated
 
-    def _step_ready(self, project_id: str, step_id: str, *, project=None, step=None) -> bool:
+    def _step_ready(
+        self, project_id: str, step_id: str, *, project=None, step=None,
+        require_available_worker: bool = False,
+    ) -> bool:
         store = getattr(self, "step_recovery", None)
         if store is None:
             return True
@@ -3257,7 +3270,12 @@ class DispatcherLoop:
             self._log_changed(f"recovery:{project_id}:{step_id}", logging.ERROR,
                 "步骤恢复缺少原工人 项目=%s 步骤=%s", project_id, step_id)
             return False
+        if ready and require_available_worker and record and record["status"] == "claim_pending":
+            return self._claim_pending_worker_available(project_id, record)
         return ready
+
+    def _claim_pending_worker_available(self, project_id: str, record: dict) -> bool:
+        return self._select_worker(project_id, "execute", preferred_worker=record["worker"]).worker is not None
 
     def _project_running_execute_steps(self, project_id: str) -> set[str]:
         return {
@@ -3451,44 +3469,87 @@ class DispatcherLoop:
     # ── Container cleanup ──────────────────────────────────────────────
 
     def _cleanup_completed_containers(self, summaries: list[ProjectSummary]) -> None:
-        for summary in summaries:
-            if self._shutdown_requested:
-                return
-            if summary.status != "completed":
-                continue
-            if self._inactive_cleanup_done.get(summary.id) == summary.status:
-                continue
-            container_name = self.container_manager.container_name(summary.id)
-            if container_name in self._cleanup_pending:
-                continue
-            if not self.container_manager.needs_completed_cleanup(summary.id):
-                self._inactive_cleanup_done[summary.id] = summary.status
-                continue
-            if getattr(self, "_shutdown_requested", False):
-                return
-            future = self.cleanup_executor.submit(self.container_manager.cleanup_completed, summary.id)
-            self.cleanup_futures[future] = (container_name, summary.id, summary.status)
-            self._cleanup_pending.add(container_name)
+        self._queue_inactive_container_cleanups(
+            summaries, "completed", self.container_manager.needs_completed_cleanup,
+            lambda project_id: self.container_manager.cleanup_completed(project_id),
+        )
 
     def _cleanup_stopped_containers(self, summaries: list[ProjectSummary]) -> None:
+        self._queue_inactive_container_cleanups(
+            summaries, "stopped", self.container_manager.needs_stopped_cleanup,
+            lambda project_id: self.container_manager.cleanup_stopped(project_id),
+        )
+
+    def _queue_inactive_container_cleanups(
+        self, summaries: list[ProjectSummary], status: str,
+        needs_cleanup: Callable[[str], bool], cleanup: Callable[[str], bool],
+    ) -> None:
+        docker = isinstance(self.container_manager, ContainerManager)
         for summary in summaries:
             if self._shutdown_requested:
                 return
-            if summary.status != "stopped":
-                continue
-            if self._inactive_cleanup_done.get(summary.id) == summary.status:
+            if summary.status != status or (
+                self._inactive_cleanup_done.get(summary.id) == status
+                and not (docker and summary.execution_cleanup_pending)
+            ):
                 continue
             container_name = self.container_manager.container_name(summary.id)
             if container_name in self._cleanup_pending:
                 continue
-            if not self.container_manager.needs_stopped_cleanup(summary.id):
-                self._inactive_cleanup_done[summary.id] = summary.status
+            if docker:
+                # Wait for worker finalizers before taking the next runtime event sequence.
+                if self._project_running_task_count(summary.id):
+                    continue
+            elif not needs_cleanup(summary.id):
+                self._inactive_cleanup_done[summary.id] = status
                 continue
-            if getattr(self, "_shutdown_requested", False):
+            if self._shutdown_requested:
                 return
-            future = self.cleanup_executor.submit(self.container_manager.cleanup_stopped, summary.id)
-            self.cleanup_futures[future] = (container_name, summary.id, summary.status)
+            if docker:
+                future = self.cleanup_executor.submit(self._cleanup_docker_project, summary.id, cleanup)
+            else:
+                future = self.cleanup_executor.submit(cleanup, summary.id)
+            self.cleanup_futures[future] = (container_name, summary.id, status)
             self._cleanup_pending.add(container_name)
+
+    def _cleanup_docker_project(self, project_id: str, cleanup: Callable[[str], bool]) -> bool:
+        # Even a container that is already gone needs a delivery pass on restart.
+        if not cleanup(project_id):
+            return False
+        payload = {
+            "supervisor_id": _DOCKER_CLEANUP_SUPERVISOR,
+            "processes_remaining": 0,
+            "reaped": True,
+            "pipes_drained": False,
+            "note": "The project's Docker container was verified stopped or removed; all processes within it are gone.",
+        }
+        # All Docker executions of this project share its verified container.
+        candidates = [
+            candidate for candidate in self.client.list_cleanup_candidates()
+            if candidate.project_id == project_id
+        ]
+        terminal_pending = (
+            self.step_recovery.pending_runtime_terminal_ids(project_id)
+            if any(candidate.kind == "execute" and candidate.runtime_seq == 1 for candidate in candidates)
+            else set()
+        )
+        delivered = True
+        for candidate in candidates:
+            if candidate.runtime_seq == 1 and candidate.execution_id in terminal_pending:
+                delivered = False
+                continue  # Do not take sequence 1 from an already-journaled terminal receipt.
+            result = self.client.record_runtime_event(
+                project_id,
+                ExecuteIdentity(candidate.execution_id, candidate.project_epoch, candidate.generation,
+                                candidate.lease_expires_at or ""),
+                candidate.runtime_seq, "cleanup_confirmed", payload,
+                f"{_DOCKER_CLEANUP_SUPERVISOR}:{candidate.execution_id}", single_attempt=True,
+            )
+            if not result.ok:
+                delivered = False
+                LOG.warning("Docker cleanup delivery deferred execution=%s status=%s",
+                            candidate.execution_id, result.status_code)
+        return delivered
 
     def _queue_container_cleanups(self, summaries: list[ProjectSummary]) -> None:
         if getattr(self, "_shutdown_requested", False):

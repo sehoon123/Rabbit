@@ -375,7 +375,36 @@ def test_v12_fact_test_columns_enforce_kind_and_storage_bounds(tmp_path, monkeyp
                 conn.execute(f"UPDATE facts SET {column} = ? WHERE id = 'f001'", (invalid,))
 
 
-@pytest.mark.parametrize("failure", ["after-backfill", "restored-envelope", "rewritten-tip"])
+@pytest.mark.parametrize("change", [
+    "BEFORE INSERT ON schema_migrations WHEN NEW.version=12 BEGIN SELECT RAISE(IGNORE); END",
+    "AFTER INSERT ON schema_migrations WHEN NEW.version=12 BEGIN UPDATE schema_migrations "
+    "SET applied_at='other' WHERE version=12; END",
+    "AFTER INSERT ON schema_migrations WHEN NEW.version=12 BEGIN UPDATE schema_migrations "
+    "SET applied_at='other' WHERE version=11; END",
+], ids=["ignored", "rewritten-entry", "rewritten-prefix"])
+def test_v12_history_must_be_exact_before_committing_columns(tmp_path, monkeypatch, change):
+    path = tmp_path / "v11.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path)
+    with sqlite3.connect(path) as conn:
+        rewind_v12_test_fact_schema(conn)
+        before = conn.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
+        columns = conn.execute("PRAGMA table_info(facts)").fetchall()
+        conn.execute(f"CREATE TRIGGER damage_v12_history {change}")
+
+    with pytest.raises(db.SchemaMigrationError):
+        db.migrate(path)
+
+    assert db._db_path is None
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA table_info(facts)").fetchall() == columns
+        assert conn.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall() == before
+        conn.execute("DROP TRIGGER damage_v12_history")
+    assert db.migrate(path) is True
+    assert db.migrate(path) is False
+
+
+@pytest.mark.parametrize("failure", ["after-backfill", "restored-envelope", "rewritten-tip", "rewritten-digest", "blob-digest"])
 def test_v11_split_rolls_back_and_replays_exact_v10_decision_receipts(tmp_path, monkeypatch, failure) -> None:
     path = tmp_path / "v10-heartbeat.db"
     monkeypatch.setattr(db, "_db_path", None)
@@ -450,10 +479,12 @@ def test_v11_split_rolls_back_and_replays_exact_v10_decision_receipts(tmp_path, 
             with pytest.raises(RuntimeError, match="after splitting V10 envelope"):
                 db.migrate(path)
     else:
-        rewrite = (
-            "input_snapshot_json = OLD.input_snapshot_json" if failure == "restored-envelope"
-            else "decision_heartbeat_tip_json = '{}'"
-        )
+        rewrite = {
+            "restored-envelope": "input_snapshot_json = OLD.input_snapshot_json",
+            "rewritten-tip": "decision_heartbeat_tip_json = '{}'",
+            "rewritten-digest": "input_snapshot_sha256 = printf('%064d', 0)",
+            "blob-digest": "input_snapshot_sha256 = CAST(OLD.input_snapshot_sha256 AS BLOB)",
+        }[failure]
         with sqlite3.connect(path) as conn:
             conn.execute(
                 "CREATE TRIGGER rewrite_v11_split AFTER UPDATE OF input_snapshot_json ON executions "

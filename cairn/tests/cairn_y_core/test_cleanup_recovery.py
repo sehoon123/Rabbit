@@ -15,6 +15,8 @@ from fastapi.testclient import TestClient
 import pytest
 
 from cairn.cli import main
+from cairn.dispatcher.runtime import local_process_absence
+from cairn.dispatcher.runtime.fs import local_dispatcher_lock
 
 from cairn.server import cleanup_recovery
 from cairn.server.app import app
@@ -28,7 +30,7 @@ from cairn.server.db import get_conn
 from cairn.server.executions import reconcile_step_retry_safe_command
 from cairn.server.models import ReconcileStepRequest
 from cairn.server.routers.projects import _lifecycle_resume_blockers, get_project_lifecycle
-from conftest import configure_authenticated_test_client
+from conftest import configure_authenticated_test_client, make_config
 
 
 EXECUTION_ID = "11111111-1111-4111-8111-111111111111"
@@ -1309,6 +1311,101 @@ def test_scan_is_read_only_and_attestation_preserves_supervisor_cleanup_bit(
     assert event["actor_id"] == "operator:alice"
     assert '"reaped"' not in event["payload_json"]
     assert '"supervisor_id"' not in event["payload_json"]
+
+
+@pytest.fixture
+def process_absence_request(temp_db, tmp_path, monkeypatch):
+    _seed()
+    scope = local_process_absence.LocalProcessAbsenceScope(1000, tmp_path / "runtime", (), ())
+    monkeypatch.setattr(local_process_absence, "local_process_absence_scope", lambda *_: scope)
+    evidence = {
+        "method": local_process_absence.PROCESS_ABSENCE_SCAN_METHOD, "scope_sha256": scope.signature,
+        "process_table_sha256": "a" * 64, "uid": scope.uid, "inspected_count": 2, "matching_pids": [],
+    }
+    monkeypatch.setattr(local_process_absence, "observe_local_process_absence", lambda _: evidence)
+    return dict(db_path=temp_db, runtime_root=scope.runtime_root, config=make_config(),
+                execution_id=EXECUTION_ID, expected_project_id="p1", operator_id="operator:test",
+                idempotency_key="absence", note="reviewed the local process table", confirm_process_absence=True), evidence
+
+
+@pytest.mark.parametrize("damage", [
+    "BEFORE INSERT ON events WHEN NEW.type='cleanup.process_absence_attested' BEGIN SELECT RAISE(IGNORE); END",
+    "AFTER INSERT ON receipts BEGIN UPDATE executions SET cleanup_confirmed=1 WHERE execution_id=NEW.execution_id; END",
+    "AFTER INSERT ON receipts BEGIN UPDATE projects SET event_seq=event_seq+1 WHERE id=NEW.project_id; END",
+    "AFTER INSERT ON receipts BEGIN UPDATE receipts SET response_body_json='{}' WHERE rowid=NEW.rowid; END",
+], ids=["ignored-event", "changed-cleanup", "changed-sequence", "changed-receipt"])
+def test_process_absence_verifies_stored_attestation_before_commit(process_absence_request, damage):
+    params, _ = process_absence_request
+    with get_conn() as conn:
+        conn.execute(f"CREATE TRIGGER damage_process_attestation {damage}")
+    with pytest.raises(CleanupRecoveryError):
+        cleanup_recovery.attest_process_absence(**params)
+    with get_conn() as conn:
+        assert conn.execute("SELECT event_seq FROM projects WHERE id='p1'").fetchone()[0] == 0
+        assert conn.execute("SELECT cleanup_confirmed FROM executions").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE counters SET value=value+1 WHERE name='project'",
+    "UPDATE projects SET project_epoch=project_epoch+1 WHERE id='p1'",
+    "UPDATE projects SET status='completed' WHERE id='p1'",
+    "UPDATE executions SET generation=generation+1",
+    "UPDATE executions SET owner_actor='other'",
+    "INSERT INTO executions (execution_id, project_id, kind, worker, owner_actor, project_epoch, generation, status) "
+    "VALUES ('other', 'p1', 'decide', 'worker', 'dispatcher', 1, 2, 'claimed')",
+], ids=["unrelated-write", "project-epoch", "project-status", "generation", "owner", "active-sibling"])
+def test_process_absence_scan_allows_writer_and_rechecks_authority(process_absence_request, monkeypatch, change):
+    params, evidence = process_absence_request
+    writes = []
+
+    def scan(scope):
+        with pytest.raises(RuntimeError, match="already owns runtime root"), local_dispatcher_lock(scope.runtime_root):
+            pytest.fail("the dispatcher instance lock must cover the scan")
+        with sqlite3.connect(params["db_path"], timeout=0) as writer:
+            writer.execute(change)
+        writes.append(change)
+        return evidence
+
+    monkeypatch.setattr(local_process_absence, "observe_local_process_absence", scan)
+    unrelated = change.startswith("UPDATE counters")
+    if unrelated:
+        result = cleanup_recovery.attest_process_absence(**params)
+        assert result["cleanup_resolution"] == "process_absence_attestation"
+        assert cleanup_recovery.attest_process_absence(**params) == result
+    else:
+        with pytest.raises(CleanupRecoveryError):
+            cleanup_recovery.attest_process_absence(**params)
+    assert writes == [change]
+    with get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == int(unrelated)
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == int(unrelated)
+        assert conn.execute("SELECT event_seq FROM projects WHERE id='p1'").fetchone()[0] == int(unrelated)
+
+
+def test_process_absence_replays_receipt_committed_during_scan(process_absence_request, monkeypatch):
+    params, evidence = process_absence_request
+    original = cleanup_recovery.attest_process_absence(**params)
+    with get_conn() as conn:
+        event = tuple(conn.execute("SELECT * FROM events").fetchone())
+        receipt = tuple(conn.execute("SELECT * FROM receipts").fetchone())
+        conn.execute("DELETE FROM events")
+        conn.execute("DELETE FROM receipts")
+        conn.execute("UPDATE projects SET event_seq=0")
+
+    def scan(_scope):
+        with sqlite3.connect(params["db_path"], timeout=0) as writer:
+            writer.execute("UPDATE projects SET event_seq=?", (original["event_seq"],))
+            writer.execute(f"INSERT INTO events VALUES ({','.join('?' for _ in event)})", event)
+            writer.execute(f"INSERT INTO receipts VALUES ({','.join('?' for _ in receipt)})", receipt)
+        return evidence
+
+    monkeypatch.setattr(local_process_absence, "observe_local_process_absence", scan)
+    assert cleanup_recovery.attest_process_absence(**params) == original
+    with get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 1
 
 
 def test_each_historical_blocker_requires_its_own_attestation(

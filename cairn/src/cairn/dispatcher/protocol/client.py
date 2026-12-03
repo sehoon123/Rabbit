@@ -2251,14 +2251,20 @@ class CairnClient:
         return result
 
     def list_dispatcher_local_reap_candidates(self) -> list[DispatcherLocalReapCandidate]:
-        if not self._dispatcher_local_reap:
-            return []
+        return self.list_cleanup_candidates() if self._dispatcher_local_reap else []
+
+    def list_cleanup_candidates(self) -> list[DispatcherLocalReapCandidate]:
         response = self._session().get(
             self._url("/dispatcher/local-reap-candidates"), timeout=self._timeout,
             allow_redirects=False,
         )
-        response.raise_for_status()
-        return TypeAdapter(list[DispatcherLocalReapCandidate]).validate_python(response.json())
+        if response.status_code != 200:
+            raise requests.HTTPError("Cleanup candidates require a direct HTTP 200", response=response)
+        result = self._response_json_bytes(response.status_code, response.headers, response.content)
+        try:
+            return TypeAdapter(list[DispatcherLocalReapCandidate]).validate_python(result.data, strict=True)
+        except ValueError as exc:
+            raise requests.HTTPError("Invalid cleanup candidates response", response=response) from exc
 
     def record_runtime_event(
         self,

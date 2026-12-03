@@ -564,6 +564,101 @@ def test_delete_expires_only_stale_compatibility_step_leases(client, expired):
         assert tuple(stored) == ("legacy-worker", step["last_heartbeat_at"])
 
 
+def test_project_list_bad_terminal_execution_id_blocks_only_its_project(client):
+    affected = _project(client, "affected-project")
+    unaffected = _project(client, "unaffected-project")
+    for project_id in (affected, unaffected):
+        assert _status(client, project_id, "stopped", f"stop-{project_id}", 0).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO executions(execution_id, project_id, kind, worker, owner_actor, "
+            "project_epoch, generation, status) VALUES (CAST(x'ff' || zeroblob(35) AS TEXT), ?, 'decide', "
+            "'worker', 'service:dispatcher', 0, 1, 'cancelled')", (affected,),
+        )
+
+    listed = client.get("/projects")
+    assert listed.status_code == 200, listed.text
+    assert {row["id"]: row["execution_cleanup_pending"] for row in listed.json()} == {
+        affected: True, unaffected: False,
+    }
+
+
+def test_local_reap_candidates_skip_bad_identity_without_reading_decision_snapshot(client):
+    project_id = _project(client)
+    ids = [f"00000000-0000-4000-8000-00000000000{i}" for i in range(1, 4)]
+    with db.get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO executions(execution_id, project_id, kind, worker, owner_actor, "
+            "project_epoch, generation, status) VALUES (?, ?, 'decide', 'worker', "
+            "'service:dispatcher', 0, 1, 'cancelled')", [(eid, project_id) for eid in ids],
+        )
+        conn.execute("UPDATE executions SET lease_expires_at=CAST(x'ff' AS TEXT) WHERE execution_id=?", (ids[0],))
+        conn.execute("UPDATE executions SET generation=CAST(x'ff' AS TEXT) WHERE execution_id=?", (ids[1],))
+        # A damaged field that is irrelevant to cleanup must not hide this candidate.
+        conn.execute("UPDATE executions SET input_snapshot_json=CAST(x'ff' AS TEXT) WHERE execution_id=?", (ids[2],))
+
+    listed = client.get("/dispatcher/local-reap-candidates")
+    assert listed.status_code == 200, listed.text
+    assert [row["execution_id"] for row in listed.json()] == [ids[2]]
+
+
+@pytest.mark.parametrize("damage", ["exit_code", "event_seq", "generation", "missing_receipt"])
+def test_local_reap_exit_requires_exact_terminal_receipt(client, damage):
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "sdk-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    step_path = f"/projects/{project_id}/steps/{step_id}"
+    fact = client.post(
+        f"{step_path}/facts", headers=_identity(claim, "sdk-fact"),
+        json={"description": "SDK result", "kind": "inference", "source_fact_ids": ["origin"]},
+    )
+    assert fact.status_code == 200, fact.text
+    finish = client.post(f"{step_path}/finish", headers=_identity(claim, "sdk-finish"),
+                         json={"outcome_fact_id": fact.json()["id"]})
+    assert finish.status_code == 200, finish.text
+    exit_code = None if damage == "exit_code" else 0
+    terminal = client.post(_path(project_id, claim), headers=_identity(claim, "sdk-terminal"),
+                           json=_terminal(1, payload={"exit_code": exit_code}))
+    assert terminal.status_code == 200, terminal.text
+
+    def observed():
+        result = client.get("/dispatcher/local-reap-candidates")
+        assert result.status_code == 200, result.text
+        return [row["exit_observed"] for row in result.json() if row["execution_id"] == execution_id]
+
+    assert observed() == [exit_code is not None]
+    with db.get_conn() as conn:
+        conn.execute({
+            "exit_code": "UPDATE events SET payload_json=json_set(payload_json, '$.payload.exit_code', 0) "
+                         "WHERE type='runtime_terminal'",
+            "event_seq": "UPDATE receipts SET response_body_json=json_set(response_body_json, '$.event_seq', 999), "
+                         "response_meta_json=json_set(response_meta_json, '$.event_seq', 999) WHERE submission_key='sdk-terminal'",
+            "generation": "UPDATE executions SET generation=generation+1",
+            "missing_receipt": "DELETE FROM receipts WHERE submission_key='sdk-terminal'",
+        }[damage])
+    assert not any(observed())
+
+
+@pytest.mark.parametrize("damage", ["missing-commitment", "invalid-fact-utf8"])
+def test_local_reap_exit_requires_verified_conclude_commitment(client, damage):
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "cli-claim")
+    _conclude(client, project_id, step_id, claim, "cli-conclude")
+    path = "/dispatcher/local-reap-candidates"
+    assert [row["exit_observed"] for row in client.get(path).json()] == [True]
+    with db.get_conn() as conn:
+        if damage == "missing-commitment":
+            conn.execute("UPDATE events SET payload_json=json_remove(payload_json, '$.authority_sha256') "
+                         "WHERE type='step.finished'")
+        else:
+            conn.execute("UPDATE facts SET description=CAST(x'ff' AS TEXT) WHERE producer_step_id=?", (step_id,))
+    listed = client.get(path)
+    assert listed.status_code == 200, listed.text
+    assert not any(row["exit_observed"] for row in listed.json())
+
+
 def _terminal_receipt(client: TestClient, key: str) -> tuple[str, object, str, dict]:
     project_id = _project(client, f"{key}-project")
     step_id = _step(project_id)

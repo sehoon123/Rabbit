@@ -128,11 +128,16 @@ def observe_local_process_absence(scope: LocalProcessAbsenceScope) -> dict[str, 
     """Observe same-user processes while the existing local instance lock is held."""
     commands = _live_commands(scope.uid)
     directories = _current_directories(scope.uid)
-    # A process may have exited during lsof. A still-live process with no cwd
-    # observation cannot be ruled out as a worker in the deployment workspace.
+    directories.pop(os.getpid(), None)
+    # Resolve mismatches in both directions. The recheck only resolves PIDs
+    # observed by the original scans; it does not open a new observation window.
+    if commands.keys() != directories.keys():
+        observed_pids = commands.keys() | directories.keys()
+        commands = {
+            pid: command for pid, command in _live_commands(scope.uid).items()
+            if pid in observed_pids
+        }
     missing = commands.keys() - directories.keys()
-    if missing:
-        missing &= _live_commands(scope.uid).keys()
     patterns = [
         tuple(re.compile(r"(?:^|[\s/])" + re.escape(token) + r"(?=\s|$)") for token in cmd)
         for cmd in scope.commands
@@ -142,13 +147,11 @@ def observe_local_process_absence(scope: LocalProcessAbsenceScope) -> dict[str, 
         if any(all(pattern.search(command) for pattern in prefix) for prefix in patterns)
     }
     inspected = []
-    for pid, directory in sorted(directories.items()):
-        if pid == os.getpid():
-            continue
-        cwd = Path(directory).resolve()
+    for pid in sorted(commands.keys() & directories.keys()):
+        cwd = Path(directories[pid]).resolve()
         if any(cwd.is_relative_to(root) for root in scope.workspaces):
             matching.add(pid)
-        inspected.append([pid, str(cwd), commands.get(pid)])
+        inspected.append([pid, str(cwd), commands[pid]])
     if matching:
         raise ValueError(f"matching live worker/workspace processes: PIDs {', '.join(map(str, sorted(matching)))}")
     if missing:

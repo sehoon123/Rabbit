@@ -1035,8 +1035,9 @@ def _execute_v11_migration(conn: sqlite3.Connection) -> None:
         updated = conn.execute(store_split, (snapshot.decode("utf-8"), tip_json, row["execution_rowid"]))
         if updated.rowcount != 1 or conn.execute(
             "SELECT 1 FROM executions WHERE rowid = ? AND typeof(input_snapshot_json) = 'text' "
-            "AND CAST(input_snapshot_json AS BLOB) = ? AND decision_heartbeat_tip_json = ?",
-            (row["execution_rowid"], snapshot, tip_json),
+            "AND CAST(input_snapshot_json AS BLOB) = ? AND decision_heartbeat_tip_json = ? "
+            "AND typeof(input_snapshot_sha256) = 'text' AND input_snapshot_sha256 = ?",
+            (row["execution_rowid"], snapshot, tip_json, row["input_snapshot_sha256"]),
         ).fetchone() is None:
             raise SchemaMigrationError("Decision heartbeat envelope was not migrated")
 
@@ -1052,24 +1053,24 @@ def _apply_migration(path: Path, migration: Migration) -> None:
     conn.execute("PRAGMA foreign_keys=ON")
     try:
         conn.execute("BEGIN IMMEDIATE")
-        applied_count = _verify_migration_prefix(
-            _migration_rows(conn), require_latest=False
-        )
+        prefix = _migration_rows(conn)
+        applied_count = _verify_migration_prefix(prefix, require_latest=False)
         if applied_count != migration.version - 1:
             raise SchemaMigrationError(
                 f"cannot apply migration {migration.version} after version {applied_count}"
             )
         globals()[migration.executor_name](conn)
+        entry = (
+            migration.version, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            migration.source_id, migration.checksum,
+        )
         conn.execute(
             "INSERT INTO schema_migrations (version, applied_at, source_commit, migration_checksum) "
-            "VALUES (?, ?, ?, ?)",
-            (
-                migration.version,
-                datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                migration.source_id,
-                migration.checksum,
-            ),
+            "VALUES (?, ?, ?, ?)", entry,
         )
+        history = _migration_rows(conn)
+        if not history or history[:-1] != (prefix or []) or tuple(history[-1]) != entry:
+            raise SchemaMigrationError(f"migration {migration.version} history was not recorded exactly")
         conn.commit()
     except Exception:
         conn.rollback()

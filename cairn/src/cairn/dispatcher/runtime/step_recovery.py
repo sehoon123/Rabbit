@@ -274,16 +274,19 @@ class StepRecoveryStore:
                 or value['generation'] < 1):
             raise ValueError('invalid execution identity')
         if value['status'] == 'submit_pending':
+            command_keys = [value[key] for key in (
+                'submission_key', 'release_key', 'commit_key', 'runtime_terminal_key',
+            )]
+            if 'cleanup_event_key' in value:
+                command_keys.append(value['cleanup_event_key'])
             if (
                 type(value.get('claim_project_epoch')) is not int
                 or value['claim_project_epoch'] != value['project_epoch']
                 or type(value['project_epoch']) is not int
                 or type(value['generation']) is not int
                 or type(value.get('graph_yaml')) is not str
-                or any(not _wire_safe_idempotency_key(value[key]) for key in (
-                    'submission_key', 'release_key', 'commit_key', 'runtime_terminal_key',
-                ))
-                or ('cleanup_event_key' in value and not _wire_safe_idempotency_key(value['cleanup_event_key']))
+                or any(not _wire_safe_idempotency_key(key) for key in command_keys)
+                or len(set(command_keys)) != len(command_keys)
                 or type(value.get('submit_admission_attempts', 0)) is not int
                 or value.get('submit_admission_attempts', 0) < 0
                 or runtime_seq != 0 or value['runtime_terminal_recorded'] or has_cleanup_evidence(value)
@@ -332,6 +335,17 @@ class StepRecoveryStore:
         return value
 
     def commit_pending_for_project(self, project_id: str) -> list[dict]:
+        return self._canonical_records_for_project(project_id, {'commit_pending'})
+
+    def pending_runtime_terminal_ids(self, project_id: str) -> set[str]:
+        """Identify executions whose commit or runtime receipt lane owns sequence 1."""
+        return {
+            record['execution_id'] for record in self._canonical_records_for_project(
+                project_id, {'commit_pending', 'runtime_event_pending'},
+            )
+        }
+
+    def _canonical_records_for_project(self, project_id: str, statuses: set[str]) -> list[dict]:
         """Inspect canonical journals without requiring a Server projection."""
         pending: list[dict] = []
         try:
@@ -352,12 +366,12 @@ class StepRecoveryStore:
                 if (
                     type(raw) is dict
                     and raw.get("project_id") == project_id
-                    and raw.get("status") == "commit_pending"
+                    and raw.get("status") in statuses
                     and isinstance(raw.get("step_id"), str)
                     and self._path(project_id, raw["step_id"]) == path
                 ):
                     record = self.load(project_id, raw["step_id"])
-                    if type(record) is dict and record.get("status") == "commit_pending":
+                    if type(record) is dict and record.get("status") in statuses:
                         pending.append(record)
             except (OSError, UnicodeError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
                 continue

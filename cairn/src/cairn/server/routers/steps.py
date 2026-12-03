@@ -705,6 +705,7 @@ def decline_step_retry(
                 or execution["project_epoch"] != expected_project_epoch
             ):
                 raise conflict
+            fact_id = None
             assignments = "abandoned = 1"
             assignment_values: tuple[str, ...] = ()
             concluded_at = None
@@ -763,9 +764,14 @@ def decline_step_retry(
             created_at=concluded_at,
         )
         stored = conn.execute(
-            "SELECT * FROM steps WHERE project_id = ? AND id = ?",
-            (project_id, step_id),
+            "SELECT * FROM steps WHERE project_id = ? AND id = ? AND generation = ? "
+            "AND to_fact_id IS ? AND concluded_at IS ? AND abandoned = ? AND reconciliation_required = 0 "
+            "AND worker IS NULL AND active_execution_id IS NULL AND last_heartbeat_at IS ?",
+            (project_id, step_id, reviewed_generation + 1, fact_id, concluded_at,
+             int(produced_fact is None), step_row["last_heartbeat_at"]),
         ).fetchone()
+        if stored is None:
+            raise conflict
         return step_to_model(conn, stored, project_id)
 
 

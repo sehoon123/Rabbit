@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import threading
 import time
@@ -29,12 +30,14 @@ from cairn.dispatcher.protocol.client import (
 )
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.cleanup_delivery import CleanupDeliveryStore
+from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorStore
 from cairn.dispatcher.runtime.process import ProcessResult, ProcessStartRejected
 from cairn.dispatcher.runtime.runtime_terminal import (
     WINDOWS_JOB_CLEANUP_SUPERVISOR, begin_cleanup_observation, cleanup_owner_digest, cleanup_payload,
+    runtime_terminal_checkpoint, terminal_payload,
 )
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
@@ -43,7 +46,7 @@ from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
 from cairn.server import app as server_app_module
 from cairn.server import automation, cleanup_recovery, db, executions, report_agent_service, services
 from cairn.server.app import app
-from cairn.server.models import DecisionState, Fact, PlanDeltaRequest, ProjectDetail, ProjectMeta, ProjectSummary, Settings, Step
+from cairn.server.models import DecisionState, DispatcherLocalReapCandidate, Fact, PlanDeltaRequest, ProjectDetail, ProjectMeta, ProjectSummary, Settings, Step
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
 
@@ -1867,16 +1870,19 @@ def test_execute_submit_pending_recovery_requires_current_matching_claim(
     ("cleanup_delivery_blocked", True), ("cleanup_retry_after", 1), ("last_cleanup_event_status", 409),
     *((key, "x" * 129) for key in ("commit_key", "release_key", "submission_key", "runtime_terminal_key", "cleanup_event_key")),
     pytest.param("commit_key", "valid\ninvalid", id="embedded-newline"),
+    pytest.param("cleanup_event_key", None, id="collides-with-commit-key"),
     (None, None),
 ])
-def test_submit_pending_requires_pristine_delivery_and_wire_bounded_keys(http_client, tmp_path, field, invalid_value):
+def test_submit_pending_requires_pristine_delivery_and_distinct_wire_bounded_keys(http_client, tmp_path, field, invalid_value):
     client = InProcessClient(http_client)
     project_id, step_id = _seed_open_execute_step(client, http_client)
     loop = _prepare_execute_loop(client, tmp_path / "steps")
     assert loop._try_dispatch_project(client.list_projects()[0])
     pending = loop.step_recovery.load(project_id, step_id)
     if field is None:
-        pending["commit_key"] = pending["cleanup_event_key"] = "x" * 128
+        pending.update(commit_key="x" * 128, cleanup_event_key="y" * 128)
+    elif invalid_value is None:
+        pending[field] = pending["commit_key"]
     else:
         pending[field] = invalid_value
     loop.step_recovery.save(pending)
@@ -1985,6 +1991,40 @@ def test_pristine_execute_backs_off_initial_heartbeat_on_same_claim(http_client,
     with db.get_conn() as conn:
         rows = conn.execute("SELECT execution_id, status FROM executions WHERE project_id = ?", (pid,)).fetchall()
     assert [tuple(row) for row in rows] == [(identity.execution_id, "cancelled" if exhaust else "succeeded")]
+
+
+def test_exhausted_submit_admission_freezes_runtime_terminal_before_release(http_client, tmp_path) -> None:
+    class CrashAfterRelease(BaseException):
+        pass
+
+    class Client(InProcessClient):
+        def step_heartbeat(self, *_args):
+            return ApiResult(503)
+
+        def release_step(self, *args):
+            assert super().release_step(*args).ok
+            raise CrashAfterRelease
+
+    client = Client(http_client)
+    project_id, step_id = _seed_open_execute_step(client, http_client)
+    loop = _prepare_execute_loop(client, tmp_path / "steps")
+    loop.config.tasks.execute.recovery_attempts = 1
+    assert loop._try_dispatch_project(client.list_projects()[0])
+    [(args, kwargs)] = loop.executor.calls
+    with pytest.raises(CrashAfterRelease):
+        args[0](*args[1:], **kwargs)
+
+    restarted = StepRecoveryStore(loop.step_recovery.root)
+    saved = restarted.load(project_id, step_id)
+    assert saved["status"] == "runtime_event_pending"
+    assert saved["post_event_status"] == "needs_attention"
+    assert saved["runtime_event"] == {
+        "runtime_seq": 1, "type": "runtime_terminal",
+        "payload": {"outcome": "failed", "exit_code": None, "reason": "submit_admission_attempts_exhausted"},
+    }
+    assert saved.get("cleanup_observation") is None
+    assert run_runtime_event_task(client, project_id, step_id, restarted) == "delivered"
+    assert restarted.load(project_id, step_id)["runtime_terminal_recorded"] is True
 
 
 def test_execute_submit_pending_cannot_launch_if_running_checkpoint_save_fails(
@@ -2374,8 +2414,44 @@ def test_fresh_execute_claim_rechecks_project_epoch_after_stop_resume(
     assert args[8] == ExecuteIdentity.from_headers(accepted.headers)
 
 
-def test_decision_context_budget_block_outlives_release_and_restarts_until_graph_changes(
-    http_client, tmp_path, monkeypatch,
+def test_decision_admission_backs_off_heartbeat_receipt_storage_conflict(http_client, tmp_path, monkeypatch) -> None:
+    client = InProcessClient(http_client)
+    loop = _prepare_execute_loop(client, tmp_path / "steps")
+    worker = loop.config.workers[0]
+    pid = _create_project(http_client)
+    claim = client.claim_decision(pid, worker.name, "initial", "claim")
+    assert claim.ok
+    project, identity = claim.data.project, claim.data.identity
+    store = loop.decision_recovery
+    store.save(_pinned_decision_record(client, store, project, worker, identity))
+    record_receipt = automation.record_receipt
+
+    def fail_heartbeat_receipt(*args, **kwargs):
+        if kwargs["path"].endswith("/heartbeat"):
+            raise sqlite3.OperationalError("injected heartbeat receipt I/O failure")
+        return record_receipt(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(automation, "record_receipt", fail_heartbeat_receipt)
+        response = client.heartbeat_decision(pid, worker.name, identity)
+        assert response.status_code == 409 and response.data == {"detail": "Decision heartbeat receipt is invalid"}
+        assert not loop._try_dispatch_project(client.list_projects()[0])
+
+    saved = store.load(pid)
+    assert saved["status"] == "running"
+    assert saved["authority_attempts"] == 1
+    assert saved["reason"] == "authority_heartbeat_unresolved:409"
+    assert saved["retry_after"] > time.time()
+    assert loop.executor.calls == []
+    monkeypatch.setattr(time, "time", lambda: saved["retry_after"])
+    assert loop._try_dispatch_project(client.list_projects()[0])
+    [(args, _)] = loop.executor.calls
+    assert args[6].execution_id == identity.execution_id
+
+
+@pytest.mark.parametrize("change", ["planning", "title", "lease-expiry"])
+def test_decision_context_budget_block_outlives_release_until_context_inputs_change(
+    http_client, tmp_path, monkeypatch, change,
 ):
     from cairn.dispatcher import decision_context_selection
 
@@ -2385,15 +2461,22 @@ def test_decision_context_budget_block_outlives_release_and_restarts_until_graph
     loop.decision_recovery = DecisionRecoveryStore(tmp_path / "decisions")
     pid = _create_project(http_client)
     steps = []
-    for index in range(6):
+    for index in range(6 if change == "planning" else 1):
         result = client.create_step(pid, ["origin"], f"Step {index}: " + "x" * 500, "operator")
         assert result.ok, result.text
         steps.append(result.data["id"])
+    title_path = f"/projects/{pid}/title"
+    if change == "title":
+        assert http_client.put(title_path, json={"title": "x" * 3000}).status_code == 200
+    elif change == "lease-expiry":
+        claimed = client.claim_step(pid, steps[0], "x" * 3000, "execute-claim")
+        assert claimed.ok, claimed.text
+        execution = ExecuteIdentity.from_headers(claimed.headers)
     [before_release] = client.list_projects()
     assert not loop._try_dispatch_project(before_release)
     oversized = loop.decision_recovery.load(pid)
     assert oversized["status"] == "release_pending"
-    assert "required Decide open steps" in oversized["reason"]
+    assert oversized["context_budget_failure"].startswith("required Decide ")
     assert loop.executor.calls == []
     assert loop._try_dispatch_decision_receipt(client.list_projects()[0])
     [(args, kwargs)] = loop.executor.calls
@@ -2413,22 +2496,138 @@ def test_decision_context_budget_block_outlives_release_and_restarts_until_graph
         assert restarted.decision_recovery.load(pid) == released
     assert restarted.executor.calls == []
 
-    for sid in steps:
-        assert client.update_step(pid, sid, abandoned=True).ok
+    if change == "planning":
+        for sid in steps:
+            assert client.update_step(pid, sid, abandoned=True).ok
+    elif change == "title":
+        assert http_client.put(title_path, json={"title": "short title"}).status_code == 200
+    else:
+        _set_clock_past_lease(monkeypatch, execution.lease_expires_at)
     [amended] = client.list_projects()
-    assert amended.planning_revision > after_release.planning_revision
+    if change == "planning":
+        assert amended.planning_revision > after_release.planning_revision
+    else:
+        assert (amended.knowledge_revision, amended.planning_revision) == (
+            after_release.knowledge_revision, after_release.planning_revision,
+        )
     assert restarted._try_dispatch_project(amended)
     [(args, _kwargs)] = restarted.executor.calls
     assert args[0] is run_decide_task and args[6].execution_id != oversized["execution_id"]
     [archive] = restarted.decision_recovery.root.glob("archived-*.json")
     archived = json.loads(archive.read_text())
     assert archived == released
-    assert "required Decide open steps" in json.dumps(archived)
+    assert archived["context_budget_failure"] == oversized["context_budget_failure"]
     with db.get_conn() as conn:
         decisions = conn.execute(
             "SELECT status FROM executions WHERE project_id = ? AND kind = 'decide' ORDER BY generation", (pid,),
         ).fetchall()
     assert [row["status"] for row in decisions] == ["cancelled", "running"]
+
+
+@pytest.mark.parametrize(("status", "container_state", "terminal_pending"), [
+    ("stopped", "running", False), ("completed", "running", False), ("stopped", "exited", False),
+    ("stopped", "paused", False), ("stopped", "running", True),
+])
+def test_docker_teardown_confirms_only_executions_in_verified_project(
+    http_client, tmp_path, status, container_state, terminal_pending,
+) -> None:
+    class Client(InProcessClient):
+        def list_cleanup_candidates(self):
+            response = self.http.get("/dispatcher/local-reap-candidates")
+            response.raise_for_status()
+            return TypeAdapter(list[DispatcherLocalReapCandidate]).validate_python(response.json())
+
+        def record_runtime_event(self, *args, single_attempt=False):
+            assert single_attempt is (args[3] == "cleanup_confirmed")
+            return super().record_runtime_event(*args)
+
+    client = Client(http_client)
+    target = _create_project(http_client)
+    other = http_client.post(
+        "/projects", headers={"Idempotency-Key": "other-project"},
+        json={"title": "other", "origin": "start", "goal": "finish"},
+    ).json()["project"]["id"]
+    loop = _prepare_execute_loop(client, tmp_path / "steps")
+    worker = loop.config.workers[0].name
+    for pid in (target, other):
+        step = client.create_step(pid, ["origin"], "work", "operator")
+        assert step.ok, step.text
+        sid = step.data["id"]
+        claim = client.claim_step(pid, sid, worker, "claim-step")
+        assert claim.ok, claim.text
+        identity = ExecuteIdentity.from_headers(claim.headers)
+        assert client.conclude_step(pid, sid, worker, "done", identity, "conclude").ok
+        if terminal_pending and pid == target:
+            target_step_id = sid
+            project = client.get_project(target)
+            [target_step] = project.steps
+            loop.step_recovery.save({
+                "project_id": target, "step_id": sid, "worker": worker,
+                "instance": [project.project.created_at, target_step.created_at],
+                "execution_id": identity.execution_id, "project_epoch": identity.project_epoch,
+                "generation": identity.generation, "lease_expires_at": identity.lease_expires_at,
+                "commit_key": "conclude", "runtime_seq": 0, "runtime_terminal_recorded": False,
+                "runtime_terminal_key": "execute-terminal",
+                **runtime_terminal_checkpoint(0, terminal_payload("success"), "done", "success"),
+            })
+    claim = client.claim_decision(target, worker, "initial", "claim-decision")
+    assert claim.ok, claim.text
+    assert client.heartbeat_decision(target, worker, claim.data.identity).ok
+    assert client.release_decision(target, worker, claim.data.identity, "release-decision").ok
+    with db.get_conn() as conn:
+        conn.execute("UPDATE projects SET status = ? WHERE id = ?", (status, target))
+
+    assert http_client.delete(f"/projects/{target}").status_code == 409
+    assert http_client.delete(f"/projects/{other}").status_code == 409
+    manager = ContainerManager.__new__(ContainerManager)
+    manager._config = loop.config.container
+    target_container = manager.container_name(target)
+    other_container = manager.container_name(other)
+    states = {target_container: container_state, other_container: "running"}
+    manager.inspect_state = states.get
+    manager._require_container = lambda name: type("Container", (), {
+        "stop": staticmethod(lambda timeout: states.__setitem__(name, "exited")),
+    })()
+    loop.container_manager = manager
+    def cleanup_tick():
+        loop._queue_container_cleanups(client.list_projects())
+        _wait_for_futures(list(loop.cleanup_futures))
+        loop._reap_cleanup_futures()
+
+    try:
+        cleanup_tick()
+        if terminal_pending:
+            assert http_client.delete(f"/projects/{target}").status_code == 409
+            assert run_runtime_event_task(client, target, target_step_id, loop.step_recovery) == "delivered"
+            cleanup_tick()
+    finally:
+        loop.cleanup_executor.shutdown(wait=True)
+
+    if container_state == "paused":
+        assert states[target_container] == "paused"
+        assert http_client.delete(f"/projects/{target}").status_code == 409
+        assert target not in loop._inactive_cleanup_done
+        return
+    assert states == {target_container: "exited", other_container: "running"}
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT project_id, kind, cleanup_confirmed FROM executions ORDER BY project_id, kind",
+        ).fetchall()
+        events = conn.execute(
+            "SELECT project_id, payload_json FROM events WHERE type = 'cleanup_confirmed'",
+        ).fetchall()
+    assert {tuple(row) for row in rows} == {
+        (target, "execute", 1), (target, "decide", 1), (other, "execute", 0),
+    }
+    assert len(events) == 2
+    for pid, payload_json in events:
+        assert pid == target
+        payload = json.loads(payload_json)["payload"]
+        assert payload["supervisor_id"] == "docker-container-teardown-v1"
+        assert payload["pipes_drained"] is False
+        assert "container" in payload["note"].lower()
+    assert http_client.delete(f"/projects/{target}").status_code == 204
+    assert http_client.delete(f"/projects/{other}").status_code == 409
 
 
 @pytest.mark.parametrize("variant", ["exact", "other-quarantine", "missing-local-proof", "delivery-unconfirmed", "wrong-state"])
