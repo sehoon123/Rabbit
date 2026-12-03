@@ -357,6 +357,49 @@ test("syntactically valid malformed lifecycle successes fail closed", async () =
 });
 
 
+test("review-held active, stopped, and completed projects show non-resumable attention", () => {
+  for (const status of ["active", "stopped", "completed"]) {
+    const lifecycle = validLifecycle({
+      project_status: status,
+      progress_state: "attention_required",
+      can_resume: false,
+      availability_blockers: ["project_review_required"],
+    });
+    assert.strictEqual(validateProjectLifecyclePayload(lifecycle, "project-1"), lifecycle);
+    assert.deepEqual(lifecycleProgressMeta((key) => key, lifecycle), {
+      tone: "danger", label: "lifecycle.attentionRequired",
+    });
+    const authority = projectLifecycleAuthority(
+      availableDetail({ id: "project-1", status, project_epoch: 2 }),
+      completeLifecycleRequest(lifecycle),
+      "project-1",
+    );
+    assert.equal(authority?.canResume ?? false, false);
+  }
+});
+
+test("a held lifecycle cannot advertise Resume or autonomous work", () => {
+  const held = validLifecycle({
+    progress_state: "attention_required",
+    can_resume: false,
+    availability_blockers: ["project_review_required"],
+  });
+  for (const invalid of [
+    { can_resume: true },
+    { autonomous_work_available: true },
+    { autonomous_work_available: undefined },
+    { progress_state: "stopped" },
+    { availability_blockers: undefined },
+    { availability_blockers: "project_review_required" },
+    { availability_blockers: ["project_review_required", "garbage"] },
+  ]) {
+    assert.throws(
+      () => validateProjectLifecyclePayload({ ...held, ...invalid }, "project-1"),
+      /invalid project lifecycle response/,
+    );
+  }
+});
+
 test("consistent retry authority remains a valid lifecycle response", () => {
   const retryLifecycle = validLifecycle({
     progress_state: "attention_required",

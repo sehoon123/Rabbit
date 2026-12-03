@@ -1,0 +1,197 @@
+"""Bounded operator-only projections of a committed project review snapshot."""
+
+from dataclasses import asdict
+from datetime import datetime
+import sqlite3
+
+from cairn.server.commands import canonical_json_bytes
+from cairn.server.executions import EXECUTE_STEP_GOAL_BLOCKER_SQL, UNCLAIMED_EXECUTE_STEP_SQL
+from cairn.server.models import PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+from cairn.server.project_review import (
+    ClaimBudgetTrip,
+    ElapsedProgressTrip,
+    ReconciliationBasis,
+    ReviewHead,
+    ReviewStateError,
+    _DETAILS_BY_TRIGGER,
+    _ELAPSED_LIMIT,
+    _FRESH_CLAIM_LIMIT,
+    _REVIEW_POLICY,
+    _SYSTEM_ACTOR,
+    _decode_record_details,
+    _hold_details,
+    _is_canonical_utc_second,
+    _is_counter,
+    _is_identity,
+    _is_review_clock,
+    root_progress_from_time,
+    trip_timing,
+)
+
+REVIEW_REPORT_MAX_BYTES = 32 * 1024
+REVIEW_REPORT_SAMPLE_LIMIT = 16
+_REVIEW_HOLD_LIMIT = 5  # V14's closed reason enum, unique per project.
+
+
+def _hold_reports(conn: sqlite3.Connection, head: ReviewHead, observed_at: str | None) -> list[dict]:
+    rows = conn.execute(
+        "SELECT h.reason, h.review_revision, h.detected_at, h.project_epoch, h.event_seq, "
+        "r.kind, r.actor_id, r.recorded_at, CAST(r.details_json AS BLOB), "
+        "r.submission_key_sha256 IS NULL AND r.request_hash IS NULL "
+        "FROM project_review_holds h LEFT JOIN project_review_records r USING (project_id, review_revision) "
+        "WHERE h.project_id = ? ORDER BY h.review_revision LIMIT ?",
+        (head.project_id, _REVIEW_HOLD_LIMIT + 1),
+    ).fetchall()
+    if len(rows) > _REVIEW_HOLD_LIMIT or bool(rows) != (head.state != "observed"):
+        raise ReviewStateError("invalid review hold inventory")
+    views = []
+    for reason, revision, detected, epoch, seq, kind, actor, recorded_at, raw, system_record in rows:
+        if (
+            kind != "hold" or actor != _SYSTEM_ACTOR or detected != recorded_at or not system_record
+            or not _is_canonical_utc_second(detected) or not head.coverage_started_utc <= detected <= head.last_evaluated_utc
+            or not _is_counter(revision) or not 0 < revision <= head.review_revision
+            or not _is_counter(epoch) or epoch > head.project_epoch
+            or not _is_counter(seq) or not head.coverage_start_event_seq <= seq <= head.event_seq
+        ):
+            raise ReviewStateError("invalid review hold in report")
+        details = _decode_record_details(raw)
+        trigger, due_at = details.get("trigger"), details.get("due_at")
+        basis = None
+        if reason == "reconciliation_required":
+            basis = ReconciliationBasis(details.get("observed_count"), details.get("sample_complete"))
+        elif reason == "no_verified_progress":
+            if revision == 1 and raw in _DETAILS_BY_TRIGGER.values():
+                # V14's fixture record did not retain a typed cut or due time.
+                details = {"trigger": trigger, "policy": None}
+            elif trigger == "claim_limit" and head.fresh_claims_since_coverage >= _FRESH_CLAIM_LIMIT:
+                basis = ClaimBudgetTrip(due_at, detected, _FRESH_CLAIM_LIMIT)
+            elif trigger == "elapsed_limit":
+                root, anchor, anchor_kind = (details.get(key) for key in ("root_incarnation", "anchor_at", "anchor_kind"))
+                if (
+                    not _is_identity(root) or not _is_canonical_utc_second(anchor) or not _is_canonical_utc_second(due_at)
+                    or datetime.fromisoformat(due_at) - datetime.fromisoformat(anchor) != _ELAPSED_LIMIT
+                    or not (
+                        (anchor_kind == "observation_age" and anchor == head.coverage_started_utc)
+                        or (anchor_kind == "verified_progress" and anchor > head.coverage_started_utc)
+                    )
+                ):
+                    raise ReviewStateError("invalid elapsed review hold basis")
+                basis = ElapsedProgressTrip(due_at, detected, root, anchor, anchor_kind)
+            else:
+                raise ReviewStateError("invalid progress review hold basis")
+        else:
+            raise ReviewStateError("unsupported review hold in report")
+        if basis is not None and canonical_json_bytes(_hold_details(
+            head.coverage_started_utc, head.coverage_start_event_seq, basis,
+        )) != raw:
+            raise ReviewStateError("invalid typed review hold basis")
+        timing = (
+            asdict(trip_timing(basis, operator_visible_at=observed_at))
+            if isinstance(basis, (ClaimBudgetTrip, ElapsedProgressTrip))
+            else {"due_at": None, "detected_at": detected, "operator_visible_at": observed_at}
+        )
+        views.append({
+            "reason": reason, "review_revision": revision, "project_epoch": epoch, "event_seq": seq,
+            **timing, "basis": details,
+        })
+    return views
+
+
+def _sample(items: list[dict], total: int) -> dict:
+    return {"items": items, "total": total, "limit": REVIEW_REPORT_SAMPLE_LIMIT, "partial": total > len(items)}
+
+
+def _root_reports(conn: sqlite3.Connection, head: ReviewHead, observed_at: str | None) -> dict:
+    total, unresolved = conn.execute(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'active') FROM goals "
+        "WHERE project_id = ? AND parent_goal_id IS NULL", (head.project_id,),
+    ).fetchone()
+    rows = conn.execute(
+        "WITH roots AS (SELECT id, status FROM goals WHERE project_id = :project AND parent_goal_id IS NULL "
+        " ORDER BY id LIMIT :limit), "
+        "revoked AS (SELECT json_extract(details_json, '$.verified_revision') AS original "
+        " FROM project_review_records WHERE project_id = :project AND kind = 'criterion_revoked' "
+        " AND review_revision <= :revision) "
+        "SELECT CASE WHEN length(CAST(g.id AS BLOB)) BETWEEN 1 AND 128 THEN g.id END, "
+        "CASE WHEN g.status IN ('active','completed') THEN g.status END, "
+        "MAX(CASE WHEN r.review_revision IS NOT NULL AND revoked.original IS NULL "
+        " THEN json_extract(r.details_json, '$.evidence_at') END) "
+        "FROM roots g LEFT JOIN project_review_records r ON r.project_id = :project "
+        " AND r.kind = 'criterion_verified' AND r.review_revision <= :revision "
+        " AND json_extract(r.details_json, '$.root_incarnation') = g.id "
+        "LEFT JOIN revoked ON revoked.original = r.review_revision GROUP BY g.id, g.status ORDER BY g.id",
+        {"project": head.project_id, "limit": REVIEW_REPORT_SAMPLE_LIMIT, "revision": head.review_revision},
+    )
+    items = []
+    for root, status, last in rows:
+        if not _is_identity(root) or status is None or (
+            last is not None and (not _is_canonical_utc_second(last) or last > head.last_evaluated_utc)
+        ):
+            raise ReviewStateError("invalid root progress projection")
+        items.append({"root_incarnation": root, "status": status, **asdict(root_progress_from_time(head, last, observed_at))})
+    return _sample(items, total) | {"unresolved_total": unresolved}
+
+
+_STEP_BLOCKERS_SQL = f"""
+    WITH retirements AS (
+        SELECT json_extract(details_json, '$.step_id') AS step_id, review_revision
+        FROM project_review_records WHERE project_id = :project AND kind = 'work_disposition'
+          AND review_revision <= :revision AND json_extract(details_json, '$.disposition') = 'retired_no_retry'
+    ), blocked AS (
+        SELECT s.id, r.review_revision,
+            CASE WHEN s.reconciliation_required = 1 THEN 'reconciliation_required'
+                 WHEN r.review_revision IS NOT NULL THEN 'retired_no_retry'
+                 WHEN {UNCLAIMED_EXECUTE_STEP_SQL} THEN {EXECUTE_STEP_GOAL_BLOCKER_SQL}
+            END AS blocker
+        FROM steps s LEFT JOIN retirements r ON r.step_id = s.id WHERE s.project_id = :project
+    )
+"""
+
+
+def _step_blocker_reports(conn: sqlite3.Connection, head: ReviewHead) -> dict:
+    params = {"project": head.project_id, "revision": head.review_revision, "limit": REVIEW_REPORT_SAMPLE_LIMIT}
+    counts = dict.fromkeys(("reconciliation_required", "retired_no_retry", "retired_by_goal", "invalid_step_goal_reference"), 0)
+    counts.update(dict(conn.execute(
+        _STEP_BLOCKERS_SQL + " SELECT blocker, COUNT(*) FROM blocked WHERE blocker IS NOT NULL GROUP BY blocker", params,
+    )))
+    rows = conn.execute(_STEP_BLOCKERS_SQL + """
+        SELECT CASE WHEN length(CAST(id AS BLOB)) BETWEEN 1 AND 128 THEN id END, blocker, review_revision
+        FROM blocked WHERE blocker IS NOT NULL ORDER BY id LIMIT :limit
+    """, params)
+    items = []
+    for step_id, blocker, review_revision in rows:
+        if not _is_identity(step_id):
+            raise ReviewStateError("invalid Step ID in review blockers")
+        items.append({"step_id": step_id, "blocker": blocker, "retirement_review_revision": review_revision})
+    return _sample(items, sum(counts.values())) | {
+        "counts": counts,
+        "dispatcher_reconciliation_sample_complete": (
+            counts["reconciliation_required"] <= PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
+        ),
+    }
+
+
+def render_review_report(
+    conn: sqlite3.Connection, head: ReviewHead, *, project_status: str, lifecycle_blockers: list[str],
+    now: str | None,
+) -> bytes:
+    """Render only bounded projections; no lifecycle materialization or authority replay."""
+    observed_at = now if _is_review_clock(now, head) else None
+    if project_status not in ("active", "stopped", "completed"):
+        raise ReviewStateError("invalid project status")
+    result = canonical_json_bytes({
+        "api_version": 1,
+        **asdict(head),
+        "project_status": project_status,
+        "policy": _REVIEW_POLICY,
+        "fresh_claim_limit": _FRESH_CLAIM_LIMIT,
+        "elapsed_limit_seconds": int(_ELAPSED_LIMIT.total_seconds()),
+        "observed_at": observed_at,
+        "holds": _hold_reports(conn, head, observed_at),
+        "root_progress": _root_reports(conn, head, observed_at),
+        "step_blockers": _step_blocker_reports(conn, head),
+        "lifecycle_blockers": lifecycle_blockers,
+    })
+    if len(result) > REVIEW_REPORT_MAX_BYTES:
+        raise ReviewStateError("project review report exceeds its byte limit")
+    return result

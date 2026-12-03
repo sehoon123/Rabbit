@@ -27,7 +27,14 @@ def configure_authenticated_test_client(monkeypatch) -> dict[str, str]:
     return {"X-Cairn-Internal-Token": TEST_INTERNAL_TOKEN}
 
 
+def rewind_v17_test_project_review_operator_commands(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP TRIGGER project_review_update_guard")
+    conn.execute(db.V15_MIGRATION_STATEMENTS[-1])
+    conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V17_SCHEMA_VERSION,))
+
+
 def rewind_v16_test_project_review_membership(conn: sqlite3.Connection) -> None:
+    rewind_v17_test_project_review_operator_commands(conn)
     conn.execute("DROP INDEX project_review_unresolved_roots")
     conn.execute("DROP TABLE project_review_membership")
     conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V16_SCHEMA_VERSION,))

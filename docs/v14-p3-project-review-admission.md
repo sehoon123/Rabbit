@@ -1,4 +1,4 @@
-# V14 packages 3–7: project review authority fences and live availability
+# V14 packages 3–8: project review authority fences, live availability and operator review
 
 The server admission brake owns authority. The dispatcher interlock below adds
 suppression, not permission. V16 installs the server-owned membership marker
@@ -151,21 +151,63 @@ without another effect. P13 owns the full containment race and restart suite.
 | `GET /projects/{id}/lifecycle` | Retirement and invalid bindings do not count as runnable. More than 64 quarantines already bar ordinary automated Execute dispatch, even with other ordinary candidates; report `reconciliation_required` and the exact count for an incomplete sample. `availability_blockers` also explains `project_review_required` and, for an active project with no work admissible, `no_admissible_frontier`. A review denial reports `attention_required`, `can_resume=false`, and `autonomous_work_available=false`. | Existing current executions, valid Decision triggers, cleanup and quarantine states remain visible. Incomplete sampling does **not** add a server-wide quarantine rule: an otherwise valid direct authenticated claim can still succeed. `resume_blockers` and the existing lifecycle enums are not repurposed. | `server/routers/projects.py:_read_project_work_availability` / `get_project_lifecycle`, `server/project_review_admission.py:project_review_blocks_fresh_work` |
 | Decision claim/snapshot/Apply and the existing status/cleanup lanes | No new admission rule in those paths. Availability is not the frozen/staged useful-frontier predicate; an existing valid Decision trigger is neither synthesized nor invalidated by these reads. | No Step, Goal, source, event, acknowledgement, hold or receipt is written by the projection. Existing expiration materialization remains; no continuation event, automatic disposition, replacement or new work is issued. | `server/automation.py:build_decision_snapshot` / `apply_plan_delta`, `server/routers/projects.py:get_project` / `get_project_lifecycle` |
 
-## Deferred operator paths
+## P8 operator review route matrix
 
-| Owner | Deliberately unchanged in P7 | Source anchor |
-| --- | --- | --- |
-| P8 | Compact operator report, revision- and receipt-bound review transitions, and irrevocable review dispositions; no review action re-arms work. Consume P7 live blockers without changing graph or receipt shapes. | `server/project_review.py:read_review_ledger`, `server/routers/projects.py:get_project_lifecycle`, `server/routers/steps.py:decline_step_retry` |
+These v1 paths require an authenticated **session operator**, not a host or
+internal worker token. They apply only to projects with governed membership.
+They do not need a Decide trigger and are usable at K=0; starting or closing
+review is not a planning or knowledge event. No live v5, retry approval, or
+replacement work is added.
 
-**P8 frontend handoff:** The existing validator ignores the additive blocker
-field but derives `can_resume=true` for stopped projects with an empty legacy
-`resume_blockers` array. It rejects the truthful `can_resume=false` and
-`attention_required` when review alone blocks an otherwise clean stopped or
-completed project (`cairn/frontend/src/projectLifecycle.js:341,399–413`). It
-fails closed (an unavailable lifecycle view, never false Resume permission).
-Do not synthesize a legacy blocker to make it pass. This affects the held path
-only, which is not in use before enrollment; the coordinated release must land
-the P8 consumer before deployment/enrollment.
+| Server path / command kind | Accepted operation | Replay / preservation | Source anchor |
+| --- | --- | --- | --- |
+| `GET /projects/{id}/review/v1` | Read a compact, non-cacheable report from one committed SQLite snapshot. | May be opened repeatedly; does not record a view, materialize expiry, load `ProjectDetail`, freeze a Decide package, or replay runtime history. | `server/routers/project_review.py:get_project_review_report`, `server/project_review_report.py:render_review_report` |
+| `POST /projects/{id}/review/v1/commands`: `review_started` | `held` → `under_review`. | An exact replay of a previously accepted command returns its original revision, kind, resulting state, and `recorded_at`, even after later commands. It neither re-applies nor charges it. | `server/project_review.py:prepare_review_submission` / `start_review` |
+| Same POST: `criterion_verified` / `criterion_revoked` | Only `under_review`. An independent operator attests a named, predeclared criterion, records its statement, binds it to a top-level Goal and cites an existing authenticated operator evidence event in that project. Evidence time is the stored event time, not the review time. The operator attests current validity; a retraction is not a positive basis. Revocation refers to the original verification and recomputes the latest still-valid evidence time without new credit. | No re-credit of the same attested basis or a still-valid criterion. A fresh key that would only re-credit or repeat a revocation is rejected without an append. Signed offline evidence intake awaits a verifier. | `server/project_review.py:verify_criterion` / `revoke_criterion`, `server/evidence.py:read_operator_evidence_time` |
+| Same POST: `work_disposition` | Only `under_review`. `insufficient_evidence` annotates a Step; `same_reviewed_request_as` references an earlier disposition for a different Step in the same project. `retired_no_retry` is irrevocable on an ordinary unclaimed, unconcluded, non-quarantined, non-abandoned open Step of a stopped project. | Records project-scoped Step identity, reviewed generation and, where applicable, the prior disposition revision and Step identity. Never changes a Step, counterfeits a conclusion, or replaces the execution-bound cleanup/retry-decline path. | `server/project_review.py:record_work_disposition` |
+| Same POST: `review_closed` | `under_review` → `closed`, with a documented disposition. | Administrative only. Holds, claim accounting, reconciliation and unconfirmed cleanup remain. No re-open/re-arm transition is introduced. | `server/project_review.py:close_review`, `server/project_review_admission.py:ProjectReviewAdmission.prepare_fresh_work` |
+
+The operator POST uses `expected_review_revision` and `Idempotency-Key`, not
+planning/epoch authority. Under `BEGIN IMMEDIATE` it binds the session actor and
+project/key to a canonical request hash, distinguishes an exact committed retry
+before checking the live revision, and appends via the P2 ledger writer. Changing
+the payload or revision under an accepted key conflicts. V17 changes only the
+monotone head guard; the record and hold immutability guards and prior migrations
+remain unchanged. No legacy command receipt or graph record is changed by review.
+
+**Compact report fields and limits.** The response is at most 32 KiB UTF-8.
+It gives `api_version`, `project_id`, `project_status`, `project_epoch`,
+`event_seq`, `state`, `review_revision`, `policy`, `coverage_started_utc`,
+`coverage_start_event_seq`, `last_evaluated_utc`, `fresh_claims_since_coverage`,
+`fresh_claim_limit`, `elapsed_limit_seconds`, and `observed_at`. `observed_at`
+is a server clock sample for this read, not first notification or proof of human
+receipt; unavailable/backward time produces `null` ages and visibility.
+
+- `holds`: every first occurrence (at most the five schema reasons), ordered by
+  `review_revision`, with `reason`, `review_revision`, `project_epoch`,
+  `event_seq`, `due_at`, `detected_at`, `operator_visible_at`, and typed `basis`.
+  The basis carries the policy/cut and either the charged count, the elapsed
+  root and verified/observation anchor, or the reconciliation count and sample
+  completeness. Unknown due times are `null`. No storage/capacity measurements
+  are written by P8; those fields may be absent until P9–P11.
+- `root_progress`: up to 16 top-level roots by ID, with `root_incarnation`,
+  `status`, `last_verified_progress_at` (or `null` for unknown),
+  `seconds_since_verified_progress`, and `observation_age_seconds`.
+  Includes exact `total` and `unresolved_total`, a `limit`, and a `partial`
+  truncation flag. No previously revoked evidence earns progress.
+- `step_blockers`: up to 16 blocked Steps by ID, with `step_id`, `blocker`, and
+  `retirement_review_revision` when applicable, plus exact `total` and `counts`,
+  `limit`, `partial`, and `dispatcher_reconciliation_sample_complete` (the P7
+  64-quarantine cutoff, independent of the 16-row report sample). Reconciliation
+  takes priority over review retirement, then completed/invalid Goal binding.
+  `lifecycle_blockers` retains the existing base cleanup/reconciliation signals.
+  This is a compact sample, not P11's exhaustive audit copy or planner input.
+
+The frontend accepts the separate `availability_blockers` review denial in a
+lifecycle response. If `project_review_required` is present, it requires
+`can_resume=false`, `autonomous_work_available=false`, and `attention_required`,
+including when a stopped or completed project has no legacy resume blockers.
+No artificial resume blocker or new UI workflow is introduced.
 
 A committed claim or receipt is not permission to launch or renew while
 held. A hold does not perform Stop or prove that a process exited. Cleanup

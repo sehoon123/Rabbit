@@ -166,7 +166,7 @@ class ProjectReviewAdmission:
         if ledger is None:
             return
         self._governed = True
-        if ledger.state == "held":
+        if ledger.state != "observed":
             raise _HeldForReview
         roots, now, trip = _observed_work_check(conn, project_id, ledger)
         if trip is not None:

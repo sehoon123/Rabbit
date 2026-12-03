@@ -96,6 +96,10 @@ const CLEANUP_RESOLUTIONS = new Set([
 ]);
 const INTERRUPTION_POLICIES = new Set(["manual", "operator_retry_on_resume"]);
 const LIFECYCLE_BLOCKERS = new Set(Object.keys(LIFECYCLE_BLOCKER_MESSAGE_KEYS));
+const AVAILABILITY_BLOCKERS = new Set([
+  "project_review_required", "reconciliation_required", "retired_by_goal",
+  "invalid_step_goal_reference", "no_admissible_frontier",
+]);
 const EXECUTION_BLOCKERS = new Set([
   "active_execution", "uncertain_execution", "cleanup_unconfirmed", "reconciliation_required",
 ]);
@@ -263,6 +267,14 @@ export function validateProjectLifecyclePayload(value, projectId) {
       )
     )
     && hasValidBlockers(value.resume_blockers)
+    && (
+      value.availability_blockers === undefined
+      || (
+        Array.isArray(value.availability_blockers)
+        && new Set(value.availability_blockers).size === value.availability_blockers.length
+        && value.availability_blockers.every((blocker) => AVAILABILITY_BLOCKERS.has(blocker))
+      )
+    )
     && Array.isArray(value.executions)
     && value.executions.every(validExecution)
   );
@@ -338,7 +350,8 @@ export function validateProjectLifecyclePayload(value, projectId) {
     }
   }
 
-  const canResume = value.project_status === "stopped" && projectBlockers.size === 0;
+  const reviewRequired = value.availability_blockers?.includes("project_review_required") === true;
+  const canResume = value.project_status === "stopped" && projectBlockers.size === 0 && !reviewRequired;
   const projectionSemanticsKnown = (
     typeof value.autonomous_work_available === "boolean"
     && value.executions.every((execution) => (
@@ -396,9 +409,9 @@ export function validateProjectLifecyclePayload(value, projectId) {
     || executionFailureNeedsAttention
     || legacyCleanupNeedsAttention
   );
-  const effectiveAttentionRequired = projectionSemanticsKnown
-    ? attentionRequired
-    : legacyAttentionRequired;
+  const effectiveAttentionRequired = reviewRequired || (
+    projectionSemanticsKnown ? attentionRequired : legacyAttentionRequired
+  );
   const expectedProgress = effectiveAttentionRequired
     ? "attention_required"
     : value.project_status === "completed"
@@ -409,7 +422,10 @@ export function validateProjectLifecyclePayload(value, projectId) {
   const progressMatches = expectedProgress === null
     ? value.progress_state === "ready" || value.progress_state === "running"
     : value.progress_state === expectedProgress;
-  if (value.can_resume !== canResume || !progressMatches) {
+  if (
+    value.can_resume !== canResume || !progressMatches
+    || (reviewRequired && value.autonomous_work_available !== false)
+  ) {
     throw new Error("invalid project lifecycle response");
   }
   return value;

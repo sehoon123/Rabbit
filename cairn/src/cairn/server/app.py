@@ -23,6 +23,7 @@ from cairn.server.routers import (
     goals,
     hints,
     intents,
+    project_review,
     projects,
     runtime_events,
     settings,
@@ -61,6 +62,7 @@ app = FastAPI(
 
 app.include_router(settings.router, dependencies=_protected)
 app.include_router(projects.router, dependencies=_protected)
+app.include_router(project_review.router, dependencies=_protected)
 app.include_router(artifacts.router, dependencies=_protected)
 app.include_router(automation.router, dependencies=_protected)
 app.include_router(evidence.router, dependencies=_protected)

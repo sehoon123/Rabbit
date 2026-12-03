@@ -441,6 +441,17 @@ def _load_event(
     return _decode_operator_event(stored, project_id, event_seq)
 
 
+def read_operator_evidence_time(conn: sqlite3.Connection, project_id: str, event_seq: int) -> str:
+    """Read the committed time of a scoped evidence event, not a new operator assertion time."""
+    try:
+        row, _ = _load_event(conn, project_id, event_seq)
+    except _EvidenceStorageDecodingError as exc:
+        raise _invalid_projection() from exc
+    if row["type"] == _EVENT_TYPES["retract"]:
+        raise HTTPException(409, "A retraction cannot establish verified progress")
+    return row["created_at"]
+
+
 def _decode_model_event(
     stored: sqlite3.Row, project_id: str, event_seq: int
 ) -> tuple[dict[str, Any], ModelConflictCandidateEventPayload]:

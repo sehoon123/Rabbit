@@ -1028,7 +1028,6 @@ V15_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V16_SCHEMA_VERSION = 16
-LATEST_SCHEMA_VERSION = V16_SCHEMA_VERSION
 V16_SOURCE_ID = "rabbit:project-review-membership:v16"
 V16_MIGRATION_STATEMENTS = (
     """CREATE TABLE project_review_membership (
@@ -1057,6 +1056,57 @@ V16_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 
+V17_SCHEMA_VERSION = 17
+LATEST_SCHEMA_VERSION = V17_SCHEMA_VERSION
+V17_SOURCE_ID = "rabbit:project-review-operator-commands:v17"
+V17_MIGRATION_STATEMENTS = (
+    "DROP TRIGGER project_review_update_guard",
+    """CREATE TRIGGER project_review_update_guard
+        BEFORE UPDATE ON project_review
+        WHEN (
+            NEW.project_id IS OLD.project_id
+            AND NEW.coverage_started_utc IS OLD.coverage_started_utc
+            AND NEW.coverage_start_event_seq IS OLD.coverage_start_event_seq
+            AND typeof(NEW.review_revision) = 'integer' AND OLD.review_revision < 9007199254740991
+            AND NEW.review_revision IS OLD.review_revision + 1
+            AND typeof(NEW.fresh_claims_since_coverage) = 'integer'
+            AND typeof(NEW.last_evaluated_utc) = 'text' AND NEW.last_evaluated_utc >= OLD.last_evaluated_utc
+            AND EXISTS (
+                SELECT 1 FROM project_review_records AS r
+                WHERE r.project_id = NEW.project_id AND r.review_revision = NEW.review_revision
+                  AND r.recorded_at IS NEW.last_evaluated_utc
+                  AND (
+                    (OLD.state = 'observed' AND NEW.state = 'observed' AND (
+                        (r.kind = 'claim_charged' AND OLD.fresh_claims_since_coverage < 12
+                         AND NEW.fresh_claims_since_coverage IS OLD.fresh_claims_since_coverage + 1)
+                        OR (r.kind IN ('criterion_verified', 'criterion_revoked')
+                            AND NEW.fresh_claims_since_coverage IS OLD.fresh_claims_since_coverage)
+                    ))
+                    OR (OLD.state IN ('observed', 'held') AND NEW.state = 'held'
+                        AND NEW.fresh_claims_since_coverage IS OLD.fresh_claims_since_coverage
+                        AND r.kind = 'hold' AND EXISTS (
+                            SELECT 1 FROM project_review_holds AS h
+                            WHERE h.project_id = r.project_id AND h.review_revision = r.review_revision
+                              AND h.detected_at IS r.recorded_at
+                              AND h.reason IN ('no_verified_progress', 'reconciliation_required')
+                        ))
+                    OR (r.submission_key_sha256 IS NOT NULL
+                        AND NEW.fresh_claims_since_coverage IS OLD.fresh_claims_since_coverage AND (
+                            (OLD.state = 'held' AND NEW.state = 'under_review' AND r.kind = 'review_started')
+                            OR (OLD.state = 'under_review' AND NEW.state = 'under_review'
+                                AND r.kind IN ('criterion_verified', 'criterion_revoked', 'work_disposition'))
+                            OR (OLD.state = 'under_review' AND NEW.state = 'closed' AND r.kind = 'review_closed')
+                        ))
+                  )
+            )
+        ) IS NOT TRUE
+        BEGIN SELECT RAISE(ABORT, 'invalid project review head transition'); END""",
+)
+V17_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V17_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -1082,6 +1132,7 @@ MIGRATIONS = (
     Migration(V14_SCHEMA_VERSION, V14_SOURCE_ID, V14_MIGRATION_CHECKSUM, "_execute_v14_migration"),
     Migration(V15_SCHEMA_VERSION, V15_SOURCE_ID, V15_MIGRATION_CHECKSUM, "_execute_v15_migration"),
     Migration(V16_SCHEMA_VERSION, V16_SOURCE_ID, V16_MIGRATION_CHECKSUM, "_execute_v16_migration"),
+    Migration(V17_SCHEMA_VERSION, V17_SOURCE_ID, V17_MIGRATION_CHECKSUM, "_execute_v17_migration"),
 )
 
 
@@ -1296,6 +1347,11 @@ def _execute_v15_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v16_migration(conn: sqlite3.Connection) -> None:
     for statement in V16_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v17_migration(conn: sqlite3.Connection) -> None:
+    for statement in V17_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 
