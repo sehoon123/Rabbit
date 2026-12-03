@@ -61,6 +61,7 @@ from cairn.server.models import (
     UpdateStepRequest,
     fact_kind_for_test_result,
 )
+from cairn.server.project_review_admission import review_write_transaction
 from cairn.server.services import (
     check_project_active,
     fact_to_model,
@@ -505,16 +506,17 @@ _RECONCILIATION_HEADER_PARAMETERS = [
 )
 def create_step(project_id: str, body: CreateStepRequest, request: Request):
     actor_id = require_authenticated_actor(request)
-    with get_conn() as conn:
+    with review_write_transaction(project_id) as (conn, review):
         check_project_active(conn, project_id)
         validate_facts_exist(conn, project_id, body.from_)
         if body.goal_id is not None:
             validate_goal_active(conn, project_id, body.goal_id)
 
+        claimed = body.worker is not None
+        review.prepare_fresh_work(claim_kind="execute" if claimed else None, goal_id=body.goal_id if claimed else None)
         now = utcnow()
         sid = next_step_id(conn, project_id)
-        claimed = body.worker is not None
-        conn.execute(
+        inserted = conn.execute(
             "INSERT INTO steps (id, project_id, to_fact_id, description, goal_id, priority, creator, worker, last_heartbeat_at, created_at, concluded_at, abandoned) "
             "VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, 0)",
             (
@@ -529,6 +531,8 @@ def create_step(project_id: str, body: CreateStepRequest, request: Request):
                 now,
             ),
         )
+        if inserted.rowcount != 1:
+            raise HTTPException(409, "Step creation was not written")
         for fid in body.from_:
             conn.execute(
                 "INSERT INTO step_sources (step_id, project_id, fact_id) VALUES (?, ?, ?)",
@@ -812,8 +816,7 @@ def claim(
         raise HTTPException(422, "Request cannot be canonicalized") from exc
 
     replayed = False
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         if expected_project_epoch is None:
             check_execute_claim_target(conn, project_id, step_id)
         try:
@@ -891,6 +894,7 @@ def claim(
         else:
             row, identity, revisions, now = claim_execute(
                 conn,
+                review=review,
                 project_id=project_id,
                 step_id=step_id,
                 worker=body.worker,

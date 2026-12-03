@@ -1,3 +1,10 @@
+"""Review storage and policy for explicitly enrolled project instances.
+
+Migration enrolls nothing. Production enrollment belongs to the coordinated
+release procedure and later operator tooling; the enrollment writer has only
+fixture callers in this package.
+"""
+
 from __future__ import annotations
 
 import sqlite3
@@ -594,6 +601,61 @@ def read_review_ledger(conn: sqlite3.Connection, *, project_id: str) -> ReviewLe
 def _require_write_transaction(conn: sqlite3.Connection) -> None:
     if not conn.in_transaction:
         raise ReviewStateError("project review requires a caller-owned BEGIN IMMEDIATE")
+
+
+def read_review_membership(conn: sqlite3.Connection, *, project_id: str) -> str | None:
+    """Return the enrollment time; only a successful lookup can report no marker."""
+    _require_write_transaction(conn)
+    row = conn.execute(
+        "SELECT CASE WHEN typeof(enrolled_at) = 'text' THEN CAST(enrolled_at AS BLOB) END "
+        "FROM project_review_membership WHERE project_id = ?", (project_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    if not _is_stored_utc_second(row[0]):
+        raise ReviewStateError("invalid project review membership")
+    return row[0].decode("ascii")
+
+
+def enroll_project_review(
+    conn: sqlite3.Connection, *, project_id: str, enrolled_at: str,
+    coverage_started_utc: str, coverage_start_event_seq: int,
+) -> None:
+    """Initialize an explicitly attested cut; the caller owns BEGIN IMMEDIATE and rollback.
+
+    The caller must establish coverage independently (including zero claims since
+    the cut). This cannot infer or backfill history from the graph or a migration.
+    """
+    _require_write_transaction(conn)
+    if (
+        not _is_identity(project_id, max_bytes=256) or not _is_canonical_utc_second(enrolled_at)
+        or not _is_canonical_utc_second(coverage_started_utc) or coverage_started_utc > enrolled_at
+        or not _is_counter(coverage_start_event_seq)
+    ):
+        raise ReviewStateError("invalid project review enrollment cut")
+    fence = conn.execute("SELECT event_seq FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if fence is None or not _is_counter(fence[0]) or fence[0] != coverage_start_event_seq:
+        raise ReviewStateError("project changed before review enrollment")
+    if conn.execute(
+        "INSERT INTO project_review_membership (project_id, enrolled_at) VALUES (?, ?)",
+        (project_id, enrolled_at),
+    ).rowcount != 1:
+        raise ReviewStateError("project review membership was not written")
+    if conn.execute(
+        "INSERT INTO project_review (project_id, review_revision, state, coverage_started_utc, "
+        "coverage_start_event_seq, fresh_claims_since_coverage, last_evaluated_utc) "
+        "VALUES (?, 0, 'observed', ?, ?, 0, ?)",
+        (project_id, coverage_started_utc, coverage_start_event_seq, enrolled_at),
+    ).rowcount != 1:
+        raise ReviewStateError("initial project review head was not written")
+    ledger = read_review_ledger(conn, project_id=project_id)
+    if (
+        read_review_membership(conn, project_id=project_id) != enrolled_at
+        or ledger.state != "observed" or ledger.review_revision != 0
+        or ledger.coverage_started_utc != coverage_started_utc or ledger.coverage_start_event_seq != coverage_start_event_seq
+        or ledger.last_evaluated_utc != enrolled_at
+    ):
+        raise ReviewStateError("project review enrollment readback mismatch")
 
 
 def _append_review_event(

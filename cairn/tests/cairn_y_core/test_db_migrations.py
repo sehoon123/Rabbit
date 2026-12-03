@@ -11,7 +11,12 @@ from cairn.server import automation, db
 from cairn.server.finding_projection import sync_project_findings
 from cairn.server.models import DecideClaimRequest, HeartbeatRequest
 from cairn.server.project_review import ElapsedProgressTrip, ReconciliationBasis, record_no_verified_progress_hold, record_review_hold
-from conftest import rewind_v12_test_fact_schema, rewind_v13_test_step_schema
+from conftest import (
+    rewind_v12_test_fact_schema,
+    rewind_v13_test_step_schema,
+    rewind_v14_test_project_review_schema,
+    rewind_v16_test_project_review_membership,
+)
 
 
 def test_migrate_adds_bootstrap_enabled_to_legacy_projects_table(tmp_path, monkeypatch) -> None:
@@ -230,10 +235,11 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v15_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+def test_fresh_migration_records_ordered_v1_through_v16_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
     assert db.V13_SCHEMA_VERSION == 13
     assert db.V14_SCHEMA_VERSION == 14
-    assert db.V15_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 15
+    assert db.V15_SCHEMA_VERSION == 15
+    assert db.V16_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 16
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -301,7 +307,12 @@ def test_fresh_migration_records_ordered_v1_through_v15_and_reapply_is_noop(tmp_
     assert db.V15_MIGRATION_CHECKSUM == (
         "add50e3bd86ac4b972a562d9c97824d5dcc38c7876e555d0cd1c1e16e864faf9"
     )
-    path = tmp_path / "v15.db"
+    assert db.V16_SOURCE_ID == "rabbit:project-review-membership:v16"
+    assert len(db.V16_MIGRATION_STATEMENTS) == 5
+    assert db.V16_MIGRATION_CHECKSUM == (
+        "a30f0611d959f820fd8b2cc01c2c1061cc4747f7d758837c4a5a4070b632a169"
+    )
+    path = tmp_path / "v16.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -321,6 +332,7 @@ def test_fresh_migration_records_ordered_v1_through_v15_and_reapply_is_noop(tmp_
         "schema_migrations", "executions", "events", "receipts", "artifacts",
         "fact_artifacts", "fact_sources", "evidence_condition_versions",
         "fact_condition_assertions", "project_review", "project_review_records", "project_review_holds",
+        "project_review_membership", "project_review_unresolved_roots",
     } <= {row["name"] for row in schema_before}
     assert "fact_sources_by_source" in {row["name"] for row in schema_before}
     assert {
@@ -356,6 +368,7 @@ def test_fresh_migration_records_ordered_v1_through_v15_and_reapply_is_noop(tmp_
         (db.V13_SCHEMA_VERSION, db.V13_SOURCE_ID, db.V13_MIGRATION_CHECKSUM),
         (db.V14_SCHEMA_VERSION, db.V14_SOURCE_ID, db.V14_MIGRATION_CHECKSUM),
         (db.V15_SCHEMA_VERSION, db.V15_SOURCE_ID, db.V15_MIGRATION_CHECKSUM),
+        (db.V16_SCHEMA_VERSION, db.V16_SOURCE_ID, db.V16_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -383,6 +396,8 @@ def v13_project_review_db(tmp_path, monkeypatch):
 
 def test_v14_project_review_upgrade_preserves_v13_authority(v13_project_review_db, monkeypatch) -> None:
     path = v13_project_review_db
+    # Mint the real receipt with current code, then reconstruct the historical schema prefix.
+    assert db.migrate(path)
     with db.get_conn() as conn:
         conn.execute(
             "INSERT INTO projects (id, title, created_at) VALUES ('p', 'Café', '2026-01-01T00:00:00Z')"
@@ -404,6 +419,9 @@ def test_v14_project_review_upgrade_preserves_v13_authority(v13_project_review_d
 
     original = claim()
     assert not original.replayed
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rewind_v14_test_project_review_schema(conn)
     history_sql = "SELECT * FROM schema_migrations ORDER BY version"
     schema_sql = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
 
@@ -496,6 +514,7 @@ def v14_project_review_db(v13_project_review_db, monkeypatch):
 
 def test_v15_project_review_upgrade_preserves_v14_authority_and_latch(v14_project_review_db, monkeypatch) -> None:
     path = v14_project_review_db
+    assert db.migrate(path)
     coverage, detected = "2026-01-01T00:00:00Z", "2026-01-01T00:30:00Z"
     with db.get_conn() as conn:
         conn.execute("INSERT INTO projects (id, title, created_at) VALUES ('p', 'Café', ?)", (coverage,))
@@ -509,6 +528,12 @@ def test_v15_project_review_upgrade_preserves_v14_authority_and_latch(v14_projec
 
     original = claim()
     assert not original.replayed
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rewind_v14_test_project_review_schema(conn)
+    with monkeypatch.context() as prefix:
+        prefix.setattr(db, "MIGRATIONS", db.MIGRATIONS[:db.V14_SCHEMA_VERSION])
+        assert db.migrate(path)
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("INSERT INTO project_review VALUES ('p', 0, 'observed', ?, 1, 12, ?)", (coverage, coverage))
@@ -537,8 +562,10 @@ def test_v15_project_review_upgrade_preserves_v14_authority_and_latch(v14_projec
         assert conn.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall() == history
         assert raw_rows(conn) == before
 
-    assert db.migrate(path)
-    assert not db.migrate(path)
+    with monkeypatch.context() as prefix:
+        prefix.setattr(db, "MIGRATIONS", db.MIGRATIONS[:db.V15_SCHEMA_VERSION])
+        assert db.migrate(path)
+        assert not db.migrate(path)
     replay = claim()
     assert replay.replayed and replay.project == original.project and replay.metadata == original.metadata
     with sqlite3.connect(path) as conn:
@@ -584,6 +611,39 @@ def test_v15_project_review_migration_rolls_back_on_history_failure(v14_project_
         conn.execute("DROP TRIGGER skip_v15")
     assert db.migrate(path)
     assert not db.migrate(path)
+
+
+def test_v16_project_review_membership_upgrade_preserves_v15_without_enrolling(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "membership.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path)
+    history = "SELECT * FROM schema_migrations ORDER BY version"
+    schema = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rewind_v16_test_project_review_membership(conn)
+        conn.execute("INSERT INTO projects (id, title, created_at) VALUES ('p', 'Fixture', '2026-01-01T00:00:00Z')")
+        conn.execute("INSERT INTO project_review VALUES ('p', 0, 'observed', '2026-01-01T00:00:00Z', 0, 0, '2026-01-01T00:00:00Z')")
+        conn.execute("CREATE TRIGGER skip_v16 BEFORE INSERT ON schema_migrations WHEN NEW.version = 16 BEGIN SELECT RAISE(IGNORE); END")
+        history_before = [tuple(row) for row in conn.execute(history)]
+        schema_before = [tuple(row) for row in conn.execute(schema)]
+        head_before = [tuple(row) for row in conn.execute("SELECT * FROM project_review")]
+    monkeypatch.setattr(db, "_db_path", None)
+    with pytest.raises(db.SchemaMigrationError, match="migration 16 is pending"):
+        db.configure(path)
+    with pytest.raises(db.SchemaMigrationError, match="migration 16 history was not recorded exactly"):
+        db.migrate(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(history).fetchall() == history_before
+        assert conn.execute(schema).fetchall() == schema_before
+        assert conn.execute("SELECT * FROM project_review").fetchall() == head_before
+        conn.execute("DROP TRIGGER skip_v16")
+    assert db.migrate(path)
+    assert not db.migrate(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(history).fetchall()[:-1] == history_before
+        assert conn.execute("SELECT * FROM project_review").fetchall() == head_before
+        assert conn.execute("SELECT * FROM project_review_membership").fetchall() == []
 
 
 def test_v12_fact_test_columns_enforce_kind_and_storage_bounds(tmp_path, monkeypatch) -> None:
@@ -2611,6 +2671,8 @@ def test_migration_history_corruption_fails_closed(tmp_path, monkeypatch) -> Non
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 14", "wrong-v14", "source identifier"),
         ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 15", "e" * 64, "checksum"),
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 15", "wrong-v15", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 16", "e" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 16", "wrong-v16", "source identifier"),
     ]
     for statement, value, message in corruptions:
         copy = tmp_path / f"corrupt-{value[:8]}-{message.replace(' ', '-')}.db"

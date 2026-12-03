@@ -1,12 +1,10 @@
-"""Backward-compat router: delegates all intents endpoints to steps."""
+"""Backward-compatible Intent creation and Step lifecycle aliases."""
 
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Request, Response
 
-from cairn.server.db import get_conn
-from cairn.server.routers.steps import conclude_transition, heartbeat_transition, release_transition
 from cairn.server.models import (
     ConcludeRequest,
     ConcludeResponse,
@@ -14,6 +12,8 @@ from cairn.server.models import (
     HeartbeatRequest,
     Intent,
 )
+from cairn.server.project_review_admission import review_write_transaction
+from cairn.server.routers.steps import conclude_transition, heartbeat_transition, release_transition
 from cairn.server.services import (
     check_project_active,
     next_step_id,
@@ -33,18 +33,21 @@ router = APIRouter(tags=["intents"])
 )
 def create_intent(project_id: str, body: CreateIntentRequest, request: Request):
     actor_id = require_authenticated_actor(request)
-    with get_conn() as conn:
+    with review_write_transaction(project_id) as (conn, review):
         check_project_active(conn, project_id)
         validate_facts_exist(conn, project_id, body.from_)
 
+        claimed = body.worker is not None
+        review.prepare_fresh_work(claim_kind="execute" if claimed else None)
         now = utcnow()
         iid = next_step_id(conn, project_id)
-        claimed = body.worker is not None
-        conn.execute(
+        inserted = conn.execute(
             "INSERT INTO steps (id, project_id, to_fact_id, description, goal_id, priority, creator, worker, last_heartbeat_at, created_at, concluded_at, abandoned) "
             "VALUES (?, ?, NULL, ?, NULL, 0, ?, ?, ?, ?, NULL, 0)",
             (iid, project_id, body.description, body.creator, body.worker, now if claimed else None, now),
         )
+        if inserted.rowcount != 1:
+            raise HTTPException(409, "Intent creation was not written")
         for fid in body.from_:
             conn.execute(
                 "INSERT INTO step_sources (step_id, project_id, fact_id) VALUES (?, ?, ?)",

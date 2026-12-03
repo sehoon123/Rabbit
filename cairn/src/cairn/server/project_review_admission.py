@@ -1,0 +1,258 @@
+"""Fresh-work admission and independent elapsed review for P3 server paths."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+import logging
+import sqlite3
+from typing import Literal
+
+import anyio
+from fastapi import HTTPException
+
+from cairn.server.db import get_conn
+from cairn.server.project_review import (
+    ClaimBudgetTrip,
+    ElapsedProgressTrip,
+    ReviewLedger,
+    ReviewStateError,
+    _is_review_clock,
+    charge_fresh_claim,
+    evaluate_progress_trip,
+    governed_coverage_status,
+    read_review_ledger,
+    read_review_membership,
+    record_review_hold,
+    trip_timing,
+)
+from cairn.server.services import utcnow
+
+LOG = logging.getLogger(__name__)
+
+_UNRESOLVED_ROOTS_SQL = (
+    "SELECT id FROM goals WHERE project_id = ? AND parent_goal_id IS NULL AND status = 'active' ORDER BY id"
+)
+_WATCHDOG_PAGE_SQL = (
+    "SELECT project_id FROM project_review_membership WHERE project_id > ? ORDER BY project_id LIMIT ?"
+)
+_WATCHDOG_PAGE_SIZE = 64
+_WATCHDOG_PAGE_SECONDS = 0.25
+_WATCHDOG_IDLE_SECONDS = 5
+_SAVEPOINT = "project_review_fresh_work"
+
+_ClaimKind = Literal["decide", "execute"]
+_Fault = Literal["coverage_unavailable", "clock_unavailable", "storage_unavailable"]
+
+
+class _AdmissionFault(Exception):
+    def __init__(self, reason: _Fault):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _HeldForReview(Exception):
+    """The surrounding transaction must commit before reporting a durable hold."""
+
+
+def _review_refusal(reason: _Fault | Literal["held"]) -> HTTPException:
+    return HTTPException(409, {
+        "code": "PROJECT_REVIEW_REQUIRED",
+        "message": "Fresh project work requires review",
+        "reason": reason,
+        "retryable": False,
+        "hold_persisted": reason == "held",
+    })
+
+
+def _read_governed_ledger(conn: sqlite3.Connection, project_id: str) -> ReviewLedger | None:
+    try:
+        enrolled_at = read_review_membership(conn, project_id=project_id)
+        if enrolled_at is None:
+            return None
+        ledger = read_review_ledger(conn, project_id=project_id)
+    except (ReviewStateError, sqlite3.Error, UnicodeError) as exc:
+        raise _AdmissionFault("coverage_unavailable") from exc
+    if (
+        governed_coverage_status(project_id, governed_projects={project_id}, ledger=ledger) != "covered"
+        or not ledger.coverage_started_utc <= enrolled_at <= ledger.last_evaluated_utc
+        # P3 never commits the twelfth charge without its hold.
+        or (ledger.state == "observed" and ledger.claim_budget_due_at is not None)
+    ):
+        raise _AdmissionFault("coverage_unavailable")
+    return ledger
+
+
+def _unresolved_roots(conn: sqlite3.Connection, project_id: str) -> tuple[str, ...]:
+    # Top-level Goal IDs are immutable and not reused within a project instance.
+    return tuple(row[0] for row in conn.execute(_UNRESOLVED_ROOTS_SQL, (project_id,)))
+
+
+def _claim_root(conn: sqlite3.Connection, project_id: str, goal_id: str | None) -> str | None:
+    if goal_id is None:
+        return None
+    row = conn.execute(
+        "WITH RECURSIVE lineage(id, parent_goal_id) AS ("
+        " SELECT id, parent_goal_id FROM goals WHERE project_id = ? AND id = ?"
+        " UNION SELECT g.id, g.parent_goal_id FROM goals AS g JOIN lineage AS parent"
+        " ON g.id = parent.parent_goal_id WHERE g.project_id = ?"
+        ") SELECT id FROM lineage WHERE parent_goal_id IS NULL",
+        (project_id, goal_id, project_id),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def _review_time(ledger: ReviewLedger, *, not_before: str | None = None) -> str:
+    try:
+        now = utcnow()
+    except (OSError, OverflowError, ValueError) as exc:
+        raise _AdmissionFault("clock_unavailable") from exc
+    if not _is_review_clock(now, ledger) or (not_before is not None and now < not_before):
+        raise _AdmissionFault("clock_unavailable")
+    return now
+
+
+def _record_trip(conn: sqlite3.Connection, project_id: str, trip: ClaimBudgetTrip | ElapsedProgressTrip) -> None:
+    # The basis carries due time; detection is the sampled wall time. Operator
+    # visibility requires a separate observation after this transaction commits.
+    record_review_hold(
+        conn, project_id=project_id, reason="no_verified_progress", detected_at=trip_timing(trip).detected_at, basis=trip,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedWork:
+    review_revision: int
+    checked_at: str
+    claim_kind: _ClaimKind | None
+    goal_id: str | None
+
+
+class ProjectReviewAdmission:
+    def __init__(self, conn: sqlite3.Connection, project_id: str):
+        self._conn = conn
+        self._project_id = project_id
+        self._prepared: _PreparedWork | None = None
+        self._governed = False
+
+    def prepare_fresh_work(self, *, claim_kind: _ClaimKind | None = None, goal_id: str | None = None) -> None:
+        """Check after replay discrimination, before staging any fresh writes."""
+        project_id, conn = self._project_id, self._conn
+        ledger = _read_governed_ledger(conn, project_id)
+        if ledger is None:
+            return
+        self._governed = True
+        if ledger.state == "held":
+            raise _HeldForReview
+        roots = _unresolved_roots(conn, project_id)
+        now = _review_time(ledger)
+        trip = evaluate_progress_trip(ledger, unresolved_roots=roots, now=now)
+        if trip is not None:
+            _record_trip(conn, project_id, trip)
+            raise _HeldForReview
+        conn.execute(f"SAVEPOINT {_SAVEPOINT}")
+        self._prepared = _PreparedWork(ledger.review_revision, now, claim_kind, goal_id)
+
+    def _finish(self) -> None:
+        work = self._prepared
+        if work is None:
+            return
+        project_id, conn = self._project_id, self._conn
+        ledger = _read_governed_ledger(conn, project_id)
+        if ledger is None or ledger.state != "observed" or ledger.review_revision != work.review_revision:
+            raise _AdmissionFault("coverage_unavailable")
+        roots = _unresolved_roots(conn, project_id)
+        root = _claim_root(conn, project_id, work.goal_id)
+        # Sample time after preparation and receipt verification, at the final
+        # grant boundary. Provisional work is not allowed to survive a late trip.
+        now = _review_time(ledger, not_before=work.checked_at)
+        trip = evaluate_progress_trip(ledger, unresolved_roots=roots, now=now)
+        if trip is not None:
+            conn.execute(f"ROLLBACK TO {_SAVEPOINT}")
+        conn.execute(f"RELEASE {_SAVEPOINT}")
+        if trip is not None:
+            _record_trip(conn, project_id, trip)
+            raise _HeldForReview
+        if work.claim_kind is not None:
+            charge_fresh_claim(
+                conn, project_id=project_id, recorded_at=now, claim_kind=work.claim_kind,
+                receipt_disposition="fresh", root_incarnation=root,
+            )
+            trip = evaluate_progress_trip(read_review_ledger(conn, project_id=project_id), unresolved_roots=roots, now=now)
+            if trip is not None:
+                _record_trip(conn, project_id, trip)
+
+
+@contextmanager
+def review_write_transaction(project_id: str) -> Iterator[tuple[sqlite3.Connection, ProjectReviewAdmission]]:
+    """Serialize initial reads and writes; an ordinary error still rolls back everything."""
+    admission = None
+    held = False
+    try:
+        with get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            admission = ProjectReviewAdmission(conn, project_id)
+            try:
+                yield conn, admission
+                admission._finish()
+            except _HeldForReview:
+                held = True
+    except _AdmissionFault as exc:
+        raise _review_refusal(exc.reason) from exc
+    except (ReviewStateError, sqlite3.Error) as exc:
+        if admission is not None and not admission._governed:
+            raise
+        LOG.warning("Project review write transaction failed (%s)", type(exc).__name__)
+        raise _review_refusal("storage_unavailable") from exc
+    if held:
+        raise _review_refusal("held")
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewWatchdogPage:
+    next_after: str
+    inspected: int
+    recorded: int
+
+
+def sweep_project_review(after_project_id: str = "") -> ReviewWatchdogPage:
+    """Seek one bounded membership page; each candidate has a short independent write transaction."""
+    with get_conn() as conn:
+        members = conn.execute(_WATCHDOG_PAGE_SQL, (after_project_id, _WATCHDOG_PAGE_SIZE)).fetchall()
+    recorded = 0
+    for inspected, (project_id,) in enumerate(members, 1):
+        trip = None
+        try:
+            with get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                ledger = _read_governed_ledger(conn, project_id)
+                if ledger is None or ledger.state != "observed":
+                    continue
+                roots = _unresolved_roots(conn, project_id)
+                trip = evaluate_progress_trip(ledger, unresolved_roots=roots, now=_review_time(ledger))
+                if trip is not None:
+                    _record_trip(conn, project_id, trip)
+        except _AdmissionFault as exc:
+            LOG.warning("Project review watchdog evaluation refused for %s (%s)", project_id, exc.reason)
+        except (ReviewStateError, sqlite3.Error) as exc:
+            # Do not multiply a storage/lock failure by the whole page. Revisit
+            # this project on the next pass without starving later candidates.
+            LOG.warning("Project review watchdog write failed for %s (%s)", project_id, type(exc).__name__)
+            return ReviewWatchdogPage(project_id, inspected, recorded)
+        else:
+            recorded += trip is not None
+    return ReviewWatchdogPage(members[-1][0] if len(members) == _WATCHDOG_PAGE_SIZE else "", len(members), recorded)
+
+
+async def run_project_review_watchdog() -> None:
+    after_project_id = ""
+    while True:
+        try:
+            page = await anyio.to_thread.run_sync(sweep_project_review, after_project_id)
+            after_project_id = page.next_after
+            delay = _WATCHDOG_PAGE_SECONDS if after_project_id else _WATCHDOG_IDLE_SECONDS
+        except sqlite3.Error as exc:
+            LOG.warning("Project review watchdog could not enumerate membership (%s)", type(exc).__name__)
+            delay = _WATCHDOG_IDLE_SECONDS
+        await anyio.sleep(delay)

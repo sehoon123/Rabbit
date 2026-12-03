@@ -23,6 +23,7 @@ from cairn.server.db import get_conn
 from cairn.server.diagnostic_media import EXECUTION_TRACE_MEDIA_TYPE
 from cairn.server.executions import require_active_execute
 from cairn.server.models import ArtifactMetadata, ArtifactProvenance, RegisterArtifactRequest
+from cairn.server.project_review_admission import review_write_transaction
 from cairn.server.services import utcnow
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -391,8 +392,7 @@ def register_artifact(
         generation=generation,
     )
     content = body.decoded_content()
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         execution = _owned_execution(
             conn,
             project_id=project_id,
@@ -435,6 +435,7 @@ def register_artifact(
             now=now,
         )
         _require_safe_artifact_revisions(current)
+        review.prepare_fresh_work()
         artifact_id = _new_artifact_id(conn)
         digest = hashlib.sha256(content).hexdigest()
         conn.execute(

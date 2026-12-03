@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 
+import anyio
 from fastapi import Depends, FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -10,6 +11,7 @@ from cairn import __version__
 from cairn.server import db
 from cairn.server.app_extensions import include_extension_routers
 from cairn.server.middleware.auth import require_auth
+from cairn.server.project_review_admission import run_project_review_watchdog
 from cairn.server.report_agent_service import start_report_agent, stop_report_agent
 from cairn.server.routers import (
     artifacts,
@@ -37,7 +39,12 @@ async def lifespan(app: FastAPI):
     db.configure(db.DEFAULT_DB)
     start_report_agent()
     try:
-        yield
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(run_project_review_watchdog)
+            try:
+                yield
+            finally:
+                tasks.cancel_scope.cancel()
     finally:
         stop_report_agent()
 

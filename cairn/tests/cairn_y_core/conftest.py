@@ -27,7 +27,14 @@ def configure_authenticated_test_client(monkeypatch) -> dict[str, str]:
     return {"X-Cairn-Internal-Token": TEST_INTERNAL_TOKEN}
 
 
+def rewind_v16_test_project_review_membership(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP INDEX project_review_unresolved_roots")
+    conn.execute("DROP TABLE project_review_membership")
+    conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V16_SCHEMA_VERSION,))
+
+
 def rewind_v14_test_project_review_schema(conn: sqlite3.Connection) -> None:
+    rewind_v16_test_project_review_membership(conn)
     for table in ("project_review_holds", "project_review_records", "project_review"):
         conn.execute(f"DROP TABLE {table}")
     # Both versions of the overlay are gone; no V15 history may survive this rewind.

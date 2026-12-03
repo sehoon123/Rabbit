@@ -57,6 +57,7 @@ from cairn.server.models import (
     UpdateProjectTitleRequest,
     UpdateProjectStatusRequest,
 )
+from cairn.server.project_review_admission import review_write_transaction
 from cairn.server.services import (
     RELEVANT_DECISION_EVENT_TYPES,
     bounded_id_metadata,
@@ -1682,8 +1683,7 @@ def _reject_automated_decision_overlap(conn: sqlite3.Connection, project_id: str
 
 @router.post("/projects/{project_id}/decide/claim", response_model=ProjectMeta)
 def claim_project_decide(project_id: str, body: DecideClaimRequest):
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         check_project_active(conn, project_id)
         expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
@@ -1695,8 +1695,9 @@ def claim_project_decide(project_id: str, body: DecideClaimRequest):
         if current_worker == body.worker:
             return project_meta_from_row(row)
 
+        review.prepare_fresh_work(claim_kind="decide")
         now = utcnow()
-        conn.execute(
+        issued = conn.execute(
             """
             UPDATE projects
             SET decide_worker = ?,
@@ -1707,6 +1708,8 @@ def claim_project_decide(project_id: str, body: DecideClaimRequest):
             """,
             (body.worker, body.trigger, now, now, project_id),
         )
+        if issued.rowcount != 1:
+            raise HTTPException(409, "Compatibility Decide claim was not written")
         updated = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         return project_meta_from_row(updated)
 

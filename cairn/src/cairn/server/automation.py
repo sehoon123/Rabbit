@@ -69,6 +69,7 @@ from cairn.server.models import (
     Step,
     _reduce_evidence_relation_sequence,
 )
+from cairn.server.project_review_admission import review_write_transaction
 from cairn.server.services import (
     MAX_PLANNING_EVENT_PAYLOAD_BYTES,
     PLANNING_EVENT_ID_SAMPLE_LIMIT,
@@ -1236,8 +1237,7 @@ def claim_decision(
     except rfc8785.CanonicalizationError as exc:
         raise HTTPException(422, "Request cannot be canonicalized") from exc
 
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         try:
             receipt = load_receipt(
                 conn,
@@ -1273,6 +1273,7 @@ def claim_decision(
         expire_decision_executions(conn, project_id)
         expire_decide_leases(conn, project_id)
         project = check_project_active(conn, project_id)
+        review.prepare_fresh_work(claim_kind="decide")
         expected_project_storage = dict(project)
         if project["decide_worker"] is not None:
             raise HTTPException(409, "Project already has an active compatibility Decide claim")

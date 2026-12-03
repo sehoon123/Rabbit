@@ -38,6 +38,7 @@ from cairn.server.models import (
     TestResult,
     fact_kind_for_test_result,
 )
+from cairn.server.project_review_admission import ProjectReviewAdmission, review_write_transaction
 from cairn.server.services import (
     check_project_mutable,
     fact_to_model,
@@ -112,6 +113,7 @@ def check_execute_claim_target(
 def claim_execute(
     conn: sqlite3.Connection,
     *,
+    review: ProjectReviewAdmission,
     project_id: str,
     step_id: str,
     worker: str,
@@ -122,6 +124,7 @@ def claim_execute(
         conn, project_id, step_id, expected_project_epoch=expected_project_epoch,
     )
     expire_decision_executions(conn, project_id)
+    review.prepare_fresh_work(claim_kind="execute", goal_id=step["goal_id"])
     active_decision = conn.execute(
         "SELECT 1 FROM executions WHERE project_id = ? AND kind = 'decide' "
         "AND status IN ('claimed', 'running') LIMIT 1",
@@ -158,7 +161,7 @@ def claim_execute(
     )
     if updated.rowcount != 1:
         raise HTTPException(409, "Step claim changed concurrently")
-    conn.execute(
+    issued = conn.execute(
         "INSERT INTO executions "
         "(execution_id, project_id, kind, step_id, worker, owner_actor, project_epoch, "
         "generation, status, lease_expires_at, started_at, cleanup_confirmed) "
@@ -174,6 +177,8 @@ def claim_execute(
             lease_expires_at,
         ),
     )
+    if issued.rowcount != 1:
+        raise HTTPException(409, "Execute claim was not written")
     conn.execute(
         "UPDATE projects SET event_seq = event_seq + 1 WHERE id = ?",
         (project_id,),
@@ -1420,8 +1425,7 @@ def reconcile_step_retry_safe_command(
     path = command_path or f"/projects/{project_id}/steps/{step_id}/reconcile"
     scope_key = f"project:{project_id}"
 
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         if derive_historical_binding:
             execution = conn.execute(
                 "SELECT * FROM executions WHERE execution_id = ? AND project_id = ? "
@@ -1576,6 +1580,8 @@ def reconcile_step_retry_safe_command(
         ):
             raise HTTPException(409, _RECONCILIATION_CONFLICT)
 
+        # retry_safe removes a quarantine and is fresh authority, not cleanup proof.
+        review.prepare_fresh_work()
         new_generation = int(step["generation"]) + 1
         step_update = conn.execute(
             "UPDATE steps SET reconciliation_required = 0, generation = generation + 1 "

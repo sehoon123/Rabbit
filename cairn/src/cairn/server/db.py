@@ -969,7 +969,6 @@ V14_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V15_SCHEMA_VERSION = 15
-LATEST_SCHEMA_VERSION = V15_SCHEMA_VERSION
 V15_SOURCE_ID = "rabbit:project-review-ledger:v15"
 V15_MIGRATION_STATEMENTS = (
     "DROP TRIGGER project_review_update_guard",
@@ -1028,6 +1027,36 @@ V15_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 
+V16_SCHEMA_VERSION = 16
+LATEST_SCHEMA_VERSION = V16_SCHEMA_VERSION
+V16_SOURCE_ID = "rabbit:project-review-membership:v16"
+V16_MIGRATION_STATEMENTS = (
+    """CREATE TABLE project_review_membership (
+        project_id TEXT NOT NULL PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+            CHECK (typeof(project_id) = 'text' AND length(CAST(project_id AS BLOB)) BETWEEN 1 AND 256
+                   AND instr(CAST(project_id AS BLOB), x'00') = 0),
+        enrolled_at TEXT NOT NULL
+            CHECK (typeof(enrolled_at) = 'text' AND length(CAST(enrolled_at AS BLOB)) = 20)
+    ) WITHOUT ROWID""",
+    """CREATE TRIGGER project_review_membership_insert_guard
+        BEFORE INSERT ON project_review_membership
+        WHEN EXISTS (SELECT 1 FROM project_review_membership WHERE project_id = NEW.project_id)
+        BEGIN SELECT RAISE(ABORT, 'project review membership is immutable'); END""",
+    """CREATE TRIGGER project_review_membership_immutable
+        BEFORE UPDATE ON project_review_membership
+        BEGIN SELECT RAISE(ABORT, 'project review membership is immutable'); END""",
+    """CREATE TRIGGER project_review_membership_delete_guard
+        BEFORE DELETE ON project_review_membership
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+        BEGIN SELECT RAISE(ABORT, 'project review membership is retained until project deletion'); END""",
+    "CREATE INDEX project_review_unresolved_roots ON goals (project_id, id) "
+    "WHERE parent_goal_id IS NULL AND status = 'active'",
+)
+V16_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V16_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -1052,6 +1081,7 @@ MIGRATIONS = (
     Migration(V13_SCHEMA_VERSION, V13_SOURCE_ID, V13_MIGRATION_CHECKSUM, "_execute_v13_migration"),
     Migration(V14_SCHEMA_VERSION, V14_SOURCE_ID, V14_MIGRATION_CHECKSUM, "_execute_v14_migration"),
     Migration(V15_SCHEMA_VERSION, V15_SOURCE_ID, V15_MIGRATION_CHECKSUM, "_execute_v15_migration"),
+    Migration(V16_SCHEMA_VERSION, V16_SOURCE_ID, V16_MIGRATION_CHECKSUM, "_execute_v16_migration"),
 )
 
 
@@ -1261,6 +1291,11 @@ def _execute_v14_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v15_migration(conn: sqlite3.Connection) -> None:
     for statement in V15_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v16_migration(conn: sqlite3.Connection) -> None:
+    for statement in V16_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 
