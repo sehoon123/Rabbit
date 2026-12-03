@@ -747,8 +747,10 @@ def test_record_review_hold_rejects_unbound_or_forged_trip_basis(ledger_db) -> N
                 _hold(conn, basis)
         with pytest.raises(ReviewStateError, match="typed project review hold basis"):
             _hold(conn, _RECONCILIATION)
-        with pytest.raises(ReviewStateError, match="invalid hold reason"):
+        with pytest.raises(ReviewStateError, match="typed project review hold basis"):
             _hold(conn, _RECONCILIATION, reason="storage_high_water")
+        with pytest.raises(ReviewStateError, match="invalid hold reason"):
+            _hold(conn, _RECONCILIATION, reason="review_state_invalid")
         assert conn.total_changes == 0
         assert _overlay_rows(conn) == before
 

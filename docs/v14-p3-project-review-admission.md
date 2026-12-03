@@ -1,4 +1,4 @@
-# V14 packages 3–10: project review authority fences, availability, operator review and capacity
+# V14 packages 3–11: project review authority fences, availability, operator review and capacity
 
 The server admission brake owns authority. The dispatcher interlock below adds
 suppression, not permission. V16 installs the server-owned membership marker
@@ -189,7 +189,7 @@ receipt; unavailable/backward time produces `null` ages and visibility.
   The basis carries the policy/cut and either the charged count, the elapsed
   root and verified/observation anchor, or the reconciliation count and sample
   completeness. Unknown due times are `null`. No storage/capacity measurements
-  are written by P8; those fields may be absent until P9–P11.
+  are written by P8; see P9–P11 below for the added diagnostics.
 - `root_progress`: up to 16 top-level roots by ID, with `root_incarnation`,
   `status`, `last_verified_progress_at` (or `null` for unknown),
   `seconds_since_verified_progress`, and `observation_age_seconds`.
@@ -246,3 +246,67 @@ paging are P11.
 | Selected-v4 snapshot pin build (`dispatcher/scheduler/loop.py:_dispatch_decision`) | The shared serializer measures cumulative required UTF-8 bytes before optional fitting. At **26,214 bytes** or more the dispatcher warning log includes exact bytes and component counts. A hard refusal logs its typed first overflowing component and never starts a model. | Advisory only: no hold for the warning, no new planner input, no omission or reordering to fit. A pin mismatch is not a capacity report. |
 | Decision receipt recovery (`dispatcher/tasks/decide.py:_release_pending`) → `POST /projects/{id}/decisions/{execution}/capacity-report` → Decision `/release` | Journal the selected-v4 refusal with its stored execution, snapshot SHA-256 and policy. Send it via the existing host-authenticated, 1 KiB P9 route **before** release. A verified 204 (ungoverned) or confirmed durable capacity hold permits the existing release; uncertain delivery can retry the same report, while a stale or invalid basis is unconfirmed and does not release. | No model, new lease or graph write for reporting. An unchanged, already handled build refusal does not submit another report. The server’s recorded hold remains in force regardless of input changes. |
 | Fresh dispatch after a released local budget block (`dispatcher/scheduler/loop.py:_try_dispatch_project`) | Keep the instance and revision checks. Compare the digest of the shared required component rows and the selected-v4 evidence condition heads/assertion bindings, not the claim identity, lease or release event sequence. Changed material is rechecked; unchanged inputs remain blocked across restarts. | No selected-v5 sheet or substitute package. Pre-P10 journals with a stored snapshot can be compared against the same material without retrying an unchanged refusal. Ungoverned reports do not enroll or hold the project. |
+
+## P11 retained storage and operator audit route matrix
+
+| Server path / seam | Measurement or projection | Preservation |
+| --- | --- | --- |
+| Existing reviewed fresh-authority paths and independent review watchdog | With an explicit storage policy, measure already retained bytes for governed project instances. A warning is advisory. At or above the hard limit, verified bytes (including a known lower bound) latch `storage_high_water` in a separate review record. The fresh path commits the hold before returning non-retryable `409 PROJECT_REVIEW_REQUIRED` with `hold_persisted: true`. A clock, policy, or write fault that prevents confirmation is not a durable hold. | No fresh write on the refused path; prior receipt replay, Stop, cleanup and operator disposition retain their own checks. No deletion, pruning, archiving, synthetic event or limit reset. A stored hold remains authoritative after a smaller measurement or policy change. |
+| `GET /projects/{id}/review/v1` | Session-only report adds `storage` (latest observed component bytes/unknowns) and `audit` (capture and page paths). An existing storage hold's `basis.storage` gives the version, `retained_total` component, observed bytes, limit, lower-bound flag, measurement seam, time and project instance. | No scan of filesystem evidence, no storage measurement or mutation on report reads. Current observation is separate from the durable first occurrence. Existing P8 samples still say `partial` when truncated. |
+| `POST /projects/{id}/review/v1/audit` | Session operator captures a complete compact projection of one committed SQLite read snapshot. Access is scoped to governed membership and the authenticated session. Returns the snapshot ID, cutoff and supported work classes. | Capture can scan within its own read transaction, but cannot become a planner input, load Decision context or replay authority. Returns explicit capacity refusal rather than a silently sampled copy. No graph or review mutation. |
+| `GET /projects/{id}/review/v1/audit/{work_class}?snapshot=…[&cursor=…]` | The same authenticated session pages `open_work`, `quarantines` or `unsuperseded_errors` in stable ID order. At most **32 rows** and **16 KiB UTF-8** per response. Continue with `next_cursor`; a null cursor ends the list. | No source-table scan, offsets or recounts per page. A cursor is specific to its copy and class. Every page gives the same cutoff, exact total or explicit unknown and candidate count. These lists are not sampled (`partial: false`). Bounded excerpts include `description_truncated` and the original record kind and ID for restricted operator lookup. |
+
+**Storage policy.** Set the server environment variable `CAIRN_RETAINED_STORAGE_POLICY`
+only to a trusted, absolute JSON policy path. No policy is the default: no
+measurements or storage holds. Thresholds are deployment policy, with
+`0 < warning_bytes < limit_bytes`; no values are recommended here. The file can
+specify `decision_journal_roots` and `execute_journal_roots` as lists of the
+absolute dispatcher **namespace** directories, and a `projects` mapping keyed
+by project ID. Each value must bind the exact `project_created_at` and may
+specify `evidence_notes_dir` (that instance's workspace `evidence/` directory)
+and `staging_roots` (the attributable retained package/graph directories or
+one level of their attempt directories, including read-only container mounts
+when available). Root lists must be non-overlapping; an explicit empty list
+asserts there is no source of that kind. Omitted, inaccessible or unattributable
+sources are unknown, not zero. A server restart is needed after changing a
+loaded policy file. Migration enrolls no project.
+
+`rabbit:retained-payload-bytes:v1` covers finding 6's six retained components:
+UTF-8 SQLite Decide snapshots; current and archived dispatcher JSON journals;
+Execute graph YAML payloads (the exact persisted JSON value bytes are split
+out of journals, plus separately retained `graph.yaml` files); per-Step
+`evidence/<step-id>.md`; actual SQLite artifact BLOBs; and the staged test-history
+lookup manifest, lookup pages and index shards. Unrelated projects and earlier instances are not
+charged. It measures logical retained payload bytes, not SQLite page/WAL
+allocation, file-system block usage, or unscoped temporary storage. Filesystem
+sources are sampled read-only, independently of the SQLite transaction; a
+local transient directory not attributable to the instance, or a container
+without a configured read-only source, remains unknown. The storage check sees
+retained bytes before staging fresh work; a write can raise the next
+measurement. The P8 report exposes the latest in-process sample with
+`known_bytes` and nullable exact bytes per component, not a live disk scan.
+The durable hold is retained independently of this observation cache. Once
+operator review has started, new storage observations do not reopen it or
+change the existing monotone transitions.
+
+**Audit consistency.** The first membership/instance lookup in the explicit
+SQLite `BEGIN` pins the committed snapshot, including WAL. Step classifications,
+Fact supersession and dispute history, counts, project epoch/event sequence and
+review revision are taken from that view. The wall-clock `captured_at` is an
+observation, not the snapshot fence. Later pages seek only the frozen, sorted
+copy by last ID; they recheck live session and membership/instance, not live
+work rows. `open_work` includes claimed as well as unclaimed ordinary open
+Steps, and retains explicit retirements as such; quarantines remain separate.
+Validated evidence relations identify superseded errors and disputed Facts.
+If that history is unavailable, errors are still listed as candidates;
+`total_known: false`, `total: null` and `supersession: "unknown"` do not claim
+there are zero unresolved errors. `listed_total` counts the candidates.
+
+Copies are in-process, session-bound and non-cacheable: one capture at a
+time, up to four copies, 50,000 rows or 8 MiB of encoded row bodies per copy,
+and a five-minute expiry. Expiry or server restart requires a new capture;
+if capacity is unavailable, the route explicitly refuses rather than dropping
+rows. Discarding a transient page projection does not discard any source
+record, file or cleanup evidence. V19 adds **only** `storage_high_water` to
+V18's review-head guard allowlist. It does not modify earlier DDL or add a
+persistent copy table/index.

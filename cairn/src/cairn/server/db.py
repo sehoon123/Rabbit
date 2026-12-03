@@ -1107,7 +1107,6 @@ V17_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V18_SCHEMA_VERSION = 18
-LATEST_SCHEMA_VERSION = V18_SCHEMA_VERSION
 V18_SOURCE_ID = "rabbit:project-review-context-capacity:v18"
 V18_MIGRATION_STATEMENTS = (
     V17_MIGRATION_STATEMENTS[0],
@@ -1118,6 +1117,21 @@ V18_MIGRATION_STATEMENTS = (
 )
 V18_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V18_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
+V19_SCHEMA_VERSION = 19
+LATEST_SCHEMA_VERSION = V19_SCHEMA_VERSION
+V19_SOURCE_ID = "rabbit:project-review-storage-high-water:v19"
+V19_MIGRATION_STATEMENTS = (
+    V18_MIGRATION_STATEMENTS[0],
+    V18_MIGRATION_STATEMENTS[1].replace(
+        "'reconciliation_required', 'context_capacity_exhausted')",
+        "'reconciliation_required', 'context_capacity_exhausted', 'storage_high_water')",
+    ),
+)
+V19_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V19_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
 
@@ -1148,6 +1162,7 @@ MIGRATIONS = (
     Migration(V16_SCHEMA_VERSION, V16_SOURCE_ID, V16_MIGRATION_CHECKSUM, "_execute_v16_migration"),
     Migration(V17_SCHEMA_VERSION, V17_SOURCE_ID, V17_MIGRATION_CHECKSUM, "_execute_v17_migration"),
     Migration(V18_SCHEMA_VERSION, V18_SOURCE_ID, V18_MIGRATION_CHECKSUM, "_execute_v18_migration"),
+    Migration(V19_SCHEMA_VERSION, V19_SOURCE_ID, V19_MIGRATION_CHECKSUM, "_execute_v19_migration"),
 )
 
 
@@ -1372,6 +1387,11 @@ def _execute_v17_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v18_migration(conn: sqlite3.Connection) -> None:
     for statement in V18_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v19_migration(conn: sqlite3.Connection) -> None:
+    for statement in V19_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 

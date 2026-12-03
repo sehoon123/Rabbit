@@ -157,7 +157,13 @@ def test_project_review_report_is_bounded_at_k_zero_without_loading_graph_or_his
         "api_version", "project_id", "project_epoch", "project_status", "event_seq", "state", "review_revision",
         "last_evaluated_utc", "coverage_started_utc", "coverage_start_event_seq", "fresh_claims_since_coverage",
         "policy", "fresh_claim_limit", "elapsed_limit_seconds", "observed_at", "holds", "root_progress",
-        "step_blockers", "lifecycle_blockers",
+        "step_blockers", "lifecycle_blockers", "storage", "audit",
+    }
+    assert report["storage"] == {"status": "unconfigured", "measurement": None}
+    assert report["audit"] == {
+        "capture_method": "POST", "capture_path": _review_path(project_id) + "/audit",
+        "page_path_template": _review_path(project_id) + "/audit/{work_class}",
+        "work_classes": ["open_work", "quarantines", "unsuperseded_errors"],
     }
     assert (report["state"], report["review_revision"], report["observed_at"]) == ("held", 2, _REVIEWED)
     assert report["coverage_started_utc"] == _START

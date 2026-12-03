@@ -1,12 +1,13 @@
 from typing import Annotated, Literal
+import hashlib
 import sqlite3
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Path, Query, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 
-from cairn.server.commands import IdempotencyConflict, strict_json_loads
+from cairn.server.commands import IdempotencyConflict, canonical_json_bytes, strict_json_loads
 from cairn.server.db import get_conn
 from cairn.server.evidence import read_operator_evidence_time
 from cairn.server.project_review import (
@@ -18,6 +19,8 @@ from cairn.server.project_review import (
     ReviewStateError,
     ReviewSubmission,
     WorkDisposition,
+    _is_identity,
+    _is_review_clock,
     close_review,
     prepare_review_submission,
     read_review_head,
@@ -28,7 +31,20 @@ from cairn.server.project_review import (
     verify_criterion,
     written_review_command,
 )
+from cairn.server.project_review_audit import (
+    AUDIT_CAPTURE_PATH,
+    AUDIT_COPY_ID_LENGTH,
+    AUDIT_CURSOR_MAX_LENGTH,
+    AUDIT_PAGE_PATH,
+    AuditCapacityError,
+    AuditCopyBinding,
+    AuditCopyUnavailable,
+    AuditWorkClass,
+    ReviewAuditCopies,
+    capture_audit_projection,
+)
 from cairn.server.project_review_report import render_review_report
+from cairn.server.routers.auth import SESSION_COOKIE_NAME
 from cairn.server.routers.projects import _base_lifecycle_resume_blockers
 from cairn.server.services import require_authenticated_actor, utcnow
 
@@ -36,6 +52,9 @@ _REVIEW_PATH = "/projects/{project_id}/review/v1"
 _COMMAND_BODY_BYTES = 8 * 1024
 _ReviewRevision = Annotated[int, Field(ge=1, le=2**53 - 1)]
 _Identity = Annotated[str, Field(min_length=1, max_length=128)]
+_AuditProjectId = Annotated[str, Path(min_length=1, max_length=256)]
+_AUDIT_COPIES = ReviewAuditCopies()
+_AUDIT_HEADERS = {"Cache-Control": "no-store"}
 
 
 class _ReviewCommand(BaseModel):
@@ -84,7 +103,7 @@ class _ReviewCommandRoute(APIRoute):
         dispatch = super().get_route_handler()
 
         async def handle(request: Request):
-            if request.method != "POST":
+            if request.method != "POST" or self.path != _REVIEW_PATH + "/commands":
                 return await dispatch(request)
             raw = bytearray()
             try:
@@ -117,12 +136,12 @@ def _require_session_operator(request: Request) -> str:
     return actor
 
 
-def _require_governed_project(conn: sqlite3.Connection, project_id: str) -> tuple[str, str]:
+def _require_governed_project(conn: sqlite3.Connection, project_id: str) -> tuple[str, str, str]:
     enrolled_at = read_review_membership(conn, project_id=project_id)
-    row = conn.execute("SELECT status FROM projects WHERE id = ?", (project_id,)).fetchone()
+    row = conn.execute("SELECT status, created_at FROM projects WHERE id = ?", (project_id,)).fetchone()
     if row is None or enrolled_at is None:
-        raise HTTPException(404, "Governed project not found")
-    return row[0], enrolled_at
+        raise HTTPException(404, "Governed project not found", headers=_AUDIT_HEADERS)
+    return row[0], enrolled_at, row[1]
 
 
 def _review_time() -> str | None:
@@ -138,17 +157,75 @@ def get_project_review_report(project_id: str, request: Request) -> Response:
     try:
         with get_conn() as conn:
             conn.execute("BEGIN")
-            project_status, enrolled_at = _require_governed_project(conn, project_id)
+            project_status, enrolled_at, project_created_at = _require_governed_project(conn, project_id)
             head = read_review_head(conn, project_id=project_id)
             if not head.coverage_started_utc <= enrolled_at <= head.last_evaluated_utc:
                 raise ReviewStateError("invalid governed project review coverage")
             report = render_review_report(
-                conn, head, project_status=project_status,
+                conn, head, project_status=project_status, project_created_at=project_created_at,
                 lifecycle_blockers=_base_lifecycle_resume_blockers(conn, project_id), now=_review_time(),
             )
     except (ReviewStateError, sqlite3.Error, UnicodeError) as exc:
         raise HTTPException(409, {"code": "PROJECT_REVIEW_REPORT_UNAVAILABLE"}) from exc
     return Response(report, media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
+def _audit_session_digest(request: Request) -> bytes:
+    actor = _require_session_operator(request)
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        raise HTTPException(403, "Session operator required", headers=_AUDIT_HEADERS)
+    return hashlib.sha256(f"{actor}\x00{token}".encode("utf-8")).digest()
+
+
+def _audit_binding(conn: sqlite3.Connection, project_id: str, session_digest: bytes) -> AuditCopyBinding:
+    _, enrolled_at, created_at = _require_governed_project(conn, project_id)
+    if not _is_identity(created_at, max_bytes=64):
+        raise ReviewStateError("invalid audit project instance")
+    return AuditCopyBinding(session_digest, project_id, created_at, enrolled_at)
+
+
+@router.post(AUDIT_CAPTURE_PATH, status_code=201, response_class=Response)
+def capture_project_review_audit(project_id: _AuditProjectId, request: Request) -> Response:
+    session_digest = _audit_session_digest(request)
+    try:
+        with _AUDIT_COPIES.capture_slot():
+            with get_conn() as conn:
+                conn.execute("BEGIN")
+                binding = _audit_binding(conn, project_id, session_digest)
+                head = read_review_head(conn, project_id=project_id)
+                if not head.coverage_started_utc <= binding.enrolled_at <= head.last_evaluated_utc:
+                    raise ReviewStateError("invalid governed project review coverage")
+                now = _review_time()
+                projection = capture_audit_projection(
+                    conn, head, project_created_at=binding.project_created_at,
+                    captured_at=now if _is_review_clock(now, head) else None,
+                )
+            captured = _AUDIT_COPIES.publish(binding, projection)
+    except AuditCapacityError as exc:
+        raise HTTPException(503, {"code": "PROJECT_REVIEW_AUDIT_CAPACITY"}, headers=_AUDIT_HEADERS) from exc
+    except (ReviewStateError, sqlite3.Error, UnicodeError) as exc:
+        raise HTTPException(409, {"code": "PROJECT_REVIEW_AUDIT_UNAVAILABLE"}, headers=_AUDIT_HEADERS) from exc
+    return Response(canonical_json_bytes(captured), status_code=201, media_type="application/json", headers=_AUDIT_HEADERS)
+
+
+@router.get(AUDIT_PAGE_PATH, response_class=Response)
+def get_project_review_audit_page(
+    project_id: _AuditProjectId, work_class: AuditWorkClass, request: Request,
+    snapshot: Annotated[str, Query(min_length=AUDIT_COPY_ID_LENGTH, max_length=AUDIT_COPY_ID_LENGTH)],
+    cursor: Annotated[str | None, Query(max_length=AUDIT_CURSOR_MAX_LENGTH)] = None,
+) -> Response:
+    session_digest = _audit_session_digest(request)
+    try:
+        with get_conn() as conn:
+            conn.execute("BEGIN")
+            binding = _audit_binding(conn, project_id, session_digest)
+        page = _AUDIT_COPIES.read_page(binding, snapshot, work_class, cursor)
+    except AuditCopyUnavailable as exc:
+        raise HTTPException(404, {"code": "PROJECT_REVIEW_AUDIT_COPY_UNAVAILABLE"}, headers=_AUDIT_HEADERS) from exc
+    except (AuditCapacityError, ReviewStateError, sqlite3.Error, UnicodeError) as exc:
+        raise HTTPException(409, {"code": "PROJECT_REVIEW_AUDIT_UNAVAILABLE"}, headers=_AUDIT_HEADERS) from exc
+    return Response(page, media_type="application/json", headers=_AUDIT_HEADERS)
 
 
 def _apply_review_command(

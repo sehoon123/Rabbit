@@ -28,6 +28,13 @@ from cairn.server.project_review import (
     record_review_hold,
     trip_timing,
 )
+from cairn.server.project_review_storage import (
+    RetainedStoragePolicy,
+    StorageMeasurementError,
+    measure_retained_storage,
+    remember_storage_observation,
+    storage_policy,
+)
 from cairn.server.services import utcnow
 
 LOG = logging.getLogger(__name__)
@@ -80,13 +87,13 @@ def capacity_review_refusal(basis: CapacityBasis | None = None) -> HTTPException
     })
 
 
-def _review_refusal(reason: _Fault | Literal["held"]) -> HTTPException:
+def _review_refusal(reason: _Fault | Literal["held", "storage_high_water"]) -> HTTPException:
     return HTTPException(409, {
         "code": "PROJECT_REVIEW_REQUIRED",
         "message": "Fresh project work requires review",
         "reason": reason,
         "retryable": False,
-        "hold_persisted": reason == "held",
+        "hold_persisted": reason in ("held", "storage_high_water"),
     })
 
 
@@ -167,6 +174,35 @@ def _record_trip(conn: sqlite3.Connection, project_id: str, trip: ClaimBudgetTri
     )
 
 
+def _retained_storage_policy() -> RetainedStoragePolicy | None:
+    try:
+        return storage_policy()
+    except StorageMeasurementError as exc:
+        raise _AdmissionFault("storage_unavailable") from exc
+
+
+def _observe_retained_storage(
+    conn: sqlite3.Connection, ledger: ReviewLedger, policy: RetainedStoragePolicy,
+) -> bool:
+    try:
+        observation = measure_retained_storage(
+            conn, ledger.project_id, policy, clock=lambda: _review_time(ledger),
+        )
+    except StorageMeasurementError as exc:
+        raise _AdmissionFault("storage_unavailable") from exc
+    remember_storage_observation(ledger.project_id, observation)
+    # Existing review transitions are not reopened to add another reason.
+    reason = "storage_high_water"
+    if ledger.state not in ("observed", "held") or reason in ledger.hold_reasons:
+        return False
+    basis = observation.hold_basis()
+    if basis is None:
+        return False
+    return record_review_hold(
+        conn, project_id=ledger.project_id, reason=reason, detected_at=basis.measured_at, basis=basis,
+    ) == "recorded"
+
+
 @dataclass(frozen=True, slots=True)
 class _PreparedWork:
     review_revision: int
@@ -216,6 +252,9 @@ class ProjectReviewAdmission:
         if trip is not None:
             _record_trip(conn, project_id, trip)
             raise _HeldForReview
+        policy = _retained_storage_policy()
+        if policy is not None and _observe_retained_storage(conn, ledger, policy):
+            raise _HeldForReview(_review_refusal("storage_high_water"))
         conn.execute(f"SAVEPOINT {_SAVEPOINT}")
         self._prepared = _PreparedWork(ledger.review_revision, now, roots, claim_kind, goal_id)
 
@@ -293,21 +332,35 @@ def sweep_project_review(after_project_id: str = "") -> ReviewWatchdogPage:
             with get_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 ledger = _read_governed_ledger(conn, project_id)
-                if ledger is None or ledger.state != "observed":
+                if ledger is None:
                     continue
-                roots = _unresolved_roots(conn, project_id)
-                trip = evaluate_progress_trip(ledger, unresolved_roots=roots, now=_review_time(ledger))
-                if trip is not None:
-                    _record_trip(conn, project_id, trip)
+                if ledger.state == "observed":
+                    _, _, trip = _observed_work_check(conn, project_id, ledger)
+                    if trip is not None:
+                        _record_trip(conn, project_id, trip)
         except _AdmissionFault as exc:
             LOG.warning("Project review watchdog evaluation refused for %s (%s)", project_id, exc.reason)
+            continue
         except (ReviewStateError, sqlite3.Error) as exc:
             # Do not multiply a storage/lock failure by the whole page. Revisit
             # this project on the next pass without starving later candidates.
             LOG.warning("Project review watchdog write failed for %s (%s)", project_id, type(exc).__name__)
             return ReviewWatchdogPage(project_id, inspected, recorded)
-        else:
-            recorded += trip is not None
+        recorded += trip is not None
+        try:
+            policy = _retained_storage_policy()
+            if policy is not None:
+                # A storage fault must not roll back an independently detected elapsed hold.
+                with get_conn() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    ledger = _read_governed_ledger(conn, project_id)
+                    storage_hold = ledger is not None and _observe_retained_storage(conn, ledger, policy)
+                recorded += storage_hold and trip is None
+        except _AdmissionFault as exc:
+            LOG.warning("Retained storage watchdog evaluation refused for %s (%s)", project_id, exc.reason)
+        except (ReviewStateError, sqlite3.Error) as exc:
+            LOG.warning("Retained storage watchdog evaluation failed for %s (%s)", project_id, type(exc).__name__)
+            return ReviewWatchdogPage(project_id, inspected, recorded)
     return ReviewWatchdogPage(members[-1][0] if len(members) == _WATCHDOG_PAGE_SIZE else "", len(members), recorded)
 
 

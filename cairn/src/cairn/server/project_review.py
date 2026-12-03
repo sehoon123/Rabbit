@@ -16,6 +16,7 @@ from typing import Literal, TypeGuard
 
 from cairn.context_capacity import CapacityBasis
 from cairn.server.commands import IdempotencyConflict, canonical_json_bytes, strict_json_loads
+from cairn.server.project_review_storage import StorageHoldBasis
 
 
 class ReviewStateError(RuntimeError):
@@ -194,7 +195,7 @@ def record_no_verified_progress_hold(
 _FRESH_CLAIM_LIMIT = 12
 _ELAPSED_LIMIT = timedelta(hours=4)
 _REVIEW_POLICY = "project-review:v1"
-HoldReason = Literal["no_verified_progress", "reconciliation_required", "context_capacity_exhausted"]
+HoldReason = Literal["no_verified_progress", "reconciliation_required", "context_capacity_exhausted", "storage_high_water"]
 ReviewState = Literal["observed", "held", "under_review", "closed"]
 ReviewCommandKind = Literal[
     "review_started", "criterion_verified", "criterion_revoked", "work_disposition", "review_closed",
@@ -317,6 +318,9 @@ class ElapsedProgressTrip:
 class ReconciliationBasis:
     observed_quarantined_steps: int
     sample_complete: bool
+
+
+ReviewHoldBasis = ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis | CapacityBasis | StorageHoldBasis
 
 
 @dataclass(frozen=True)
@@ -453,7 +457,8 @@ _RECORD_SQL = (
 )
 _HOLD_SQL = (
     "SELECT project_id, CASE WHEN reason IN ("
-    "'no_verified_progress', 'reconciliation_required', 'context_capacity_exhausted') THEN reason END, "
+    "'no_verified_progress', 'reconciliation_required', 'context_capacity_exhausted', 'storage_high_water') "
+    "THEN reason END, "
     "review_revision, CASE WHEN typeof(detected_at) = 'text' THEN CAST(detected_at AS BLOB) END, project_epoch, event_seq "
     "FROM project_review_holds WHERE project_id = ?"
 )
@@ -534,7 +539,7 @@ def _is_claim_details(details: dict) -> bool:
 
 def _hold_details(
     coverage_started: str, coverage_seq: int,
-    basis: ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis | CapacityBasis,
+    basis: ReviewHoldBasis,
 ) -> dict:
     cut = {"policy": _REVIEW_POLICY, "coverage_started_utc": coverage_started, "coverage_start_event_seq": coverage_seq}
     if isinstance(basis, ClaimBudgetTrip):
@@ -546,6 +551,8 @@ def _hold_details(
         }
     if isinstance(basis, CapacityBasis):
         return cut | {"capacity": basis.model_dump(mode="json")}
+    if isinstance(basis, StorageHoldBasis):
+        return cut | {"storage": basis.model_dump(mode="json")}
     if (
         not _is_counter(basis.observed_quarantined_steps) or type(basis.sample_complete) is not bool
         or (basis.sample_complete and basis.observed_quarantined_steps == 0)
@@ -562,6 +569,26 @@ def _capacity_basis_from_details(details: dict) -> CapacityBasis:
         return CapacityBasis.model_validate(details.get("capacity"))
     except ValueError as exc:
         raise ReviewStateError("invalid context capacity basis") from exc
+
+
+def _storage_basis_from_details(details: dict, *, project_created_at: str, detected_at: str) -> StorageHoldBasis:
+    try:
+        basis = StorageHoldBasis.model_validate(details.get("storage"))
+    except ValueError as exc:
+        raise ReviewStateError("invalid storage high-water basis") from exc
+    if (
+        not _is_identity(project_created_at, max_bytes=64) or basis.project_created_at != project_created_at
+        or basis.measured_at != detected_at
+    ):
+        raise ReviewStateError("storage high-water basis does not match its project instance or time")
+    return basis
+
+
+def _review_project_instance(conn: sqlite3.Connection, project_id: str) -> str:
+    row = conn.execute("SELECT created_at FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if row is None or not _is_identity(row[0], max_bytes=64):
+        raise ReviewStateError("missing or invalid project instance")
+    return row[0]
 
 
 def _hold_basis_from_prefix(
@@ -685,10 +712,15 @@ def read_review_ledger(conn: sqlite3.Connection, *, project_id: str) -> ReviewLe
                 # V14 had no charge audit. Preserve that frozen count without backfill.
                 claims = head.fresh_claims_since_coverage
             else:
-                basis = _hold_basis_from_prefix(
-                    reason, details, coverage_started=head.coverage_started_utc, claim_due_at=claim_due_at,
-                    active=active.values(), recorded_at=last_at,
-                )
+                if reason == "storage_high_water":
+                    basis = _storage_basis_from_details(
+                        details, project_created_at=_review_project_instance(conn, project_id), detected_at=last_at,
+                    )
+                else:
+                    basis = _hold_basis_from_prefix(
+                        reason, details, coverage_started=head.coverage_started_utc, claim_due_at=claim_due_at,
+                        active=active.values(), recorded_at=last_at,
+                    )
                 if canonical_json_bytes(_hold_details(head.coverage_started_utc, head.coverage_start_event_seq, basis)) != raw:
                     raise ReviewStateError("invalid first-trip basis for project review hold")
             hold_reasons.add(reason)
@@ -1067,7 +1099,7 @@ def charge_fresh_claim(
 
 def record_review_hold(
     conn: sqlite3.Connection, *, project_id: str, reason: HoldReason, detected_at: str,
-    basis: ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis | CapacityBasis,
+    basis: ReviewHoldBasis,
 ) -> Literal["recorded", "already_held"]:
     """Persist a typed first occurrence in the caller-owned BEGIN IMMEDIATE.
 
@@ -1076,7 +1108,9 @@ def record_review_hold(
     the caller's transaction; the outcome is provisional until caller commit.
     """
     _require_write_transaction(conn)
-    if reason not in ("no_verified_progress", "reconciliation_required", "context_capacity_exhausted") or not _is_canonical_utc_second(detected_at):
+    if reason not in (
+        "no_verified_progress", "reconciliation_required", "context_capacity_exhausted", "storage_high_water",
+    ) or not _is_canonical_utc_second(detected_at):
         raise ReviewStateError("invalid hold reason or detection time")
     ledger = read_review_ledger(conn, project_id=project_id)
     if reason in ledger.hold_reasons:
@@ -1088,6 +1122,17 @@ def record_review_hold(
     elif reason == "context_capacity_exhausted" and isinstance(basis, CapacityBasis):
         if ledger.state not in ("observed", "held"):
             raise ReviewStateError("cannot append a capacity hold after review has started")
+    elif reason == "storage_high_water" and isinstance(basis, StorageHoldBasis):
+        enrolled_at = read_review_membership(conn, project_id=project_id)
+        if (
+            ledger.state not in ("observed", "held") or enrolled_at is None
+            or not ledger.coverage_started_utc <= enrolled_at <= ledger.last_evaluated_utc
+        ):
+            raise ReviewStateError("storage hold requires observed or held governed coverage")
+        _storage_basis_from_details(
+            {"storage": basis.model_dump(mode="json")}, project_created_at=_review_project_instance(conn, project_id),
+            detected_at=detected_at,
+        )
     elif reason != "reconciliation_required" or not isinstance(basis, ReconciliationBasis):
         raise ReviewStateError("missing typed project review hold basis")
     _append_review_event(

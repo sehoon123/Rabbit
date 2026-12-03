@@ -25,16 +25,21 @@ from cairn.server.project_review import (
     _is_counter,
     _is_identity,
     _is_review_clock,
+    _storage_basis_from_details,
     root_progress_from_time,
     trip_timing,
 )
+from cairn.server.project_review_audit import AUDIT_CAPTURE_PATH, AUDIT_PAGE_PATH, AUDIT_WORK_CLASSES
+from cairn.server.project_review_storage import retained_storage_report
 
 REVIEW_REPORT_MAX_BYTES = 32 * 1024
 REVIEW_REPORT_SAMPLE_LIMIT = 16
 _REVIEW_HOLD_LIMIT = 5  # V14's closed reason enum, unique per project.
 
 
-def _hold_reports(conn: sqlite3.Connection, head: ReviewHead, observed_at: str | None) -> list[dict]:
+def _hold_reports(
+    conn: sqlite3.Connection, head: ReviewHead, observed_at: str | None, project_created_at: str,
+) -> list[dict]:
     rows = conn.execute(
         "SELECT h.reason, h.review_revision, h.detected_at, h.project_epoch, h.event_seq, "
         "r.kind, r.actor_id, r.recorded_at, CAST(r.details_json AS BLOB), "
@@ -60,6 +65,8 @@ def _hold_reports(conn: sqlite3.Connection, head: ReviewHead, observed_at: str |
         basis = None
         if reason == "context_capacity_exhausted":
             basis = _capacity_basis_from_details(details)
+        elif reason == "storage_high_water":
+            basis = _storage_basis_from_details(details, project_created_at=project_created_at, detected_at=detected)
         elif reason == "reconciliation_required":
             basis = ReconciliationBasis(details.get("observed_count"), details.get("sample_complete"))
         elif reason == "no_verified_progress":
@@ -175,8 +182,8 @@ def _step_blocker_reports(conn: sqlite3.Connection, head: ReviewHead) -> dict:
 
 
 def render_review_report(
-    conn: sqlite3.Connection, head: ReviewHead, *, project_status: str, lifecycle_blockers: list[str],
-    now: str | None,
+    conn: sqlite3.Connection, head: ReviewHead, *, project_status: str, project_created_at: str,
+    lifecycle_blockers: list[str], now: str | None,
 ) -> bytes:
     """Render only bounded projections; no lifecycle materialization or authority replay."""
     observed_at = now if _is_review_clock(now, head) else None
@@ -190,7 +197,14 @@ def render_review_report(
         "fresh_claim_limit": _FRESH_CLAIM_LIMIT,
         "elapsed_limit_seconds": int(_ELAPSED_LIMIT.total_seconds()),
         "observed_at": observed_at,
-        "holds": _hold_reports(conn, head, observed_at),
+        "holds": _hold_reports(conn, head, observed_at, project_created_at),
+        "storage": retained_storage_report(head.project_id, project_created_at),
+        "audit": {
+            "capture_method": "POST",
+            "capture_path": AUDIT_CAPTURE_PATH.format(project_id=head.project_id),
+            "page_path_template": AUDIT_PAGE_PATH.format(project_id=head.project_id, work_class="{work_class}"),
+            "work_classes": AUDIT_WORK_CLASSES,
+        },
         "root_progress": _root_reports(conn, head, observed_at),
         "step_blockers": _step_blocker_reports(conn, head),
         "lifecycle_blockers": lifecycle_blockers,
