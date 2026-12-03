@@ -2734,3 +2734,39 @@ def test_reconciliation_replay_rejects_corrupt_json_without_fresh_write(
             ).fetchone()[0],
         )
     assert after == before
+
+
+def test_resume_after_last_step_retirement_triggers_continuation(client):
+    project_id = _project(client, "resume-continuation")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "resume-continuation-claim")
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    concluded = client.post(
+        f"/projects/{project_id}/steps/{step_id}/conclude",
+        headers={
+            "Idempotency-Key": "resume-continuation-conclude",
+            "X-Rabbit-Execution-Id": execution_id,
+            "X-Rabbit-Project-Epoch": claim.headers["X-Rabbit-Project-Epoch"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        },
+        json={"worker": "executor", "description": "partial evidence"},
+    )
+    assert concluded.status_code == 200, concluded.text
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET decide_generation = 1, "
+            "acknowledged_knowledge_revision = knowledge_revision, "
+            "acknowledged_decision_event_seq = event_seq "
+            "WHERE id = ?",
+            (project_id,),
+        )
+    from conftest import confirm_test_execution_cleanup
+    confirm_test_execution_cleanup(client, project_id, claim)
+    from conftest import confirm_test_execution_cleanup
+    confirm_test_execution_cleanup(client, project_id, claim)
+    stopped = _status(client, project_id, "stopped", "resume-continuation-stop", 0)
+    assert stopped.status_code == 200, stopped.text
+    resumed = _status(client, project_id, "active", "resume-continuation-resume", 1)
+    assert resumed.status_code == 200, resumed.text
+    detail = client.get(f"/projects/{project_id}")
+    assert detail.headers["X-Rabbit-Scheduling-Decision-Trigger"] == "knowledge"

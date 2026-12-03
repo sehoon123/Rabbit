@@ -1373,6 +1373,28 @@ def _resume_project(
         created_at=now,
         payload=resumed_payload,
     )
+    # A resumed project whose last runnable Step was retired has no
+    # Decision trigger: neither step.retired nor project.resumed is a
+    # relevant event. Record a continuation trigger so the operator's
+    # explicit Resume actually reaches the scheduler.
+    has_runnable_step = conn.execute(
+        "SELECT 1 FROM steps WHERE project_id = ? AND to_fact_id IS NULL "
+        "AND concluded_at IS NULL AND abandoned = 0 AND reconciliation_required = 0 "
+        "AND worker IS NULL AND active_execution_id IS NULL LIMIT 1",
+        (project_id,),
+    ).fetchone() is not None
+    has_active_goal = conn.execute(
+        "SELECT 1 FROM goals WHERE project_id = ? AND status = 'active' LIMIT 1",
+        (project_id,),
+    ).fetchone() is not None
+    if has_active_goal and not has_runnable_step:
+        conn.execute(
+            "UPDATE projects SET acknowledged_knowledge_revision = "
+            "acknowledged_knowledge_revision - 1 "
+            "WHERE id = ? AND knowledge_revision = acknowledged_knowledge_revision "
+            "AND acknowledged_knowledge_revision > 0",
+            (project_id,),
+        )
     return len(plan.candidates)
 
 
