@@ -1,4 +1,4 @@
-# V14 packages 3–4: project review admission and writes
+# V14 packages 3–5: project review admission, writes and lifecycle fences
 
 This is a server authority brake, not a launch interlock. V16 installs the
 server-owned membership marker but enrolls no project. The coordinated release
@@ -91,11 +91,31 @@ nor grants another write. Ungoverned projects retain their existing behavior.
 | Report Finding status, screenshot attachment and refresh | Existing report projection/enrichment only; does not create native Findings, register execution artifacts, or issue work | `server/routers/vulnerabilities.py:update_vulnerability_status` / `batch_update_vulnerability_status` / `upload_vulnerability_screenshot` / `refresh_vulnerabilities`, `server/finding_projection.py:sync_project_findings` |
 | `POST /projects`, project title and whole-project deletion | New project instance, presentation-only edit, and existing authorized lifetime/deletion rules are not fresh work on a held instance | `server/routers/projects.py:create_project` / `update_project_title` / `delete_project` |
 
-### Deferred authority and operator paths
+## P5 lifecycle route matrix
 
-| Owner | Deliberately unchanged in P4 | Source anchor |
+Resume and Reopen are fresh-work transitions, not ways to clear a review hold.
+Their fences use the serialized review write transaction without charging a
+claim. An otherwise valid fresh transition is denied with non-retryable
+`409 PROJECT_REVIEW_REQUIRED`; `hold_persisted` distinguishes a durable hold
+from a refusal caused by a coverage, clock or write fault.
+
+| Server path | Fresh mutation under a hold | Replay / preservation when held | Source anchor |
+| --- | --- | --- | --- |
+| `PUT /projects/{id}/status`: Resume (`stopped` → `active`) | Deny before `_build_resume_plan`, including a Stop with `operator_retry_on_resume` whose cleanup proof would otherwise allow auto-reconciliation and a generation advance | Existing epoch, request identity and exact status receipt validation stay in place. Same-status no-ops are not fresh transitions. An accepted historical receipt neither changes current status nor authorizes a launch. | `server/routers/projects.py:update_project_status` / `_resume_project` / `_build_resume_plan` |
+| `POST /projects/{id}/reopen` | Deny before reactivating completed Goals, clearing their completion metadata and sources, recording an external-feedback Fact and concluded Step, or reactivating the project at a new epoch. Reopen must not turn completed-Goal retirement back into eligibility. | No receipt lane. Existing authentication, completed-state, lease expiry and execution cleanup checks remain. | `server/routers/projects.py:reopen_project` |
+| `PUT /projects/{id}/status`: Stop (`active` → `stopped`) | Authenticated Stop remains allowed and fences the epoch and quarantines uncertain executions; a hold is not a Stop. | Existing Stop receipts and replay checks unchanged. Stop does not confirm external cleanup. | `server/routers/projects.py:update_project_status` / `_stop_project` |
+| `POST /projects/{id}/executions/{execution}/events` and other proof-checked cleanup lanes above | Cancellation and cleanup evidence remain accepted under the existing ownership, identity and proof requirements. A hold never suppresses cancellation evidence. | Existing receipt bodies, hashes and exact replay rules unchanged. Terminal evidence alone does not confirm cleanup. | `server/routers/runtime_events.py:record_runtime_lifecycle_event`, `server/cleanup_recovery.py` |
+
+**K=0 is not fixed here.** Outside a hold, an initially serviced project with
+zero knowledge revision, no eligible Step and no relevant event still has no
+Decide trigger after Resume. P5 does not fabricate a Fact, decrement the
+acknowledgement below zero, or emit a synthetic continuation. P8 owns operator
+review and closure, which do not require Decide and must also work at K=0.
+
+## Deferred authority and operator paths
+
+| Owner | Deliberately unchanged in P5 | Source anchor |
 | --- | --- | --- |
-| P5 | Fresh Resume on `PUT /projects/{id}/status` (before the resume plan can reconcile/quarantine-clear) and `POST /projects/{id}/reopen` (including its external-feedback Step and Goal reactivation). Preserve existing status replay and Stop. | `server/routers/projects.py:update_project_status` / `_resume_project` / `_build_resume_plan` / `reopen_project` |
 | P6 | Dispatcher initial launches, in-flight containment through authenticated Stop, recovery relaunches and fallback summarization. Keep receipt-only and cleanup recovery separate from process launch. | `dispatcher/scheduler/loop.py:_try_dispatch_project` / `_try_dispatch_runtime_event`, `dispatcher/tasks/decide.py:_run_decide_task` / `run_decision_receipt_recovery` / `run_decision_cleanup_recovery`, `dispatcher/tasks/execute.py:run_execute_task` / `_try_conclude_fallback` |
 | P7 | Completed-Goal claim filter and availability/quarantine parity, without changing frozen plan predicates. | `server/executions.py:check_execute_claim_target`, `server/routers/projects.py:get_project_lifecycle` |
 | P8 | Compact operator report, revision- and receipt-bound review transitions, and irrevocable review dispositions; no review action re-arms work. Existing lifecycle projection is unchanged. | `server/project_review.py:read_review_ledger`, `server/routers/projects.py:get_project_lifecycle`, `server/routers/steps.py:decline_step_retry` |

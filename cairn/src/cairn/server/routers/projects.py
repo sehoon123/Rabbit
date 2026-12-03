@@ -1429,8 +1429,7 @@ def update_project_status(
         raise HTTPException(422, "Request cannot be canonicalized") from exc
 
     replayed = False
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         row = check_project_mutable(conn, project_id)
         try:
             receipt = load_receipt(
@@ -1555,6 +1554,7 @@ def update_project_status(
                         request_hash=request_hash,
                     )
                 else:
+                    review.prepare_fresh_work()
                     _resume_project(
                         conn,
                         row,
@@ -1837,11 +1837,11 @@ def complete_project(
 @router.post("/projects/{project_id}/reopen", response_model=ReopenResponse)
 def reopen_project(project_id: str, body: ReopenRequest, request: Request):
     actor_id = require_authenticated_actor(request)
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with review_write_transaction(project_id) as (conn, review):
         expire_decide_leases(conn, project_id)
         project = check_project_completed(conn, project_id)
         _require_project_execution_cleanup(conn, project)
+        review.prepare_fresh_work()
 
         now = utcnow()
         fact_id = next_fact_id(conn, project_id)
