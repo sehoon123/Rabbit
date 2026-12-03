@@ -10,7 +10,7 @@ Exact-tree records for the released commit bc3ae39 (git tree 5e23ea1c7d5f2aaa17b
 | Objective evaluator | `.venv/bin/python -m pytest -q --basetemp=<fresh> tests/cairn_y_core/test_objective_evaluator.py` | **41 passed** |
 | Frontend | `node --test` (in cairn/frontend) | **213 passed · 0 failed** |
 
-Full node inventory: `pytest --collect-only -q tests/` yields 4,279 node IDs; the SHA-256 of the complete node-ID list is `69d98c1773579c368b350a839b5ae4d2bd03f322f66f984501bc2f95636a3e20`. The `pytest -q -rs` run reports 22 skip-reason lines for the 25 skipped nodes (three skipped nodes report no reason line); the reason lines are dominated by Linux-only procfs/mount/namespace guards and scheduler-owned-set conditions, unchanged throughout the V14 arc. Baseline labeling note: the historical "3,190/25" figure quoted in the process briefs is core-minus-evaluator, not the full-tests denominator (the full-tests baseline at d9edf97 was 3,556 collected).
+Full node inventory: `pytest --collect-only -q tests/` yields 4,279 node IDs; the SHA-256 of the complete node-ID list is `69d98c1773579c368b350a839b5ae4d2bd03f322f66f984501bc2f95636a3e20`. The `pytest -q -rs` run reports 22 skip-reason lines accounting for all 25 skipped nodes (one entry groups four); the reason lines are dominated by Linux-only procfs/mount/namespace guards and scheduler-owned-set conditions, unchanged throughout the V14 arc. Baseline labeling note: the historical "3,190/25" figure quoted in the process briefs is core-minus-evaluator, not the full-tests denominator (the full-tests baseline at d9edf97 was 3,556 collected).
 
 ## Cold-cache browser mount (observed and recorded)
 
