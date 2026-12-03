@@ -9,7 +9,7 @@ import pytest
 from cairn.dispatcher import decision_context_selection as selection
 from cairn.dispatcher.decision_context import FrozenDecisionSnapshot, SnapshotRef
 from cairn.server.commands import canonical_json_bytes
-from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta, Step
+from cairn.server.models import Fact, Goal, ProjectDecide, ProjectDetail, ProjectMeta, Step
 
 from conftest import make_project
 
@@ -17,13 +17,13 @@ from conftest import make_project
 _NOW = "2025-01-01T00:00:00Z"
 
 
-def _frozen(detail: ProjectDetail, *, knowledge_revision=0, event_seq=1) -> FrozenDecisionSnapshot:
+def _frozen(detail: ProjectDetail, *, knowledge_revision=0, event_seq=1, generation=1) -> FrozenDecisionSnapshot:
     content = canonical_json_bytes(detail.model_dump(mode="json", by_alias=True))
     return FrozenDecisionSnapshot(
         SnapshotRef(
             project_id=detail.project.id, project_created_at=detail.project.created_at,
-            execution_id=str(uuid.UUID(int=10_000)), project_epoch=0, generation=1,
-            knowledge_revision=knowledge_revision, planning_revision=1, event_seq=event_seq,
+            execution_id=str(uuid.UUID(int=9_999 + generation)), project_epoch=detail.project.project_epoch,
+            generation=generation, knowledge_revision=knowledge_revision, planning_revision=1, event_seq=event_seq,
             snapshot_sha256=hashlib.sha256(content).hexdigest(),
         ),
         detail,
@@ -74,10 +74,12 @@ def test_selected_v4_growth_fixture_reproduces_89_90_goal_boundary(growth_detail
     one_open = growth_detail.steps[:1] + growth_detail.steps[500:]
     accepted = _frozen(growth_detail.model_copy(update={"goals": growth_detail.goals[:89], "steps": one_open}),
                        knowledge_revision=10_000, event_seq=100_000)
-    before = selection.build_selected_decision_context(accepted).staged_files()
+    observed = []
+    before = selection.build_selected_decision_context(accepted, on_required_prefix=observed.append).staged_files()
     baseline_sha256 = "5f329563dc3a31463d25e394baedb0958704b5f842cadd10fba381aa694475fd"
     assert hashlib.sha256(canonical_json_bytes({name: data.decode() for name, data in before})).hexdigest() == baseline_sha256
     prefix = selection.measure_selected_decision_required_prefix(accepted)
+    assert observed == [prefix]
     assert prefix.utf8_bytes == 32_735
     assert prefix.component_counts == {
         "origin_and_project_metadata": 0, "top_level_goals": 89, "global_progress_overview": 89,
@@ -160,14 +162,47 @@ def test_selected_v4_required_prefix_counts_inconclusive_shell_without_optional_
     before = selection.measure_selected_decision_required_prefix(_frozen(detail))
     detail.facts += [Fact(id=f"inconclusive-{i}", description="Inconclusive fixture", test_result="inconclusive")
                      for i in range(3)]
+    frozen = _frozen(detail)
+    observed = []
+    rank_facts = selection._rank_facts
+
+    def assert_prefix_before_ranking(*args):
+        assert len(observed) == 1
+        return rank_facts(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(selection, "_rank_facts", assert_prefix_before_ranking)
+        package = selection.build_selected_decision_context(frozen, on_required_prefix=observed.append)
 
     def unexpected(*_args, **_kwargs):
         pytest.fail("required-only measurement must not rank optional evidence")
 
     monkeypatch.setattr(selection, "_rank_facts", unexpected)
-    after = selection.measure_selected_decision_required_prefix(_frozen(detail))
+    after = selection.measure_selected_decision_required_prefix(frozen)
+    assert observed == [after]
+    assert json.loads(package.context)["inconclusive_tests"]["rows"]
     assert after.utf8_bytes == before.utf8_bytes + len(b',"inconclusive_tests":{"count":3,"rows":[]}')
     assert after.component_counts == before.component_counts | {"inconclusive_tests": 3}
+
+
+def test_decision_context_budget_inputs_sha256_excludes_claim_metadata_but_hashes_required_rows():
+    detail = make_project()
+    first = _frozen(detail)
+    next_detail = detail.model_copy(deep=True)
+    next_detail.project.project_epoch = 1
+    next_detail.project.decide = ProjectDecide(
+        worker="another fixture", trigger="knowledge", started_at=_NOW, last_heartbeat_at=_NOW,
+    )
+    second = _frozen(next_detail, knowledge_revision=5, event_seq=120, generation=10)
+    assert selection.build_selected_decision_context(first).context != selection.build_selected_decision_context(second).context
+    original_key = selection.decision_context_budget_inputs_sha256(first.detail)
+    assert selection.decision_context_budget_inputs_sha256(second.detail) == original_key
+
+    amended = next_detail.model_copy(deep=True)
+    amended.goals[0].description = "revise"  # Same serialized length as "finish", different required content.
+    third = _frozen(amended, knowledge_revision=5, event_seq=120, generation=10)
+    assert selection.measure_selected_decision_required_prefix(third) == selection.measure_selected_decision_required_prefix(second)
+    assert selection.decision_context_budget_inputs_sha256(third.detail) != original_key
 
 
 def test_selected_v4_reports_originals_index_first_excess_as_lower_bound(monkeypatch):

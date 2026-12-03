@@ -315,11 +315,11 @@ class InProcessClient:
                 return result
         return result
 
-    def report_decision_capacity(self, project_id, identity, report) -> ApiResult:
-        return self._post(
-            f"/projects/{project_id}/decisions/{identity.execution_id}/capacity-report",
-            report.model_dump(mode="json"), headers=identity.request_headers(),
-        )
+    report_decision_capacity = CairnClient.report_decision_capacity
+
+    def _post_without_redirects(self, path, *, json, headers) -> ApiResult:
+        response = self.http.post(path, json=json, headers=headers, follow_redirects=False)
+        return CairnClient._response_json(response)
 
     def release_decision(
         self, project_id: str, worker: str, identity: DecisionIdentity,
@@ -2594,9 +2594,143 @@ def test_decision_context_budget_block_outlives_release_until_context_inputs_cha
     assert [row["status"] for row in decisions] == ["cancelled", "running"]
 
 
+@pytest.mark.parametrize("size", [26_213, 26_214])
+def test_dispatcher_logs_selected_v4_warning_at_exact_required_prefix_boundary(http_client, tmp_path, caplog, size):
+    from cairn.dispatcher import decision_context_selection as selection
+    from test_project_review_capacity import _seed_steps
+
+    client = InProcessClient(http_client)
+    loop = _prepare_execute_loop(client, tmp_path / "steps")
+    loop.decision_recovery = DecisionRecoveryStore(tmp_path / "decisions")
+    worker = loop.config.workers[0].name
+    pid = _create_project(http_client)
+    _seed_steps(pid, 1)
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO facts (project_id, id, description) VALUES (?, 'optional', 'Extra observation')", (pid,))
+    calibration = client.claim_decision(pid, worker, "initial", "warning-calibration")
+    assert calibration.ok, calibration.text
+    identity = calibration.data.identity
+    initial = derive_decision_context_pin(
+        client.get_decision_snapshot(pid, identity), identity, project_id=pid,
+        project_created_at=calibration.data.project.created_at, policy=selection.SELECTED_DECISION_CONTEXT_POLICY,
+    )
+    base_size = selection.measure_selected_decision_required_prefix(initial.frozen).utf8_bytes
+    assert client.release_decision(pid, worker, identity, "release-calibration").ok
+    with db.get_conn() as conn:
+        tokens, tail = divmod(size - base_size, 13)  # UTF-8 plus JSON escapes, not character count.
+        conn.execute("UPDATE facts SET description = description || ? WHERE project_id = ? AND id = 'origin'",
+                     ('한🙂"\\\n' * tokens + 'x' * tail, pid))
+
+    assert loop._try_dispatch_project(client.list_projects()[0])
+    [(args, _kwargs)] = loop.executor.calls
+    assert args[0] is run_decide_task  # Captured, never called.
+    record = loop.decision_recovery.load(pid)
+    pin = derive_decision_context_pin(
+        record["snapshot_json"].encode("utf-8"), args[6], project_id=pid,
+        project_created_at=record["project_instance"][0], policy=record["context_policy"],
+    )
+    assert pin.sha256 == record["context_sha256"]
+    assert selection.measure_selected_decision_required_prefix(pin.frozen).utf8_bytes == size
+    assert len(pin.model_package().context) > 26_214  # Optional rows do not trigger the advisory.
+    warnings = [entry.message for entry in caplog.records if "Decision context capacity warning" in entry.message]
+    if size == 26_214:
+        [warning] = warnings
+        assert "source=dispatcher" in warning and "required_utf8_bytes=26214 warning_utf8_bytes=26214" in warning
+        assert "'origin_and_project_metadata': 1" in warning and "'top_level_goals': 1" in warning
+        assert "'open_steps': 1" in warning and "'unresolved_failures': 0" in warning
+    else:
+        assert warnings == []
+    assert "context_budget_failure" not in record and "context_capacity_report" not in record
+
+
+@pytest.mark.parametrize("pre_p10_digest", [False, True], ids=["material-digest", "historical-digest"])
+def test_dispatcher_rechecks_required_goal_changes_without_revision_advance(http_client, tmp_path, pre_p10_digest):
+    from cairn.dispatcher import decision_context_selection as selection
+    from test_project_review_capacity import _saved_capacity
+
+    reports = []
+
+    class RecordingClient(InProcessClient):
+        def report_decision_capacity(self, project_id, identity, report):
+            reports.append(identity.execution_id)
+            response = super().report_decision_capacity(project_id, identity, report)
+            assert response.status_code == 204, response.text  # Ungoverned: no enrollment or hold.
+            return response
+
+    client = RecordingClient(http_client)
+    pid = _create_project(http_client)
+
+    def new_loop():
+        loop = _prepare_execute_loop(client, tmp_path / "steps")
+        loop.decision_recovery = DecisionRecoveryStore(tmp_path / "decisions")
+        return loop
+
+    def edit_goal(description):
+        with db.get_conn() as conn:
+            # An inert change that keeps the former hash and both revision gates unchanged.
+            conn.execute("UPDATE goals SET description = ? WHERE project_id = ?", (description, pid))
+
+    def deliver_receipt(loop):
+        assert loop._try_dispatch_decision_receipt(client.list_projects()[0])
+        [(args, kwargs)] = loop.executor.calls
+        assert args[0] is run_decision_receipt_recovery
+        args[0](*args[1:], **kwargs)
+        released = loop.decision_recovery.load(pid)
+        assert released["status"] == "done" and "context_capacity_report" not in released
+        return released
+
+    edit_goal("x" * 32_768)
+    first = new_loop()
+    [summary] = client.list_projects()
+    revisions = (summary.knowledge_revision, summary.planning_revision)
+    assert not first._try_dispatch_project(summary)
+    refused = first.decision_recovery.load(pid)
+    assert refused["context_capacity_report"]["measurement"]["component"] == "top_level_goals"
+    assert first.executor.calls == []
+    released = deliver_receipt(first)
+    assert reports == [refused["execution_id"]]
+
+    if pre_p10_digest:
+        detail = client.get_project(pid)
+        released["context_budget_inputs_sha256"] = hashlib.sha256(selection._json_bytes([
+            detail.project.title, detail.project.status, len(detail.reconciliation_required_step_ids),
+            [selection._step_row(step) for step in selection.decision_open_steps(detail)],
+        ])).hexdigest()
+        first.decision_recovery.save(released)
+    fitting = new_loop()
+    assert not fitting._try_dispatch_project(client.list_projects()[0])
+    assert not fitting._try_dispatch_decision_receipt(client.list_projects()[0])
+    assert fitting.executor.calls == [] and reports == [refused["execution_id"]]
+    assert fitting.decision_recovery.load(pid) == released
+
+    edit_goal("A fitting fixture Goal")
+    [summary] = client.list_projects()
+    assert (summary.knowledge_revision, summary.planning_revision) == revisions
+    assert fitting._try_dispatch_project(summary)
+    [(args, _kwargs)] = fitting.executor.calls
+    assert args[0] is run_decide_task  # Capture only; no model invocation.
+    fit = fitting.decision_recovery.load(pid)
+    assert fit["execution_id"] != refused["execution_id"] and "context_budget_failure" not in fit
+    fit.update(status="release_pending", release_outcome="cancelled")
+    fitting.decision_recovery.save(fit)
+    deliver_receipt(new_loop())
+
+    edit_goal("y" * 32_768)
+    overflowing = new_loop()
+    [summary] = client.list_projects()
+    assert (summary.knowledge_revision, summary.planning_revision) == revisions
+    assert not overflowing._try_dispatch_project(summary)
+    second_refusal = overflowing.decision_recovery.load(pid)
+    assert second_refusal["context_capacity_report"]["measurement"]["component"] == "top_level_goals"
+    assert overflowing.executor.calls == [] and second_refusal["execution_id"] != fit["execution_id"]
+    deliver_receipt(overflowing)
+    assert reports == [refused["execution_id"], second_refusal["execution_id"]]
+    assert _saved_capacity(pid) is None
+
+
 @pytest.mark.parametrize("delivery", ["confirmed", "response_lost", "stale"])
 def test_dispatcher_delivers_v4_capacity_report_before_release_without_model_dispatch(
-    http_client, tmp_path, monkeypatch, delivery,
+    http_client, tmp_path, monkeypatch, caplog, delivery,
 ):
     from cairn.server import project_review_admission
     from test_project_review_admission import _BEFORE, _enroll, _ledger
@@ -2632,17 +2766,25 @@ def test_dispatcher_delivers_v4_capacity_report_before_release_without_model_dis
     record = loop.decision_recovery.load(pid)
     assert record["status"] == "release_pending" and record["context_budget_failure"]
     assert record["context_capacity_report"]["snapshot_sha256"] == record["snapshot_sha256"]
+    assert record["context_capacity_report"]["measurement"]["policy"] == "rabbit:decision-context:selected-v4"
+    assert any(
+        "Decision context capacity refusal" in entry.message and "component=open_steps" in entry.message
+        and "unit=utf8_bytes limit=32768 is_lower_bound=False item_count=65" in entry.message
+        for entry in caplog.records
+    )
     assert not loop.executor.calls and not calls
     if delivery == "stale":
         assert http_client.put(f"/projects/{pid}/title", json={"title": "Changed fixture"}).status_code == 200
     assert loop._try_dispatch_decision_receipt(client.list_projects()[0])
     [(args, kwargs)] = loop.executor.calls
+    assert args[0] is run_decision_receipt_recovery
     args[0](*args[1:], **kwargs)
     after = loop.decision_recovery.load(pid)
     if delivery == "stale":
         assert calls == ["report"] and after["status"] == "needs_attention"
         assert after["context_capacity_report"] == record["context_capacity_report"]
         assert _ledger(pid).hold_reasons == frozenset()
+        assert "status=409; release withheld" in caplog.text
     elif delivery == "response_lost":
         assert calls == ["report"] and after["status"] == "release_pending"
         restarted = _prepare_execute_loop(client, loop.step_recovery.root)

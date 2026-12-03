@@ -1,4 +1,4 @@
-# V14 packages 3–9: project review authority fences, availability, operator review and capacity
+# V14 packages 3–10: project review authority fences, availability, operator review and capacity
 
 The server admission brake owns authority. The dispatcher interlock below adds
 suppression, not permission. V16 installs the server-owned membership marker
@@ -236,5 +236,13 @@ It contains no planner or evidence text.
 A governed staged Apply emits an advisory server warning at **26,214 UTF-8
 bytes**, using the selected-v4 cumulative required prefix with component counts
 before optional fitting. This does not change required or optional planner
-bytes, change a limit, or itself record a hold. Dispatcher warning measurement
-is P10; retained storage and audit paging are P11.
+bytes, change a limit, or itself record a hold. Retained storage and audit
+paging are P11.
+
+## P10 dispatcher context capacity matrix
+
+| Dispatcher path | Capacity handling | Preservation |
+| --- | --- | --- |
+| Selected-v4 snapshot pin build (`dispatcher/scheduler/loop.py:_dispatch_decision`) | The shared serializer measures cumulative required UTF-8 bytes before optional fitting. At **26,214 bytes** or more the dispatcher warning log includes exact bytes and component counts. A hard refusal logs its typed first overflowing component and never starts a model. | Advisory only: no hold for the warning, no new planner input, no omission or reordering to fit. A pin mismatch is not a capacity report. |
+| Decision receipt recovery (`dispatcher/tasks/decide.py:_release_pending`) → `POST /projects/{id}/decisions/{execution}/capacity-report` → Decision `/release` | Journal the selected-v4 refusal with its stored execution, snapshot SHA-256 and policy. Send it via the existing host-authenticated, 1 KiB P9 route **before** release. A verified 204 (ungoverned) or confirmed durable capacity hold permits the existing release; uncertain delivery can retry the same report, while a stale or invalid basis is unconfirmed and does not release. | No model, new lease or graph write for reporting. An unchanged, already handled build refusal does not submit another report. The server’s recorded hold remains in force regardless of input changes. |
+| Fresh dispatch after a released local budget block (`dispatcher/scheduler/loop.py:_try_dispatch_project`) | Keep the instance and revision checks. Compare the digest of the shared required component rows and the selected-v4 evidence condition heads/assertion bindings, not the claim identity, lease or release event sequence. Changed material is rechecked; unchanged inputs remain blocked across restarts. | No selected-v5 sheet or substitute package. Pre-P10 journals with a stored snapshot can be compared against the same material without retrying an unchanged refusal. Ungoverned reports do not enroll or hold the project. |

@@ -45,7 +45,7 @@ from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.runtime.step_recovery import worker_identity
 from cairn.dispatcher.tasks import decide
-from cairn.server.models import EvidenceViewV2, Fact, Finding, ProjectDetail
+from cairn.server.models import AdvanceConditionTransition, BindConditionTransition, EvidenceViewV2, Fact, Finding, ProjectDetail
 
 from conftest import FakeClient, FakeDriver, FakeLease, make_config, make_decision_identity, make_project, make_step
 
@@ -453,6 +453,48 @@ def _add_evidence_correction(project: ProjectDetail) -> None:
                       "authority": "operator_correction", "event_seq": 3},
         }],
     }, strict=True)
+
+
+@pytest.mark.parametrize("tip", ["condition-head", "bound-assertion"])
+def test_decision_context_budget_inputs_sha256_tracks_material_condition_tip(tip: str) -> None:
+    project = _scaled_project(10)
+    _add_evidence_correction(project)
+    evidence = project.evidence
+    assert isinstance(evidence, EvidenceViewV2)
+    budget_inputs_sha256 = decision_context_selection.decision_context_budget_inputs_sha256
+    initial_key = budget_inputs_sha256(project)
+    _, _, before = _pin(project)
+
+    [head] = evidence.condition_heads
+    if tip == "condition-head":
+        # Advancing an already stale binding leaves every required signal the same.
+        current = head.condition_ref.model_copy(update={"generation": 3})
+        head.condition_ref = current
+        head.version_event = head.version_event.model_copy(update={"event_seq": 4})
+        evidence.condition_history.append(AdvanceConditionTransition(command="advance", condition_ref=current, event_seq=4))
+        for assessment in evidence.fact_assessments:
+            if assessment.bound_ref is not None:
+                assessment.current_ref = current
+    else:
+        # Bind a Fact that is neither mandatory origin nor an error; it emits no new required signal.
+        observation = project.facts[-1]
+        assertion = next(row.assertion_event for row in evidence.fact_assessments if row.assertion_event is not None)
+        assessment = next(row for row in evidence.fact_assessments if row.fact_id == observation.id)
+        assessment.bound_ref = assessment.current_ref = head.condition_ref
+        assessment.assertion_event = assertion.model_copy(update={"event_seq": 4})
+        assessment.reason_codes = ["current_generation_match"]
+        assessment.status = "usable"
+        evidence.condition_history.append(BindConditionTransition(
+            command="bind", event_seq=4, fact_id=observation.id, condition_ref=head.condition_ref,
+            creates_scope=False, expected_assertion_event_seq=None,
+        ))
+
+    _, _, after = _pin(project)  # Strictly revalidates the modified projection and its history.
+    before_context, after_context = (json.loads(pin.model_package().context) for pin in (before, after))
+    assert before_context["facts"][0] == after_context["facts"][0]  # Required origin, not optional selections.
+    for key in ("top_level_goals", "progress", "open_steps", "unresolved_failures", "evidence"):
+        assert before_context[key] == after_context[key]
+    assert budget_inputs_sha256(after.frozen.detail) != initial_key
 
 
 def test_test_history_lookup_preserves_superseded_unkeyed_and_unfinished_records() -> None:

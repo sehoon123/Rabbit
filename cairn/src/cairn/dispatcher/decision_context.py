@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import uuid
@@ -16,6 +17,7 @@ from cairn.dispatcher.decision_context_selection import (
     ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY,
     SELECTED_DECISION_CONTEXT_POLICY,
     DecisionContextPackage,
+    DecisionRequiredPrefix,
     SelectedDecisionContextPolicy,
     build_selected_decision_context,
     decision_open_steps,
@@ -443,6 +445,7 @@ def derive_decision_context_pin(
     project_id: str,
     project_created_at: str,
     policy: DecisionContextPolicy = DECISION_CONTEXT_POLICY,
+    on_required_prefix: Callable[[DecisionRequiredPrefix], None] | None = None,
 ) -> DecisionContextPin:
     """Derive the requested policy's pin; new claims explicitly select the current policy."""
     if policy not in DECISION_CONTEXT_POLICIES:
@@ -458,7 +461,7 @@ def derive_decision_context_pin(
         context = _build_full_decision_context(frozen)
         canonical_bytes = canonical_decision_context_bytes(context)
     else:
-        context = build_selected_decision_context(frozen, policy=policy)
+        context = build_selected_decision_context(frozen, policy=policy, on_required_prefix=on_required_prefix)
         # The history manifest binds the lookup files by digest without expanding the pin.
         canonical_bytes = rfc8785.dumps({
             name: content.decode("utf-8") for name, content in context.files()

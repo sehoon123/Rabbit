@@ -25,6 +25,7 @@ from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import (
     SELECTED_DECISION_CONTEXT_POLICY,
     DecisionContextBudgetError,
+    DecisionRequiredPrefix,
     decision_context_budget_inputs_sha256,
 )
 from cairn.dispatcher.models import RunningTask
@@ -118,6 +119,7 @@ FAILED_RETRY_BASE_SECONDS = 5
 FAILED_RETRY_MAX_SECONDS = 300
 DECIDE_READY_STEP_MARGIN = 1
 DECIDE_MAX_KNOWLEDGE_WAIT_SECONDS = 120
+_REQUIRED_CONTEXT_WARNING_UTF8_BYTES = 26_214
 _DOCKER_CLEANUP_SUPERVISOR = "docker-container-teardown-v1"
 
 
@@ -135,6 +137,18 @@ def _quarantine_decision_context(
             "保存 scheduler DecisionContext quarantine 失败 项目=%s 原因=%s",
             record.get("project_id"), reason,
         )
+
+
+def _decision_budget_inputs_match(record: dict, project: ProjectDetail) -> bool:
+    live_digest = decision_context_budget_inputs_sha256(project)
+    if live_digest == record.get("context_budget_inputs_sha256"):
+        return True
+    # Pre-P10 checkpoints can have the original title/status/open-Step digest.
+    # Compare with their validated frozen material, without reissuing the report or rewriting the journal.
+    if record.get("version") == 2 and "snapshot_json" in record:
+        frozen_detail = ProjectDetail.model_validate_json(record["snapshot_json"], strict=True)
+        return live_digest == decision_context_budget_inputs_sha256(frozen_detail)
+    return False
 
 
 @dataclass(slots=True)
@@ -1887,13 +1901,12 @@ class DispatcherLoop:
                 or (
                     summary.knowledge_revision <= decision_record["knowledge_revision"]
                     and summary.planning_revision <= decision_record["planning_revision"]
-                    and decision_record.get("context_budget_inputs_sha256")
-                    == decision_context_budget_inputs_sha256(project)
+                    and _decision_budget_inputs_match(decision_record, project)
                 )
             )
         ):
-            # Release advances the event sequence without changing the context.
-            # Title changes and open-Step lease changes need not advance graph revisions.
+            # Release advances the event sequence, not required material.
+            # Conversely, required material can change without advancing either graph revision.
             self._log_changed(
                 f"decision-recovery:{summary.id}", logging.ERROR,
                 "Decide context budget blocks dispatch project=%s: %s", summary.id, budget_failure,
@@ -2319,6 +2332,16 @@ class DispatcherLoop:
                 return False
 
         identity = store.identity(record)
+
+        def warn_required_prefix(prefix: DecisionRequiredPrefix) -> None:
+            if prefix.utf8_bytes >= _REQUIRED_CONTEXT_WARNING_UTF8_BYTES:
+                LOG.warning(
+                    "Decision context capacity warning project=%s source=dispatcher execution=%s snapshot_sha256=%s "
+                    "required_utf8_bytes=%d warning_utf8_bytes=%d component_counts=%s",
+                    project.project.id, identity.execution_id, identity.snapshot_sha256,
+                    prefix.utf8_bytes, _REQUIRED_CONTEXT_WARNING_UTF8_BYTES, prefix.component_counts,
+                )
+
         if status == "running" and record.get("version") == 2:
             snapshot_bytes = record["snapshot_json"].encode("utf-8")
             try:
@@ -2328,6 +2351,7 @@ class DispatcherLoop:
                     project_id=project.project.id,
                     project_created_at=record["project_instance"][0],
                     policy=record["context_policy"],
+                    on_required_prefix=warn_required_prefix,
                 )
             except Exception as exc:
                 detail = str(exc) if isinstance(exc, DecisionContextBudgetError) else type(exc).__name__
@@ -2493,19 +2517,28 @@ class DispatcherLoop:
                     project_id=project.project.id,
                     project_created_at=record["project_instance"][0],
                     policy=SELECTED_DECISION_CONTEXT_POLICY,
+                    on_required_prefix=warn_required_prefix,
                 )
             except Exception as exc:
                 detail = str(exc) if isinstance(exc, DecisionContextBudgetError) else type(exc).__name__
                 if isinstance(exc, DecisionContextBudgetError):
-                    LOG.warning("Decide context does not fit project=%s: %s", project.project.id, detail)
                     record["context_budget_failure"] = detail
                     record["context_budget_inputs_sha256"] = decision_context_budget_inputs_sha256(
                         ProjectDetail.model_validate_json(snapshot_bytes, strict=True),
                     )
-                    if exc.measurement is not None:
+                    if (measurement := exc.measurement) is not None:
+                        LOG.warning(
+                            "Decision context capacity refusal project=%s execution=%s snapshot_sha256=%s "
+                            "component=%s observed_value=%d unit=%s limit=%d is_lower_bound=%s item_count=%s",
+                            project.project.id, identity.execution_id, identity.snapshot_sha256, measurement.component,
+                            measurement.observed_value, measurement.unit, measurement.limit,
+                            measurement.is_lower_bound, measurement.item_count,
+                        )
                         record["context_capacity_report"] = DecisionCapacityReport(
-                            snapshot_sha256=identity.snapshot_sha256, measurement=exc.measurement,
+                            snapshot_sha256=identity.snapshot_sha256, measurement=measurement,
                         ).model_dump(mode="json")
+                    else:
+                        LOG.warning("Decide context does not fit project=%s: %s", project.project.id, detail)
                 record.update(
                     version=2,
                     status="release_pending",

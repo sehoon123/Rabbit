@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 import hashlib
 from itertools import batched, chain, islice
@@ -162,20 +162,125 @@ def decision_open_steps(project: ProjectDetail) -> tuple[Step, ...]:
     ))
 
 
+class _SelectedDecisionInputs:
+    def __init__(self, detail: ProjectDetail, open_steps: tuple[Step, ...]):
+        self.detail = detail
+        self.open_steps = open_steps
+        self.steps_by_id = {step.id: step for step in detail.steps}
+        self.facts_by_id = {fact.id: fact for fact in detail.facts}
+        evidence = detail.evidence
+        self.assessments = {row.fact_id: row for row in evidence.fact_assessments} if evidence else {}
+        relations = evidence.relations if isinstance(evidence, EvidenceViewV2) else []
+        self.superseded_ids = {
+            relation.replaced_fact_id for relation in relations if isinstance(relation, SupersedesView)
+        }
+        self.open_ids = {step.id for step in open_steps}
+        self.goals = sorted(detail.goals, key=lambda goal: goal.id)
+        self.relation_rows, self.relation_fact_ids = _relation_signals(relations)
+        self.failure_facts = sorted(
+            (fact for fact in detail.facts if fact.kind == "execution_error" and fact.id not in self.superseded_ids),
+            key=lambda fact: fact.id,
+        )
+
+    def required_components(
+        self, *, include_inconclusive: bool,
+    ) -> Iterator[tuple[str, Any, CapacityComponent, str, int]]:
+        """Yield the existing required components in first-refusal order."""
+        origin = self.facts_by_id.get("origin")
+        origin_rows = [] if origin is None else [_fact_row(origin, self.steps_by_id, self.assessments, full_text=True)]
+        yield "facts", origin_rows, "origin_and_project_metadata", "origin and project metadata", len(origin_rows)
+        top_level_goals = [
+            goal.model_dump(by_alias=True, mode="json") for goal in self.goals if goal.parent_goal_id is None
+        ]
+        yield "top_level_goals", top_level_goals, "top_level_goals", "top-level goals", len(top_level_goals)
+        yield (
+            "progress", _progress(self.goals, self.open_steps, self.detail.reconciliation_required_step_ids),
+            "global_progress_overview", "global progress overview", len(self.goals),
+        )
+        yield (
+            "open_steps", [_step_row(step) for step in self.open_steps],
+            "open_steps", "open steps", len(self.open_steps),
+        )
+        yield "unresolved_failures", [
+            {
+                "fact_id": fact.id,
+                "kind": fact.kind,
+                "condition_reason": self.assessments[fact.id].reason_codes[-1]
+                if fact.id in self.assessments else "condition_unrecorded",
+                **_excerpt("description", fact.description, _MAX_SIGNAL_EXCERPT_BYTES),
+            }
+            for fact in self.failure_facts
+        ], "unresolved_failures", "unresolved failures", len(self.failure_facts)
+        evidence = self.detail.evidence
+        required_evidence = None if evidence is None else {
+            "policy": evidence.policy,
+            "relations": self.relation_rows,
+            "open_step_reviews": [
+                {"step_id": review.step_id, "from_fact_id": review.from_fact_id,
+                 "reason_code": review.cause.reason_code, "root_fact_id": review.cause.root_fact_id}
+                for review in evidence.step_reviews if review.step_id in self.open_ids
+            ],
+            "unresolved_conditions": [
+                {"fact_id": row.fact_id, "reason_code": row.reason_codes[-1]}
+                for row in evidence.fact_assessments
+                if row.fact_id not in self.superseded_ids
+                and row.reason_codes[-1] in {"bound_generation_stale", "condition_retracted"}
+            ],
+        }
+        evidence_count = 0 if required_evidence is None else sum(
+            len(required_evidence[key]) for key in ("relations", "open_step_reviews", "unresolved_conditions")
+        )
+        yield (
+            "evidence", required_evidence,
+            "evidence_corrections_and_reviews", "evidence corrections and reviews", evidence_count,
+        )
+        if include_inconclusive:
+            # Ranking excludes origin but otherwise preserves the inventory counted in the shell.
+            count = sum(fact.id != "origin" and fact.test_result == "inconclusive"
+                        and fact.id not in self.superseded_ids for fact in self.detail.facts)
+            if count:
+                yield (
+                    "inconclusive_tests", {"count": count, "rows": []},
+                    "inconclusive_tests", "inconclusive test overview", count,
+                )
+
+
+def _selected_project_metadata(detail: ProjectDetail) -> dict[str, str]:
+    return {"id": detail.project.id, "title": detail.project.title, "status": detail.project.status}
+
+
 def decision_context_budget_inputs_sha256(project: ProjectDetail) -> str:
-    """Key context inputs that can change without a knowledge or planning revision."""
+    """Fingerprint required v4 material, not the per-claim snapshot reference or lease."""
+    inputs = _SelectedDecisionInputs(project, decision_open_steps(project))
+    required_components_sha256 = hashlib.sha256(_json_bytes({
+        key: rows for key, rows, *_ in inputs.required_components(include_inconclusive=True)
+    })).hexdigest()
+    evidence = project.evidence
+    condition_binding_tip = None
+    if isinstance(evidence, EvidenceViewV2):
+        condition_binding_tip = {
+            "heads": [
+                [row.condition_ref.model_dump(mode="json"), row.version_event.event_seq]
+                for row in evidence.condition_heads
+            ],
+            "assertions": [
+                [row.fact_id, row.bound_ref.model_dump(mode="json"), row.assertion_event.event_seq, row.assertion_event.event_type]
+                for row in evidence.fact_assessments if row.bound_ref is not None and row.assertion_event is not None
+            ],
+        }
     return hashlib.sha256(_json_bytes([
-        project.project.title,
-        project.project.status,
-        len(project.reconciliation_required_step_ids),
-        [_step_row(step) for step in decision_open_steps(project)],
+        SELECTED_DECISION_CONTEXT_POLICY, _selected_project_metadata(project),
+        condition_binding_tip, required_components_sha256,
     ])).hexdigest()
 
 
 def build_selected_decision_context(
     frozen: FrozenDecisionSnapshot, *, policy: SelectedDecisionContextPolicy = SELECTED_DECISION_CONTEXT_POLICY,
+    on_required_prefix: Callable[[DecisionRequiredPrefix], None] | None = None,
 ) -> DecisionContextPackage:
-    result = _build_selected_decision_context(frozen, policy=policy, required_only=False)
+    result = _build_selected_decision_context(
+        frozen, policy=policy, required_only=False, on_required_prefix=on_required_prefix,
+    )
     assert isinstance(result, DecisionContextPackage)
     return result
 
@@ -189,27 +294,13 @@ def measure_selected_decision_required_prefix(frozen: FrozenDecisionSnapshot) ->
 
 def _build_selected_decision_context(
     frozen: FrozenDecisionSnapshot, *, policy: SelectedDecisionContextPolicy, required_only: bool,
+    on_required_prefix: Callable[[DecisionRequiredPrefix], None] | None = None,
 ) -> DecisionContextPackage | DecisionRequiredPrefix:
     # Older journals must still reconstruct their original pinned bytes.
     reuse_enabled = policy != LEGACY_SELECTED_DECISION_CONTEXT_POLICY
     history_lookup_enabled = policy in (ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY)
     snapshot = frozen.detail
-    steps_by_id = {step.id: step for step in snapshot.steps}
-    facts_by_id = {fact.id: fact for fact in snapshot.facts}
-    evidence = snapshot.evidence
-    assessments = {row.fact_id: row for row in evidence.fact_assessments} if evidence else {}
-    relations = evidence.relations if isinstance(evidence, EvidenceViewV2) else []
-    superseded_ids = {
-        relation.replaced_fact_id for relation in relations if isinstance(relation, SupersedesView)
-    }
-    open_ids = {step.id for step in frozen.open_steps}
-    goals = sorted(snapshot.goals, key=lambda goal: goal.id)
-    relation_rows, relation_fact_ids = _relation_signals(relations)
-    failure_facts = sorted(
-        (fact for fact in snapshot.facts if fact.kind == "execution_error" and fact.id not in superseded_ids),
-        key=lambda fact: fact.id,
-    )
-
+    inputs = _SelectedDecisionInputs(snapshot, frozen.open_steps)
     context: dict[str, Any] = {
         "policy": policy,
         "advisory": (
@@ -217,94 +308,40 @@ def _build_selected_decision_context(
             "cover the frozen snapshot; evidence detail is selective. Operator hints are in the prompt."
         ),
         "snapshot": frozen.reference.model_dump(mode="json"),
-        "project": {
-            "id": snapshot.project.id,
-            "title": snapshot.project.title,
-            "status": snapshot.project.status,
-        },
+        "project": _selected_project_metadata(snapshot),
         "retrieval": {"index": DECISION_INDEX_FILENAME, "annex": DECISION_ANNEX_FILENAME},
     }
 
     component_counts: dict[CapacityComponent, int] = {}
-
-    def required(key: str, value: Any, component: CapacityComponent, label: str, count: int) -> int:
+    context_size = 0
+    for key, value, component, label, count in inputs.required_components(include_inconclusive=reuse_enabled):
         context[key] = value
-        size = len(_json_bytes(context))
-        if size > MAX_DECISION_CONTEXT_UTF8_BYTES:
+        context_size = len(_json_bytes(context))
+        if context_size > MAX_DECISION_CONTEXT_UTF8_BYTES:
             raise _selected_budget_error(
                 policy, component, f"required Decide {label} exceeds {MAX_DECISION_CONTEXT_UTF8_BYTES} UTF-8 bytes",
-                size, MAX_DECISION_CONTEXT_UTF8_BYTES, item_count=count,
+                context_size, MAX_DECISION_CONTEXT_UTF8_BYTES, item_count=count,
             )
         component_counts[component] = count
-        return size
-
-    origin = facts_by_id.get("origin")
-    selected_facts = [] if origin is None else [_fact_row(origin, steps_by_id, assessments, full_text=True)]
-    required("facts", selected_facts, "origin_and_project_metadata", "origin and project metadata", len(selected_facts))
-    top_level_goals = [
-        goal.model_dump(by_alias=True, mode="json") for goal in goals if goal.parent_goal_id is None
-    ]
-    required("top_level_goals", top_level_goals, "top_level_goals", "top-level goals", len(top_level_goals))
-    required(
-        "progress", _progress(goals, frozen.open_steps, snapshot.reconciliation_required_step_ids),
-        "global_progress_overview", "global progress overview", len(goals),
-    )
-    required("open_steps", [_step_row(step) for step in frozen.open_steps],
-             "open_steps", "open steps", len(frozen.open_steps))
-    required("unresolved_failures", [
-        {
-            "fact_id": fact.id,
-            "kind": fact.kind,
-            "condition_reason": assessments[fact.id].reason_codes[-1]
-            if fact.id in assessments else "condition_unrecorded",
-            **_excerpt("description", fact.description, _MAX_SIGNAL_EXCERPT_BYTES),
-        }
-        for fact in failure_facts
-    ], "unresolved_failures", "unresolved failures", len(failure_facts))
-    required_evidence = None if evidence is None else {
-        "policy": evidence.policy,
-        "relations": relation_rows,
-        "open_step_reviews": [
-            {"step_id": review.step_id, "from_fact_id": review.from_fact_id,
-             "reason_code": review.cause.reason_code, "root_fact_id": review.cause.root_fact_id}
-            for review in evidence.step_reviews if review.step_id in open_ids
-        ],
-        "unresolved_conditions": [
-            {"fact_id": row.fact_id, "reason_code": row.reason_codes[-1]}
-            for row in evidence.fact_assessments
-            if row.fact_id not in superseded_ids
-            and row.reason_codes[-1] in {"bound_generation_stale", "condition_retracted"}
-        ],
-    }
-    evidence_count = 0 if required_evidence is None else sum(
-        len(required_evidence[key]) for key in ("relations", "open_step_reviews", "unresolved_conditions")
-    )
-    context_size = required("evidence", required_evidence,
-                            "evidence_corrections_and_reviews", "evidence corrections and reviews", evidence_count)
-
-    def require_inconclusive(gaps: dict[str, Any]) -> int:
-        return required("inconclusive_tests", gaps, "inconclusive_tests", "inconclusive test overview", gaps["count"])
-
     if required_only:
-        # Ranking excludes origin but otherwise preserves the inventory used for this required shell.
-        inconclusive_count = sum(fact.id != "origin" and fact.test_result == "inconclusive"
-                                 and fact.id not in superseded_ids for fact in snapshot.facts)
-        if inconclusive_count:
-            context_size = require_inconclusive({"count": inconclusive_count, "rows": []})
         return DecisionRequiredPrefix(context_size, component_counts)
+    if policy == SELECTED_DECISION_CONTEXT_POLICY and on_required_prefix is not None:
+        on_required_prefix(DecisionRequiredPrefix(context_size, component_counts))
 
+    steps_by_id, facts_by_id, assessments = inputs.steps_by_id, inputs.facts_by_id, inputs.assessments
+    open_ids, goals, superseded_ids = inputs.open_ids, inputs.goals, inputs.superseded_ids
+    evidence, relation_rows = snapshot.evidence, inputs.relation_rows
+    origin, selected_facts = facts_by_id.get("origin"), context["facts"]
     depth_by_fact = _premise_depths(goals, frozen.open_steps, facts_by_id)
-    urgent_ids = {fact.id for fact in failure_facts} | relation_fact_ids
+    urgent_ids = {fact.id for fact in inputs.failure_facts} | inputs.relation_fact_ids
     urgent_ids.update(
         row.fact_id for row in assessments.values()
         if row.reason_codes[-1] in {"bound_generation_stale", "condition_retracted"}
     )
     ranked = _rank_facts(snapshot.facts, urgent_ids, depth_by_fact)
     if reuse_enabled:
-        inconclusive = [fact for fact in ranked if fact.test_result == "inconclusive" and fact.id not in superseded_ids]
-        if inconclusive:
-            gaps: dict[str, Any] = {"count": len(inconclusive), "rows": []}
-            context_size = require_inconclusive(gaps)
+        if (gaps := context.get("inconclusive_tests")) is not None:
+            inconclusive = (fact for fact in ranked if fact.test_result == "inconclusive" and fact.id not in superseded_ids)
             gaps["rows"] = _bounded_rows(({
                 "fact_id": fact.id, "test_key": fact.test_key,
                 **_excerpt("summary", fact.description, _MAX_SIGNAL_EXCERPT_BYTES),

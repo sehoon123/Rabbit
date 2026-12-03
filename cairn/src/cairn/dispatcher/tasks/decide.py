@@ -273,8 +273,16 @@ def _release_pending(
             and response.data["detail"].get("reason") == "context_capacity_exhausted"
         )
         if not response.uncertain and (response.status_code == 204 or confirmed_capacity):
+            LOG.info(
+                "Decision capacity report verified project=%s execution=%s hold_persisted=%s",
+                record["project_id"], identity.execution_id, confirmed_capacity,
+            )
             del record["context_capacity_report"]
         else:
+            LOG.warning(
+                "Decision capacity report unconfirmed project=%s execution=%s status=%d; release withheld",
+                record["project_id"], identity.execution_id, response.status_code,
+            )
             uncertain = response.uncertain or response.status_code == 0 or response.status_code >= 500
             record.update(
                 status="release_pending" if uncertain else "needs_attention",
