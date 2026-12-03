@@ -852,7 +852,6 @@ V13_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V14_SCHEMA_VERSION = 14
-LATEST_SCHEMA_VERSION = V14_SCHEMA_VERSION
 V14_SOURCE_ID = "rabbit:project-review-overlay:v14"
 # WITHOUT ROWID leaves no extra replacement path outside the guarded unique keys.
 V14_MIGRATION_STATEMENTS = (
@@ -969,6 +968,66 @@ V14_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 
+V15_SCHEMA_VERSION = 15
+LATEST_SCHEMA_VERSION = V15_SCHEMA_VERSION
+V15_SOURCE_ID = "rabbit:project-review-ledger:v15"
+V15_MIGRATION_STATEMENTS = (
+    "DROP TRIGGER project_review_update_guard",
+    "ALTER TABLE project_review_holds RENAME TO project_review_holds_v14",
+    "ALTER TABLE project_review_records RENAME TO project_review_records_v14",
+    # Rebuild the record enum and its dependent hold FK without rewriting any audit bytes.
+    V14_MIGRATION_STATEMENTS[1].replace("'hold', 'review_started'", "'hold', 'claim_charged', 'review_started'"),
+    V14_MIGRATION_STATEMENTS[2],
+    "INSERT INTO project_review_records SELECT * FROM project_review_records_v14",
+    "INSERT INTO project_review_holds SELECT * FROM project_review_holds_v14",
+    "DROP TABLE project_review_holds_v14",
+    "DROP TABLE project_review_records_v14",
+    *V14_MIGRATION_STATEMENTS[6:],
+    """CREATE TRIGGER project_review_records_legacy_hold_insert_guard
+        BEFORE INSERT ON project_review_records
+        WHEN NEW.kind = 'hold' AND CAST(NEW.details_json AS BLOB) IN (
+            CAST('{"trigger":"claim_limit"}' AS BLOB), CAST('{"trigger":"elapsed_limit"}' AS BLOB)
+        )
+        BEGIN SELECT RAISE(ABORT, 'project review legacy hold cannot be appended'); END""",
+    """CREATE TRIGGER project_review_update_guard
+        BEFORE UPDATE ON project_review
+        WHEN (
+            NEW.project_id IS OLD.project_id
+            AND NEW.coverage_started_utc IS OLD.coverage_started_utc
+            AND NEW.coverage_start_event_seq IS OLD.coverage_start_event_seq
+            AND typeof(NEW.review_revision) = 'integer' AND OLD.review_revision < 9007199254740991
+            AND NEW.review_revision IS OLD.review_revision + 1
+            AND typeof(NEW.fresh_claims_since_coverage) = 'integer'
+            AND typeof(NEW.last_evaluated_utc) = 'text' AND NEW.last_evaluated_utc >= OLD.last_evaluated_utc
+            AND EXISTS (
+                SELECT 1 FROM project_review_records AS r
+                WHERE r.project_id = NEW.project_id AND r.review_revision = NEW.review_revision
+                  AND r.recorded_at IS NEW.last_evaluated_utc
+                  AND (
+                    (OLD.state = 'observed' AND NEW.state = 'observed' AND (
+                        (r.kind = 'claim_charged' AND OLD.fresh_claims_since_coverage < 12
+                         AND NEW.fresh_claims_since_coverage IS OLD.fresh_claims_since_coverage + 1)
+                        OR (r.kind IN ('criterion_verified', 'criterion_revoked')
+                            AND NEW.fresh_claims_since_coverage IS OLD.fresh_claims_since_coverage)
+                    ))
+                    OR (OLD.state IN ('observed', 'held') AND NEW.state = 'held'
+                        AND NEW.fresh_claims_since_coverage IS OLD.fresh_claims_since_coverage
+                        AND r.kind = 'hold' AND EXISTS (
+                            SELECT 1 FROM project_review_holds AS h
+                            WHERE h.project_id = r.project_id AND h.review_revision = r.review_revision
+                              AND h.detected_at IS r.recorded_at
+                              AND h.reason IN ('no_verified_progress', 'reconciliation_required')
+                        ))
+                  )
+            )
+        ) IS NOT TRUE
+        BEGIN SELECT RAISE(ABORT, 'invalid project review head transition'); END""",
+)
+V15_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V15_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -992,6 +1051,7 @@ MIGRATIONS = (
     Migration(V12_SCHEMA_VERSION, V12_SOURCE_ID, V12_MIGRATION_CHECKSUM, "_execute_v12_migration"),
     Migration(V13_SCHEMA_VERSION, V13_SOURCE_ID, V13_MIGRATION_CHECKSUM, "_execute_v13_migration"),
     Migration(V14_SCHEMA_VERSION, V14_SOURCE_ID, V14_MIGRATION_CHECKSUM, "_execute_v14_migration"),
+    Migration(V15_SCHEMA_VERSION, V15_SOURCE_ID, V15_MIGRATION_CHECKSUM, "_execute_v15_migration"),
 )
 
 
@@ -1196,6 +1256,11 @@ def _execute_v13_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v14_migration(conn: sqlite3.Connection) -> None:
     for statement in V14_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v15_migration(conn: sqlite3.Connection) -> None:
+    for statement in V15_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 

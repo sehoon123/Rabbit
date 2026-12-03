@@ -30,7 +30,8 @@ def configure_authenticated_test_client(monkeypatch) -> dict[str, str]:
 def rewind_v14_test_project_review_schema(conn: sqlite3.Connection) -> None:
     for table in ("project_review_holds", "project_review_records", "project_review"):
         conn.execute(f"DROP TABLE {table}")
-    conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V14_SCHEMA_VERSION,))
+    # Both versions of the overlay are gone; no V15 history may survive this rewind.
+    conn.execute("DELETE FROM schema_migrations WHERE version IN (?, ?)", (db.V14_SCHEMA_VERSION, db.V15_SCHEMA_VERSION))
 
 
 def rewind_v13_test_step_schema(conn: sqlite3.Connection) -> None:

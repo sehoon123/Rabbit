@@ -66,7 +66,7 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
     second = runner.invoke(main, ["migrate", "--db-path", str(path)])
 
     assert first.exit_code == 0, first.output
-    assert "migration 14 applied" in first.output
+    assert "migration 15 applied" in first.output
     assert second.exit_code == 0, second.output
     assert "already current" in second.output
     with db.get_conn() as conn:
@@ -88,6 +88,7 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
         (db.V12_SCHEMA_VERSION, db.V12_SOURCE_ID, db.V12_MIGRATION_CHECKSUM),
         (db.V13_SCHEMA_VERSION, db.V13_SOURCE_ID, db.V13_MIGRATION_CHECKSUM),
         (db.V14_SCHEMA_VERSION, db.V14_SOURCE_ID, db.V14_MIGRATION_CHECKSUM),
+        (db.V15_SCHEMA_VERSION, db.V15_SOURCE_ID, db.V15_MIGRATION_CHECKSUM),
     ]
 
 

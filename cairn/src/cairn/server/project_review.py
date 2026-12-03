@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
-from typing import Literal
+from collections.abc import Iterable, Set
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Literal, TypeGuard
+
+from cairn.server.commands import canonical_json_bytes, strict_json_loads
 
 
 class ReviewStateError(RuntimeError):
-    """The write cannot establish or validate the first hold."""
+    """The review ledger or the proposed transition cannot be validated."""
 
 
 _MAX_COUNTER = 2**53 - 1
@@ -17,11 +21,11 @@ _DETAILS_BY_TRIGGER = {
 }
 
 
-def _is_counter(value: object) -> bool:
+def _is_counter(value: object) -> TypeGuard[int]:
     return type(value) is int and 0 <= value <= _MAX_COUNTER
 
 
-def _is_canonical_utc_second(value: object) -> bool:
+def _is_canonical_utc_second(value: object) -> TypeGuard[str]:
     if type(value) is not str or len(value) != 20:
         return False
     try:
@@ -31,7 +35,7 @@ def _is_canonical_utc_second(value: object) -> bool:
     return parsed.isoformat(timespec="seconds") + "Z" == value
 
 
-def _is_stored_utc_second(value: object) -> bool:
+def _is_stored_utc_second(value: object) -> TypeGuard[bytes]:
     return type(value) is bytes and value.isascii() and _is_canonical_utc_second(value.decode("ascii"))
 
 
@@ -81,8 +85,9 @@ def record_no_verified_progress_hold(
     detected_at: str,
     trigger: Literal["claim_limit", "elapsed_limit"],
 ) -> Literal["recorded", "already_held"]:
-    """Persist a first crossing already evaluated in the caller's BEGIN IMMEDIATE.
+    """Persist a V14 fixture's first crossing in the caller's BEGIN IMMEDIATE.
 
+    V15 requires the typed basis and contiguous audit of record_review_hold.
     The caller must acquire that lock (in_transaction alone does not prove it)
     and let errors unwind the whole transaction. A return is provisional until
     the caller commits. This operation does not determine eligibility.
@@ -169,4 +174,572 @@ def record_no_verified_progress_hold(
         or not _matches_row(holds[0], (project_id, "no_verified_progress", 1, detection_bytes, epoch, event_seq))
     ):
         raise ReviewStateError("project review hold readback did not match the requested write")
+    return "recorded"
+
+
+_FRESH_CLAIM_LIMIT = 12
+_ELAPSED_LIMIT = timedelta(hours=4)
+_REVIEW_POLICY = "project-review:v1"
+HoldReason = Literal["no_verified_progress", "reconciliation_required"]
+
+
+@dataclass(frozen=True)
+class CriterionAttestation:
+    """Validated externally by an independent reviewer, not supplied by a worker or model.
+
+    The caller attests the predeclared criterion, stable root incarnation, and validity
+    and time of the authenticated event (event_seq) or signed offline evidence (SHA-256).
+    """
+
+    project_id: str
+    root_incarnation: str
+    criterion_id: str
+    evidence_at: str
+    basis_kind: Literal["authenticated_event", "signed_offline"]
+    basis_ref: int | str
+    validity: Literal["current", "superseded", "conflicted", "retracted"]
+
+
+@dataclass(frozen=True)
+class VerifiedCriterion:
+    review_revision: int
+    root_incarnation: str
+    criterion_id: str
+    evidence_at: str
+    basis_kind: Literal["authenticated_event", "signed_offline"]
+    basis_ref: int | str
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        return self.root_incarnation, self.criterion_id
+
+    @property
+    def evidence_identity(self) -> tuple[str, str, str, int | str]:
+        return self.root_incarnation, self.criterion_id, self.basis_kind, self.basis_ref
+
+
+@dataclass(frozen=True)
+class ReviewLedger:
+    project_id: str
+    project_epoch: int
+    event_seq: int
+    review_revision: int
+    state: Literal["observed", "held"]
+    coverage_started_utc: str
+    coverage_start_event_seq: int
+    fresh_claims_since_coverage: int
+    last_evaluated_utc: str
+    claim_budget_due_at: str | None
+    verifications: tuple[VerifiedCriterion, ...]
+    revoked_revisions: frozenset[int]
+    hold_reasons: frozenset[HoldReason]
+
+
+@dataclass(frozen=True)
+class RootProgress:
+    last_verified_progress_at: str | None
+    seconds_since_verified_progress: int | None
+    observation_age_seconds: int | None
+
+
+@dataclass(frozen=True)
+class ClaimBudgetTrip:
+    due_at: str
+    detected_at: str
+    charged_count: int
+
+
+@dataclass(frozen=True)
+class ElapsedProgressTrip:
+    due_at: str
+    detected_at: str
+    root_incarnation: str
+    anchor_at: str
+    anchor_kind: Literal["verified_progress", "observation_age"]
+
+
+@dataclass(frozen=True)
+class ReconciliationBasis:
+    observed_quarantined_steps: int
+    sample_complete: bool
+
+
+@dataclass(frozen=True)
+class TripTiming:
+    due_at: str
+    detected_at: str
+    operator_visible_at: str | None
+
+
+def _is_identity(value: object, *, max_bytes: int = 128) -> TypeGuard[str]:
+    if type(value) is not str or not value or "\x00" in value or len(value) > max_bytes:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= max_bytes
+    except UnicodeEncodeError:
+        return False
+
+
+def _is_review_clock(now: object, ledger: ReviewLedger) -> TypeGuard[str]:
+    return _is_canonical_utc_second(now) and now >= ledger.last_evaluated_utc
+
+
+def governed_coverage_status(
+    project_id: str, *, governed_projects: Set[str], ledger: ReviewLedger | None,
+) -> Literal["outside_policy", "covered", "denied"]:
+    """Membership comes from trusted policy, never from the presence of an overlay.
+
+    Pass the validated snapshot from read_review_ledger or no snapshot on read failure.
+    'covered' describes measurement coverage, not permission to work.
+    """
+    if project_id not in governed_projects:
+        return "outside_policy"
+    if (
+        ledger is None or ledger.project_id != project_id or ledger.state not in ("observed", "held")
+        or not _is_counter(ledger.coverage_start_event_seq)
+        or not _is_counter(ledger.event_seq) or ledger.coverage_start_event_seq > ledger.event_seq
+        or not _is_canonical_utc_second(ledger.coverage_started_utc)
+        or not _is_canonical_utc_second(ledger.last_evaluated_utc)
+        or ledger.last_evaluated_utc < ledger.coverage_started_utc
+    ):
+        return "denied"
+    return "covered"
+
+
+def _last_verified_progress_at(criteria: Iterable[VerifiedCriterion], root_incarnation: str) -> str | None:
+    return max((item.evidence_at for item in criteria if item.root_incarnation == root_incarnation), default=None)
+
+
+def _active_criteria(ledger: ReviewLedger) -> Iterable[VerifiedCriterion]:
+    return (item for item in ledger.verifications if item.review_revision not in ledger.revoked_revisions)
+
+
+def root_progress(ledger: ReviewLedger, *, root_incarnation: str, now: str | None) -> RootProgress:
+    last_verified = _last_verified_progress_at(_active_criteria(ledger), root_incarnation)
+    if not _is_review_clock(now, ledger):
+        return RootProgress(last_verified, None, None)
+    clock = datetime.fromisoformat(now)
+    return RootProgress(
+        last_verified,
+        None if last_verified is None else int((clock - datetime.fromisoformat(last_verified)).total_seconds()),
+        int((clock - datetime.fromisoformat(ledger.coverage_started_utc)).total_seconds()),
+    )
+
+
+def _first_progress_trip(
+    coverage_started: str, claim_due_at: str | None, roots: Iterable[tuple[str, str | None]], now: str,
+) -> ClaimBudgetTrip | ElapsedProgressTrip | None:
+    clock = datetime.fromisoformat(now)
+    first_elapsed = None
+    for root, evidence_at in roots:
+        if evidence_at is not None and evidence_at > coverage_started:
+            anchor_at, anchor_kind = evidence_at, "verified_progress"
+        else:
+            anchor_at, anchor_kind = coverage_started, "observation_age"
+        anchor = datetime.fromisoformat(anchor_at)
+        if clock - anchor >= _ELAPSED_LIMIT:
+            cutoff = (anchor + _ELAPSED_LIMIT).isoformat(timespec="seconds").replace("+00:00", "Z")
+            candidate = ElapsedProgressTrip(cutoff, now, root, anchor_at, anchor_kind)
+            if first_elapsed is None or (cutoff, root) < (first_elapsed.due_at, first_elapsed.root_incarnation):
+                first_elapsed = candidate
+    if claim_due_at is not None and (first_elapsed is None or claim_due_at < first_elapsed.due_at):
+        return ClaimBudgetTrip(claim_due_at, now, _FRESH_CLAIM_LIMIT)
+    return first_elapsed
+
+
+def evaluate_progress_trip(
+    ledger: ReviewLedger, *, unresolved_roots: Iterable[str], now: str | None,
+) -> ClaimBudgetTrip | ElapsedProgressTrip | None:
+    """Evaluate due at equality, without mutation or an authority result.
+
+    The trusted time for prospective admission is sampled at the final grant boundary,
+    after preparation and before a charge. An already-due elapsed cutoff wins over a
+    prospective twelfth charge. If charging the last slot, use that same time to detect
+    the budget trip in the charge transaction. An absent/backward clock fails closed.
+    """
+    if not _is_review_clock(now, ledger):
+        raise ReviewStateError("unavailable or backward review clock")
+    latest: dict[str, str] = {}
+    for item in _active_criteria(ledger):
+        if item.evidence_at > latest.get(item.root_incarnation, ""):
+            latest[item.root_incarnation] = item.evidence_at
+    roots = []
+    for root in unresolved_roots:
+        if not _is_identity(root):
+            raise ReviewStateError("invalid observed root incarnation")
+        roots.append((root, latest.get(root)))
+    return _first_progress_trip(ledger.coverage_started_utc, ledger.claim_budget_due_at, roots, now)
+
+
+def trip_timing(
+    trip: ClaimBudgetTrip | ElapsedProgressTrip, *, operator_visible_at: str | None = None,
+) -> TripTiming:
+    """Detection can lag due time. Visibility needs a separate, post-commit observation."""
+    if (not _is_canonical_utc_second(trip.due_at) or not _is_canonical_utc_second(trip.detected_at)
+            or trip.due_at > trip.detected_at):
+        raise ReviewStateError("invalid due or detection time")
+    if operator_visible_at is not None and (
+        not _is_canonical_utc_second(operator_visible_at) or operator_visible_at < trip.detected_at
+    ):
+        raise ReviewStateError("invalid operator visibility time")
+    return TripTiming(trip.due_at, trip.detected_at, operator_visible_at)
+
+
+_RECORD_SQL = (
+    "SELECT project_id, review_revision, "
+    "CASE WHEN typeof(actor_id) = 'text' THEN CAST(actor_id AS BLOB) END, "
+    "CASE WHEN typeof(recorded_at) = 'text' THEN CAST(recorded_at AS BLOB) END, CAST(kind AS BLOB), "
+    "CASE WHEN typeof(details_json) = 'text' THEN CAST(details_json AS BLOB) END, "
+    "submission_key_sha256 IS NULL, request_hash IS NULL "
+    "FROM project_review_records WHERE project_id = ?"
+)
+_HOLD_SQL = (
+    "SELECT project_id, CASE WHEN reason IN ('no_verified_progress', 'reconciliation_required') THEN reason END, "
+    "review_revision, CASE WHEN typeof(detected_at) = 'text' THEN CAST(detected_at AS BLOB) END, project_epoch, event_seq "
+    "FROM project_review_holds WHERE project_id = ?"
+)
+
+
+def _decode_record_details(raw: object) -> dict:
+    try:
+        if type(raw) is bytes and 2 <= len(raw) <= 4096:
+            details = strict_json_loads(raw.decode("utf-8"))
+            if type(details) is dict and canonical_json_bytes(details) == raw:
+                return details
+    except (ValueError, RecursionError):
+        pass
+    raise ReviewStateError("invalid canonical project review record details")
+
+
+def _is_reviewer(actor_id: object) -> TypeGuard[str]:
+    return _is_identity(actor_id, max_bytes=256) and actor_id != _SYSTEM_ACTOR
+
+
+def _verification_from_details(
+    details: dict, *, revision: int, recorded_at: str, event_seq: int,
+) -> VerifiedCriterion:
+    if details.keys() != {"root_incarnation", "criterion_id", "evidence_at", "basis_kind", "basis_ref"}:
+        raise ReviewStateError("invalid verified criterion details")
+    root, criterion, evidence_at = (details[key] for key in ("root_incarnation", "criterion_id", "evidence_at"))
+    basis_kind, ref = details["basis_kind"], details["basis_ref"]
+    if (
+        not _is_identity(root) or not _is_identity(criterion)
+        or not _is_canonical_utc_second(evidence_at) or evidence_at > recorded_at
+    ):
+        raise ReviewStateError("invalid criterion identity or evidence time")
+    if basis_kind == "authenticated_event" and _is_counter(ref) and 0 < ref <= event_seq:
+        return VerifiedCriterion(revision, root, criterion, evidence_at, "authenticated_event", ref)
+    if basis_kind == "signed_offline" and type(ref) is str and len(ref) == 64 and all(c in "0123456789abcdef" for c in ref):
+        return VerifiedCriterion(revision, root, criterion, evidence_at, "signed_offline", ref)
+    raise ReviewStateError("invalid attested evidence reference")
+
+
+def _is_claim_details(details: dict) -> bool:
+    return (
+        details.keys() == {"claim_kind", "root_incarnation"}
+        and details["claim_kind"] in ("decide", "execute")
+        and (details["root_incarnation"] is None or (
+            details["claim_kind"] == "execute" and _is_identity(details["root_incarnation"])
+        ))
+    )
+
+
+def _hold_details(
+    coverage_started: str, coverage_seq: int, basis: ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis,
+) -> dict:
+    cut = {"policy": _REVIEW_POLICY, "coverage_started_utc": coverage_started, "coverage_start_event_seq": coverage_seq}
+    if isinstance(basis, ClaimBudgetTrip):
+        return cut | {"trigger": "claim_limit", "charged_count": basis.charged_count, "due_at": basis.due_at}
+    if isinstance(basis, ElapsedProgressTrip):
+        return cut | {
+            "trigger": "elapsed_limit", "due_at": basis.due_at, "root_incarnation": basis.root_incarnation,
+            "anchor_kind": basis.anchor_kind, "anchor_at": basis.anchor_at,
+        }
+    if (
+        not _is_counter(basis.observed_quarantined_steps) or type(basis.sample_complete) is not bool
+        or (basis.sample_complete and basis.observed_quarantined_steps == 0)
+    ):
+        raise ReviewStateError("invalid reconciliation basis")
+    return cut | {
+        "scope": "quarantined_steps", "observed_count": basis.observed_quarantined_steps,
+        "sample_complete": basis.sample_complete,
+    }
+
+
+def _hold_basis_from_prefix(
+    reason: HoldReason, details: dict, *, coverage_started: str, claim_due_at: str | None,
+    active: Iterable[VerifiedCriterion], recorded_at: str,
+) -> ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis:
+    if reason == "reconciliation_required":
+        return ReconciliationBasis(details.get("observed_count"), details.get("sample_complete"))
+    if details.get("trigger") == "elapsed_limit":
+        root = details.get("root_incarnation")
+        if not _is_identity(root):
+            raise ReviewStateError("invalid elapsed hold root")
+        roots = [(root, _last_verified_progress_at(active, root))]
+    else:
+        roots = []
+    trip = _first_progress_trip(coverage_started, claim_due_at, roots, recorded_at)
+    if trip is None:
+        raise ReviewStateError("no project review trip at the recorded time")
+    return trip
+
+
+def read_review_ledger(conn: sqlite3.Connection, *, project_id: str) -> ReviewLedger:
+    """Read a validated V15 prefix in a caller-owned transaction (or refuse)."""
+    if not conn.in_transaction:
+        raise ReviewStateError("project review ledger requires a caller-owned transaction")
+    if not _is_identity(project_id, max_bytes=256):
+        raise ReviewStateError("invalid project ID")
+    fence = conn.execute("SELECT project_epoch, event_seq FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if fence is None or not all(_is_counter(value) for value in fence):
+        raise ReviewStateError("missing or invalid project fence")
+    epoch, event_seq = fence
+    head = _read_head(conn, project_id)
+    if head is None:
+        raise ReviewStateError("missing project review head")
+    head_id, head_revision, head_state, coverage_bytes, coverage_seq, head_claims, evaluated_bytes = head
+    if (
+        head_id != project_id or head_state not in ("observed", "held")
+        or not all(_is_counter(value) for value in (head_revision, coverage_seq, head_claims))
+        or coverage_seq > event_seq or not _is_stored_utc_second(coverage_bytes)
+        or not _is_stored_utc_second(evaluated_bytes) or evaluated_bytes < coverage_bytes
+    ):
+        raise ReviewStateError("invalid project review head")
+    coverage_started, evaluated = coverage_bytes.decode("ascii"), evaluated_bytes.decode("ascii")
+    holds = {row[2]: tuple(row) for row in conn.execute(_HOLD_SQL, (project_id,))}
+    hold_reasons: set[HoldReason] = set()
+    hold_epoch, hold_seq = 0, coverage_seq
+    verified: dict[int, VerifiedCriterion] = {}
+    active: dict[tuple[str, str], VerifiedCriterion] = {}
+    evidence_seen: set[tuple[str, str, str, int | str]] = set()
+    revoked: set[int] = set()
+    revision, claims, last_at, claim_due_at = 0, 0, coverage_started, None
+    for expected, row in enumerate(conn.execute(_RECORD_SQL + " ORDER BY review_revision", (project_id,)), 1):
+        row_id, revision, actor_bytes, time_bytes, kind, raw, no_key, no_hash = row
+        if (
+            row_id != project_id or not _is_counter(revision) or revision != expected or revision > head_revision
+            or not _is_stored_utc_second(time_bytes) or not last_at.encode("ascii") <= time_bytes <= evaluated_bytes
+            or not no_key or not no_hash
+        ):
+            raise ReviewStateError("invalid project review ledger prefix")
+        last_at = time_bytes.decode("ascii")
+        details = _decode_record_details(raw)
+        if kind == b"hold":
+            occurrence = holds.pop(revision, None)
+            if occurrence is None:
+                raise ReviewStateError("missing matching project review hold")
+            held_id, reason, held_revision, detected, held_epoch, held_seq = occurrence
+            if (
+                actor_bytes != _SYSTEM_ACTOR.encode("ascii") or held_id != project_id or held_revision != revision
+                or reason is None or reason in hold_reasons or detected != time_bytes
+                or not _is_counter(held_epoch) or not hold_epoch <= held_epoch <= epoch
+                or not _is_counter(held_seq) or not hold_seq <= held_seq <= event_seq
+            ):
+                raise ReviewStateError("invalid project review hold occurrence")
+            if revision == 1 and reason == "no_verified_progress" and raw in _DETAILS_BY_TRIGGER.values():
+                # V14 had no charge audit. Preserve that frozen count without backfill.
+                claims = head_claims
+            else:
+                basis = _hold_basis_from_prefix(
+                    reason, details, coverage_started=coverage_started, claim_due_at=claim_due_at,
+                    active=active.values(), recorded_at=last_at,
+                )
+                if canonical_json_bytes(_hold_details(coverage_started, coverage_seq, basis)) != raw:
+                    raise ReviewStateError("invalid first-trip basis for project review hold")
+            hold_reasons.add(reason)
+            hold_epoch, hold_seq = held_epoch, held_seq
+        elif hold_reasons:
+            raise ReviewStateError("invalid project review ledger event after hold")
+        elif kind == b"claim_charged":
+            if actor_bytes != _SYSTEM_ACTOR.encode("ascii") or not _is_claim_details(details) or claims >= _FRESH_CLAIM_LIMIT:
+                raise ReviewStateError("invalid project review claim charge")
+            claims += 1
+            if claims == _FRESH_CLAIM_LIMIT:
+                claim_due_at = last_at
+        elif kind in (b"criterion_verified", b"criterion_revoked"):
+            try:
+                actor = actor_bytes.decode("utf-8") if type(actor_bytes) is bytes else None
+            except UnicodeDecodeError as exc:
+                raise ReviewStateError("invalid criterion reviewer") from exc
+            if not _is_reviewer(actor):
+                raise ReviewStateError("invalid criterion reviewer")
+            if kind == b"criterion_verified":
+                criterion = _verification_from_details(details, revision=revision, recorded_at=last_at, event_seq=event_seq)
+                if criterion.identity in active or criterion.evidence_identity in evidence_seen:
+                    raise ReviewStateError("duplicate verification in project review prefix")
+                verified[revision] = active[criterion.identity] = criterion
+                evidence_seen.add(criterion.evidence_identity)
+            else:
+                original = details.get("verified_revision")
+                if (details.keys() != {"verified_revision"} or not _is_counter(original)
+                        or original not in verified or original in revoked):
+                    raise ReviewStateError("invalid criterion revocation in project review prefix")
+                revoked.add(original)
+                del active[verified[original].identity]
+        else:
+            raise ReviewStateError("unsupported project review ledger event")
+
+    if (
+        holds or revision != head_revision or claims != head_claims or (revision and last_at != evaluated)
+        or head_state != ("held" if hold_reasons else "observed")
+    ):
+        raise ReviewStateError("project review head does not match its ledger prefix")
+    return ReviewLedger(
+        project_id, epoch, event_seq, revision, head_state, coverage_started, coverage_seq,
+        claims, evaluated, claim_due_at, tuple(verified.values()), frozenset(revoked), frozenset(hold_reasons),
+    )
+
+
+def _require_write_transaction(conn: sqlite3.Connection) -> None:
+    if not conn.in_transaction:
+        raise ReviewStateError("project review requires a caller-owned BEGIN IMMEDIATE")
+
+
+def _append_review_event(
+    conn: sqlite3.Connection, ledger: ReviewLedger, *, kind: str, actor_id: str, recorded_at: str,
+    details: dict, hold_reason: HoldReason | None = None,
+) -> None:
+    if not _is_review_clock(recorded_at, ledger):
+        raise ReviewStateError("invalid or stale project review write time")
+    if ledger.review_revision >= _MAX_COUNTER:
+        raise ReviewStateError("project review revision exhausted")
+    revision = ledger.review_revision + 1
+    state = "held" if hold_reason is not None else ledger.state
+    claims = ledger.fresh_claims_since_coverage + (kind == "claim_charged")
+    raw = canonical_json_bytes(details)
+    if conn.execute(
+        "INSERT INTO project_review_records (project_id, review_revision, actor_id, recorded_at, kind, "
+        "details_json, submission_key_sha256, request_hash) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+        (ledger.project_id, revision, actor_id, recorded_at, kind, raw.decode("utf-8")),
+    ).rowcount != 1:
+        raise ReviewStateError("project review record was not written")
+    if hold_reason is not None and conn.execute(
+        "INSERT INTO project_review_holds (project_id, reason, review_revision, detected_at, project_epoch, event_seq) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (ledger.project_id, hold_reason, revision, recorded_at, ledger.project_epoch, ledger.event_seq),
+    ).rowcount != 1:
+        raise ReviewStateError("project review hold was not written")
+    if conn.execute(
+        "UPDATE project_review SET review_revision = ?, state = ?, fresh_claims_since_coverage = ?, last_evaluated_utc = ? "
+        "WHERE project_id = ? AND review_revision = ? AND state = ?",
+        (revision, state, claims, recorded_at, ledger.project_id, ledger.review_revision, ledger.state),
+    ).rowcount != 1:
+        raise ReviewStateError("project review head transition was not written")
+
+    records = conn.execute(_RECORD_SQL + " AND review_revision > ? LIMIT 2", (ledger.project_id, ledger.review_revision)).fetchall()
+    holds = conn.execute(_HOLD_SQL + " AND review_revision > ? LIMIT 2", (ledger.project_id, ledger.review_revision)).fetchall()
+    time_bytes = recorded_at.encode("ascii")
+    if (
+        not _matches_row(_read_head(conn, ledger.project_id), (
+            ledger.project_id, revision, state, ledger.coverage_started_utc.encode("ascii"),
+            ledger.coverage_start_event_seq, claims, time_bytes,
+        ))
+        or len(records) != 1 or not _matches_row(tuple(records[0]), (
+            ledger.project_id, revision, actor_id.encode("utf-8"), time_bytes, kind.encode("ascii"), raw, 1, 1,
+        ))
+        or (bool(holds) if hold_reason is None else (
+            len(holds) != 1 or not _matches_row(tuple(holds[0]), (
+                ledger.project_id, hold_reason, revision, time_bytes, ledger.project_epoch, ledger.event_seq,
+            ))
+        ))
+    ):
+        raise ReviewStateError("project review ledger readback did not match the requested write")
+
+
+def verify_criterion(
+    conn: sqlite3.Connection, *, project_id: str, actor_id: str, recorded_at: str, attestation: CriterionAttestation,
+) -> Literal["recorded", "already_recorded", "already_satisfied"]:
+    """Append independent evidence credit; the caller owns BEGIN IMMEDIATE and rollback on error."""
+    _require_write_transaction(conn)
+    ledger = read_review_ledger(conn, project_id=project_id)
+    if ledger.state != "observed" or not _is_reviewer(actor_id) or not _is_review_clock(recorded_at, ledger):
+        raise ReviewStateError("criterion verification requires observed coverage, a reviewer and a current clock")
+    if attestation.project_id != project_id or attestation.validity != "current":
+        raise ReviewStateError("criterion evidence is not current for this project instance")
+    details = {
+        "root_incarnation": attestation.root_incarnation, "criterion_id": attestation.criterion_id,
+        "evidence_at": attestation.evidence_at, "basis_kind": attestation.basis_kind, "basis_ref": attestation.basis_ref,
+    }
+    criterion = _verification_from_details(
+        details, revision=ledger.review_revision + 1, recorded_at=recorded_at, event_seq=ledger.event_seq,
+    )
+    for prior in ledger.verifications:
+        if prior.evidence_identity == criterion.evidence_identity:
+            if prior.evidence_at != criterion.evidence_at:
+                raise ReviewStateError("trusted evidence time changed for the same attested basis")
+            return "already_recorded"
+    if any(prior.identity == criterion.identity for prior in _active_criteria(ledger)):
+        return "already_satisfied"
+    _append_review_event(conn, ledger, kind="criterion_verified", actor_id=actor_id, recorded_at=recorded_at, details=details)
+    return "recorded"
+
+
+def revoke_criterion(
+    conn: sqlite3.Connection, *, project_id: str, actor_id: str, recorded_at: str, verified_revision: int,
+) -> Literal["recorded", "already_revoked"]:
+    """Append a correction without granting new credit."""
+    _require_write_transaction(conn)
+    ledger = read_review_ledger(conn, project_id=project_id)
+    if ledger.state != "observed" or not _is_reviewer(actor_id) or not _is_review_clock(recorded_at, ledger):
+        raise ReviewStateError("criterion revocation requires observed coverage, a reviewer and a current clock")
+    if not _is_counter(verified_revision) or not any(item.review_revision == verified_revision for item in ledger.verifications):
+        raise ReviewStateError("criterion revocation has no original verification")
+    if verified_revision in ledger.revoked_revisions:
+        return "already_revoked"
+    _append_review_event(
+        conn, ledger, kind="criterion_revoked", actor_id=actor_id, recorded_at=recorded_at,
+        details={"verified_revision": verified_revision},
+    )
+    return "recorded"
+
+
+def charge_fresh_claim(
+    conn: sqlite3.Connection, *, project_id: str, recorded_at: str, claim_kind: Literal["decide", "execute"],
+    receipt_disposition: Literal["fresh", "exact_replay"], root_incarnation: str | None = None,
+) -> Literal["charged", "exact_replay"]:
+    """Account for a trusted fresh claim in its caller-owned BEGIN IMMEDIATE, never for replay.
+
+    This is accounting, not a grant. The caller evaluates elapsed time before charging,
+    records the last-slot hold in the same transaction, and lets errors unwind it.
+    """
+    _require_write_transaction(conn)
+    if receipt_disposition == "exact_replay":
+        return "exact_replay"
+    details = {"claim_kind": claim_kind, "root_incarnation": root_incarnation}
+    if receipt_disposition != "fresh" or not _is_claim_details(details):
+        raise ReviewStateError("invalid claim charge")
+    ledger = read_review_ledger(conn, project_id=project_id)
+    if ledger.state != "observed" or ledger.fresh_claims_since_coverage >= _FRESH_CLAIM_LIMIT:
+        raise ReviewStateError("project review denies a fresh charge")
+    _append_review_event(conn, ledger, kind="claim_charged", actor_id=_SYSTEM_ACTOR, recorded_at=recorded_at, details=details)
+    return "charged"
+
+
+def record_review_hold(
+    conn: sqlite3.Connection, *, project_id: str, reason: HoldReason, detected_at: str,
+    basis: ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis,
+) -> Literal["recorded", "already_held"]:
+    """Persist a typed first occurrence in the caller-owned BEGIN IMMEDIATE.
+
+    An existing occurrence is recognized by its own valid audit revision, not by the
+    latest head, the newly offered trigger, or the detection clock. Errors must unwind
+    the caller's transaction; the outcome is provisional until caller commit.
+    """
+    _require_write_transaction(conn)
+    if reason not in ("no_verified_progress", "reconciliation_required") or not _is_canonical_utc_second(detected_at):
+        raise ReviewStateError("invalid hold reason or detection time")
+    ledger = read_review_ledger(conn, project_id=project_id)
+    if reason in ledger.hold_reasons:
+        return "already_held"
+    if reason == "no_verified_progress" and isinstance(basis, (ClaimBudgetTrip, ElapsedProgressTrip)):
+        roots = (basis.root_incarnation,) if isinstance(basis, ElapsedProgressTrip) else ()
+        if evaluate_progress_trip(ledger, unresolved_roots=roots, now=detected_at) != basis:
+            raise ReviewStateError("first-trip basis does not match the current ledger")
+    elif reason != "reconciliation_required" or not isinstance(basis, ReconciliationBasis):
+        raise ReviewStateError("missing typed project review hold basis")
+    _append_review_event(
+        conn, ledger, kind="hold", actor_id=_SYSTEM_ACTOR, recorded_at=detected_at, hold_reason=reason,
+        details=_hold_details(ledger.coverage_started_utc, ledger.coverage_start_event_seq, basis),
+    )
     return "recorded"
