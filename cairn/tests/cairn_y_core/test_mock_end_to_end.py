@@ -1405,7 +1405,7 @@ def test_execute_completion_precedes_fresh_decision_snapshot_and_unrelated_apply
     assert set(applied.data.created_steps) == {"sum"}
 
 
-def test_all_duplicate_plan_succeeds_without_retriggering_decision(http_client: TestClient) -> None:
+def test_quarantined_duplicate_plan_is_incomplete_without_retriggering_decision(http_client: TestClient) -> None:
     client = InProcessClient(http_client)
     project_id = _create_project(http_client)
     created = client.create_step(project_id, ["origin"], "Count fixture rows", "operator")
@@ -1429,6 +1429,7 @@ def test_all_duplicate_plan_succeeds_without_retriggering_decision(http_client: 
     })
     applied = client.apply_plan(project_id, frozen, plan, "apply-plan")
     assert applied.ok, applied.text
+    assert applied.data.outcome == "incomplete"
     assert applied.data.created_steps == {}
     assert applied.data.skipped_duplicate_step_keys == ["retry-count"]
     assert applied.data.planning_revision == frozen.planning_revision

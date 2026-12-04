@@ -8,7 +8,7 @@ import pytest
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
-from cairn.server import db, report_agent_service
+from cairn.server import db, finding_projection, report_agent_service
 from cairn.server.finding_projection import sync_project_findings
 from cairn.server.report_agent_service import _apply_enrichments
 from cairn.server.routers import findings, steps, vulnerabilities
@@ -334,6 +334,38 @@ def test_report_agent_only_projects_changed_findings_without_a_model(temp_db, mo
     with db.get_conn() as conn:
         assert conn.execute("SELECT finding_id FROM vulnerabilities").fetchone()[0] == unchanged
         assert conn.execute("SELECT finding_id FROM vulnerability_identity_material").fetchone()[0] == unchanged
+
+
+def test_legacy_uppercase_finding_severity_projects_both_rows_without_retry(temp_db, monkeypatch, report_sweep):
+    _seed_project(with_step=False)
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO findings (id, project_id, title, description, severity, kind, fact_id, created_at) "
+            "VALUES ('legacy-high', 'p1', 'Legacy record', 'Saved observation', 'HIGH', "
+            "'vulnerability', 'origin', '2026-01-01T00:00:01Z')"
+        )
+    monkeypatch.setattr(report_agent_service, "_resolve_report_composer_profile", lambda: None)
+    report_sweep()
+    with db.get_conn() as conn:
+        [(projected, identity, cohort, native)] = conn.execute(
+            "SELECT v.severity, m.severity, m.cohort_id, f.severity "
+            "FROM findings f JOIN vulnerabilities v ON v.project_id = f.project_id AND v.finding_id = f.id "
+            "JOIN vulnerability_identity_material m ON m.project_id = f.project_id AND m.finding_id = f.id "
+            "WHERE f.project_id = 'p1' AND f.id = 'legacy-high'"
+        ).fetchall()
+    assert (projected, identity, native) == ("high", "high", "HIGH")
+    assert cohort.startswith(finding_projection.FINDING_COHORT_PREFIX)
+    with monkeypatch.context() as patch:
+        patch.setattr(finding_projection, "_sync_finding_projection", lambda *_a, **_kw: pytest.fail("reprojected"))
+        report_sweep()
+
+    client = _client(temp_db, raise_server_exceptions=False)
+    listed = client.get("/api/vulnerabilities", params={"project_id": "p1"})
+    summary = client.get("/api/vulnerabilities/summary")
+    assert listed.status_code == summary.status_code == 200, (listed.text, summary.text)
+    [finding] = listed.json()
+    assert (finding["finding_id"], finding["severity"]) == ("legacy-high", "high")
+    assert summary.json() == {"critical": 0, "high": 1, "medium": 0, "low": 0}
 
 
 def test_report_agent_fingerprints_only_the_finding_and_linked_evidence(temp_db, monkeypatch, report_sweep):

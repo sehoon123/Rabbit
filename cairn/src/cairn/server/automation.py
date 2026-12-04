@@ -79,8 +79,8 @@ from cairn.server.models import (
     ProjectMeta,
     ReconcileStepResponse,
     RelationSequenceError,
+    RelationSequenceState,
     Step,
-    SupersedesView,
     _reduce_evidence_relation_sequence,
     fact_kind_for_test_result,
 )
@@ -5076,7 +5076,7 @@ def _test_conditions(row: sqlite3.Row) -> tuple[str, ...]:
 
 
 def _test_already_admitted(
-    conn: sqlite3.Connection, project_id: str, test: _StepTestIdentity, superseded_fact_ids: set[str],
+    conn: sqlite3.Connection, project_id: str, test: _StepTestIdentity, relations: RelationSequenceState,
 ) -> bool:
     # An equivalent quarantined Step still owns this attempt until reconciliation;
     # preventing a clone does not make that Step runnable or authorize work_remains.
@@ -5089,7 +5089,7 @@ def _test_already_admitted(
         if _test_conditions(step) == test.conditions and _step_sources(conn, project_id, step["id"]) == test.sources:
             return True
 
-    failed_attempts = 0
+    unsettled_attempts = 0
     # Match what the worker recorded as tested, not what the proposal intended.
     for result in conn.execute(
         "SELECT s.id AS step_id, f.id AS fact_id, f.test_result, f.kind, f.test_condition_fact_ids "
@@ -5103,25 +5103,29 @@ def _test_already_admitted(
         "AND f.test_result IS NOT NULL",
         (project_id, test.goal_id, test.test_key, test.method),
     ):
+        fact_id = result["fact_id"]
+        test_result = result["test_result"]
         if (
-            result["fact_id"] in superseded_fact_ids
-            or result["kind"] != fact_kind_for_test_result(result["test_result"])
+            fact_id in relations.superseded_fact_ids
+            or result["kind"] != fact_kind_for_test_result(test_result)
             or _test_conditions(result) != test.conditions
             or _step_sources(conn, project_id, result["step_id"]) != test.sources
         ):
             continue
         fact_sources = tuple(row[0] for row in conn.execute(
             "SELECT source_fact_id FROM fact_sources WHERE project_id = ? AND fact_id = ? ORDER BY source_fact_id",
-            (project_id, result["fact_id"]),
+            (project_id, fact_id),
         ))
         if fact_sources != test.sources:
             continue
-        if result["test_result"] in {"supported", "not_observed"}:
-            return True
-        if result["test_result"] in {"inconclusive", "execution_error"}:
-            failed_attempts += 1
-            if failed_attempts == 2:  # Permit only one retry with unchanged inputs.
+        if test_result in {"supported", "not_observed"}:
+            if fact_id not in relations.confirmed_fact_ids:
                 return True
+        elif test_result not in {"inconclusive", "execution_error"}:
+            continue
+        unsettled_attempts += 1
+        if unsettled_attempts == 2:  # Permit only one retry with unchanged inputs.
+            return True
     return False
 
 
@@ -5130,44 +5134,38 @@ def _partition_step_creates(
     project_id: str,
     steps: list[PlanStepCreate],
     *,
-    superseded_fact_ids: set[str],
+    relations: RelationSequenceState,
 ) -> tuple[list[PlanStepCreate], list[str]]:
-    seen_text: set[tuple[str | None, str, tuple[str, ...]]] = set()
+    proposals = [(step, (step.goal_id, step.description, tuple(sorted(step.from_)))) for step in steps]
+    # Reserve typed wording up front so an untyped equivalent cannot bypass test dedup.
+    seen_text = {text_key for step, text_key in proposals if step.test_key is not None}
     seen_tests: set[_StepTestIdentity] = set()
     steps_to_create: list[PlanStepCreate] = []
     skipped_keys: list[str] = []
-    for proposed in steps:
-        sources = tuple(sorted(proposed.from_))
-        text_key = (proposed.goal_id, proposed.description, sources)
+    for proposed, text_key in proposals:
+        goal_id, description, sources = text_key
         if proposed.test_key is None:
             duplicate = text_key in seen_text or any(
                 _step_sources(conn, project_id, step["id"]) == sources for step in conn.execute(
                     "SELECT s.id FROM steps s WHERE s.project_id = ? AND s.goal_id IS ? AND s.description = ? "
                     f"AND {OPEN_EXECUTE_STEP_SQL}",
-                    (project_id, proposed.goal_id, proposed.description),
+                    (project_id, goal_id, description),
                 )
             )
+            seen_text.add(text_key)
         else:
             assert proposed.test_condition_fact_ids is not None
             test = _StepTestIdentity(
-                proposed.goal_id, sources, proposed.test_key, proposed.test_method,
+                goal_id, sources, proposed.test_key, proposed.test_method,
                 tuple(sorted(proposed.test_condition_fact_ids)),
             )
-            duplicate = test in seen_tests or _test_already_admitted(conn, project_id, test, superseded_fact_ids)
+            duplicate = test in seen_tests or _test_already_admitted(conn, project_id, test, relations)
             seen_tests.add(test)
-        seen_text.add(text_key)
         if duplicate:
             skipped_keys.append(proposed.client_key)
         else:
             steps_to_create.append(proposed)
     return steps_to_create, skipped_keys
-
-
-def _is_duplicate_only_plan(delta: PlanDeltaRequest, skipped_keys: list[str] | None) -> bool:
-    return bool(
-        skipped_keys and len(skipped_keys) == len(delta.steps)
-        and not delta.step_updates and not delta.sub_goals
-    )
 
 
 def _verify_applied_graph_mutations(
@@ -6081,15 +6079,15 @@ def _validate_apply_replay(
     if reported_step_keys != {step.client_key for step in delta.steps}:
         raise _invalid_apply_receipt()
     result_kind = metadata.get("result_kind")
-    expected_result_kind = (
-        "completion"
-        if delta.completion is not None
-        else delta.no_op.kind
-        if delta.no_op is not None
-        else "work_remains"
-        if _is_duplicate_only_plan(delta, skipped_keys)
-        else "mutations"
-    )
+    if delta.completion is not None:
+        expected_result_kind = "completion"
+    elif delta.no_op is not None:
+        expected_result_kind = delta.no_op.kind
+    elif delta.is_duplicate_only(skipped_keys):
+        # Replay authenticates the recorded disposition, not today's frontier.
+        expected_result_kind = "terminal_limitation" if outcome == "incomplete" else "work_remains"
+    else:
+        expected_result_kind = "mutations"
     if (
         type(result_kind) is not str
         or result_kind != expected_result_kind
@@ -6947,16 +6945,18 @@ def apply_plan_delta(
         # turn it into an invalid PlanDelta.
         try:
             steps_to_create, skipped_keys = _partition_step_creates(
-                conn, project_id, body.steps,
-                superseded_fact_ids={
-                    view.replaced_fact_id for view in live_relation_history.views if isinstance(view, SupersedesView)
-                },
+                conn, project_id, body.steps, relations=live_relation_history.state,
             )
         except (RecursionError, sqlite3.Error, TypeError, ValueError) as exc:
             raise _apply_error(409, "INVALID_PROJECT_HISTORY", "Step and test history cannot be checked for duplicates") from exc
-        duplicate_only = _is_duplicate_only_plan(body, skipped_keys)
-        # A duplicates-only result acknowledges the snapshot without mutating the graph.
-        result_kind = "work_remains" if duplicate_only else frozen_result_kind
+        duplicate_only = body.is_duplicate_only(skipped_keys)
+        result_kind = frozen_result_kind
+        if duplicate_only:
+            # Acknowledge the input without requesting a retry on the same basis.
+            result_kind = (
+                "work_remains" if has_execute_frontier(conn, project_id, include_in_progress=True)
+                else "terminal_limitation"
+            )
 
         completed_goal_id = (
             body.completion.goal_id if body.completion is not None else None
@@ -7960,11 +7960,11 @@ def apply_plan_delta(
                     or continuation_required != (not frontier_remains)
                 ):
                     raise ValueError("active completion continuation predicate changed")
-            elif (
-                result_kind in {"mutations", "work_remains"}
-                and not duplicate_only and not frontier_remains
-            ):
-                raise ValueError("Decision result lost its useful frontier")
+            elif result_kind in {"mutations", "work_remains"}:
+                if not frontier_remains:
+                    raise ValueError("Decision result lost its useful frontier")
+            elif duplicate_only and frontier_remains:
+                raise ValueError("Incomplete duplicate-only Decision has a useful frontier")
         except (
             HTTPException, IdempotencyConflict, KeyError, RecursionError, sqlite3.Error,
             TypeError, UnicodeError, ValueError, ValidationError,

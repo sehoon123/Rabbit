@@ -1,8 +1,17 @@
+import json
+
 import pytest
 
+from cairn.dispatcher.protocol.client import DecisionIdentity, validate_plan_commit_response
 from cairn.server import db
 from cairn.server.evidence import command_evidence
-from cairn.server.models import FactEvidenceRef, SupersedesCommand
+from cairn.server.models import (
+    ConflictCandidateCommand,
+    ConfirmConflictCommand,
+    FactEvidenceRef,
+    PlanDeltaRequest,
+    SupersedesCommand,
+)
 from test_decision_automation import (
     _apply,
     _basis,
@@ -75,6 +84,25 @@ def test_apply_distinguishes_changed_conditions_from_an_equivalent_open_check(cl
     }
 
 
+@pytest.mark.parametrize("typed_first", [True, False], ids=["typed-first", "untyped-first"])
+def test_apply_keeps_the_typed_step_when_mixed_proposals_share_goal_text_and_sources(client, typed_first):
+    project_id = _new_fixture(client)
+    typed = _fixture_test("typed")
+    untyped = {
+        "client_key": "untyped", "goal_id": typed["goal_id"],
+        "from": list(reversed(typed["from"])), "description": typed["description"],
+    }
+    proposals = [typed, untyped] if typed_first else [untyped, typed]
+    _, applied = _propose(client, project_id, *proposals)
+    commit = applied.json()
+    assert set(commit["created_steps"]) == {"typed"}
+    assert commit["skipped_duplicate_step_keys"] == ["untyped"]
+    [saved] = client.get(f"/projects/{project_id}").json()["steps"]
+    assert saved["id"] == commit["created_steps"]["typed"]
+    assert saved["test_key"] == typed["test_key"]
+    assert saved["test_condition_fact_ids"] == typed["test_condition_fact_ids"]
+
+
 @pytest.mark.parametrize("result,change,reuse", [
     pytest.param("supported", {}, True, id="identical-support"),
     pytest.param("not_observed", {}, True, id="identical-scoped-negative"),
@@ -118,6 +146,7 @@ def test_apply_reuses_only_an_equivalent_linked_conclusive_test(client, result, 
     assert _basis(claim)["knowledge_revision"] > revision
     commit = applied.json()
     if reuse:
+        assert commit["outcome"] == "incomplete"
         assert commit["created_steps"] == {} and commit["skipped_duplicate_step_keys"] == ["repeat"]
         assert commit["planning_revision"] == _basis(claim)["planning_revision"]
     else:
@@ -132,6 +161,74 @@ def test_apply_reuses_only_an_equivalent_linked_conclusive_test(client, result, 
     assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
 
 
+@pytest.mark.parametrize("remaining_work", [False, True], ids=["no-frontier", "admissible-frontier"])
+def test_apply_duplicate_only_plan_reports_incomplete_unless_an_admissible_step_remains(client, remaining_work):
+    project_id = _new_fixture(client)
+    goal = client.post(f"/projects/{project_id}/goals", json={
+        "description": "Independent fixture criterion", "creator": "operator", "parent_goal_id": "g001",
+    })
+    assert goal.status_code == 201, goal.text
+    other_goal = goal.json()["id"]
+    original = _fixture_test("first")
+    _, first = _propose(client, project_id, original)
+    original_id = first.json()["created_steps"]["first"]
+    _conclude(client, project_id, original, original_id, "supported")
+    other_step = None
+    if remaining_work:
+        pending = client.post(f"/projects/{project_id}/steps", json={
+            "description": "Check the independent criterion", "goal_id": other_goal,
+            "from": ["origin"], "creator": "operator",
+        })
+        assert pending.status_code == 201, pending.text
+        other_step = pending.json()["id"]
+
+    repeat = _fixture_test("repeat")
+    claim, applied = _propose(client, project_id, repeat)
+    commit = applied.json()
+    assert commit["outcome"] == ("planned" if remaining_work else "incomplete")
+    assert commit["created_steps"] == {} and commit["skipped_duplicate_step_keys"] == ["repeat"]
+    assert commit["planning_revision"] == _basis(claim)["planning_revision"]
+    identity = DecisionIdentity.from_headers(claim.headers)
+    delta = PlanDeltaRequest.model_validate({"basis": _basis(claim), "steps": [repeat]})
+    validate_plan_commit_response(commit, applied.headers, project_id=project_id, identity=identity, delta=delta)
+
+    with db.get_conn() as conn:
+        [terminal] = conn.execute(
+            "SELECT type, payload_json FROM events WHERE project_id = ? AND event_seq > ?",
+            (project_id, _basis(claim)["event_seq"]),
+        ).fetchall()
+    assert terminal["type"] == ("decision.applied" if remaining_work else "decision.incomplete")
+    assert json.loads(terminal["payload_json"])["result_kind"] == (
+        "work_remains" if remaining_work else "terminal_limitation"
+    )
+
+    detail = client.get(f"/projects/{project_id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.headers["X-Rabbit-Scheduling-Decision-Trigger"] == "none"
+    assert {goal["id"] for goal in detail.json()["goals"] if goal["status"] == "active"} == {"g001", other_goal}
+    lifecycle = client.get(f"/projects/{project_id}/lifecycle")
+    assert lifecycle.status_code == 200, lifecycle.text
+    assert lifecycle.json()["progress_state"] == ("ready" if remaining_work else "attention_required")
+    assert lifecycle.json()["autonomous_work_available"] is remaining_work
+    if other_step is None:
+        assert lifecycle.json()["availability_blockers"] == ["no_admissible_frontier"]
+        work_remains = PlanDeltaRequest.model_validate({"basis": _basis(claim), "no_op": {"kind": "work_remains"}})
+        unrequested_incomplete = {key: value for key, value in commit.items() if key != "skipped_duplicate_step_keys"}
+        with pytest.raises(ValueError, match="PlanCommit does not match submitted Decision"):
+            validate_plan_commit_response(
+                unrequested_incomplete, applied.headers, project_id=project_id, identity=identity, delta=work_remains,
+            )
+    else:
+        # Historical work_remains remains replayable after the frontier disappears.
+        abandoned = client.patch(f"/projects/{project_id}/steps/{other_step}", json={"abandoned": True})
+        assert abandoned.status_code == 200 and abandoned.json()["abandoned"], abandoned.text
+    before_replay = _authority(project_id)
+    replay = _apply(client, project_id, claim, {"steps": [repeat]}, "apply-repeat")
+    assert replay.status_code == 200 and replay.content == applied.content, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert _authority(project_id) == before_replay
+
+
 @pytest.mark.parametrize("result", ["inconclusive", "execution_error"])
 def test_apply_allows_one_reason_limited_retry_per_test_identity(client, result):
     project_id = _new_fixture(client)
@@ -142,6 +239,7 @@ def test_apply_allows_one_reason_limited_retry_per_test_identity(client, result)
         assert _conclude(client, project_id, attempt, step_id, result)["test_result"] == result
 
     _, exhausted = _propose(client, project_id, _fixture_test("exhausted"))
+    assert exhausted.json()["outcome"] == "incomplete"
     assert exhausted.json()["created_steps"] == {}
     assert exhausted.json()["skipped_duplicate_step_keys"] == ["exhausted"]
     _, changed = _propose(client, project_id, _fixture_test("changed") | {"test_condition_fact_ids": ["edition-two"]})
@@ -167,6 +265,47 @@ def test_apply_does_not_reuse_a_result_that_did_not_settle_the_requested_check(c
         )
     _, response = _propose(client, project_id, _fixture_test("fresh-check"))
     assert set(response.json()["created_steps"]) == {"fresh-check"}
+
+
+@pytest.mark.parametrize("confirmed", [False, True], ids=["candidate", "confirmed"])
+def test_apply_counts_a_confirmed_conflict_as_an_unsettled_attempt(client, confirmed):
+    project_id = _new_fixture(client)
+    original = _fixture_test("first")
+    _, first = _propose(client, project_id, original)
+    fact = _conclude(client, project_id, original, first.json()["created_steps"]["first"], "supported")
+    pair = sorted([fact["id"], "scope-peer"])
+    reference = FactEvidenceRef(kind="fact", fact_id="scope-peer")
+    candidate, _, _ = command_evidence(
+        project_id=project_id, actor_id="user:test", submission_key="suggest-fixture-conflict",
+        command=ConflictCandidateCommand(
+            command="conflict_candidate", expected_project_epoch=0, fact_ids=pair,
+            reason="The recorded fixture observations might disagree", evidence_ref=reference,
+        ),
+    )
+    if confirmed:
+        command_evidence(
+            project_id=project_id, actor_id="user:test", submission_key="confirm-fixture-conflict",
+            command=ConfirmConflictCommand(
+                command="confirm_conflict", expected_project_epoch=0, fact_ids=pair,
+                candidate_event_seq=candidate.event_seq,
+                reason="The fixture observations were confirmed to disagree", evidence_ref=reference,
+            ),
+        )
+
+    retry = _fixture_test("retry")
+    _, response = _propose(client, project_id, retry)
+    applied = response.json()
+    if not confirmed:
+        assert applied["outcome"] == "incomplete"
+        assert applied["created_steps"] == {} and applied["skipped_duplicate_step_keys"] == ["retry"]
+        return
+    assert set(applied["created_steps"]) == {"retry"}
+    assert "skipped_duplicate_step_keys" not in applied
+    _conclude(client, project_id, retry, applied["created_steps"]["retry"], "inconclusive")
+    _, exhausted = _propose(client, project_id, _fixture_test("exhausted"))
+    exhausted_commit = exhausted.json()
+    assert exhausted_commit["outcome"] == "incomplete"
+    assert exhausted_commit["created_steps"] == {} and exhausted_commit["skipped_duplicate_step_keys"] == ["exhausted"]
 
 
 @pytest.mark.parametrize("location", ["missing", "other-project", "deleted-after-freeze"])

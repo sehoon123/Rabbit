@@ -2287,6 +2287,12 @@ class PlanDeltaRequest(_StrictPlanModel):
             raise ValueError("mutation targets must not contain duplicates")
         return self
 
+    def is_duplicate_only(self, skipped_keys: list[str] | None) -> bool:
+        return bool(
+            skipped_keys and not self.step_updates and not self.sub_goals
+            and {step.client_key for step in self.steps} == set(skipped_keys)
+        )
+
     @model_serializer(mode="wrap")
     def serialize_compatibly(self, handler):
         data = handler(self)

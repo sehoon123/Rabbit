@@ -211,7 +211,7 @@ def _sync_finding_projection(
     ).fetchone()
     if row is None:
         return False
-    severity = str(row["severity"])
+    severity = str(row["severity"]).lower()
     fact_id = str(row["fact_id"] or "").strip()
     if not is_reportable_finding(str(row["kind"]), severity, fact_id):
         conn.execute(
@@ -234,7 +234,7 @@ def _sync_finding_projection(
         "fact_id": fact_id,
         "title": title,
         "description": description,
-        "severity": severity.lower(),
+        "severity": severity,
         "discovered_at": str(row["created_at"]),
         "source_intent_id": step_id,
         "source_intent_description": str(producer["description"]) if producer is not None else None,

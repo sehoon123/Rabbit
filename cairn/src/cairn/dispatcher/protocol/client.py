@@ -353,14 +353,19 @@ def validate_plan_commit_response(
     expected_goal_keys = {
         change.client_key for change in delta.sub_goals if hasattr(change, "client_key")
     }
-    is_terminal_limitation = delta.no_op is not None and delta.no_op.kind == "terminal_limitation"
+    if delta.no_op is not None and delta.no_op.kind == "terminal_limitation":
+        expected_outcomes = {"incomplete"}
+    elif delta.is_duplicate_only(commit.skipped_duplicate_step_keys):
+        expected_outcomes = {"planned", "incomplete"}
+    else:
+        expected_outcomes = {"planned"}
     advances_planning = bool(commit.created_steps or delta.step_updates or delta.sub_goals or delta.completion)
     if (
         not returned.same_fence(identity)
         or commit.execution_id != identity.execution_id
         or commit.project.id != project_id
         or commit.project.decide is not None
-        or commit.outcome != ("incomplete" if is_terminal_limitation else "planned")
+        or commit.outcome not in expected_outcomes
         or reported_step_keys != expected_step_keys
         or set(commit.created_goals) != expected_goal_keys
         or commit.acknowledged_knowledge_revision != identity.knowledge_revision
