@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 import base64
+import socket
+import threading
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection, HTTPResponse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from cairn.egress_proxy import ProxyHandler, ScopeAuthorizer, proxy_credentials
+import pytest
+
+from cairn.egress_proxy import ProxyHandler, ProxyServer, ScopeAuthorizer, proxy_credentials
 
 
 def _basic(project_id: str, token: str) -> str:
@@ -49,6 +56,114 @@ def test_startup_scope_only_allows_model_providers(tmp_path: Path):
 
     assert authorizer.allowed("__startup__", "vsllm.com", 443)
     assert not authorizer.allowed("__startup__", "10.102.35.135", 80)
+
+
+class _Origin(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Trailer", "X-Origin-Note")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(b"3\r\none\r\n3\r\ntwo\r\n0\r\nX-Origin-Note: done\r\n\r\n")
+
+    def do_POST(self):
+        if "Transfer-Encoding" in self.headers:
+            self.send_error(400, "expected decoded request")
+            return
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@contextmanager
+def _serving(server):
+    with server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.fixture
+def proxied_origin(tmp_path, monkeypatch):
+    with _serving(ThreadingHTTPServer(("127.0.0.1", 0), _Origin)) as origin:
+        host, port = origin.server_address
+        authorizer = ScopeAuthorizer(tmp_path, "test-secret", set())
+        monkeypatch.setattr(authorizer, "allowed", lambda project, h, p: (project, h, p) == ("test", host, port))
+        with _serving(ProxyServer(("127.0.0.1", 0), authorizer, connect_timeout=2, read_timeout=2)) as proxy:
+            with closing(HTTPConnection(*proxy.server_address, timeout=3)) as client:
+                yield client, f"http://{host}:{port}/", {"Proxy-Authorization": _basic("test", "test-secret")}
+
+
+def test_chunked_response_completes_downstream(proxied_origin):
+    client, url, headers = proxied_origin
+    client.request("GET", url, headers=headers)
+    with client.getresponse() as response:
+        assert response.status == 200
+        assert response.read() == b"onetwo"
+        assert response.chunked
+        assert response.getheader("Trailer") is None
+
+
+def test_chunked_response_to_http10_is_close_delimited(proxied_origin):
+    client, url, headers = proxied_origin
+    with socket.create_connection((client.host, client.port), timeout=3) as sock:
+        request = f"GET {url} HTTP/1.0\r\nProxy-Authorization: {headers['Proxy-Authorization']}\r\n\r\n"
+        sock.sendall(request.encode("ascii"))
+        with HTTPResponse(sock) as response:
+            response.begin()
+            assert response.status == 200
+            assert response.getheader("Transfer-Encoding") is None
+            assert response.getheader("Connection") == "close"
+            assert response.read() == b"onetwo"
+
+
+def test_chunked_post_arrives_decoded_at_origin(proxied_origin):
+    client, url, headers = proxied_origin
+    client.request(
+        "POST", url, body=b"2;note=first\r\n\xffA\r\n3\r\n\r\nB\r\n0\r\nX-Note: done\r\n\r\n",
+        headers={**headers, "Transfer-Encoding": "chunked", "Trailer": "X-Note"},
+    )
+    with client.getresponse() as response:
+        assert response.status == 200
+        assert response.read() == b"\xffA\r\nB"
+    # The receiver consumed the entire trailer section, not the next request.
+    client.request("GET", url, headers=headers)
+    with client.getresponse() as response:
+        assert response.status == 200
+        assert response.read() == b"onetwo"
+
+
+@pytest.mark.parametrize("size", [0, 128 * 1024 + 1], ids=["empty", "spooled"])
+def test_chunked_post_forwards_actual_content_length(proxied_origin, size):
+    client, url, headers = proxied_origin
+    body = b"z" * size
+    client.request("POST", url, body=iter([body]), headers=headers, encode_chunked=True)
+    with client.getresponse() as response:
+        assert response.status == 200
+        assert response.read() == body
+
+
+@pytest.mark.parametrize(("framing", "body"), [
+    ({"Transfer-Encoding": "chunked", "Content-Length": "0"}, b"0\r\n\r\n"),
+    ({"Transfer-Encoding": "gzip, chunked"}, b"0\r\n\r\n"),
+    ({"Transfer-Encoding": "chunked"}, b"not-hex\r\n"),
+    ({"Transfer-Encoding": "chunked"}, b"0\r\ninvalid-trailer\r\n\r\n"),
+], ids=["conflicting-length", "unsupported-coding", "invalid-size", "invalid-trailer"])
+def test_invalid_chunked_request_is_rejected(proxied_origin, framing, body):
+    client, url, headers = proxied_origin
+    client.request("POST", url, body=body, headers={**headers, **framing})
+    with client.getresponse() as response:
+        assert response.status == 400
+        assert response.will_close
 
 
 def test_response_stream_ignores_client_disconnect():

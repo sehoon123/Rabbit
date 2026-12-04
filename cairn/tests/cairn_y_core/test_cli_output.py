@@ -33,6 +33,20 @@ def _container_process(chunks) -> ManagedProcess:
     return ManagedProcess(container, ["unused"], {})
 
 
+@pytest.mark.parametrize("split", range(len("출력".encode("utf-8")) + 1))
+def test_managed_process_preserves_split_utf8_in_demuxed_streams(split: int) -> None:
+    stdout = "출력".encode("utf-8")
+    stderr = "오류".encode("utf-8")
+    process = _container_process([
+        (stdout[:split], None), (None, stderr[:split]),
+        (stdout[split:], None), (None, stderr[split:]),
+    ])
+    process.start()
+    result = process.communicate(timeout=5)
+    assert result.pipes_drained
+    assert (result.stdout, result.stderr) == ("출력", "오류")
+
+
 def _digest(log):
     digest = hashlib.sha256()
     while chunk := log.read(_BLOCK_BYTES):

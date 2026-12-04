@@ -8,10 +8,14 @@ import http.client
 import ipaddress
 import logging
 import os
-from pathlib import Path
+import re
 import selectors
 import socket
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import SpooledTemporaryFile
+from typing import BinaryIO
 from urllib.parse import SplitResult, urlsplit
 
 import yaml
@@ -20,6 +24,8 @@ from cairn.project_scope import LOCAL_HOST_ALIASES, extract_target_tokens
 
 
 LOG = logging.getLogger("rabbit-egress-proxy")
+_IO_BLOCK_BYTES = 64 * 1024
+_MAX_CHUNK_METADATA_BYTES = 64 * 1024
 HOP_BY_HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -27,6 +33,7 @@ HOP_BY_HOP_HEADERS = {
     "proxy-authorization",
     "proxy-connection",
     "te",
+    "trailer",
     "trailers",
     "transfer-encoding",
     "upgrade",
@@ -39,6 +46,40 @@ BLOCKED_NETWORKS = (
     ipaddress.ip_network("224.0.0.0/4"),
     ipaddress.ip_network("ff00::/8"),
 )
+
+
+def _read_chunk_line(source: BinaryIO) -> bytes:
+    line = source.readline(_MAX_CHUNK_METADATA_BYTES + 1)
+    if len(line) > _MAX_CHUNK_METADATA_BYTES or not line.endswith(b"\r\n"):
+        raise ValueError("invalid chunk line")
+    return line[:-2]
+
+
+def _decode_chunked_request(source: BinaryIO, body: BinaryIO) -> None:
+    while True:
+        size = _read_chunk_line(source).partition(b";")[0].rstrip(b" \t")
+        if not re.fullmatch(rb"[0-9a-fA-F]+", size):
+            raise ValueError("invalid chunk size")
+        remaining = int(size, 16)
+        if remaining == 0:
+            break
+        while remaining:
+            part = source.read(min(remaining, _IO_BLOCK_BYTES))
+            if not part:
+                raise ValueError("incomplete chunk")
+            body.write(part)
+            remaining -= len(part)
+        if source.read(2) != b"\r\n":
+            raise ValueError("invalid chunk terminator")
+
+    # Discard trailers on this hop, including their terminating blank line.
+    trailer_bytes = 0
+    while line := _read_chunk_line(source):
+        trailer_bytes += len(line) + 2
+        if trailer_bytes > _MAX_CHUNK_METADATA_BYTES:
+            raise ValueError("chunk trailers too large")
+        if not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t\x20-\x7e\x80-\xff]*", line):
+            raise ValueError("invalid chunk trailer")
 
 
 def proxy_credentials(project_id: str, token: str) -> tuple[str, str]:
@@ -183,47 +224,85 @@ class ProxyHandler(BaseHTTPRequestHandler):
         project_id = self._authorize(target.hostname, port)
         if project_id is None:
             return
-        body = b""
-        content_length = self.headers.get("Content-Length")
-        if content_length:
-            try:
-                body = self.rfile.read(int(content_length))
-            except ValueError:
-                self.send_error(400, "invalid content-length")
-                return
+        headers = self._request_headers(target)
         connection_cls = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-        try:
-            upstream = connection_cls(target.hostname, port, timeout=self.server.read_timeout)
-            upstream.request(
-                self.command,
-                self._target_path(target),
-                body=body if body else None,
-                headers=self._request_headers(target),
-            )
-            response = upstream.getresponse()
-        except Exception as exc:
-            LOG.warning("request failed project=%s target=%s error=%s", project_id, target.geturl(), exc)
-            self.send_error(502, "upstream request failed")
-            return
-        try:
-            self.send_response(response.status, response.reason)
-            for key, value in response.getheaders():
-                if key.lower() not in HOP_BY_HOP_HEADERS:
-                    self.send_header(key, value)
-            self.end_headers()
-            self._stream_response(response)
-        finally:
-            upstream.close()
+        with ExitStack() as resources:
+            try:
+                body = self._read_request_body(headers, resources)
+            except (ValueError, OverflowError):
+                self.send_error(400, "invalid request body framing")
+                return
+            try:
+                upstream = connection_cls(target.hostname, port, timeout=self.server.read_timeout)
+                resources.callback(upstream.close)
+                upstream.request(self.command, self._target_path(target), body=body, headers=headers)
+                response = upstream.getresponse()
+                resources.callback(response.close)
+            except Exception as exc:
+                LOG.warning("request failed project=%s target=%s error=%s", project_id, target.geturl(), exc)
+                self.send_error(502, "upstream request failed")
+                return
+            self._forward_response(response)
 
-    def _stream_response(self, response: http.client.HTTPResponse) -> None:
+    def _read_request_body(self, headers: dict[str, str], resources: ExitStack) -> bytes | BinaryIO | None:
+        encodings = self.headers.get_all("Transfer-Encoding", [])
+        lengths = self.headers.get_all("Content-Length", [])
+        if encodings:
+            if lengths or len(encodings) != 1 or encodings[0].strip().lower() != "chunked":
+                raise ValueError("unsupported or conflicting transfer encoding")
+            body = resources.enter_context(SpooledTemporaryFile(max_size=_IO_BLOCK_BYTES))
+            _decode_chunked_request(self.rfile, body)
+            headers["Content-Length"] = str(body.tell())
+            body.seek(0)
+            return body
+        if not lengths:
+            return None
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+            raise ValueError("invalid content-length")
+        length = int(lengths[0])
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise ValueError("incomplete request body")
+        return data
+
+    def _forward_response(self, response: http.client.HTTPResponse) -> None:
+        encodings = response.headers.get_all("Transfer-Encoding", [])
+        if encodings and (len(encodings) != 1 or not response.chunked):
+            self.send_error(502, "unsupported upstream transfer encoding")
+            return
+        has_body = self.command != "HEAD" and response.status >= 200 and response.status not in (204, 304)
+        chunked = response.chunked and has_body and self.request_version == "HTTP/1.1"
+        self.send_response(response.status, response.reason)
+        for key, value in response.getheaders():
+            name = key.lower()
+            if name in HOP_BY_HOP_HEADERS:
+                continue
+            if name == "content-length" and (response.chunked or response.length is None):
+                continue
+            self.send_header(key, value)
+        # HTTPResponse.read() returns dechunked bytes. Give this hop its own boundary.
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+        elif has_body and response.length is None:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if has_body:
+            self._stream_response(response, chunked=chunked)
+
+    def _stream_response(self, response: http.client.HTTPResponse, *, chunked: bool = False) -> None:
         try:
-            while True:
-                chunk = response.read(64 * 1024)
-                if not chunk:
-                    break
+            while chunk := response.read(_IO_BLOCK_BYTES):
+                if chunked:
+                    chunk = b"%x\r\n" % len(chunk) + chunk + b"\r\n"
                 self.wfile.write(chunk)
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
         except (BrokenPipeError, ConnectionResetError):
-            LOG.debug("client disconnected while receiving proxied response")
+            self.close_connection = True
+            LOG.debug("connection closed while streaming proxied response")
+        except (http.client.HTTPException, TimeoutError) as exc:
+            self.close_connection = True
+            LOG.warning("upstream response interrupted: %s", exc)
 
     def _resolve_target(self) -> SplitResult | None:
         parsed = urlsplit(self.path)
