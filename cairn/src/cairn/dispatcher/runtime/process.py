@@ -99,9 +99,10 @@ class ManagedProcess:
         self._timed_out = False
         self._cancel_reason: str | None = None
         self._read_error: str | None = None
-        self._done = threading.Event()
         self._request_lock = threading.Lock()
-        self._stop_requested = False
+        self._stop_lock = threading.Lock()
+        self._stop_deadline: float | None = None
+        self._stopper: threading.Thread | None = None
 
     def capture_pi_cli_response(self) -> None:
         self._stdout.use_pi_jsonl()
@@ -111,8 +112,9 @@ class ManagedProcess:
             raise ProcessStartRejected("worker process admission rejected")
         # exec_create only prepares the handle; the reader owns the start request.
         with self._request_lock:
-            if self._stop_requested:
-                raise ProcessStartRejected("worker process start was cancelled")
+            with self._stop_lock:
+                if self._stop_deadline is not None:
+                    raise ProcessStartRejected("worker process start was cancelled")
             exec_info = self._api.exec_create(
                 self._container.id,
                 self.command,
@@ -129,28 +131,27 @@ class ManagedProcess:
     def communicate(self, timeout: float | None) -> ProcessResult:
         assert self._reader is not None
         self._reader.join(timeout=timeout)
+        stop_finished = True
         if self._reader.is_alive():
             self._timed_out = True
-            self.kill()
-            self._reader.join(timeout=EXEC_KILL_JOIN_TIMEOUT_SECONDS)
-        if self._reader.is_alive():
-            if self._returncode is None:
-                self._returncode = 137
-            self._done.set()
-        self._done.wait(timeout=0)
-        drained = self._streams_drained and not self._reader.is_alive()
+            deadline, stop_finished = self._request_stop(None)
+            self._reader.join(timeout=max(0.0, deadline - time.monotonic()))
+        settled = stop_finished and not self._reader.is_alive()
+        drained = settled and self._streams_drained
+        returncode = self._returncode if settled else None
+        cancel_reason = self._cancel_reason
         stdout, stdout_overflow = self._stdout.finish(complete=drained)
         stderr, stderr_overflow = self._stderr.finish(complete=drained, fallback=self._read_error)
         return ProcessResult(
-            returncode=self._returncode if self._returncode is not None else 1,
+            returncode=returncode if returncode is not None else (137 if self._timed_out else 1),
             stdout=stdout,
             stderr=stderr,
             stdout_overflow=stdout_overflow,
             stderr_overflow=stderr_overflow,
             timed_out=self._timed_out,
-            cancelled=self._cancel_reason is not None,
-            cancel_reason=self._cancel_reason,
-            reaped=self._returncode_observed,
+            cancelled=cancel_reason is not None,
+            cancel_reason=cancel_reason,
+            reaped=settled and self._returncode_observed,
             pipes_drained=drained,
             processes_remaining=None,
         )
@@ -161,13 +162,28 @@ class ManagedProcess:
     def cancel(self, reason: str) -> None:
         self._request_stop(reason)
 
-    def _request_stop(self, reason: str | None) -> None:
-        with self._request_lock:
-            self._stop_requested = True
+    def _request_stop(self, reason: str | None) -> tuple[float, bool]:
+        # Latch the launch veto without waiting for Docker. Every Stop waiter
+        # and the stream reader share the first request's cleanup deadline.
+        with self._stop_lock:
+            if self._stop_deadline is None:
+                self._stop_deadline = time.monotonic() + EXEC_KILL_JOIN_TIMEOUT_SECONDS
+            deadline = self._stop_deadline
             if self._cancel_reason is None:
                 self._cancel_reason = reason
             if not self._exec_start_attempted:
-                return
+                return deadline, True
+            if self._stopper is None or not self._stopper.is_alive():
+                self._stopper = threading.Thread(target=self._stop_started_exec, daemon=True)
+                self._stopper.start()
+            stopper = self._stopper
+        stopper.join(timeout=max(0.0, deadline - time.monotonic()))
+        return deadline, not stopper.is_alive()
+
+    def _stop_started_exec(self) -> None:
+        # Do not inspect before the winning start RPC returns. If a caller's
+        # wait expires, this thread can still attempt Stop after Docker responds.
+        with self._request_lock:
             exec_id = self._exec_id
             assert exec_id is not None
         try:
@@ -188,11 +204,11 @@ class ManagedProcess:
         stream: Any | None = None
         try:
             with self._request_lock:
-                if self._stop_requested:
-                    return
-                # Fence the start request, not the stream iteration. A lost response
-                # is not proof that Docker did not start the target.
-                self._exec_start_attempted = True
+                with self._stop_lock:
+                    if self._stop_deadline is not None:
+                        return
+                    # A lost response is not proof that Docker did not start the target.
+                    self._exec_start_attempted = True
                 stream = self._api.exec_start(
                     self._exec_id,
                     detach=False,
@@ -212,7 +228,6 @@ class ManagedProcess:
         finally:
             self._close_stream(stream)
             self._returncode, self._returncode_observed = self._resolve_exit_code()
-            self._done.set()
 
     @staticmethod
     def _close_stream(stream: Any | None) -> None:

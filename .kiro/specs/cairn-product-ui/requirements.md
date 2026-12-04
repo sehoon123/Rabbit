@@ -31,7 +31,7 @@ This document defines the requirements for transforming Rabbit from a developer-
 1. WHEN a registration request is submitted with a valid username and password, THE Auth_Service SHALL create a new User record and return a Session token that expires after 24 hours
 2. IF a registration request is submitted with a username that already exists (compared case-insensitively), THEN THE Auth_Service SHALL reject the request with a conflict error indicating the username is taken
 3. THE Auth_Service SHALL store passwords using bcrypt hashing with a minimum cost factor of 12
-4. IF a registration request is submitted with a password shorter than 8 characters or longer than 72 characters, THEN THE Auth_Service SHALL reject the request with a validation error indicating the password length requirement
+4. IF a registration request is submitted with a password shorter than 8 characters or larger than 72 UTF-8 bytes, THEN THE Auth_Service SHALL reject the request with a validation error indicating the password length requirement
 5. THE Auth_Service SHALL enforce username uniqueness using case-insensitive comparison
 6. IF a registration request is submitted with a username shorter than 3 characters, longer than 32 characters, or containing characters other than letters, digits, hyphens, and underscores, THEN THE Auth_Service SHALL reject the request with a validation error indicating the username format requirement
 7. IF a registration request is submitted with a missing or empty username or password field, THEN THE Auth_Service SHALL reject the request with a validation error indicating the required fields
@@ -67,7 +67,7 @@ This document defines the requirements for transforming Rabbit from a developer-
 
 #### Acceptance Criteria
 
-1. WHEN a password change request is submitted with the correct current password and a new password that meets the password policy (minimum 8 characters, at least one uppercase letter, one lowercase letter, one digit, one special character, and maximum 128 characters), THE Auth_Service SHALL update the stored password hash and return a success confirmation to the User
+1. WHEN a password change request is submitted with the correct current password and a new password that meets the password policy (minimum 8 characters, maximum 72 UTF-8 bytes, and at least one uppercase letter, one lowercase letter, one digit, and one special character), THE Auth_Service SHALL update the stored password hash and return a success confirmation to the User
 2. IF a password change request is submitted with an incorrect current password, THEN THE Auth_Service SHALL reject the request with an error indicating invalid current credentials and SHALL NOT modify the stored password
 3. WHEN a password is changed successfully, THE Auth_Service SHALL invalidate all other active Sessions for that User
 4. IF a password change request is submitted with a new password that does not meet the password policy, THEN THE Auth_Service SHALL reject the request with an error indicating the password validation failure and SHALL NOT modify the stored password

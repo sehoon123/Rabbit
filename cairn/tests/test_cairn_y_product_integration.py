@@ -435,6 +435,32 @@ def test_report_agent_fingerprints_only_the_finding_and_linked_evidence(temp_db,
     assert json.loads(process[0])[-1]["description"] == "Updated linked outcome"
 
 
+def test_report_agent_reuses_enriched_findings_after_restart(temp_db, monkeypatch, report_sweep):
+    _seed_project(with_step=False)
+    client = _client(temp_db)
+    finding_ids = {
+        _native_finding(client, fact_id="origin", title=title) for title in ("First", "Second")
+    }
+    calls = []
+
+    def analyze(material, _profile):
+        finding_id = material["findings"][0]["id"]
+        calls.append(finding_id)
+        return [{"finding_id": finding_id, "title": "Prepared report entry"}]
+
+    monkeypatch.setattr(report_agent_service, "_resolve_report_composer_profile", object)
+    monkeypatch.setattr(report_agent_service, "_analyze_with_model", analyze)
+    report_sweep()
+    assert len(calls) == 2 and set(calls) == finding_ids
+    calls.clear()
+
+    # Restart with no volatile projection or model-call history.
+    monkeypatch.setattr(report_agent_service, "_projection_fingerprints", {})
+    monkeypatch.setattr(report_agent_service, "_successful_fingerprints", {})
+    report_sweep()
+    assert calls == []
+
+
 def test_fact_text_alone_is_not_sent_as_a_report_candidate(temp_db, monkeypatch, report_sweep):
     _seed_project(with_step=False)
     monkeypatch.setattr(report_agent_service, "_resolve_report_composer_profile", object)
@@ -505,6 +531,7 @@ def _finding_write_state() -> dict[str, list[tuple]]:
     pytest.param("url", {}, id="url-object"),
     pytest.param("report_enrichment", True, id="report-enrichment-boolean"),
     pytest.param("report_enrichment", {"remediation": True}, id="report-enrichment-remediation-boolean"),
+    pytest.param("report_enrichment", {"_evidence_fingerprint": "0" * 64}, id="report-enrichment-server-fingerprint"),
 ])
 def test_finding_write_rejects_invalid_reserved_fields_without_mutating_state(temp_db, entrypoint, field, value):
     _seed_project(with_step=entrypoint == "conclude")

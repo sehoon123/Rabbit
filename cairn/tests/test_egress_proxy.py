@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import socket
 import threading
 from contextlib import closing, contextmanager
-from http.client import HTTPConnection, HTTPResponse
+from http.client import HTTPConnection, HTTPMessage, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryFile
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -150,6 +155,56 @@ def test_chunked_post_forwards_actual_content_length(proxied_origin, size):
     with client.getresponse() as response:
         assert response.status == 200
         assert response.read() == body
+
+
+@pytest.mark.parametrize("delta", [-1, 1], ids=["under-ceiling", "over-ceiling"])
+def test_chunked_post_enforces_total_decoded_ceiling(monkeypatch, tmp_path, delta):
+    size = 64 * 1024 * 1024 + delta
+    block = b"z" * (64 * 1024)
+    blocks, tail = divmod(size, len(block))
+    encoded_block = b"%x\r\n" % len(block) + block + b"\r\n"
+    handler = ProxyHandler.__new__(ProxyHandler)
+    handler.command = "POST"
+    handler.path = "http://fixture.invalid/"
+    handler.request_version = "HTTP/1.1"
+    handler.requestline = f"POST {handler.path} HTTP/1.1"
+    handler.client_address = ("127.0.0.1", 0)
+    handler.close_connection = False
+    handler.headers = HTTPMessage()
+    handler.headers["Transfer-Encoding"] = "chunked"
+    handler.wfile = BytesIO()
+    handler.server = SimpleNamespace(read_timeout=1)
+    monkeypatch.setattr(handler, "_authorize", lambda *_: "test")
+
+    def receive(method, path, body, headers):
+        assert (method, path, headers["Content-Length"]) == ("POST", "/", str(size))
+        assert sum(len(part) for part in iter(lambda: body.read(len(block)), b"")) == size
+
+    upstream = Mock()
+    upstream.request.side_effect = receive
+    upstream.getresponse.return_value = SimpleNamespace(
+        status=200, reason="OK", headers=HTTPMessage(), chunked=False, length=0,
+        getheaders=lambda: [("Content-Length", "0")], read=lambda _size: b"", close=lambda: None,
+    )
+    connect = Mock(return_value=upstream)
+    monkeypatch.setattr(http.client, "HTTPConnection", connect)
+
+    with TemporaryFile(dir=tmp_path) as client_body:
+        for _ in range(blocks):
+            client_body.write(encoded_block)
+        client_body.write(b"%x\r\n" % tail + block[:tail] + b"\r\n0\r\n\r\n")
+        client_body.seek(0)
+        handler.rfile = client_body
+        handler._forward_http()
+
+    if delta > 0:
+        connect.assert_not_called()
+        assert handler.wfile.getvalue().startswith(b"HTTP/1.1 413 chunked request body exceeds ")
+        assert handler.close_connection
+    else:
+        upstream.request.assert_called_once()
+        upstream.getresponse.assert_called_once()
+        assert handler.wfile.getvalue().startswith(b"HTTP/1.1 200 OK\r\n")
 
 
 @pytest.mark.parametrize(("framing", "body"), [

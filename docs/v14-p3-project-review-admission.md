@@ -351,6 +351,12 @@ the opt-in off until scans are bounded and can run outside the writer reservatio
 with a short recheck before persisting a hold, and repeated policy-failure logs
 are rate-limited. These mitigations are future work.
 
+**Known disabled-account session limitation.** Setting `users.disabled` blocks
+new logins only. Existing sessions remain authenticated and eligible for sliding
+renewal until logout, expiry, or password-change session invalidation. A password
+change invalidates the user's other sessions, not the one used to change the
+password. There is currently no account-deactivation UI.
+
 **Audit consistency.** The first membership/instance lookup in the explicit
 SQLite `BEGIN` pins the committed snapshot, including WAL. Step classifications,
 Fact supersession and dispute history, counts, project epoch/event sequence and

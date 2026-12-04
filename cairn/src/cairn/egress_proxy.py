@@ -26,6 +26,7 @@ from cairn.project_scope import LOCAL_HOST_ALIASES, extract_target_tokens
 LOG = logging.getLogger("rabbit-egress-proxy")
 _IO_BLOCK_BYTES = 64 * 1024
 _MAX_CHUNK_METADATA_BYTES = 64 * 1024
+_MAX_CHUNKED_REQUEST_BYTES = 64 * 1024 * 1024
 HOP_BY_HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -55,7 +56,13 @@ def _read_chunk_line(source: BinaryIO) -> bytes:
     return line[:-2]
 
 
+class _ChunkedRequestTooLarge(ValueError):
+    pass
+
+
 def _decode_chunked_request(source: BinaryIO, body: BinaryIO) -> None:
+    """Spool a chunked request up to a cumulative 64 MiB of decoded body bytes."""
+    decoded_bytes = 0
     while True:
         size = _read_chunk_line(source).partition(b";")[0].rstrip(b" \t")
         if not re.fullmatch(rb"[0-9a-fA-F]+", size):
@@ -67,6 +74,9 @@ def _decode_chunked_request(source: BinaryIO, body: BinaryIO) -> None:
             part = source.read(min(remaining, _IO_BLOCK_BYTES))
             if not part:
                 raise ValueError("incomplete chunk")
+            decoded_bytes += len(part)
+            if decoded_bytes > _MAX_CHUNKED_REQUEST_BYTES:
+                raise _ChunkedRequestTooLarge
             body.write(part)
             remaining -= len(part)
         if source.read(2) != b"\r\n":
@@ -229,6 +239,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         with ExitStack() as resources:
             try:
                 body = self._read_request_body(headers, resources)
+            except _ChunkedRequestTooLarge:
+                self.send_error(413, f"chunked request body exceeds {_MAX_CHUNKED_REQUEST_BYTES} bytes")
+                return
             except (ValueError, OverflowError):
                 self.send_error(400, "invalid request body framing")
                 return

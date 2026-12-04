@@ -15,7 +15,7 @@ import threading
 from typing import Any
 
 from cairn.server.db import get_conn
-from cairn.server.finding_data import decode_finding_data
+from cairn.server.finding_data import REPORT_ENRICHMENT_FINGERPRINT, decode_finding_data
 from cairn.server.finding_projection import sync_changed_project_findings
 from cairn.server.services import check_project_mutable
 from cairn.server.report_composer_service import (
@@ -31,7 +31,7 @@ _stop = threading.Event()
 _wake = threading.Event()
 _thread: threading.Thread | None = None
 _projection_fingerprints: dict[str, dict[str, bytes]] = {}
-_successful_fingerprints: dict[tuple[str, str], bytes] = {}
+_successful_fingerprints: dict[tuple[str, str], str] = {}
 
 
 def start_report_agent() -> None:
@@ -103,11 +103,11 @@ def _sync_changed_projects() -> None:
             ):
                 key = (project_id, row["id"])
                 active_findings.add(key)
-                material = _load_finding_material(conn, project_id, row)
+                material, stored_fingerprint = _load_finding_material(conn, project_id, row)
                 fingerprint = hashlib.sha256(
                     json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
-                ).digest()
-                if _successful_fingerprints.get(key) != fingerprint:
+                ).hexdigest()
+                if fingerprint != stored_fingerprint and fingerprint != _successful_fingerprints.get(key):
                     pending.append((key, fingerprint, material))
         for key, fingerprint, material in pending:
             if _stop.is_set():
@@ -117,7 +117,7 @@ def _sync_changed_projects() -> None:
                 continue
             scoped = [item for item in enrichments if str(item.get("finding_id") or "").strip() == key[1]]
             if scoped:
-                _apply_enrichments(project_id, scoped)
+                _apply_enrichments(project_id, scoped, evidence_fingerprints={key[1]: fingerprint})
             _successful_fingerprints[key] = fingerprint
             LOG.info("보고서 보강 완료: 프로젝트=%s 보강 기록=%s", project_id, len(scoped))
     for key in _successful_fingerprints.keys() - active_findings:
@@ -126,10 +126,11 @@ def _sync_changed_projects() -> None:
 
 def _load_finding_material(
     conn: sqlite3.Connection, project_id: str, row: sqlite3.Row,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str | None]:
     finding = dict(row)
     data = decode_finding_data(finding.pop("data_json"))
-    data.pop("report_enrichment", None)  # Presentation output is not model input.
+    enrichment = data.pop("report_enrichment", None)  # Presentation output is not model input.
+    fingerprint = enrichment.get(REPORT_ENRICHMENT_FINGERPRINT) if isinstance(enrichment, dict) else None
     finding["data"] = data
     step_id = finding.pop("source_intent_id")
     steps = conn.execute(
@@ -155,13 +156,14 @@ def _load_finding_material(
             "SELECT id, fact_id, kind, filename, sha256 FROM report_evidence_artifacts "
             "WHERE project_id = ? AND fact_id IN (SELECT value FROM json_each(?)) ORDER BY id", scope,
         ).fetchall()
-    return {
+    material = {
         "project": {"id": project_id},
         "facts": [dict(fact) for fact in facts],
         "steps": [dict(step) for step in steps],
         "findings": [finding],
         "evidence_artifacts": [dict(artifact) for artifact in artifacts],
     }
+    return material, fingerprint if isinstance(fingerprint, str) else None
 
 
 def _analyze_with_model(material: dict[str, Any], profile) -> list[dict[str, Any]] | None:
@@ -187,7 +189,10 @@ def _analyze_with_model(material: dict[str, Any], profile) -> list[dict[str, Any
     return [item for item in payload["enrichments"] if isinstance(item, dict)]
 
 
-def _apply_enrichments(project_id: str, enrichments: list[dict[str, Any]]) -> None:
+def _apply_enrichments(
+    project_id: str, enrichments: list[dict[str, Any]], *,
+    evidence_fingerprints: dict[str, str] | None = None,
+) -> None:
     with get_conn() as conn:
         check_project_mutable(conn, project_id)
         for item in enrichments:
@@ -218,6 +223,8 @@ def _apply_enrichments(project_id: str, enrichments: list[dict[str, Any]]) -> No
             evidence_status = str(item.get("evidence_status") or "").strip()
             if evidence_status in {"complete", "needs_proof"}:
                 enrichment["evidence_status"] = evidence_status
+            if evidence_fingerprints is not None and finding_id in evidence_fingerprints:
+                enrichment[REPORT_ENRICHMENT_FINGERPRINT] = evidence_fingerprints[finding_id]
 
             data = decode_finding_data(row["data_json"])
             if data.get("report_enrichment") == enrichment:

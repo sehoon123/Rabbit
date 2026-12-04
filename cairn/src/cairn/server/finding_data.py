@@ -57,10 +57,14 @@ _ENRICHMENT_FIELDS = TypeAdapter(FindingReportEnrichment)
 _TEXT_LIST = TypeAdapter(_TextList)
 _TEXT_RECORDS = TypeAdapter(_TextRecords)
 _T = TypeVar("_T")
+REPORT_ENRICHMENT_FINGERPRINT = "_evidence_fingerprint"
 
 
 def validate_new_finding_data(data: dict[str, Any]) -> None:
     """Check new writes without coercing or rewriting the original JSON."""
+    enrichment = data.get("report_enrichment")
+    if isinstance(enrichment, dict) and REPORT_ENRICHMENT_FINGERPRINT in enrichment:
+        raise HTTPException(422, "Invalid Finding data.report_enrichment: evidence fingerprint is server-managed")
     try:
         _RESERVED_FIELDS.validate_python(data, strict=True)
     except ValidationError as exc:

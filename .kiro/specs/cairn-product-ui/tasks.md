@@ -18,7 +18,7 @@ Implementation order: authentication system first (all other features depend on 
 
   - [x] 1.2 Create Pydantic models for auth requests and responses
     - Create `cairn/src/cairn/server/models/auth.py` with `RegisterRequest`, `LoginRequest`, `UserResponse`, `PasswordChangeRequest`
-    - Implement validation: username 3-32 chars `[a-zA-Z0-9_-]`, password 8-72 chars for registration, 8-128 chars with complexity for password change
+    - Implement validation: username 3-32 chars `[a-zA-Z0-9_-]`, password at least 8 characters and at most 72 UTF-8 bytes for registration and password change, with additional complexity checks for password change
     - _Requirements: 1.4, 1.6, 1.7, 4.1, 4.4_
 
   - [x] 1.3 Implement the auth router — registration endpoint

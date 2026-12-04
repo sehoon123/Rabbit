@@ -280,7 +280,7 @@ CREATE TABLE IF NOT EXISTS worker_metrics (
 # Auth models
 class RegisterRequest(BaseModel):
     username: str  # 3-32 chars, [a-zA-Z0-9_-]
-    password: str  # 8-72 chars
+    password: str  # At least 8 characters and at most 72 UTF-8 bytes
 
 class LoginRequest(BaseModel):
     username: str
@@ -288,7 +288,7 @@ class LoginRequest(BaseModel):
 
 class PasswordChangeRequest(BaseModel):
     current_password: str
-    new_password: str  # 8-128 chars, 1 upper, 1 lower, 1 digit, 1 special
+    new_password: str  # At least 8 characters, at most 72 UTF-8 bytes; 1 upper, 1 lower, 1 digit, 1 special
 
 class UserResponse(BaseModel):
     user_id: str
@@ -423,7 +423,7 @@ Worker status is determined by:
 
 ### Property 1: Registration creates valid session
 
-*For any* valid username (3-32 chars, `[a-zA-Z0-9_-]`) and valid password (8-72 chars), registering should create a user record and return a session token that expires within 24 hours (±1 second) of creation time.
+*For any* valid username (3-32 chars, `[a-zA-Z0-9_-]`) and valid password (at least 8 characters and at most 72 UTF-8 bytes), registering should create a user record and return a session token that expires within 24 hours (±1 second) of creation time.
 
 **Validates: Requirements 1.1**
 
@@ -441,7 +441,7 @@ Worker status is determined by:
 
 ### Property 4: Invalid registration input rejected
 
-*For any* username that is shorter than 3 characters, longer than 32 characters, or contains characters outside `[a-zA-Z0-9_-]`, OR *for any* password shorter than 8 characters or longer than 72 characters, registration should be rejected with a validation error and no user record should be created.
+*For any* username that is shorter than 3 characters, longer than 32 characters, or contains characters outside `[a-zA-Z0-9_-]`, OR *for any* password shorter than 8 characters or larger than 72 UTF-8 bytes, registration should be rejected with a validation error and no user record should be created.
 
 **Validates: Requirements 1.4, 1.6**
 
@@ -471,7 +471,7 @@ Worker status is determined by:
 
 ### Property 9: Password change round-trip
 
-*For any* authenticated user with a valid current password and a new password meeting the policy (8-128 chars, 1 uppercase, 1 lowercase, 1 digit, 1 special), changing the password should allow login with the new password and reject login with the old password. All other active sessions for that user should be invalidated.
+*For any* authenticated user with a valid current password and a new password meeting the policy (at least 8 characters and at most 72 UTF-8 bytes, with at least one uppercase letter, one lowercase letter, one digit, and one special character), changing the password should allow login with the new password and reject login with the old password. All other active sessions for that user should be invalidated.
 
 **Validates: Requirements 4.1, 4.3**
 

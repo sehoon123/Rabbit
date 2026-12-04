@@ -206,19 +206,21 @@ class CliStreamCapture:
                 return self._snapshot
             if not self._head and fallback:
                 self._append(fallback.encode("utf-8", errors="replace"))
+            error = "incomplete_response" if self._keep_response and not complete else None
             if not self._overflow:
                 text = self._decode(self._head)
                 if len(text.encode("utf-8")) <= CLI_PREVIEW_BYTES:
-                    self._snapshot = text, None
+                    overflow = CliOutputOverflow(None, True, response_error=error) if error else None
+                    self._snapshot = text, overflow
                     return self._snapshot
                 self._open_spill()
             head_limit, tail_limit = self._preview_limits()
             head = self._decode(self._head).encode("utf-8")[:head_limit].decode("utf-8", errors="ignore")
             tail = self._decode(self._tail).encode("utf-8")[-tail_limit:].decode("utf-8", errors="ignore")
-            response, error = self._response.finish() if self._response is not None else (b"", None)
+            response = b""
+            if error is None and self._response is not None:
+                response, error = self._response.finish()
             self._response = None
-            if self._keep_response and not complete:
-                error = "incomplete_response"
             log, self._log = self._log, None
             if log is not None:
                 log.seek(0)
