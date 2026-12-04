@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from cairn.server import db, report_agent_service
 from cairn.server.finding_projection import sync_project_findings
 from cairn.server.report_agent_service import _apply_enrichments, _load_project_material
-from cairn.server.routers import findings, steps
+from cairn.server.routers import findings, steps, vulnerabilities
 
 
 def _host_actor(request: Request) -> None:
@@ -17,11 +17,12 @@ def _host_actor(request: Request) -> None:
     request.state.auth_kind = "internal"
 
 
-def _client(temp_db) -> TestClient:
+def _client(temp_db, *, raise_server_exceptions: bool = True) -> TestClient:
     app = FastAPI()
     app.include_router(steps.router, dependencies=[Depends(_host_actor)])
     app.include_router(findings.router)
-    return TestClient(app)
+    app.include_router(vulnerabilities.router)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def _seed_project(*, with_step: bool = True) -> None:
@@ -269,3 +270,206 @@ def test_fact_text_alone_is_not_sent_as_a_report_candidate(temp_db):
     material = _load_project_material("p1", "Rabbit")
     assert material["facts"]
     assert material["findings"] == []
+
+
+def _finding_write_request(client, entrypoint: str, data: dict) -> tuple[str, dict, dict]:
+    finding = {
+        "title": "Saved record",
+        "description": "Observation from the record",
+        "severity": "low",
+        "kind": "security_vulnerability",
+        "data": data,
+    }
+    if entrypoint == "create":
+        return "/projects/p1/findings", {}, {**finding, "fact_id": "origin"}
+    claim = client.post(
+        "/projects/p1/steps/s001/claim",
+        headers={"Idempotency-Key": "finding-data-claim"},
+        json={"worker": "worker-1"},
+    )
+    assert claim.status_code == 200, claim.text
+    headers = {
+        key: claim.headers[key] for key in (
+            "X-Rabbit-Execution-Id", "X-Rabbit-Project-Epoch", "X-Rabbit-Generation",
+        )
+    }
+    headers["Idempotency-Key"] = "finding-data-conclude"
+    return "/projects/p1/steps/s001/conclude", headers, {
+        "worker": "worker-1", "description": "Read the saved record", "finding": finding,
+    }
+
+
+def _finding_write_state() -> dict[str, list[tuple]]:
+    tables = (
+        "projects", "steps", "executions", "facts", "findings", "vulnerabilities",
+        "vulnerability_identity_material", "events", "receipts",
+    )
+    with db.get_conn() as conn:
+        return {
+            table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+            for table in tables
+        }
+
+
+@pytest.mark.parametrize("entrypoint", ["create", "conclude"])
+@pytest.mark.parametrize(("field", "value"), [
+    pytest.param("evidence", 7, id="evidence-number"),
+    pytest.param("evidence", "one evidence string", id="evidence-string"),
+    pytest.param("evidence", ["retained text", 7], id="evidence-non-text-member"),
+    pytest.param("evidence", None, id="evidence-null"),
+    pytest.param("remediation", True, id="remediation-boolean"),
+    pytest.param("remediation", "one recommendation", id="remediation-string"),
+    pytest.param("remediation", [False], id="remediation-non-text-member"),
+    pytest.param("proof_packets", [7], id="proof-packets-non-object-member"),
+    pytest.param("proof_packets", {"note": "record"}, id="proof-packets-not-a-list"),
+    pytest.param("proof_packets", [{"response": 7}], id="proof-packets-non-text-value"),
+    pytest.param("proof_packets", [{"response": "record"}, {"note": {}}], id="proof-packets-mixed-list"),
+    pytest.param("location", 7, id="location-number"),
+    pytest.param("proof", ["text"], id="proof-list"),
+    pytest.param("impact", True, id="impact-boolean"),
+    pytest.param("endpoint", [], id="endpoint-list"),
+    pytest.param("vulnerability_class", 7, id="class-number"),
+    pytest.param("affected_location", False, id="affected-location-boolean"),
+    pytest.param("input_point", {}, id="input-point-object"),
+    pytest.param("permission_condition", [], id="permission-condition-list"),
+    pytest.param("url", {}, id="url-object"),
+    pytest.param("report_enrichment", True, id="report-enrichment-boolean"),
+    pytest.param("report_enrichment", {"remediation": True}, id="report-enrichment-remediation-boolean"),
+])
+def test_finding_write_rejects_invalid_reserved_fields_without_mutating_state(temp_db, entrypoint, field, value):
+    _seed_project(with_step=entrypoint == "conclude")
+    client = _client(temp_db, raise_server_exceptions=False)
+    path, headers, body = _finding_write_request(client, entrypoint, {field: value})
+    before = _finding_write_state()
+
+    response = client.post(path, headers=headers, json=body)
+
+    assert response.status_code == 422, response.text
+    assert field in response.json()["detail"]
+    assert _finding_write_state() == before
+
+
+@pytest.mark.parametrize("entrypoint", ["create", "conclude"])
+def test_finding_write_preserves_valid_reserved_fields_and_custom_data(temp_db, entrypoint):
+    _seed_project(with_step=entrypoint == "conclude")
+    client = _client(temp_db)
+    packet = {"title": "Saved sample", "request": "Record label", "response": "Stored reply", "note": ""}
+    data = {
+        "evidence": ["  Intact recorded text  ", "한 줄 전체"],
+        "location": "Saved archive", "proof": "Source note", "impact": "One record affected",
+        "remediation": ["Update the archive"], "proof_packets": [packet],
+        "endpoint": "https://example.test/records", "vulnerability_class": "record-exposure",
+        "input_point": None, "permission_condition": "reader", "affected_location": "archive",
+        "url": "https://example.test/records", "report_enrichment": {"title": "Report title"},
+        "custom": {"evidence": 7, "proof_packets": [False, None]},
+    }
+    path, headers, body = _finding_write_request(client, entrypoint, data)
+    response = client.post(path, headers=headers, json=body)
+    assert response.status_code == (201 if entrypoint == "create" else 200), response.text
+    saved, = client.get("/projects/p1/findings").json()
+    assert saved["data"] == data
+    with db.get_conn() as conn:
+        finding, = conn.execute("SELECT data_json FROM findings")
+        projection, = conn.execute("SELECT evidence_json, proof_packets_json FROM vulnerabilities")
+    assert json.loads(finding["data_json"]) == data
+    assert json.loads(projection["evidence_json"]) == [
+        *data["evidence"], data["location"], data["proof"], data["impact"], *data["remediation"],
+    ]
+    assert json.loads(projection["proof_packets_json"]) == [packet]
+    listed, = client.get("/api/vulnerabilities").json()
+    assert listed["finding_id"] == saved["id"]
+    assert set(data["evidence"]) <= set(listed["evidence"])
+    assert listed["proof_packets"] == [packet]
+
+
+@pytest.fixture
+def legacy_reserved_finding_rows(temp_db):
+    _seed_project(with_step=False)
+    client = _client(temp_db, raise_server_exceptions=False)
+    rows = {
+        "legacy string evidence": ({"evidence": "old text", "location": "Saved context"},
+                                   [*dict.fromkeys("oldtext"), "Saved context"]),
+        "legacy numeric packet": ({"evidence": ["Intact note"], "proof_packets": [7],
+                                   "report_enrichment": {"title": "Saved report", "remediation": True}},
+                                  ["Intact note"]),
+        "legacy numeric evidence": ({"evidence": 7, "proof": "Saved excerpt"}, ["Saved excerpt"]),
+        "legacy boolean remediation": ({"remediation": True, "evidence": ["Surviving note"]}, ["Surviving note"]),
+        "healthy finding": ({"evidence": ["Independent note"], "proof_packets": [{"response": "Saved reply"}]},
+                            ["Independent note"]),
+    }
+    originals = {}
+    for title, (data, cached_evidence) in rows.items():
+        created = client.post("/projects/p1/findings", json={
+            "title": title, "description": "Record description", "severity": "low",
+            "kind": "vulnerability", "fact_id": "origin",
+        })
+        assert created.status_code == 201, created.text
+        finding_id = created.json()["id"]
+        originals[finding_id] = json.dumps(data)
+        with db.get_conn() as conn:
+            conn.execute("UPDATE findings SET data_json = ? WHERE id = ?", (originals[finding_id], finding_id))
+            conn.execute(
+                "UPDATE vulnerabilities SET evidence_json = ?, proof_packets_json = ? WHERE finding_id = ?",
+                (json.dumps(cached_evidence), json.dumps(data.get("proof_packets", [])), finding_id),
+            )
+    return client, originals
+
+
+@pytest.mark.parametrize("rebuild_projection", [False, True], ids=["stored-projection", "rebuilt-projection"])
+def test_vulnerability_list_and_summary_keep_legacy_findings_with_malformed_fields(
+    legacy_reserved_finding_rows, rebuild_projection,
+):
+    client, originals = legacy_reserved_finding_rows
+    if rebuild_projection:
+        with db.get_conn() as conn:
+            assert sync_project_findings(conn, "p1") == len(originals)
+            rebuilt = {
+                row["title"]: (json.loads(row["evidence_json"]), json.loads(row["proof_packets_json"]))
+                for row in conn.execute("SELECT title, evidence_json, proof_packets_json FROM vulnerabilities")
+            }
+        assert rebuilt == {
+            "legacy string evidence": (["Saved context"], []),
+            "legacy numeric packet": (["Intact note"], []),
+            "legacy numeric evidence": (["Saved excerpt"], []),
+            "legacy boolean remediation": (["Surviving note"], []),
+            "healthy finding": (["Independent note"], [{"response": "Saved reply"}]),
+        }
+
+    listed = client.get("/api/vulnerabilities", params={"project_id": "p1"})
+    summary = client.get("/api/vulnerabilities/summary")
+    assert listed.status_code == summary.status_code == 200, (listed.text, summary.text)
+    assert summary.json() == {"critical": 0, "high": 0, "medium": 0, "low": len(originals)}
+    assert {row["finding_id"] for row in listed.json()} == set(originals)
+    by_title = {row["title"]: row for row in listed.json()}
+    assert set(by_title["legacy string evidence"]["evidence"]) == {"Record description", "Saved context"}
+    assert "Saved excerpt" in by_title["legacy numeric evidence"]["evidence"]
+    assert "Surviving note" in by_title["legacy boolean remediation"]["evidence"]
+    packet_row = by_title["legacy numeric packet"]
+    assert "Intact note" in packet_row["evidence"]
+    assert packet_row["proof_packets"] == []
+    assert by_title["healthy finding"]["proof_packets"][0]["response"] == "Saved reply"
+    report = client.get(f"/api/vulnerabilities/{packet_row['id']}/report")
+    assert report.status_code == 200, report.text
+    assert report.json()["title"] == "Saved report"
+    native = client.get("/projects/p1/findings")
+    assert native.status_code == 200, native.text
+    assert {row["id"]: row["data"] for row in native.json()} == {
+        key: json.loads(value) for key, value in originals.items()
+    }
+    with db.get_conn() as conn:
+        assert dict(conn.execute("SELECT id, data_json FROM findings")) == originals
+
+
+def test_conclude_replays_legacy_finding_data_byte_exactly(temp_db, monkeypatch):
+    _seed_project()
+    client = _client(temp_db)
+    path, headers, body = _finding_write_request(client, "conclude", {"evidence": "legacy text"})
+    # Seed a receipt created before the fresh-write validator existed.
+    with monkeypatch.context() as patch:
+        patch.setattr(steps, "validate_new_finding_data", lambda _data: None, raising=False)
+        first = client.post(path, headers=headers, json=body)
+    assert first.status_code == 200, first.text
+    replay = client.post(path, headers=headers, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert replay.content == first.content

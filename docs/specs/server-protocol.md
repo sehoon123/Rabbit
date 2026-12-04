@@ -108,6 +108,18 @@ created -> claimed -> heartbeat -> concluded
 
 Finding 是 Execute 阶段原生输出的结构化发现，必须关联产生它的 Fact。漏洞视图和报告只投影 Finding，不从普通执行日志推测漏洞；kind 不属于漏洞类别或没有关联 Fact 的 Finding 仍会保存，但不会进入漏洞报告。
 
+`Finding.data` 是开放的 JSON 对象。创建 Finding 或首次提交 conclude 时，下列可选保留字段必须符合类型，否则返回 `422`，不提交写入；其他 JSON 字段原样保存。
+
+| 字段 | 类型 |
+| --- | --- |
+| `evidence`, `remediation` | 字符串数组；单条证据也必须写为 `["证据"]`，不接受单个字符串 |
+| `proof_packets` | 对象数组，每个对象的键和值均为字符串 |
+| `location`, `proof`, `impact`, `endpoint`, `vulnerability_class`, `url` | 字符串 |
+| `input_point`, `permission_condition`, `affected_location` | 字符串或 `null`（未提供） |
+| `report_enrichment` | 对象；其中供报告使用的 `title`, `description`, `location`, `proof`, `impact` 为字符串，`remediation` 为字符串数组 |
+
+漏洞视图从旧记录中排除类型错误的字段，保留 Finding 及其他有效字段；缺少展示证据时回退到 Finding 描述。身份字段不合格的历史 Finding 不会因此与其他 Finding 合并。读取不改写源数据，也不改变已提交 conclude 的原始 receipt replay。
+
 ### Hint
 
 Hint 是提示，不是事实。

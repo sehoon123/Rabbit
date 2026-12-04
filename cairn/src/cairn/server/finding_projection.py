@@ -13,6 +13,14 @@ import sqlite3
 from typing import Any
 from urllib.parse import urlsplit
 
+from cairn.server.finding_data import (
+    decode_finding_data,
+    decode_finding_json,
+    projected_text_records,
+    read_finding_evidence_fields,
+    read_finding_identity_fields,
+)
+
 
 VULNERABILITY_KINDS = {"security_vulnerability", "vulnerability"}
 REPORTABLE_SEVERITIES = {"critical", "high", "medium", "low"}
@@ -21,8 +29,11 @@ FINDING_COHORT_PREFIX = "finding-v1:"
 
 def _finding_problem_identity(data: dict[str, Any]) -> tuple[str | int | None, ...] | None:
     """Only an explicit Finding-owned endpoint, class and discriminator can link evidence."""
-    endpoint = data.get("endpoint")
-    if not isinstance(endpoint, str) or any(
+    fields = read_finding_identity_fields(data)
+    if fields is None:
+        return None
+    endpoint = fields.get("endpoint")
+    if endpoint is None or any(
         c.isspace() or ord(c) < 32 or ord(c) == 127 or c == "\\" for c in endpoint
     ):
         return None
@@ -37,14 +48,14 @@ def _finding_problem_identity(data: dict[str, Any]) -> tuple[str | int | None, .
         or port == 0
     ):
         return None
-    vulnerability_class = data.get("vulnerability_class")
-    input_point = data.get("input_point")
-    condition = data.get("permission_condition")
-    location = data.get("affected_location")
+    vulnerability_class = fields.get("vulnerability_class")
+    input_point = fields.get("input_point")
+    condition = fields.get("permission_condition")
+    location = fields.get("affected_location")
     if vulnerability_class is None or (input_point is None and condition is None):
         return None
     for value in (vulnerability_class, input_point, condition, location):
-        if value is not None and (not isinstance(value, str) or not value.strip()):
+        if value is not None and not value.strip():
             return None
     return (
         url.scheme, url.hostname, port or (443 if url.scheme == "https" else 80),
@@ -53,7 +64,7 @@ def _finding_problem_identity(data: dict[str, Any]) -> tuple[str | int | None, .
 
 
 def _finding_cohort_id(project_id: str, finding_id: str, data_json: str) -> str:
-    problem = _finding_problem_identity(_json_object(data_json))
+    problem = _finding_problem_identity(decode_finding_data(data_json))
     identity = (
         (project_id, "problem", problem) if problem is not None else (project_id, "singleton", finding_id)
     )
@@ -99,19 +110,8 @@ def assign_finding_cohorts(conn: sqlite3.Connection, project_id: str) -> None:
             )
 
 
-def _json_object(raw: str | None) -> dict[str, Any]:
-    try:
-        value = json.loads(raw or "{}")
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
 def _json_list(raw: str | None) -> list[Any]:
-    try:
-        value = json.loads(raw or "[]")
-    except (TypeError, json.JSONDecodeError):
-        return []
+    value = decode_finding_json(raw)
     return value if isinstance(value, list) else []
 
 
@@ -176,36 +176,22 @@ def _process(
     return result
 
 
-def _evidence(description: str, data: dict[str, Any]) -> list[str]:
-    items: list[str] = []
-    for value in data.get("evidence") or []:
-        text = str(value or "")
-        if text.strip() and text not in items:
-            items.append(text)
-    for value in (
-        data.get("location"),
-        data.get("proof"),
-        data.get("impact"),
-    ):
-        text = str(value or "")
-        if text.strip() and text not in items:
-            items.append(text)
-    for value in data.get("remediation") or []:
-        text = str(value or "")
-        if text.strip() and text not in items:
-            items.append(text)
-    if not items:
-        items.append(description)
-    return items
-
-
-def _finding_owned_identity_material(
-    row: sqlite3.Row,
-) -> tuple[str, str, list[str]]:
-    """Return immutable identity inputs for a newly projected Finding."""
-    title = str(row["title"])
-    description = str(row["description"])
-    return title, description, _evidence(description, _json_object(row["data_json"]))
+def project_finding_evidence(
+    description: str, data: dict[str, Any], *, cached: list[str] | None = None,
+) -> list[str]:
+    fields, malformed = read_finding_evidence_fields(data)
+    if cached is not None and not malformed:
+        return cached
+    # Rebuild from the valid fields if a legacy cache contains coerced text,
+    # such as a character list made from a scalar evidence string.
+    values = (
+        *fields.get("evidence", []),
+        fields.get("location"),
+        fields.get("proof"),
+        fields.get("impact"),
+        *fields.get("remediation", []),
+    )
+    return list(dict.fromkeys(text for text in values if text and text.strip())) or [description]
 
 
 def _sync_finding_projection(
@@ -238,15 +224,12 @@ def _sync_finding_projection(
         )
         return False
 
-    data = _json_object(row["data_json"])
-    # Report enrichment is presentation state. Keep the product projection's
-    # Finding-owned title, description, evidence, and packets byte-for-byte;
-    # report composition loads enrichment separately when it needs it.
+    data = decode_finding_data(row["data_json"])
+    # Report enrichment is presentation state. Only the Finding's own fields
+    # feed the vulnerability projection and its frozen identity material.
     title = str(row["title"])
     description = str(row["description"])
-    identity_title, identity_description, identity_evidence = (
-        _finding_owned_identity_material(row)
-    )
+    evidence_json = json.dumps(project_finding_evidence(description, data), ensure_ascii=False)
     conn.execute(
         "INSERT OR IGNORE INTO vulnerability_identity_material "
         "(project_id, finding_id, title, description, evidence_json, severity, "
@@ -257,9 +240,9 @@ def _sync_finding_projection(
         (
             project_id,
             finding_id,
-            identity_title,
-            identity_description,
-            json.dumps(identity_evidence, ensure_ascii=False),
+            title,
+            description,
+            evidence_json,
             str(row["severity"]),
             str(row["created_at"]),
             project_id,
@@ -268,9 +251,7 @@ def _sync_finding_projection(
     producer = _producer(conn, project_id, fact_id)
     step_id = str(producer["id"]) if producer is not None else None
     source_ids = _source_fact_ids(conn, project_id, step_id)
-    proof_packets = data.get("proof_packets")
-    if not isinstance(proof_packets, list):
-        proof_packets = []
+    proof_packets = projected_text_records(data.get("proof_packets"))
     vulnerability_id = f"vuln_{project_id}_{hashlib.sha1(finding_id.encode()).hexdigest()[:12]}"
 
     conn.execute(
@@ -308,7 +289,7 @@ def _sync_finding_projection(
             str(producer["description"]) if producer is not None else None,
             str(producer["worker"] or producer["creator"]) if producer is not None else None,
             json.dumps(source_ids, ensure_ascii=False),
-            json.dumps(_evidence(description, data), ensure_ascii=False),
+            evidence_json,
             json.dumps(proof_packets, ensure_ascii=False),
             json.dumps(_process(conn, project_id, fact_id), ensure_ascii=False),
         ),

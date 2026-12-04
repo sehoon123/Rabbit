@@ -29,6 +29,7 @@ import requests
 import yaml
 
 from cairn.server.db import get_conn
+from cairn.server.finding_data import FindingReportEnrichment, read_finding_report_enrichment
 from cairn.server.report_composer_models import (
     VulnerabilityNarrativeReport,
     VulnerabilityProofPoint,
@@ -52,14 +53,6 @@ _FILESYSTEM_PREFIXES = (
 # Loopback addresses appear constantly in worker-side verification text; a
 # client-facing report should prefer the externally reachable target.
 _LOCAL_HOSTNAMES = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
-
-
-def _json_object(raw: str | None) -> dict[str, Any]:
-    try:
-        value = json.loads(raw or "{}")
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    return value if isinstance(value, dict) else {}
 
 
 @dataclass(frozen=True)
@@ -192,7 +185,7 @@ def render_narrative_plain_lines(report: VulnerabilityNarrativeReport) -> list[s
     return lines
 
 
-def _load_finding_enrichment(vulnerability: Vulnerability) -> dict[str, Any]:
+def _load_finding_enrichment(vulnerability: Vulnerability) -> FindingReportEnrichment:
     """Stored report-agent enrichment for the finding behind this projection.
 
     The background agent already produced a grounded location/impact/
@@ -209,8 +202,7 @@ def _load_finding_enrichment(vulnerability: Vulnerability) -> dict[str, Any]:
         ).fetchone()
     if row is None:
         return {}
-    enrichment = _json_object(row["data_json"]).get("report_enrichment")
-    return enrichment if isinstance(enrichment, dict) else {}
+    return read_finding_report_enrichment(row["data_json"])
 
 
 def _build_template_report(

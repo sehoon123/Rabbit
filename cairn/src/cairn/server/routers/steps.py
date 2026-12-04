@@ -44,6 +44,7 @@ from cairn.server.executions import (
     require_active_execute,
     require_current_claim_receipt,
 )
+from cairn.server.finding_data import validate_new_finding_data
 from cairn.server.models import (
     ApproveStepRetryRequest,
     ConcludeRequest,
@@ -2259,8 +2260,11 @@ def conclude_transition(
             response.status_code = receipt.status_code
             replayed = True
         else:
-            if body.finding is not None and body.finding.fact_id is not None:
-                raise HTTPException(422, "Conclude Finding cannot select a Fact")
+            if body.finding is not None:
+                if body.finding.fact_id is not None:
+                    raise HTTPException(422, "Conclude Finding cannot select a Fact")
+                # Pre-existing receipts above still bind the original Finding data exactly.
+                validate_new_finding_data(body.finding.data)
             review.prepare_fresh_work()
             fact_row, step_row, finding_row, metadata, accepted_at = conclude_execute(
                 conn,

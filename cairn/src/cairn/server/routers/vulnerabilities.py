@@ -34,7 +34,17 @@ from datetime import datetime, timezone
 
 from cairn.server.activity_service import record_audit, record_notification
 from cairn.server.db import get_conn
-from cairn.server.finding_projection import FINDING_COHORT_PREFIX, assign_finding_cohorts
+from cairn.server.finding_data import (
+    decode_finding_data,
+    decode_finding_json,
+    projected_text_list,
+    projected_text_records,
+)
+from cairn.server.finding_projection import (
+    FINDING_COHORT_PREFIX,
+    assign_finding_cohorts,
+    project_finding_evidence,
+)
 from cairn.server.report_composer_models import VulnerabilityNarrativeReport
 from cairn.server.services import check_project_mutable
 from cairn.server.report_composer_service import (
@@ -75,16 +85,6 @@ _SEVERITY_RANK_SQL = (
 )
 
 
-def _decode_json_list(raw: str | None) -> list:
-    if not raw:
-        return []
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    return value if isinstance(value, list) else []
-
-
 def _vulnerability_select(where_sql: str) -> str:
     return f"""
             SELECT
@@ -106,9 +106,11 @@ def _vulnerability_select(where_sql: str) -> str:
                 v.source_fact_ids_json AS source_fact_ids_json,
                 v.evidence_json AS evidence_json,
                 v.proof_packets_json AS proof_packets_json,
-                v.process_json AS process_json
+                v.process_json AS process_json,
+                f.data_json AS finding_data_json
             FROM vulnerabilities v
             JOIN projects p ON p.id = v.project_id
+            LEFT JOIN findings f ON f.project_id = v.project_id AND f.id = v.finding_id
             {where_sql}
             ORDER BY {_SEVERITY_RANK_SQL}, v.discovered_at DESC, v.id
             """
@@ -116,10 +118,13 @@ def _vulnerability_select(where_sql: str) -> str:
 
 def _row_to_vulnerability(row) -> Vulnerability:
     data = dict(row)
-    data["source_fact_ids"] = _decode_json_list(data.pop("source_fact_ids_json", None))
-    data["evidence"] = _decode_json_list(data.pop("evidence_json", None))
-    data["proof_packets"] = _decode_json_list(data.pop("proof_packets_json", None))
-    data["process"] = _decode_json_list(data.pop("process_json", None))
+    data["source_fact_ids"] = projected_text_list(decode_finding_json(data.pop("source_fact_ids_json")))
+    data["evidence"] = project_finding_evidence(
+        data["description"], decode_finding_data(data.pop("finding_data_json")),
+        cached=projected_text_list(decode_finding_json(data.pop("evidence_json"))),
+    )
+    data["proof_packets"] = projected_text_records(decode_finding_json(data.pop("proof_packets_json")))
+    data["process"] = projected_text_records(decode_finding_json(data.pop("process_json")))
     return Vulnerability(**data)
 
 
@@ -202,7 +207,7 @@ def _load_finding_identity_materials(
                 (project_id, *batch),
             ).fetchall()
             for row in rows:
-                evidence = _decode_json_list(row["evidence_json"])
+                evidence = projected_text_list(decode_finding_json(row["evidence_json"]))
                 title = str(row["title"])
                 text = "\n".join(
                     str(value)
