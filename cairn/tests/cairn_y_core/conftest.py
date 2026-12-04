@@ -27,7 +27,14 @@ def configure_authenticated_test_client(monkeypatch) -> dict[str, str]:
     return {"X-Cairn-Internal-Token": TEST_INTERNAL_TOKEN}
 
 
+def rewind_v22_test_automatic_step_retry(conn: sqlite3.Connection) -> None:
+    # V22 has no schema objects; test rewinds use databases without eligible
+    # quarantines, so removing its exact history row restores a V21 prefix.
+    conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V22_SCHEMA_VERSION,))
+
+
 def rewind_v21_test_project_review_closed_retraction(conn: sqlite3.Connection) -> None:
+    rewind_v22_test_automatic_step_retry(conn)
     conn.execute("DROP TRIGGER project_review_update_guard")
     conn.execute(db.V19_MIGRATION_STATEMENTS[-1])
     conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V21_SCHEMA_VERSION,))
@@ -85,8 +92,27 @@ def rewind_v12_test_fact_schema(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V12_SCHEMA_VERSION,))
 
 
-def confirm_test_execution_cleanup(client, project_id, claim) -> None:
+def confirm_test_execution_cleanup(
+    client, project_id, claim, *, automatic: bool = False,
+) -> None:
     execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    if not automatic:
+        # Compatibility tests for the retained manual APIs need historical
+        # cleanup authority without exercising V22's event-driven transition.
+        with db.get_conn() as conn:
+            updated = conn.execute(
+                "UPDATE executions SET cleanup_confirmed=1 "
+                "WHERE execution_id=? AND project_id=? AND cleanup_confirmed=0",
+                (execution_id, project_id),
+            )
+        assert updated.rowcount in {0, 1}
+        with db.get_conn() as conn:
+            assert conn.execute(
+                "SELECT cleanup_confirmed FROM executions "
+                "WHERE execution_id=? AND project_id=?",
+                (execution_id, project_id),
+            ).fetchone()[0] == 1
+        return
     result = client.post(
         f"/projects/{project_id}/executions/{execution_id}/events",
         headers={

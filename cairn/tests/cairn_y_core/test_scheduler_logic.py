@@ -1710,6 +1710,27 @@ def _summary_pending_recovery_record(project, step, *, project_epoch: int) -> di
     }
 
 
+def _failed_terminal_recovery_record(project, step, *, project_epoch: int = 0) -> dict:
+    record = _summary_pending_recovery_record(project, step, project_epoch=project_epoch)
+    record.update(
+        status="needs_attention",
+        session=None,
+        runtime_seq=1,
+        runtime_terminal_recorded=True,
+        runtime_event={
+            "runtime_seq": 1,
+            "type": "runtime_terminal",
+            "payload": {"outcome": "cancelled", "exit_code": None, "reason": "failed"},
+        },
+        post_event_status="needs_attention",
+        runtime_event_outcome="cancelled",
+        last_outcome="cancelled",
+        cleanup_confirmed=True,
+        reason="cancelled",
+    )
+    return record
+
+
 def test_execute_summary_pending_server_cancelled_is_admitted_only_once(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(db, "_db_path", None)
     db.migrate(tmp_path / "cairn.db")
@@ -2362,6 +2383,74 @@ def test_execute_epoch_normalization_preserves_isolation_sentinel_bytes(tmp_path
     assert path.read_bytes() == before
 
 
+def test_automatic_retry_archives_terminal_failure_only_after_server_g_plus_two(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / "automatic-retry")
+    record = _failed_terminal_recovery_record(project, step)
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    loop._scheduling_ordinary_step_generations = {
+        project.project.id: {step.id: record["generation"] + 1},
+    }
+
+    assert loop._step_ready(project.project.id, step.id, project=project, step=step) is False
+    assert store.load(project.project.id, step.id) is not None
+
+    loop._scheduling_ordinary_step_generations[project.project.id][step.id] += 1
+    assert loop._step_ready(project.project.id, step.id, project=project, step=step) is True
+    assert store.load(project.project.id, step.id) is None
+    assert len(list(store.root.glob("archived-*.json"))) == 1
+
+
+def test_v22_migrated_terminal_checkpoint_archives_without_cleanup_marker(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / "migrated-retry")
+    record = _failed_terminal_recovery_record(project, step)
+    record["cleanup_confirmed"] = False
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    loop._scheduling_ordinary_step_generations = {
+        project.project.id: {step.id: record["generation"] + 2},
+    }
+
+    assert loop._step_ready(project.project.id, step.id, project=project, step=step) is True
+    assert store.load(project.project.id, step.id) is None
+
+
+def test_more_than_sixty_four_migrated_terminal_checkpoints_all_archive(tmp_path) -> None:
+    steps = [
+        make_step().model_copy(update={"id": f"s{index:03d}", "worker": None})
+        for index in range(65)
+    ]
+    project = make_project(steps=steps)
+    store = StepRecoveryStore(tmp_path / "many-migrated-retries")
+    generations = {}
+    for step in steps:
+        record = _failed_terminal_recovery_record(project, step)
+        record["cleanup_confirmed"] = False
+        store.save(record)
+        generations[step.id] = record["generation"] + 2
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    loop._scheduling_ordinary_step_generations = {project.project.id: generations}
+
+    assert all(
+        loop._step_ready(project.project.id, step.id, project=project, step=step)
+        for step in steps
+    )
+    assert len(list(store.root.glob("archived-*.json"))) == 65
+
+
 def test_execute_recovery_archive_cas_miss_preserves_commit_pending_replacement(
     tmp_path, monkeypatch,
 ) -> None:
@@ -2369,8 +2458,7 @@ def test_execute_recovery_archive_cas_miss_preserves_commit_pending_replacement(
     project = make_project(steps=[step])
     project.project.project_epoch = 2
     store = StepRecoveryStore(tmp_path / "archive-cas")
-    record = _summary_pending_recovery_record(project, step, project_epoch=0)
-    record.update(status="needs_attention", reason="cancelled")
+    record = _failed_terminal_recovery_record(project, step)
     store.save(record)
     replacement = {
         **record,
@@ -2659,22 +2747,7 @@ def test_execute_recovery_after_safe_resume_starts_fresh_claim(tmp_path) -> None
     project = make_project(steps=[step])
     project.project.project_epoch = 2
     store = StepRecoveryStore(tmp_path / "recovery")
-    resumed_record = _summary_pending_recovery_record(project, step, project_epoch=0)
-    resumed_record.update(
-        status="needs_attention",
-        runtime_seq=1,
-        runtime_terminal_recorded=True,
-        runtime_event={
-            "runtime_seq": 1,
-            "type": "runtime_terminal",
-            "payload": {"outcome": "cancelled", "exit_code": None, "reason": "project_stopped"},
-        },
-        post_event_status="needs_attention",
-        runtime_event_outcome="cancelled",
-        cleanup_confirmed=True,
-        reason="cancelled",
-        payload={"outcome_fact_id": "old-frozen-payload"},
-    )
+    resumed_record = _failed_terminal_recovery_record(project, step)
     store.save(resumed_record)
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
@@ -2732,7 +2805,7 @@ def test_execute_recovery_after_safe_resume_starts_fresh_claim(tmp_path) -> None
     assert submitted
     archived = list((tmp_path / "recovery").glob("archived-*.json"))
     assert archived
-    assert "old-frozen-payload" in archived[0].read_text()
+    assert '"last_outcome": "cancelled"' in archived[0].read_text()
 
 
 def test_safe_resume_archive_reenters_normal_decision_admission(tmp_path) -> None:

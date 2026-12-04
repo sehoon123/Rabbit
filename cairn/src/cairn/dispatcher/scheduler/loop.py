@@ -3281,6 +3281,57 @@ class DispatcherLoop:
                     "retry_after": 0,
                 }
             return updated
+
+        step_generation = self._step_generation_for_recovery(
+            project.project.id, step,
+        )
+        terminal_failure_lane = (
+            record.get("status") in {"needs_attention", "done"}
+            and isinstance(record.get("execution_id"), str)
+            and bool(record["execution_id"])
+            and type(record.get("generation")) is int
+            and record.get("runtime_terminal_recorded") is True
+            and record.get("last_outcome") in {
+                "cancelled", "failed", "unhealthy", "rejected",
+                "needs_attention", PROJECT_REVIEW_REQUIRED,
+            }
+            and record.get("sdk_domain_finished") is not True
+            and record.get("payload") is None
+            and record.get("session") is None
+        )
+        automatic_retry_authority = (
+            project.project.status == "active"
+            and step.worker is None
+            and step.to is None
+            and step.concluded_at is None
+            and not step.abandoned
+            and step.id not in project.reconciliation_required_step_ids
+            and step_generation is not None
+            and type(record.get("generation")) is int
+            and step_generation >= record["generation"] + 2
+            and terminal_failure_lane
+        )
+        if automatic_retry_authority:
+            # The server's g+2 projection is cleanup authority for normal
+            # records and the explicit cutover authority for V22 legacy rows.
+            expected_digest = self._checkpoint_digest_for_record(store, record)
+            if expected_digest is not None:
+                archive_result = store.archive_if_digest(
+                    project.project.id, step.id, expected_digest,
+                )
+                if archive_result in {"archived", "absent"}:
+                    LOG.info(
+                        "清理确认后重新领取步骤 项目=%s 步骤=%s 旧generation=%s 新generation=%s",
+                        project.project.id, step.id, record["generation"], step_generation,
+                    )
+                    return None
+            return {
+                **record,
+                "status": "needs_attention",
+                "reason": "checkpoint_changed_during_normalization",
+                "retry_after": 0,
+            }
+
         if type(observed_epoch) is int and observed_epoch == current_epoch:
             return record
 
@@ -3292,9 +3343,6 @@ class DispatcherLoop:
                 "reason": "checkpoint_changed_during_normalization",
                 "retry_after": 0,
             }
-        step_generation = self._step_generation_for_recovery(
-            project.project.id, step,
-        )
         if (
             not pre_claim
             and type(record.get("generation")) is int
@@ -3332,7 +3380,7 @@ class DispatcherLoop:
             and record.get("sdk_domain_finished") is not True
         )
         if fresh_retry_allowed:
-            # Explicit retry-safe approval advanced the Step generation.  Keep
+            # Explicit retry-safe approval advanced the Step generation. Keep
             # any frozen payload only in the archived checkpoint as evidence;
             # it must never be replayed under this fresh authority.
             archive_result = store.archive_if_digest(
@@ -3397,7 +3445,7 @@ class DispatcherLoop:
         ready = store.eligible(record)
         if record and not ready and record.get("status") in {"needs_attention", "running"}:
             self._log_changed(f"recovery:{project_id}:{step_id}", logging.ERROR,
-                "步骤需要人工检查，禁止自动重跑 项目=%s 步骤=%s 状态=%s",
+                "步骤恢复状态存在歧义，禁止自动重跑 项目=%s 步骤=%s 状态=%s",
                 project_id, step_id, record["status"])
         if record and ready and not any(w.name == record.get("worker") for w in self.config.workers):
             self._log_changed(f"recovery:{project_id}:{step_id}", logging.ERROR,

@@ -144,6 +144,48 @@ def _prime_claims(project_id, count):
                                receipt_disposition="fresh")
 
 
+def test_automatic_retry_charges_one_fresh_execute_and_receipt_replay_charges_zero(
+    client, clock,
+) -> None:
+    project_id = _enrolled(client)
+    step_id = _step(client, project_id)
+    first = _claim(client, project_id, "automatic-first", step_id=step_id)
+    assert first.status_code == 200, first.text
+    assert _release(client, project_id, first, "automatic-release", step_id=step_id).status_code == 200
+    execution_id = first.headers["X-Rabbit-Execution-Id"]
+    events = f"/projects/{project_id}/executions/{execution_id}/events"
+    assert client.post(
+        events,
+        headers=_identity(first, "automatic-terminal"),
+        json={"runtime_seq": 1, "type": "runtime_terminal", "payload": {
+            "outcome": "failed", "exit_code": 1, "reason": "fixture failure",
+        }},
+    ).status_code == 200
+    assert client.post(
+        events,
+        headers=_identity(first, "automatic-cleanup"),
+        json={"runtime_seq": 2, "type": "cleanup_confirmed", "payload": {
+            "supervisor_id": "host-supervisor", "processes_remaining": 0,
+            "reaped": True, "pipes_drained": True, "note": "fixture cleanup",
+        }},
+    ).status_code == 200
+
+    second = _claim(client, project_id, "automatic-second", step_id=step_id)
+    assert second.status_code == 200, second.text
+    ledger_after_fresh = _ledger(project_id)
+    replay = _claim(
+        client, project_id, "automatic-second", step_id=step_id, receipt_only=True,
+    )
+    assert replay.status_code == 200 and replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    assert _ledger(project_id) == ledger_after_fresh
+    assert ledger_after_fresh.fresh_claims_since_coverage == 2
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM executions WHERE project_id=? AND step_id=? AND kind='execute'",
+            (project_id, step_id),
+        ).fetchone()[0] == 2
+
+
 def _hold_basis(project_id):
     with db.get_conn() as conn:
         hold = conn.execute(
@@ -538,14 +580,14 @@ def test_held_artifact_and_execute_paths_allow_exact_receipts_not_fresh_authorit
 
 
 @pytest.mark.parametrize("route", ["reconcile", "retry-approval"])
-def test_held_retry_safe_reconciliation_denies_fresh_but_replays_historical_receipt(client, clock, route):
+def test_held_project_automatic_cleanup_makes_manual_retry_approval_obsolete(client, clock, route):
     project_id = _enrolled(client)
     done, pending = _step(client, project_id), _step(client, project_id)
     done_claim = _claim(client, project_id, "done", step_id=done)
     pending_claim = _claim(client, project_id, "pending", step_id=pending)
     stopped = _stop(client, project_id)
     assert stopped.status_code == 200, stopped.text
-    confirm_test_execution_cleanup(client, project_id, done_claim)
+    confirm_test_execution_cleanup(client, project_id, done_claim, automatic=True)
     with (closing(_operator_client()) if route == "retry-approval" else nullcontext(client)) as actor:
         def reconcile(step_id, claim, key):
             body = {"note": "Inert execution ended"}
@@ -555,19 +597,21 @@ def test_held_retry_safe_reconciliation_denies_fresh_but_replays_historical_rece
                 **_identity(claim, key), "X-Rabbit-Expected-Project-Epoch": "1",
             })
 
-        accepted = reconcile(done, done_claim, "accepted")
-        assert accepted.status_code == 200, accepted.text
+        assert reconcile(done, done_claim, "obsolete-approval").status_code == 409
         assert _ledger(project_id).fresh_claims_since_coverage == 2
         clock.now = _DUE
         assert project_review_admission.sweep_project_review().recorded == 1  # stopped also ages
-        confirm_test_execution_cleanup(client, project_id, pending_claim)
+        confirm_test_execution_cleanup(client, project_id, pending_claim, automatic=True)
         before = _authority(project_id)
-        replay = reconcile(done, done_claim, "accepted")
-        assert replay.status_code == 200 and replay.json() == accepted.json()
-        assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
-        _refused(reconcile(pending, pending_claim, "new-retry"))
+        assert reconcile(pending, pending_claim, "obsolete-pending-approval").status_code == 409
         assert _stop(client, project_id).headers["X-Rabbit-Receipt-Replayed"] == "true"
         assert _authority(project_id) == before
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM steps WHERE project_id=? AND reconciliation_required=0",
+            (project_id,),
+        ).fetchone()[0] == 2
+    assert _ledger(project_id).state == "held"
 
 
 @pytest.mark.parametrize("terminal", ["release", "expiry"])
@@ -588,12 +632,17 @@ def test_held_project_cleanup_proof_and_no_retry_disposition_are_preserved(clien
     with db.get_conn() as conn:
         execution = conn.execute("SELECT status, cleanup_confirmed FROM executions WHERE project_id = ?", (project_id,)).fetchone()
         assert tuple(execution) == ("cancelled" if terminal == "release" else "expired", 0)
-    confirm_test_execution_cleanup(client, project_id, claim)
+    confirm_test_execution_cleanup(client, project_id, claim, automatic=True)
     with closing(_operator_client()) as operator:
         decline = operator.post(f"/projects/{project_id}/steps/{step_id}/retry-decline", headers={
             **_identity(claim, "decline"), "X-Rabbit-Expected-Project-Epoch": "0",
         })
-        assert decline.status_code == 200 and decline.json()["abandoned"] is True
+        assert decline.status_code == 409  # cleanup already enabled automatic retry
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(
+            "SELECT reconciliation_required, abandoned FROM steps WHERE project_id=? AND id=?",
+            (project_id, step_id),
+        ).fetchone()) == (0, 0)
     assert _ledger(project_id).state == "held"
 
 

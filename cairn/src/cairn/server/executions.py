@@ -49,9 +49,14 @@ from cairn.server.services import (
     step_to_model,
     validate_facts_exist,
 )
-from cairn.server.step_admission import EXECUTE_CANDIDATE_SQL, EXECUTE_STEP_GOAL_BLOCKER_SQL
+from cairn.server.step_admission import (
+    EXECUTE_CANDIDATE_SQL,
+    EXECUTE_STEP_GOAL_BLOCKER_SQL,
+    MAX_EXECUTE_ATTEMPTS_PER_STEP,
+)
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_MAX_GENERATION = 2**53 - 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +92,74 @@ def _now_and_expiry(timeout_seconds: int) -> tuple[str, str]:
     )
 
 
+def _execute_attempt_count(
+    conn: sqlite3.Connection, project_id: str, step_id: str,
+) -> int:
+    return int(conn.execute(
+        "SELECT COUNT(*) FROM executions "
+        "WHERE project_id = ? AND step_id = ? AND kind = 'execute'",
+        (project_id, step_id),
+    ).fetchone()[0])
+
+
+def enable_step_retry_after_cleanup(
+    conn: sqlite3.Connection, *, project_id: str, execution_id: str,
+) -> bool:
+    """Advance the exact failed Execute fence once cleanup makes retry safe."""
+    execution = conn.execute(
+        "SELECT execution_id, project_id, kind, step_id, generation, status, cleanup_confirmed "
+        "FROM executions WHERE execution_id = ? AND project_id = ?",
+        (execution_id, project_id),
+    ).fetchone()
+    if (
+        execution is None
+        or execution["kind"] != "execute"
+        or execution["status"] not in {"cancelled", "expired"}
+        or execution["cleanup_confirmed"] != 1
+        or type(execution["step_id"]) is not str
+        or type(execution["generation"]) is not int
+        or not 0 <= execution["generation"] < _MAX_GENERATION
+    ):
+        return False
+
+    step_id = execution["step_id"]
+    step = conn.execute(
+        "SELECT generation, reconciliation_required, to_fact_id, concluded_at, "
+        "abandoned, worker, active_execution_id FROM steps "
+        "WHERE project_id = ? AND id = ?",
+        (project_id, step_id),
+    ).fetchone()
+    if (
+        step is None
+        or type(step["generation"]) is not int
+        or step["generation"] != execution["generation"] + 1
+        or step["generation"] >= _MAX_GENERATION
+        or step["reconciliation_required"] != 1
+        or step["to_fact_id"] is not None
+        or step["concluded_at"] is not None
+        or step["abandoned"] != 0
+        or step["worker"] is not None
+        or step["active_execution_id"] is not None
+        or _execute_attempt_count(conn, project_id, step_id) >= MAX_EXECUTE_ATTEMPTS_PER_STEP
+        or conn.execute(
+            "SELECT 1 FROM executions WHERE project_id = ? AND step_id = ? "
+            "AND kind = 'execute' AND generation > ? LIMIT 1",
+            (project_id, step_id, execution["generation"]),
+        ).fetchone() is not None
+    ):
+        return False
+
+    updated = conn.execute(
+        "UPDATE steps SET reconciliation_required = 0, generation = generation + 1 "
+        "WHERE project_id = ? AND id = ? AND generation = ? "
+        "AND reconciliation_required = 1 AND to_fact_id IS NULL "
+        "AND concluded_at IS NULL AND abandoned = 0 "
+        "AND worker IS NULL AND active_execution_id IS NULL",
+        (project_id, step_id, execution["generation"] + 1),
+    )
+    return updated.rowcount == 1
+
+
 def check_execute_claim_target(
     conn: sqlite3.Connection, project_id: str, step_id: str, *,
     expected_project_epoch: int | None = None,
@@ -108,6 +181,13 @@ def check_execute_claim_target(
         raise HTTPException(409, "Step is abandoned")
     if step["reconciliation_required"]:
         raise HTTPException(409, "Step requires reconciliation before a new execution")
+    # A current attempt's receipt remains replayable at the cap; the fresh-path
+    # candidate CAS below is still authoritative while that attempt is active.
+    if (
+        step["active_execution_id"] is None
+        and _execute_attempt_count(conn, project_id, step_id) >= MAX_EXECUTE_ATTEMPTS_PER_STEP
+    ):
+        raise HTTPException(409, "Step Execute attempt budget is exhausted")
     return project, step
 
 
@@ -1597,6 +1677,7 @@ def reconcile_step_retry_safe_command(
             or step["generation"] != historical_generation + 1
             or step["generation"] >= _IJSON_MAX_INTEGER
             or produced_fact is not None
+            or _execute_attempt_count(conn, project_id, step_id) >= MAX_EXECUTE_ATTEMPTS_PER_STEP
         ):
             raise HTTPException(409, _RECONCILIATION_CONFLICT)
 

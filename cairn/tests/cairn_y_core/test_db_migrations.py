@@ -241,7 +241,7 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v21_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+def test_fresh_migration_records_ordered_v1_through_v22_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
     assert db.V13_SCHEMA_VERSION == 13
     assert db.V14_SCHEMA_VERSION == 14
     assert db.V15_SCHEMA_VERSION == 15
@@ -250,7 +250,8 @@ def test_fresh_migration_records_ordered_v1_through_v21_and_reapply_is_noop(tmp_
     assert db.V18_SCHEMA_VERSION == 18
     assert db.V19_SCHEMA_VERSION == 19
     assert db.V20_SCHEMA_VERSION == 20
-    assert db.V21_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 21
+    assert db.V21_SCHEMA_VERSION == 21
+    assert db.V22_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 22
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -348,7 +349,12 @@ def test_fresh_migration_records_ordered_v1_through_v21_and_reapply_is_noop(tmp_
     assert db.V21_MIGRATION_CHECKSUM == (
         "2e7cae59eb30acc43c115d4df62157fdf1e880ef0ff8cb045a7f157ec1aab7dd"
     )
-    path = tmp_path / "v21.db"
+    assert db.V22_SOURCE_ID == "rabbit:automatic-step-retry:v22"
+    assert len(db.V22_MIGRATION_STATEMENTS) == 1
+    assert db.V22_MIGRATION_CHECKSUM == (
+        "cf1d106f94b565db5dccc2da66ec0a5abcaf9026cf944bf13e010d45ef83b50c"
+    )
+    path = tmp_path / "v22.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -410,6 +416,7 @@ def test_fresh_migration_records_ordered_v1_through_v21_and_reapply_is_noop(tmp_
         (db.V19_SCHEMA_VERSION, db.V19_SOURCE_ID, db.V19_MIGRATION_CHECKSUM),
         (db.V20_SCHEMA_VERSION, db.V20_SOURCE_ID, db.V20_MIGRATION_CHECKSUM),
         (db.V21_SCHEMA_VERSION, db.V21_SOURCE_ID, db.V21_MIGRATION_CHECKSUM),
+        (db.V22_SCHEMA_VERSION, db.V22_SOURCE_ID, db.V22_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -423,6 +430,108 @@ def test_fresh_migration_records_ordered_v1_through_v21_and_reapply_is_noop(tmp_
         ).fetchall()
     assert [dict(row) for row in second] == [dict(row) for row in first]
     assert [tuple(row) for row in schema_after] == [tuple(row) for row in schema_before]
+
+
+@pytest.fixture
+def v21_automatic_retry_db(tmp_path, monkeypatch):
+    path = tmp_path / "automatic-retry-v21.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    with monkeypatch.context() as prefix:
+        prefix.setattr(db, "MIGRATIONS", db.MIGRATIONS[:db.V21_SCHEMA_VERSION])
+        assert db.migrate(path)
+    return path
+
+
+def _insert_v21_retry_candidate(
+    conn: sqlite3.Connection, name: str, *, generation: int = 2,
+    step_overrides: dict[str, object] | None = None, attempts: int = 1,
+    ambiguous: bool = False,
+) -> None:
+    conn.execute(
+        "INSERT INTO projects (id, title, created_at) VALUES (?, ?, '2026-01-01T00:00:00Z')",
+        (name, name),
+    )
+    fields: dict[str, object] = {
+        "worker": None, "active_execution_id": None, "concluded_at": None,
+        "abandoned": 0, "reconciliation_required": 1,
+    }
+    fields.update(step_overrides or {})
+    conn.execute(
+        "INSERT INTO steps (id, project_id, description, creator, created_at, generation, "
+        "worker, active_execution_id, concluded_at, abandoned, reconciliation_required) "
+        "VALUES ('s1', ?, 'retry', 'test', '2026-01-01T00:00:00Z', ?, ?, ?, ?, ?, ?)",
+        (name, generation, fields["worker"], fields["active_execution_id"],
+         fields["concluded_at"], fields["abandoned"], fields["reconciliation_required"]),
+    )
+    for index in range(attempts):
+        execution_generation = generation - attempts + index
+        conn.execute(
+            "INSERT INTO executions (execution_id, project_id, kind, step_id, worker, owner_actor, "
+            "project_epoch, generation, status, cleanup_confirmed) "
+            "VALUES (?, ?, 'execute', 's1', 'worker', 'service:dispatcher', 0, ?, 'cancelled', 0)",
+            (f"{name}-e{index}", name, execution_generation),
+        )
+    if ambiguous:
+        conn.execute(
+            "INSERT INTO executions (execution_id, project_id, kind, step_id, worker, owner_actor, "
+            "project_epoch, generation, status, cleanup_confirmed) "
+            "VALUES (?, ?, 'execute', 's1', 'worker', 'service:dispatcher', 0, ?, 'expired', 0)",
+            (f"{name}-ambiguous", name, generation - 1),
+        )
+
+
+def test_v22_releases_well_formed_v21_quarantine_at_second_fence(
+    v21_automatic_retry_db, monkeypatch,
+) -> None:
+    path = v21_automatic_retry_db
+    with sqlite3.connect(path) as conn:
+        _insert_v21_retry_candidate(conn, "eligible")
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT generation, reconciliation_required FROM steps WHERE project_id='eligible'"
+        ).fetchone() == (3, 0)
+
+
+@pytest.mark.parametrize("case", ["active", "concluded", "abandoned", "ambiguous", "overflow", "exhausted"])
+def test_v22_leaves_ineligible_v21_quarantines_unchanged(
+    v21_automatic_retry_db, monkeypatch, case,
+) -> None:
+    path = v21_automatic_retry_db
+    generation = 2**53 - 1 if case == "overflow" else 13 if case == "exhausted" else 2
+    overrides = {
+        "active": {"worker": "worker", "active_execution_id": "active-execution"},
+        "concluded": {"concluded_at": "2026-01-01T00:00:01Z"},
+        "abandoned": {"abandoned": 1},
+    }.get(case)
+    with sqlite3.connect(path) as conn:
+        _insert_v21_retry_candidate(
+            conn, case, generation=generation, step_overrides=overrides,
+            attempts=12 if case == "exhausted" else 1,
+            ambiguous=case == "ambiguous",
+        )
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT generation, reconciliation_required FROM steps WHERE project_id=?", (case,),
+        ).fetchone() == (generation, 1)
+
+
+def test_v22_retry_release_executor_is_idempotent(v21_automatic_retry_db) -> None:
+    with sqlite3.connect(v21_automatic_retry_db) as conn:
+        conn.row_factory = sqlite3.Row
+        _insert_v21_retry_candidate(conn, "idempotent")
+        db._execute_v22_migration(conn)
+        first = conn.execute(
+            "SELECT generation, reconciliation_required FROM steps WHERE project_id='idempotent'"
+        ).fetchone()
+        db._execute_v22_migration(conn)
+        second = conn.execute(
+            "SELECT generation, reconciliation_required FROM steps WHERE project_id='idempotent'"
+        ).fetchone()
+    assert tuple(first) == tuple(second) == (3, 0)
 
 
 @pytest.fixture
@@ -945,7 +1054,7 @@ def test_v21_closed_retraction_guard_upgrade_preserves_records_and_other_transit
     with sqlite3.connect(path) as conn:
         assert conn.execute(guard).fetchone()[0] == db.V21_MIGRATION_STATEMENTS[-1]
         assert conn.execute(schema).fetchall() == schema_before
-        assert conn.execute(history).fetchall()[:-1] == previous
+        assert conn.execute(history).fetchall()[:-2] == previous
         assert rows(conn) == before
         check_guard(conn, permitted=True)
         check_guard(conn, details='{"verified_revision":1}')

@@ -151,7 +151,10 @@ def _identity(claim, key: str) -> dict[str, str]:
     }
 
 
-def _cleanup(client: TestClient, project_id: str, claim, key: str = "cleanup"):
+def _cleanup(
+    client: TestClient, project_id: str, claim, key: str = "cleanup", *,
+    automatic: bool = False,
+):
     execution_id = claim.headers["X-Rabbit-Execution-Id"]
     terminal = client.post(
         f"/projects/{project_id}/executions/{execution_id}/events",
@@ -161,6 +164,15 @@ def _cleanup(client: TestClient, project_id: str, claim, key: str = "cleanup"):
         }},
     )
     assert terminal.status_code == 200, terminal.text
+    if not automatic:
+        with db.get_conn() as conn:
+            updated = conn.execute(
+                "UPDATE executions SET cleanup_confirmed=1 "
+                "WHERE execution_id=? AND project_id=? AND cleanup_confirmed=0",
+                (execution_id, project_id),
+            )
+        assert updated.rowcount == 1
+        return terminal
     return client.post(
         f"/projects/{project_id}/executions/{execution_id}/events",
         headers=_identity(claim, key),
@@ -1141,7 +1153,7 @@ def test_auto_retry_projection_waits_for_unrelated_decision_cleanup(
     stopped = _policy_status(client, project_id, "stopped", "mixed-stop", 0)
     assert stopped.status_code == 200, stopped.text
     execute_cleanup = _cleanup(
-        client, project_id, execute_claim, "mixed-execute-cleanup"
+        client, project_id, execute_claim, "mixed-execute-cleanup", automatic=True,
     )
     assert execute_cleanup.status_code == 200, execute_cleanup.text
 
@@ -1152,8 +1164,7 @@ def test_auto_retry_projection_waits_for_unrelated_decision_cleanup(
     assert blocked_body["resume_blockers"] == ["cleanup_unconfirmed"]
     assert blocked_body["auto_retry_candidate_count"] == 0
     by_kind = {execution["kind"]: execution for execution in blocked_body["executions"]}
-    assert by_kind["execute"]["auto_retry_on_resume"] is False
-    assert by_kind["execute"]["retry_approval_required"] is False
+    assert "execute" not in by_kind  # cleanup already made it an ordinary candidate
     assert by_kind["decide"]["blockers"] == ["cleanup_unconfirmed"]
     rejected_resume = _status(
         client, project_id, "active", "mixed-blocked-resume", 1
@@ -1165,7 +1176,7 @@ def test_auto_retry_projection_waits_for_unrelated_decision_cleanup(
             "WHERE project_id = ? AND id = ?",
             (project_id, step_id),
         ).fetchone()
-    assert tuple(step) == (2, 1)
+    assert tuple(step) == (3, 0)
 
     decision_cleanup = _decision_cleanup(
         client, project_id, decision_claim, "mixed-decision-cleanup"
@@ -1176,13 +1187,8 @@ def test_auto_retry_projection_waits_for_unrelated_decision_cleanup(
     ready_body = ready.json()
     assert ready_body["can_resume"] is True
     assert ready_body["resume_blockers"] == []
-    assert ready_body["auto_retry_candidate_count"] == 1
-    execute = next(
-        execution for execution in ready_body["executions"]
-        if execution["kind"] == "execute"
-    )
-    assert execute["auto_retry_on_resume"] is True
-    assert execute["retry_approval_required"] is False
+    assert ready_body["auto_retry_candidate_count"] == 0
+    assert ready_body["executions"] == []
 
 
 def test_concurrent_distinct_operator_resumes_commit_one_aggregate_transition(
@@ -2269,7 +2275,7 @@ def test_only_current_interrupted_generation_requires_retry_approval(
     assert executions[0]["retry_approval_required"] is True
 
 
-def test_reconcile_requires_cleanup_and_cleanup_alone_cannot_resume(
+def test_cleanup_automatically_enables_retry_and_resume_without_reconciliation(
     client: TestClient,
 ) -> None:
     project_id = _project(client, "cleanup-separation")
@@ -2280,9 +2286,9 @@ def test_reconcile_requires_cleanup_and_cleanup_alone_cannot_resume(
     assert missing.status_code == 409
     assert _status(client, project_id, "active", "resume-before-cleanup", 1).status_code == 409
 
-    cleanup = _cleanup(client, project_id, claim)
+    cleanup = _cleanup(client, project_id, claim, automatic=True)
     assert cleanup.status_code == 200, cleanup.text
-    assert _status(client, project_id, "active", "resume-after-cleanup", 1).status_code == 409
+    assert _status(client, project_id, "active", "resume-after-cleanup", 1).status_code == 200
     with db.get_conn() as conn:
         row = conn.execute(
             "SELECT cleanup_confirmed, reconciliation_required FROM executions e "
@@ -2290,7 +2296,7 @@ def test_reconcile_requires_cleanup_and_cleanup_alone_cannot_resume(
             "WHERE e.execution_id = ?",
             (claim.headers["X-Rabbit-Execution-Id"],),
         ).fetchone()
-    assert tuple(row) == (1, 1)
+    assert tuple(row) == (1, 0)
 
 
 def test_lifecycle_expires_execute_authority_before_reporting_progress(

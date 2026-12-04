@@ -24,11 +24,12 @@ from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.runtime.linux_supervisor import LinuxSupervisorStore
 from cairn.dispatcher.runtime.local_process import LocalProcess
 from cairn.dispatcher.runtime.runtime_terminal import CleanupAttempt
-from cairn.server import cleanup_recovery, db
+from cairn.server import cleanup_recovery, db, services
 from cairn.server.app import app
 from cairn.server.models import ProjectSummary, RuntimeLifecycleEventRequest
 from cairn.server.routers import runtime_events
 from cairn.server.services import next_step_id, utcnow
+from cairn.server.step_admission import EXECUTE_CANDIDATE_SQL
 from conftest import configure_authenticated_test_client
 
 
@@ -1475,22 +1476,42 @@ def test_succeeded_cleanup_makes_stopped_project_eligible_for_clean_resume(
     assert step["reconciliation_required"] == 0
 
 
-def test_cancelled_cleanup_does_not_clear_quarantine_or_allow_resume_or_reclaim(
+def test_cancelled_cleanup_clears_quarantine_allows_resume_and_fresh_reclaim(
     client: TestClient,
 ) -> None:
     project_id = _project(client, "quarantined-cleanup-project")
     step_id = _step(project_id)
     claim = _claim(client, project_id, step_id, "quarantined-cleanup-claim")
     _release(client, project_id, step_id, claim, "quarantined-release")
+    blocked = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "quarantined-before-cleanup"},
+        json={"worker": "executor"},
+    )
+    assert blocked.status_code == 409
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(
+            "SELECT generation, reconciliation_required, active_execution_id, worker "
+            "FROM steps WHERE project_id=? AND id=?", (project_id, step_id),
+        ).fetchone()) == (2, 1, None, None)
     assert _status(client, project_id, "stopped", "quarantined-stop", 0).status_code == 200
 
     assert client.post(_path(project_id, claim), headers=_identity(claim, "quarantined-cleanup-terminal"),
                        json=_terminal(1)).status_code == 200
+    cleanup_headers = _identity(claim, "quarantined-cleanup")
     cleanup = client.post(
-        _path(project_id, claim),
-        headers=_identity(claim, "quarantined-cleanup"),
-        json=_cleanup(2),
+        _path(project_id, claim), headers=cleanup_headers, json=_cleanup(2),
     )
+    cleanup_replay = client.post(
+        _path(project_id, claim), headers=cleanup_headers, json=_cleanup(2),
+    )
+    assert cleanup_replay.json() == cleanup.json()
+    assert cleanup_replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(
+            "SELECT generation, reconciliation_required FROM steps WHERE project_id=? AND id=?",
+            (project_id, step_id),
+        ).fetchone()) == (3, 0)
     resume = _status(client, project_id, "active", "quarantined-resume", 1)
     reclaim = client.post(
         f"/projects/{project_id}/steps/{step_id}/claim",
@@ -1498,20 +1519,185 @@ def test_cancelled_cleanup_does_not_clear_quarantine_or_allow_resume_or_reclaim(
         json={"worker": "executor"},
     )
     assert cleanup.status_code == 200, cleanup.text
-    assert resume.status_code == 409
-    assert reclaim.status_code == 403  # stopped project remains unavailable for claims
+    assert resume.status_code == 200, resume.text
+    assert reclaim.status_code == 200, reclaim.text
 
     with db.get_conn() as conn:
         step = conn.execute(
-            "SELECT reconciliation_required FROM steps WHERE project_id = ? AND id = ?",
+            "SELECT generation, reconciliation_required, active_execution_id "
+            "FROM steps WHERE project_id = ? AND id = ?",
             (project_id, step_id),
         ).fetchone()
         execution = conn.execute(
             "SELECT status, cleanup_confirmed FROM executions WHERE execution_id = ?",
             (claim.headers["X-Rabbit-Execution-Id"],),
         ).fetchone()
-    assert step["reconciliation_required"] == 1
+    assert tuple(step) == (4, 0, reclaim.headers["X-Rabbit-Execution-Id"])
     assert tuple(execution) == ("cancelled", 1)
+
+
+def test_stale_cleanup_records_evidence_without_clearing_newer_execute_fence(client) -> None:
+    project_id = _project(client, "stale-cleanup-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "stale-cleanup-claim")
+    _release(client, project_id, step_id, claim, "stale-cleanup-release")
+    assert client.post(
+        _path(project_id, claim), headers=_identity(claim, "stale-cleanup-terminal"),
+        json=_terminal(1, payload={"outcome": "failed"}),
+    ).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO executions (execution_id, project_id, kind, step_id, worker, owner_actor, "
+            "project_epoch, generation, status, cleanup_confirmed) "
+            "VALUES ('00000000-0000-4000-8000-000000000099', ?, 'execute', ?, 'executor', "
+            "'service:dispatcher', 0, 2, 'cancelled', 0)",
+            (project_id, step_id),
+        )
+
+    cleanup = client.post(
+        _path(project_id, claim), headers=_identity(claim, "stale-cleanup-confirmed"),
+        json=_cleanup(2),
+    )
+    assert cleanup.status_code == 200
+    with db.get_conn() as conn:
+        step = conn.execute(
+            "SELECT generation, reconciliation_required FROM steps WHERE project_id=? AND id=?",
+            (project_id, step_id),
+        ).fetchone()
+        confirmed = conn.execute(
+            "SELECT cleanup_confirmed FROM executions WHERE execution_id=?",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()[0]
+    assert tuple(step) == (2, 1)
+    assert confirmed == 1
+
+
+@pytest.mark.parametrize("terminal_state", ["concluded", "abandoned"])
+def test_cleanup_does_not_reopen_terminal_step(client, terminal_state) -> None:
+    project_id = _project(client, f"cleanup-{terminal_state}-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, f"cleanup-{terminal_state}-claim")
+    _release(client, project_id, step_id, claim, f"cleanup-{terminal_state}-release")
+    with db.get_conn() as conn:
+        if terminal_state == "concluded":
+            conn.execute(
+                "UPDATE steps SET concluded_at=? WHERE project_id=? AND id=?",
+                (utcnow(), project_id, step_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE steps SET abandoned=1 WHERE project_id=? AND id=?",
+                (project_id, step_id),
+            )
+    assert client.post(
+        _path(project_id, claim), headers=_identity(claim, f"cleanup-{terminal_state}-terminal"),
+        json=_terminal(1, payload={"outcome": "failed"}),
+    ).status_code == 200
+    assert client.post(
+        _path(project_id, claim), headers=_identity(claim, f"cleanup-{terminal_state}-confirmed"),
+        json=_cleanup(2),
+    ).status_code == 200
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(
+            "SELECT generation, reconciliation_required FROM steps WHERE project_id=? AND id=?",
+            (project_id, step_id),
+        ).fetchone()) == (2, 1)
+
+
+def test_unconcluded_fact_does_not_block_automatic_retry(client) -> None:
+    project_id = _project(client, "cleanup-orphan-fact-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "cleanup-orphan-fact-claim")
+    _release(client, project_id, step_id, claim, "cleanup-orphan-fact-release")
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, producer_step_id, producer_execution_id, "
+            "kind, created_at) VALUES ('orphan', ?, 'historical evidence', ?, ?, 'observation', ?)",
+            (project_id, step_id, claim.headers["X-Rabbit-Execution-Id"], utcnow()),
+        )
+    assert client.post(
+        _path(project_id, claim), headers=_identity(claim, "cleanup-orphan-fact-terminal"),
+        json=_terminal(1, payload={"outcome": "failed"}),
+    ).status_code == 200
+    assert client.post(
+        _path(project_id, claim), headers=_identity(claim, "cleanup-orphan-fact-confirmed"),
+        json=_cleanup(2),
+    ).status_code == 200
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(
+            "SELECT generation, reconciliation_required, to_fact_id FROM steps "
+            "WHERE project_id=? AND id=?", (project_id, step_id),
+        ).fetchone()) == (3, 0, None)
+
+
+def test_expired_execute_cleanup_enables_same_automatic_retry_path(client) -> None:
+    project_id = _project(client, "expired-cleanup-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "expired-cleanup-claim")
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at='2000-01-01T00:00:00Z' WHERE execution_id=?",
+            (claim.headers["X-Rabbit-Execution-Id"],),
+        )
+        services.expire_workers(conn, project_id)
+    assert client.post(
+        _path(project_id, claim), headers=_identity(claim, "expired-cleanup-terminal"),
+        json=_terminal(1, payload={"outcome": "lost"}),
+    ).status_code == 200
+    assert client.post(
+        _path(project_id, claim), headers=_identity(claim, "expired-cleanup-confirmed"),
+        json=_cleanup(2),
+    ).status_code == 200
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(
+            "SELECT generation, reconciliation_required FROM steps WHERE project_id=? AND id=?",
+            (project_id, step_id),
+        ).fetchone()) == (3, 0)
+
+
+def test_twelfth_attempt_cleanup_stays_quarantined_and_attempt_thirteen_is_not_admitted(
+    client,
+) -> None:
+    project_id = _project(client, "attempt-budget-project")
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, "attempt-budget-current")
+    with db.get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO executions (execution_id, project_id, kind, step_id, worker, owner_actor, "
+            "project_epoch, generation, status, cleanup_confirmed) "
+            "VALUES (?, ?, 'execute', ?, 'executor', 'service:dispatcher', 0, 0, 'cancelled', 1)",
+            [(f"attempt-budget-{index:02d}", project_id, step_id) for index in range(11)],
+        )
+    _release(client, project_id, step_id, claim, "attempt-budget-release")
+    assert client.post(
+        _path(project_id, claim), headers=_identity(claim, "attempt-budget-terminal"),
+        json=_terminal(1, payload={"outcome": "failed"}),
+    ).status_code == 200
+    cleanup = client.post(
+        _path(project_id, claim), headers=_identity(claim, "attempt-budget-cleanup"),
+        json=_cleanup(2),
+    )
+    assert cleanup.status_code == 200
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(
+            "SELECT generation, reconciliation_required FROM steps WHERE project_id=? AND id=?",
+            (project_id, step_id),
+        ).fetchone()) == (2, 1)
+        conn.execute(
+            "UPDATE steps SET reconciliation_required=0 WHERE project_id=? AND id=?",
+            (project_id, step_id),
+        )
+        assert conn.execute(
+            f"SELECT 1 FROM steps s WHERE s.project_id=? AND s.id=? AND {EXECUTE_CANDIDATE_SQL}",
+            (project_id, step_id),
+        ).fetchone() is None
+    denied = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        headers={"Idempotency-Key": "attempt-budget-thirteenth"},
+        json={"worker": "executor"},
+    )
+    assert denied.status_code == 409
+    assert denied.json()["detail"] == "Step Execute attempt budget is exhausted"
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="native Linux only")
@@ -1637,10 +1823,9 @@ time.sleep(60)
                                  "reaped": evidence.reaped, "pipes_drained": evidence.pipes_drained}),
     )
     assert cleanup.status_code == 200, cleanup.text
-    assert client.get(f"{base}/lifecycle").json()["resume_blockers"] == ["reconciliation_required"]
-    assert _status(client, project_id, "active", "native-live-retry-still-required", 1).status_code == 409
+    assert client.get(f"{base}/lifecycle").json()["resume_blockers"] == []
     approved = client.post(f"{base}/steps/{step_id}/reconcile", headers=reconcile_headers, json=retry)
-    assert approved.status_code == 200, approved.text
+    assert approved.status_code == 409
     resumed = _status(client, project_id, "active", "native-live-resume", 1)
     assert resumed.status_code == 200, resumed.text
 
@@ -2293,7 +2478,11 @@ def test_local_process_cleanup_confirmation_unblocks_lifecycle(
         elif action == 'delete':
             response = client.delete(root)
         else:
-            response = _approve_local_retry(client, project_id, step_id, claim, 'forward-approve')
+            response = (
+                _status(client, project_id, 'active', 'forward-automatic-retry', 1)
+                if gate_on
+                else _approve_local_retry(client, project_id, step_id, claim, 'forward-approve')
+            )
         assert response.status_code == (success_status if gate_on else 409), response.text
     finally:
         loop.close()

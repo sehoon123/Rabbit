@@ -21,6 +21,7 @@ from cairn.server.commands import (
     strict_json_loads,
 )
 from cairn.server.db import get_conn
+from cairn.server.executions import enable_step_retry_after_cleanup
 from cairn.server.models import (
     CleanupConfirmedEvent,
     DispatcherLocalReapCandidate,
@@ -536,6 +537,11 @@ def record_runtime_lifecycle_event(
                 )
                 if updated.rowcount != 1:
                     raise HTTPException(409, _CONFLICT)
+                # Cleanup evidence remains valid even when malformed, terminal,
+                # stale, or exhausted Step state makes retry ineligible.
+                enable_step_retry_after_cleanup(
+                    conn, project_id=project_id, execution_id=execution_id,
+                )
                 cleanup_confirmed = True
             else:
                 cleanup_confirmed = bool(execution["cleanup_confirmed"])

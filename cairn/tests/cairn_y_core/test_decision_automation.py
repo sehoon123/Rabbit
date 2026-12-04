@@ -3851,22 +3851,7 @@ def test_frozen_quarantine_exact_reconciliation_is_stale_not_corrupt(
         },
     )
     assert terminal.status_code == 200, terminal.text
-    cleanup = client.post(
-        f"/projects/{project_id}/executions/{execution_id}/events",
-        headers=_identity_headers(execute, key="frozen-reconcile-cleanup"),
-        json={
-            "runtime_seq": 2,
-            "type": "cleanup_confirmed",
-            "payload": {
-                "supervisor_id": "trusted-supervisor",
-                "processes_remaining": 0,
-                "reaped": True,
-                "pipes_drained": True,
-                "note": "authoritative test evidence",
-            },
-        },
-    )
-    assert cleanup.status_code == 200, cleanup.text
+    confirm_test_execution_cleanup(client, project_id, execute)
     operator = _operator_client()
     reconciled = operator.post(
         f"/projects/{project_id}/steps/{step['id']}/retry-approval",
@@ -4342,8 +4327,7 @@ def test_frozen_quarantine_exact_reconciliation_is_stale_not_corrupt(
             "intact", "successor", "successor_finished", "successor_concluded",
             "successor_concluded_heartbeat", "successor_concluded_enriched",
             "successor_concluded_migrated_v9", "successor_released",
-            "successor_released_heartbeat", "successor_released_migrated_v9",
-            "successor_declined",
+            "successor_released_heartbeat", "successor_declined",
         }
         else "INVALID_PROJECT_HISTORY"
     )
@@ -4398,21 +4382,7 @@ def test_frozen_quarantine_accepts_successor_cancelled_by_exact_project_stop(
             "payload": {"outcome": "lost", "exit_code": None, "reason": "stopped"},
         },
     ).status_code == 200
-    assert client.post(
-        f"/projects/{project_id}/executions/{original_execution_id}/events",
-        headers=_identity_headers(original, key="stop-successor-original-cleanup"),
-        json={
-            "runtime_seq": 2,
-            "type": "cleanup_confirmed",
-            "payload": {
-                "supervisor_id": "trusted-supervisor",
-                "processes_remaining": 0,
-                "reaped": True,
-                "pipes_drained": True,
-                "note": "original cleanup",
-            },
-        },
-    ).status_code == 200
+    confirm_test_execution_cleanup(client, project_id, original)
     operator = _operator_client()
     reconciled = operator.post(
         f"/projects/{project_id}/steps/{step['id']}/retry-approval",
@@ -4484,21 +4454,7 @@ def test_frozen_quarantine_accepts_successor_cancelled_by_exact_project_stop(
                 "payload": {"outcome": "lost", "exit_code": None, "reason": "stopped"},
             },
         ).status_code == 200
-        assert client.post(
-            f"/projects/{project_id}/executions/{successor_execution_id}/events",
-            headers=_identity_headers(successor, key="stop-successor-cleanup"),
-            json={
-                "runtime_seq": 2,
-                "type": "cleanup_confirmed",
-                "payload": {
-                    "supervisor_id": "trusted-supervisor",
-                    "processes_remaining": 0,
-                    "reaped": True,
-                    "pipes_drained": True,
-                    "note": "successor cleanup",
-                },
-            },
-        ).status_code == 200
+        confirm_test_execution_cleanup(client, project_id, successor)
         if corruption in {
             "policy_resume", "first_reconciliation_step_id", "first_reconciliation_type",
         }:

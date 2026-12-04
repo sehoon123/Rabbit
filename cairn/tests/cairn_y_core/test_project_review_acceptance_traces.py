@@ -181,7 +181,7 @@ def _assert_execute_terminal(project_id, step_id, claim, *, status, reason, conf
             (step_id, project_id),
         ).fetchone()
     assert tuple(execution) == (status, reason, int(confirmed))
-    assert tuple(step) == (None, None, 1)
+    assert tuple(step) == (None, None, 0 if confirmed else 1)
 
 
 def test_66h_shape_claim_budget_wins_and_only_proof_survives_hold(client):
@@ -212,7 +212,7 @@ def test_66h_shape_claim_budget_wins_and_only_proof_survives_hold(client):
     proofs.extend((published, heartbeat, artifact))
     for proof in proofs:
         proof.replay(client)
-    _assert_66h_shape(project_id, results={"inconclusive": 2, "execution_error": 1}, quarantines=1)
+    _assert_66h_shape(project_id, results={"inconclusive": 2, "execution_error": 1}, quarantines=0)
     ledger = _ledger(project_id)
     assert (ledger.state, ledger.fresh_claims_since_coverage, ledger.verifications, ledger.hold_reasons) == (
         "observed", 11, (), set(),
@@ -288,13 +288,18 @@ def test_66h_shape_claim_budget_wins_and_only_proof_survives_hold(client):
             proof.replay(client)
         _assert_exact_receipt_replay(stopped, _status(operator, project_id, "stopped", "stop", 0))
         _refused(_status(operator, project_id, "active", "fresh-resume", 1))
-        # The released identity has cleanup proof and no published Fact, so the hold
-        # (not ordinary reconciliation ineligibility) must refuse the new generation.
+        # Cleanup already enabled the ordinary candidate; retained manual
+        # approval endpoints cannot apply a second generation transition.
         retry_path = f"{base}/steps/s-trace-012"
         reconcile_headers = _identity(last, "fresh-retry") | {"X-Rabbit-Expected-Project-Epoch": "1"}
         note = {"note": "Inert execution ended"}
-        _refused(client.post(f"{retry_path}/reconcile", headers=reconcile_headers, json=note | {"disposition": "retry_safe"}))
-        _refused(operator.post(f"{retry_path}/retry-approval", headers=reconcile_headers, json=note))
+        assert client.post(
+            f"{retry_path}/reconcile", headers=reconcile_headers,
+            json=note | {"disposition": "retry_safe"},
+        ).status_code == 409
+        assert operator.post(
+            f"{retry_path}/retry-approval", headers=reconcile_headers, json=note,
+        ).status_code == 409
         assert _authority(project_id) == before_replay
         _assert_graph_and_receipts_retained(at_hold, before_replay, changed_steps=("s-trace-010", "s-trace-011", "s-trace-012"))
         assert before_replay["executions"][:-3] == at_hold["executions"][:-3]
@@ -321,7 +326,7 @@ def test_66h_shape_elapsed_refuses_would_be_twelfth_without_watchdog(client):
                 conn, project_id=project_id, recorded_at=_utc(coverage + timedelta(minutes=10 * i)),
                 claim_kind=kind, receipt_disposition="fresh", root_incarnation="g001" if kind == "execute" else None,
             ) == "charged"
-    _assert_66h_shape(project_id, results={"inconclusive": 1, "execution_error": 2}, quarantines=11)
+    _assert_66h_shape(project_id, results={"inconclusive": 1, "execution_error": 2}, quarantines=9)
     ledger = _ledger(project_id)
     assert (ledger.state, ledger.fresh_claims_since_coverage, ledger.verifications, ledger.hold_reasons) == (
         "observed", 11, (), set(),

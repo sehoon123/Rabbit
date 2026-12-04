@@ -1161,7 +1161,6 @@ V20_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V21_SCHEMA_VERSION = 21
-LATEST_SCHEMA_VERSION = V21_SCHEMA_VERSION
 V21_SOURCE_ID = "rabbit:project-review-closed-retraction:v21"
 _REVIEW_CLOSE_TRANSITION = "(OLD.state = 'under_review' AND NEW.state = 'closed' AND r.kind = 'review_closed')"
 V21_MIGRATION_STATEMENTS = (
@@ -1178,6 +1177,52 @@ V21_MIGRATION_STATEMENTS = (
 )
 V21_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V21_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
+V22_SCHEMA_VERSION = 22
+LATEST_SCHEMA_VERSION = V22_SCHEMA_VERSION
+V22_SOURCE_ID = "rabbit:automatic-step-retry:v22"
+V22_MIGRATION_STATEMENTS = (
+    """UPDATE steps AS s
+       SET reconciliation_required = 0,
+           generation = generation + 1
+       WHERE s.reconciliation_required = 1
+         AND s.to_fact_id IS NULL
+         AND s.concluded_at IS NULL
+         AND s.abandoned = 0
+         AND s.worker IS NULL
+         AND s.active_execution_id IS NULL
+         AND typeof(s.generation) = 'integer'
+         AND s.generation >= 1
+         AND s.generation < 9007199254740991
+         AND (SELECT COUNT(*) FROM executions attempts
+              WHERE attempts.project_id = s.project_id
+                AND attempts.step_id = s.id
+                AND attempts.kind = 'execute') < 12
+         AND (SELECT COUNT(*) FROM executions matching
+              WHERE matching.project_id = s.project_id
+                AND matching.step_id = s.id
+                AND matching.kind = 'execute'
+                AND matching.generation = s.generation - 1) = 1
+         AND EXISTS (
+             SELECT 1 FROM executions terminal
+             WHERE terminal.project_id = s.project_id
+               AND terminal.step_id = s.id
+               AND terminal.kind = 'execute'
+               AND terminal.generation = s.generation - 1
+               AND terminal.status IN ('cancelled', 'expired')
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM executions newer
+             WHERE newer.project_id = s.project_id
+               AND newer.step_id = s.id
+               AND newer.kind = 'execute'
+               AND newer.generation >= s.generation
+         )""",
+)
+V22_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V22_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
 
@@ -1211,6 +1256,7 @@ MIGRATIONS = (
     Migration(V19_SCHEMA_VERSION, V19_SOURCE_ID, V19_MIGRATION_CHECKSUM, "_execute_v19_migration"),
     Migration(V20_SCHEMA_VERSION, V20_SOURCE_ID, V20_MIGRATION_CHECKSUM, "_execute_v20_migration"),
     Migration(V21_SCHEMA_VERSION, V21_SOURCE_ID, V21_MIGRATION_CHECKSUM, "_execute_v21_migration"),
+    Migration(V22_SCHEMA_VERSION, V22_SOURCE_ID, V22_MIGRATION_CHECKSUM, "_execute_v22_migration"),
 )
 
 
@@ -1450,6 +1496,11 @@ def _execute_v20_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v21_migration(conn: sqlite3.Connection) -> None:
     for statement in V21_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v22_migration(conn: sqlite3.Connection) -> None:
+    for statement in V22_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 
