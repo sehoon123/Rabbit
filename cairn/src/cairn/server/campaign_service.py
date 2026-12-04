@@ -12,19 +12,18 @@ from cairn.server.campaign_models import (
     CampaignSynthesis,
 )
 from cairn.server.db import get_conn
-from cairn.server.text_normalization import normalize_hint_content
+from cairn.server.finding_projection import assign_finding_cohorts
 from cairn.server.services import expire_decide_leases, expire_workers, get_project_or_404
+from cairn.server.text_normalization import normalize_hint_content
 
 
 @dataclass(frozen=True)
 class _LoadedVulnerability:
     id: str
-    fact_id: str
     title: str
     description: str
     severity: str
     status: str
-    discovered_at: str
 
 
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
@@ -81,21 +80,38 @@ def build_campaign_synthesis(project_id: str) -> CampaignSynthesis:
             """,
             (project_id,),
         ).fetchall()
+        # Campaign can be opened before the vulnerability view freezes migrated identities.
+        assign_finding_cohorts(conn, project_id)
         vulnerability_rows = conn.execute(
             """
-            SELECT id, fact_id, title, description, severity, status, discovered_at
-            FROM vulnerabilities
-            WHERE project_id = ?
+            SELECT v.id, v.fact_id, v.title, v.description, v.severity,
+                COALESCE(r.status, CASE
+                    WHEN MAX(COALESCE(v.status, 'confirmed') = 'confirmed') OVER finding_cohort
+                        THEN 'confirmed'
+                    ELSE 'ignored'
+                END) AS status,
+                ROW_NUMBER() OVER (
+                    finding_cohort ORDER BY v.discovered_at, f.rowid, v.id
+                ) AS cohort_member_rank
+            FROM vulnerabilities v
+            LEFT JOIN findings f ON f.project_id = v.project_id AND f.id = v.finding_id
+            LEFT JOIN vulnerability_identity_material m ON m.project_id = f.project_id AND m.finding_id = f.id
+            LEFT JOIN vulnerability_review_status r
+                ON r.project_id = v.project_id AND r.identity_key = 'cohort:' || m.cohort_id
+            WHERE v.project_id = ?
+            WINDOW finding_cohort AS (
+                PARTITION BY COALESCE(m.cohort_id, 'projection:' || v.id)
+            )
             ORDER BY
-                CASE severity
+                CASE v.severity
                     WHEN 'critical' THEN 0
                     WHEN 'high' THEN 1
                     WHEN 'medium' THEN 2
                     WHEN 'low' THEN 3
                     ELSE 4
                 END,
-                discovered_at DESC,
-                id DESC
+                v.discovered_at DESC,
+                v.id DESC
             """,
             (project_id,),
         ).fetchall()
@@ -113,14 +129,13 @@ def build_campaign_synthesis(project_id: str) -> CampaignSynthesis:
     vulnerabilities = [
         _LoadedVulnerability(
             id=row["id"],
-            fact_id=row["fact_id"],
             title=str(row["title"] or "").strip(),
             description=str(row["description"] or "").strip(),
             severity=str(row["severity"] or "").strip(),
-            status=str(row["status"] or "confirmed").strip(),
-            discovered_at=str(row["discovered_at"] or "").strip(),
+            status=row["status"],
         )
         for row in vulnerability_rows
+        if row["cohort_member_rank"] == 1
     ]
 
     counts = CampaignCounts(
@@ -139,7 +154,10 @@ def build_campaign_synthesis(project_id: str) -> CampaignSynthesis:
         ),
     )
     goal_status = _goal_status(project["status"], goal_rows, facts, open_steps, vulnerabilities)
-    top_findings = _top_findings(facts, hints, vulnerabilities)
+    # A repeated occurrence's Fact is already represented by its cohort.
+    top_findings = _top_findings(
+        facts, hints, vulnerabilities, covered_fact_ids={row["fact_id"] for row in vulnerability_rows},
+    )
     blockers = _blockers(facts)
     lead = _lead(project["title"], goal_status, vulnerabilities, top_findings, open_steps)
     summary = _summary(project["title"], project["status"], goal_status, counts, lead, blockers)
@@ -246,9 +264,10 @@ def _top_findings(
     facts: list[tuple[str, str]],
     hints: list[tuple[str, str]],
     vulnerabilities: list[_LoadedVulnerability],
+    *,
+    covered_fact_ids: set[str],
 ) -> list[CampaignFinding]:
     findings: list[CampaignFinding] = []
-    covered_fact_ids = {vuln.fact_id for vuln in vulnerabilities}
 
     for vuln in vulnerabilities[:3]:
         findings.append(

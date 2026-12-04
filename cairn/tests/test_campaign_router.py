@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -8,12 +10,20 @@ from cairn.server import db
 from cairn.server.finding_projection import sync_project_findings
 
 
+_FINDING_IDENTITY = {
+    "endpoint": "https://records.example.test/profile",
+    "vulnerability_class": "incorrect-permissions",
+    "permission_condition": "reader",
+}
+
+
 @pytest.fixture
 def campaign_app(temp_db) -> FastAPI:
-    from cairn.server.routers import campaign
+    from cairn.server.routers import campaign, vulnerabilities
 
     app = FastAPI()
     app.include_router(campaign.router)
+    app.include_router(vulnerabilities.router)
     return app
 
 
@@ -71,13 +81,22 @@ def _insert_step(project_id: str, step_id: str, description: str) -> None:
         )
 
 
-def _insert_finding(project_id: str, finding_id: str, fact_id: str, title: str, description: str, severity: str) -> None:
+def _insert_finding(
+    project_id: str,
+    finding_id: str,
+    fact_id: str,
+    title: str,
+    description: str,
+    severity: str,
+    *,
+    data: dict | None = None,
+) -> None:
     with db.get_conn() as conn:
         conn.execute(
             "INSERT INTO findings "
             "(id, project_id, title, description, severity, kind, data_json, fact_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?, 'security_vulnerability', '{}', ?, '2024-01-01T00:00:00Z')",
-            (finding_id, project_id, title, description, severity, fact_id),
+            "VALUES (?, ?, ?, ?, ?, 'security_vulnerability', ?, ?, '2024-01-01T00:00:00Z')",
+            (finding_id, project_id, title, description, severity, json.dumps(data or {}), fact_id),
         )
         sync_project_findings(conn, project_id)
 
@@ -125,6 +144,69 @@ def test_campaign_synthesis_aggregates_project_state(client):
     assert body["open_intents"] == ["继续核对 output 越权读取边界"]
     assert body["blockers"]
     assert any("原文" in step for step in body["next_steps"])
+
+
+@pytest.mark.parametrize("pending_cohorts", [False, True], ids=["frozen", "pending-migration"])
+def test_campaign_synthesis_counts_strict_cohort_representatives(client, pending_cohorts):
+    _insert_project("p1", "Records")
+    _insert_fact("p1", "f1", "First saved record")
+    _insert_fact("p1", "f2", "Repeat record with Content-Type metadata")
+    _insert_finding("p1", "v2", "f1", "Initial observation", "First record", "high", data=_FINDING_IDENTITY)
+    _insert_finding("p1", "v1", "f2", "Repeat observation", "Second record", "critical", data=_FINDING_IDENTITY)
+    with db.get_conn() as conn:
+        if pending_cohorts:
+            conn.execute("UPDATE vulnerability_identity_material SET cohort_id = NULL WHERE project_id = 'p1'")
+        raw_findings = conn.execute("SELECT * FROM findings WHERE project_id = 'p1' ORDER BY rowid").fetchall()
+
+    response = client.get("/api/projects/p1/campaign")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["counts"]["vulnerabilities"] == 1
+    assert body["counts"]["high_value_vulnerabilities"] == 1
+    [top_finding] = body["top_findings"]
+    assert top_finding["source_type"] == "vulnerability"
+    assert (top_finding["title"], top_finding["severity"]) == ("Initial observation", "high")
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT * FROM findings WHERE project_id = 'p1' ORDER BY rowid").fetchall() == raw_findings
+
+    [report_finding] = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    assert report_finding["finding_id"] == "v2"
+    assert report_finding["title"] == top_finding["title"]
+
+
+def test_campaign_synthesis_uses_cohort_review_after_new_occurrence(client):
+    _insert_project("p1", "Records")
+    _insert_fact("p1", "f1", "First saved record")
+    _insert_finding("p1", "v1", "f1", "Initial observation", "First record", "high", data=_FINDING_IDENTITY)
+    [report_finding] = client.get("/api/vulnerabilities", params={"project_id": "p1"}).json()
+    response = client.patch(f"/api/vulnerabilities/{report_finding['id']}/status", json={"status": "ignored"})
+    assert response.status_code == 200
+    _insert_fact("p1", "f2", "Repeat saved record")
+    _insert_finding("p1", "v2", "f2", "Repeat observation", "Second record", "high", data=_FINDING_IDENTITY)
+
+    response = client.get("/api/projects/p1/campaign")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["counts"]["vulnerabilities"] == 1
+    assert body["counts"]["high_value_vulnerabilities"] == 0
+    [top_finding] = body["top_findings"]
+    assert top_finding["confidence"] == "supported"
+
+
+@pytest.mark.parametrize("data", [{}, _FINDING_IDENTITY | {"endpoint": "/profile"}], ids=["legacy", "relative-endpoint"])
+def test_campaign_synthesis_keeps_unverified_findings_as_singletons(client, data):
+    _insert_project("p1", "Records")
+    _insert_fact("p1", "f1", "One saved record")
+    for finding_id in ("v1", "v2"):
+        _insert_finding("p1", finding_id, "f1", "Observation", "Same text", "high", data=data)
+
+    response = client.get("/api/projects/p1/campaign")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["counts"]["vulnerabilities"] == 2
+    assert body["counts"]["high_value_vulnerabilities"] == 2
+    assert {finding["source_type"] for finding in body["top_findings"]} == {"vulnerability"}
+    assert len({finding["source_id"] for finding in body["top_findings"]}) == 2
 
 
 def test_campaign_synthesis_marks_completed_project_as_achieved(client):
