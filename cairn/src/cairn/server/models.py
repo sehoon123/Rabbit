@@ -2943,6 +2943,14 @@ class ApproveStepRetryRequest(_StrictPlanModel):
     note: str = Field(min_length=1, max_length=4096)
 
 
+class BatchApproveStepRetryItem(_StrictPlanModel):
+    step_id: str = Field(min_length=1, max_length=256)
+    execution_id: str = Field(min_length=36, max_length=36)
+    generation: int = Field(ge=1, le=2**53 - 1)
+    note: str = Field(min_length=1, max_length=4096)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+
 class ReconcileStepResponse(_StrictPlanModel):
     project_id: str
     step_id: str
@@ -2950,6 +2958,28 @@ class ReconcileStepResponse(_StrictPlanModel):
     disposition: Literal["retry_safe"]
     generation: int = Field(ge=1)
     event_seq: int = Field(ge=1)
+
+
+class BatchApproveStepRetriesRequest(_StrictPlanModel):
+    approvals: list[BatchApproveStepRetryItem] = Field(min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_distinct_ordered_approvals(self) -> BatchApproveStepRetriesRequest:
+        step_ids = [approval.step_id for approval in self.approvals]
+        execution_ids = [approval.execution_id for approval in self.approvals]
+        keys = [approval.idempotency_key for approval in self.approvals]
+        if (
+            step_ids != sorted(step_ids)
+            or len(step_ids) != len(set(step_ids))
+            or len(execution_ids) != len(set(execution_ids))
+            or len(keys) != len(set(keys))
+        ):
+            raise ValueError("batch retry approvals must be ordered and distinct")
+        return self
+
+
+class BatchApproveStepRetriesResponse(_StrictPlanModel):
+    approvals: list[ReconcileStepResponse]
 
 
 class UpdateProjectStatusRequest(BaseModel):

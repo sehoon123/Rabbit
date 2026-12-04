@@ -47,6 +47,8 @@ from cairn.server.executions import (
 from cairn.server.finding_data import validate_new_finding_data, writable_finding_data
 from cairn.server.models import (
     ApproveStepRetryRequest,
+    BatchApproveStepRetriesRequest,
+    BatchApproveStepRetriesResponse,
     ConcludeRequest,
     ConcludeResponse,
     CreateFindingRequest,
@@ -2593,6 +2595,78 @@ def approve_step_retry(
     )
     _set_reconciliation_headers(response, result.metadata, result.replayed)
     return result.value
+
+
+@router.post(
+    "/projects/{project_id}/retry-approvals",
+    response_model=BatchApproveStepRetriesResponse,
+)
+def approve_step_retries(
+    project_id: str,
+    body: BatchApproveStepRetriesRequest,
+    request: Request,
+    expected_project_epoch: Annotated[
+        int, Header(alias="X-Rabbit-Expected-Project-Epoch", ge=0, le=2**53 - 1)
+    ],
+):
+    """Apply explicit operator approvals through the existing per-Step receipt path."""
+    actor_id = getattr(request.state, "actor_id", None)
+    if getattr(request.state, "auth_kind", None) != "session" or not actor_id:
+        raise HTTPException(403, "Batch retry approval requires an authenticated operator")
+
+    with get_conn() as conn:
+        project = conn.execute(
+            "SELECT status, project_epoch FROM projects WHERE id = ?", (project_id,),
+        ).fetchone()
+        active_execution = conn.execute(
+            "SELECT 1 FROM executions WHERE project_id = ? "
+            "AND status IN ('claimed', 'running') LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if (
+            project is None
+            or project["status"] != "stopped"
+            or project["project_epoch"] != expected_project_epoch
+            or active_execution is not None
+        ):
+            raise HTTPException(409, "Project must be stopped with no active executions")
+        for approval in body.approvals:
+            execution = conn.execute(
+                "SELECT cleanup_confirmed, status FROM executions "
+                "WHERE project_id = ? AND execution_id = ? AND step_id = ? "
+                "AND kind = 'execute' AND generation = ?",
+                (
+                    project_id,
+                    approval.execution_id,
+                    approval.step_id,
+                    approval.generation,
+                ),
+            ).fetchone()
+            if (
+                execution is None
+                or execution["cleanup_confirmed"] != 1
+                or execution["status"] in {"claimed", "running", "uncertain"}
+            ):
+                raise HTTPException(409, "Every approved execution requires confirmed cleanup")
+
+    approvals: list[ReconcileStepResponse] = []
+    for approval in body.approvals:
+        path = f"/projects/{project_id}/steps/{approval.step_id}/retry-approval"
+        result = reconcile_step_retry_safe_command(
+            project_id=project_id,
+            step_id=approval.step_id,
+            body=ReconcileStepRequest(disposition="retry_safe", note=approval.note),
+            actor_id=actor_id,
+            submission_key=approval.idempotency_key,
+            execution_id=approval.execution_id,
+            historical_project_epoch=None,
+            historical_generation=approval.generation,
+            expected_project_epoch=expected_project_epoch,
+            command_path=path,
+            derive_historical_binding=True,
+        )
+        approvals.append(result.value)
+    return BatchApproveStepRetriesResponse(approvals=approvals)
 
 
 @router.post(

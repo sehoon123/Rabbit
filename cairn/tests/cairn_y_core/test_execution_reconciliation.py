@@ -376,6 +376,148 @@ def test_reconciliation_requires_json_content_type_and_utf8_wire_encoding(
     assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
 
 
+def test_batch_retry_approval_recovers_only_explicit_confirmed_targets_and_replays(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "batch-retry-approval")
+    step_ids = [_step(project_id) for _ in range(3)]
+    claims = [
+        _claim(client, project_id, step_id, f"batch-claim-{index}")
+        for index, step_id in enumerate(step_ids)
+    ]
+    stopped = _status(client, project_id, "stopped", "batch-stop", 0)
+    assert stopped.status_code == 200, stopped.text
+    for claim in claims:
+        confirm_test_execution_cleanup(client, project_id, claim)
+
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM steps WHERE project_id = ? AND reconciliation_required = 1",
+            (project_id,),
+        ).fetchone()[0] == 3
+
+    operator = _operator_client()
+    approvals = [
+        {
+            "step_id": step_id,
+            "execution_id": claim.headers["X-Rabbit-Execution-Id"],
+            "generation": int(claim.headers["X-Rabbit-Generation"]),
+            "note": f"Reviewed known dispatcher failure for {step_id}",
+            "idempotency_key": f"batch-approval-{index}",
+        }
+        for index, (step_id, claim) in enumerate(zip(step_ids[:2], claims[:2], strict=True))
+    ]
+    request = {
+        "headers": {"X-Rabbit-Expected-Project-Epoch": "1"},
+        "json": {"approvals": approvals},
+    }
+    accepted = operator.post(f"/projects/{project_id}/retry-approvals", **request)
+    assert accepted.status_code == 200, accepted.text
+    assert [item["step_id"] for item in accepted.json()["approvals"]] == step_ids[:2]
+    assert [item["generation"] for item in accepted.json()["approvals"]] == [3, 3]
+
+    replay = operator.post(f"/projects/{project_id}/retry-approvals", **request)
+    assert replay.status_code == 200
+    assert replay.json() == accepted.json()
+    with db.get_conn() as conn:
+        flags = dict(conn.execute(
+            "SELECT id, reconciliation_required FROM steps WHERE project_id = ? ORDER BY id",
+            (project_id,),
+        ))
+        assert [row[0] for row in conn.execute(
+            "SELECT type FROM events WHERE project_id = ? AND type = 'step.reconciled' ORDER BY event_seq",
+            (project_id,),
+        )] == ["step.reconciled", "step.reconciled"]
+    assert flags == dict(zip(step_ids, [0, 0, 1], strict=True))
+
+    individual = operator.post(
+        f"/projects/{project_id}/steps/{step_ids[2]}/retry-approval",
+        headers={
+            "Idempotency-Key": "individual-approval-still-supported",
+            "X-Rabbit-Expected-Project-Epoch": "1",
+            "X-Rabbit-Execution-Id": claims[2].headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Generation": claims[2].headers["X-Rabbit-Generation"],
+        },
+        json={"note": "Reviewed individual provider failure"},
+    )
+    assert individual.status_code == 200, individual.text
+    operator.close()
+
+
+def test_batch_retry_approval_rejects_unconfirmed_cleanup_without_partial_clear(
+    client: TestClient,
+) -> None:
+    project_id = _project(client, "batch-retry-cleanup-gate")
+    step_ids = [_step(project_id) for _ in range(2)]
+    claims = [
+        _claim(client, project_id, step_id, f"batch-gate-claim-{index}")
+        for index, step_id in enumerate(step_ids)
+    ]
+    stopped = _status(client, project_id, "stopped", "batch-gate-stop", 0)
+    assert stopped.status_code == 200, stopped.text
+    confirm_test_execution_cleanup(client, project_id, claims[0])
+
+    operator = _operator_client()
+    rejected = operator.post(
+        f"/projects/{project_id}/retry-approvals",
+        headers={"X-Rabbit-Expected-Project-Epoch": "1"},
+        json={"approvals": [
+            {
+                "step_id": step_id,
+                "execution_id": claim.headers["X-Rabbit-Execution-Id"],
+                "generation": int(claim.headers["X-Rabbit-Generation"]),
+                "note": "Reviewed known dispatcher failure",
+                "idempotency_key": f"cleanup-gated-{index}",
+            }
+            for index, (step_id, claim) in enumerate(zip(step_ids, claims, strict=True))
+        ]},
+    )
+    assert rejected.status_code == 409
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM steps WHERE project_id = ? AND reconciliation_required = 1",
+            (project_id,),
+        ).fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE project_id = ? AND type = 'step.reconciled'",
+            (project_id,),
+        ).fetchone()[0] == 0
+
+    active_project = _project(client, "batch-retry-active-gate")
+    quarantined_step, active_step = _step(active_project), _step(active_project)
+    reviewed_claim = _claim(client, active_project, quarantined_step, "active-reviewed-claim")
+    released = client.post(
+        f"/projects/{active_project}/steps/{quarantined_step}/release",
+        headers=_identity(reviewed_claim, "active-reviewed-release"),
+        json={"worker": "executor"},
+    )
+    assert released.status_code == 200, released.text
+    confirm_test_execution_cleanup(client, active_project, reviewed_claim)
+    active_claim = _claim(client, active_project, active_step, "still-active-claim")
+    active_rejected = operator.post(
+        f"/projects/{active_project}/retry-approvals",
+        headers={"X-Rabbit-Expected-Project-Epoch": "0"},
+        json={"approvals": [{
+            "step_id": quarantined_step,
+            "execution_id": reviewed_claim.headers["X-Rabbit-Execution-Id"],
+            "generation": int(reviewed_claim.headers["X-Rabbit-Generation"]),
+            "note": "Reviewed known dispatcher failure",
+            "idempotency_key": "active-execution-gated",
+        }]},
+    )
+    assert active_rejected.status_code == 409
+    operator.close()
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT reconciliation_required FROM steps WHERE project_id = ? AND id = ?",
+            (active_project, quarantined_step),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT status FROM executions WHERE execution_id = ?",
+            (active_claim.headers["X-Rabbit-Execution-Id"],),
+        ).fetchone()[0] == "claimed"
+
+
 def test_retry_safe_reconciliation_is_e_only_and_replays_after_resume_and_claim(
     client: TestClient,
 ) -> None:
