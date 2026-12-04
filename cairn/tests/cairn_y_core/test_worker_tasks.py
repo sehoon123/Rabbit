@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -41,10 +42,13 @@ from cairn.server.models import (
     Hint,
 )
 from cairn.dispatcher.prompting import operator_context, serialize_graph
+from cairn.dispatcher.runtime import process as process_module
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
+from cairn.dispatcher.runtime.cli_output import CliStreamCapture
 from cairn.dispatcher.runtime.cleanup_delivery import CleanupDeliveryStore
 from cairn.dispatcher.runtime.cleanup_recovery import reconcile_current_linux_cleanup
 from cairn.dispatcher.runtime.process import (
+    ManagedProcess,
     ProcessPreLaunchError,
     ProcessResult,
     ProcessStartRejected,
@@ -3402,6 +3406,157 @@ def test_execute_healthcheck_failure_releases_claim(monkeypatch) -> None:
     assert outcome == "unhealthy"
     assert client.released == [("proj_001", "s001", "test-worker")]
     assert containers.writes == []
+
+
+@pytest.mark.parametrize("state", ["start-pending", "stop-pending", "start-resolves", "ordinary-timeout"])
+def test_execute_docker_timeout_blocks_conclude_only_for_pending_stop(monkeypatch, tmp_path, state) -> None:
+    config = make_config()
+    worker = config.workers[0]
+    worker.type = "pi"
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    store = StepRecoveryStore(tmp_path / "steps")
+    blocked = state in {"start-pending", "stop-pending"}
+    monkeypatch.setattr(process_module, "EXEC_KILL_JOIN_TIMEOUT_SECONDS", 0.05 if blocked else 1)
+
+    start_entered = threading.Event()
+    start_allowed = threading.Event()
+    stop_allowed = threading.Event()
+    reader_allowed = threading.Event()
+    killed = threading.Event()
+    if state not in {"start-pending", "start-resolves"}:
+        start_allowed.set()
+    if state != "stop-pending":
+        stop_allowed.set()
+    if state != "ordinary-timeout":
+        reader_allowed.set()
+
+    def output():
+        assert killed.wait(5) and reader_allowed.wait(5)
+        yield b"", None
+
+    def exec_start(*_args, **_kwargs):
+        start_entered.set()
+        assert start_allowed.wait(5)
+        return output()
+
+    def kill_pid(*_args, **_kwargs):
+        assert stop_allowed.wait(5)
+        killed.set()
+        return SimpleNamespace(exit_code=0)
+
+    api = SimpleNamespace(
+        exec_create=lambda *_args, **_kwargs: {"Id": "execute"},
+        exec_start=exec_start,
+        exec_inspect=lambda _: (
+            {"Running": False, "ExitCode": 137} if killed.is_set()
+            else {"Running": True, "Pid": 42, "ExitCode": None}
+        ),
+    )
+    container = SimpleNamespace(id="test", client=SimpleNamespace(api=api), exec_run=kill_pid)
+
+    class Process(ManagedProcess):
+        def _stop_started_exec(self) -> None:
+            if state == "start-resolves":
+                start_allowed.set()
+            super()._stop_started_exec()
+
+    process = Process(container, ["execute"], {})
+    phases = []
+    first = None
+
+    def run_process(*_args, phase, **_kwargs):
+        nonlocal first
+        phases.append(phase)
+        if phase == "execute":
+            process.start()
+            assert start_entered.wait(5)
+            first = process.communicate(timeout=0)
+            return first
+        assert killed.is_set()
+        return ProcessResult(0, '{"accepted":true,"data":{"description":"summary"}}', "")
+
+    driver = FakeDriver()
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(FakeLease()))
+    monkeypatch.setattr(execute, "_run_process", run_process)
+    try:
+        outcome = execute.run_execute_task(
+            config, client, FakeContainerManager(), project, "graph", step, worker,
+            make_execute_identity(), "release-key", "commit-key", TaskCancellation(), recovery_store=store,
+        )
+        saved = store.load(project.project.id, step.id)
+        assert first is not None and first.timed_out and not first.cancelled
+        assert first.docker_stop_pending is blocked
+        assert first.pipes_drained is (state == "start-resolves")
+        assert saved["session"] == "session-001"
+        if blocked:
+            assert outcome == saved["status"] == "needs_attention"
+            assert saved["interruption_reason"] == "docker_stop_pending"
+            assert phases == ["execute"] and not killed.is_set()
+            assert saved["summary_attempts"] == 0 and not store.eligible(saved)
+            assert driver.conclude_prompts == [] and client.concluded == []
+            assert client.released == [(project.project.id, step.id, worker.name)]
+        else:
+            assert outcome == "success" and saved["status"] == "done"
+            assert saved["interruption_reason"] == "execution_timeout"
+            assert phases == ["execute", "execute_conclude"]
+            assert client.concluded == [(project.project.id, step.id, worker.name, "summary")]
+    finally:
+        start_allowed.set()
+        stop_allowed.set()
+        reader_allowed.set()
+        if start_entered.is_set():
+            assert killed.wait(5)
+            process.communicate(timeout=5)
+
+
+def test_execute_checkpoints_pi_session_from_incomplete_capture_without_accepting_answer(monkeypatch, tmp_path) -> None:
+    config = make_config()
+    worker = config.workers[0]
+    worker.type = "pi"
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    store = StepRecoveryStore(tmp_path / "steps")
+    capture = CliStreamCapture(response=True)
+    capture.use_pi_jsonl()
+    capture.append('{"type":"session","id":"observed-session"}\n')
+    capture.append(json.dumps({"type": "message_end", "message": {
+        "role": "assistant", "stopReason": "stop", "content": [{
+            "type": "text", "text": '{"accepted":true,"data":{"description":"untrusted answer"}}',
+        }],
+    }}) + "\n")
+    stdout, overflow = capture.finish(complete=False)
+    driver = PiDriver()
+    monkeypatch.setattr(driver, "build_execute", lambda *_: DriverResult(["execute"]))
+
+    def build_conclude(_worker, _prompt, session):
+        assert session == store.load(project.project.id, step.id)["session"] == "observed-session"
+        return ["conclude"]
+
+    monkeypatch.setattr(driver, "build_conclude", build_conclude)
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(FakeLease()))
+    results = iter([
+        ProcessResult(0, stdout, "", stdout_overflow=overflow),
+        ProcessResult(0, json.dumps({"type": "message_end", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": '{"accepted":false}'}],
+        }}), ""),
+    ])
+    monkeypatch.setattr(execute, "_run_process", lambda *_a, **_k: next(results))
+
+    outcome = execute.run_execute_task(
+        config, client, FakeContainerManager(), project, "graph", step, worker,
+        make_execute_identity(), "release-key", "commit-key", TaskCancellation(), recovery_store=store,
+    )
+
+    saved = store.load(project.project.id, step.id)
+    assert outcome == "rejected" and saved["status"] == "needs_attention"
+    assert saved["session"] == "observed-session"
+    assert saved["interruption_reason"] == "incomplete_response"
+    assert "payload" not in saved and client.concluded == []
 
 
 def test_first_execute_timeout_retries_saved_summary_after_transient_start_heartbeat(

@@ -34,6 +34,8 @@ class ProcessResult:
     cleanup_evidence_sha256: str | None = None
     stdout_overflow: CliOutputOverflow | None = field(default=None, repr=False)
     stderr_overflow: CliOutputOverflow | None = field(default=None, repr=False)
+    # The Docker Stop helper can still be waiting for exec_start to return.
+    docker_stop_pending: bool = False
 
     @property
     def stdout_truncated(self) -> bool:
@@ -55,6 +57,11 @@ class ProcessResult:
         if self.stdout_response_error is not None:
             raise ValueError(f"CLI response unavailable: {self.stdout_response_error}")
         return self.retained_response_stdout
+
+    def stdout_for_session(self) -> str:
+        if self.stdout_overflow is None:
+            return self.stdout
+        return self.stdout_overflow.session_stdout or self.stdout_overflow.response
 
 
 class ProcessStartRejected(RuntimeError):
@@ -131,15 +138,16 @@ class ManagedProcess:
     def communicate(self, timeout: float | None) -> ProcessResult:
         assert self._reader is not None
         self._reader.join(timeout=timeout)
-        stop_finished = True
         if self._reader.is_alive():
             self._timed_out = True
-            deadline, stop_finished = self._request_stop(None)
+            deadline = self._request_stop(None)
             self._reader.join(timeout=max(0.0, deadline - time.monotonic()))
-        settled = stop_finished and not self._reader.is_alive()
+        with self._stop_lock:
+            docker_stop_pending = self._stopper is not None and self._stopper.is_alive()
+            cancel_reason = self._cancel_reason
+        settled = not docker_stop_pending and not self._reader.is_alive()
         drained = settled and self._streams_drained
         returncode = self._returncode if settled else None
-        cancel_reason = self._cancel_reason
         stdout, stdout_overflow = self._stdout.finish(complete=drained)
         stderr, stderr_overflow = self._stderr.finish(complete=drained, fallback=self._read_error)
         return ProcessResult(
@@ -154,6 +162,7 @@ class ManagedProcess:
             reaped=settled and self._returncode_observed,
             pipes_drained=drained,
             processes_remaining=None,
+            docker_stop_pending=docker_stop_pending,
         )
 
     def kill(self) -> None:
@@ -162,7 +171,7 @@ class ManagedProcess:
     def cancel(self, reason: str) -> None:
         self._request_stop(reason)
 
-    def _request_stop(self, reason: str | None) -> tuple[float, bool]:
+    def _request_stop(self, reason: str | None) -> float:
         # Latch the launch veto without waiting for Docker. Every Stop waiter
         # and the stream reader share the first request's cleanup deadline.
         with self._stop_lock:
@@ -172,13 +181,13 @@ class ManagedProcess:
             if self._cancel_reason is None:
                 self._cancel_reason = reason
             if not self._exec_start_attempted:
-                return deadline, True
+                return deadline
             if self._stopper is None or not self._stopper.is_alive():
                 self._stopper = threading.Thread(target=self._stop_started_exec, daemon=True)
                 self._stopper.start()
             stopper = self._stopper
         stopper.join(timeout=max(0.0, deadline - time.monotonic()))
-        return deadline, not stopper.is_alive()
+        return deadline
 
     def _stop_started_exec(self) -> None:
         # Do not inspect before the winning start RPC returns. If a caller's

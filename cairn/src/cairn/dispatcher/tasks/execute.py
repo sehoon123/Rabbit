@@ -1271,15 +1271,23 @@ def _run_execute_task_once(
         execute_ms = int((time.perf_counter() - execute_started) * 1000)
         if project_review_blocks_work(cancellation, lease):
             return PROJECT_REVIEW_REQUIRED
-        session = driver.extract_session(session, first.retained_response_stdout, first.stderr)
+        session = driver.extract_session(session, first.stdout_for_session(), first.stderr)
         if checkpoint:
-            checkpoint(session=session, status="summary_pending" if session else "needs_attention")
+            if first.docker_stop_pending:
+                # Keep session provenance without making a summary recoverable.
+                checkpoint(session=session, status="needs_attention", interruption_reason="docker_stop_pending")
+            else:
+                checkpoint(session=session, status="summary_pending" if session else "needs_attention")
         cancelled = cancel_reason(first, cancellation)
         if cancelled is not None:
             if checkpoint:
                 checkpoint(interruption_reason=cancellation.reason or "cancelled")
             best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
             return "cancelled"
+        if first.docker_stop_pending:
+            LOG.warning("Conclude blocked by pending Docker stop project=%s step=%s", project.project.id, step.id)
+            best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
+            return "needs_attention"
         if lease.failure is not None:
             best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
             return lease_failure_outcome(lease)

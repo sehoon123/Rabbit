@@ -628,6 +628,7 @@ def test_managed_process_stop_after_create_vetoes_delayed_reader(monkeypatch, st
             monkeypatch.setattr(process_module, "EXEC_KILL_JOIN_TIMEOUT_SECONDS", 0.0)
             expired = process.communicate(timeout=0)
             assert expired.timed_out and not expired.reaped and not expired.pipes_drained
+            assert not expired.docker_stop_pending
         api.exec_start.assert_not_called()
     finally:
         resume_reader.set()
@@ -743,7 +744,7 @@ def test_managed_process_stalled_exec_start_bounds_pending_stop(monkeypatch) -> 
         exec_run.assert_not_called()
         result, = results
         assert result.timed_out and result.cancelled and result.cancel_reason == "project stopped"
-        assert result.returncode == 137
+        assert result.returncode == 137 and result.docker_stop_pending
         assert not result.reaped and not result.pipes_drained and result.processes_remaining is None
     finally:
         finish_start.set()

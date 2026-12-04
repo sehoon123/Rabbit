@@ -8,6 +8,7 @@ import stat
 import sys
 from types import SimpleNamespace
 
+from docker.errors import DockerException
 import pytest
 
 from cairn.dispatcher.contracts import parse_json_output
@@ -171,8 +172,52 @@ def test_cli_output_retains_whole_pi_cli_answer_and_session_frames() -> None:
     process.start()
     result = process.communicate(timeout=5)
     assert result.stdout_truncated and "agent_end" not in result.stdout
-    assert driver.extract_session(None, result.retained_response_stdout, result.stderr) == "fixture-session"
+    assert result.stdout_for_session() == result.retained_response_stdout
+    assert driver.extract_session(None, result.stdout_for_session(), result.stderr) == "fixture-session"
     assert parse_json_output(driver.extract_response_text(result.stdout_for_response(), result.stderr)) == _ANSWER
+
+
+@pytest.mark.parametrize(
+    ("session_kind", "spill", "expected_session"),
+    [
+        pytest.param("complete", False, "fixture-session", id="session-in-short-capture"),
+        pytest.param("complete", True, "fixture-session", id="session-in-spilled-capture"),
+        pytest.param("missing", False, None, id="before-session"),
+        pytest.param("unterminated", False, None, id="inside-session-frame"),
+        pytest.param("oversized", True, None, id="oversized-session-frame"),
+    ],
+)
+def test_cli_output_incomplete_pi_capture_keeps_only_complete_bounded_session_metadata(
+    session_kind: str, spill: bool, expected_session: str | None,
+) -> None:
+    session = b'{"type":"session","id":"fixture-session"}'
+
+    def chunks():
+        if session_kind == "complete":
+            yield session[:12], None
+            yield session[12:] + b"\n", None
+        yield b'{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"answer"}]}}\n', None
+        if spill:
+            yield b"noise\n" * cli_output.CLI_PREVIEW_BYTES, None
+        if session_kind == "unterminated":
+            yield session, None
+        elif session_kind == "oversized":
+            yield b'{"type":"session","id":"' + b"x" * cli_output.CLI_PREVIEW_BYTES + b'"}\n', None
+        raise DockerException("stream failed")
+
+    process = _container_process(chunks())
+    process.capture_pi_cli_response()
+    process.start()
+    result = process.communicate(timeout=5)
+
+    assert result.returncode == 0 and result.reaped and not result.pipes_drained
+    assert result.stdout_overflow is not None
+    assert (result.stdout_overflow.log is not None) is spill
+    assert result.retained_response_stdout == ""
+    assert result.stdout_for_session() == (session.decode() if expected_session else "")
+    assert PiDriver().extract_session(None, result.stdout_for_session(), result.stderr) == expected_session
+    with pytest.raises(ValueError, match="incomplete_response"):
+        result.stdout_for_response()
 
 
 def test_cli_output_does_not_substitute_an_older_pi_answer_for_an_oversized_frame(monkeypatch) -> None:

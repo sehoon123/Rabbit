@@ -26,6 +26,7 @@ class CliOutputOverflow:
     log_truncated: bool
     response: str = ""
     response_error: str | None = None
+    session_stdout: str = ""
 
 
 class _PlainResponseSpan:
@@ -83,7 +84,7 @@ class _PiResponseRecords:
 
     def __init__(self) -> None:
         self._line: bytearray | None = bytearray()
-        self._session = b""
+        self.session_record = b""
         self._answer = b""
         self._oversized = False
 
@@ -104,10 +105,10 @@ class _PiResponseRecords:
             event = parse_pi_event(self._line.decode("utf-8", errors="replace").strip())
             if event is not None:
                 session_id = event.get("id")
-                if (not self._session and event.get("type") == "session"
+                if (not self.session_record and event.get("type") == "session"
                         and isinstance(session_id, str) and session_id
                         and len(self._line) <= CLI_PREVIEW_BYTES):
-                    self._session = bytes(self._line) + b"\n"
+                    self.session_record = bytes(self._line)
                 if pi_assistant_message(event) is not None:
                     self._answer = bytes(self._line)
                     self._oversized = False
@@ -123,7 +124,8 @@ class _PiResponseRecords:
 
     def finish(self) -> tuple[bytes, str | None]:
         self._end_line()
-        return self._session + self._answer, "output_limit" if self._oversized else None
+        session = self.session_record + b"\n" if self.session_record else b""
+        return session + self._answer, "output_limit" if self._oversized else None
 
 
 class CliStreamCapture:
@@ -198,6 +200,18 @@ class CliStreamCapture:
             if self._snapshot is None:
                 self._append(chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else chunk)
 
+    def _incomplete_pi_session_stdout(self) -> str:
+        if not self._pi_jsonl:
+            return ""
+        records = self._response
+        if not self._overflow:
+            records = _PiResponseRecords()
+            records.append(bytes(self._head))
+        assert isinstance(records, _PiResponseRecords)
+        # Only a delimiter completes a record when clean EOF was not observed.
+        session = self._decode(records.session_record)
+        return session if len(session.encode("utf-8")) <= CLI_PREVIEW_BYTES else ""
+
     def finish(
         self, *, complete: bool, fallback: str | None = None,
     ) -> tuple[str, CliOutputOverflow | None]:
@@ -210,7 +224,12 @@ class CliStreamCapture:
             if not self._overflow:
                 text = self._decode(self._head)
                 if len(text.encode("utf-8")) <= CLI_PREVIEW_BYTES:
-                    overflow = CliOutputOverflow(None, True, response_error=error) if error else None
+                    overflow = None
+                    if error is not None:
+                        overflow = CliOutputOverflow(
+                            None, True, response_error=error,
+                            session_stdout=self._incomplete_pi_session_stdout(),
+                        )
                     self._snapshot = text, overflow
                     return self._snapshot
                 self._open_spill()
@@ -218,7 +237,10 @@ class CliStreamCapture:
             head = self._decode(self._head).encode("utf-8")[:head_limit].decode("utf-8", errors="ignore")
             tail = self._decode(self._tail).encode("utf-8")[-tail_limit:].decode("utf-8", errors="ignore")
             response = b""
-            if error is None and self._response is not None:
+            session_stdout = ""
+            if error is not None:
+                session_stdout = self._incomplete_pi_session_stdout()
+            elif self._response is not None:
                 response, error = self._response.finish()
             self._response = None
             log, self._log = self._log, None
@@ -226,5 +248,6 @@ class CliStreamCapture:
                 log.seek(0)
             self._snapshot = head + _MARKER + tail, CliOutputOverflow(
                 log, self._log_truncated or not complete, self._decode(response), error,
+                session_stdout=session_stdout,
             )
             return self._snapshot
