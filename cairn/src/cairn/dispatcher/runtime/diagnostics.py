@@ -41,9 +41,30 @@ def pi_run_metrics(stdout: str) -> dict:
                 events.append(value)
         except (ValueError, TypeError, RecursionError):
             pass
-    messages = [e.get('message', {}) for e in events if e.get('type') == 'message_end']
+    message_groups = [
+        [e.get('message', {}) for e in events if e.get('type') == event_type]
+        for event_type in ('message_end', 'message', 'turn_end')
+    ]
+    messages = next(
+        (
+            group for group in message_groups
+            if any(isinstance(message, dict) and message.get('role') == 'assistant'
+                   for message in group)
+        ),
+        [],
+    )
     if not messages:
-        messages = [e.get('message', {}) for e in events if e.get('type') == 'message']
+        # Overflow capture deliberately retains one complete assistant-bearing
+        # frame. Pi's terminal aggregate is therefore often the only event here.
+        for event in reversed(events):
+            if event.get('type') != 'agent_end':
+                continue
+            aggregate = event.get('messages')
+            if isinstance(aggregate, list):
+                messages = aggregate
+                break
+    if not messages:
+        messages = next((group for group in message_groups if group), [])
     tools, errors, stops = Counter(), Counter(), Counter()
     turns = 0
     usage = Counter()

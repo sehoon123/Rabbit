@@ -1282,6 +1282,93 @@ def _bare_worker(worker_type: str) -> WorkerConfig:
     )
 
 
+@pytest.mark.parametrize(
+    ("provider", "thinking"),
+    [
+        pytest.param("ica-se-opensource", "max", id="ica-max"),
+        pytest.param("another-provider", "off", id="other-off"),
+    ],
+)
+def test_pi_local_argv_overflow_uses_retained_jsonl_for_metrics_and_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    thinking: str,
+) -> None:
+    emitter = tmp_path / "pi-jsonl-emitter.py"
+    emitter.write_text(
+        """
+import json
+
+print(json.dumps({"type": "session", "id": "fixture-session"}))
+noise = json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "x" * 64}})
+for _ in range(900):
+    print(noise)
+answer = json.dumps({"accepted": True, "data": {}}, separators=(",", ":"))
+print(json.dumps({
+    "type": "message_end",
+    "message": {
+        "role": "assistant",
+        "stopReason": "stop",
+        "usage": {"input": 101, "output": 17, "cacheRead": 5, "cacheWrite": 0},
+        "content": [{"type": "text", "text": answer}],
+    },
+}))
+for _ in range(900):
+    print(noise)
+""".lstrip(),
+        encoding="utf-8",
+    )
+    prefix = (
+        sys.executable, str(emitter), "--provider", provider, "--thinking", thinking,
+    )
+    worker = WorkerConfig.model_validate({
+        "name": "pi-overflow",
+        "type": "pi",
+        "task_types": ["decide"],
+        "max_running": 1,
+        "priority": 0,
+        "env": {"PI_CODING_AGENT_DIR": str(tmp_path / "pi-agent")},
+    })
+    driver = PiDriver(local=True, frozen_local_command=prefix)
+    argv = driver._local_argv(worker, "fixture prompt", None, tools="read")
+    assert argv[:6] == [*prefix]
+
+    observed_metrics: list[tuple[str, dict]] = []
+    parse_metrics = common.pi_run_metrics
+
+    def record_metrics(stdout: str) -> dict:
+        metrics = parse_metrics(stdout)
+        observed_metrics.append((stdout, metrics))
+        return metrics
+
+    monkeypatch.setattr(common, "pi_run_metrics", record_metrics)
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path / "workspaces")))
+    result = common.run_worker_process(
+        backend,
+        backend.ensure_running("p1"),
+        worker,
+        argv,
+        phase="decide",
+        timeout_seconds=10,
+        driver=driver,
+    )
+
+    assert result.returncode == 0
+    assert result.stdout_truncated
+    assert parse_metrics(result.stdout)["assistant_turns"] == 0
+    assert observed_metrics == [(result.retained_response_stdout, {
+        "assistant_turns": 1,
+        "tools": {},
+        "errors": {},
+        "stop_reasons": {"stop": 1},
+        "token_usage": {"input": 101, "output": 17, "cacheRead": 5, "cacheWrite": 0},
+    })]
+    assert json.loads(
+        driver.extract_response_text(result.stdout_for_response(), result.stderr)
+    ) == {"accepted": True, "data": {}}
+
+
 def test_codex_local_driver_omits_provider_injection() -> None:
     worker = _bare_worker("codex")
     argv = CodexDriver(local=True).build_execute(worker, "PROMPT", None).argv

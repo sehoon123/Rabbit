@@ -309,7 +309,15 @@ def run_worker_process(
         metrics: dict = {}
         if worker.type == "pi":
             try:
-                metrics = pi_run_metrics(result.stdout)
+                # The ordinary stdout is only a bounded head/tail preview after
+                # overflow. Parse the separately retained complete Pi frame so a
+                # large prompt or thinking trace cannot cut every JSONL event.
+                metrics_stdout = (
+                    result.retained_response_stdout
+                    if result.stdout_truncated
+                    else result.stdout
+                )
+                metrics = pi_run_metrics(metrics_stdout)
             except Exception:  # diagnostics must never alter worker output handling
                 LOG.info("Pi 诊断不可用 类型=%s", type(result.stdout).__name__)
         LOG.info("进程阶段指标 容器=%s 工人=%s 阶段=%s 耗时=%sms 超时=%s 取消=%s 返回码=%s 指标=%s",

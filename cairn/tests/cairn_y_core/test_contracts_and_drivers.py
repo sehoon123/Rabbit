@@ -127,7 +127,9 @@ def test_pi_diagnostics_bound_untrusted_lookup_keys() -> None:
         }],
     })
     assert response_failure_reason(stdout) == "invalid_response"
-    assert pi_run_metrics(stdout)["stop_reasons"] == {}
+    aggregate_metrics = pi_run_metrics(stdout)
+    assert aggregate_metrics["stop_reasons"] == {"other": 1}
+    assert aggregate_metrics["tools"] == {"other": 1}
 
     metrics = pi_run_metrics(json.dumps({
         "type": "message_end",
@@ -139,6 +141,26 @@ def test_pi_diagnostics_bound_untrusted_lookup_keys() -> None:
     }))
     assert metrics["stop_reasons"] == {"other": 1}
     assert metrics["tools"] == {"other": 1}
+
+
+def test_pi_metrics_reads_retained_agent_end_aggregate() -> None:
+    stdout = json.dumps({
+        "type": "agent_end",
+        "messages": [{
+            "role": "assistant",
+            "stopReason": "stop",
+            "usage": {"input": 11, "output": 7, "cacheRead": 3, "cacheWrite": 0},
+            "content": [{"type": "text", "text": '{"accepted":true,"data":{}}'}],
+        }],
+    })
+
+    assert pi_run_metrics(stdout) == {
+        "assistant_turns": 1,
+        "tools": {},
+        "errors": {},
+        "stop_reasons": {"stop": 1},
+        "token_usage": {"input": 11, "output": 7, "cacheRead": 3, "cacheWrite": 0},
+    }
 
 
 def test_pi_extractor_bounds_unhashable_envelope_fields_and_deep_lines() -> None:
