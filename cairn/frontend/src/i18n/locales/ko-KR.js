@@ -307,6 +307,8 @@ export const koKR = Object.freeze({
   "lifecycle.blocker.cleanupUnconfirmed": "로컬 프로세스 정리가 확인되지 않았습니다.",
   "lifecycle.blocker.reconciliationRequired": "중단된 Step의 재시도 여부를 명시적으로 검토해야 합니다.",
   "lifecycle.blocker.unknown": "서버 차단 사유: {blocker}",
+  "lifecycle.projectReviewHold": "프로젝트 검토가 필요해 새 작업과 재시도 승인이 보류되었습니다.",
+  "lifecycle.readReviewReport": "프로젝트 검토 보고서 보기",
   "lifecycle.noRunnableWorkTitle": "Goal은 남아 있지만 실행할 작업이 없습니다",
   "lifecycle.noRunnableWorkHelp": "Worker가 실행 중이지 않고 예약된 Step이나 새 Decision trigger도 없습니다. 새 지침이나 Step을 추가해 작업을 계속하거나, 현재 결과를 검토해 Goal 완료 여부를 결정하세요.",
   "lifecycle.cleanupTitle": "프로세스 정리 확인",

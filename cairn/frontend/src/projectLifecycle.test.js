@@ -1405,6 +1405,21 @@ test("project summary reports running only while a Worker is executing", () => {
 });
 
 
+test("projectSummaryProgressState does not infer Ready from a queued Step with 65 quarantines", () => {
+  const sample = Array.from({ length: 64 }, (_, i) => `s${String(i + 1).padStart(3, "0")}`);
+  const project = { status: "active", unclaimed_step_count: 1, working_step_count: 0, decide: null,
+    decide_generation: 1, decision_event_pending: false, knowledge_revision: 4, acknowledged_knowledge_revision: 4,
+    reconciliation_required_count: 65, reconciliation_required_step_ids: sample };
+  assert.equal(projectSummaryProgressState(project), "attention_required");
+  assert.equal(projectSummaryProgressState({ ...project, reconciliation_required_count: 64 }), "ready");
+  assert.equal(projectSummaryProgressState({ ...project, working_step_count: 1 }), "running");
+  assert.equal(projectSummaryProgressState({ ...project, decide: { worker: "planner" } }), "running");
+  for (const trigger of [{ decide_generation: 0 }, { decision_event_pending: true }, { knowledge_revision: 5 }]) {
+    assert.equal(projectSummaryProgressState({ ...project, ...trigger }), "ready");
+  }
+});
+
+
 test("projectSummaryProgressState shows attention for a clean stopped project under review hold", () => {
   const project = {
     status: "stopped",

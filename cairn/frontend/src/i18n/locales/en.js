@@ -308,6 +308,8 @@ export const en = Object.freeze({
   "lifecycle.blocker.cleanupUnconfirmed": "Local process cleanup has not been confirmed.",
   "lifecycle.blocker.reconciliationRequired": "One or more interrupted Steps need an explicit retry decision.",
   "lifecycle.blocker.unknown": "Server blocker: {blocker}",
+  "lifecycle.projectReviewHold": "New work and retry approvals are on hold for project review.",
+  "lifecycle.readReviewReport": "Read the project review report",
   "lifecycle.noRunnableWorkTitle": "The Goal is still active, but no work can run",
   "lifecycle.noRunnableWorkHelp": "No Worker is running and no Step or Decision trigger is queued. Add actionable guidance or a Step to continue, or review the current evidence and decide whether the Goal is complete.",
   "lifecycle.cleanupTitle": "Confirm process cleanup",

@@ -201,6 +201,10 @@ function executionBlockersAreConsistent(execution) {
   );
 }
 
+export function projectReviewRequired(lifecycle) {
+  return lifecycle?.availability_blockers?.includes("project_review_required") === true;
+}
+
 export function validateProjectLifecyclePayload(value, projectId) {
   const validExecution = (execution) => (
     execution !== null
@@ -350,7 +354,7 @@ export function validateProjectLifecyclePayload(value, projectId) {
     }
   }
 
-  const reviewRequired = value.availability_blockers?.includes("project_review_required") === true;
+  const reviewRequired = projectReviewRequired(value);
   const canResume = value.project_status === "stopped" && projectBlockers.size === 0 && !reviewRequired;
   const projectionSemanticsKnown = (
     typeof value.autonomous_work_available === "boolean"
@@ -710,6 +714,11 @@ export function projectSummaryProgressState(project) {
     (project.decide !== null && project.decide !== undefined)
     || projectHasWorkingStep(project)
   ) return "running";
+  const reconciliationCount = project.reconciliation_required_count ?? 0;
+  const reconciliationSampleComplete = reconciliationCount === 0 || (
+    Array.isArray(project.reconciliation_required_step_ids)
+    && project.reconciliation_required_step_ids.length === reconciliationCount
+  );
   const knowledgeRevision = project.knowledge_revision;
   const acknowledgedKnowledgeRevision = project.acknowledged_knowledge_revision;
   if (
@@ -720,7 +729,7 @@ export function projectSummaryProgressState(project) {
       && Number.isSafeInteger(acknowledgedKnowledgeRevision)
       && knowledgeRevision > acknowledgedKnowledgeRevision
     )
-    || (Number.isSafeInteger(unclaimedCount) && unclaimedCount > 0)
+    || (reconciliationSampleComplete && Number.isSafeInteger(unclaimedCount) && unclaimedCount > 0)
   ) return "ready";
   return "attention_required";
 }
@@ -797,8 +806,9 @@ export function pendingRetryApprovalCanReplay(command, authority) {
 }
 
 export function pendingRetryApprovalCommands(lifecycle, approvalCommands) {
-  const retryExecutions = Array.isArray(lifecycle?.executions)
-    ? lifecycle.executions.filter((execution) => execution.retry_approval_required)
+  // On hold there is no inline approval form; even matching commands need a receipt card.
+  const retryExecutions = !projectReviewRequired(lifecycle) && Array.isArray(lifecycle?.executions)
+    ? lifecycle.executions
     : [];
   return Object.values(approvalCommands || {}).filter(
     (command) => command && !retryExecutions.some(

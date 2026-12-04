@@ -116,6 +116,7 @@ import {
   projectLifecycleAuthority,
   projectLifecycleViewAuthority,
   projectListActionBlockReason,
+  projectReviewRequired,
   projectSummaryCounts,
   projectSummaryProgressMeta,
   projectSummaryProgressState,
@@ -2450,6 +2451,7 @@ function ProjectLifecyclePanel({
     () => new Set(executionTraces.map((trace) => trace.execution_id)), [executionTraces],
   );
   const progress = lifecycleProgressMeta(t, lifecycle);
+  const reviewRequired = projectReviewRequired(lifecycle);
   const retryExecutions = lifecycle.executions.filter((execution) => execution.retry_approval_required);
   const pendingReceiptRetries = pendingRetryApprovalCommands(lifecycle, approvalCommands);
   const cleanupBlocked = lifecycle.resume_blockers.includes("cleanup_unconfirmed");
@@ -2492,14 +2494,21 @@ function ProjectLifecyclePanel({
         </div>
       )}
 
-      {stalledActive && (
+      {reviewRequired ? (
+        <div className="project-lifecycle-blockers">
+          <strong>{t("lifecycle.projectReviewHold")}</strong>
+          <a href={`/projects/${encodeURIComponent(lifecycle.project_id)}/review/v1`} target="_blank" rel="noreferrer">
+            {t("lifecycle.readReviewReport")}
+          </a>
+        </div>
+      ) : stalledActive && (
         <div className="project-lifecycle-blockers">
           <strong>{t("lifecycle.noRunnableWorkTitle")}</strong>
           <p>{t("lifecycle.noRunnableWorkHelp")}</p>
         </div>
       )}
 
-      {retryExecutions.length > 0 && (
+      {!reviewRequired && retryExecutions.length > 0 && (
         <div className="project-recovery-sequence">
           <div className={cn("recovery-step", !cleanupBlocked && "complete")}>
             <span>1</span>
@@ -2545,6 +2554,8 @@ function ProjectLifecyclePanel({
             ) ? candidateCommand : null;
             const note = notes[execution.step_id] || "";
             const approving = Boolean(approvingSteps[execution.step_id]);
+            const showRetryApproval = execution.retry_approval_required && !reviewRequired;
+            const showRetryDecline = execution.retry_approval_required && activeReviewPending && canDeclineRetry(execution);
             const mustStopBeforeApproval = lifecycle.project_status !== "stopped";
             const uncertain = execution.status === "uncertain"
               || execution.blockers.includes("uncertain_execution");
@@ -2593,32 +2604,36 @@ function ProjectLifecyclePanel({
                     </div>
                   </div>
                 )}
-                {execution.retry_approval_required && (
+                {(showRetryApproval || showRetryDecline) && (
                   <div className="retry-approval-form">
-                    <label>
-                      <span>{t("lifecycle.approvalNote")}</span>
-                      <textarea
-                        rows={2}
-                        value={pendingCommand?.note ?? note}
-                        disabled={Boolean(pendingCommand)}
-                        placeholder={t("lifecycle.approvalPlaceholder")}
-                        onChange={(event) => onNoteChange(execution.step_id, event.target.value)}
-                      />
-                    </label>
-                    {mustStopBeforeApproval && (
+                    {showRetryApproval && (
+                      <label>
+                        <span>{t("lifecycle.approvalNote")}</span>
+                        <textarea
+                          rows={2}
+                          value={pendingCommand?.note ?? note}
+                          disabled={Boolean(pendingCommand)}
+                          placeholder={t("lifecycle.approvalPlaceholder")}
+                          onChange={(event) => onNoteChange(execution.step_id, event.target.value)}
+                        />
+                      </label>
+                    )}
+                    {showRetryApproval && mustStopBeforeApproval && (
                       <small>{t("lifecycle.stopBeforeApproval")}</small>
                     )}
                     <div className="button-row">
-                      <button
-                        className="primary-outline compact"
-                        type="button"
-                        disabled={!authorityAvailable || mustStopBeforeApproval || cleanupBlocked || approving || !(pendingCommand?.note ?? note).trim()}
-                        onClick={() => onApproveRetry(execution)}
-                      >
-                        {approving ? <Loader2 className="spin" size={16} /> : <CheckCheck size={16} />}
-                        {pendingCommand ? t("lifecycle.retryApproval") : t("lifecycle.approveRetry")}
-                      </button>
-                      {activeReviewPending && canDeclineRetry(execution) && (
+                      {showRetryApproval && (
+                        <button
+                          className="primary-outline compact"
+                          type="button"
+                          disabled={!authorityAvailable || mustStopBeforeApproval || cleanupBlocked || approving || !(pendingCommand?.note ?? note).trim()}
+                          onClick={() => onApproveRetry(execution)}
+                        >
+                          {approving ? <Loader2 className="spin" size={16} /> : <CheckCheck size={16} />}
+                          {pendingCommand ? t("lifecycle.retryApproval") : t("lifecycle.approveRetry")}
+                        </button>
+                      )}
+                      {showRetryDecline && (
                         <button
                           className="ghost-button compact"
                           type="button"
@@ -3152,7 +3167,7 @@ function ProjectWorkspace({
 
   const approveRetry = async (renderedExecution) => {
     const authority = lifecycleAuthorityRef.current;
-    if (!authority || authority.projectId !== project.id) return;
+    if (!authority || authority.projectId !== project.id || projectReviewRequired(authority.lifecycle)) return;
     const execution = authority.lifecycle.executions.find(
       (candidate) => candidate.execution_id === renderedExecution.execution_id
         && candidate.step_id === renderedExecution.step_id
