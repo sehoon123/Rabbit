@@ -1,0 +1,40 @@
+Rabbit (Cairn-Y) | repository context
+
+Rabbit records authorized security assessments as a fact graph. Each project starts with an origin Fact and Goals describing what would count as completion. Decide proposes Steps based on source Facts; Execute returns the outcome. The server commits the Step conclusion and Fact, with a linked Finding when present. A negative or inconclusive outcome is not a vulnerability. Reports project native Findings; report enrichment can organize evidence, not create or reclassify discoveries.
+
+Source map (Python paths in this file are relative to cairn/src/cairn/):
+- cli.py: cairn command entry points. server/app.py serves the React UI and FastAPI routes; server/db.py owns SQLite and ordered, checksummed migrations. server/models.py describes the graph; server/finding_projection.py builds the report view.
+- dispatcher/scheduler/loop.py coordinates serial Decide per project, parallel Execute, leases and recovery. dispatcher/tasks/ handles task results; dispatcher/workers/ contains adapters, including Pi. The server, not a worker or the scheduler, is the authority on state.
+- Root dispatch.yaml is the template for dispatcher/config.py (runtime limits, tasks, container/local settings, shared environment and workers). Root docker-compose.yaml defines services and storage. cairn/frontend/ holds the UI; .rabbit/context/ holds scope templates.
+
+Server/UI setup (fresh empty database; no worker or model credential needed):
+- Docker: Docker Engine/Desktop and Compose v2. Prepare private .env and dispatch.local.yaml from the templates; build pentest-server, run its explicit cairn migrate, then start only that service. Open http://127.0.0.1:8000/. Sources: Dockerfile, docker-compose.yaml, .env.example.
+- Local: from cairn/ create a Python 3.12+ venv and pip install -e .; from frontend/ build with npm and an external VITE_OUT_DIR. Deploy index.html and matching assets/ together to cairn/src/cairn/server/static/. Migrate the chosen DB, then serve that same DB on loopback (README example: port 8765, not the CLI default of 8000). Sources: cairn/pyproject.toml, cairn/frontend/vite.config.js, cli.py. A running server includes a report agent and review watchdog; it is not a read-only database browser.
+
+Tests (use a clean checkout; keep logs, temp builds and test output outside it):
+- Backend, from cairn/: uv sync --group dev && uv run python -m pytest tests/
+- Objective evaluator, also from cairn/: uv run python -m pytest tests/cairn_y_core/test_objective_evaluator.py. objective_evaluator.py checks source cleanliness and exact private evidence, not model prose.
+- Frontend, from cairn/frontend/: npm ci && npm test (node --test in package.json).
+
+V14 project review: migration and project creation enroll nothing. Stop all writers, drain leases and independently confirm quiescence. As the local POSIX DB owner, attest the project instance, current event_seq and UTC cut; use cairn enroll-project-review on that DB. See cli.py, server/project_review_enrollment.py and docs/v14-release-procedure.md for arguments and readback. An authenticated operator reads GET /projects/{id}/review/v1; observed means covered, not authorized.
+
+The 12th fresh project-wide claim commits with a hold; exact replays do not count. Four wall-clock hours for an unresolved root since verified progress (or the coverage cut), including downtime, also trigger a hold; elapsed wins at equality. Other holds can occur earlier. A hold blocks fresh work, not historical proof or cleanup. Operator review goes from held to under_review to closed; closure does not re-arm work. A Stop is not proof of process exit. Sources: server/project_review.py, server/project_review_admission.py, server/routers/project_review.py.
+
+Decision context policies (prefix rabbit:decision-context:; not schema versions):
+- full-v1 pins the full projection; its worker-facing package uses selected-v1.
+- selected-v1: bounded selection of frozen graph material with annex and index.
+- selected-v2: reusable evidence and grouped test history.
+- selected-v3: on-demand history lookup pages bound by a manifest.
+- selected-v4: also includes a bounded summary of individual Findings.
+- selected-v5: offline review sheet on a frozen review projection; not a live policy.
+- selected-v6: uses the runnable Step frontier, retaining v4-style Finding rows.
+- selected-v7: groups equivalent Findings into cohorts before fitting the summary.
+- selected-v8: shows the cohort endpoint instead of a raw URL; current live selection.
+Sources: dispatcher/decision_context.py, dispatcher/decision_context_selection.py, context_capacity.py and dispatcher/scheduler/loop.py. Old pinned policies are not aliases for the current default.
+
+Constraints:
+- Scope: require written asset-owner authorization; see README.md and AUTHORIZED_SECURITY_SCOPE.md.
+- Cost: do not spend model budget on documentation or offline checks. V16 uses deterministic mock replies. Its protocol for a future, separately authorized comparison of recorded replies specifies deepseek-v4.1-flash for both roles in both arms, not as a global worker default (docs/v16-shadow-evaluation.md). Objective runs distinguish missing usage from zero and compare known usage to token, tool and cost budgets (objective_evaluator.py).
+- Progress: claim counts, heartbeats, a model's assertion or an extra Fact are not proof of a Goal. Operators need a criterion and supporting evidence, not activity.
+
+More: README.md for setup and diagrams, INSTALL.md for Docker storage/restore, docs/specs/ for protocol and scheduling, docs/v14-p3-project-review-admission.md for review semantics.

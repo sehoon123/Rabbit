@@ -114,7 +114,135 @@ Windows에서 Docker 없이 Pi CLI Worker 하나로 `Decide`와 `Execute`를 실
 
 ## 快速启动
 
-完整的首次安装、升级、备份和故障排查见 [安装与升级](INSTALL.md)。
+### 先选运行方式
+
+如果只需要打开工作台、检查报告或审查项目，**只启动 Server 即可**。以下两条路线从新的空数据库开始，不启动 Dispatcher 或 Worker，也不需要模型密钥。Server 自带报告后台和审查定时检查，并非只读查看器；查看已有证据时请使用受控副本，注意已配置的报告模型可能接收 Finding 材料（[Server 启动逻辑](cairn/src/cairn/server/app.py)、[报告后台](cairn/src/cairn/server/report_agent_service.py)）。
+
+| 对比项 | Docker：仅 Server | 本地：仅 Server（macOS / Linux） |
+|---|---|---|
+| 先决条件 | Git、可用的 Docker Engine/Desktop、Compose v2；宿主机不必装 Python 或 Node | Git、Python 3.12+、Node.js 和 npm；建议使用 Node 22 系列的 22.12 或更高版本，不需要 Docker 或 Pi CLI |
+| 前端 | 构建镜像时生成并复制到 Server | 在宿主机构建，再部署同一批 `index.html` 和 `assets/` |
+| 浏览器地址 | `http://127.0.0.1:8000/` | `http://127.0.0.1:8765/`（下文显式指定；CLI 默认端口仍是 8000） |
+
+两者使用相同的 SQLite schema、迁移命令和审查规则。版本与路径依据：[Dockerfile](Dockerfile)、[docker-compose.yaml](docker-compose.yaml)、[Python 包声明](cairn/pyproject.toml)、[前端锁文件中的 Node 要求](cairn/frontend/package-lock.json)、[CLI 参数](cairn/src/cairn/cli.py)。
+
+在持久目录取得代码。以下 Server 步骤以 `ca3df71` 为基准；不要在有服务运行的检出目录内切换版本：
+
+```bash
+git clone https://github.com/Rabbit0007/Rabbit.git
+cd Rabbit
+git checkout ca3df71
+```
+
+### Docker：仅启动 Server 和界面
+
+在**新副本的仓库根目录**准备 Compose 需要的文件，不要覆盖既有配置。模板和忽略规则见 [.env.example](.env.example)、[dispatch.yaml](dispatch.yaml)、[.gitignore](.gitignore)。
+
+```bash
+umask 077
+cp .env.example .env
+cp dispatch.yaml dispatch.local.yaml
+chmod 600 .env dispatch.local.yaml
+```
+
+分别生成三个随机值（如每次运行 `openssl rand -hex 32`），填入 `.env` 中的三个服务令牌；不要放入模型密钥。`dispatch.local.yaml` 是 Compose 挂载的本机文件；空库预览保留模型占位符即可。按 [Compose 服务定义](docker-compose.yaml) 只构建和启动 `pentest-server`：
+
+```bash
+docker compose config -q
+docker compose build pentest-server
+docker compose run --rm --no-deps pentest-server uv run cairn migrate
+docker compose up -d --no-deps pentest-server
+docker compose ps pentest-server
+```
+
+打开 `http://127.0.0.1:8000/`，在允许注册时创建账号。数据库位于宿主机 `./datas/cairn/`。用 `docker compose logs pentest-server` 查看启动日志，用 `docker compose stop pentest-server` 停止此服务。配置、端口和挂载以 [docker-compose.yaml](docker-compose.yaml) 为准。
+
+### 本地（非 Docker）：安装 Server 和界面
+
+在仓库根目录进入 `cairn/` 再安装；根目录不是 Python 包。以下命令在同一终端执行，`python` 须为 3.12 或更高版本（[cairn/pyproject.toml](cairn/pyproject.toml)）：
+
+```bash
+cd cairn
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -e .
+```
+
+**先构建，再部署。** 在 `cairn/` 执行下列命令，把 `VITE_OUT_DIR` 设为仓库外新建的临时目录。它是 Vite 的**构建**参数，不是 Server 的静态目录开关。若省略，构建会写入 `src/cairn/server/static/`，且不会清空旧产物。只验证构建时，不要执行最后的复制；实际运行时应在 Server 停止的部署副本中复制整套产物。不要提交生成的入口文件或资源包（[vite.config.js](cairn/frontend/vite.config.js)、[构建脚本](cairn/frontend/package.json)、[静态路由](cairn/src/cairn/server/app.py)、[部署顺序](docs/v14-release-procedure.md)）。
+
+```bash
+(
+  set -e
+  UI_BUILD="$(mktemp -d /tmp/rabbit-ui.XXXXXXXX)"
+  (cd frontend && npm install && VITE_OUT_DIR="$UI_BUILD" npm run build)
+  # 只验证构建时略过下一行
+  cp -R "$UI_BUILD/." src/cairn/server/static/
+)
+```
+
+为当前用户选定持久数据库路径，同一路径分别用于迁移和启动。`migrate` 会创建父目录并按顺序迁移；普通 `serve` 校验迁移记录，不自动更新 schema（[CLI](cairn/src/cairn/cli.py)、[数据库实现](cairn/src/cairn/server/db.py)）：
+
+```bash
+umask 077
+DB="$HOME/.local/share/rabbit/cairn.db"
+cairn migrate --db-path "$DB"
+cairn serve --host 127.0.0.1 --port 8765 --db-path "$DB"
+```
+
+浏览器打开 `http://127.0.0.1:8765/`，用 `Ctrl-C` 停止前台 Server。空库可以查看登录页；不需要用 Worker 连接测试来验证安装。
+
+**macOS 常驻部署：** 仓库未附可直接安装的 launchd `.plist`、macOS 启动脚本或 `runtime.env` 模板。[发布记录](docs/v14-release-acceptance-evidence.md)中的 `runtime.env` 是该主机的启动脚本读取的文件，不是 [`cairn serve`](cairn/src/cairn/cli.py) 自动读取的文件。已有 launchd 部署应核对 plist/启动脚本中的绝对路径：虚拟环境、运行副本、数据库和日志都应位于持久目录；不要把密钥写进 plist 或日志。升级前先卸载会自动重启的作业，再确认进程退出，见[发布与回滚流程](docs/v14-release-procedure.md)。
+
+### 配置与端口对照
+
+| 配置项 | 用途与边界 | 依据 |
+|---|---|---|
+| `CAIRN_INTERNAL_TOKEN` | 受信任服务向 Server 认证；不是浏览器密码，也不代替审查操作员会话 | [认证中间件](cairn/src/cairn/server/middleware/auth.py)、[审查路由](cairn/src/cairn/server/routers/project_review.py) |
+| `CAIRN_DISPATCHER_INTERNAL_TOKEN`、`CAIRN_DISPATCHER_INTERNAL_URL` | Server 查询 Dispatcher 私有接口；与上行令牌分开。未启动 Dispatcher 时，Worker 状态不可用并不表示 Web 启动失败 | [Server 端代理](cairn/src/cairn/server/routers/workers.py)、[Dispatcher 私有接口](cairn/src/cairn/dispatcher/internal_api.py) |
+| `CAIRN_WORKER_EGRESS_PROXY_TOKEN` | 出站代理专用令牌，不是模型密钥 | [.env.example](.env.example)、[代理入口](cairn/src/cairn/egress_proxy.py) |
+| `CAIRN_DISPATCH_CONFIG` | Compose 选择挂载到 `/cairn/dispatch.yaml` 的宿主机文件，默认是仓库根目录的 `dispatch.local.yaml`；Server 侧只读 | [docker-compose.yaml](docker-compose.yaml) |
+| `CAIRN_ALLOW_REGISTRATION`、`CAIRN_ENABLE_API_DOCS` | 分别控制注册和交互式 API 文档；Compose 在 `environment` 中显式设置为 `1` 和 `0` | [Compose](docker-compose.yaml)、[注册路由](cairn/src/cairn/server/routers/auth.py)、[FastAPI 入口](cairn/src/cairn/server/app.py) |
+
+不要混用两个端口：`8765` 是上面的本地 Web 地址；Dispatcher 私有接口默认未启用，其默认监听地址是 `127.0.0.1:8989`，不是 `8766`。Compose 内部使用 `8989`，不将它发布到宿主机。只启动 Server 不需要预留第二个端口（[CLI](cairn/src/cairn/cli.py)、[私有接口默认值](cairn/src/cairn/dispatcher/internal_api.py)、[Compose](docker-compose.yaml)）。
+
+审阅现有配置时，[dispatch.yaml](dispatch.yaml) 的 `server` 指向状态服务，`runtime` 规定运行方式和并发上限，`tasks` 分列 Decide / Execute，`container` / `local` 是两种运行环境，`workers` 是 Worker 清单。`common_env` 提供共享值，普通 CLI Worker 的 `env` 覆盖同名值；SDK 的部分字段另有来源校验（[配置类型与合并规则](cairn/src/cairn/dispatcher/config.py)）。Worker 卡片从 `PI_CLI_COMMAND_JSON` 指定的简单包装脚本读取模型名称时只作静态显示，不会执行脚本，也不能据此证明模型连接成功（[显示逻辑](cairn/src/cairn/dispatcher/pi_cli_display.py)）。
+
+### 两种模式共用：纳入 V14 项目审查
+
+**安装、迁移和新建项目都不等于纳入审查。** 登记只增加保护，不授予目标测试权限。对需要保护的项目，先在隔离副本演练，再按[离线登记流程](docs/v14-release-procedure.md)操作：
+
+1. 阻止新调度，排空租约和执行，独立确认外部进程已退出；停止 Server、Dispatcher 及其他数据库写入进程。备份含已提交 WAL 的一致数据库。在整个登记过程中保持静止。
+2. 由数据库文件的本地 POSIX 所有者核对数据库绝对路径（`DB`）、项目 ID（`PROJECT_ID`）、`created_at` 和当前 `projects.event_seq`（`CUT_EVENT_SEQ`）；记录静止时刻的 UTC 时间 `CUT_UTC`（`YYYY-MM-DDTHH:MM:SSZ`）。确认自该时刻起没有新 claim。不能用 Fact 数量或旧快照推算这些值。
+3. 使用刚刚核实的值登记，保存提交后返回的 JSON。命令要求已迁移的数据库；忙写、未排空、序号不符或已有登记均应停止排查，而非改写历史（[命令参数](cairn/src/cairn/cli.py)、[所有权和事务校验](cairn/src/cairn/server/project_review_enrollment.py)）：
+
+   ```bash
+   cairn enroll-project-review --db-path "$DB" --project-id "$PROJECT_ID" \
+     --coverage-start-event-seq "$CUT_EVENT_SEQ" --coverage-started-utc "$CUT_UTC" \
+     --confirm-dispatch-quiescent
+   ```
+
+   Compose 用户保持常驻服务停止，在一次性 `pentest-server` 容器中执行同一命令（命令前缀为 `docker compose run --rm --no-deps pentest-server uv run`）；`--db-path` 要传容器内的实际路径，默认是 `/root/.local/share/cairn/cairn.db`。仍须核实执行账户就是文件所有者（[挂载定义](docker-compose.yaml)、[数据库默认路径](cairn/src/cairn/server/db.py)）。
+
+4. 只启动 Server，以操作员会话读取 `GET /projects/{id}/review/v1`；核对项目与登记切点。初始记录为 `observed`、revision 0、零次新 claim；如果已出现 hold，请查看原因。对已存在但未登记的项目，该读请求返回 404（[审查路由](cairn/src/cairn/server/routers/project_review.py)、[登记与读回](docs/v14-release-procedure.md)）。
+
+**何时暂停？** 登记后按项目累计，第 12 次新 claim 与 hold 一起提交，重复回执不重复计数。对尚未完成的顶层 Goal，从有效的已验证进展时间或登记切点起满 **4 小时**（含停机时间）也会触发 hold。两者同时到期时先按时间拒绝新 claim。计数不是完成的 Step 数，经过 4 小时也不证明目标无法完成（[计数与计时](cairn/src/cairn/server/project_review.py)、[准入检查](cairn/src/cairn/server/project_review_admission.py)）。
+
+`held → under_review → closed` 是人工审查，不是重启流程。出现 `PROJECT_REVIEW_REQUIRED` 后，操作员核查 hold 原因、证据与清理状态；可开始审查、登记或撤销有证据的判据并记录处置。Worker 自述、心跳和新增 Fact 都不是独立验证。关闭审查不会清除 hold 或恢复执行；hold 或 Stop 也不证明外部进程已经退出。详见[审查协议与保留操作](docs/v14-p3-project-review-admission.md)。
+
+### 升级、回滚与故障排查
+
+1. **先停写，再备份。** 记录旧代码版本，停止全部写入者（含报告后台）。保存同一时点的数据库及 WAL、SHM（如存在），或使用 SQLite 备份 API；一并保留配置、项目上下文、journal、工作区和证据。Compose 的对应位置是 `./datas/cairn/`、`./datas/runtime/`、`./.rabbit/` 和 `rabbit-pentest-artifacts` 卷；不要用 `docker compose down -v`。本地部署以实际 `--db-path` 和持久目录为准（[Compose 挂载](docker-compose.yaml)、[安装与升级](INSTALL.md)）。
+2. **先迁副本，不在启动时试错。** 用新版本在副本上运行 `cairn migrate --db-path`（传入副本路径），核对 `PRAGMA integrity_check`、`PRAGMA foreign_key_check`、主要记录数及证据哈希，并验证旧版本能恢复匹配备份。通过后才以同一版本、单一迁移进程对真实库执行上面的迁移命令。切换时同时部署对应版本的前端入口和资源；失败则停止新写入、隔离失败现场，整套恢复旧代码与备份，不做原地降级（[数据库迁移](cairn/src/cairn/server/db.py)、[发布与回滚流程](docs/v14-release-procedure.md)）。
+
+| 现象 | 先检查什么 |
+|---|---|
+| 首页返回 200 但白屏、缺样式 | 用浏览器网络面板确认页面引用的 `/static/assets/` 下的 JS、CSS 也返回 200；缺哪一个都应重新部署**同一批**入口和资源，而不是只复制 HTML（[静态路由](cairn/src/cairn/server/app.py)、[前端发布检查](docs/v14-release-procedure.md)）。 |
+| `serve` 提示缺库、pending migration 或 checksum 不符 | 核对绝对路径与代码版本；pending 按上述流程迁移，checksum 不符则保留现场并核对匹配备份，不要手改迁移表（[数据库校验](cairn/src/cairn/server/db.py)）。 |
+| Web 无法连接或返回 401 | 先区分宿主机 8000 和本地示例 8765，检查 Server 日志与端口占用。未登录访问受保护接口得到 401 是正常现象；用浏览器会话验证，不要把内部令牌放入 URL（[Compose](docker-compose.yaml)、[认证中间件](cairn/src/cairn/server/middleware/auth.py)）。 |
+
+### Docker 全栈：v1.0 发行示例
+
+以下保留 v1.0 标签的启动方式；不要混用不同标签的镜像、配置和数据库。完整的首次安装、升级、备份和故障排查见 [安装与升级](INSTALL.md)。
 
 需要 Docker Engine/Desktop、Compose v2，以及可用的 OpenAI-compatible 模型接口。
 
@@ -225,21 +353,16 @@ uv sync
 uv run --with pytest --with httpx python -m pytest
 ```
 
-前端构建：
+前端测试与构建检查（不覆盖 Server 提供的资源，见 [package.json](cairn/frontend/package.json) 和 [Vite 配置](cairn/frontend/vite.config.js)）：
 
 ```bash
 cd cairn/frontend
-npm install
-npm run build
+npm ci
+npm test
+VITE_OUT_DIR="$(mktemp -d)" npm run build
 ```
 
-只启动本地 Server（首次启动或升级时先显式迁移）：
-
-```bash
-cd cairn
-uv run cairn migrate --db-path /path/to/cairn.db
-uv run cairn serve --db-path /path/to/cairn.db --host 127.0.0.1 --port 8765 --log-level info
-```
+要在浏览器中检查本地界面，按[快速启动](#快速启动)将构建产物部署到运行副本，先迁移数据库，再启动 Server。独立的构建检查不会替换正在使用的前端。
 
 `cairn serve --migrate` 仅用于操作者已完成备份检查的本地兼容流程。生产升级不要把 migration 隐藏在 Server 启动中。先停止所有 DB writer，按 [安装与升级](INSTALL.md) 在副本上验证 migration 与 restore，再对 live DB 单独运行 `cairn migrate`。
 
@@ -271,6 +394,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/
 
 ## 设计与验证文档
 
+- [英文项目上下文（供 AI 助手阅读）](llm.txt)
 - [版本变更记录](CHANGELOG.md)
 - [Cairn-Y 实现总结](cairn/CAIRN_Y_SUMMARY.md)
 - [测试报告](cairn/TEST_REPORT.md)
