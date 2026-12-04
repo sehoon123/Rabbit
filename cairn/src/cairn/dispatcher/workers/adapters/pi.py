@@ -230,6 +230,16 @@ class PiDriver(WorkerDriver):
         if worker.pi_execute_backend == "sdk":
             return "local Pi SDK preflight (no provider request)"
         env = worker.env
+        if "PI_BASE_URL" not in env:
+            configured = env.get("PI_CLI_COMMAND_JSON", "").strip()
+            if configured:
+                import json as _json
+                try:
+                    command = _json.loads(configured)
+                    return f"CLI command: {' '.join(command)}"
+                except (ValueError, IndexError):
+                    pass
+            return "no PI_BASE_URL or PI_CLI_COMMAND_JSON configured"
         return f"POST {env['PI_BASE_URL']} (api={env['PI_PROVIDER_API']}, model={env['PI_MODEL']})"
 
     def _has_custom_provider(self, worker: WorkerConfig) -> bool:
