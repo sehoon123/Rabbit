@@ -17,7 +17,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import rfc8785
 
+from cairn.context_capacity import (
+    FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
+    RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
+)
 from cairn.dispatcher.config import LocalConfig
 from cairn.dispatcher.execute_context import COMPATIBILITY_PROMPT_ARG_MAX_UTF8_BYTES
 from cairn.dispatcher.decision_context import (
@@ -43,7 +48,7 @@ from cairn.server.models import (
     Hint,
 )
 from cairn.dispatcher.prompting import operator_context, serialize_graph
-from cairn.dispatcher.runtime import process as process_module
+from cairn.dispatcher.runtime import cli_output, process as process_module
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.cli_output import CliStreamCapture
 from cairn.dispatcher.runtime.cleanup_delivery import CleanupDeliveryStore
@@ -690,7 +695,8 @@ def test_decide_package_excludes_frozen_condition_history(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("policy", [
-    DECISION_CONTEXT_POLICY, LEGACY_SELECTED_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY,
+    DECISION_CONTEXT_POLICY, LEGACY_SELECTED_DECISION_CONTEXT_POLICY, FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
+    RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY,
 ])
 def test_decide_recovers_versioned_pin_stages_bounded_context_and_applies_one_plan(
     monkeypatch, tmp_path, policy,
@@ -741,6 +747,13 @@ def test_decide_recovers_versioned_pin_stages_bounded_context_and_applies_one_pl
     assert len({Path(path).parent for path in paths.values()}) == 1
     assert all(path.startswith("/tmp/cairn-prompts/decide-") for path in paths.values())
     contents = {Path(path).name: content for _, path, content in containers.writes}
+    # Pins from the fixO1 audit journals for this frozen fixture, not today's renderer.
+    historical_pins = {
+        FINDING_SUMMARY_DECISION_CONTEXT_POLICY: "0517515ead2619445a526d1bf349a50d35500462def4d4356a9bca925a511214",
+        RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY: "72a1ec669220ecf35fe67679175ed5718895f172f53d1b3fe6118f5a8eee553f",
+    }
+    if policy in historical_pins:
+        assert hashlib.sha256(rfc8785.dumps(contents)).hexdigest() == historical_pins[policy]
     selected = json.loads(contents[DECISION_CONTEXT_FILENAME])
     assert selected["policy"] == (LEGACY_SELECTED_DECISION_CONTEXT_POLICY if policy == DECISION_CONTEXT_POLICY else policy)
     assert selected["project"]["title"] == "test"
@@ -773,6 +786,55 @@ def test_decide_recovers_versioned_pin_stages_bounded_context_and_applies_one_pl
         if "fixture-v2.csv를 열어 읽고 status가 READY인 행을 센다" in line
     ]
     assert "H1" not in ordinary_example and "H2" not in ordinary_example
+
+
+@pytest.mark.parametrize("capture_state", ["ordinary", "complete-spill", "incomplete-short"])
+def test_decide_uses_complete_cli_answer_not_diagnostic_stdout(monkeypatch, tmp_path, request, capture_state: str) -> None:
+    config = make_config()
+    project = make_project()
+    client = FakeClient(project)
+    _, identity, store, record = _decision_context(tmp_path, project, config)
+    monkeypatch.setattr(cli_output, "CLI_PREVIEW_BYTES", 256)
+    monkeypatch.setattr(cli_output, "CLI_LOG_BYTES", 128)
+    answer = '{"accepted":true,"data":{"steps":[{"from":["f001"],"description":"Read a local fixture"}]}}'
+    capture = CliStreamCapture(response=True)
+    if capture_state == "complete-spill":
+        capture.append("p" * 256 + "\n" + answer + "\n" + "s" * 256)
+    else:
+        capture.append(answer)
+    complete = capture_state != "incomplete-short"
+    stdout, overflow = capture.finish(complete=complete)
+    if capture_state == "complete-spill":
+        assert answer not in stdout and len(stdout.encode()) == 256
+        assert overflow is not None and overflow.log_truncated and overflow.log is not None
+        request.addfinalizer(overflow.log.close)
+        assert overflow.log.read() == b"p" * 128
+        overflow.log.seek(0)
+    else:
+        assert stdout == answer
+    monkeypatch.setattr(decide, "get_driver", lambda *_args: FakeDriver())
+    monkeypatch.setattr(decide.HeartbeatLease, "for_decision", _lease_factory(FakeLease()))
+    monkeypatch.setattr(decide, "run_worker_process", lambda *_a, **_kw: ProcessResult(
+        0, stdout, "", pipes_drained=complete, stdout_overflow=overflow,
+    ))
+
+    worker = config.workers[0]
+    outcome = decide.run_decide_task(
+        config, client, FakeContainerManager(), project.project.id, worker,
+        identity, record["release_key"], record["commit_key"], TaskCancellation(), store,
+    )
+
+    saved = store.load(project.project.id)
+    assert saved["status"] == "done"
+    if complete:
+        assert outcome == "success" and client.released_decisions == []
+        [(_, _, plan, commit_key)] = client.applied_plans
+        assert commit_key == record["commit_key"]
+        assert [step.description for step in plan.steps] == ["Read a local fixture"]
+    else:
+        assert outcome == "failed" and saved["release_outcome"] == "parse_failed"
+        assert client.applied_plans == []
+        assert client.released_decisions == [(project.project.id, worker.name, identity, record["release_key"])]
 
 
 def test_decide_compatibility_near_arg_limit_preserves_frozen_hint(monkeypatch, tmp_path) -> None:
@@ -3658,6 +3720,62 @@ def test_execute_stop_during_docker_phase_wait(monkeypatch, tmp_path, ordering: 
         kill.assert_called_once_with(["kill", "-KILL", "42"], stdout=False, stderr=False)
 
 
+@pytest.mark.parametrize("stop_pending", [False, True], ids=["settled-stop", "pending-stop"])
+def test_execute_conclude_timeout_only_keeps_recovery_eligible_after_settled_stop(
+    monkeypatch, tmp_path, stop_pending: bool,
+) -> None:
+    config = make_config()
+    worker = config.workers[0]
+    worker.type = "pi"
+    step = make_step()
+    project = make_project(steps=[step])
+    pid, identity = project.project.id, make_execute_identity()
+    client = FakeClient(project)
+    store = StepRecoveryStore(tmp_path / "steps")
+    phases, at_release = [], []
+    now = 1000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def run_process(*_args, phase, **_kwargs):
+        phases.append(phase)
+        pending = phase == "execute_conclude" and stop_pending
+        return ProcessResult(
+            137, "", "", timed_out=True, reaped=not pending, pipes_drained=not pending, docker_stop_pending=pending,
+        )
+
+    def release(*args):
+        at_release.append((args, StepRecoveryStore(store.root).load(pid, step.id)))
+        return ApiResult(503 if stop_pending else 200)
+
+    monkeypatch.setattr(client, "release_step", release)
+    monkeypatch.setattr(execute, "get_driver", lambda *_args: FakeDriver())
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(FakeLease()))
+    monkeypatch.setattr(execute, "_run_process", run_process)
+    outcome = execute.run_execute_task(
+        config, client, FakeContainerManager(), project, "graph", step, worker,
+        identity, "release-key", "commit-key", TaskCancellation(), recovery_store=store,
+    )
+
+    assert phases == ["execute", "execute_conclude"] and client.concluded == []
+    [(args, before_release)] = at_release
+    assert args == (pid, step.id, worker.name, identity, "release-key")
+    reopened = StepRecoveryStore(store.root)
+    saved = reopened.load(pid, step.id)
+    assert before_release["session"] == saved["session"] == "session-001"
+    assert before_release["summary_attempts"] == saved["summary_attempts"] == 1
+    if not stop_pending:
+        assert saved["retry_after"] > now and not reopened.ready(saved, identity)
+    now = max(now, saved["retry_after"])
+    if stop_pending:
+        assert not reopened.ready(saved, identity)
+        assert not reopened.ready(before_release, identity)
+        assert before_release["status"] == saved["status"] == outcome == "needs_attention"
+        assert saved["interruption_reason"] == "docker_stop_pending"
+    else:
+        assert reopened.ready(saved, identity)
+        assert saved["status"] == outcome == "summary_pending"
+
+
 def test_execute_checkpoints_pi_session_from_incomplete_capture_without_accepting_answer(monkeypatch, tmp_path) -> None:
     config = make_config()
     worker = config.workers[0]
@@ -3812,6 +3930,39 @@ def _execute_summary_recovery(tmp_path):
     }
     store.save(record)
     return config, project, identity, store, record
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["clean-eof", "interrupted"])
+def test_execute_saved_conclude_only_commits_complete_cli_response(monkeypatch, tmp_path, complete: bool) -> None:
+    config, project, identity, store, record = _execute_summary_recovery(tmp_path)
+    pid, step, worker = project.project.id, project.steps[0], config.workers[0]
+    client = FakeClient(project)
+    driver = FakeDriver()
+    answer = '{"accepted":true,"data":{"description":"Saved report"}}'
+    capture = CliStreamCapture(response=True)
+    capture.append(answer)
+    stdout, overflow = capture.finish(complete=complete)
+    assert stdout == answer  # A parseable preview is not proof of EOF.
+    process = Mock(return_value=ProcessResult(0, stdout, "", pipes_drained=complete, stdout_overflow=overflow))
+    monkeypatch.setattr(execute, "get_driver", lambda *_args: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(FakeLease()))
+    monkeypatch.setattr(execute, "_run_process", process)
+
+    outcome = execute.run_execute_task(
+        config, client, FakeContainerManager(), project, "graph", step, worker,
+        identity, record["release_key"], record["commit_key"], TaskCancellation(), recovery_store=store,
+    )
+
+    assert [call.kwargs["phase"] for call in process.call_args_list] == ["execute_conclude"]
+    assert driver.execute_prompts == [] and len(driver.conclude_prompts) == 1
+    saved = store.load(pid, step.id)
+    assert saved["session"] == record["session"] and saved["summary_attempts"] == 1
+    if complete:
+        assert outcome == "success" and saved["status"] == "done"
+        assert client.concluded == [(pid, step.id, worker.name, "Saved report")] and client.released == []
+    else:
+        assert outcome == saved["status"] == "summary_pending" and "payload" not in saved
+        assert client.concluded == [] and client.released == [(pid, step.id, worker.name)]
 
 
 @pytest.mark.parametrize(

@@ -1534,6 +1534,17 @@ def _try_conclude_fallback(
         if project_review_blocks_work(cancellation, lease):
             return PROJECT_REVIEW_REQUIRED
         cancelled = cancel_reason(result, cancellation)
+        if result.docker_stop_pending:
+            # Fence the saved session before release: the previous Conclude may still be running.
+            if checkpoint:
+                checkpoint(
+                    status="needs_attention", interruption_reason=cancelled or "docker_stop_pending", retry_after=0,
+                )
+            try:
+                best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
+            except Exception:
+                LOG.exception("Conclude release failed with Docker stop pending project=%s step=%s", project_id, step.id)
+            return "cancelled" if cancelled is not None else "needs_attention"
         if cancelled is not None:
             if checkpoint and cancellation.reason:
                 checkpoint(interruption_reason=cancellation.reason)
