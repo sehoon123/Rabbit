@@ -1271,7 +1271,7 @@ def _run_execute_task_once(
         execute_ms = int((time.perf_counter() - execute_started) * 1000)
         if project_review_blocks_work(cancellation, lease):
             return PROJECT_REVIEW_REQUIRED
-        session = driver.extract_session(session, first.stdout, first.stderr)
+        session = driver.extract_session(session, first.retained_response_stdout, first.stderr)
         if checkpoint:
             checkpoint(session=session, status="summary_pending" if session else "needs_attention")
         cancelled = cancel_reason(first, cancellation)
@@ -1286,13 +1286,16 @@ def _run_execute_task_once(
         if not did_timeout(first) and first.returncode == 0:
             parse_error_type = None
             try:
-                model_output = driver.extract_response_text(first.stdout, first.stderr)
+                model_output = driver.extract_response_text(first.stdout_for_response(), first.stderr)
                 payload = parse_json_output(model_output)
                 kind, data = validate_execute_payload(payload)
             except Exception as exc:
                 parse_error_type = type(exc).__name__
             if parse_error_type is not None:
-                reason = response_failure_reason(first.stdout) if worker.type == "pi" else "invalid_response"
+                reason = first.stdout_response_error or (
+                    response_failure_reason(first.retained_response_stdout)
+                    if worker.type == "pi" else "invalid_response"
+                )
                 LOG.warning(
                     "执行解析失败 项目=%s 步骤=%s 错误类型=%s",
                     project.project.id, step.id, parse_error_type,
@@ -1539,7 +1542,7 @@ def _try_conclude_fallback(
             return "failed"
         response_read_error_type = None
         try:
-            model_output = driver.extract_response_text(result.stdout, result.stderr)
+            model_output = driver.extract_response_text(result.stdout_for_response(), result.stderr)
         except Exception as exc:
             response_read_error_type = type(exc).__name__
         if response_read_error_type is not None:

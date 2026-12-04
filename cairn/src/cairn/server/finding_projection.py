@@ -121,7 +121,7 @@ def _producer(conn: sqlite3.Connection, project_id: str, fact_id: str | None):
     return conn.execute(
         "SELECT id, description, creator, worker, created_at, concluded_at "
         "FROM steps WHERE project_id = ? AND to_fact_id = ? "
-        "ORDER BY concluded_at DESC, created_at DESC LIMIT 1",
+        "ORDER BY concluded_at DESC, created_at DESC, rowid LIMIT 1",
         (project_id, fact_id),
     ).fetchone()
 
@@ -195,7 +195,7 @@ def project_finding_evidence(
 
 
 def _sync_finding_projection(
-    conn: sqlite3.Connection, project_id: str, finding_id: str
+    conn: sqlite3.Connection, project_id: str, finding_id: str, *, reconcile: bool = False,
 ) -> bool:
     row = conn.execute(
         "SELECT * FROM findings WHERE project_id = ? AND id = ?",
@@ -230,6 +230,37 @@ def _sync_finding_projection(
     title = str(row["title"])
     description = str(row["description"])
     evidence_json = json.dumps(project_finding_evidence(description, data), ensure_ascii=False)
+    producer = _producer(conn, project_id, fact_id)
+    step_id = str(producer["id"]) if producer is not None else None
+    source_ids = _source_fact_ids(conn, project_id, step_id)
+    proof_packets = projected_text_records(data.get("proof_packets"))
+    projection = {
+        "fact_id": fact_id,
+        "title": title,
+        "description": description,
+        "severity": severity,
+        "discovered_at": str(row["created_at"]),
+        "source_intent_id": step_id,
+        "source_intent_description": str(producer["description"]) if producer is not None else None,
+        "source_worker": str(producer["worker"] or producer["creator"]) if producer is not None else None,
+        "source_fact_ids_json": json.dumps(source_ids, ensure_ascii=False),
+        "evidence_json": evidence_json,
+        "proof_packets_json": json.dumps(proof_packets, ensure_ascii=False),
+        "process_json": json.dumps(_process(conn, project_id, fact_id), ensure_ascii=False),
+    }
+    if reconcile:
+        current = conn.execute(
+            f"SELECT {', '.join(projection)} FROM vulnerabilities "
+            "WHERE project_id = ? AND finding_id = ?",
+            (project_id, finding_id),
+        ).fetchone()
+        if current is not None and dict(current) == projection and conn.execute(
+            "SELECT 1 FROM vulnerability_identity_material "
+            "WHERE project_id = ? AND finding_id = ? AND cohort_id GLOB ?",
+            (project_id, finding_id, FINDING_COHORT_PREFIX + "*"),
+        ).fetchone():
+            return True
+
     conn.execute(
         "INSERT OR IGNORE INTO vulnerability_identity_material "
         "(project_id, finding_id, title, description, evidence_json, severity, "
@@ -248,10 +279,6 @@ def _sync_finding_projection(
             project_id,
         ),
     )
-    producer = _producer(conn, project_id, fact_id)
-    step_id = str(producer["id"]) if producer is not None else None
-    source_ids = _source_fact_ids(conn, project_id, step_id)
-    proof_packets = projected_text_records(data.get("proof_packets"))
     vulnerability_id = f"vuln_{project_id}_{hashlib.sha1(finding_id.encode()).hexdigest()[:12]}"
 
     conn.execute(
@@ -261,7 +288,9 @@ def _sync_finding_projection(
              discovered_at, source_intent_id, source_intent_description,
              source_worker, source_fact_ids_json, evidence_json,
              proof_packets_json, process_json, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed')
+        VALUES (:id, :project_id, :fact_id, :finding_id, :title, :description, :severity,
+                :discovered_at, :source_intent_id, :source_intent_description, :source_worker,
+                :source_fact_ids_json, :evidence_json, :proof_packets_json, :process_json, 'confirmed')
         ON CONFLICT(project_id, finding_id) DO UPDATE SET
             fact_id=excluded.fact_id,
             title=excluded.title,
@@ -276,23 +305,7 @@ def _sync_finding_projection(
             proof_packets_json=excluded.proof_packets_json,
             process_json=excluded.process_json
         """,
-        (
-            vulnerability_id,
-            project_id,
-            fact_id,
-            finding_id,
-            title,
-            description,
-            severity,
-            str(row["created_at"]),
-            step_id,
-            str(producer["description"]) if producer is not None else None,
-            str(producer["worker"] or producer["creator"]) if producer is not None else None,
-            json.dumps(source_ids, ensure_ascii=False),
-            evidence_json,
-            json.dumps(proof_packets, ensure_ascii=False),
-            json.dumps(_process(conn, project_id, fact_id), ensure_ascii=False),
-        ),
+        dict(projection, id=vulnerability_id, project_id=project_id, finding_id=finding_id),
     )
     return True
 
@@ -302,6 +315,78 @@ def sync_finding(conn: sqlite3.Connection, project_id: str, finding_id: str) -> 
     if projected:
         assign_finding_cohorts(conn, project_id)
     return projected
+
+
+def sync_changed_project_findings(
+    conn: sqlite3.Connection, project_id: str, previous: dict[str, bytes],
+) -> dict[str, bytes]:
+    """Reconcile only dirty Finding projections; publish the snapshot after commit."""
+    rows = conn.execute(
+        """
+        WITH candidates AS (
+            SELECT id, title, description, severity, kind, fact_id, created_at,
+                   CASE WHEN json_valid(data_json) THEN json_remove(data_json, '$.report_enrichment')
+                        ELSE data_json END AS data_json
+            FROM findings WHERE project_id = :project_id AND fact_id IS NOT NULL
+              AND lower(kind) IN ('security_vulnerability', 'vulnerability')
+              AND lower(severity) IN ('critical', 'high', 'medium', 'low')
+        ), producers AS (
+            SELECT id, to_fact_id, description, worker, creator, created_at, concluded_at,
+                   row_number() OVER (
+                       PARTITION BY to_fact_id ORDER BY concluded_at DESC, created_at DESC, rowid
+                   ) AS position
+            FROM steps WHERE project_id = :project_id
+              AND to_fact_id IN (SELECT trim(fact_id) FROM candidates)
+        )
+        SELECT f.*, fact.description AS fact_description, p.id AS producer_id,
+               p.description AS producer_description, p.worker, p.creator,
+               p.created_at AS producer_created_at, p.concluded_at, (
+                   SELECT json_group_array(fact_id) FROM (
+                       SELECT fact_id FROM step_sources WHERE project_id = :project_id
+                         AND step_id = p.id ORDER BY rowid
+                   )
+               ) AS source_fact_ids, v.finding_id IS NOT NULL AND m.cohort_id GLOB :cohort_glob AS projected
+        FROM candidates f
+        LEFT JOIN facts fact ON fact.project_id = :project_id AND fact.id = trim(f.fact_id)
+        LEFT JOIN producers p ON p.to_fact_id = trim(f.fact_id) AND p.position = 1
+        LEFT JOIN vulnerabilities v ON v.project_id = :project_id AND v.finding_id = f.id
+        LEFT JOIN vulnerability_identity_material m ON m.project_id = :project_id AND m.finding_id = f.id
+        ORDER BY f.created_at, f.id
+        """,
+        {"project_id": project_id, "cohort_glob": FINDING_COHORT_PREFIX + "*"},
+    ).fetchall()
+    current: dict[str, bytes] = {}
+    reconciled = False
+    for row in rows:
+        if not row["fact_id"].strip():
+            continue
+        finding_id = row["id"]
+        *source, projected = row
+        signature = hashlib.sha256(repr(source).encode("utf-8")).digest()
+        if not projected or previous.get(finding_id) != signature:
+            _sync_finding_projection(conn, project_id, finding_id, reconcile=True)
+            reconciled = True
+        current[finding_id] = signature
+    if reconciled:
+        assign_finding_cohorts(conn, project_id)
+
+    stale_projections = [
+        (project_id, row["finding_id"])
+        for row in conn.execute(
+            "SELECT finding_id FROM vulnerabilities WHERE project_id = ? AND finding_id IS NOT NULL",
+            (project_id,),
+        )
+        if row["finding_id"] not in current
+    ]
+    if stale_projections:
+        conn.executemany("DELETE FROM vulnerabilities WHERE project_id = ? AND finding_id = ?", stale_projections)
+    orphaned_identity = (
+        "FROM vulnerability_identity_material AS m WHERE m.project_id = ? AND NOT EXISTS ("
+        "SELECT 1 FROM findings f WHERE f.project_id = m.project_id AND f.id = m.finding_id)"
+    )
+    if conn.execute(f"SELECT 1 {orphaned_identity} LIMIT 1", (project_id,)).fetchone():
+        conn.execute(f"DELETE {orphaned_identity}", (project_id,))
+    return current
 
 
 def _sync_project_projections(conn: sqlite3.Connection, project_id: str) -> int:

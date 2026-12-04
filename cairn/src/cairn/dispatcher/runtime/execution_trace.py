@@ -21,6 +21,7 @@ from cairn.dispatcher.runtime.fs import (
     restrict_private_directory,
     restrict_private_file_descriptor,
 )
+from cairn.dispatcher.runtime.cli_output import OUTPUT_TRUNCATION_MARKER
 from cairn.dispatcher.runtime.process import ProcessResult
 
 
@@ -32,7 +33,6 @@ MAX_TRACE_LINES = 4096
 MAX_EVENT_LINE_CHARS = 64 * 1024
 MAX_FIELD_BYTES = 1024
 MAX_FIELD_PREVIEW_BYTES = 256
-_TRUNCATION_MARKER = "...[output truncated]"
 _REDACTED = "[REDACTED]"
 _REDACTION_MASK = "\x00rabbit-redacted\x00"
 _TRUSTED_PHASES = frozenset({
@@ -756,7 +756,8 @@ class TraceRecorder:
         bounded_phase = phase
         stream_truncated = (
             calls_truncated
-            or _TRUNCATION_MARKER in stdout
+            or result.stdout_truncated
+            or OUTPUT_TRUNCATION_MARKER in stdout
             or self._field_truncated
             or not result.pipes_drained
         )
@@ -859,7 +860,7 @@ class TraceRecorder:
                 break
             event_lines += 1
             line = line.strip()
-            if not line or line == _TRUNCATION_MARKER:
+            if not line or line == OUTPUT_TRUNCATION_MARKER:
                 continue
             if len(line.encode("utf-8", errors="replace")) > MAX_EVENT_LINE_CHARS:
                 truncated = True

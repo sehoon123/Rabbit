@@ -1422,7 +1422,7 @@ def _run_decide_task(
         parse_failed = False
         try:
             payload = parse_json_output(
-                driver.extract_response_text(result.stdout, result.stderr)
+                driver.extract_response_text(result.stdout_for_response(), result.stderr)
             )
             parsed = validate_decide_payload(
                 payload, open_steps_empty=not frozen.has_useful_work, max_steps=max_steps,

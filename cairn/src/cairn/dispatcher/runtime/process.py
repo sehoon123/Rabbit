@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import threading
 import time
@@ -10,6 +10,8 @@ from typing import Any, Protocol, runtime_checkable
 
 from docker.errors import APIError, DockerException
 from docker.models.containers import Container
+
+from cairn.dispatcher.runtime.cli_output import CliOutputOverflow, CliStreamCapture
 
 LOG = logging.getLogger(__name__)
 EXEC_KILL_JOIN_TIMEOUT_SECONDS = 5.0
@@ -30,6 +32,29 @@ class ProcessResult:
     processes_remaining: int | None = None
     cleanup_supervisor_id: str | None = None
     cleanup_evidence_sha256: str | None = None
+    stdout_overflow: CliOutputOverflow | None = field(default=None, repr=False)
+    stderr_overflow: CliOutputOverflow | None = field(default=None, repr=False)
+
+    @property
+    def stdout_truncated(self) -> bool:
+        return self.stdout_overflow is not None
+
+    @property
+    def stderr_truncated(self) -> bool:
+        return self.stderr_overflow is not None
+
+    @property
+    def retained_response_stdout(self) -> str:
+        return self.stdout if self.stdout_overflow is None else self.stdout_overflow.response
+
+    @property
+    def stdout_response_error(self) -> str | None:
+        return self.stdout_overflow.response_error if self.stdout_overflow is not None else None
+
+    def stdout_for_response(self) -> str:
+        if self.stdout_response_error is not None:
+            raise ValueError(f"CLI response unavailable: {self.stdout_response_error}")
+        return self.retained_response_stdout
 
 
 class ProcessStartRejected(RuntimeError):
@@ -66,8 +91,8 @@ class ManagedProcess:
         self._exec_id: str | None = None
         self._exec_start_attempted = False
         self._reader: threading.Thread | None = None
-        self._stdout: list[str] = []
-        self._stderr: list[str] = []
+        self._stdout = CliStreamCapture(response=True)
+        self._stderr = CliStreamCapture()
         self._returncode: int | None = None
         self._returncode_observed = False
         self._streams_drained = False
@@ -77,6 +102,9 @@ class ManagedProcess:
         self._done = threading.Event()
         self._request_lock = threading.Lock()
         self._stop_requested = False
+
+    def capture_pi_cli_response(self) -> None:
+        self._stdout.use_pi_jsonl()
 
     def start(self, admission: Callable[[], bool] | None = None) -> None:
         if admission is not None and not admission():
@@ -110,17 +138,20 @@ class ManagedProcess:
                 self._returncode = 137
             self._done.set()
         self._done.wait(timeout=0)
-        if self._read_error and not self._stderr:
-            self._stderr.append(self._read_error)
+        drained = self._streams_drained and not self._reader.is_alive()
+        stdout, stdout_overflow = self._stdout.finish(complete=drained)
+        stderr, stderr_overflow = self._stderr.finish(complete=drained, fallback=self._read_error)
         return ProcessResult(
             returncode=self._returncode if self._returncode is not None else 1,
-            stdout="".join(self._stdout),
-            stderr="".join(self._stderr),
+            stdout=stdout,
+            stderr=stderr,
+            stdout_overflow=stdout_overflow,
+            stderr_overflow=stderr_overflow,
             timed_out=self._timed_out,
             cancelled=self._cancel_reason is not None,
             cancel_reason=self._cancel_reason,
             reaped=self._returncode_observed,
-            pipes_drained=self._streams_drained and not self._reader.is_alive(),
+            pipes_drained=drained,
             processes_remaining=None,
         )
 
@@ -236,17 +267,5 @@ class ManagedProcess:
             LOG.warning("failed to kill container exec pid=%s container=%s error=%s", pid, self._container.name, last_error)
 
     @staticmethod
-    def _split_chunk(chunk: Any) -> tuple[str, str]:
-        if isinstance(chunk, tuple):
-            stdout, stderr = chunk
-        else:
-            stdout, stderr = chunk, None
-        return ManagedProcess._decode(stdout), ManagedProcess._decode(stderr)
-
-    @staticmethod
-    def _decode(chunk: bytes | str | None) -> str:
-        if chunk is None:
-            return ""
-        if isinstance(chunk, bytes):
-            return chunk.decode("utf-8", errors="replace")
-        return chunk
+    def _split_chunk(chunk: Any) -> tuple[bytes | str | None, bytes | str | None]:
+        return chunk if isinstance(chunk, tuple) else (chunk, None)

@@ -18,6 +18,29 @@ def _reject_constant(_value):
     raise ValueError("non-finite numbers are not valid JSON")
 
 
+def parse_pi_event(line: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(line, object_pairs_hook=_unique_object)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def pi_assistant_message(event: dict[str, Any]) -> dict[str, Any] | None:
+    event_type = event.get("type")
+    if event_type == "agent_end":
+        messages = event.get("messages")
+    elif event_type in ("message", "message_end", "turn_end"):
+        messages = [event.get("message")]
+    else:
+        return None
+    if isinstance(messages, list):
+        for message in reversed(messages):
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                return message
+    return None
+
+
 def _quotes_balanced(text: str) -> bool:
     quoted = escaped = False
     for char in text:

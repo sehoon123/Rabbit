@@ -10,11 +10,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
 import threading
 from typing import Any
 
 from cairn.server.db import get_conn
-from cairn.server.finding_projection import sync_project_findings
+from cairn.server.finding_data import decode_finding_data
+from cairn.server.finding_projection import sync_changed_project_findings
 from cairn.server.services import check_project_mutable
 from cairn.server.report_composer_service import (
     _extract_json_payload,
@@ -28,7 +30,8 @@ _POLL_SECONDS = 5.0
 _stop = threading.Event()
 _wake = threading.Event()
 _thread: threading.Thread | None = None
-_successful_fingerprints: dict[str, str] = {}
+_projection_fingerprints: dict[str, dict[str, bytes]] = {}
+_successful_fingerprints: dict[tuple[str, str], bytes] = {}
 
 
 def start_report_agent() -> None:
@@ -61,94 +64,104 @@ def _run() -> None:
 
 
 def _sync_changed_projects() -> None:
+    global _projection_fingerprints
     with get_conn() as conn:
-        # All project states are scanned: completed and stopped projects need
-        # their report material enriched once too, because delivery happens
-        # exactly when a project finishes.  The fingerprint keeps repeat runs
-        # free, so finished projects cost a single enrichment pass.
+        # Use one snapshot for comparisons, repairs and orphan removal.
+        conn.execute("BEGIN")
         projects = conn.execute(
-            "SELECT id, title, protocol_mode FROM projects ORDER BY created_at"
+            "SELECT id, protocol_mode FROM projects ORDER BY created_at"
         ).fetchall()
-        for project in projects:
-            sync_project_findings(conn, str(project["id"]))
+        current = {
+            project["id"]: sync_changed_project_findings(
+                conn, project["id"], _projection_fingerprints.get(project["id"], {}),
+            )
+            for project in projects
+        }
+    _projection_fingerprints = current
 
     profile = _resolve_report_composer_profile()
     if profile is None:
         return
 
+    active_findings: set[tuple[str, str]] = set()
     for project in projects:
         if _stop.is_set():
             return
         if project["protocol_mode"] == "legacy":
             continue
-        project_id = str(project["id"])
-        material = _load_project_material(project_id, str(project["title"]))
-        # Facts alone are never report candidates.
-        if not material["findings"]:
-            continue
-        fingerprint = hashlib.sha256(
-            json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        if _successful_fingerprints.get(project_id) == fingerprint:
-            continue
-        enrichments = _analyze_with_model(material, profile)
-        if enrichments is None:
-            continue
-        _apply_enrichments(project_id, enrichments)
-        _successful_fingerprints[project_id] = fingerprint
-        LOG.info("보고서 보강 완료: 프로젝트=%s 보강 기록=%s", project_id, len(enrichments))
+        project_id = project["id"]
+        pending = []
+        with get_conn() as conn:
+            conn.execute("BEGIN")
+            for row in conn.execute(
+                "SELECT f.id, f.title, f.description, f.severity, f.kind, f.data_json, "
+                "f.fact_id, f.created_at, v.source_intent_id FROM findings f "
+                "LEFT JOIN vulnerabilities v ON v.project_id = f.project_id AND v.finding_id = f.id "
+                "WHERE f.project_id = ? AND f.kind IN ('security_vulnerability', 'vulnerability') "
+                "AND f.severity IN ('critical', 'high', 'medium', 'low') ORDER BY f.created_at, f.id",
+                (project_id,),
+            ):
+                key = (project_id, row["id"])
+                active_findings.add(key)
+                material = _load_finding_material(conn, project_id, row)
+                fingerprint = hashlib.sha256(
+                    json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).digest()
+                if _successful_fingerprints.get(key) != fingerprint:
+                    pending.append((key, fingerprint, material))
+        for key, fingerprint, material in pending:
+            if _stop.is_set():
+                return
+            enrichments = _analyze_with_model(material, profile)
+            if enrichments is None:
+                continue
+            scoped = [item for item in enrichments if str(item.get("finding_id") or "").strip() == key[1]]
+            if scoped:
+                _apply_enrichments(project_id, scoped)
+            _successful_fingerprints[key] = fingerprint
+            LOG.info("보고서 보강 완료: 프로젝트=%s 보강 기록=%s", project_id, len(scoped))
+    for key in _successful_fingerprints.keys() - active_findings:
+        del _successful_fingerprints[key]
 
 
-def _load_project_material(project_id: str, project_name: str) -> dict[str, Any]:
-    with get_conn() as conn:
+def _load_finding_material(
+    conn: sqlite3.Connection, project_id: str, row: sqlite3.Row,
+) -> dict[str, Any]:
+    finding = dict(row)
+    data = decode_finding_data(finding.pop("data_json"))
+    data.pop("report_enrichment", None)  # Presentation output is not model input.
+    finding["data"] = data
+    step_id = finding.pop("source_intent_id")
+    steps = conn.execute(
+        "SELECT id, to_fact_id, description, created_at, concluded_at "
+        "FROM steps WHERE project_id = ? AND id = ?",
+        (project_id, step_id),
+    ).fetchall() if step_id is not None else []
+    fact_ids = {finding["fact_id"].strip()} if finding["fact_id"] else set()
+    if steps:
+        fact_ids.update(source["fact_id"] for source in conn.execute(
+            "SELECT fact_id FROM step_sources WHERE project_id = ? AND step_id = ?",
+            (project_id, step_id),
+        ))
+    facts = []
+    artifacts = []
+    if fact_ids:
+        scope = (project_id, json.dumps(sorted(fact_ids)))
         facts = conn.execute(
-            "SELECT id, description FROM facts WHERE project_id = ? ORDER BY rowid",
-            (project_id,),
-        ).fetchall()
-        steps = conn.execute(
-            "SELECT id, to_fact_id, description, created_at, concluded_at "
-            "FROM steps WHERE project_id = ? ORDER BY rowid",
-            (project_id,),
-        ).fetchall()
-        findings = conn.execute(
-            "SELECT id, title, description, severity, kind, data_json, fact_id, created_at "
-            "FROM findings WHERE project_id = ? "
-            "AND kind IN ('security_vulnerability', 'vulnerability') "
-            "AND severity IN ('critical', 'high', 'medium', 'low') ORDER BY created_at",
-            (project_id,),
+            "SELECT id, description FROM facts WHERE project_id = ? "
+            "AND id IN (SELECT value FROM json_each(?)) ORDER BY id", scope,
         ).fetchall()
         artifacts = conn.execute(
-            "SELECT id, fact_id, kind, filename FROM report_evidence_artifacts "
-            "WHERE project_id = ? ORDER BY created_at",
-            (project_id,),
+            "SELECT id, fact_id, kind, filename, sha256 FROM report_evidence_artifacts "
+            "WHERE project_id = ? AND fact_id IN (SELECT value FROM json_each(?)) ORDER BY id", scope,
         ).fetchall()
     return {
-        "project": {"id": project_id, "name": project_name},
-        "facts": [dict(row) for row in facts],
-        "steps": [dict(row) for row in steps if row["to_fact_id"]],
-        "findings": [
-            {
-                **{key: row[key] for key in row.keys() if key != "data_json"},
-                # Existing report wording is output state, not new discovery
-                # material. Excluding it keeps the fingerprint stable.
-                "data": {
-                    key: value
-                    for key, value in _json_object(row["data_json"]).items()
-                    if key != "report_enrichment"
-                },
-            }
-            for row in findings
-        ],
-        "evidence_artifacts": [dict(row) for row in artifacts],
+        "project": {"id": project_id},
+        "facts": [dict(fact) for fact in facts],
+        "steps": [dict(step) for step in steps],
+        "findings": [finding],
+        "evidence_artifacts": [dict(artifact) for artifact in artifacts],
     }
-
-
-def _json_object(raw: str | None) -> dict[str, Any]:
-    try:
-        value = json.loads(raw or "{}")
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    return value if isinstance(value, dict) else {}
 
 
 def _analyze_with_model(material: dict[str, Any], profile) -> list[dict[str, Any]] | None:
@@ -177,17 +190,15 @@ def _analyze_with_model(material: dict[str, Any], profile) -> list[dict[str, Any
 def _apply_enrichments(project_id: str, enrichments: list[dict[str, Any]]) -> None:
     with get_conn() as conn:
         check_project_mutable(conn, project_id)
-        allowed = {
-            str(row["id"]): row
-            for row in conn.execute(
-                "SELECT id, data_json FROM findings WHERE project_id = ? "
-                "AND kind IN ('security_vulnerability', 'vulnerability')",
-                (project_id,),
-            ).fetchall()
-        }
         for item in enrichments:
             finding_id = str(item.get("finding_id") or "").strip()
-            if finding_id not in allowed:
+            row = conn.execute(
+                "SELECT data_json FROM findings WHERE project_id = ? AND id = ? "
+                "AND kind IN ('security_vulnerability', 'vulnerability') "
+                "AND severity IN ('critical', 'high', 'medium', 'low')",
+                (project_id, finding_id),
+            ).fetchone()
+            if row is None:
                 continue
             enrichment: dict[str, Any] = {}
             for key in ("title", "description", "location", "proof", "impact"):
@@ -208,7 +219,9 @@ def _apply_enrichments(project_id: str, enrichments: list[dict[str, Any]]) -> No
             if evidence_status in {"complete", "needs_proof"}:
                 enrichment["evidence_status"] = evidence_status
 
-            data = _json_object(allowed[finding_id]["data_json"])
+            data = decode_finding_data(row["data_json"])
+            if data.get("report_enrichment") == enrichment:
+                continue
             data["report_enrichment"] = enrichment
             conn.execute(
                 "UPDATE findings SET data_json = ? WHERE project_id = ? AND id = ?",
@@ -218,6 +231,3 @@ def _apply_enrichments(project_id: str, enrichments: list[dict[str, Any]]) -> No
                     finding_id,
                 ),
             )
-        # Rebuild the product view from the same native Finding state in the
-        # same transaction so enrichment survives every later projection pass.
-        sync_project_findings(conn, project_id)

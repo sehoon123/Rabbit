@@ -172,10 +172,10 @@ def test_local_process_read_error_is_not_reported_as_clean_pipe_drain() -> None:
     stdout = ErrorPipe()
     stderr = EofPipe()
     process._stdout_thread = threading.Thread(
-        target=process._drain, args=(stdout, process._stdout_chunks, "stdout")
+        target=process._drain, args=(stdout, process._stdout, "stdout")
     )
     process._stderr_thread = threading.Thread(
-        target=process._drain, args=(stderr, process._stderr_chunks, "stderr")
+        target=process._drain, args=(stderr, process._stderr, "stderr")
     )
     process._stdout_thread.start()
     process._stderr_thread.start()

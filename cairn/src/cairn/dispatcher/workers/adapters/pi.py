@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 import hashlib
 import json
 import logging
@@ -12,6 +13,7 @@ import uuid
 from typing import Any
 
 from cairn.dispatcher.config import WorkerConfig, parse_pi_cli_command_json
+from cairn.dispatcher.output_parser import parse_pi_event, pi_assistant_message
 from cairn.dispatcher.runtime.fs import (
     restrict_private_directory,
     restrict_private_file_descriptor,
@@ -329,18 +331,9 @@ class PiDriver(WorkerDriver):
     def extract_response_text(self, stdout: str, stderr: str) -> str:
         assistant_message: dict[str, Any] | None = None
         for event in self._iter_events(stdout):
-            event_type = event.get("type")
-            if isinstance(event_type, str) and event_type in {"message", "message_end", "turn_end"}:
-                message = event.get("message")
-                if isinstance(message, dict) and message.get("role") == "assistant":
-                    assistant_message = message
-            elif isinstance(event_type, str) and event_type == "agent_end":
-                messages = event.get("messages")
-                if isinstance(messages, list):
-                    for message in reversed(messages):
-                        if isinstance(message, dict) and message.get("role") == "assistant":
-                            assistant_message = message
-                            break
+            message = pi_assistant_message(event)
+            if message is not None:
+                assistant_message = message
         if assistant_message is None:
             category = " with stderr" if stderr.strip() else ""
             raise ValueError(f"Pi returned no assistant message{category}")
@@ -432,29 +425,10 @@ class PiDriver(WorkerDriver):
         restrict_private_directory(target)
 
     @staticmethod
-    def _iter_events(stdout: str) -> list[dict[str, Any]]:
-        def reject_duplicate_members(
-            pairs: list[tuple[str, Any]],
-        ) -> dict[str, Any]:
-            value: dict[str, Any] = {}
-            for key, member in pairs:
-                if key in value:
-                    raise ValueError("duplicate JSON member")
-                value[key] = member
-            return value
-
-        events: list[dict[str, Any]] = []
+    def _iter_events(stdout: str) -> Iterator[dict[str, Any]]:
         for line in re.split(r"\r\n|\n|\r", stdout):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                payload = json.loads(line, object_pairs_hook=reject_duplicate_members)
-            except (ValueError, RecursionError, TypeError):
-                continue
-            if isinstance(payload, dict):
-                events.append(payload)
-        return events
+            if (event := parse_pi_event(line.strip())) is not None:
+                yield event
 
     @staticmethod
     def _models_json(worker: WorkerConfig) -> str:

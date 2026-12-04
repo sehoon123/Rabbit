@@ -29,7 +29,9 @@ from cairn.dispatcher.runtime.fs import (
 )
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.local_backend import LocalBackend
+from cairn.dispatcher.runtime.local_process import LocalProcess
 from cairn.dispatcher.runtime.process import (
+    ManagedProcess,
     ProcessPreLaunchError,
     ProcessResult,
     ProcessStartRejected,
@@ -273,6 +275,8 @@ def run_worker_process(
         process = container_manager.build_exec_process(
             container_name, process_env, argv, **process_kwargs,
         )
+        if worker.type == "pi" and isinstance(process, (LocalProcess, ManagedProcess)):
+            process.capture_pi_cli_response()
         # Attach first so Stop or lease loss is latched even while a Windows
         # bootstrap is waiting for Job assignment and final admission.
         if lease is not None:

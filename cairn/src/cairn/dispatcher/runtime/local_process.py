@@ -13,6 +13,7 @@ from collections.abc import Callable
 from contextlib import suppress
 
 from cairn.dispatcher.config import dispatcher_local_reap_supported
+from cairn.dispatcher.runtime.cli_output import CliStreamCapture
 from cairn.dispatcher.runtime.process import (
     ProcessPreLaunchError,
     ProcessResult,
@@ -137,8 +138,8 @@ class LocalProcess:
         self._root_ownership = "owned"
         self._group_absent_observed = False
         self._target_released = False
-        self._stdout_chunks: list[str] = []
-        self._stderr_chunks: list[str] = []
+        self._stdout = CliStreamCapture(response=True, normalize_newlines=True)
+        self._stderr = CliStreamCapture(normalize_newlines=True)
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._stdout_clean_eof = False
@@ -150,6 +151,9 @@ class LocalProcess:
         self._request_event = threading.Event()
         self._communicate_started = False
         self._finished = False
+
+    def capture_pi_cli_response(self) -> None:
+        self._stdout.use_pi_jsonl()
 
     def start(self, admission: Callable[[], bool] | None = None) -> None:
         with self._request_lock:
@@ -298,12 +302,12 @@ class LocalProcess:
         try:
             self._stdout_thread = threading.Thread(
                 target=self._drain,
-                args=(self._process.stdout, self._stdout_chunks, "stdout"),
+                args=(self._process.stdout, self._stdout, "stdout"),
                 daemon=True,
             )
             self._stderr_thread = threading.Thread(
                 target=self._drain,
-                args=(self._process.stderr, self._stderr_chunks, "stderr"),
+                args=(self._process.stderr, self._stderr, "stderr"),
                 daemon=True,
             )
             self._stdout_thread.start()
@@ -412,11 +416,15 @@ class LocalProcess:
             cancel_reason = self._cancel_reason
 
         pipes_drained = self._finish_readers()
+        stdout, stdout_overflow = self._stdout.finish(complete=self._stdout_clean_eof)
+        stderr, stderr_overflow = self._stderr.finish(complete=self._stderr_clean_eof)
         returncode = process.returncode
         return ProcessResult(
             returncode=(137 if self._timed_out else 1) if returncode is None else returncode,
-            stdout="".join(self._stdout_chunks),
-            stderr="".join(self._stderr_chunks),
+            stdout=stdout,
+            stderr=stderr,
+            stdout_overflow=stdout_overflow,
+            stderr_overflow=stderr_overflow,
             timed_out=self._timed_out,
             cancelled=cancel_reason is not None,
             cancel_reason=cancel_reason,
@@ -491,6 +499,8 @@ class LocalProcess:
             self._finished = True
             cancel_reason = self._cancel_reason
         pipes_drained = self._finish_readers()
+        stdout, stdout_overflow = self._stdout.finish(complete=self._stdout_clean_eof)
+        stderr, stderr_overflow = self._stderr.finish(complete=self._stderr_clean_eof)
         complete = bool(record is not None and record.proves_empty())
         self._linux_complete = complete
         self._group_absent_observed = complete
@@ -501,8 +511,10 @@ class LocalProcess:
         )
         return ProcessResult(
             returncode=returncode,
-            stdout="".join(self._stdout_chunks),
-            stderr="".join(self._stderr_chunks),
+            stdout=stdout,
+            stderr=stderr,
+            stdout_overflow=stdout_overflow,
+            stderr_overflow=stderr_overflow,
             timed_out=self._timed_out,
             cancelled=cancel_reason is not None,
             cancel_reason=cancel_reason,
@@ -785,12 +797,14 @@ class LocalProcess:
             and self._stderr_clean_eof
         )
 
-    def _drain(self, pipe, sink: list[str], stream_name: str) -> None:
+    def _drain(self, pipe, sink: CliStreamCapture, stream_name: str) -> None:
         clean_eof = False
+        # Capture raw bytes before decoding or universal newline translation.
+        raw_pipe = getattr(pipe, "buffer", pipe)
         try:
             while True:
-                chunk = pipe.read(READ_CHUNK_SIZE)
-                if chunk == "":
+                chunk = raw_pipe.read(READ_CHUNK_SIZE)
+                if not chunk:
                     clean_eof = True
                     break
                 sink.append(chunk)

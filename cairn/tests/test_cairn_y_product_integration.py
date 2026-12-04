@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
+import threading
 
 import pytest
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -8,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from cairn.server import db, report_agent_service
 from cairn.server.finding_projection import sync_project_findings
-from cairn.server.report_agent_service import _apply_enrichments, _load_project_material
+from cairn.server.report_agent_service import _apply_enrichments
 from cairn.server.routers import findings, steps, vulnerabilities
 
 
@@ -265,11 +267,147 @@ def test_legacy_project_rejects_and_skips_report_enrichment(temp_db, monkeypatch
     assert after == before
 
 
-def test_fact_text_alone_is_not_sent_as_a_report_candidate(temp_db):
+@pytest.fixture
+def report_sweep(monkeypatch):
+    monkeypatch.setattr(report_agent_service, "_projection_fingerprints", {})
+    monkeypatch.setattr(report_agent_service, "_successful_fingerprints", {})
+    monkeypatch.setattr(report_agent_service, "_stop", threading.Event())
+    return report_agent_service._sync_changed_projects
+
+
+def _native_finding(client, *, fact_id: str, title: str) -> str:
+    response = client.post(
+        "/projects/p1/findings",
+        json={"title": title, "description": "Recorded evidence", "severity": "low",
+              "kind": "vulnerability", "fact_id": fact_id},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+def test_report_agent_only_projects_changed_findings_without_a_model(temp_db, monkeypatch, report_sweep):
     _seed_project(with_step=False)
-    material = _load_project_material("p1", "Rabbit")
-    assert material["facts"]
-    assert material["findings"] == []
+    client = _client(temp_db)
+    changed = _native_finding(client, fact_id="origin", title="Original title")
+    unchanged = _native_finding(client, fact_id="origin", title="Stable title")
+    trace = []
+
+    @contextmanager
+    def traced_connection():
+        with db.get_conn() as conn:
+            conn.set_trace_callback(trace.append)
+            yield conn
+
+    def writes():
+        return [statement for statement in trace if statement.strip().upper().startswith((
+            "INSERT", "UPDATE", "DELETE", "REPLACE",
+        ))]
+
+    monkeypatch.setattr(report_agent_service, "get_conn", traced_connection)
+    monkeypatch.setattr(report_agent_service, "_resolve_report_composer_profile", lambda: None)
+    report_sweep()  # Even cold, an already-correct projection must not churn.
+    report_sweep()
+    assert writes() == []
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE findings SET title = ?, data_json = ? WHERE project_id = 'p1' AND id = ?",
+            ("Changed title", '{"proof":"Updated record"}', changed),
+        )
+    report_sweep()
+    upserts = [statement for statement in writes() if "INSERT INTO vulnerabilities" in statement]
+    assert len(upserts) == 1
+    assert f"'{changed}'" in upserts[0] and f"'{unchanged}'" not in upserts[0]
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT title, evidence_json FROM vulnerabilities WHERE project_id = 'p1' AND finding_id = ?",
+            (changed,),
+        ).fetchone()
+        assert (row["title"], json.loads(row["evidence_json"])) == ("Changed title", ["Updated record"])
+
+    trace.clear()
+    report_sweep()
+    assert writes() == []
+    with db.get_conn() as conn:
+        conn.execute("DELETE FROM findings WHERE project_id = 'p1' AND id = ?", (changed,))
+    report_sweep()
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT finding_id FROM vulnerabilities").fetchone()[0] == unchanged
+        assert conn.execute("SELECT finding_id FROM vulnerability_identity_material").fetchone()[0] == unchanged
+
+
+def test_report_agent_fingerprints_only_the_finding_and_linked_evidence(temp_db, monkeypatch, report_sweep):
+    _seed_project()
+    with db.get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO facts (id, project_id, description) VALUES (?, 'p1', ?)",
+            [("result", "Linked outcome"), ("other", "A different Finding's outcome")],
+        )
+        conn.execute(
+            "UPDATE steps SET to_fact_id = 'result', concluded_at = '2026-01-01T00:00:02Z' "
+            "WHERE project_id = 'p1' AND id = 's001'"
+        )
+    client = _client(temp_db)
+    first = _native_finding(client, fact_id="result", title="First")
+    second = _native_finding(client, fact_id="other", title="Second")
+    calls = []
+
+    def fake_model(*, system, user, profile):
+        material = json.loads(user.split("\n\n", 1)[1])
+        calls.append(material)
+        finding = material["findings"][0]
+        target = finding["id"]
+        return json.dumps({"enrichments": [
+            {"finding_id": target, "title": f"Edited {finding['title']}"},
+            {"finding_id": second if target == first else first, "title": "Outside scope"},
+        ]})
+
+    monkeypatch.setattr(report_agent_service, "_resolve_report_composer_profile", object)
+    monkeypatch.setattr(report_agent_service, "_request_model_json", fake_model)
+    report_sweep()
+    assert {tuple(item["id"] for item in call["findings"]) for call in calls} == {(first,), (second,)}
+    material = next(call for call in calls if call["findings"][0]["id"] == first)
+    assert [fact["id"] for fact in material["facts"]] == ["origin", "result"]
+    assert [step["id"] for step in material["steps"]] == ["s001"]
+    assert next(call for call in calls if call["findings"][0]["id"] == second)["steps"] == []
+    calls.clear()
+
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO facts (id, project_id, description) VALUES ('new', 'p1', 'Unrelated Fact')")
+        conn.execute(
+            "INSERT INTO steps (id, project_id, description, creator, to_fact_id, created_at, concluded_at) "
+            "VALUES ('s002', 'p1', 'Unrelated Step', 'fixture', 'new', '2026-01-02', '2026-01-03')"
+        )
+        conn.execute(
+            "INSERT INTO report_evidence_artifacts "
+            "(id, project_id, fact_id, kind, filename, mime_type, content, sha256, created_at) "
+            "VALUES ('image', 'p1', 'new', 'screenshot', 'image.png', 'image/png', X'01', 'fixture-hash', '2026-01-03')"
+        )
+    report_sweep()
+    assert calls == []
+
+    with db.get_conn() as conn:
+        conn.execute("UPDATE facts SET description = 'Updated linked outcome' WHERE project_id = 'p1' AND id = 'result'")
+        conn.execute("UPDATE report_evidence_artifacts SET fact_id = 'result' WHERE id = 'image'")
+    report_sweep()
+    assert len(calls) == 1
+    assert calls[0]["findings"][0]["id"] == first
+    assert "report_enrichment" not in calls[0]["findings"][0]["data"]
+    assert calls[0]["evidence_artifacts"][0]["id"] == "image"
+    with db.get_conn() as conn:
+        titles = [json.loads(row["data_json"])["report_enrichment"]["title"] for row in conn.execute(
+            "SELECT data_json FROM findings ORDER BY title"
+        )]
+        process = conn.execute("SELECT process_json FROM vulnerabilities WHERE finding_id = ?", (first,)).fetchone()
+    assert titles == ["Edited First", "Edited Second"]
+    assert json.loads(process[0])[-1]["description"] == "Updated linked outcome"
+
+
+def test_fact_text_alone_is_not_sent_as_a_report_candidate(temp_db, monkeypatch, report_sweep):
+    _seed_project(with_step=False)
+    monkeypatch.setattr(report_agent_service, "_resolve_report_composer_profile", object)
+    monkeypatch.setattr(report_agent_service, "_request_model_json", lambda **_: pytest.fail("Fact-only model call"))
+    report_sweep()
 
 
 def _finding_write_request(client, entrypoint: str, data: dict) -> tuple[str, dict, dict]:
