@@ -274,6 +274,36 @@ def test_inspect_template_rejects_invalid_plan_coordinate(monkeypatch, path, val
         report_template_service.inspect_template(_template_bytes())
 
 
+def test_inspect_template_exposes_word_header_rows_and_enforces_their_boundary(monkeypatch):
+    document = Document(io.BytesIO(_template_bytes()))
+    first, second = document.tables[0].rows
+    first._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    marker = OxmlElement("w:tblHeader")
+    marker.set(qn("w:val"), "0")
+    second._tr.get_or_add_trPr().append(marker)
+    inputs = []
+
+    def analyze(*, user, **_):
+        summary = json.loads(user.split("\n\n", 1)[1])["tables"][0]
+        inputs.append(summary)
+        header = summary["word_header_rows"][-1]
+        return json.dumps(_nested_plan() | {"summary_header_row": header, "summary_data_start_row": header + 1})
+
+    monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
+    monkeypatch.setattr(report_template_service, "_request_model_json", analyze)
+    first_plan = report_template_service.inspect_template(_docx_bytes(document))["plan"]
+    marker.set(qn("w:val"), "on")
+    two_headers = _docx_bytes(document)
+    second_plan = report_template_service.inspect_template(two_headers)["plan"]
+
+    assert inputs[0]["rows"] == inputs[1]["rows"]
+    assert [table["word_header_rows"] for table in inputs] == [[0], [0, 1]]
+    assert (first_plan["summary_data_start_row"], second_plan["summary_data_start_row"]) == (1, 2)
+    monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_: json.dumps(first_plan))
+    with pytest.raises(RuntimeError, match=r"summary_header_row=0, summary_data_start_row=1.*0~1행"):
+        report_template_service.inspect_template(two_headers)
+
+
 def test_inspect_template_rejects_shifting_both_summary_coordinates_onto_the_sample(monkeypatch):
     plan = _nested_plan() | {"summary_header_row": 1, "summary_data_start_row": 2}
     monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())

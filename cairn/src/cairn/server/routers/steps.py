@@ -44,7 +44,7 @@ from cairn.server.executions import (
     require_active_execute,
     require_current_claim_receipt,
 )
-from cairn.server.finding_data import validate_new_finding_data
+from cairn.server.finding_data import validate_new_finding_data, writable_finding_data
 from cairn.server.models import (
     ApproveStepRetryRequest,
     ConcludeRequest,
@@ -2172,14 +2172,21 @@ def conclude_transition(
         "generation": generation,
     }
     path = request.url.path
-    try:
-        request_hash = canonical_request_hash(
-            method="POST",
-            path=path,
-            body=body.model_dump(mode="json"),
-            identity=identity,
-            expected_planning_revision=None,
+    submitted = body
+    if body.finding is not None:
+        data = writable_finding_data(body.finding.data)
+        if data is not body.finding.data:
+            finding = body.finding.model_copy(update={"data": data})
+            body = body.model_copy(update={"finding": finding})
+
+    def hash_for(candidate: ConcludeRequest) -> str:
+        return canonical_request_hash(
+            method="POST", path=path, body=candidate.model_dump(mode="json"),
+            identity=identity, expected_planning_revision=None,
         )
+
+    try:
+        request_hash = hash_for(body)
     except rfc8785.CanonicalizationError as exc:
         raise HTTPException(422, "Request cannot be canonicalized") from exc
 
@@ -2214,15 +2221,25 @@ def conclude_transition(
                 generation=generation,
             )
         )
-        try:
-            receipt = load_receipt(
-                conn,
-                scope_key=f"project:{project_id}",
-                actor_id=actor_id,
-                submission_key=submission_key,
-                request_hash=request_hash,
-                strict_stored_json=True,
+
+        def receipt_for(digest: str) -> StoredReceipt | None:
+            return load_receipt(
+                conn, scope_key=f"project:{project_id}", actor_id=actor_id,
+                submission_key=submission_key, request_hash=digest, strict_stored_json=True,
             )
+
+        try:
+            try:
+                receipt = receipt_for(request_hash)
+            except IdempotencyConflict:
+                if body is submitted:
+                    raise
+                # Before the fingerprint was reserved, a receipt could bind it as ordinary data.
+                historical_hash = hash_for(submitted)
+                receipt = receipt_for(historical_hash)
+                if receipt is None:
+                    raise
+                body, request_hash = submitted, historical_hash
         except (
             IdempotencyConflict, ReceiptStorageError, RecursionError, TypeError,
             UnicodeError, ValueError, json.JSONDecodeError,

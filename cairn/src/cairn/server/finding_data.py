@@ -60,11 +60,18 @@ _T = TypeVar("_T")
 REPORT_ENRICHMENT_FINGERPRINT = "_evidence_fingerprint"
 
 
+def writable_finding_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Strip only the server-managed enrichment stamp, leaving the submitted data intact."""
+    enrichment = data.get("report_enrichment")
+    if not isinstance(enrichment, dict) or REPORT_ENRICHMENT_FINGERPRINT not in enrichment:
+        return data
+    writable_enrichment = enrichment.copy()
+    del writable_enrichment[REPORT_ENRICHMENT_FINGERPRINT]
+    return {**data, "report_enrichment": writable_enrichment}
+
+
 def validate_new_finding_data(data: dict[str, Any]) -> None:
     """Check new writes without coercing or rewriting the original JSON."""
-    enrichment = data.get("report_enrichment")
-    if isinstance(enrichment, dict) and REPORT_ENRICHMENT_FINGERPRINT in enrichment:
-        raise HTTPException(422, "Invalid Finding data.report_enrichment: evidence fingerprint is server-managed")
     try:
         _RESERVED_FIELDS.validate_python(data, strict=True)
     except ValidationError as exc:

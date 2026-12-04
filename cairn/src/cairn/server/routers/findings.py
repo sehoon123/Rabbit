@@ -3,7 +3,7 @@ import json
 from fastapi import APIRouter
 
 from cairn.server.db import get_conn
-from cairn.server.finding_data import validate_new_finding_data
+from cairn.server.finding_data import validate_new_finding_data, writable_finding_data
 from cairn.server.finding_projection import sync_finding
 from cairn.server.models import CreateFindingRequest, Finding
 from cairn.server.project_review_admission import review_write_transaction
@@ -29,7 +29,8 @@ def create_finding(project_id: str, body: CreateFindingRequest):
         if body.fact_id is not None:
             validate_facts_exist(conn, project_id, [body.fact_id])
 
-        validate_new_finding_data(body.data)
+        data = writable_finding_data(body.data)
+        validate_new_finding_data(data)
         review.prepare_fresh_work()
         now = utcnow()
         vid = next_finding_id(conn, project_id)
@@ -37,7 +38,7 @@ def create_finding(project_id: str, body: CreateFindingRequest):
             "INSERT INTO findings (id, project_id, title, description, severity, kind, data_json, fact_id, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (vid, project_id, body.title, body.description,
-             body.severity, body.kind, json.dumps(body.data, ensure_ascii=False), body.fact_id, now),
+             body.severity, body.kind, json.dumps(data, ensure_ascii=False), body.fact_id, now),
         )
         sync_finding(conn, project_id, vid)
 
@@ -47,7 +48,7 @@ def create_finding(project_id: str, body: CreateFindingRequest):
             description=body.description,
             severity=body.severity,
             kind=body.kind,
-            data=body.data,
+            data=data,
             fact_id=body.fact_id,
             created_at=now,
         )

@@ -24,6 +24,7 @@ _DETAIL_FIELDS = (
     "remediation", "fix_note", "retest_note",
 )
 _DETAIL_MAPS = ("detail_value_column", "detail_field_rows", "detail_field_columns")
+_WORD_HEADER_XPATH = "w:trPr/w:tblHeader[not(@w:val) or @w:val='true' or @w:val='1' or @w:val='on']"
 
 
 def inspect_template(content: bytes) -> dict[str, Any]:
@@ -35,6 +36,9 @@ def inspect_template(content: bytes) -> dict[str, Any]:
             {
                 "index": index,
                 "rows": [[cell.text for cell in row.cells] for row in table.rows],
+                "word_header_rows": [
+                    row_index for row_index, row in enumerate(table.rows) if row._tr.xpath(_WORD_HEADER_XPATH)
+                ],
             }
             for index, table in enumerate(document.tables)
         ],
@@ -54,7 +58,9 @@ def inspect_template(content: bytes) -> dict[str, Any]:
         "summary_data_start_row, summary_columns(number/title/severity/status의 열 번호), "
         "detail_table_indices(기존 취약점 상세 표 번호 전체), detail_value_column, "
         f"detail_field_rows({', '.join(_DETAIL_FIELDS)}의 행 번호), "
-        "detail_field_columns(같은 필드의 내용 열 번호)를 반환하세요. 요약 데이터는 헤더 바로 "
+        "detail_field_columns(같은 필드의 내용 열 번호)를 반환하세요. word_header_rows는 Word에서 "
+        "머리글로 표시된 행 번호입니다. 요약 표에서는 0행부터 연속으로 표시된 마지막 행을 "
+        "summary_header_row로 사용하고, 0행에 표시가 없으면 0행을 사용하세요. 요약 데이터는 헤더 바로 "
         "다음 행부터 시작합니다. 모든 상세 표에 위 필드가 전부 필수이며 각 필드는 서로 다른 실제 "
         "셀에 기록할 수 있어야 합니다. 모든 인덱스는 0부터 시작합니다. 필수 셀이 없으면 "
         "좌표를 추측하지 말고 누락된 필드를 명시하세요.\n\n"
@@ -304,7 +310,7 @@ def _validated_summary_plan(table: Table, raw: dict[str, Any]) -> dict[str, Any]
     start = _plan_index(raw.get("summary_data_start_row"), len(rows) + 1, "summary_data_start_row")
     marked_rows = 0
     for row in rows:
-        if not row._tr.xpath("w:trPr/w:tblHeader[not(@w:val) or @w:val='true' or @w:val='1' or @w:val='on']"):
+        if not row._tr.xpath(_WORD_HEADER_XPATH):
             break
         marked_rows += 1
     # Without a leading Word header block there is no evidence to preserve extra rows.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+from pathlib import Path
 import threading
 
 import pytest
@@ -531,7 +532,8 @@ def _finding_write_state() -> dict[str, list[tuple]]:
     pytest.param("url", {}, id="url-object"),
     pytest.param("report_enrichment", True, id="report-enrichment-boolean"),
     pytest.param("report_enrichment", {"remediation": True}, id="report-enrichment-remediation-boolean"),
-    pytest.param("report_enrichment", {"_evidence_fingerprint": "0" * 64}, id="report-enrichment-server-fingerprint"),
+    pytest.param("report_enrichment", {"_evidence_fingerprint": "0" * 64, "title": 7},
+                 id="invalid-title-with-fingerprint"),
 ])
 def test_finding_write_rejects_invalid_reserved_fields_without_mutating_state(temp_db, entrypoint, field, value):
     _seed_project(with_step=entrypoint == "conclude")
@@ -544,6 +546,40 @@ def test_finding_write_rejects_invalid_reserved_fields_without_mutating_state(te
     assert response.status_code == 422, response.text
     assert field in response.json()["detail"]
     assert _finding_write_state() == before
+
+
+@pytest.mark.parametrize("entrypoint", ["create", "conclude"])
+def test_finding_write_strips_only_the_server_fingerprint_from_read_data(temp_db, entrypoint):
+    _seed_project(with_step=entrypoint == "conclude")
+    client = _client(temp_db)
+    source_id = _native_finding(client, fact_id="origin", title="Enriched source")
+    enrichment = {"title": "Prepared report entry", "evidence_status": "complete"}
+    fingerprint = "a" * 64
+    _apply_enrichments(
+        "p1", [{"finding_id": source_id, **enrichment}], evidence_fingerprints={source_id: fingerprint},
+    )
+    source, = client.get("/projects/p1/findings").json()
+    assert source["data"] == {"report_enrichment": {**enrichment, "_evidence_fingerprint": fingerprint}}
+
+    path, headers, body = _finding_write_request(client, entrypoint, source["data"])
+    written = client.post(path, headers=headers, json=body)
+    assert written.status_code == (201 if entrypoint == "create" else 200), written.text
+    created = written.json() if entrypoint == "create" else written.json()["finding"]
+    assert created["data"] == {"report_enrichment": enrichment}
+    assert {f["id"]: f["data"] for f in client.get("/projects/p1/findings").json()} == {
+        source_id: source["data"], created["id"]: created["data"],
+    }
+    if entrypoint == "conclude":
+        replay = client.post(path, headers=headers, json=body)
+        assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+        assert replay.content == written.content
+
+
+def test_finding_protocol_documents_output_only_enrichment_fingerprint():
+    protocol = Path(__file__).resolve().parents[2] / "docs/specs/server-protocol.md"
+    section = protocol.read_text(encoding="utf-8").split("### Finding\n", 1)[1].split("\n### ", 1)[0]
+    field, = (line for line in section.splitlines() if "`report_enrichment._evidence_fingerprint`" in line)
+    assert "服务端管理" in field and "output-only" in field and "忽略" in field
 
 
 @pytest.mark.parametrize("entrypoint", ["create", "conclude"])
@@ -657,16 +693,25 @@ def test_vulnerability_list_and_summary_keep_legacy_findings_with_malformed_fiel
         assert dict(conn.execute("SELECT id, data_json FROM findings")) == originals
 
 
-def test_conclude_replays_legacy_finding_data_byte_exactly(temp_db, monkeypatch):
+@pytest.mark.parametrize("data", [
+    pytest.param({"evidence": "legacy text"}, id="legacy-evidence"),
+    pytest.param({"report_enrichment": {"_evidence_fingerprint": "former custom field"}}, id="legacy-fingerprint"),
+])
+def test_conclude_replays_legacy_finding_data_byte_exactly(temp_db, monkeypatch, data):
     _seed_project()
     client = _client(temp_db)
-    path, headers, body = _finding_write_request(client, "conclude", {"evidence": "legacy text"})
-    # Seed a receipt created before the fresh-write validator existed.
+    path, headers, body = _finding_write_request(client, "conclude", data)
+    # Seed a receipt from when these keys were ordinary client data.
     with monkeypatch.context() as patch:
-        patch.setattr(steps, "validate_new_finding_data", lambda _data: None, raising=False)
+        patch.setattr(steps, "writable_finding_data", lambda data: data)
+        patch.setattr(steps, "validate_new_finding_data", lambda _data: None)
         first = client.post(path, headers=headers, json=body)
     assert first.status_code == 200, first.text
+    assert first.json()["finding"]["data"] == data
     replay = client.post(path, headers=headers, json=body)
     assert replay.status_code == 200, replay.text
     assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
     assert replay.content == first.content
+    if "report_enrichment" in data:
+        body["finding"]["data"] = {"report_enrichment": {"_evidence_fingerprint": "different historical value"}}
+        assert client.post(path, headers=headers, json=body).status_code == 409
