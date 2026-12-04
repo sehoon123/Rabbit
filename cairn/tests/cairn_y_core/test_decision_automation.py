@@ -1532,7 +1532,8 @@ def test_project_detail_snapshot_order_is_total_under_reversed_scans(client) -> 
         conn.executemany(
             "INSERT INTO findings (id, project_id, title, description, created_at) "
             "VALUES (?, ?, ?, 'same', ?)",
-            [("v010", project_id, "ten", created_at), ("v002", project_id, "two", created_at)],
+            [("v010", project_id, "ten", created_at), ("v002", project_id, "two", created_at),
+             ("v020", project_id, "older", "2000-01-01T00:00:00Z")],
         )
         conn.executemany(
             "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'op', ?)",
@@ -1541,16 +1542,22 @@ def test_project_detail_snapshot_order_is_total_under_reversed_scans(client) -> 
         project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         conn.execute("PRAGMA reverse_unordered_selects = OFF")
         forward, forward_hash, detail = automation.build_decision_snapshot(conn, project)
+        frozen, frozen_hash, frozen_detail = automation.build_decision_snapshot(conn, project, finding_insertion_ties=True)
         conn.execute("PRAGMA reverse_unordered_selects = ON")
         reversed_bytes, reversed_hash, reversed_detail = automation.build_decision_snapshot(conn, project)
+        assert (frozen, frozen_hash, frozen_detail) == automation.build_decision_snapshot(
+            conn, project, finding_insertion_ties=True,
+        )
 
     assert forward == reversed_bytes
     assert forward_hash == reversed_hash == hashlib.sha256(forward).hexdigest()
+    assert frozen_hash == hashlib.sha256(frozen).hexdigest()
     assert detail == reversed_detail
     assert [fact.id for fact in detail.facts] == ["origin", "f002", "f010"]
     assert [step.id for step in detail.steps] == ["s002", "s010"]
     assert [goal.id for goal in detail.goals] == ["g001", "g010"]
-    assert [finding.id for finding in detail.findings] == ["v002", "v010"]
+    assert [finding.id for finding in detail.findings] == ["v020", "v002", "v010"]
+    assert [finding.id for finding in frozen_detail.findings] == ["v020", "v010", "v002"]
     assert [hint.id for hint in detail.hints] == ["h001", "h002", "h010"]
     assert detail.steps[0].from_ == ["f010", "origin"]
     assert detail.goals[1].from_ == ["f010", "origin"]
@@ -1559,7 +1566,12 @@ def test_project_detail_snapshot_order_is_total_under_reversed_scans(client) -> 
     claim = _claim(client, project_id, "ordered-claim")
     snapshot = _snapshot(client, project_id, claim)
     assert ordinary.status_code == claim.status_code == snapshot.status_code == 200
-    assert snapshot.content == automation.canonical_json_bytes(ordinary.json())
+    assert automation.canonical_json_bytes(ordinary.json()) == forward
+    assert snapshot.content == frozen != forward
+    # Restoring only the ID tie-break makes the frozen graph byte-identical to ordinary GET.
+    snapshot_graph = snapshot.json()
+    snapshot_graph["findings"].sort(key=lambda row: (row["created_at"], row["id"]))
+    assert automation.canonical_json_bytes(snapshot_graph) == forward
 
 
 def test_claim_event_commits_request_key_lease_and_inputs_and_historical_lease(client, monkeypatch) -> None:

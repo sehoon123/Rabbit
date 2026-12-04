@@ -7,6 +7,7 @@ import re
 
 import pytest
 
+from cairn.context_capacity import FINDING_COHORT_DECISION_CONTEXT_POLICY, RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY
 from cairn.dispatcher.config import LocalConfig
 from cairn.dispatcher import decision_context_selection
 from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICY, derive_decision_context_pin
@@ -760,6 +761,122 @@ def test_selected_v3_reconstructs_pinned_on_demand_history_bytes() -> None:
     _, _, pin = _pin(project, policy="rabbit:decision-context:selected-v3")
     # Digest from f5430f7, before selected-v4 added findings to the index.
     assert pin.sha256 == "ac0baa87cecb28c5a791826f7a43e4ef89567fccfe02e6382f08bbac9f308f24"
+
+
+def _reportable_finding(finding_id: str, fact: Fact, *, problem: str = "known", title: str = "Known issue") -> Finding:
+    return Finding(
+        id=finding_id, title=title, description="Saved fixture observation",
+        kind="security_vulnerability", severity="high", fact_id=fact.id, created_at=fact.created_at or _CREATED_AT,
+        data={
+            "endpoint": f"https://example.test/{problem}", "vulnerability_class": "fixture-record", "input_point": "status",
+        },
+    )
+
+
+def test_selected_v7_finding_summary_collapses_64_duplicates_before_fitting() -> None:
+    project = _scaled_project(65)
+    project.findings = [
+        _reportable_finding(f"v{index:03d}", fact) for index, fact in enumerate(project.facts[1:-1], start=1)
+    ] + [_reportable_finding("v065", project.facts[-1], problem="new", title="New issue")]
+    # Host case and explicit default port do not create another strict cohort.
+    project.findings[-2].data["endpoint"] = "https://EXAMPLE.test:443/known"
+    _, _, old_pin = _pin(project, policy=RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY)
+    old_rows = json.loads(old_pin.model_package().index)["finding_summary"]
+    assert len(old_rows) == 25
+    assert {row["title"] for row in old_rows} == {"Known issue"}
+
+    _, _, pin = _pin(project)
+    index = json.loads(pin.model_package().index)
+    assert index["finding_summary"] == [
+        {
+            "finding_id": "v001", "title": "Known issue", "severity": "high", "endpoint": "https://example.test/known",
+            "vulnerability_class": "fixture-record", "fact_id": "fact-0000", "occurrence_count": 64,
+            "latest_finding_id": "v064", "latest_fact_id": "fact-0063",
+        },
+        {
+            "finding_id": "v065", "title": "New issue", "severity": "high", "endpoint": "https://example.test/new",
+            "vulnerability_class": "fixture-record", "fact_id": "fact-0064", "occurrence_count": 1,
+            "latest_finding_id": "v065", "latest_fact_id": "fact-0064",
+        },
+    ]
+    assert index["excluded"]["findings"] == len(project.findings) == 65
+    assert pin.frozen.detail.findings == project.findings
+
+
+def test_selected_v7_finding_summary_prioritizes_goal_cohorts_then_recent_changes_then_id() -> None:
+    project = _scaled_project(15)
+    project.facts[2].source_fact_ids = []  # Only the repeat is a Goal premise.
+    producer = make_step().model_copy(update={
+        "from_": ["origin"], "goal_id": project.goals[0].id, "worker": None,
+        "to": project.facts[3].id, "concluded_at": project.facts[3].created_at,
+    })
+    project.steps = [producer]
+    project.facts[3].producer_step_id = producer.id
+    project.findings = [
+        _reportable_finding(finding_id, fact, problem=problem)
+        for fact, (finding_id, problem) in zip(project.facts[1:], [
+            ("z-premise", "premise"), ("d-premise-repeat", "premise"), ("y-producer", "producer"),
+            ("b-old", "b"), ("a-old", "a"), ("r-repeat", "repeat"), ("c-old", "c"),
+            *((f"n{index}", f"new-{index}") for index in range(7)), ("q-recent-repeat", "repeat"),
+        ], strict=True)
+    ]
+    _, _, pin = _pin(project)
+    rows = json.loads(pin.model_package().index)["finding_summary"]
+    assert [row["finding_id"] for row in rows] == [
+        "y-producer", "z-premise", "r-repeat", *(f"n{i}" for i in reversed(range(7))), "a-old", "b-old", "c-old",
+    ]
+    assert rows[1]["latest_finding_id"] == "d-premise-repeat"
+    assert rows[2]["latest_finding_id"] == "q-recent-repeat"
+
+    project.findings.reverse()
+    _, _, reversed_pin = _pin(project)
+    assert json.loads(reversed_pin.model_package().index)["finding_summary"] == rows
+
+
+@pytest.mark.parametrize("changes", [
+    {"data": {"url": "https://example.test/known", "vulnerability_class": "fixture-record", "input_point": "status"}},
+    {"data": {"endpoint": "https://example.test/known", "vulnerability_class": "fixture-record",
+              "input_point": [], "permission_condition": "reader"}},
+    {"kind": "finding"},
+    {"severity": "info"},
+    {"fact_id": None},
+], ids=["unverified-endpoint", "malformed-discriminator", "non-vulnerability", "non-reportable-severity", "no-fact"])
+def test_selected_v7_finding_summary_keeps_unverifiable_or_nonreportable_findings_as_singletons(changes) -> None:
+    project = _scaled_project(3)
+    project.findings = [
+        _reportable_finding("v001", project.facts[1]),
+        _reportable_finding("v002", project.facts[2]).model_copy(update=changes),
+        _reportable_finding("v003", project.facts[3]).model_copy(update=changes),
+    ]
+    _, _, pin = _pin(project, policy=FINDING_COHORT_DECISION_CONTEXT_POLICY)
+    rows = json.loads(pin.model_package().index)["finding_summary"]
+    assert {row["finding_id"]: (row["occurrence_count"], row["latest_finding_id"], row["latest_fact_id"]) for row in rows} == {
+        finding.id: (1, finding.id, finding.fact_id) for finding in project.findings
+    }
+
+
+@pytest.mark.parametrize("bound", ["entries", "utf8"])
+def test_selected_v7_finding_summary_bounds_count_and_serialized_utf8(monkeypatch, bound) -> None:
+    project = _scaled_project(40)
+    if bound == "entries":
+        # Isolate the entry cap; the normal byte cap fits fewer of these rows.
+        monkeypatch.setattr(decision_context_selection, "MAX_FINDING_SUMMARY_UTF8_BYTES", 12_000)
+    title = "Known issue" if bound == "entries" else '한🙂"\\\n' * 20
+    project.findings = [
+        _reportable_finding(f"v{index:03d}", fact, problem=f"record-{index:03d}", title=title)
+        for index, fact in enumerate(project.facts[1:])
+    ]
+    _, _, pin = _pin(project)
+    rows = json.loads(pin.model_package().index)["finding_summary"]
+    assert 0 < len(rows) <= decision_context_selection.MAX_FINDING_SUMMARY_ENTRIES == 32
+    if bound == "entries":
+        assert len(rows) == 32
+    else:
+        def utf8_size(value):
+            return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+        assert utf8_size(rows) <= decision_context_selection.MAX_FINDING_SUMMARY_UTF8_BYTES == 4096
+        assert 4096 < utf8_size([*rows, rows[-1]])  # Another equally sized row cannot enter the array.
 
 
 def test_mock_inline_decide_keeps_frozen_fact_count_without_shipping_all_ids() -> None:

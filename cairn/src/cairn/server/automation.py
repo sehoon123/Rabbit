@@ -537,12 +537,14 @@ def build_decision_snapshot(
     project_row: sqlite3.Row,
     *,
     evidence_commitment_prefix: _EvidenceCommitmentPrefix | None = None,
+    finding_insertion_ties: bool = False,
 ) -> tuple[bytes, str, ProjectDetail]:
     detail = build_project_detail(
         conn,
         project_row["id"],
         project_row=project_row,
         evidence_commitment_prefix=evidence_commitment_prefix,
+        finding_insertion_ties=finding_insertion_ties,
     )
     content, snapshot_sha256 = _serialize_decision_snapshot(detail)
     return content, snapshot_sha256, detail
@@ -1356,7 +1358,8 @@ def claim_decision(
         stored_generation = claim_fence.decide_generation
         stored_event_seq = claim_fence.event_seq
         try:
-            snapshot, snapshot_sha256, _detail = build_decision_snapshot(conn, project)
+            # Carry Campaign's same-timestamp representative tie-break in the frozen list order.
+            snapshot, snapshot_sha256, _detail = build_decision_snapshot(conn, project, finding_insertion_ties=True)
         except ProjectionCapacityError as exc:
             if review.governed:
                 review.refuse_capacity(CapacityBasis(

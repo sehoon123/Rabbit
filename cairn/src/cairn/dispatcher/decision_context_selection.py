@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -9,6 +9,7 @@ import json
 from typing import Any, Final, Literal, TYPE_CHECKING
 
 from cairn.context_capacity import (
+    FINDING_COHORT_DECISION_CONTEXT_POLICY,
     FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
     LIVE_SELECTED_CAPACITY_POLICIES,
     MAX_DECISION_CONTEXT_UTF8_BYTES,
@@ -28,11 +29,13 @@ from cairn.dispatcher.decision_review_sheet import (
     fit_decision_review_sheet,
 )
 from cairn.dispatcher.prompting import step_evidence_path
+from cairn.server.finding_projection import finding_cohort_id, is_reportable_finding
 from cairn.server.models import (
     ConfirmConflictView,
     EvidenceRelationView,
     EvidenceViewV2,
     Fact,
+    Finding,
     Goal,
     ProjectDetail,
     Step,
@@ -57,6 +60,7 @@ SelectedDecisionContextPolicy = Literal[
     "rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2",
     "rabbit:decision-context:selected-v3", "rabbit:decision-context:selected-v4",
     "rabbit:decision-context:selected-v5", "rabbit:decision-context:selected-v6",
+    "rabbit:decision-context:selected-v7",
 ]
 
 
@@ -64,7 +68,7 @@ SelectedDecisionContextPolicy = Literal[
 class SelectedDecisionCapabilities:
     reuse_evidence: bool
     history: Literal["none", "grouped", "lookup"]
-    finding_summary: bool = False
+    finding_summary: Literal["none", "raw", "cohorts"] = "none"
     review_sheet: bool = False
     runnable_frontier: bool = False
 
@@ -74,12 +78,15 @@ SELECTED_DECISION_CAPABILITIES: Final[dict[SelectedDecisionContextPolicy, Select
     LEGACY_SELECTED_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(False, "none"),
     GROUPED_HISTORY_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(True, "grouped"),
     ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(True, "lookup"),
-    FINDING_SUMMARY_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(True, "lookup", finding_summary=True),
+    FINDING_SUMMARY_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(True, "lookup", finding_summary="raw"),
     REVIEW_SHEET_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(
-        True, "lookup", finding_summary=True, review_sheet=True,
+        True, "lookup", finding_summary="raw", review_sheet=True,
     ),
     RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(
-        True, "lookup", finding_summary=True, runnable_frontier=True,
+        True, "lookup", finding_summary="raw", runnable_frontier=True,
+    ),
+    FINDING_COHORT_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(
+        True, "lookup", finding_summary="cohorts", runnable_frontier=True,
     ),
 }
 
@@ -532,7 +539,12 @@ def _build_selected_decision_context(
     test_results = _test_result_index(test_result_facts, superseded_ids)
     if test_results:
         index["test_results"] = test_results
-    finding_summary = _finding_summary_index(snapshot.findings) if capabilities.finding_summary else []
+    if capabilities.finding_summary == "cohorts":
+        finding_summary = _finding_cohort_summary_index(snapshot, goal_premise_fact_ids=depth_by_fact)
+    elif capabilities.finding_summary == "raw":
+        finding_summary = _raw_finding_summary_index(snapshot.findings)
+    else:
+        finding_summary = []
     if finding_summary:
         index["finding_summary"] = finding_summary
     legacy_test_history = (
@@ -763,24 +775,29 @@ def _rank_facts(facts: list[Fact], urgent_ids: set[str], depths: dict[str, int])
 
 MAX_FINDING_SUMMARY_ENTRIES = 32
 MAX_FINDING_SUMMARY_UTF8_BYTES = 4096
+_RECENT_FINDING_COHORTS = 8
 
 
-def _finding_summary_index(findings: list) -> list[dict[str, Any]]:
-    """Compact identity lines for representative findings, bounded and deterministic."""
+def _finding_summary_row(finding: Finding) -> dict[str, Any]:
+    data = finding.data if isinstance(finding.data, dict) else {}
+    endpoint = data.get("url") or data.get("endpoint") or ""
+    vuln_class = data.get("vulnerability_class") or finding.kind or ""
+    return {
+        "finding_id": finding.id,
+        "title": finding.title[:128],
+        "severity": finding.severity,
+        "endpoint": str(endpoint)[:128],
+        "vulnerability_class": str(vuln_class)[:64],
+        "fact_id": finding.fact_id,
+    }
+
+
+def _raw_finding_summary_index(findings: list[Finding]) -> list[dict[str, Any]]:
+    """Keep the original ID order and byte accounting for historical pins."""
     summary: list[dict[str, Any]] = []
     total = 0
     for finding in sorted(findings, key=lambda f: f.id):
-        data = finding.data if isinstance(finding.data, dict) else {}
-        endpoint = data.get("url") or data.get("endpoint") or ""
-        vuln_class = data.get("vulnerability_class") or finding.kind or ""
-        entry = {
-            "finding_id": finding.id,
-            "title": finding.title[:128],
-            "severity": finding.severity,
-            "endpoint": str(endpoint)[:128],
-            "vulnerability_class": str(vuln_class)[:64],
-            "fact_id": finding.fact_id,
-        }
+        entry = _finding_summary_row(finding)
         entry_size = len(json.dumps(entry, separators=(",", ":")).encode("utf-8"))
         if total + entry_size > MAX_FINDING_SUMMARY_UTF8_BYTES:
             break
@@ -788,6 +805,49 @@ def _finding_summary_index(findings: list) -> list[dict[str, Any]]:
             break
         summary.append(entry)
         total += entry_size
+    return summary
+
+
+def _finding_cohort_summary_index(
+    detail: ProjectDetail, *, goal_premise_fact_ids: Iterable[str],
+) -> list[dict[str, Any]]:
+    if not detail.findings:
+        return []
+    active_goal_ids = {goal.id for goal in detail.goals if goal.status == "active"}
+    active_goal_step_ids = {step.id for step in detail.steps if step.goal_id in active_goal_ids}
+    goal_fact_ids = set(goal_premise_fact_ids)
+    goal_fact_ids.update(fact.id for fact in detail.facts if fact.producer_step_id in active_goal_step_ids)
+
+    cohorts: OrderedDict[str, list[Finding]] = OrderedDict()
+    # Stable time order matches Campaign: equal timestamps use the insertion order frozen in the list.
+    for finding in sorted(detail.findings, key=lambda finding: finding.created_at):
+        data = finding.data if is_reportable_finding(finding.kind, finding.severity, finding.fact_id) else {}
+        cohort_id = finding_cohort_id(detail.project.id, finding.id, data)
+        cohorts.setdefault(cohort_id, []).append(finding)
+        cohorts.move_to_end(cohort_id)  # Cohorts are ordered by their latest occurrence, not their representative.
+
+    by_id = sorted(cohorts, key=lambda cohort_id: cohorts[cohort_id][0].id)
+    goal_related = (
+        cohort_id for cohort_id in by_id
+        if any(finding.fact_id in goal_fact_ids for finding in cohorts[cohort_id])
+    )
+    recent = islice(reversed(cohorts), _RECENT_FINDING_COHORTS)
+    summary: list[dict[str, Any]] = []
+    remaining = MAX_FINDING_SUMMARY_UTF8_BYTES - 2  # Array brackets.
+    for cohort_id in dict.fromkeys(chain(goal_related, recent, by_id)):
+        if len(summary) == MAX_FINDING_SUMMARY_ENTRIES or remaining <= 0:
+            break
+        members = cohorts[cohort_id]
+        latest = members[-1]
+        entry = _finding_summary_row(members[0]) | {
+            "occurrence_count": len(members),
+            "latest_finding_id": latest.id,
+            "latest_fact_id": latest.fact_id,
+        }
+        cost = _list_item_size(summary, entry)
+        if cost <= remaining:
+            summary.append(entry)
+            remaining -= cost
     return summary
 
 

@@ -6,7 +6,12 @@ from types import SimpleNamespace
 import pytest
 import rfc8785
 
-from cairn.context_capacity import FINDING_SUMMARY_DECISION_CONTEXT_POLICY, REVIEW_SHEET_DECISION_CONTEXT_POLICY
+from cairn.context_capacity import (
+    FINDING_COHORT_DECISION_CONTEXT_POLICY,
+    FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
+    REVIEW_SHEET_DECISION_CONTEXT_POLICY,
+    RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
+)
 from cairn.decision_review import DECISION_REVIEW_PROMPT, DECISION_REVIEW_SNAPSHOT_MEMBER, load_shadow_decision_snapshot
 from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICIES, DECISION_CONTEXT_POLICY, derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import (
@@ -19,11 +24,13 @@ from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.dispatcher.runtime.decision_recovery import DecisionRecoveryStore
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.server import automation, db
+from cairn.server.campaign_service import build_campaign_synthesis
+from cairn.server.finding_projection import sync_project_findings
 from cairn.server.models import Finding
 
 from conftest import make_config, make_decision_identity, make_project, make_step
 from test_decision_automation import _claim, _create_project, _snapshot, client
-from test_decision_context_selection import _CREATED_AT, _scaled_project
+from test_decision_context_selection import _CREATED_AT, _reportable_finding, _scaled_project
 from test_decision_review_sheet import (
     CONTRACT_BYTES, PROMPT_BYTES, make_review_authority, make_review_fixture, oversized_witness_fixture, review_basis,
     review_identity, review_pin, review_resources, shadow_snapshot,
@@ -34,7 +41,7 @@ def _sha(content):
     return hashlib.sha256(content).hexdigest()
 
 
-# Captured on dd500d2 before implementation; second column commits every staged filename/content digest.
+# Captured on dd500d2 (v6 on d8b54af); each staged digest covers every staged filename and content digest.
 @pytest.mark.parametrize("policy,empty_sha,empty_stage_sha,history_sha,history_stage_sha", [
     (DECISION_CONTEXT_POLICY,
      "5573c156c529f1965e84ba95d0b74ffa26c9f35424aa14d199e52873e9198060", "496be340fc930c266b82cc2e00183a9ea2ec9e8febdfac9de179a3e6ae8e4a85",
@@ -51,6 +58,9 @@ def _sha(content):
     (FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
      "92163f0d85998adfe86746ce30e9d5f17f47e973bfea1a2e4ef5d2c80ea707ca", "4b8f31e765838ed258245a82351a9d9d40c5c6821c41bd80484ba9aafaddc80f",
      "7bc21cc7df025b04f746f08816ba7ac6df7c18bf505e0ae3496544747ef82f91", "d487f9bd41be076018686989a81564b7c37f156173c9b62f17a0be613005a772"),
+    (RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
+     "2045ce16ad73ba7a272e33f803ca4c0e8a2c86b5d1e7fd38ea5b0f41f5e3c115", "cb9c7f9c194288b6bb7c156d15365f879da7cd7dc27703d7ee6b83c87cb19761",
+     "180fa705dc02bb85900f01b8b4389e32c1b1d75076c935d8feb443cc40a72158", "515b228c1a58510740efc8c09c4f38570fc6750a50a47c87d02c30eb142c245f"),
 ])
 def test_historical_decision_context_pin_and_staged_file_goldens(policy, empty_sha, empty_stage_sha, history_sha, history_stage_sha):
     def assert_golden(project, digest, staged_digest):
@@ -83,14 +93,15 @@ def test_selected_decision_context_capabilities_do_not_depend_on_live_default():
         policy: (caps.reuse_evidence, caps.history, caps.finding_summary, caps.review_sheet, caps.runnable_frontier)
         for policy, caps in SELECTED_DECISION_CAPABILITIES.items()
     } == {
-        "rabbit:decision-context:selected-v1": (False, "none", False, False, False),
-        "rabbit:decision-context:selected-v2": (True, "grouped", False, False, False),
-        "rabbit:decision-context:selected-v3": (True, "lookup", False, False, False),
-        "rabbit:decision-context:selected-v4": (True, "lookup", True, False, False),
-        "rabbit:decision-context:selected-v5": (True, "lookup", True, True, False),
-        "rabbit:decision-context:selected-v6": (True, "lookup", True, False, True),
+        "rabbit:decision-context:selected-v1": (False, "none", "none", False, False),
+        "rabbit:decision-context:selected-v2": (True, "grouped", "none", False, False),
+        "rabbit:decision-context:selected-v3": (True, "lookup", "none", False, False),
+        "rabbit:decision-context:selected-v4": (True, "lookup", "raw", False, False),
+        "rabbit:decision-context:selected-v5": (True, "lookup", "raw", True, False),
+        "rabbit:decision-context:selected-v6": (True, "lookup", "raw", False, True),
+        "rabbit:decision-context:selected-v7": (True, "lookup", "cohorts", False, True),
     }
-    assert SELECTED_DECISION_CONTEXT_POLICY == "rabbit:decision-context:selected-v6"
+    assert SELECTED_DECISION_CONTEXT_POLICY == "rabbit:decision-context:selected-v7"
     assert DECISION_CONTEXT_POLICIES == set(SELECTED_DECISION_CAPABILITIES) - {
         REVIEW_SHEET_DECISION_CONTEXT_POLICY,
     } | {DECISION_CONTEXT_POLICY}
@@ -112,7 +123,7 @@ def test_selected_v6_runnable_frontier_pin_and_staged_file_goldens():
     identity = replace(make_decision_identity(), snapshot_sha256=_sha(snapshot))
     pin = derive_decision_context_pin(
         snapshot, identity, project_id=project.project.id, project_created_at=project.project.created_at,
-        policy=SELECTED_DECISION_CONTEXT_POLICY,
+        policy=RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
     )
     assert [step.id for step in pin.frozen.open_steps] == ["s-unassigned", "s-waiting"]
     assert [step.id for step in pin.frozen.in_progress_steps] == ["s-working"]
@@ -123,6 +134,35 @@ def test_selected_v6_runnable_frontier_pin_and_staged_file_goldens():
     files = {name: _sha(content) for name, content in package.staged_files()}
     assert pin.sha256 == "3247829158b73cf7435bf1cc06eac14fae3c0801d6697dd537a8b840eee65b18"
     assert _sha(rfc8785.dumps(files)) == "b66befe4b9a3d77853fd774c4db17830e60e122cff7f1cf791e4fe3062e9fad6"
+
+
+def test_selected_v7_finding_cohort_pin_and_staged_file_goldens():
+    project = _scaled_project(3)
+    fact = project.facts[2]
+    fact.test_key = "fixture-ready"
+    fact.test_result = "supported"
+    fact.test_question = "Was the fixture ready?"
+    fact.test_method = "Read the snapshot."
+    fact.test_condition_fact_ids = ["origin"]
+    project.findings = [
+        _reportable_finding("v002", project.facts[1]),
+        _reportable_finding("v001", fact),
+        _reportable_finding("v003", project.facts[3], problem="new", title="New issue"),
+    ]
+    snapshot = project.model_dump_json(by_alias=True).encode("utf-8")
+    identity = replace(make_decision_identity(), snapshot_sha256=_sha(snapshot))
+    pin = derive_decision_context_pin(
+        snapshot, identity, project_id=project.project.id, project_created_at=project.project.created_at,
+        policy=FINDING_COHORT_DECISION_CONTEXT_POLICY,
+    )
+    package = pin.model_package()
+    rows = json.loads(package.index)["finding_summary"]
+    assert [(row["finding_id"], row["occurrence_count"], row["latest_fact_id"]) for row in rows] == [
+        ("v002", 2, "fact-0001"), ("v003", 1, "fact-0002"),
+    ]
+    files = {name: _sha(content) for name, content in package.staged_files()}
+    assert pin.sha256 == "22f7a04671ef984e9f2e32654f92f3638c49065f58f7ceca4ae57e2f94e9dad7"
+    assert _sha(rfc8785.dumps(files)) == "92eff3100ba8030abae7bfa49944ff71f28d0fef82f57b2bba1cb8d27d81e0f7"
 
 
 def test_selected_v5_hash_covers_rfc8785_file_map_and_ordered_history_manifest():
@@ -297,7 +337,42 @@ def test_freeze_shadow_decision_snapshot_uses_the_claim_transaction_and_never_re
     assert json.loads(restored.model_package().review_sheet)["window"]["as_of"] == basis.as_of
 
 
-def test_ungoverned_live_claim_snapshot_omits_shadow_and_builds_v6_default(client):
+def test_selected_v7_live_snapshot_preserves_campaign_representative_on_timestamp_ties(client):
+    project_id = _create_project(client, title="finding cohort timestamp ties")
+    data = json.dumps({
+        "endpoint": "https://example.test/known", "vulnerability_class": "fixture-record", "input_point": "status",
+    })
+    with db.get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO findings (id, project_id, title, description, kind, severity, data_json, fact_id, created_at) "
+            "VALUES (?, ?, ?, 'Saved fixture observation', 'security_vulnerability', 'high', ?, 'origin', ?)",
+            ((finding_id, project_id, title, data, _CREATED_AT) for finding_id, title in (
+                ("v002", "Initial observation"), ("v001", "Repeat observation"),
+            )),
+        )
+        sync_project_findings(conn, project_id)
+        raw = conn.execute("SELECT * FROM findings WHERE project_id = ? ORDER BY rowid", (project_id,)).fetchall()
+        detail = automation.build_project_detail(conn, project_id)
+    assert [finding.id for finding in detail.findings] == ["v001", "v002"]
+    campaign = build_campaign_synthesis(project_id)
+
+    response = _claim(client, project_id)
+    assert response.status_code == 200, response.text
+    snapshot = _snapshot(client, project_id, response)
+    assert snapshot.status_code == 200, snapshot.text
+    pin = derive_decision_context_pin(
+        snapshot.content, DecisionIdentity.from_headers(response.headers), project_id=project_id,
+        project_created_at=response.json()["created_at"], policy=FINDING_COHORT_DECISION_CONTEXT_POLICY,
+    )
+    assert [finding.id for finding in pin.frozen.detail.findings] == ["v002", "v001"]
+    [row] = json.loads(pin.model_package().index)["finding_summary"]
+    assert (row["finding_id"], row["latest_finding_id"], row["occurrence_count"]) == ("v002", "v001", 2)
+    assert row["title"] == campaign.top_findings[0].title == "Initial observation"
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT * FROM findings WHERE project_id = ? ORDER BY rowid", (project_id,)).fetchall() == raw
+
+
+def test_ungoverned_live_claim_snapshot_omits_shadow_and_builds_v7_default(client):
     project_id = _create_project(client, title="ungoverned live-shape control")
     response = _claim(client, project_id)
     assert response.status_code == 200, response.text
@@ -308,5 +383,5 @@ def test_ungoverned_live_claim_snapshot_omits_shadow_and_builds_v6_default(clien
         snapshot, identity, project_id=project_id, project_created_at=response.json()["created_at"],
         policy=SELECTED_DECISION_CONTEXT_POLICY,
     ).model_package()
-    assert json.loads(package.context)["policy"] == "rabbit:decision-context:selected-v6"
+    assert json.loads(package.context)["policy"] == FINDING_COHORT_DECISION_CONTEXT_POLICY
     assert not package.review_sheet

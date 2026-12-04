@@ -63,8 +63,16 @@ def _finding_problem_identity(data: dict[str, Any]) -> tuple[str | int | None, .
     )
 
 
-def _finding_cohort_id(project_id: str, finding_id: str, data_json: str) -> str:
-    problem = _finding_problem_identity(decode_finding_data(data_json))
+def is_reportable_finding(kind: str, severity: str, fact_id: str | None) -> bool:
+    return (
+        kind.lower() in VULNERABILITY_KINDS
+        and severity.lower() in REPORTABLE_SEVERITIES
+        and bool(fact_id and fact_id.strip())
+    )
+
+
+def finding_cohort_id(project_id: str, finding_id: str, data: dict[str, Any]) -> str:
+    problem = _finding_problem_identity(data)
     identity = (
         (project_id, "problem", problem) if problem is not None else (project_id, "singleton", finding_id)
     )
@@ -85,7 +93,7 @@ def assign_finding_cohorts(conn: sqlite3.Connection, project_id: str) -> None:
     new_to_old: dict[str, set[str]] = {}
     for row in rows:
         finding_id = row["finding_id"]
-        cohort = _finding_cohort_id(project_id, finding_id, row["data_json"])
+        cohort = finding_cohort_id(project_id, finding_id, decode_finding_data(row["data_json"]))
         assignments.append((cohort, project_id, finding_id))
         old = row["cohort_id"]
         if old is not None:
@@ -203,21 +211,9 @@ def _sync_finding_projection(
     ).fetchone()
     if row is None:
         return False
-    if str(row["kind"]).lower() not in VULNERABILITY_KINDS:
-        conn.execute(
-            "DELETE FROM vulnerabilities WHERE project_id = ? AND finding_id = ?",
-            (project_id, finding_id),
-        )
-        return False
-    severity = str(row["severity"]).lower()
-    if severity not in REPORTABLE_SEVERITIES:
-        conn.execute(
-            "DELETE FROM vulnerabilities WHERE project_id = ? AND finding_id = ?",
-            (project_id, finding_id),
-        )
-        return False
+    severity = str(row["severity"])
     fact_id = str(row["fact_id"] or "").strip()
-    if not fact_id:
+    if not is_reportable_finding(str(row["kind"]), severity, fact_id):
         conn.execute(
             "DELETE FROM vulnerabilities WHERE project_id = ? AND finding_id = ?",
             (project_id, finding_id),
@@ -238,7 +234,7 @@ def _sync_finding_projection(
         "fact_id": fact_id,
         "title": title,
         "description": description,
-        "severity": severity,
+        "severity": severity.lower(),
         "discovered_at": str(row["created_at"]),
         "source_intent_id": step_id,
         "source_intent_description": str(producer["description"]) if producer is not None else None,
@@ -274,7 +270,7 @@ def _sync_finding_projection(
             title,
             description,
             evidence_json,
-            str(row["severity"]),
+            severity,
             str(row["created_at"]),
             project_id,
         ),

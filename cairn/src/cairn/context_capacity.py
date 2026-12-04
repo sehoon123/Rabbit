@@ -13,9 +13,13 @@ REVIEW_SHEET_DECISION_CONTEXT_POLICY: Final[Literal["rabbit:decision-context:sel
 RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY: Final[Literal["rabbit:decision-context:selected-v6"]] = (
     "rabbit:decision-context:selected-v6"
 )
-SELECTED_DECISION_CONTEXT_POLICY = RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY
+FINDING_COHORT_DECISION_CONTEXT_POLICY: Final[Literal["rabbit:decision-context:selected-v7"]] = (
+    "rabbit:decision-context:selected-v7"
+)
+SELECTED_DECISION_CONTEXT_POLICY = FINDING_COHORT_DECISION_CONTEXT_POLICY
 LIVE_SELECTED_CAPACITY_POLICIES = frozenset({
     FINDING_SUMMARY_DECISION_CONTEXT_POLICY, RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
+    FINDING_COHORT_DECISION_CONTEXT_POLICY,
 })
 MAX_DECISION_CONTEXT_UTF8_BYTES = 32 * 1024
 MAX_DECISION_RETRIEVAL_UTF8_BYTES = 16 * 1024
@@ -34,8 +38,8 @@ CapacityComponent = Literal[
 CapacityUnit = Literal["utf8_bytes", "entries", "path_ids"]
 CapacityPolicy = Literal[
     "rabbit:decision-context:selected-v4", "rabbit:decision-context:selected-v5",
-    "rabbit:decision-context:selected-v6", "rabbit:decision-snapshot:freeze-v1",
-    "rabbit:evidence-projection:capacity-v1",
+    "rabbit:decision-context:selected-v6", "rabbit:decision-context:selected-v7",
+    "rabbit:decision-snapshot:freeze-v1", "rabbit:evidence-projection:capacity-v1",
 ]
 CapacitySource = Literal["freeze", "retained_apply", "prospective_apply", "dispatcher", "scheduling_read"]
 

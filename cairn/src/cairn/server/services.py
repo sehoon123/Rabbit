@@ -483,9 +483,12 @@ def parse_json_object(value: str | None) -> dict:
     return decoded if isinstance(decoded, dict) else {}
 
 
-def build_findings(conn: sqlite3.Connection, project_id: str) -> list[Finding]:
+def build_findings(
+    conn: sqlite3.Connection, project_id: str, *, finding_insertion_ties: bool = False,
+) -> list[Finding]:
+    tie_break = "rowid" if finding_insertion_ties else "id"
     rows = conn.execute(
-        "SELECT * FROM findings WHERE project_id = ? ORDER BY created_at, id",
+        "SELECT * FROM findings WHERE project_id = ? ORDER BY created_at, " + tie_break,
         (project_id,),
     ).fetchall()
     return [finding_to_model(r) for r in rows]
@@ -546,6 +549,7 @@ def build_project_detail(
     project_row: sqlite3.Row | None = None,
     include_evidence: bool = True,
     evidence_commitment_prefix: _EvidenceCommitmentPrefix | None = None,
+    finding_insertion_ties: bool = False,
 ) -> ProjectDetail:
     """Build the canonical live graph projection without mutating lease state."""
     row = project_row if project_row is not None else get_project_or_404(conn, project_id)
@@ -585,7 +589,7 @@ def build_project_detail(
         facts=fact_models,
         steps=step_models,
         goals=build_goals(conn, project_id),
-        findings=build_findings(conn, project_id),
+        findings=build_findings(conn, project_id, finding_insertion_ties=finding_insertion_ties),
         hints=[Hint(**dict(hint)) for hint in hints],
         evidence=evidence,
         reconciliation_required_step_ids=reconciliation_required_step_ids,
