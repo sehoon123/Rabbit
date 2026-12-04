@@ -171,6 +171,32 @@ class PiDriver(WorkerDriver):
                 detail="Pi SDK health uses the local startup preflight",
             )
         env = worker.env
+        if "PI_BASE_URL" not in env:
+            configured = env.get("PI_CLI_COMMAND_JSON", "").strip()
+            if configured:
+                import json as _json
+                import shutil as _shutil
+                try:
+                    command = _json.loads(configured)
+                    binary = command[0] if command else ""
+                    if binary and _shutil.which(binary):
+                        return HealthResult(
+                            ok=True,
+                            status=None,
+                            detail=f"CLI command available: {binary}",
+                        )
+                    return HealthResult(
+                        ok=False,
+                        status=None,
+                        detail=f"CLI binary not found: {binary}",
+                    )
+                except (ValueError, IndexError):
+                    pass
+            return HealthResult(
+                ok=False,
+                status=None,
+                detail="no PI_BASE_URL or PI_CLI_COMMAND_JSON configured",
+            )
         base = env["PI_BASE_URL"].rstrip("/")
         model = env["PI_MODEL"]
         api = env["PI_PROVIDER_API"]
