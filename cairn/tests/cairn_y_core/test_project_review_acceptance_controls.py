@@ -203,7 +203,7 @@ def test_89_90_goal_boundary_uses_typed_capacity_not_silent_denial(client, growt
     before = _authority(project_id)
     if goals == 89:
         pin = derive_decision_context_pin(snapshot.content, identity, **args)
-        assert measure_selected_decision_required_prefix(pin.frozen).utf8_bytes == 32735
+        assert measure_selected_decision_required_prefix(pin.frozen).utf8_bytes == 32754
         context = json.loads(pin.model_package().context)
         expected_ids = {goal.id for goal in growth_detail.goals[:89]}
         assert {row["id"] for row in context["top_level_goals"]} == expected_ids
@@ -218,7 +218,7 @@ def test_89_90_goal_boundary_uses_typed_capacity_not_silent_denial(client, growt
         derive_decision_context_pin(snapshot.content, identity, **args)
     measured = caught.value.measurement.model_dump(mode="json")
     assert (measured["component"], measured["item_count"], measured["unit"], measured["observed_value"], measured["limit"],
-            measured["is_lower_bound"]) == ("global_progress_overview", 90, "utf8_bytes", 32897, 32768, False)
+            measured["is_lower_bound"]) == ("global_progress_overview", 90, "utf8_bytes", 32916, 32768, False)
     reported = {"snapshot_sha256": identity.snapshot_sha256, "measurement": measured}
     basis = _capacity_denial(client.post(f"{base}/capacity-report", headers=identity.request_headers(), json=reported))
     assert (basis["source"], basis["execution_id"], basis["input_snapshot_sha256"], basis["snapshot_sha256"]) == (

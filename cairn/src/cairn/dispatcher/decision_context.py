@@ -18,6 +18,8 @@ from cairn.dispatcher.decision_context_selection import (
     LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
     ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY,
     REVIEW_SHEET_DECISION_CONTEXT_POLICY,
+    RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
+    SELECTED_DECISION_CAPABILITIES,
     DecisionContextPackage,
     DecisionRequiredPrefix,
     SelectedDecisionContextPolicy,
@@ -43,6 +45,7 @@ from cairn.server.models import (
     ProjectMeta,
     Step,
 )
+from cairn.server.step_admission import snapshot_execute_frontier
 
 
 DECISION_CONTEXT_POLICY = "rabbit:decision-context:full-v1"
@@ -50,7 +53,7 @@ DECISION_CONTEXT_POLICY = "rabbit:decision-context:full-v1"
 DECISION_CONTEXT_POLICIES = frozenset({
     DECISION_CONTEXT_POLICY, LEGACY_SELECTED_DECISION_CONTEXT_POLICY,
     GROUPED_HISTORY_DECISION_CONTEXT_POLICY, ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY,
-    FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
+    FINDING_SUMMARY_DECISION_CONTEXT_POLICY, RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
 })
 DecisionContextPolicy = Literal["rabbit:decision-context:full-v1", SelectedDecisionContextPolicy]
 _IJSON_MAX_INTEGER = 2**53 - 1
@@ -172,6 +175,11 @@ class FrozenDecisionSnapshot:
     detail: ProjectDetail
     open_steps: tuple[Step, ...]
     review: FrozenDecisionReview | None = None
+    in_progress_steps: tuple[Step, ...] = ()
+
+    @property
+    def has_useful_work(self) -> bool:
+        return bool(self.open_steps or self.in_progress_steps)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,7 +266,7 @@ def _load_frozen_decision_snapshot(
     *,
     project_id: str,
     project_created_at: str,
-    shadow: bool = False,
+    policy: DecisionContextPolicy = DECISION_CONTEXT_POLICY,
 ) -> FrozenDecisionSnapshot:
     if not isinstance(snapshot_bytes, bytes):
         raise TypeError("snapshot_bytes must be bytes")
@@ -267,7 +275,7 @@ def _load_frozen_decision_snapshot(
         raise ValueError("Decision snapshot SHA-256 does not match identity")
 
     review = None
-    if shadow:
+    if policy == REVIEW_SHEET_DECISION_CONTEXT_POLICY:
         snapshot = load_shadow_decision_snapshot(snapshot_bytes)
         review = snapshot.decision_review
         basis = review.basis
@@ -300,6 +308,11 @@ def _load_frozen_decision_snapshot(
     for rows, name in collections:
         _require_unique_ids(rows, name)
 
+    selected_policy = LEGACY_SELECTED_DECISION_CONTEXT_POLICY if policy == DECISION_CONTEXT_POLICY else policy
+    in_progress_steps = (
+        tuple(step for step in snapshot_execute_frontier(snapshot, include_in_progress=True) if step.worker is not None)
+        if SELECTED_DECISION_CAPABILITIES[selected_policy].runnable_frontier else ()
+    )
     return FrozenDecisionSnapshot(
         reference=SnapshotRef(
             project_id=project_id,
@@ -313,8 +326,9 @@ def _load_frozen_decision_snapshot(
             snapshot_sha256=snapshot_sha256,
         ),
         detail=snapshot,
-        open_steps=decision_open_steps(snapshot),
+        open_steps=decision_open_steps(snapshot, policy=selected_policy),
         review=review,
+        in_progress_steps=in_progress_steps,
     )
 
 
@@ -469,16 +483,15 @@ def derive_decision_context_pin(
     policy: DecisionContextPolicy = DECISION_CONTEXT_POLICY,
     on_required_prefix: Callable[[DecisionRequiredPrefix], None] | None = None,
 ) -> DecisionContextPin:
-    """Derive historical bytes or an explicitly pinned offline selected-v5 package."""
-    shadow = policy == REVIEW_SHEET_DECISION_CONTEXT_POLICY
-    if not shadow and policy not in DECISION_CONTEXT_POLICIES:
+    """Derive a live, historical or explicitly offline selected-v5 context pin."""
+    if policy != REVIEW_SHEET_DECISION_CONTEXT_POLICY and policy not in DECISION_CONTEXT_POLICIES:
         raise ValueError("unsupported Decision context policy")
     frozen = _load_frozen_decision_snapshot(
         snapshot_bytes,
         identity,
         project_id=project_id,
         project_created_at=project_created_at,
-        shadow=shadow,
+        policy=policy,
     )
     context: DecisionContext | DecisionContextPackage
     if policy == DECISION_CONTEXT_POLICY:

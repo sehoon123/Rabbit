@@ -359,7 +359,7 @@ def parse_pinned_decide_output(
     if timed_out or provider_failed or not isinstance(stdout, str):
         raise ValueError("no Decision answer delivered")
     if not _shadow_contract(policy, contract):
-        return validate_decide_payload(parse_json_output(stdout), open_steps_empty=not frozen.open_steps, max_steps=max_steps)
+        return validate_decide_payload(parse_json_output(stdout), open_steps_empty=not frozen.has_useful_work, max_steps=max_steps)
     try:
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("invalid pinned step limit")

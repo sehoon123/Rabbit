@@ -80,7 +80,9 @@ from cairn.server.models import (
     ReconcileStepResponse,
     RelationSequenceError,
     Step,
+    SupersedesView,
     _reduce_evidence_relation_sequence,
+    fact_kind_for_test_result,
 )
 from cairn.server.project_review_admission import (
     ProjectReviewAdmission, ProjectionCapacityError, capacity_review_refusal, review_write_transaction,
@@ -98,6 +100,7 @@ from cairn.server.services import (
     project_meta_from_row,
     utcnow,
 )
+from cairn.server.step_admission import OPEN_EXECUTE_STEP_SQL, has_execute_frontier, snapshot_execute_frontier
 
 LOG = logging.getLogger(__name__)
 
@@ -2249,7 +2252,7 @@ def validate_plan_delta(
     quarantined_step_ids: set[str] | None = None,
 ) -> str:
     """Validate graph authority against the snapshot and current Step quarantine state."""
-    quarantined_step_ids = quarantined_step_ids or set()
+    quarantined_step_ids = set(snapshot.reconciliation_required_step_ids) | (quarantined_step_ids or set())
     facts = {fact.id for fact in snapshot.facts}
     goals = {goal.id: goal for goal in snapshot.goals}
     steps = {step.id: step for step in snapshot.steps}
@@ -2258,6 +2261,9 @@ def validate_plan_delta(
         missing = [fact_id for fact_id in proposed.from_ if fact_id not in facts]
         if missing:
             raise HTTPException(409, f"Step source Fact {missing[0]} is not in the Decision snapshot")
+        for fact_id in proposed.test_condition_fact_ids or ():
+            if fact_id not in facts:
+                raise HTTPException(409, f"Step condition Fact {fact_id} is not in the Decision snapshot")
         if proposed.goal_id is not None:
             goal = goals.get(proposed.goal_id)
             if goal is None or goal.status != "active":
@@ -2311,13 +2317,8 @@ def validate_plan_delta(
 
     useful_steps = {
         step.id
-        for step in snapshot.steps
-        if (
-            step.to is None
-            and step.concluded_at is None
-            and not step.abandoned
-            and step.id not in quarantined_step_ids
-        )
+        for step in snapshot_execute_frontier(snapshot, include_in_progress=True)
+        if step.id not in quarantined_step_ids
     }
     for update in delta.step_updates:
         if update.action == "abandon":
@@ -4425,7 +4426,8 @@ def _validate_live_plan_references(
     goals = {goal.id: goal for goal in snapshot.goals}
     steps = {step.id: step for step in snapshot.steps}
     referenced_facts = {
-        fact_id for proposed in delta.steps for fact_id in proposed.from_
+        fact_id for proposed in delta.steps
+        for fact_id in (*proposed.from_, *(proposed.test_condition_fact_ids or ()))
     }
     if delta.completion is not None:
         referenced_facts.update(delta.completion.from_)
@@ -4511,12 +4513,8 @@ def _validate_live_plan_references(
     frozen_quarantined_step_ids = set(snapshot.reconciliation_required_step_ids)
     relied_step_ids = {
         step.id
-        for step in snapshot.steps
-        if step.to is None
-        and step.concluded_at is None
-        and not step.abandoned
-        and step.id not in abandoned_targets
-        and step.id not in frozen_quarantined_step_ids
+        for step in snapshot_execute_frontier(snapshot, include_in_progress=True)
+        if step.id not in abandoned_targets
     }
     # Quarantined Steps cannot authorize the Decision result, but their live
     # transition still has to be explained by committed Execute and retry-
@@ -5050,51 +5048,115 @@ def _executemany_graph_write(
         ) from exc
 
 
+@dataclass(frozen=True, slots=True)
+class _StepTestIdentity:
+    # All lookups use a single project. Goal and premise IDs capture the tested scope.
+    goal_id: str | None
+    sources: tuple[str, ...]
+    test_key: str
+    method: str | None
+    conditions: tuple[str, ...]
+
+
+def _step_sources(conn: sqlite3.Connection, project_id: str, step_id: str) -> tuple[str, ...]:
+    return tuple(row[0] for row in conn.execute(
+        "SELECT fact_id FROM step_sources WHERE project_id = ? AND step_id = ? ORDER BY fact_id",
+        (project_id, step_id),
+    ))
+
+
+def _test_conditions(row: sqlite3.Row) -> tuple[str, ...]:
+    ids = strict_json_loads(row["test_condition_fact_ids"])
+    if not isinstance(ids, list) or any(not isinstance(fact_id, str) for fact_id in ids):
+        raise ValueError("stored test condition IDs are invalid")
+    return tuple(sorted(ids))
+
+
+def _test_already_admitted(
+    conn: sqlite3.Connection, project_id: str, test: _StepTestIdentity, superseded_fact_ids: set[str],
+) -> bool:
+    # An equivalent quarantined Step still owns this attempt until reconciliation;
+    # preventing a clone does not make that Step runnable or authorize work_remains.
+    for step in conn.execute(
+        "SELECT s.id, s.test_condition_fact_ids FROM steps s "
+        "WHERE s.project_id = ? AND s.goal_id IS ? AND s.test_key = ? AND s.test_method IS ? "
+        f"AND {OPEN_EXECUTE_STEP_SQL}",
+        (project_id, test.goal_id, test.test_key, test.method),
+    ):
+        if _test_conditions(step) == test.conditions and _step_sources(conn, project_id, step["id"]) == test.sources:
+            return True
+
+    failed_attempts = 0
+    # Match what the worker recorded as tested, not what the proposal intended.
+    for result in conn.execute(
+        "SELECT s.id AS step_id, f.id AS fact_id, f.test_result, f.kind, f.test_condition_fact_ids "
+        "FROM facts f JOIN steps s ON s.project_id = f.project_id AND s.id = f.producer_step_id "
+        "AND s.to_fact_id = f.id AND s.concluded_at IS NOT NULL AND s.abandoned = 0 "
+        "AND s.reconciliation_required = 0 AND s.active_execution_id IS NULL "
+        "JOIN executions e ON e.execution_id = f.producer_execution_id AND e.project_id = s.project_id "
+        "AND e.step_id = s.id AND e.generation = s.generation AND e.finished_at = s.concluded_at "
+        "AND e.kind = 'execute' AND e.status = 'succeeded' AND e.revoked_at IS NULL "
+        "WHERE f.project_id = ? AND s.goal_id IS ? AND f.test_key = ? AND f.test_method IS ? "
+        "AND f.test_result IS NOT NULL",
+        (project_id, test.goal_id, test.test_key, test.method),
+    ):
+        if (
+            result["fact_id"] in superseded_fact_ids
+            or result["kind"] != fact_kind_for_test_result(result["test_result"])
+            or _test_conditions(result) != test.conditions
+            or _step_sources(conn, project_id, result["step_id"]) != test.sources
+        ):
+            continue
+        fact_sources = tuple(row[0] for row in conn.execute(
+            "SELECT source_fact_id FROM fact_sources WHERE project_id = ? AND fact_id = ? ORDER BY source_fact_id",
+            (project_id, result["fact_id"]),
+        ))
+        if fact_sources != test.sources:
+            continue
+        if result["test_result"] in {"supported", "not_observed"}:
+            return True
+        if result["test_result"] in {"inconclusive", "execution_error"}:
+            failed_attempts += 1
+            if failed_attempts == 2:  # Permit only one retry with unchanged inputs.
+                return True
+    return False
+
+
 def _partition_step_creates(
     conn: sqlite3.Connection,
     project_id: str,
     steps: list[PlanStepCreate],
+    *,
+    superseded_fact_ids: set[str],
 ) -> tuple[list[PlanStepCreate], list[str]]:
-    seen: set[tuple[str, str | None, str, tuple[str, ...]]] = set()
-    seen_test_keys: set[str] = set()
+    seen_text: set[tuple[str | None, str, tuple[str, ...]]] = set()
+    seen_tests: set[_StepTestIdentity] = set()
     steps_to_create: list[PlanStepCreate] = []
     skipped_keys: list[str] = []
     for proposed in steps:
         sources = tuple(sorted(proposed.from_))
-        key = (project_id, proposed.goal_id, proposed.description, sources)
-        if key in seen:
+        text_key = (proposed.goal_id, proposed.description, sources)
+        if proposed.test_key is None:
+            duplicate = text_key in seen_text or any(
+                _step_sources(conn, project_id, step["id"]) == sources for step in conn.execute(
+                    "SELECT s.id FROM steps s WHERE s.project_id = ? AND s.goal_id IS ? AND s.description = ? "
+                    f"AND {OPEN_EXECUTE_STEP_SQL}",
+                    (project_id, proposed.goal_id, proposed.description),
+                )
+            )
+        else:
+            assert proposed.test_condition_fact_ids is not None
+            test = _StepTestIdentity(
+                proposed.goal_id, sources, proposed.test_key, proposed.test_method,
+                tuple(sorted(proposed.test_condition_fact_ids)),
+            )
+            duplicate = test in seen_tests or _test_already_admitted(conn, project_id, test, superseded_fact_ids)
+            seen_tests.add(test)
+        seen_text.add(text_key)
+        if duplicate:
             skipped_keys.append(proposed.client_key)
-            continue
-        if proposed.test_key is not None and proposed.test_key in seen_test_keys:
-            skipped_keys.append(proposed.client_key)
-            continue
-        seen.add(key)
-        if proposed.test_key is not None:
-            seen_test_keys.add(proposed.test_key)
-        open_steps = conn.execute(
-            "SELECT id FROM steps WHERE project_id = ? AND goal_id IS ? AND description = ? "
-            "AND to_fact_id IS NULL AND concluded_at IS NULL AND abandoned = 0",
-            (project_id, proposed.goal_id, proposed.description),
-        )
-        if any(
-            tuple(source["fact_id"] for source in conn.execute(
-                "SELECT fact_id FROM step_sources WHERE project_id = ? AND step_id = ? ORDER BY fact_id",
-                (project_id, step["id"]),
-            )) == sources
-            for step in open_steps
-        ):
-            skipped_keys.append(proposed.client_key)
-            continue
-        if proposed.test_key is not None:
-            existing_test = conn.execute(
-                "SELECT id FROM steps WHERE project_id = ? AND test_key = ? "
-                "AND to_fact_id IS NULL AND concluded_at IS NULL AND abandoned = 0 LIMIT 1",
-                (project_id, proposed.test_key),
-            ).fetchone()
-            if existing_test is not None:
-                skipped_keys.append(proposed.client_key)
-                continue
-        steps_to_create.append(proposed)
+        else:
+            steps_to_create.append(proposed)
     return steps_to_create, skipped_keys
 
 
@@ -6442,9 +6504,9 @@ def report_decision_capacity(
             )
             try:
                 if report.measurement.component in ("context_index", "fact_originals_index"):
-                    build_selected_decision_context(frozen)
+                    build_selected_decision_context(frozen, policy=report.measurement.policy)
                 else:
-                    measure_selected_decision_required_prefix(frozen)
+                    measure_selected_decision_required_prefix(frozen, policy=report.measurement.policy)
             except DecisionContextBudgetError as exc:
                 if exc.measurement is None or exc.measurement != report.measurement:
                     raise ValueError("capacity report differs from the measured refusal") from exc
@@ -6881,9 +6943,14 @@ def apply_plan_delta(
         # lifecycle may make that valid request stale, but cannot retroactively
         # turn it into an invalid PlanDelta.
         try:
-            steps_to_create, skipped_keys = _partition_step_creates(conn, project_id, body.steps)
-        except sqlite3.Error as exc:
-            raise _apply_error(409, "INVALID_PROJECT_HISTORY", "Open Steps cannot be checked for duplicates") from exc
+            steps_to_create, skipped_keys = _partition_step_creates(
+                conn, project_id, body.steps,
+                superseded_fact_ids={
+                    view.replaced_fact_id for view in live_relation_history.views if isinstance(view, SupersedesView)
+                },
+            )
+        except (RecursionError, sqlite3.Error, TypeError, ValueError) as exc:
+            raise _apply_error(409, "INVALID_PROJECT_HISTORY", "Step and test history cannot be checked for duplicates") from exc
         duplicate_only = _is_duplicate_only_plan(body, skipped_keys)
         # A duplicates-only result acknowledges the snapshot without mutating the graph.
         result_kind = "work_remains" if duplicate_only else frozen_result_kind
@@ -6900,14 +6967,9 @@ def apply_plan_delta(
                 "AND id != ? LIMIT 1",
                 (project_id, completed_goal_id),
             ).fetchone()
-            has_frontier = conn.execute(
-                "SELECT 1 FROM steps WHERE project_id = ? AND to_fact_id IS NULL "
-                "AND concluded_at IS NULL AND abandoned = 0 "
-                "AND reconciliation_required = 0 LIMIT 1",
-                (project_id,),
-            ).fetchone()
-            continuation_required = (
-                has_other_active_goal is not None and has_frontier is None
+            # Reserve the event using the post-completion frontier before doing any writes.
+            continuation_required = has_other_active_goal is not None and not has_execute_frontier(
+                conn, project_id, excluding_goal_id=completed_goal_id,
             )
             final_project_completion = has_other_active_goal is None
             if final_project_completion:
@@ -7368,14 +7430,8 @@ def apply_plan_delta(
                 "SELECT 1 FROM goals WHERE project_id = ? AND status = 'active' LIMIT 1",
                 (project_id,),
             ).fetchone()
-            has_frontier = conn.execute(
-                "SELECT 1 FROM steps WHERE project_id = ? AND to_fact_id IS NULL "
-                "AND concluded_at IS NULL AND abandoned = 0 "
-                "AND reconciliation_required = 0 LIMIT 1",
-                (project_id,),
-            ).fetchone()
             actual_continuation_required = (
-                has_active_goal is not None and has_frontier is None
+                has_active_goal is not None and not has_execute_frontier(conn, project_id)
             )
             if actual_continuation_required != continuation_required:
                 raise _apply_error(
@@ -7657,12 +7713,10 @@ def apply_plan_delta(
             "SELECT 1 FROM goals WHERE project_id = ? AND status = 'active' LIMIT 1",
             (project_id,),
         ).fetchone() is not None
-        staged_useful_frontier_remains = conn.execute(
-            "SELECT 1 FROM steps WHERE project_id = ? AND to_fact_id IS NULL "
-            "AND concluded_at IS NULL AND abandoned = 0 "
-            "AND reconciliation_required = 0 LIMIT 1",
-            (project_id,),
-        ).fetchone() is not None
+        include_in_progress = result_kind != "completion"
+        staged_frontier_remains = has_execute_frontier(
+            conn, project_id, include_in_progress=include_in_progress,
+        )
         metadata = {
             **_metadata_from_execution(execution),
             "command": "apply",
@@ -7886,15 +7940,12 @@ def apply_plan_delta(
                 "SELECT 1 FROM goals WHERE project_id = ? AND status = 'active' LIMIT 1",
                 (project_id,),
             ).fetchone() is not None
-            useful_frontier_remains = conn.execute(
-                "SELECT 1 FROM steps WHERE project_id = ? AND to_fact_id IS NULL "
-                "AND concluded_at IS NULL AND abandoned = 0 "
-                "AND reconciliation_required = 0 LIMIT 1",
-                (project_id,),
-            ).fetchone() is not None
+            frontier_remains = has_execute_frontier(
+                conn, project_id, include_in_progress=include_in_progress,
+            )
             if (
                 active_goals_remain != staged_active_goals_remain
-                or useful_frontier_remains != staged_useful_frontier_remains
+                or frontier_remains != staged_frontier_remains
             ):
                 raise ValueError("Decision outcome predicates changed after receipt persistence")
             if result_kind == "completion":
@@ -7903,12 +7954,12 @@ def apply_plan_delta(
                         raise ValueError("completed Project retained an active Goal")
                 elif (
                     not active_goals_remain
-                    or continuation_required != (not useful_frontier_remains)
+                    or continuation_required != (not frontier_remains)
                 ):
                     raise ValueError("active completion continuation predicate changed")
             elif (
                 result_kind in {"mutations", "work_remains"}
-                and not duplicate_only and not useful_frontier_remains
+                and not duplicate_only and not frontier_remains
             ):
                 raise ValueError("Decision result lost its useful frontier")
         except (

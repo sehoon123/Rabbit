@@ -21,7 +21,7 @@ from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.server import automation, db
 from cairn.server.models import Finding
 
-from conftest import make_config, make_decision_identity, make_project
+from conftest import make_config, make_decision_identity, make_project, make_step
 from test_decision_automation import _claim, _create_project, _snapshot, client
 from test_decision_context_selection import _CREATED_AT, _scaled_project
 from test_decision_review_sheet import (
@@ -80,19 +80,49 @@ def test_historical_decision_context_pin_and_staged_file_goldens(policy, empty_s
 
 def test_selected_decision_context_capabilities_do_not_depend_on_live_default():
     assert {
-        policy: (caps.reuse_evidence, caps.history, caps.finding_summary, caps.review_sheet)
+        policy: (caps.reuse_evidence, caps.history, caps.finding_summary, caps.review_sheet, caps.runnable_frontier)
         for policy, caps in SELECTED_DECISION_CAPABILITIES.items()
     } == {
-        "rabbit:decision-context:selected-v1": (False, "none", False, False),
-        "rabbit:decision-context:selected-v2": (True, "grouped", False, False),
-        "rabbit:decision-context:selected-v3": (True, "lookup", False, False),
-        "rabbit:decision-context:selected-v4": (True, "lookup", True, False),
-        "rabbit:decision-context:selected-v5": (True, "lookup", True, True),
+        "rabbit:decision-context:selected-v1": (False, "none", False, False, False),
+        "rabbit:decision-context:selected-v2": (True, "grouped", False, False, False),
+        "rabbit:decision-context:selected-v3": (True, "lookup", False, False, False),
+        "rabbit:decision-context:selected-v4": (True, "lookup", True, False, False),
+        "rabbit:decision-context:selected-v5": (True, "lookup", True, True, False),
+        "rabbit:decision-context:selected-v6": (True, "lookup", True, False, True),
     }
-    assert SELECTED_DECISION_CONTEXT_POLICY == "rabbit:decision-context:selected-v4"
+    assert SELECTED_DECISION_CONTEXT_POLICY == "rabbit:decision-context:selected-v6"
     assert DECISION_CONTEXT_POLICIES == set(SELECTED_DECISION_CAPABILITIES) - {
         REVIEW_SHEET_DECISION_CONTEXT_POLICY,
     } | {DECISION_CONTEXT_POLICY}
+
+
+def test_selected_v6_runnable_frontier_pin_and_staged_file_goldens():
+    project = make_project()
+    project.goals.append(project.goals[0].model_copy(update={"id": "g002", "status": "completed"}))
+    project.steps = [
+        make_step("s-waiting").model_copy(update={"goal_id": "g001", "worker": None}),
+        make_step("s-working").model_copy(update={"goal_id": "g001"}),
+        make_step("s-quarantined").model_copy(update={"goal_id": "g001", "worker": None}),
+        make_step("s-retired").model_copy(update={"goal_id": "g002", "worker": None}),
+        make_step("s-dangling").model_copy(update={"goal_id": "does-not-exist", "worker": None}),
+        make_step("s-unassigned").model_copy(update={"worker": None}),
+    ]
+    project.reconciliation_required_step_ids = ["s-quarantined"]
+    snapshot = project.model_dump_json(by_alias=True).encode("utf-8")
+    identity = replace(make_decision_identity(), snapshot_sha256=_sha(snapshot))
+    pin = derive_decision_context_pin(
+        snapshot, identity, project_id=project.project.id, project_created_at=project.project.created_at,
+        policy=SELECTED_DECISION_CONTEXT_POLICY,
+    )
+    assert [step.id for step in pin.frozen.open_steps] == ["s-unassigned", "s-waiting"]
+    assert [step.id for step in pin.frozen.in_progress_steps] == ["s-working"]
+    package = pin.model_package()
+    context = json.loads(package.context)
+    assert [row["id"] for row in context["open_steps"]] == ["s-unassigned", "s-waiting"]
+    assert (context["progress"]["pending"], context["progress"]["working"], context["progress"]["reconciliation_required"]) == (2, 1, 1)
+    files = {name: _sha(content) for name, content in package.staged_files()}
+    assert pin.sha256 == "3247829158b73cf7435bf1cc06eac14fae3c0801d6697dd537a8b840eee65b18"
+    assert _sha(rfc8785.dumps(files)) == "b66befe4b9a3d77853fd774c4db17830e60e122cff7f1cf791e4fe3062e9fad6"
 
 
 def test_selected_v5_hash_covers_rfc8785_file_map_and_ordered_history_manifest():
@@ -267,7 +297,7 @@ def test_freeze_shadow_decision_snapshot_uses_the_claim_transaction_and_never_re
     assert json.loads(restored.model_package().review_sheet)["window"]["as_of"] == basis.as_of
 
 
-def test_ungoverned_live_claim_snapshot_omits_shadow_and_builds_v4_default(client):
+def test_ungoverned_live_claim_snapshot_omits_shadow_and_builds_v6_default(client):
     project_id = _create_project(client, title="ungoverned live-shape control")
     response = _claim(client, project_id)
     assert response.status_code == 200, response.text
@@ -278,5 +308,5 @@ def test_ungoverned_live_claim_snapshot_omits_shadow_and_builds_v4_default(clien
         snapshot, identity, project_id=project_id, project_created_at=response.json()["created_at"],
         policy=SELECTED_DECISION_CONTEXT_POLICY,
     ).model_package()
-    assert json.loads(package.context)["policy"] == "rabbit:decision-context:selected-v4"
+    assert json.loads(package.context)["policy"] == "rabbit:decision-context:selected-v6"
     assert not package.review_sheet

@@ -19,8 +19,8 @@ from fastapi import HTTPException
 
 from cairn.server.commands import canonical_json_bytes
 from cairn.server.evidence import _load_relation_history
-from cairn.server.executions import EXECUTE_STEP_GOAL_BLOCKER_SQL, UNCLAIMED_EXECUTE_STEP_SQL
 from cairn.server.project_review import ReviewHead, ReviewStateError, _is_identity, projected_criterion_verification
+from cairn.server.step_admission import EXECUTE_STEP_GOAL_BLOCKER_SQL, UNCLAIMED_EXECUTE_STEP_SQL
 
 AUDIT_CAPTURE_PATH = "/projects/{project_id}/review/v1/audit"
 AUDIT_PAGE_PATH = AUDIT_CAPTURE_PATH + "/{work_class}"

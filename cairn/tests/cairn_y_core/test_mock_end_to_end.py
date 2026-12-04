@@ -2540,7 +2540,15 @@ def test_decision_context_budget_block_outlives_release_until_context_inputs_cha
         claimed = client.claim_step(pid, steps[0], "x" * 3000, "execute-claim")
         assert claimed.ok, claimed.text
         execution = ExecuteIdentity.from_headers(claimed.headers)
-    with seed_historical_execute_decision_overlap(execution.execution_id) if execution else nullcontext():
+    with monkeypatch.context() as patch, (
+        seed_historical_execute_decision_overlap(execution.execution_id) if execution else nullcontext()
+    ):
+        if execution:
+            # V4 counted the full worker name. Recover that historical refusal on the live default.
+            from cairn.dispatcher.scheduler import loop as scheduler_loop
+
+            patch.setattr(scheduler_loop, "SELECTED_DECISION_CONTEXT_POLICY",
+                          decision_context_selection.FINDING_SUMMARY_DECISION_CONTEXT_POLICY)
         [before_release] = client.list_projects()
         assert not loop._try_dispatch_project(before_release)
     oversized = loop.decision_recovery.load(pid)
@@ -2595,7 +2603,7 @@ def test_decision_context_budget_block_outlives_release_until_context_inputs_cha
 
 
 @pytest.mark.parametrize("size", [26_213, 26_214])
-def test_dispatcher_logs_selected_v4_warning_at_exact_required_prefix_boundary(http_client, tmp_path, caplog, size):
+def test_dispatcher_logs_selected_context_warning_at_exact_required_prefix_boundary(http_client, tmp_path, caplog, size):
     from cairn.dispatcher import decision_context_selection as selection
     from test_project_review_capacity import _seed_steps
 
@@ -2729,7 +2737,7 @@ def test_dispatcher_rechecks_required_goal_changes_without_revision_advance(http
 
 
 @pytest.mark.parametrize("delivery", ["confirmed", "response_lost", "stale"])
-def test_dispatcher_delivers_v4_capacity_report_before_release_without_model_dispatch(
+def test_dispatcher_delivers_selected_context_capacity_report_before_release_without_model_dispatch(
     http_client, tmp_path, monkeypatch, caplog, delivery,
 ):
     from cairn.server import project_review_admission
@@ -2766,7 +2774,7 @@ def test_dispatcher_delivers_v4_capacity_report_before_release_without_model_dis
     record = loop.decision_recovery.load(pid)
     assert record["status"] == "release_pending" and record["context_budget_failure"]
     assert record["context_capacity_report"]["snapshot_sha256"] == record["snapshot_sha256"]
-    assert record["context_capacity_report"]["measurement"]["policy"] == "rabbit:decision-context:selected-v4"
+    assert record["context_capacity_report"]["measurement"]["policy"] == "rabbit:decision-context:selected-v6"
     assert any(
         "Decision context capacity refusal" in entry.message and "component=open_steps" in entry.message
         and "unit=utf8_bytes limit=32768 is_lower_bound=False item_count=65" in entry.message

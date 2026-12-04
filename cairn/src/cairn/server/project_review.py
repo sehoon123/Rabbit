@@ -1160,7 +1160,7 @@ def record_work_disposition(
     conn: sqlite3.Connection, submission: ReviewSubmission, *, recorded_at: str, step_id: str,
     disposition: WorkDisposition, reviewed_revision: int | None,
 ) -> None:
-    from cairn.server.executions import UNCLAIMED_EXECUTE_STEP_SQL
+    from cairn.server.step_admission import UNCLAIMED_EXECUTE_STEP_SQL
 
     _require_write_transaction(conn)
     ledger = submission.ledger

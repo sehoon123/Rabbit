@@ -41,11 +41,6 @@ from cairn.server.execution_traces import (
     _validate_trace_contract,
     execution_trace_artifact_id,
 )
-from cairn.server.executions import (
-    EXECUTE_CANDIDATE_SQL,
-    EXECUTE_STEP_GOAL_BLOCKER_SQL,
-    UNCLAIMED_EXECUTE_STEP_SQL,
-)
 from cairn.server.models import (
     CompleteRequest,
     CreateProjectRequest,
@@ -102,6 +97,7 @@ from cairn.server.services import (
     utcnow,
     validate_facts_exist,
 )
+from cairn.server.step_admission import EXECUTE_CANDIDATE_SQL, EXECUTE_STEP_GOAL_BLOCKER_SQL, UNCLAIMED_EXECUTE_STEP_SQL
 
 router = APIRouter(tags=["projects"])
 

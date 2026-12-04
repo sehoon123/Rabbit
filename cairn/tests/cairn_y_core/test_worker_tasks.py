@@ -1893,7 +1893,7 @@ def test_local_decide_context_is_private_and_attempt_scoped(
 def test_decide_mock_prompt_remains_one_raw_json_document(monkeypatch, tmp_path) -> None:
     config = make_config()
     config.runtime.prompt_group = "mock"
-    project = make_project(steps=[make_step()])
+    project = make_project(steps=[make_step().model_copy(update={"worker": None})])
     client = FakeClient(project)
     containers = FakeContainerManager()
     driver = FakeDriver()

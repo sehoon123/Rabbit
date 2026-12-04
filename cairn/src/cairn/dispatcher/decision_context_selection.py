@@ -10,11 +10,13 @@ from typing import Any, Final, Literal, TYPE_CHECKING
 
 from cairn.context_capacity import (
     FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
+    LIVE_SELECTED_CAPACITY_POLICIES,
     MAX_DECISION_CONTEXT_UTF8_BYTES,
     MAX_DECISION_RETRIEVAL_UTF8_BYTES,
     MAX_DECISION_REVIEW_HISTORY_INITIAL_UTF8_BYTES,
     MAX_DECISION_REVIEW_UTF8_BYTES,
     REVIEW_SHEET_DECISION_CONTEXT_POLICY,
+    RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
     SELECTED_DECISION_CONTEXT_POLICY,
     CapacityComponent,
     CapacityMeasurement,
@@ -36,6 +38,7 @@ from cairn.server.models import (
     Step,
     SupersedesView,
 )
+from cairn.server.step_admission import is_open_step, snapshot_execute_frontier
 
 if TYPE_CHECKING:
     from cairn.dispatcher.decision_context import EvidenceAssessment, FrozenDecisionSnapshot
@@ -53,7 +56,7 @@ ONDEMAND_HISTORY_DECISION_CONTEXT_POLICY: Final[Literal["rabbit:decision-context
 SelectedDecisionContextPolicy = Literal[
     "rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2",
     "rabbit:decision-context:selected-v3", "rabbit:decision-context:selected-v4",
-    "rabbit:decision-context:selected-v5",
+    "rabbit:decision-context:selected-v5", "rabbit:decision-context:selected-v6",
 ]
 
 
@@ -63,6 +66,7 @@ class SelectedDecisionCapabilities:
     history: Literal["none", "grouped", "lookup"]
     finding_summary: bool = False
     review_sheet: bool = False
+    runnable_frontier: bool = False
 
 
 # Fixed capabilities, not comparisons to the live default: old journals reconstruct their original bytes.
@@ -73,6 +77,9 @@ SELECTED_DECISION_CAPABILITIES: Final[dict[SelectedDecisionContextPolicy, Select
     FINDING_SUMMARY_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(True, "lookup", finding_summary=True),
     REVIEW_SHEET_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(
         True, "lookup", finding_summary=True, review_sheet=True,
+    ),
+    RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(
+        True, "lookup", finding_summary=True, runnable_frontier=True,
     ),
 }
 
@@ -128,7 +135,7 @@ def _selected_budget_error(
     size: int, limit: int, *, item_count: int | None, is_lower_bound: bool = False,
 ) -> DecisionContextBudgetError:
     measurement = None
-    if policy in (FINDING_SUMMARY_DECISION_CONTEXT_POLICY, REVIEW_SHEET_DECISION_CONTEXT_POLICY):
+    if policy in LIVE_SELECTED_CAPACITY_POLICIES or policy == REVIEW_SHEET_DECISION_CONTEXT_POLICY:
         measurement = CapacityMeasurement(
             policy=policy, component=component, observed_value=size, unit="utf8_bytes", limit=limit,
             item_count=item_count, is_lower_bound=is_lower_bound,
@@ -206,19 +213,26 @@ class DecisionContextPackage:
         return self.files() + self.test_history_lookup_files
 
 
-def decision_open_steps(project: ProjectDetail) -> tuple[Step, ...]:
+def decision_open_steps(
+    project: ProjectDetail, *, policy: SelectedDecisionContextPolicy = SELECTED_DECISION_CONTEXT_POLICY,
+) -> tuple[Step, ...]:
+    if SELECTED_DECISION_CAPABILITIES[policy].runnable_frontier:
+        return snapshot_execute_frontier(project)
     reconciliation_required = set(project.reconciliation_required_step_ids)
     return tuple(sorted(
-        (step for step in project.steps if step.id not in reconciliation_required
-         and step.to is None and step.concluded_at is None and not step.abandoned),
+        (step for step in project.steps if is_open_step(step, reconciliation_required)),
         key=lambda step: step.id,
     ))
 
 
 class _SelectedDecisionInputs:
-    def __init__(self, detail: ProjectDetail, open_steps: tuple[Step, ...]):
+    def __init__(self, detail: ProjectDetail, policy: SelectedDecisionContextPolicy):
         self.detail = detail
-        self.open_steps = open_steps
+        self.open_steps = decision_open_steps(detail, policy=policy)
+        self.progress_steps = (
+            snapshot_execute_frontier(detail, include_in_progress=True)
+            if SELECTED_DECISION_CAPABILITIES[policy].runnable_frontier else self.open_steps
+        )
         self.steps_by_id = {step.id: step for step in detail.steps}
         self.facts_by_id = {fact.id: fact for fact in detail.facts}
         evidence = detail.evidence
@@ -227,7 +241,7 @@ class _SelectedDecisionInputs:
         self.superseded_ids = {
             relation.replaced_fact_id for relation in relations if isinstance(relation, SupersedesView)
         }
-        self.open_ids = {step.id for step in open_steps}
+        self.open_ids = {step.id for step in self.open_steps}
         self.goals = sorted(detail.goals, key=lambda goal: goal.id)
         self.relation_rows, self.relation_fact_ids = _relation_signals(relations)
         self.failure_facts = sorted(
@@ -247,7 +261,7 @@ class _SelectedDecisionInputs:
         ]
         yield "top_level_goals", top_level_goals, "top_level_goals", "top-level goals", len(top_level_goals)
         yield (
-            "progress", _progress(self.goals, self.open_steps, self.detail.reconciliation_required_step_ids),
+            "progress", _progress(self.goals, self.progress_steps, self.detail.reconciliation_required_step_ids),
             "global_progress_overview", "global progress overview", len(self.goals),
         )
         yield (
@@ -306,7 +320,8 @@ def decision_context_budget_inputs_sha256(
     project: ProjectDetail, *, review: FrozenDecisionReview | None = None,
 ) -> str:
     """Fingerprint material that can affect fit, not the snapshot reference or lease."""
-    inputs = _SelectedDecisionInputs(project, decision_open_steps(project))
+    policy = SELECTED_DECISION_CONTEXT_POLICY if review is None else REVIEW_SHEET_DECISION_CONTEXT_POLICY
+    inputs = _SelectedDecisionInputs(project, policy)
     required_components_sha256 = hashlib.sha256(_json_bytes({
         key: rows for key, rows, *_ in inputs.required_components(include_inconclusive=review is None)
     })).hexdigest()
@@ -324,8 +339,7 @@ def decision_context_budget_inputs_sha256(
             ],
         }
     material = [
-        FINDING_SUMMARY_DECISION_CONTEXT_POLICY if review is None else REVIEW_SHEET_DECISION_CONTEXT_POLICY,
-        _selected_project_metadata(project), condition_binding_tip, required_components_sha256,
+        policy, _selected_project_metadata(project), condition_binding_tip, required_components_sha256,
     ]
     if review is not None:
         material.append(decision_review_budget_material_sha256(project, review))
@@ -343,9 +357,11 @@ def build_selected_decision_context(
     return result
 
 
-def measure_selected_decision_required_prefix(frozen: FrozenDecisionSnapshot) -> DecisionRequiredPrefix:
-    """Run the selected-v4 required checks, without ranking or fitting optional rows."""
-    result = _build_selected_decision_context(frozen, policy=SELECTED_DECISION_CONTEXT_POLICY, required_only=True)
+def measure_selected_decision_required_prefix(
+    frozen: FrozenDecisionSnapshot, *, policy: SelectedDecisionContextPolicy = SELECTED_DECISION_CONTEXT_POLICY,
+) -> DecisionRequiredPrefix:
+    """Run the required checks without ranking or fitting optional rows."""
+    result = _build_selected_decision_context(frozen, policy=policy, required_only=True)
     assert isinstance(result, DecisionRequiredPrefix)
     return result
 
@@ -361,10 +377,13 @@ def _build_selected_decision_context(
     if capabilities.review_sheet != (review is not None):
         raise ValueError("selected-v5 requires its frozen review projection and cannot downgrade it")
     snapshot = frozen.detail
-    inputs = _SelectedDecisionInputs(snapshot, frozen.open_steps)
+    inputs = _SelectedDecisionInputs(snapshot, policy)
     context: dict[str, Any] = {
         "policy": policy,
         "advisory": (
+            "Bounded advisory context: omission is not absence. Open Step IDs list runnable work only. "
+            "Progress counts work in progress and reconciliation separately. Operator hints are in the prompt."
+            if capabilities.runnable_frontier else
             "Bounded advisory context: omission is not absence. Progress and open Step IDs "
             "cover the frozen snapshot; evidence detail is selective. Operator hints are in the prompt."
         ),
@@ -388,7 +407,9 @@ def _build_selected_decision_context(
         component_counts[component] = count
     if required_only:
         return DecisionRequiredPrefix(context_size, component_counts)
-    if policy in (FINDING_SUMMARY_DECISION_CONTEXT_POLICY, REVIEW_SHEET_DECISION_CONTEXT_POLICY) and on_required_prefix is not None:
+    if on_required_prefix is not None and (
+        policy in LIVE_SELECTED_CAPACITY_POLICIES or policy == REVIEW_SHEET_DECISION_CONTEXT_POLICY
+    ):
         on_required_prefix(DecisionRequiredPrefix(context_size, component_counts))
 
     review_sheet = b""
@@ -405,7 +426,7 @@ def _build_selected_decision_context(
     open_ids, goals, superseded_ids = inputs.open_ids, inputs.goals, inputs.superseded_ids
     evidence, relation_rows = snapshot.evidence, inputs.relation_rows
     origin, selected_facts = facts_by_id.get("origin"), context["facts"]
-    depth_by_fact = _premise_depths(goals, frozen.open_steps, facts_by_id)
+    depth_by_fact = _premise_depths(goals, inputs.open_steps, facts_by_id)
     urgent_ids = {fact.id for fact in inputs.failure_facts} | inputs.relation_fact_ids
     urgent_ids.update(
         row.fact_id for row in assessments.values()
@@ -452,7 +473,7 @@ def _build_selected_decision_context(
             chain(ranked, () if origin is None else (origin,)), superseded_ids,
             relevant_ids=relevant_ids,
             focus_conditions={frozenset(row.from_) for row in chain(
-                (goal for goal in goals if goal.status == "active"), frozen.open_steps,
+                (goal for goal in goals if goal.status == "active"), inputs.open_steps,
             )},
             initial_budget=min(
                 MAX_DECISION_TEST_HISTORY_INITIAL_UTF8_BYTES if review is None else MAX_DECISION_REVIEW_HISTORY_INITIAL_UTF8_BYTES,
@@ -492,7 +513,8 @@ def _build_selected_decision_context(
         "artifacts": artifact_index,
         "excluded": {
             "facts_by_kind": dict(excluded_kinds),
-            "historical_or_quarantined_step_records": len(snapshot.steps) - len(open_ids),
+            ("non_frontier_step_records" if capabilities.runnable_frontier else
+             "historical_or_quarantined_step_records"): len(snapshot.steps) - len(open_ids),
             "findings": len(snapshot.findings),
             "condition_head_records": len(evidence.condition_heads) if evidence else 0,
             "condition_transitions": len(evidence.condition_history) if isinstance(evidence, EvidenceViewV2) else 0,

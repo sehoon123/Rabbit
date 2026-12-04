@@ -149,7 +149,7 @@ def test_uncommitted_capacity_hold_is_not_claimed_persisted(client, clock, monke
 
 
 @pytest.mark.parametrize("interleave", [False, True])
-def test_staged_v4_refusal_rolls_back_before_independent_basis_revalidation(client, clock, monkeypatch, interleave):
+def test_staged_selected_context_refusal_rolls_back_before_independent_basis_revalidation(client, clock, monkeypatch, interleave):
     project_id = _enrolled(client)
     _seed_steps(project_id, 10)
     claim = _claim(client, project_id, "before-stage")
@@ -214,13 +214,13 @@ def test_staged_snapshot_guard_also_rolls_back_as_prospective_capacity(client, c
     assert _authority(project_id) == before and _saved_capacity(project_id) is not None
 
 
-def test_ungoverned_apply_does_not_measure_or_refuse_staged_v4(client, monkeypatch):
+def test_ungoverned_apply_does_not_measure_or_refuse_staged_selected_context(client, monkeypatch):
     project_id = _project(client)
     _seed_steps(project_id, 10)
     claim = _claim(client, project_id, "legacy-claim")
 
     def unexpected(*_args, **_kwargs):
-        pytest.fail("ungoverned Apply must not check the selected-v4 prefix")
+        pytest.fail("ungoverned Apply must not check the selected context prefix")
 
     monkeypatch.setattr(automation, "measure_selected_decision_required_prefix", unexpected)
     commit = _apply(client, project_id, claim, _step_delta(64))

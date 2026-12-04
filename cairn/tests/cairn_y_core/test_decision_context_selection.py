@@ -586,11 +586,13 @@ def test_large_staged_package_preserves_open_steps_constraints_and_frozen_candid
     inactive_open = make_step("s-inactive-open").model_copy(update={
         "goal_id": completed_goal_id, "worker": None, "description": _FACT_TEXT,
     })
+    runnable = inactive_open.model_copy(update={"id": "s-runnable", "goal_id": "g001"})
     project.steps = [
         make_step("s-closed").model_copy(update={"to": "fact-0001", "concluded_at": _CREATED_AT}),
         make_step("s-abandoned").model_copy(update={"abandoned": True}),
         make_step("s-reconciliation"),
         inactive_open,
+        runnable,
     ]
     project.reconciliation_required_step_ids = ["s-reconciliation"]
     for step in project.steps:
@@ -646,9 +648,9 @@ def test_large_staged_package_preserves_open_steps_constraints_and_frozen_candid
         assert context["progress"]["working"] == 0
         assert context["progress"]["reconciliation_required"] == 1
         assert [(row["goal_id"], row["status"], row["open"]) for row in context["progress"]["goals"]] == [
-            (completed_goal_id, "completed", 1), ("g001", "active", 0),
+            (completed_goal_id, "completed", 0), ("g001", "active", 1),
         ]
-        assert [row["id"] for row in context["open_steps"]] == [inactive_open.id]
+        assert [row["id"] for row in context["open_steps"]] == [runnable.id]
         assert context["open_steps"][0]["description_truncated"] is True
         assert context["unresolved_failures"] == [{
             "fact_id": "fact-0004", "kind": "execution_error", "condition_reason": "bound_generation_stale",
@@ -699,7 +701,8 @@ def test_required_context_component_over_budget_names_failure(component: str) ->
         }) for index in range(100))
     elif component == "open steps":
         project.steps = [
-            make_step(f"step-{index}").model_copy(update={"description": _FACT_TEXT}) for index in range(100)
+            make_step(f"step-{index}").model_copy(update={"description": _FACT_TEXT, "worker": None})
+            for index in range(100)
         ]
     else:
         project.facts.extend(Fact(id=f"failure-{index}", kind="execution_error", description=_FACT_TEXT)

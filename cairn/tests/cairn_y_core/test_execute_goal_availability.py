@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 
 import pytest
 
-from cairn.dispatcher.protocol.client import validate_scheduling_project_response
+from cairn.context_capacity import FINDING_SUMMARY_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY
+from cairn.dispatcher.decision_context import derive_decision_context_pin
+from cairn.dispatcher.protocol.client import DecisionIdentity, validate_scheduling_project_response
 from cairn.server import db, project_review_admission
 from test_decision_automation import _apply, _snapshot
 from test_project_review_admission import (
@@ -123,6 +126,13 @@ def test_completed_goal_denies_fresh_execute_and_preserves_real_step_states(clie
     assert _authority(project_id) == before
 
 
+def _frontier_pin(project_id, claim, snapshot, *, policy=SELECTED_DECISION_CONTEXT_POLICY):
+    return derive_decision_context_pin(
+        snapshot.content, DecisionIdentity.from_headers(claim.headers), project_id=project_id,
+        project_created_at=claim.json()["created_at"], policy=policy,
+    )
+
+
 def test_execute_goal_admission_distinguishes_dangling_unassigned_and_active_descendant(client):
     project_id = _project(client)
     child_id = _add_goal(client, project_id, parent_goal_id="g001")
@@ -153,15 +163,27 @@ def test_execute_goal_admission_distinguishes_dangling_unassigned_and_active_des
     assert refused.json()["detail"]["retryable"] is False
     assert _authority(project_id) == before
 
+    decision = _claim(client, project_id, "valid-frontier-with-dangling-history")
+    assert decision.status_code == 200, decision.text
+    snapshot = _snapshot(client, project_id, decision)
+    pin = _frontier_pin(project_id, decision, snapshot)
+    assert {s.id for s in pin.frozen.open_steps} == {unassigned, child_step}
+    work = _apply(client, project_id, decision, {"no_op": {"kind": "work_remains"}}, "ordinary-work-remains")
+    assert work.status_code == 200, work.text
+
     for step_id, goal_id in ((unassigned, None), (child_step, child_id)):
         issued = _claim(client, project_id, f"eligible-{step_id}", step_id=step_id)
         assert issued.status_code == 200 and issued.json()["goal_id"] == goal_id, issued.text
 
 
-def test_completed_goal_availability_does_not_rewrite_frozen_frontier_or_apply_receipt(client):
+@pytest.mark.parametrize("remaining_work", ["none", "unassigned", "active-goal"])
+def test_completed_goal_availability_does_not_rewrite_frozen_frontier_or_apply_receipt(client, remaining_work):
     project_id = _project(client)
-    _add_goal(client, project_id, parent_goal_id="g001")
+    child_id = _add_goal(client, project_id, parent_goal_id="g001")
     queued = _step(client, project_id, goal_id="g001")
+    remaining = [] if remaining_work == "none" else [
+        _step(client, project_id, goal_id=child_id if remaining_work == "active-goal" else None),
+    ]
     claim = _claim(client, project_id, "completion-claim")
     assert claim.status_code == 200, claim.text
     snapshot_before = _snapshot(client, project_id, claim)
@@ -174,26 +196,47 @@ def test_completed_goal_availability_does_not_rewrite_frozen_frontier_or_apply_r
     before = _authority(project_id)
     detail = client.get(f"/projects/{project_id}")
     assert detail.status_code == 200, detail.text
-    assert detail.headers["X-Rabbit-Scheduling-Decision-Trigger"] == "none"
+    assert detail.headers["X-Rabbit-Scheduling-Decision-Trigger"] == ("none" if remaining else "event")
     assert detail.json()["step_goal_blockers"] == {queued: "retired_by_goal"}
+    scheduling = validate_scheduling_project_response(detail.json(), detail.headers, project_id=project_id)
+    assert scheduling.authoritative_ordinary_step_generations == dict.fromkeys(remaining, 0)
+    summary = next(row for row in client.get("/projects").json() if row["id"] == project_id)
+    assert summary["decision_event_pending"] is (not remaining)
     lifecycle = _read_lifecycle(client, project_id)
-    assert lifecycle["progress_state"] == "attention_required" and lifecycle["autonomous_work_available"] is False
-    assert lifecycle["availability_blockers"] == ["retired_by_goal", "no_admissible_frontier"]
+    assert lifecycle["progress_state"] == "ready" and lifecycle["autonomous_work_available"] is True
+    assert lifecycle["availability_blockers"] == ["retired_by_goal"]
     assert _snapshot(client, project_id, claim).content == snapshot_before.content
+    assert [step.id for step in _frontier_pin(project_id, claim, snapshot_before).frozen.open_steps] == [queued, *remaining]
     replay = _apply(client, project_id, claim, completion, "complete-and-retain")
     assert replay.status_code == 200 and replay.content == applied.content, replay.text
     assert replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
     assert _authority(project_id) == before  # Includes Steps, sources, events and persisted receipts.
 
-    # The retained Step is now inadmissible for fresh Execute, but it still
-    # satisfies the unchanged frozen/staged useful-frontier invariant.
+    denied = _claim(client, project_id, "retired-after-apply", step_id=queued)
+    assert denied.status_code == 409 and denied.json()["detail"]["code"] == "STEP_GOAL_COMPLETED"
     frontier = _claim(client, project_id, "frozen-frontier")
     assert frontier.status_code == 200, frontier.text
-    frozen = _snapshot(client, project_id, frontier).json()
-    assert [step["id"] for step in frozen["steps"]] == [queued]
+    snapshot = _snapshot(client, project_id, frontier)
+    frozen = snapshot.json()
+    assert [step["id"] for step in frozen["steps"]] == [queued, *remaining]
     assert "step_goal_blockers" not in frozen and "availability_blockers" not in frozen
+    historical = _frontier_pin(project_id, frontier, snapshot, policy=FINDING_SUMMARY_DECISION_CONTEXT_POLICY)
+    assert [step.id for step in historical.frozen.open_steps] == [queued, *remaining]
+    current = _frontier_pin(project_id, frontier, snapshot)
+    assert [row["id"] for row in json.loads(current.model_package().context)["open_steps"]] == remaining
+
     work_remains = _apply(client, project_id, frontier, {"no_op": {"kind": "work_remains"}}, "frozen-work-remains")
-    assert work_remains.status_code == 200, work_remains.text
+    if not remaining:
+        assert work_remains.status_code == 409 and work_remains.json()["detail"]["code"] == "INVALID_PLAN_DELTA"
+        follow_up = _apply(client, project_id, frontier, {
+            "steps": [{"client_key": "child", "goal_id": child_id, "from": ["origin"], "description": "Read child fixture"}],
+        }, "create-child-step")
+        assert follow_up.status_code == 200, follow_up.text
+        remaining = [follow_up.json()["created_steps"]["child"]]
+    else:
+        assert work_remains.status_code == 200, work_remains.text
+    issued = _claim(client, project_id, "continue-work", step_id=remaining[0])
+    assert issued.status_code == 200, issued.text
 
 
 def test_project_availability_reports_review_and_quarantine_without_retiring_uncertain_work(client, clock):

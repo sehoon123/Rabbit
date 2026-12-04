@@ -1,4 +1,4 @@
-"""The selected-v4 diagnostics measure exactly the existing serialized prefix."""
+"""Selected context diagnostics measure exactly the serialized prefix."""
 
 import hashlib
 import json
@@ -75,10 +75,13 @@ def test_selected_v4_growth_fixture_reproduces_89_90_goal_boundary(growth_detail
     accepted = _frozen(growth_detail.model_copy(update={"goals": growth_detail.goals[:89], "steps": one_open}),
                        knowledge_revision=10_000, event_seq=100_000)
     observed = []
-    before = selection.build_selected_decision_context(accepted, on_required_prefix=observed.append).staged_files()
+    policy = selection.FINDING_SUMMARY_DECISION_CONTEXT_POLICY
+    before = selection.build_selected_decision_context(
+        accepted, policy=policy, on_required_prefix=observed.append,
+    ).staged_files()
     baseline_sha256 = "5f329563dc3a31463d25e394baedb0958704b5f842cadd10fba381aa694475fd"
     assert hashlib.sha256(canonical_json_bytes({name: data.decode() for name, data in before})).hexdigest() == baseline_sha256
-    prefix = selection.measure_selected_decision_required_prefix(accepted)
+    prefix = selection.measure_selected_decision_required_prefix(accepted, policy=policy)
     assert observed == [prefix]
     assert prefix.utf8_bytes == 32_735
     assert prefix.component_counts == {
@@ -88,19 +91,22 @@ def test_selected_v4_growth_fixture_reproduces_89_90_goal_boundary(growth_detail
     context = json.loads(dict(before)[selection.DECISION_CONTEXT_FILENAME])
     assert len(context["top_level_goals"]) == len(context["progress"]["goals"]) == 89
     assert [row["id"] for row in context["open_steps"]] == [one_open[0].id]
-    assert selection.build_selected_decision_context(accepted).staged_files() == before
+    assert selection.build_selected_decision_context(accepted, policy=policy).staged_files() == before
 
     refused = _frozen(growth_detail.model_copy(update={"goals": growth_detail.goals[:90], "steps": one_open}),
                       knowledge_revision=10_000, event_seq=100_000)
     for build in (selection.build_selected_decision_context, selection.measure_selected_decision_required_prefix):
         with pytest.raises(selection.DecisionContextBudgetError) as caught:
-            build(refused)
-        _assert_measurement(caught.value, "global_progress_overview", 90, observed_value=32_897)
+            build(refused, policy=policy)
+        _assert_measurement(caught.value, "global_progress_overview", 90, observed_value=32_897, policy=policy)
 
 
-def _assert_measurement(error, component, count, *, observed_value=None, lower_bound=False, limit=32_768):
+def _assert_measurement(
+    error, component, count, *, observed_value=None, lower_bound=False, limit=32_768,
+    policy=selection.SELECTED_DECISION_CONTEXT_POLICY,
+):
     measurement = error.measurement
-    assert measurement.policy == selection.SELECTED_DECISION_CONTEXT_POLICY
+    assert measurement.policy == policy
     assert (measurement.component, measurement.item_count, measurement.unit, measurement.limit) == (
         component, count, "utf8_bytes", limit,
     )
@@ -111,7 +117,7 @@ def _assert_measurement(error, component, count, *, observed_value=None, lower_b
     return measurement
 
 
-def test_selected_v4_500_open_steps_floor_is_distinct_from_first_overflow(growth_detail):
+def test_selected_context_500_open_steps_floor_is_distinct_from_first_overflow(growth_detail):
     smallest = Step(id="", from_=[], goal_id="", worker="", creator="fixture", description="", created_at=_NOW)
     floor = len(selection._json_bytes([selection._step_row(smallest)] * 500))
     assert floor == 37_501
@@ -129,7 +135,7 @@ def test_selected_v4_500_open_steps_floor_is_distinct_from_first_overflow(growth
     assert _assert_measurement(caught.value, "open_steps", 500).observed_value >= floor
 
 
-def test_selected_v4_refuses_all_unsuperseded_failure_rows_instead_of_trimming():
+def test_selected_context_refuses_all_unsuperseded_failure_rows_instead_of_trimming():
     detail = make_project()
     detail.facts += [Fact(id=f"error-{i:03d}", kind="execution_error", description='오류\n"' * 100)
                      for i in range(200)]
@@ -138,7 +144,7 @@ def test_selected_v4_refuses_all_unsuperseded_failure_rows_instead_of_trimming()
     _assert_measurement(caught.value, "unresolved_failures", 200)
 
 
-def test_selected_v4_exact_boundary_counts_utf8_and_json_escaping():
+def test_selected_context_exact_boundary_counts_utf8_and_json_escaping():
     detail = make_project()
     detail.project.title = '한🙂"\\\n'
     # Each complete token encodes to 13 bytes inside the JSON string (3+4+2+2+2).
@@ -157,7 +163,7 @@ def test_selected_v4_exact_boundary_counts_utf8_and_json_escaping():
     _assert_measurement(caught.value, "evidence_corrections_and_reviews", 0, observed_value=32_769)
 
 
-def test_selected_v4_required_prefix_counts_inconclusive_shell_without_optional_fitting(monkeypatch):
+def test_selected_context_required_prefix_counts_inconclusive_shell_without_optional_fitting(monkeypatch):
     detail = make_project()
     before = selection.measure_selected_decision_required_prefix(_frozen(detail))
     detail.facts += [Fact(id=f"inconclusive-{i}", description="Inconclusive fixture", test_result="inconclusive")
@@ -205,7 +211,7 @@ def test_decision_context_budget_inputs_sha256_excludes_claim_metadata_but_hashe
     assert selection.decision_context_budget_inputs_sha256(third.detail) != original_key
 
 
-def test_selected_v4_reports_originals_index_first_excess_as_lower_bound(monkeypatch):
+def test_selected_context_reports_originals_index_first_excess_as_lower_bound(monkeypatch):
     detail = make_project()
     detail.facts += [Fact(id=f"large-{i}", description="x" * 20_000) for i in range(4)]
     monkeypatch.setattr(selection, "MAX_DECISION_FACT_ORIGINALS_INDEX_UTF8_BYTES", 150)

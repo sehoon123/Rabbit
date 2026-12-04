@@ -18,7 +18,6 @@ from cairn.dispatcher.prompting import load_prompt, operator_context, render_pro
 from cairn.dispatcher.shadow_decide import SHADOW_CONTRACT, SHADOW_POLICY, parse_pinned_decide_output, render_shadow_decide_prompt
 from cairn.dispatcher.shadow_review_pipeline import ShadowReviewValidationFailure, run_shadow_review
 from cairn.dispatcher.tasks.decide import _mock_decide_prompt, normalize_plan_delta
-from cairn.server.automation import _partition_step_creates
 from cairn.server.commands import strict_json_loads
 from cairn.server.models import CandidateModelSource
 from cairn.server.shadow_history_veto import RelationDesignation, RejectedDelta, designate_history_relation, validate_fresh_history_delta
@@ -205,16 +204,21 @@ def _audit_echo(trace, reply, stage):
         c['correct_echo_'+(actual or 'untyped')] += correct
 
 
-def _legacy_open_partition(conn, frame, steps):
-    # Use the shipped v4 open/within-batch dedup, querying only a transient copy of its read columns.
-    conn.execute('DELETE FROM steps')
-    conn.execute('DELETE FROM step_sources')
-    pid = frame.snapshot.project.id
-    for s in frame.snapshot.steps:
-        conn.execute('INSERT INTO steps VALUES(?,?,?,?,?,?,?,?)',
-                     (pid, s.id, s.goal_id, s.description, s.to, s.concluded_at, s.abandoned, s.test_key))
-        conn.executemany('INSERT INTO step_sources VALUES(?,?,?)', [(pid, s.id, f) for f in s.from_])
-    accepted, _ = _partition_step_creates(conn, pid, steps)
+def _legacy_open_partition(frame, steps):
+    # Keep the shipped v4 open-only comparison as the historical control, not live admission.
+    open_steps = [s for s in frame.snapshot.steps if s.to is None and s.concluded_at is None and not s.abandoned]
+    open_text = {(s.goal_id, s.description, tuple(sorted(s.from_))) for s in open_steps}
+    open_test_keys = {s.test_key for s in open_steps if s.test_key is not None}
+    seen_text, seen_test_keys, accepted = set(), set(), []
+    for proposed in steps:
+        text = (proposed.goal_id, proposed.description, tuple(sorted(proposed.from_)))
+        if text in seen_text or proposed.test_key in seen_test_keys:
+            continue
+        seen_text.add(text)
+        if proposed.test_key is not None:
+            seen_test_keys.add(proposed.test_key)
+        if text not in open_text and proposed.test_key not in open_test_keys:
+            accepted.append(proposed)
     return accepted
 
 
@@ -251,7 +255,7 @@ def _disposition(conn, frame, raw, identity, pin, request, reply, trace):
             conn.rollback()  # In particular, no review record is retained for a vetoed create.
             return checked.denials[0].kind, None
     elif steps:
-        steps = _legacy_open_partition(conn, frame, steps)
+        steps = _legacy_open_partition(frame, steps)
     conn.commit()
     if record:
         conn.execute('BEGIN IMMEDIATE')
@@ -278,8 +282,6 @@ def run_trial(case: Case, arm: str, source: ReplySource, *, blind_codes=None) ->
     with closing(sqlite3.connect(':memory:', isolation_level=None)) as conn:
         conn.row_factory = sqlite3.Row
         schema(conn)
-        conn.execute('CREATE TABLE steps(project_id,id,goal_id,description,to_fact_id,concluded_at,abandoned,test_key)')
-        conn.execute('CREATE TABLE step_sources(project_id,step_id,fact_id)')
         conn.execute('BEGIN IMMEDIATE')
         initialize_shadow_review_store(conn)
         conn.commit()

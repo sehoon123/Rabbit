@@ -49,21 +49,9 @@ from cairn.server.services import (
     step_to_model,
     validate_facts_exist,
 )
+from cairn.server.step_admission import EXECUTE_CANDIDATE_SQL, EXECUTE_STEP_GOAL_BLOCKER_SQL
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-
-# Live admission/availability predicates on a Step aliased as s, not frozen frontier rules.
-EXECUTE_STEP_GOAL_BLOCKER_SQL = (
-    "CASE WHEN s.goal_id IS NOT NULL THEN CASE (SELECT g.status FROM goals g "
-    "WHERE g.project_id = s.project_id AND g.id = s.goal_id) "
-    "WHEN 'active' THEN NULL WHEN 'completed' THEN 'retired_by_goal' "
-    "ELSE 'invalid_step_goal_reference' END END"
-)
-UNCLAIMED_EXECUTE_STEP_SQL = (
-    "s.to_fact_id IS NULL AND s.concluded_at IS NULL AND s.abandoned = 0 "
-    "AND s.worker IS NULL AND s.active_execution_id IS NULL AND s.reconciliation_required = 0"
-)
-EXECUTE_CANDIDATE_SQL = f"{UNCLAIMED_EXECUTE_STEP_SQL} AND ({EXECUTE_STEP_GOAL_BLOCKER_SQL}) IS NULL"
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,10 +166,9 @@ def claim_execute(
     generation = int(step["generation"]) + 1
     now, lease_expires_at = _now_and_expiry(get_step_timeout(conn))
     updated = conn.execute(
-        "UPDATE steps SET generation = ?, active_execution_id = ?, worker = ?, "
-        "last_heartbeat_at = ? WHERE id = ? AND project_id = ? AND generation = ? "
-        "AND active_execution_id IS NULL AND worker IS NULL AND to_fact_id IS NULL "
-        "AND concluded_at IS NULL AND abandoned = 0 AND reconciliation_required = 0",
+        "UPDATE steps AS s SET generation = ?, active_execution_id = ?, worker = ?, "
+        "last_heartbeat_at = ? WHERE s.id = ? AND s.project_id = ? AND s.generation = ? "
+        f"AND {EXECUTE_CANDIDATE_SQL}",
         (
             generation,
             execution_id,

@@ -1425,7 +1425,7 @@ def _run_decide_task(
                 driver.extract_response_text(result.stdout, result.stderr)
             )
             parsed = validate_decide_payload(
-                payload, open_steps_empty=not frozen.open_steps, max_steps=max_steps,
+                payload, open_steps_empty=not frozen.has_useful_work, max_steps=max_steps,
             )
             kind, data = parsed
             if kind == "rejected":

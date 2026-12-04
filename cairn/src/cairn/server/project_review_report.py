@@ -9,7 +9,6 @@ import sqlite3
 from typing import TYPE_CHECKING
 
 from cairn.server.commands import canonical_json_bytes
-from cairn.server.executions import EXECUTE_STEP_GOAL_BLOCKER_SQL, UNCLAIMED_EXECUTE_STEP_SQL
 from cairn.server.models import PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT
 from cairn.server.project_review import (
     ClaimBudgetTrip,
@@ -42,6 +41,7 @@ from cairn.server.project_review_audit import (
     INCONCLUSIVE_CONCLUSIONS_SQL,
 )
 from cairn.server.project_review_storage import retained_storage_report
+from cairn.server.step_admission import EXECUTE_STEP_GOAL_BLOCKER_SQL, UNCLAIMED_EXECUTE_STEP_SQL
 
 if TYPE_CHECKING:
     from cairn.server.project_review_pause_intake import NoProgressReferral
