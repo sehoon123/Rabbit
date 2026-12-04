@@ -6,6 +6,8 @@ import json
 
 import pytest
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -270,6 +272,65 @@ def test_inspect_template_rejects_invalid_plan_coordinate(monkeypatch, path, val
     monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_: json.dumps(plan))
     with pytest.raises(RuntimeError):
         report_template_service.inspect_template(_template_bytes())
+
+
+def test_inspect_template_rejects_shifting_both_summary_coordinates_onto_the_sample(monkeypatch):
+    plan = _nested_plan() | {"summary_header_row": 1, "summary_data_start_row": 2}
+    monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
+    monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_: json.dumps(plan))
+    with pytest.raises(RuntimeError, match=r"summary_header_row=1, summary_data_start_row=2.*0행"):
+        report_template_service.inspect_template(_template_bytes())
+
+
+@pytest.mark.parametrize("column", [1, 4], ids=["mapped-title", "unmapped-column"])
+def test_compose_rejects_summary_vertical_merge_crossing_header_boundary(monkeypatch, column):
+    document = Document(io.BytesIO(_template_bytes()))
+    summary = document.tables[0]
+    if column == len(summary.columns):
+        summary.add_column(summary.columns[0].width)
+    summary.cell(1, column).text = "sample finding"
+    header_cell = summary.cell(0, column).merge(summary.cell(1, column))
+    assert "sample finding" in header_cell.text
+
+    monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
+    monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_: _model_rows(1))
+    with pytest.raises(RuntimeError, match=r"summary_header_row=0, summary_data_start_row=1.*세로 병합"):
+        report_template_service.compose_template_report(
+            _docx_bytes(document), {"plan": _nested_plan()}, {}, _vulnerabilities(1),
+        )
+
+
+def test_inspect_template_requires_labels_in_unmarked_summary_header(monkeypatch):
+    document = Document(io.BytesIO(_template_bytes()))
+    document.tables[0].cell(0, 1).text = "  "
+    monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
+    monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_: json.dumps(_nested_plan()))
+    with pytest.raises(RuntimeError, match=r"summary_header_row=0.*title.*레이블"):
+        report_template_service.inspect_template(_docx_bytes(document))
+
+
+def test_compose_preserves_exactly_the_leading_word_marked_summary_header_rows(monkeypatch):
+    document = Document(io.BytesIO(_template_bytes()))
+    summary = document.tables[0]
+    title_row = summary.add_row()
+    title_row.cells[0].merge(title_row.cells[-1]).text = "요약"
+    summary.rows[0]._tr.addprevious(title_row._tr)
+    for row, value in zip(summary.rows, (None, "on", "0"), strict=True):
+        marker = OxmlElement("w:tblHeader")
+        if value is not None:
+            marker.set(qn("w:val"), value)
+        row._tr.get_or_add_trPr().append(marker)
+    template = _docx_bytes(document)
+    monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
+    monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_: _model_rows(1))
+    with pytest.raises(RuntimeError, match=r"summary_header_row=0, summary_data_start_row=1.*0~1행"):
+        report_template_service.compose_template_report(template, {"plan": _nested_plan()}, {}, _vulnerabilities(1))
+
+    plan = _nested_plan() | {"summary_header_row": 1, "summary_data_start_row": 2}
+    body = report_template_service.compose_template_report(template, {"plan": plan}, {}, _vulnerabilities(1))
+    rendered = Document(io.BytesIO(body)).tables[0]
+    assert [row.cells[1].text for row in rendered.rows] == ["요약", "漏洞名称", "취약점 1"]
+    assert "示例" not in rendered._tbl.xml
 
 
 def test_inspect_template_checks_cells_of_each_detail_table(monkeypatch):

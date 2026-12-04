@@ -778,9 +778,11 @@ MAX_FINDING_SUMMARY_UTF8_BYTES = 4096
 _RECENT_FINDING_COHORTS = 8
 
 
-def _finding_summary_row(finding: Finding) -> dict[str, Any]:
+def _finding_summary_row(finding: Finding, *, raw: bool) -> dict[str, Any]:
     data = finding.data if isinstance(finding.data, dict) else {}
-    endpoint = data.get("url") or data.get("endpoint") or ""
+    endpoint = data.get("endpoint") or ""
+    if raw:  # Historical raw summaries preferred url; strict cohort membership never uses it.
+        endpoint = data.get("url") or endpoint
     vuln_class = data.get("vulnerability_class") or finding.kind or ""
     return {
         "finding_id": finding.id,
@@ -797,7 +799,7 @@ def _raw_finding_summary_index(findings: list[Finding]) -> list[dict[str, Any]]:
     summary: list[dict[str, Any]] = []
     total = 0
     for finding in sorted(findings, key=lambda f: f.id):
-        entry = _finding_summary_row(finding)
+        entry = _finding_summary_row(finding, raw=True)
         entry_size = len(json.dumps(entry, separators=(",", ":")).encode("utf-8"))
         if total + entry_size > MAX_FINDING_SUMMARY_UTF8_BYTES:
             break
@@ -839,7 +841,7 @@ def _finding_cohort_summary_index(
             break
         members = cohorts[cohort_id]
         latest = members[-1]
-        entry = _finding_summary_row(members[0]) | {
+        entry = _finding_summary_row(members[0], raw=False) | {
             "occurrence_count": len(members),
             "latest_finding_id": latest.id,
             "latest_fact_id": latest.fact_id,

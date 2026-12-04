@@ -28,9 +28,9 @@ For a check, also include `test_result` and `test` inside `data`:
 - `inconclusive`: the check did not answer the question; name the missing evidence.
 - `execution_error`: a broken execution premise prevented a valid result; name it (such as session expiry, tool failure, or environment). Never report an execution error as a valid negative result.
 
-If a durable result was already verified in this session, preserve it as an optional Finding:
+Optional Finding (durable result verified this session):
 ```json
-{"accepted": true, "data": {"description": "...", "finding": {"kind": "verification", "title": "...", "severity": "info", "description": "...", "data": {"endpoint": "https://example.test/search", "vulnerability_class": "xss", "input_point": "q"}}}}
+{"accepted": true, "data": {"description": "XSS 확인", "finding": {"kind": "vulnerability", "title": "검색 XSS", "severity": "medium", "description": "q 입력에서 확인", "data": {"endpoint": "https://example.test/search", "vulnerability_class": "xss", "input_point": "q"}}}}
 ```
 Do not invent a Finding or execute additional work during conclusion.
 

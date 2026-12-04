@@ -803,6 +803,26 @@ def test_selected_v7_finding_summary_collapses_64_duplicates_before_fitting() ->
     assert pin.frozen.detail.findings == project.findings
 
 
+def test_selected_v7_finding_summary_renders_the_cohort_endpoint_instead_of_the_raw_url() -> None:
+    project = _scaled_project(3)
+    for fact in project.facts[1:]:
+        finding = _reportable_finding(f"finding-{fact.id}", fact)
+        finding.data["url"] = f"https://example.test/evidence/{fact.id}"
+        project.findings.append(finding)
+    first, _, singleton = project.findings
+    del singleton.data["endpoint"]
+
+    _, _, pin = _pin(project, policy=FINDING_COHORT_DECISION_CONTEXT_POLICY)
+    rows = json.loads(pin.model_package().index)["finding_summary"]
+    assert {row["finding_id"]: (row["endpoint"], row["occurrence_count"]) for row in rows} == {
+        first.id: ("https://example.test/known", 2), singleton.id: ("", 1),
+    }
+
+    _, _, raw_pin = _pin(project, policy=RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY)
+    raw = json.loads(raw_pin.model_package().index)["finding_summary"]
+    assert [row["endpoint"] for row in raw] == [finding.data["url"] for finding in project.findings]
+
+
 def test_selected_v7_finding_summary_prioritizes_goal_cohorts_then_recent_changes_then_id() -> None:
     project = _scaled_project(15)
     project.facts[2].source_fact_ids = []  # Only the repeat is a Goal premise.

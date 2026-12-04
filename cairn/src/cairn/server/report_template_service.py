@@ -298,28 +298,46 @@ def _validated_detail_plan(table: Table, table_index: int, raw: dict[str, Any]) 
     }
 
 
-def _validated_model_plan(document, raw: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        raise RuntimeError("보고서 Agent가 반환한 템플릿 분석이 유효한 객체가 아닙니다")
-    tables = document.tables
-    summary = _plan_index(raw.get("summary_table_index"), len(tables), "summary_table_index")
-    table = tables[summary]
-    header = _plan_index(raw.get("summary_header_row"), len(table.rows), "summary_header_row")
-    start = _plan_index(raw.get("summary_data_start_row"), len(table.rows) + 1, "summary_data_start_row")
-    if start != header + 1:
-        raise RuntimeError("템플릿의 summary_data_start_row는 헤더 바로 다음 행이어야 합니다")
+def _validated_summary_plan(table: Table, raw: dict[str, Any]) -> dict[str, Any]:
+    rows = table.rows
+    header = _plan_index(raw.get("summary_header_row"), len(rows), "summary_header_row")
+    start = _plan_index(raw.get("summary_data_start_row"), len(rows) + 1, "summary_data_start_row")
+    marked_rows = 0
+    for row in rows:
+        if not row._tr.xpath("w:trPr/w:tblHeader[not(@w:val) or @w:val='true' or @w:val='1' or @w:val='on']"):
+            break
+        marked_rows += 1
+    # Without a leading Word header block there is no evidence to preserve extra rows.
+    last_header = max(0, marked_rows - 1)
+    boundary = f"summary_header_row={header}, summary_data_start_row={start}"
+    if header != last_header or start != last_header + 1:
+        reason = (f"Word에 표시된 연속 머리글은 0~{last_header}행입니다" if marked_rows else
+                  "Word에 선두 머리글 표시가 없어 0행만 헤더로 사용할 수 있습니다")
+        raise RuntimeError(f"템플릿의 {boundary}: {reason}. 데이터는 {last_header + 1}행부터 시작해야 합니다")
+    if start < len(rows) and any(tc.vMerge == "continue" for tc in rows[start]._tr.tc_lst):
+        raise RuntimeError(f"템플릿의 {boundary}: 헤더와 삭제할 데이터 행에 걸친 세로 병합 셀이 있습니다")
     raw_columns = _field_map(raw.get("summary_columns"), _SUMMARY_FIELDS, "summary_columns")
     columns = {
         field: _plan_index(raw_columns[field], len(table.columns), f"summary.{field}.column")
         for field in _SUMMARY_FIELDS
     }
-    for row in table.rows[header:]:
+    for row_index, row in enumerate(rows[header:], header):
         cells = row.cells
         for field, column in columns.items():
-            _plan_index(column, len(cells), f"summary.{field}.column")
+            _plan_index(column, len(cells), f"summary.{field}.column ({row_index}행)")
+            if row_index == header and not marked_rows and not cells[column].text.strip():
+                raise RuntimeError(f"템플릿의 {boundary}: {field} 열에 헤더 레이블이 없습니다")
         if len({cells[col]._tc for col in columns.values()}) != len(columns):
-            raise RuntimeError("템플릿의 summary_columns 필드에 독립적인 셀이 없습니다")
+            raise RuntimeError(f"템플릿의 {row_index}행에 summary_columns 필드별 독립적인 셀이 없습니다")
+    return {"summary_header_row": header, "summary_data_start_row": start, "summary_columns": columns}
 
+
+def _validated_model_plan(document, raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise RuntimeError("보고서 Agent가 반환한 템플릿 분석이 유효한 객체가 아닙니다")
+    tables = document.tables
+    summary = _plan_index(raw.get("summary_table_index"), len(tables), "summary_table_index")
+    summary_plan = _validated_summary_plan(tables[summary], raw)
     indices = raw.get("detail_table_indices")
     if not isinstance(indices, list) or not indices:
         raise RuntimeError("보고서 Agent가 유효한 취약점 상세 표를 식별하지 못했습니다")
@@ -330,9 +348,7 @@ def _validated_model_plan(document, raw: dict[str, Any]) -> dict[str, Any]:
     details = {i: _validated_detail_plan(tables[i], i, _detail_plan_for_table(raw, i)) for i in indices}
     plan = {
         "summary_table_index": summary,
-        "summary_header_row": header,
-        "summary_data_start_row": start,
-        "summary_columns": columns,
+        **summary_plan,
         "detail_table_indices": indices,
     }
     if len(indices) == 1:

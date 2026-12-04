@@ -17,13 +17,16 @@ from cairn.dispatcher.config import (
     WorkerConfig,
     validate_prompt_resources,
 )
+from cairn.dispatcher.contracts import validate_execute_payload
+from cairn.dispatcher.decision_context_selection import _finding_cohort_summary_index
 from cairn.dispatcher.prompting import load_prompt
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.workers.adapters.codex import CodexDriver
 from cairn.dispatcher.workers.adapters.pi import PiDriver
 from cairn.server.finding_data import read_finding_identity_fields
-from cairn.server.finding_projection import finding_cohort_id
+from cairn.server.finding_projection import is_reportable_finding
+from cairn.server.models import Finding
 
 from conftest import make_config, make_execute_identity, make_project, make_step
 
@@ -479,13 +482,22 @@ def test_default_finding_examples_supply_strict_cohort_identity(
         line for line in load_prompt("default", prompt_name).splitlines()
         if '"finding":' in line
     )
-    identity = json.loads(example_line)["data"]["finding"]["data"]
+    kind, data = validate_execute_payload(json.loads(example_line))
+    assert kind == "fact" and data is not None
 
-    assert identity == expected_identity
-    assert read_finding_identity_fields(identity) == expected_identity
-    assert finding_cohort_id("project", "finding-a", identity) == finding_cohort_id(
-        "project", "finding-b", identity,
-    )
+    # The server supplies the IDs, linked Fact and timestamp, not the model.
+    project = make_project()
+    project.findings = [
+        Finding(**data["finding"], id=f"finding-{fact.id}", fact_id=fact.id, created_at=project.project.created_at)
+        for fact in project.facts
+    ]
+    example, repeat = project.findings
+    assert is_reportable_finding(example.kind, example.severity, example.fact_id)
+    assert example.data == expected_identity
+    assert read_finding_identity_fields(example.data) == expected_identity
+
+    [cohort] = _finding_cohort_summary_index(project, goal_premise_fact_ids=())
+    assert (cohort["finding_id"], cohort["latest_finding_id"], cohort["occurrence_count"]) == (example.id, repeat.id, 2)
 
 
 def test_pi_driver_models_json_and_execute_argv_include_context_window_and_tools() -> None:
