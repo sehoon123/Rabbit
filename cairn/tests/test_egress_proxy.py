@@ -72,7 +72,9 @@ class _Origin(BaseHTTPRequestHandler):
         self.send_header("Trailer", "X-Origin-Note")
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(b"3\r\none\r\n3\r\ntwo\r\n0\r\nX-Origin-Note: done\r\n\r\n")
+        self.wfile.write(b"3\r\none\r\n3\r\ntwo\r\n")
+        if self.path != "/interrupted":
+            self.wfile.write(b"0\r\nX-Origin-Note: done\r\n\r\n")
 
     def do_POST(self):
         if "Transfer-Encoding" in self.headers:
@@ -118,6 +120,15 @@ def test_chunked_response_completes_downstream(proxied_origin):
         assert response.getheader("Trailer") is None
 
 
+def test_interrupted_chunked_response_does_not_complete_downstream(proxied_origin):
+    client, url, headers = proxied_origin
+    client.request("GET", url + "interrupted", headers=headers)
+    with client.getresponse() as response:
+        assert response.status == 200 and response.chunked
+        with pytest.raises(http.client.IncompleteRead):
+            response.read()
+
+
 def test_chunked_response_to_http10_is_close_delimited(proxied_origin):
     client, url, headers = proxied_origin
     with socket.create_connection((client.host, client.port), timeout=3) as sock:
@@ -157,7 +168,17 @@ def test_chunked_post_forwards_actual_content_length(proxied_origin, size):
         assert response.read() == body
 
 
-@pytest.mark.parametrize("delta", [-1, 1], ids=["under-ceiling", "over-ceiling"])
+def test_content_length_post_preserves_bytes_and_same_connection_reuse(proxied_origin):
+    client, url, headers = proxied_origin
+    for body in (b"\xffA\r\nB", b"second body"):
+        client.request("POST", url, headers=headers, body=body)
+        with client.getresponse() as response:
+            assert response.status == 200 and not response.chunked and not response.will_close
+            assert response.getheader("Content-Length") == str(len(body))
+            assert response.read() == body
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1], ids=["under-ceiling", "exact-ceiling", "over-ceiling"])
 def test_chunked_post_enforces_total_decoded_ceiling(monkeypatch, tmp_path, delta):
     size = 64 * 1024 * 1024 + delta
     block = b"z" * (64 * 1024)
@@ -192,7 +213,9 @@ def test_chunked_post_enforces_total_decoded_ceiling(monkeypatch, tmp_path, delt
     with TemporaryFile(dir=tmp_path) as client_body:
         for _ in range(blocks):
             client_body.write(encoded_block)
-        client_body.write(b"%x\r\n" % tail + block[:tail] + b"\r\n0\r\n\r\n")
+        if tail:
+            client_body.write(b"%x\r\n" % tail + block[:tail] + b"\r\n")
+        client_body.write(b"0\r\n\r\n")
         client_body.seek(0)
         handler.rfile = client_body
         handler._forward_http()

@@ -6,6 +6,11 @@ import json
 from fastapi import HTTPException
 import pytest
 
+from cairn.context_capacity import (
+    FINDING_COHORT_DECISION_CONTEXT_POLICY,
+    FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
+    RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
+)
 from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import SELECTED_DECISION_CONTEXT_POLICY, DecisionContextBudgetError
 from cairn.dispatcher.protocol.client import DecisionIdentity
@@ -258,25 +263,29 @@ def test_staged_warning_uses_exact_required_bytes_and_counts_but_does_not_hold(c
     assert _saved_capacity(project_id) is None and _ledger(project_id).state == "observed"
 
 
-def _make_report(client, project_id, claim):
+def _make_report(client, project_id, claim, *, policy=SELECTED_DECISION_CONTEXT_POLICY):
     identity = DecisionIdentity.from_headers(claim.headers)
     path = f"/projects/{project_id}/decisions/{identity.execution_id}"
     response = client.get(path + "/snapshot", headers=identity.request_headers())
     assert response.status_code == 200, response.text
     with pytest.raises(DecisionContextBudgetError) as caught:
         derive_decision_context_pin(response.content, identity, project_id=project_id,
-                                    project_created_at=claim.json()["created_at"], policy=SELECTED_DECISION_CONTEXT_POLICY)
+                                    project_created_at=claim.json()["created_at"], policy=policy)
     return path + "/capacity-report", identity.request_headers(), {
         "snapshot_sha256": identity.snapshot_sha256, "measurement": caught.value.measurement.model_dump(mode="json"),
     }
 
 
-def test_current_dispatcher_report_reproduces_capacity_on_stored_snapshot_only(client, clock, monkeypatch):
+@pytest.mark.parametrize("policy", [
+    FINDING_SUMMARY_DECISION_CONTEXT_POLICY, RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
+    FINDING_COHORT_DECISION_CONTEXT_POLICY, SELECTED_DECISION_CONTEXT_POLICY,
+], ids=["v4", "v6", "v7", "v8"])
+def test_current_dispatcher_report_reproduces_capacity_on_stored_snapshot_only(client, clock, monkeypatch, policy):
     project_id = _enrolled(client)
     _seed_steps(project_id, 65)
     claim = _claim(client, project_id, "report-claim")
     assert claim.status_code == 200, claim.text
-    path, headers, report = _make_report(client, project_id, claim)
+    path, headers, report = _make_report(client, project_id, claim, policy=policy)
     heartbeat = client.post(path.replace("capacity-report", "heartbeat"), headers=_identity(claim, "report-heartbeat"),
                             json={"worker": "inert-decider"})
     assert heartbeat.status_code == 200, heartbeat.text
@@ -287,7 +296,7 @@ def test_current_dispatcher_report_reproduces_capacity_on_stored_snapshot_only(c
 
     monkeypatch.setattr(automation, "build_decision_snapshot", unexpected)
     basis = _capacity_denial(client.post(path, headers=headers, json=report))
-    assert basis["source"] == "dispatcher" and basis["component"] == "open_steps"
+    assert (basis["source"], basis["policy"], basis["component"]) == ("dispatcher", policy, "open_steps")
     assert basis["snapshot_sha256"] == basis["input_snapshot_sha256"] == report["snapshot_sha256"]
     assert basis["execution_id"] == claim.headers["X-Rabbit-Execution-Id"]
     assert _authority(project_id) == before

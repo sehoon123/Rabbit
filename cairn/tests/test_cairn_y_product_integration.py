@@ -9,6 +9,8 @@ import pytest
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
+from cairn.dispatcher.contracts import validate_execute_payload
+from cairn.dispatcher.prompting import load_prompt
 from cairn.server import db, finding_projection, report_agent_service
 from cairn.server.finding_projection import sync_project_findings
 from cairn.server.report_agent_service import _apply_enrichments
@@ -494,6 +496,31 @@ def _finding_write_request(client, entrypoint: str, data: dict) -> tuple[str, di
     return "/projects/p1/steps/s001/conclude", headers, {
         "worker": "worker-1", "description": "Read the saved record", "finding": finding,
     }
+
+
+@pytest.mark.parametrize("prompt_name", ["execute.md", "execute_conclude.md"])
+def test_default_finding_example_projects_one_cohort_and_keeps_both_native_rows(temp_db, prompt_name):
+    _seed_project()
+    client = _client(temp_db)
+    example = next(line for line in load_prompt("default", prompt_name).splitlines() if '"finding":' in line)
+    kind, payload = validate_execute_payload(json.loads(example))
+    assert kind == "fact" and payload is not None
+    finding = payload["finding"]
+    first = client.post("/projects/p1/findings", json={**finding, "fact_id": "origin"})
+    assert first.status_code == 201, first.text
+    path, headers, body = _finding_write_request(client, "conclude", finding["data"])
+    second = client.post(path, headers=headers, json={**body, "finding": finding})
+    assert second.status_code == 200, second.text
+
+    native = client.get("/projects/p1/findings")
+    assert native.status_code == 200, native.text
+    assert {row["id"]: row["data"] for row in native.json()} == {
+        first.json()["id"]: finding["data"], second.json()["finding"]["id"]: finding["data"],
+    }
+    report = client.get("/api/vulnerabilities", params={"project_id": "p1"})
+    assert report.status_code == 200, report.text
+    [cohort] = report.json()
+    assert set(cohort["related_fact_ids"]) == {"origin", second.json()["fact"]["id"]}
 
 
 def _finding_write_state() -> dict[str, list[tuple]]:

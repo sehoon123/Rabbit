@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 import pytest
 import requests
 
-from cairn.context_capacity import FINDING_COHORT_DECISION_CONTEXT_POLICY
+from cairn.context_capacity import FINDING_COHORT_DECISION_CONTEXT_POLICY, FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICY, derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import SELECTED_DECISION_CONTEXT_POLICY
@@ -4283,8 +4283,15 @@ def test_legacy_snapshot_upgrade_io_failure_is_not_invalid_data(
     assert durable["snapshot_json"].encode() == snapshot_bytes
 
 
-@pytest.mark.parametrize("corrupt_digest", [False, True], ids=["pre-m-wave", "corrupt-digest"])
-def test_running_selected_v7_pin_checks_authority_only_if_historical_digest_matches(tmp_path, corrupt_digest) -> None:
+@pytest.mark.parametrize("policy,frozen_digest", [
+    # Captured on 34b2c01, before the URL-first selected-v7 renderer was changed.
+    (FINDING_COHORT_DECISION_CONTEXT_POLICY, "f1867ccf2c2a0d8c6aaec570751fc624e74915d47b96bb6460ef67f0b713b0bc"),
+    (FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY, "c2e900e1648605f954e742a4262ff8621af7afc400e6bb71063776b52fdf8fd0"),
+], ids=["v7-url-first", "v8-endpoint-only"])
+@pytest.mark.parametrize("corrupt_digest", [False, True], ids=["matching-digest", "corrupt-digest"])
+def test_running_finding_cohort_pin_checks_authority_only_if_frozen_digest_matches(
+    tmp_path, policy, frozen_digest, corrupt_digest,
+) -> None:
     project = make_project()
     project.findings.append(Finding(
         id="finding-001", title="Saved observation", description="Fixture record",
@@ -4299,13 +4306,11 @@ def test_running_selected_v7_pin_checks_authority_only_if_historical_digest_matc
     snapshot = project.model_dump_json(by_alias=True)
     identity = replace(make_decision_identity(), snapshot_sha256=hashlib.sha256(snapshot.encode()).hexdigest())
     loop, store, worker, state = _decision_dispatch_loop(tmp_path, project, identity)
-    # Captured on 34b2c01, before the URL-first selected-v7 renderer was changed.
-    historical_digest = "f1867ccf2c2a0d8c6aaec570751fc624e74915d47b96bb6460ef67f0b713b0bc"
-    context_sha256 = f"{int(historical_digest, 16) ^ 1:064x}" if corrupt_digest else historical_digest
+    context_sha256 = f"{int(frozen_digest, 16) ^ 1:064x}" if corrupt_digest else frozen_digest
     record = store.new_record(project.project, worker, "event", worker_identity(worker))
     record.update(
         asdict(identity), status="running", snapshot_json=snapshot,
-        context_policy=FINDING_COHORT_DECISION_CONTEXT_POLICY, context_sha256=context_sha256,
+        context_policy=policy, context_sha256=context_sha256,
     )
     store.save(record)
     terminal = state.model_copy(update={"status": "expired", "reason": "lease_expired", "current": False})
@@ -4323,7 +4328,7 @@ def test_running_selected_v7_pin_checks_authority_only_if_historical_digest_matc
     else:
         assert (saved["status"], saved["reason"]) == ("done", "authority_terminal:expired")
         assert authority_calls == [(project.project.id, identity)]
-    assert saved["context_policy"] == FINDING_COHORT_DECISION_CONTEXT_POLICY
+    assert saved["context_policy"] == policy
     assert saved["context_sha256"] == context_sha256
 
 

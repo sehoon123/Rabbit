@@ -562,19 +562,20 @@ def test_call_identity_decode_result_and_environment_are_strict(monkeypatch) -> 
             build_child_environment(invalid)
 
 
-@pytest.mark.parametrize("metadata", [
-    pytest.param({}, id="legacy"),
+@pytest.mark.parametrize("metadata,malformed_heartbeat", [
+    pytest.param({}, False, id="legacy"),
     pytest.param({
         "test_key": "fixture-ready", "test_question": "Is the fixture ready?",
         "test_method": "Read fixture status", "test_condition_fact_ids": ["origin"],
-    }, id="test-metadata"),
+    }, False, id="test-metadata"),
     pytest.param({
         "test_key": "fixture-ready", "test_question": "Is the fixture ready?",
         "test_condition_fact_ids": [],
-    }, id="empty-conditions-no-method"),
+    }, False, id="empty-conditions-no-method"),
+    pytest.param({}, True, id="null-conditions-on-heartbeat"),
 ])
-def test_execute_claim_heartbeat_and_finish_accept_step_test_metadata(
-    server: TestClient, monkeypatch, tmp_path, metadata: dict,
+def test_execute_claim_heartbeat_and_finish_validate_step_test_metadata(
+    server: TestClient, monkeypatch, tmp_path, metadata: dict, malformed_heartbeat: bool,
 ) -> None:
     responses: list[requests.Response] = []
 
@@ -589,7 +590,11 @@ def test_execute_claim_heartbeat_and_finish_accept_step_test_metadata(
             response.url = request.url
             response.status_code = wire.status_code
             response.headers.update(wire.headers)
-            response._content = wire.content
+            if malformed_heartbeat and request.path_url.endswith("/heartbeat"):
+                assert wire.status_code == 200, wire.text
+                response._content = json.dumps({**wire.json(), "test_condition_fact_ids": None}).encode()
+            else:
+                response._content = wire.content
             response._content_consumed = True
             responses.append(response)
             return response
@@ -634,20 +639,25 @@ def test_execute_claim_heartbeat_and_finish_accept_step_test_metadata(
         payload["local"] = {"workspace_root": str(tmp_path)}
         payload["workers"].append(worker.model_dump())
         config = DispatchConfig.model_validate(payload)
-        adapter_argv = _fake_sidecar(tmp_path / "step_response_sidecar.py")
-        monkeypatch.setattr(pi_sdk, "default_adapter_argv", lambda: adapter_argv)
+        sidecar_path = tmp_path / "step_response_sidecar.py"
+        monkeypatch.setattr(pi_sdk, "default_adapter_argv", lambda: _fake_sidecar(sidecar_path))
         outcome = execute.run_execute_task(
             config, protocol, SimpleNamespace(ensure_running=lambda _project_id: str(tmp_path)),
             project, "facts: []", step, worker, identity, "step-release", "unused-conclude",
             TaskCancellation(), tool_recovery_store=ToolRecoveryStore(tmp_path / "step-tools.sqlite"),
         )
-        assert outcome == "success"
 
         prefix = f"/projects/{project_id}/steps/{step_id}/"
         step_responses = [r for r in responses if r.request.path_url.startswith(prefix)]
-        assert [r.request.path_url.removeprefix(prefix) for r in step_responses] == [
-            "claim", "heartbeat", "heartbeat", "facts", "finish",
-        ]
+        commands = [r.request.path_url.removeprefix(prefix) for r in step_responses]
+        if malformed_heartbeat:
+            assert outcome == "failed" and not sidecar_path.exists()
+            assert commands == ["claim", "heartbeat", "release"]
+            after = protocol.get_project(project_id)
+            assert after.steps[0].to is None and [fact.id for fact in after.facts] == ["origin"]
+            return
+        assert outcome == "success"
+        assert commands == ["claim", "heartbeat", "heartbeat", "facts", "finish"]
         _, admission, launch_admission, published, finished = step_responses
         for response in (admission, launch_admission, finished):
             assert response.status_code == 200, response.text
@@ -2335,8 +2345,9 @@ def test_finish_marker_cut_recovers_only_one_lost_runtime_event(
     protocol.close()
 
 
-def test_finish_commit_with_both_responses_lost_preserves_domain_authority(
-    server: TestClient, monkeypatch, tmp_path,
+@pytest.mark.parametrize("reply", ["lost", "unknown-step-field"])
+def test_unconfirmed_finish_response_preserves_domain_authority(
+    server: TestClient, monkeypatch, tmp_path, reply: str,
 ) -> None:
     created = server.post(
         "/projects", headers={"Idempotency-Key": "finish-drop-project"},
@@ -2354,17 +2365,18 @@ def test_finish_commit_with_both_responses_lost_preserves_domain_authority(
     identity = ExecuteIdentity.from_headers(claimed.headers)
     protocol = _protocol(server, monkeypatch)
     request = protocol._request_json
-    finish_sends = 0
+    finish_sends = []
 
-    def commit_finish_then_drop(method, path, json, headers, **kwargs):
-        nonlocal finish_sends
+    def unconfirmed_finish_response(method, path, json, headers, **kwargs):
         result = request(method, path, json, headers, **kwargs)
         if path.endswith("/finish"):
-            finish_sends += 1
-            return ApiResult(0, text="response lost", uncertain=True)
+            finish_sends.append((headers["Idempotency-Key"], result.status_code))
+            if reply == "lost":
+                return ApiResult(0, text="response lost", uncertain=True)
+            result.data = {**result.data, "unknown_step_field": "unexpected"}
         return result
 
-    monkeypatch.setattr(protocol, "_request_json", commit_finish_then_drop)
+    monkeypatch.setattr(protocol, "_request_json", unconfirmed_finish_response)
     project = protocol.get_project(project_id)
     step = next(item for item in project.steps if item.id == step_id)
     payload = make_config().model_dump()
@@ -2402,7 +2414,8 @@ def test_finish_commit_with_both_responses_lost_preserves_domain_authority(
             "SELECT COUNT(*) FROM facts WHERE producer_execution_id = ?", (identity.execution_id,),
         ).fetchone()[0]
     assert outcome == "failed"
-    assert finish_sends == 2
+    [first, replay] = finish_sends
+    assert replay == first and first[1] == 200
     assert tuple(execution) == ("succeeded",)
     assert finished_step["to"] is not None
     assert facts == 1

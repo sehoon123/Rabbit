@@ -17,6 +17,7 @@ from requests.structures import CaseInsensitiveDict
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime import execution_trace as execution_trace_module
+from cairn.dispatcher.runtime.cli_output import OUTPUT_TRUNCATION_MARKER, CliStreamCapture
 from cairn.dispatcher.runtime.execution_trace import (
     MAX_SPOOL_BYTES,
     MAX_TOOL_CALLS,
@@ -217,6 +218,22 @@ def test_trace_recorder_redacts_credentials_and_bounds_tool_history(
     )
     assert line_bounded_value["summary"]["truncated"] is True
     assert line_bounded_value["complete"] is False
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["clean-eof", "interrupted"])
+def test_trace_marks_short_interrupted_capture_without_a_preview_marker(complete) -> None:
+    capture = CliStreamCapture(response=True)
+    capture.append('{"type":"session","id":"fixture-session"}\n')
+    stdout, overflow = capture.finish(complete=complete)
+    assert OUTPUT_TRUNCATION_MARKER not in stdout
+    recorder = TraceRecorder(_worker())
+    recorder.record("execute", ProcessResult(0, stdout, "", pipes_drained=complete, stdout_overflow=overflow))
+
+    trace = json.loads(recorder.to_bytes(
+        execution_id="00000000-0000-4000-8000-000000000001", execution_kind="execute",
+    ))
+    assert trace["summary"]["truncated"] is (not complete)
+    assert trace["complete"] is complete
 
 
 def test_lone_surrogate_in_one_tool_result_keeps_phase_and_counter_consistent() -> None:
