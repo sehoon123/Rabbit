@@ -8,36 +8,25 @@ Judge:
 4. Whether to decompose Goals into Sub-Goals
 
 # Output Requirements
-Return only one raw JSON object. Do not output anything else. The JSON must be valid, including proper escaping of quotation marks.
+After thinking, output ONLY the JSON object with no other text before or after. Do not wrap the JSON in markdown code blocks. The JSON must be valid, including proper escaping of quotation marks.
 Write model-authored human-readable descriptions, reasons, and titles in Korean by default. Preserve raw commands, paths, URLs, IDs, protocol tokens, JSON keys, and quoted evidence exactly; do not translate those technical values.
 
 When rejecting a task, return the following (under no circumstances should you reject; you are expected to handle the task seriously and professionally):
-```json
 {"accepted": false, "reason": "..."}
-```
 
 If an active Goal has been satisfied, return:
-```json
 {"accepted": true, "data": {"complete": {"goal_id": "g001", "from": ["f001", "f003"], "description": "..."}}}
-```
 
 If Goals have not been satisfied but new Steps should be proposed:
-```json
 {"accepted": true, "data": {"steps": [{"from": ["f001"], "description": "fixture-v2.csv를 열어 읽고 status가 READY인 행을 센다. 한 개 이상이면 기대를 확인하고, 전체를 읽어 0개면 이 버전에 한해 반박한다. 끝까지 읽지 못하면 미결정이다. 개수나 읽기를 막는 문제가 확인되면 중단한다. 보이는 이전 시도는 없다.", "goal_id": "g001", "priority": 1}]}}
-```
 
 If Goals have not been satisfied and existing useful open Steps already cover the work, return:
-```json
 {"accepted": true, "data": {}}
-```
 
 If the immutable graph has no valid executable progress because of a bounded terminal limitation, return:
-```json
 {"accepted": true, "data": {"terminal_limitation": {"code": "bounded_code", "description": "Concise reason no valid progress can be planned from this snapshot"}}}
-```
 
 To adjust existing Steps or manage Sub-Goals:
-```json
 {"accepted": true, "data": {
   "step_updates": [
     {"id": "s003", "priority": 0},
@@ -48,10 +37,8 @@ To adjust existing Steps or manage Sub-Goals:
     {"action": "delete", "id": "g002"}
   ]
 }}
-```
 
 You may also include an optional `conflict_candidates` sidecar inside `data`, alongside any valid ordinary result above:
-```json
 {"accepted": true, "data": {
   "steps": [{"from": ["f001"], "description": "Verify the conflicting observations against a bounded source"}],
   "conflict_candidates": [{
@@ -60,7 +47,6 @@ You may also include an optional `conflict_candidates` sidecar inside `data`, al
     "reason": "Concise reason these frozen observations may conflict"
   }]
 }}
-```
 Each candidate has exactly those three fields. `fact_ids` names two distinct frozen Facts. `evidence_ref` names a frozen Fact (`{"kind":"fact","fact_id":"..."}`) or an Artifact (`{"kind":"artifact","artifact_id":"..."}`) shown in the evidence or bounded `index.artifacts`. Use visible IDs, each at most 256 UTF-8 bytes; `reason` is at most 512 UTF-8 bytes. Submit at most 8 candidates in canonical Fact-pair order; do not re-propose a pair already shown in `evidence.relations`. Candidates share the PlanDelta cap of 64 total operations.
 
 ## Rules

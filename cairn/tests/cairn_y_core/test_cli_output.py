@@ -128,21 +128,20 @@ def test_cli_output_keeps_final_json_after_disk_budget_is_exhausted(monkeypatch)
         assert log.read() == noise[:cli_output.CLI_LOG_BYTES]
 
 
-@pytest.mark.parametrize("prefix, final, error", [
-    (b"notes ", b'{"broken": {"accepted": false}', "invalid JSON response"),
-    (b'notes {"earlier": true} ', b'{"accepted":false}', "unexpected content after"),
-    (b"notes ", b'```json\n{"accepted":false}\n```\n', "malformed JSON response fence"),
+@pytest.mark.parametrize("prefix, final, expected", [
+    (b"notes ", b'{"broken": {"accepted": false}', {"accepted": False}),
+    (b'notes {"earlier": true} ', b'{"accepted":false}', {"earlier": True}),
+    (b"notes ", b'```json\n{"accepted":false}\n```\n', {"accepted": False}),
 ])
-def test_cli_output_does_not_make_damaged_or_ambiguous_output_parseable(prefix, final, error) -> None:
-    # Put the damage outside the returned diagnostic tail so parsing the tail
-    # alone would change the authority of the result.
+def test_cli_output_finds_first_valid_object_across_retained_output(prefix, final, expected) -> None:
+    # The response parser receives the complete bounded retention, not only the
+    # diagnostic tail, and searches it for the first independently valid object.
     padding = b" " * cli_output.CLI_PREVIEW_BYTES
     process = _container_process([(prefix, None), (padding, None), (final, None)])
     process.start()
     result = process.communicate(timeout=5)
     assert result.stdout_truncated
-    with pytest.raises(ValueError, match=error):
-        parse_json_output(result.stdout_for_response())
+    assert parse_json_output(result.stdout_for_response()) == expected
 
 
 def test_cli_output_rejects_an_oversized_answer_without_serving_a_partial_one(monkeypatch) -> None:

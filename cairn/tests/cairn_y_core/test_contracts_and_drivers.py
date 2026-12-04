@@ -9,6 +9,7 @@ from cairn.dispatcher.contracts import (
     validate_decide_payload,
     validate_execute_payload,
 )
+from cairn.dispatcher.prompting import load_prompt
 from cairn.dispatcher.runtime.diagnostics import pi_run_metrics, response_failure_reason
 from cairn.dispatcher.runtime.process import ManagedProcess
 from cairn.dispatcher.workers.adapters.pi import PiDriver
@@ -21,35 +22,63 @@ def test_parse_json_output_extracts_object_from_markdown_noise() -> None:
     }
 
 
-def test_parse_json_output_rejects_ambiguous_object_outside_response_fence() -> None:
-    output = '''The current policy is {} and the goal remains active.
+def test_parse_json_output_prefers_json_fence_over_braces_in_explanation() -> None:
+    output = '''Thinking about the empty shape {} before answering.
 ```json
 {"accepted": true, "data": {"steps": [{"from": ["f001"], "description": "continue"}]}}
+```
+That is the decision.'''
+    assert parse_json_output(output)["data"]["steps"][0]["from"] == ["f001"]
+
+
+@pytest.mark.parametrize("output", [
+    '<thinking>Compare the frozen facts first.</thinking>\nExplanation follows.\n{"accepted":true,"data":{}}\nFinished.',
+    'I considered the available work.\n```json\n{"accepted":true,"data":{}}\n```\nThis is the final answer.',
+    'Reasoning tokens before the answer\r\n```\r\n{"accepted":true,"data":{}}\r\n```\r\ntrailing explanation',
+])
+def test_parse_json_output_strips_thinking_markdown_and_explanation(output: str) -> None:
+    assert parse_json_output(output) == {"accepted": True, "data": {}}
+
+
+def test_parse_json_output_skips_invalid_candidate_and_finds_first_valid_object() -> None:
+    output = 'analysis {not JSON} then {"accepted":true,"data":{}} after more prose'
+    assert parse_json_output(output) == {"accepted": True, "data": {}}
+
+
+def test_parse_json_output_returns_first_valid_object() -> None:
+    output = 'analysis {"accepted":false,"reason":"first"} then {"accepted":true,"data":{}}'
+    assert parse_json_output(output) == {"accepted": False, "reason": "first"}
+
+
+def test_parse_json_output_skips_duplicate_key_candidate() -> None:
+    output = '{"accepted":false,"accepted":true}\n{"accepted":true,"data":{}}'
+    assert parse_json_output(output) == {"accepted": True, "data": {}}
+
+
+def test_parse_json_output_skips_nonfinite_candidate() -> None:
+    output = '{"score":NaN}\n{"accepted":true,"data":{}}'
+    assert parse_json_output(output) == {"accepted": True, "data": {}}
+
+
+def test_parse_json_output_uses_first_fence_with_a_valid_object() -> None:
+    output = '''```json
+{not valid}
+```
+Intervening explanation.
+```JSON
+{"accepted":true,"data":{}}
 ```'''
-    with pytest.raises(ValueError, match="ambiguous JSON outside response fence"):
-        parse_json_output(output)
+    assert parse_json_output(output) == {"accepted": True, "data": {}}
 
 
-@pytest.mark.parametrize("output", [
-    'Result:\n```json\n{"accepted":true,"data":{}}\n```json',
-    'Result:\n```yaml\n{"accepted":true,"data":{}}\n```',
-    'Result:\n```json\n{"accepted":true,"data":{}}\n```\n```',
-    'Result: "unterminated\n```json\n{"accepted":true,"data":{}}\n```',
-    'Result:\n```json\n{"accepted":true,"data":{}}\n```\n"unterminated',
-])
-def test_parse_json_output_rejects_line_fence_corruption(output: str) -> None:
-    with pytest.raises(ValueError):
-        parse_json_output(output)
+def test_parse_json_output_accepts_cr_only_markdown_lines() -> None:
+    output = 'Thinking first.\r```json\r{"accepted":true,"data":{}}\r```\rDone.'
+    assert parse_json_output(output) == {"accepted": True, "data": {}}
 
 
-@pytest.mark.parametrize("output", [
-    'Result: ```json\n{"accepted":true,"data":{}}',
-    'prefix ``` extra\n```json\n{"accepted":true,"data":{}}\n```',
-    '```json\n{"accepted":true,"data":{}}\n```\ntrailing ``` extra',
-])
-def test_parse_json_output_rejects_inline_fence_markers_outside_json(output: str) -> None:
-    with pytest.raises(ValueError):
-        parse_json_output(output)
+def test_parse_json_output_accepts_valid_object_after_malformed_fence() -> None:
+    output = 'Explanation. ```json\n{"accepted":true,"data":{}}'
+    assert parse_json_output(output) == {"accepted": True, "data": {}}
 
 
 def test_parse_json_output_allows_backticks_inside_json_strings() -> None:
@@ -81,25 +110,21 @@ def test_parse_json_output_preserves_unicode_line_separators_in_fenced_content()
     assert parsed["data"]["conflict_candidates"][0]["reason"] == reason
 
 
-def test_parse_json_output_rejects_unterminated_prose_prefixed_array_envelope() -> None:
+def test_parse_json_output_finds_object_inside_incomplete_array_envelope() -> None:
     output = 'Result: [{"accepted":true,"data":{"description":"nested object"}}'
-    with pytest.raises(ValueError, match="invalid JSON response"):
-        parse_json_output(output)
+    assert parse_json_output(output)["accepted"] is True
 
 
-def test_parse_json_output_rejects_closing_delimiter_before_response() -> None:
-    with pytest.raises(ValueError, match="content before"):
-        parse_json_output('Result: ] {"accepted":true,"data":{}}')
+def test_parse_json_output_rejects_output_without_valid_object() -> None:
+    with pytest.raises(ValueError, match="no valid JSON object"):
+        parse_json_output('thinking only, followed by {not JSON}')
 
 
-@pytest.mark.parametrize("output", [
-    'Result:\n```json\n{"accepted":true,"data":{}}',
-    '```json\n{"accepted":true,"data":{}}\n```\n```',
-    'unterminated "preamble {"accepted":true,"data":{}}',
-])
-def test_parse_json_output_rejects_damaged_envelopes(output: str) -> None:
-    with pytest.raises(ValueError):
-        parse_json_output(output)
+def test_default_decide_prompt_demonstrates_unwrapped_json() -> None:
+    prompt = load_prompt("default", "decide.md")
+    assert "```json" not in prompt
+    assert "Do not wrap the JSON in markdown code blocks" in prompt
+    assert "After thinking, output ONLY the JSON object with no other text before or after" in prompt
 
 
 def test_execute_payload_rejects_unhashable_severity() -> None:
@@ -337,6 +362,31 @@ def test_pi_driver_extracts_assistant_text_from_message_end() -> None:
     assert driver.extract_response_text(stdout, "") == (
         '{"accepted":true,"data":{"description":"ok"}}'
     )
+
+
+def test_pi_thinking_response_with_explanation_and_markdown_parses() -> None:
+    driver = PiDriver()
+    response = (
+        "I compared the frozen facts.\n"
+        "```json\n{\"accepted\":true,\"data\":{}}\n```\n"
+        "The object above is my decision."
+    )
+    stdout = json.dumps({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "stopReason": "stop",
+            "content": [
+                {"type": "thinking", "thinking": "private reasoning tokens"},
+                {"type": "text", "text": response},
+            ],
+        },
+    })
+
+    assert parse_json_output(driver.extract_response_text(stdout, "")) == {
+        "accepted": True,
+        "data": {},
+    }
 
 
 def test_pi_driver_surfaces_assistant_provider_error_instead_of_session_header() -> None:

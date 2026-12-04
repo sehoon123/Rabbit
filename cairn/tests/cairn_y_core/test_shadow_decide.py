@@ -29,7 +29,7 @@ _CHANGED = '''{"accepted":true,"data":{"review":{"goal_id":"g001","window":{"bas
 _LIMITED = '''{"accepted":true,"data":{"review":{"goal_id":"g001","window":{"basis_seq":42,"as_of":"2026-01-04T04:00:00Z","root_goal_id":"g001","anchor_kind":"activation","anchor_seq":3,"anchor_at":"2026-01-01T10:00:00Z","attempts_since":1},"missing":1,"gap_ref":"m1","recent":[{"step_id":"s014","fact_id":"f017","strategy_class":"read_field","result":"inconclusive","takeaway_ref":"h17","effect":"unanswered"}],"statement":"f017로는 m1의 승인 상태를 판단할 수 없으며 이후 확인된 변경도 없다."},"terminal_limitation":{"code":"unchanged_inputs","blocker_ref":"b1","resume_on":"material_input_change","description":"m1의 승인란이 있는 새 기록 없이는 같은 결론만 반복된다."}}}'''
 _DIGESTS = {"default": "d3d98fdd9039c13b1f104b025ed1cba202121754e61e529cf50a0f7c09d700dc",
             "mock": "594c348c2f16767ac995164e8c0a84bd87ef431b650aa96b23673f2d09ab84b4"}
-_LEGACY_DIGESTS = {"default": "236790206f498f3b8c447f797ff82ebd27a7aae188f1dc335b31293f13a05b16",
+_LEGACY_DIGESTS = {"default": "57cda3c21330f39843dc4d34b7fb1af87f75ec8ab4e1cf22d9a9f7e027a20206",
                    "mock": "5a8f7bf905d042d8e6bfaea10382ce4ef4148a3c19b57d59653c77ed6fb45bd7"}
 
 
