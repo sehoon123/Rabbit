@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 
 import pytest
 from docx import Document
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from cairn.server import report_template_service
+from cairn.server.routers import report_templates
 
 
 def _template_bytes() -> bytes:
@@ -32,8 +36,14 @@ def _template_bytes() -> bytes:
     )
     for row, label in zip(detail.rows, labels):
         row.cells[0].text = label
+    detail.rows[1].cells[1].text = "OLD SAMPLE VULNERABILITY"
     detail.rows[1].cells[2].text = "风险程度"
+    detail.rows[5].cells[1].text = "OLD SAMPLE EVIDENCE"
 
+    return _docx_bytes(document)
+
+
+def _docx_bytes(document):
     output = io.BytesIO()
     document.save(output)
     return output.getvalue()
@@ -129,6 +139,7 @@ def test_compose_supports_nested_agent_plan_and_fills_all_detail_tables(monkeypa
     )
 
     document = Document(io.BytesIO(body))
+    assert "OLD SAMPLE" not in document.element.xml
     assert len(document.tables) == 6
     summary = document.tables[0]
     assert len(summary.rows) == 6
@@ -227,3 +238,101 @@ def test_inspect_template_normalizes_single_table_nested_plan(monkeypatch):
     assert analysis["plan"]["detail_field_rows"]["proof"] == 5
     assert analysis["plan"]["detail_field_columns"]["severity"] == 3
     assert analysis["structure"]["paragraphs"] == ["  附件：渗透检测结果详情\n不要翻译原始模板  "]
+
+
+@pytest.mark.parametrize(("path", "value"), [
+    (("summary_header_row",), -1),
+    (("summary_data_start_row",), -1),
+    (("summary_data_start_row",), 2),  # would retain the sample row
+    (("summary_columns", "title"), 99),
+    (("summary_columns", "title"), 0),  # collides with number
+    (("detail_table_indices",), [1, 99]),
+    (("detail_table_indices",), [1, 1]),
+    (("detail_field_rows", "1", "title"), -1),
+    (("detail_field_rows", "1", "remediation"), 9),
+    (("detail_field_columns", "1", "proof"), 99),
+    (("detail_field_columns", "1", "severity"), 1),  # same cell as title
+    (("detail_field_columns", "1", "proof"), 1.5),
+    (("detail_value_column", "1"), 99),
+], ids=[
+    "negative-header", "negative-data-row", "skipped-sample-row", "summary-column-99",
+    "duplicate-summary-column", "unknown-table", "duplicate-table", "negative-detail-row",
+    "detail-row-past-end", "detail-column-99", "duplicate-detail-cell", "fractional-column",
+    "default-column-99",
+])
+def test_inspect_template_rejects_invalid_plan_coordinate(monkeypatch, path, value):
+    plan = _nested_plan()
+    target = plan
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
+    monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_: json.dumps(plan))
+    with pytest.raises(RuntimeError):
+        report_template_service.inspect_template(_template_bytes())
+
+
+def test_inspect_template_checks_cells_of_each_detail_table(monkeypatch):
+    document = Document(io.BytesIO(_template_bytes()))
+    second = document.add_table(rows=9, cols=4)
+    # Distinct grid columns can still address the same physical Word cell.
+    second.rows[1].cells[1].merge(second.rows[1].cells[3])
+    plan = _nested_plan()
+    plan["detail_table_indices"].append(2)
+    for key in ("detail_value_column", "detail_field_rows", "detail_field_columns"):
+        plan[key]["2"] = plan[key]["1"]
+    monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
+    monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_: json.dumps(plan))
+    with pytest.raises(RuntimeError):
+        report_template_service.inspect_template(_docx_bytes(document))
+
+
+def test_unmappable_template_rejected_before_registration(temp_db, monkeypatch):
+    plan = _nested_plan()
+    monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
+    monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_: json.dumps(plan))
+    app = FastAPI()
+    app.include_router(report_templates.router)
+    client = TestClient(app)
+    upload = {
+        "name": "Template", "filename": "template.docx",
+        "content_base64": base64.b64encode(_template_bytes()).decode("ascii"),
+    }
+    registered = client.post("/api/report-templates", json=upload)
+    assert registered.status_code == 200
+    before = client.get("/api/report-templates").json()
+    assert before == [registered.json()]
+
+    for field in list(plan["detail_field_rows"]["1"]):
+        row = plan["detail_field_rows"]["1"].pop(field)
+        rejected = client.post("/api/report-templates", json=upload)
+        assert rejected.status_code == 422
+        assert field in rejected.json()["detail"]
+        plan["detail_field_rows"]["1"][field] = row
+
+    # The document itself can also be unmappable: the model's severity column
+    # exists in the table grid but not in the particular row it selected.
+    document = Document(io.BytesIO(_template_bytes()))
+    row = document.tables[1].rows[1]
+    row._tr.remove(row.cells[-1]._tc)
+    row._tr.get_or_add_trPr().get_or_add_gridAfter().val = 1
+    upload["content_base64"] = base64.b64encode(_docx_bytes(document)).decode("ascii")
+    rejected = client.post("/api/report-templates", json=upload)
+    assert rejected.status_code == 422
+    assert "severity.column" in rejected.json()["detail"]
+    assert client.get("/api/report-templates").json() == before
+
+
+def test_header_only_summary_and_detail_default_column_render_without_samples(monkeypatch):
+    document = Document(io.BytesIO(_template_bytes()))
+    summary = document.tables[0]
+    summary._tbl.remove(summary.rows[1]._tr)
+    plan = _nested_plan()
+    del plan["detail_field_columns"]["1"]["proof"]  # uses the mapped value column
+    monkeypatch.setattr(report_template_service, "_resolve_report_composer_profile", lambda: object())
+    monkeypatch.setattr(report_template_service, "_request_model_json", lambda **_: _model_rows(1))
+    body = report_template_service.compose_template_report(_docx_bytes(document), {"plan": plan}, {}, _vulnerabilities(1))
+    rendered = Document(io.BytesIO(body))
+    assert rendered.tables[0].rows[1].cells[1].text == "취약점 1"
+    assert "모델이 정리한 사실 증명 1" in rendered.tables[1].rows[5].cells[1].text
+    assert "OLD SAMPLE" not in rendered.element.xml

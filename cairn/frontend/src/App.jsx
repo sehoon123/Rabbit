@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   availableWorkerPresets,
   batchWorkerTestSuccessMessage,
@@ -172,6 +172,7 @@ import {
   goalStatusLabel,
   goalStatusMeta,
   healthLabel as localizedHealthLabel,
+  isValidPasswordLength,
   offsetDateKey,
   outcomeLabel,
   parseHash,
@@ -1051,6 +1052,7 @@ function AuthPage({ onAuthed, setToast }) {
 
   const isRegister = mode === "register";
   const cooldownSeconds = Math.max(0, Math.ceil((cooldownUntil - clock) / 1000));
+  const invalidPasswordLength = isRegister && !isValidPasswordLength(form.password);
   const passwordsMismatch = isRegister && form.confirm_password.length > 0 && form.password !== form.confirm_password;
   const requiredFilled =
     form.username.trim() &&
@@ -1058,7 +1060,7 @@ function AuthPage({ onAuthed, setToast }) {
     form.captcha_answer.trim() &&
     (!isRegister || form.confirm_password);
   const canSubmit = Boolean(
-    requiredFilled && captcha?.captcha_id && !passwordsMismatch && !loading && !captchaLoading && cooldownSeconds === 0,
+    requiredFilled && captcha?.captcha_id && !invalidPasswordLength && !passwordsMismatch && !loading && !captchaLoading && cooldownSeconds === 0,
   );
   const submitLabel = loading
     ? isRegister
@@ -1091,7 +1093,7 @@ function AuthPage({ onAuthed, setToast }) {
 
   const submit = async (event) => {
     event.preventDefault();
-    if (loading) return;
+    if (loading || invalidPasswordLength) return;
     if (!captcha?.captcha_id) {
       setAuthMessage({ type: "warning", title: { messageKey: "auth.captchaNotReady" }, body: { messageKey: "auth.captchaNotReadyBody" } });
       return;
@@ -1239,9 +1241,11 @@ function AuthPage({ onAuthed, setToast }) {
                 required
                 disabled={loading}
                 value={form.password}
+                aria-invalid={Boolean(form.password && invalidPasswordLength)}
                 onChange={(event) => updateField("password", event.target.value)}
                 placeholder={mode === "login" ? t("auth.passwordPlaceholder") : t("auth.newPasswordPlaceholder")}
               />
+              {isRegister && <small className={cn("field-hint", form.password && invalidPasswordLength && "danger")}>{t("password.ruleLength")}</small>}
             </label>
             {mode === "register" && (
               <label>
@@ -4992,27 +4996,40 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
     return suffix ? `?${suffix}` : "";
   }, [filters.project_id, filters.severity, filters.status, viewSeverity, viewStatus]);
 
-  const load = useCallback(async ({ silent = false } = {}) => {
+  // Serialize reads of one filter, but don't make a new filter wait for an old GET.
+  const vulnerabilityReadGate = useMemo(createSerialReadGate, [query]);
+  const activeReadGate = useRef(null);
+  const requestGeneration = useRef(0);
+  const load = useCallback(({ silent = false } = {}) => {
+    if (activeReadGate.current !== vulnerabilityReadGate) return Promise.resolve();
+    const generation = ++requestGeneration.current;
+    const isCurrent = () => activeReadGate.current === vulnerabilityReadGate && requestGeneration.current === generation;
     if (!silent) setLoading(true);
-    try {
-      const [list, projectList, templateList] = await Promise.all([
-        apiRequest(`/api/vulnerabilities${query}`),
-        apiRequest("/projects"),
-        apiRequest("/api/report-templates").catch(() => []),
-      ]);
-      setVulnerabilities(list);
-      setProjects(projectList);
-      setReportTemplates(templateList);
-    } catch (error) {
-      if (!silent) setToast(pageLoadErrorDescriptor(error, "vulnerabilities.loadFailed"));
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, [query, setToast]);
+    return vulnerabilityReadGate.run(async () => {
+      if (!isCurrent()) return;
+      try {
+        const read = (path) => apiRequest(path, { timeoutMs: STATUS_READ_TIMEOUT_MS });
+        const [list, projectList, templateList] = await Promise.all([
+          read(`/api/vulnerabilities${query}`), read("/projects"), read("/api/report-templates").catch(() => []),
+        ]);
+        if (!isCurrent()) return;
+        setVulnerabilities(list);
+        setProjects(projectList);
+        setReportTemplates(templateList);
+      } catch (error) {
+        if (isCurrent() && !silent) setToast(pageLoadErrorDescriptor(error, "vulnerabilities.loadFailed"));
+      } finally {
+        if (isCurrent()) setLoading(false);
+      }
+    });
+  }, [query, setToast, vulnerabilityReadGate]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    activeReadGate.current = vulnerabilityReadGate;
+    setVulnerabilities([]);
     load();
-  }, [load]);
+    return () => { activeReadGate.current = null; };
+  }, [load, vulnerabilityReadGate]);
 
   // When the global search navigates here with a ?q= term, reflect it in the
   // in-page search filter even if this page is already mounted.
@@ -5022,12 +5039,9 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
     }
   }, [route?.search]);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      load({ silent: true });
-    }, 8000);
-    return () => window.clearInterval(timer);
-  }, [load]);
+  useEffect(() => startSerialRefresh(
+    () => vulnerabilityReadGate.current ?? load({ silent: true }), { delayMs: 8000 },
+  ), [load, vulnerabilityReadGate]);
 
   const refresh = async () => {
     await runAction({ messageKey: "vulnerabilities.refreshed" }, () => apiRequest("/api/vulnerabilities/refresh", { method: "POST" }));
@@ -7702,7 +7716,7 @@ function PasswordModal({ onClose, runAction }) {
   const [saving, setSaving] = useState(false);
 
   const rules = [
-    { key: "len", label: t("password.ruleLength"), ok: form.new_password.length >= 8 },
+    { key: "len", label: t("password.ruleLength"), ok: isValidPasswordLength(form.new_password) },
     { key: "case", label: t("password.ruleCase"), ok: /[a-z]/.test(form.new_password) && /[A-Z]/.test(form.new_password) },
     { key: "num", label: t("password.ruleNumber"), ok: /\d/.test(form.new_password) },
     { key: "sym", label: t("password.ruleSymbol"), ok: /[^A-Za-z0-9]/.test(form.new_password) },

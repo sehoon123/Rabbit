@@ -18,6 +18,13 @@ from cairn.server.report_composer_service import (
     _resolve_report_composer_profile,
 )
 
+_SUMMARY_FIELDS = ("number", "title", "severity", "status")
+_DETAIL_FIELDS = (
+    "number", "title", "severity", "description", "status", "location", "proof",
+    "remediation", "fix_note", "retest_note",
+)
+_DETAIL_MAPS = ("detail_value_column", "detail_field_rows", "detail_field_columns")
+
 
 def inspect_template(content: bytes) -> dict[str, Any]:
     _validate_docx(content)
@@ -46,9 +53,11 @@ def inspect_template(content: bytes) -> dict[str, Any]:
         "취약점 요약 표와 취약점 상세 표를 찾으세요. summary_table_index, summary_header_row, "
         "summary_data_start_row, summary_columns(number/title/severity/status의 열 번호), "
         "detail_table_indices(기존 취약점 상세 표 번호 전체), detail_value_column, "
-        "detail_field_rows(number/title/severity/description/status/location/proof/remediation/"
-        "fix_note/retest_note의 행 번호), detail_field_columns(같은 필드의 내용 열 번호)를 "
-        "반환하세요. 존재하지 않는 필드는 null로 반환하세요.\n\n"
+        f"detail_field_rows({', '.join(_DETAIL_FIELDS)}의 행 번호), "
+        "detail_field_columns(같은 필드의 내용 열 번호)를 반환하세요. 요약 데이터는 헤더 바로 "
+        "다음 행부터 시작합니다. 모든 상세 표에 위 필드가 전부 필수이며 각 필드는 서로 다른 실제 "
+        "셀에 기록할 수 있어야 합니다. 모든 인덱스는 0부터 시작합니다. 필수 셀이 없으면 "
+        "좌표를 추측하지 말고 누락된 필드를 명시하세요.\n\n"
         + json.dumps(structure, ensure_ascii=False, separators=(",", ":"))
     )
     result = _extract_json_payload(
@@ -56,8 +65,7 @@ def inspect_template(content: bytes) -> dict[str, Any]:
     )
     if not isinstance(result, dict):
         raise RuntimeError("보고서 Agent가 반환한 템플릿 분석이 유효한 JSON이 아닙니다")
-    plan = _normalize_model_plan(result)
-    _validate_model_plan(document, plan)
+    plan = _validated_model_plan(document, result)
     return {"structure": structure, "plan": plan}
 
 
@@ -92,6 +100,8 @@ def compose_template_report(
     profile = _resolve_report_composer_profile()
     if profile is None:
         raise RuntimeError("보고서 Agent에 사용할 수 있는 모델 설정이 없습니다")
+    document = Document(io.BytesIO(template))
+    plan = _validated_model_plan(document, analysis.get("plan") or {})
     public_findings = [
         {
             "source_index": index,
@@ -125,7 +135,7 @@ def compose_template_report(
         "confirmed는 취약점 확인 상태일 뿐이므로 '확인됨'으로 옮기지 마세요. 명시적인 조치 및 재검증 "
         "사실이 없으면 반드시 '미조치'로 작성하세요. 모든 고객 대상 생성 문구는 한국어로만 작성하되, "
         "명시적으로 인용하는 원문은 그대로 보존하세요.\n템플릿 분석:"
-        + json.dumps(analysis.get("plan") or {}, ensure_ascii=False, separators=(",", ":"))
+        + json.dumps(plan, ensure_ascii=False, separators=(",", ":"))
         + "\n프로젝트:"
         + json.dumps({"name": project.get("name")}, ensure_ascii=False)
         + "\n확인된 취약점:"
@@ -142,9 +152,6 @@ def compose_template_report(
             f"보고서 Agent가 취약점 {len(rows)}건을 반환했지만 현재 프로젝트에는 "
             f"{len(vulnerabilities)}건이 있습니다. 누락을 방지하기 위해 생성을 중단했습니다"
         )
-    document = Document(io.BytesIO(template))
-    plan = _normalize_model_plan(analysis.get("plan") or {})
-    _validate_model_plan(document, plan)
     normalized = []
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
@@ -166,37 +173,20 @@ def compose_template_report(
 
 
 def _apply_model_plan(document, plan: dict[str, Any], findings: list[dict[str, Any]]) -> None:
-    summary_index = _integer(plan.get("summary_table_index"))
-    if summary_index is not None and 0 <= summary_index < len(document.tables):
-        table = document.tables[summary_index]
-        start = _integer(plan.get("summary_data_start_row"))
-        columns = plan.get("summary_columns") or {}
-        if start is not None:
-            while len(table.rows) > start:
-                table._tbl.remove(table.rows[start]._tr)
-            for index, finding in enumerate(findings, start=1):
-                cells = table.add_row().cells
-                values = {
-                    "number": finding.get("number") or f"{index:02d}",
-                    "title": finding.get("title") or "",
-                    "severity": finding.get("severity") or "",
-                    "status": finding.get("status") or "",
-                }
-                for key, value in values.items():
-                    column = _integer(columns.get(key))
-                    if column is not None and 0 <= column < len(cells):
-                        cells[column].text = str(value)
+    table = document.tables[plan["summary_table_index"]]
+    start = plan["summary_data_start_row"]
+    while len(table.rows) > start:
+        table._tbl.remove(table.rows[start]._tr)
+    for finding in findings:
+        cells = table.add_row().cells
+        for field, column in plan["summary_columns"].items():
+            cells[column].text = str(finding.get(field) or "")
 
-    detail_indices = [
-        value for value in (_integer(v) for v in plan.get("detail_table_indices") or [])
-        if value is not None and 0 <= value < len(document.tables)
-    ]
-    if not detail_indices:
-        raise RuntimeError("템플릿에 입력할 수 있는 취약점 상세 영역이 없습니다")
+    detail_indices = plan["detail_table_indices"]
     originals = [document.tables[index] for index in detail_indices]
     for offset, finding in enumerate(findings[: len(originals)]):
         detail_plan = _detail_plan_for_table(plan, detail_indices[offset])
-        _fill_detail_table(originals[offset], detail_plan, finding, offset + 1)
+        _fill_detail_table(originals[offset], detail_plan, finding)
 
     # Reuse the template's existing repeated blocks first. This preserves page
     # breaks, row heights, images, and any per-block formatting chosen by the
@@ -216,144 +206,141 @@ def _apply_model_plan(document, plan: dict[str, Any], findings: list[dict[str, A
         parent = anchor.getparent()
         prototype_xml = copy.deepcopy(originals[-1]._tbl)
         prototype_plan = _detail_plan_for_table(plan, detail_indices[-1])
-        for offset, finding in enumerate(findings[len(originals) :], start=len(originals)):
+        for finding in findings[len(originals) :]:
             table_xml = copy.deepcopy(prototype_xml)
             parent.insert(parent.index(anchor) + 1, table_xml)
             anchor = table_xml
             table = Table(table_xml, document._body)
-            _fill_detail_table(table, prototype_plan, finding, offset + 1)
+            _fill_detail_table(table, prototype_plan, finding)
 
 
-def _fill_detail_table(table, plan: dict[str, Any], finding: dict[str, Any], index: int) -> None:
-    value_column = _integer(plan.get("detail_value_column"))
-    value_column = 1 if value_column is None else value_column
-    field_rows = plan.get("detail_field_rows") or {}
-    field_columns = plan.get("detail_field_columns") or {}
-    values = dict(finding)
-    values.setdefault("number", f"{index:02d}")
-    for field, value in values.items():
-        row_index = _integer(field_rows.get(field))
-        if row_index is None or not (0 <= row_index < len(table.rows)):
-            continue
-        cells = table.rows[row_index].cells
-        column = _integer(field_columns.get(field))
-        column = value_column if column is None else column
-        if 0 <= column < len(cells):
-            cells[column].text = "\n".join(str(v) for v in value) if isinstance(value, list) else str(value or "")
-    proof_row = _integer(field_rows.get("proof"))
-    proof_column = _integer(field_columns.get("proof"))
-    proof_column = value_column if proof_column is None else proof_column
-    if proof_row is None or not (0 <= proof_row < len(table.rows)):
-        return
-    proof_cells = table.rows[proof_row].cells
-    if not (0 <= proof_column < len(proof_cells)):
-        return
+def _fill_detail_table(table, plan: dict[str, Any], finding: dict[str, Any]) -> None:
+    field_rows = plan["detail_field_rows"]
+    field_columns = plan["detail_field_columns"]
+    for field in _DETAIL_FIELDS:
+        cell = table.rows[field_rows[field]].cells[field_columns[field]]
+        value = finding.get(field)
+        cell.text = "\n".join(str(v) for v in value) if isinstance(value, list) else str(value or "")
+    proof_cell = table.rows[field_rows["proof"]].cells[field_columns["proof"]]
     for screenshot in finding.get("_screenshots") or []:
         content = screenshot.get("content") if isinstance(screenshot, dict) else None
         if not isinstance(content, (bytes, bytearray)):
             continue
         try:
-            paragraph = proof_cells[proof_column].add_paragraph()
+            paragraph = proof_cell.add_paragraph()
             paragraph.add_run().add_picture(io.BytesIO(content), width=Inches(5.2))
         except Exception:
             continue
 
 
-def _integer(value: Any) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-_DETAIL_FIELDS = {
-    "number",
-    "title",
-    "severity",
-    "description",
-    "status",
-    "location",
-    "proof",
-    "remediation",
-    "fix_note",
-    "retest_note",
-}
-
-
-def _normalize_model_plan(plan: dict[str, Any]) -> dict[str, Any]:
-    """Accept both flat and table-indexed plans returned by the report Agent.
-
-    A single detail table is the common template shape. Some models return its
-    field maps under the table number (for example ``{"3": {"title": 1}}``),
-    while the original renderer expected a flat map. Normalize that shape at
-    both import and export so already-imported templates are repaired too.
-    """
-
-    if not isinstance(plan, dict):
-        return {}
-    normalized = copy.deepcopy(plan)
-    indices = [value for value in (_integer(v) for v in plan.get("detail_table_indices") or []) if value is not None]
-    if len(indices) != 1:
-        return normalized
-    table_key = str(indices[0])
-    for name in ("detail_value_column", "detail_field_rows", "detail_field_columns"):
-        value = normalized.get(name)
-        if not isinstance(value, dict):
-            continue
-        nested = value.get(table_key, value.get(indices[0]))
-        if nested is not None:
-            normalized[name] = nested
-    return normalized
+def _plan_index(value: Any, size: int, name: str) -> int:
+    if isinstance(value, str):  # Older model plans can contain integer strings.
+        try:
+            value = int(value)
+        except ValueError:
+            pass
+    if type(value) is not int or not 0 <= value < size:
+        raise RuntimeError(f"템플릿의 {name} 좌표가 없거나 범위를 벗어났습니다")
+    return value
 
 
 def _detail_plan_for_table(plan: dict[str, Any], table_index: int) -> dict[str, Any]:
-    """Resolve flat or per-table detail mappings for one concrete table."""
-
-    resolved = dict(plan)
-    for name in ("detail_value_column", "detail_field_rows", "detail_field_columns"):
+    """Accept flat mappings as well as mappings keyed by detail table index."""
+    result = {}
+    indices = {str(i) for i in plan["detail_table_indices"]}
+    for name in _DETAIL_MAPS:
         value = plan.get(name)
-        if not isinstance(value, dict):
-            continue
-        if name != "detail_value_column" and any(key in _DETAIL_FIELDS for key in value):
-            continue
-        nested = value.get(str(table_index), value.get(table_index))
-        if nested is not None:
-            resolved[name] = nested
-    return resolved
+        if isinstance(value, dict) and (name == "detail_value_column" or any(str(key) in indices for key in value)):
+            if any(str(key) not in indices for key in value):
+                raise RuntimeError(f"템플릿의 {name}에 알 수 없는 필드 또는 표 번호가 있습니다")
+            value = value.get(str(table_index), value.get(table_index))
+        result[name] = value
+    return result
 
 
-def _validate_model_plan(document, plan: dict[str, Any]) -> None:
-    summary_index = _integer(plan.get("summary_table_index"))
-    if summary_index is None or not (0 <= summary_index < len(document.tables)):
-        raise RuntimeError("보고서 Agent가 유효한 취약점 요약 표를 식별하지 못했습니다")
-    summary_start = _integer(plan.get("summary_data_start_row"))
-    summary_columns = plan.get("summary_columns")
-    if summary_start is None or not isinstance(summary_columns, dict):
-        raise RuntimeError("보고서 Agent가 취약점 요약 표의 데이터 영역을 식별하지 못했습니다")
-    for field in ("number", "title", "severity", "status"):
-        if _integer(summary_columns.get(field)) is None:
-            raise RuntimeError(f"보고서 Agent가 취약점 요약 표의 {field} 열을 식별하지 못했습니다")
+def _field_map(value: Any, fields: tuple[str, ...], name: str, *, required: bool = True) -> dict:
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise RuntimeError(f"템플릿의 {name} 필드 매핑이 유효하지 않습니다")
+    if required and (missing := [field for field in fields if value.get(field) is None]):
+        raise RuntimeError(f"템플릿의 {name}에 필수 필드가 없습니다: {', '.join(missing)}")
+    if not value.keys() <= set(fields):
+        raise RuntimeError(f"템플릿의 {name}에 알 수 없는 필드가 있습니다")
+    return value
 
-    detail_indices = [
-        value
-        for value in (_integer(v) for v in plan.get("detail_table_indices") or [])
-        if value is not None and 0 <= value < len(document.tables)
-    ]
-    if not detail_indices:
+
+def _validated_detail_plan(table: Table, table_index: int, raw: dict[str, Any]) -> dict[str, Any]:
+    rows = _field_map(raw["detail_field_rows"], _DETAIL_FIELDS, "detail_field_rows")
+    columns = _field_map(raw["detail_field_columns"], _DETAIL_FIELDS, "detail_field_columns", required=False)
+    default = raw["detail_value_column"]
+    if default is not None:
+        default = _plan_index(default, len(table.columns), "detail_value_column")
+    field_rows, field_columns, occupied = {}, {}, set()
+    for field in _DETAIL_FIELDS:
+        name = f"detail[{table_index}].{field}"
+        row = _plan_index(rows.get(field), len(table.rows), f"{name}.row")
+        cells = table.rows[row].cells
+        column = columns.get(field)
+        if column is None:
+            column = 1 if default is None else default
+        column = _plan_index(column, len(cells), f"{name}.column")
+        # Horizontal and vertical merges can alias different coordinates to the same cell.
+        cell = cells[column]._tc
+        if cell in occupied:
+            raise RuntimeError(f"템플릿의 {name} 셀이 다른 필드와 겹칩니다")
+        occupied.add(cell)
+        field_rows[field], field_columns[field] = row, column
+    return {
+        "detail_value_column": default,
+        "detail_field_rows": field_rows,
+        "detail_field_columns": field_columns,
+    }
+
+
+def _validated_model_plan(document, raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise RuntimeError("보고서 Agent가 반환한 템플릿 분석이 유효한 객체가 아닙니다")
+    tables = document.tables
+    summary = _plan_index(raw.get("summary_table_index"), len(tables), "summary_table_index")
+    table = tables[summary]
+    header = _plan_index(raw.get("summary_header_row"), len(table.rows), "summary_header_row")
+    start = _plan_index(raw.get("summary_data_start_row"), len(table.rows) + 1, "summary_data_start_row")
+    if start != header + 1:
+        raise RuntimeError("템플릿의 summary_data_start_row는 헤더 바로 다음 행이어야 합니다")
+    raw_columns = _field_map(raw.get("summary_columns"), _SUMMARY_FIELDS, "summary_columns")
+    columns = {
+        field: _plan_index(raw_columns[field], len(table.columns), f"summary.{field}.column")
+        for field in _SUMMARY_FIELDS
+    }
+    for row in table.rows[header:]:
+        cells = row.cells
+        for field, column in columns.items():
+            _plan_index(column, len(cells), f"summary.{field}.column")
+        if len({cells[col]._tc for col in columns.values()}) != len(columns):
+            raise RuntimeError("템플릿의 summary_columns 필드에 독립적인 셀이 없습니다")
+
+    indices = raw.get("detail_table_indices")
+    if not isinstance(indices, list) or not indices:
         raise RuntimeError("보고서 Agent가 유효한 취약점 상세 표를 식별하지 못했습니다")
-    for table_index in detail_indices:
-        table = document.tables[table_index]
-        detail_plan = _detail_plan_for_table(plan, table_index)
-        field_rows = detail_plan.get("detail_field_rows")
-        if not isinstance(field_rows, dict):
-            raise RuntimeError(f"보고서 Agent가 {table_index}번 표의 상세 필드를 식별하지 못했습니다")
-        usable = 0
-        for field in _DETAIL_FIELDS:
-            row_index = _integer(field_rows.get(field))
-            if row_index is not None and 0 <= row_index < len(table.rows):
-                usable += 1
-        if usable == 0:
-            raise RuntimeError(f"보고서 Agent가 식별한 {table_index}번 상세 표에 입력할 필드가 없습니다")
+    indices = [_plan_index(i, len(tables), "detail_table_indices") for i in indices]
+    # Surplus detail blocks and their separators are removed in document order.
+    if indices != sorted(set(indices)) or indices[0] <= summary <= indices[-1]:
+        raise RuntimeError("템플릿의 상세 표 번호는 문서 순서여야 하며 요약 표와 겹칠 수 없습니다")
+    details = {i: _validated_detail_plan(tables[i], i, _detail_plan_for_table(raw, i)) for i in indices}
+    plan = {
+        "summary_table_index": summary,
+        "summary_header_row": header,
+        "summary_data_start_row": start,
+        "summary_columns": columns,
+        "detail_table_indices": indices,
+    }
+    if len(indices) == 1:
+        plan.update(details[indices[0]])
+    else:
+        for name in _DETAIL_MAPS:
+            plan[name] = {str(i): details[i][name] for i in indices}
+    return plan
 
 
 def _korean_severity(severity: Any) -> str:

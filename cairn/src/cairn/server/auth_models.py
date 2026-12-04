@@ -9,29 +9,24 @@ additive module instead.
 
 Validation rules (see requirements 1.4, 1.6, 1.7, 4.1, 4.4):
 - username: 3-32 chars, ``[a-zA-Z0-9_-]`` only, required and non-empty
-- registration password: 8-72 chars (72 is the bcrypt input byte limit)
-- password change ``new_password``: 8-128 chars with complexity (at least one
-  uppercase letter, one lowercase letter, one digit, and one special character)
+- both new-password inputs: at least 8 characters and at most 72 UTF-8 bytes
+- password change also requires uppercase, lowercase, a digit, and a special character
 """
 
 from __future__ import annotations
 
 import re
+from typing import Annotated
 
-from pydantic import BaseModel, field_validator
+from pydantic import AfterValidator, BaseModel, Field, ValidationError, field_validator
+from pydantic_core import PydanticCustomError
 
 # Username: 3-32 characters, letters, digits, hyphens, and underscores only.
 USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 USERNAME_MIN_LENGTH = 3
 USERNAME_MAX_LENGTH = 32
 
-# Registration password: 8-72 characters (72 is the bcrypt input byte limit).
-REGISTER_PASSWORD_MIN_LENGTH = 8
-REGISTER_PASSWORD_MAX_LENGTH = 72
-
-# Password-change policy: 8-128 characters with complexity requirements.
-NEW_PASSWORD_MIN_LENGTH = 8
-NEW_PASSWORD_MAX_LENGTH = 128
+PASSWORD_MAX_BYTES = 72
 
 # Special character = anything that is not a letter or a digit.
 _SPECIAL_CHARACTER_PATTERN = re.compile(r"[^A-Za-z0-9]")
@@ -53,33 +48,22 @@ def _validate_username(value: str) -> str:
     return value
 
 
-def _validate_register_password(value: str) -> str:
-    """Validate registration password length (requirements 1.4, 1.7)."""
-    if not value:
-        raise ValueError("password must not be empty")
-    if (
-        len(value) < REGISTER_PASSWORD_MIN_LENGTH
-        or len(value) > REGISTER_PASSWORD_MAX_LENGTH
-    ):
-        raise ValueError(
-            f"password must be between {REGISTER_PASSWORD_MIN_LENGTH} and "
-            f"{REGISTER_PASSWORD_MAX_LENGTH} characters"
+def _validate_password_bytes(value: str) -> str:
+    if len(value.encode("utf-8")) > PASSWORD_MAX_BYTES:
+        error = PydanticCustomError(
+            "password_too_long", "password must be at most {max_bytes} UTF-8 bytes",
+            {"max_bytes": PASSWORD_MAX_BYTES},
         )
+        # FastAPI includes the validation error's input in its 422 response.
+        raise ValidationError.from_exception_data("Password", [{"type": error, "input": "[redacted]"}])
     return value
 
 
+PasswordForHashing = Annotated[str, Field(min_length=8), AfterValidator(_validate_password_bytes)]
+
+
 def _validate_new_password(value: str) -> str:
-    """Validate password-change policy (requirements 4.1, 4.4)."""
-    if not value:
-        raise ValueError("new_password must not be empty")
-    if (
-        len(value) < NEW_PASSWORD_MIN_LENGTH
-        or len(value) > NEW_PASSWORD_MAX_LENGTH
-    ):
-        raise ValueError(
-            f"new_password must be between {NEW_PASSWORD_MIN_LENGTH} and "
-            f"{NEW_PASSWORD_MAX_LENGTH} characters"
-        )
+    """Validate the additional password-change complexity requirements."""
     if not re.search(r"[A-Z]", value):
         raise ValueError("new_password must contain at least one uppercase letter")
     if not re.search(r"[a-z]", value):
@@ -95,7 +79,7 @@ class RegisterRequest(BaseModel):
     """Registration payload: username + password with format/length validation."""
 
     username: str
-    password: str
+    password: PasswordForHashing
     captcha_id: str | None = None
     captcha_answer: str | None = None
 
@@ -103,11 +87,6 @@ class RegisterRequest(BaseModel):
     @classmethod
     def validate_username(cls, value: str) -> str:
         return _validate_username(value)
-
-    @field_validator("password")
-    @classmethod
-    def validate_password(cls, value: str) -> str:
-        return _validate_register_password(value)
 
 
 class LoginRequest(BaseModel):
@@ -131,7 +110,7 @@ class PasswordChangeRequest(BaseModel):
     """Password change payload: current password plus a policy-compliant new one."""
 
     current_password: str
-    new_password: str
+    new_password: PasswordForHashing
 
     @field_validator("current_password")
     @classmethod

@@ -116,6 +116,14 @@ export function goalStatusMeta(t, value) {
 
 const messageKey = (key) => ({ messageKey: key });
 
+const PASSWORD_MAX_BYTES = 72;
+
+export function isValidPasswordLength(password) {
+  // Match Python's character minimum (code points), and bcrypt's UTF-8 byte ceiling.
+  return password.length <= PASSWORD_MAX_BYTES && [...password].length >= 8
+    && new TextEncoder().encode(password).byteLength <= PASSWORD_MAX_BYTES;
+}
+
 export function authErrorDescriptor(error, isRegister) {
   if (error?.messageKey) {
     return {

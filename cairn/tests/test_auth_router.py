@@ -148,6 +148,18 @@ def test_register_password_too_short_returns_422(client):
     assert response.status_code == 422
 
 
+def test_register_rejects_75_byte_korean_password_with_field_error(client):
+    password = "한" * 25
+    response = register(client, password=password)
+
+    assert response.status_code == 422
+    error, = response.json()["detail"]
+    assert (error["type"], error["loc"]) == ("password_too_long", ["body", "password"])
+    assert error["ctx"]["max_bytes"] == 72
+    assert password not in response.text
+    assert client.get("/api/auth/me").status_code == 401
+
+
 def test_register_invalid_username_format_returns_422(client):
     response = register(client, username="bad name!")  # space + '!'
     assert response.status_code == 422
@@ -386,6 +398,29 @@ def test_password_change_updates_hash_with_correct_current_password(client):
     import bcrypt
 
     assert bcrypt.checkpw(VALID_NEW_PASSWORD.encode(), new_hash.encode())
+
+
+@pytest.mark.parametrize("new_password", ["한" * 25, "Aa1!" + "x" * 69], ids=["75-byte-korean", "73-byte-ascii"])
+def test_password_change_rejects_overlong_utf8_without_replacing_password(client, new_password):
+    assert register(client).status_code == 201
+    response = change_password(client, VALID_PASSWORD, new_password)
+
+    assert response.status_code == 422
+    error, = response.json()["detail"]
+    assert (error["type"], error["loc"]) == ("password_too_long", ["body", "new_password"])
+    assert error["ctx"]["max_bytes"] == 72
+    assert new_password not in response.text
+    assert login(client, password=VALID_PASSWORD).status_code == 200
+
+
+def test_register_and_change_accept_exactly_72_utf8_bytes(client):
+    password = "한" * 24
+    new_password = "Aa1!xy" + "한" * 22
+    assert len(password.encode("utf-8")) == len(new_password.encode("utf-8")) == 72
+    assert register(client, password=password).status_code == 201
+    assert change_password(client, password, new_password).status_code == 204
+    assert login(client, password=new_password).status_code == 200
+    assert login(client, password=new_password[:-1] + "글").status_code == 401
 
 
 def test_password_change_with_wrong_current_password_is_rejected_and_no_change(client):
