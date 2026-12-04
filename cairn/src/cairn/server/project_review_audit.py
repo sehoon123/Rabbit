@@ -24,8 +24,12 @@ from cairn.server.project_review import ReviewHead, ReviewStateError, _is_identi
 
 AUDIT_CAPTURE_PATH = "/projects/{project_id}/review/v1/audit"
 AUDIT_PAGE_PATH = AUDIT_CAPTURE_PATH + "/{work_class}"
-AuditWorkClass = Literal["open_work", "quarantines", "unsuperseded_errors", "criterion_verifications"]
-AUDIT_WORK_CLASSES: tuple[AuditWorkClass, ...] = ("open_work", "quarantines", "unsuperseded_errors", "criterion_verifications")
+AuditWorkClass = Literal[
+    "open_work", "quarantines", "unsuperseded_errors", "criterion_verifications", "inconclusive_conclusions",
+]
+AUDIT_WORK_CLASSES: tuple[AuditWorkClass, ...] = (
+    "open_work", "quarantines", "unsuperseded_errors", "criterion_verifications", "inconclusive_conclusions",
+)
 AUDIT_PAGE_ROWS = 32
 AUDIT_PAGE_BYTES = 16 * 1024
 AUDIT_COPY_TTL_SECONDS = 300
@@ -107,6 +111,11 @@ _ERROR_ROWS_SQL = """
         substr(CAST(description AS BLOB), 1, :excerpt), length(CAST(description AS BLOB)) > :excerpt
     FROM facts WHERE project_id = :project AND kind = 'execution_error'
 """
+# A typed Fact counts only when it is the recorded outcome of its own concluded Step.
+INCONCLUSIVE_CONCLUSIONS_SQL = """
+    FROM steps s JOIN facts f ON f.project_id = s.project_id AND f.id = s.to_fact_id AND f.producer_step_id = s.id
+    WHERE s.project_id = :project AND s.concluded_at IS NOT NULL AND f.test_result = 'inconclusive'
+"""
 
 
 def capture_audit_projection(
@@ -177,6 +186,14 @@ def capture_audit_projection(
             criterion_id=verification.criterion_id, evidence_at=verification.evidence_at,
             recorded_at=verification.recorded_at, basis_kind=verification.basis_kind, basis_ref=verification.basis_ref,
         )
+    for step_id, fact_id, excerpt, truncated in conn.execute("""
+        SELECT CASE WHEN length(CAST(s.id AS BLOB)) BETWEEN 1 AND :id_bytes THEN s.id END,
+            CASE WHEN length(CAST(f.id AS BLOB)) BETWEEN 1 AND :id_bytes THEN f.id END,
+            substr(CAST(f.description AS BLOB), 1, :excerpt), length(CAST(f.description AS BLOB)) > :excerpt
+    """ + INCONCLUSIVE_CONCLUSIONS_SQL, params):
+        if not _is_identity(fact_id, max_bytes=_AUDIT_ID_BYTES):
+            raise ReviewStateError("invalid Fact ID in inconclusive conclusions")
+        append("inconclusive_conclusions", "inconclusive_conclusion", step_id, excerpt, truncated, fact_id=fact_id)
     return AuditProjection(
         AuditCutoff(project_created_at, head.project_epoch, head.event_seq, head.review_revision, captured_at),
         MappingProxyType({work: tuple(sorted(items, key=_ROW_ID)) for work, items in rows.items()}),

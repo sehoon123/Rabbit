@@ -68,14 +68,28 @@ Measured bytes use the real selector and frozen file encodings. The offline harn
 
 The byte limits alone do not guarantee a provider input envelope. In this offline proxy the 66 h and 89-goal shapes exceed the nominal budget after the main read even before optional rereads. These are measurements, not tuned outcomes or a basis for trimming required inputs. Provider-token admission and actual cache-aware costing need independent offline validation before any provider use.
 
-Reproduce from `cairn/` with the isolated venv and the cognition design file:
+Reproduce from `cairn/` in a clean checkout with its isolated venv. The
+[shipped default prompt](../cairn/src/cairn/dispatcher/prompts/default/decide.v5.md)
+matches the measured literal byte for byte. Verify the pinned digest and wrap
+those bytes in the fence expected by the offline measurement helper:
 
 ```sh
 .venv/bin/python -I -B - <<'PY'
+from hashlib import sha256
 from pathlib import Path
-import json, sys
+from tempfile import TemporaryDirectory
+import json
+import sys
+
 sys.path.insert(0, str(Path('tests/cairn_y_core').resolve()))
 from test_decision_review_budget import measure_budget
-print(json.dumps(measure_budget(Path('/tmp/rabbit-arch-cognition-astra.md')), indent=2))
+
+prompt = Path('src/cairn/dispatcher/prompts/default/decide.v5.md').read_bytes()
+if sha256(prompt).hexdigest() != 'd3d98fdd9039c13b1f104b025ed1cba202121754e61e529cf50a0f7c09d700dc':
+    raise SystemExit('The default prompt does not match the measurement pin')
+with TemporaryDirectory(prefix='rabbit-p14-budget-') as scratch:
+    design = Path(scratch) / 'prompt.md'
+    design.write_bytes(b'```text\n' + prompt + b'```\n')
+    print(json.dumps(measure_budget(design), indent=2))
 PY
 ```

@@ -10,10 +10,12 @@ import pytest
 
 from cairn.server import db, project_review_audit as audit
 from cairn.server.app import app
+from cairn.server.project_review_report import REVIEW_REPORT_MAX_BYTES, REVIEW_REPORT_SAMPLE_LIMIT
 from cairn.server.routers import project_review as router
 from cairn.server.routers.auth import SESSION_COOKIE_NAME
 from test_evidence_conditions import _relation
-from test_project_review_admission import _START, _authority, _enroll, _project, _step, _stop
+from test_project_review_acceptance_traces import _conclusion
+from test_project_review_admission import _START, _authority, _claim, _enroll, _identity, _project, _release, _step, _stop
 from test_project_review_operator import _REVIEWED, _bind_evidence, _checked_command, _command, _latch, clients
 
 
@@ -116,8 +118,9 @@ def test_review_audit_fixed_pages_order_totals_excerpts_and_all_work_classes(cli
     assert report["step_blockers"]["dispatcher_reconciliation_sample_complete"] is False
     assert report["audit"]["capture_path"] == _capture_path(project_id)
     capture = _capture(operator, project_id)
-    assert capture["work_classes"] == [*ids, "criterion_verifications"]
+    assert capture["work_classes"] == [*ids, "criterion_verifications", "inconclusive_conclusions"]
     assert _drill(operator, capture, "criterion_verifications", expected_total=0) == ([], [0])
+    assert _drill(operator, capture, "inconclusive_conclusions", expected_total=0) == ([], [0])
     for work, expected_ids in ids.items():
         items, sizes = _drill(operator, capture, work, expected_total=count)
         assert [item["id"] for item in items] == expected_ids
@@ -130,6 +133,64 @@ def test_review_audit_fixed_pages_order_totals_excerpts_and_all_work_classes(cli
             assert items[1]["status"] == "retired_by_goal" and items[2]["status"] == "claimed"
         if work == "quarantines":
             assert all(item["status"] == "quarantined" for item in items)
+    assert _authority(project_id) == before
+
+
+def test_review_report_and_audit_count_and_link_only_recorded_inconclusive_conclusions(clients):
+    internal, operator = clients
+    project_id, other = _project(internal), _project(internal, "other")
+
+    def conclude(project, result, *, replay=False):
+        step_id = _step(internal, project)
+        claim = _claim(internal, project, f"claim-{step_id}", step_id=step_id)
+        assert claim.status_code == 200, claim.text
+        path = f"/projects/{project}/steps/{step_id}/conclude"
+        headers, payload = _identity(claim, f"conclude-{step_id}"), _conclusion(result)
+        response = internal.post(path, headers=headers, json=payload)
+        assert response.status_code == 200, response.text
+        if replay:
+            repeated = internal.post(path, headers=headers, json=payload)
+            assert repeated.content == response.content
+            assert repeated.headers["X-Rabbit-Receipt-Replayed"] == "true"
+        return {"step_id": step_id, "fact_id": response.json()["fact"]["id"]}
+
+    count = audit.AUDIT_PAGE_ROWS + 2
+    links = sorted(
+        (conclude(project_id, "inconclusive", replay=i == 0) for i in range(count)),
+        key=lambda link: link["step_id"],
+    )
+    conclude(project_id, "supported")
+    conclude(project_id, "execution_error")
+    conclude(other, "inconclusive")
+    released = _step(internal, project_id)
+    claim = _claim(internal, project_id, "released-claim", step_id=released)
+    assert claim.status_code == 200, claim.text
+    assert _release(internal, project_id, claim, "release", step_id=released).status_code == 200
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # A typed Fact alone is not a conclusion unless it is linked as the Step outcome.
+        conn.execute(
+            "INSERT INTO facts (id, project_id, description, kind, created_at, producer_step_id, test_result) "
+            "VALUES ('f-unlinked', ?, 'Unlinked fixture', 'observation', ?, ?, 'inconclusive')",
+            (project_id, _START, released),
+        )
+        _enroll(conn, project_id)
+    before = _authority(project_id)
+    report = operator.get(f"/projects/{project_id}/review/v1")
+    assert report.status_code == 200, report.text
+    assert len(report.content) <= REVIEW_REPORT_MAX_BYTES
+    assert report.json()["inconclusive_conclusions"] == {
+        "items": links[:REVIEW_REPORT_SAMPLE_LIMIT], "total": count, "limit": REVIEW_REPORT_SAMPLE_LIMIT, "partial": True,
+    }
+    capture = _capture(operator, project_id)
+    items, pages = _drill(operator, capture, "inconclusive_conclusions", expected_total=count)
+    assert pages == [audit.AUDIT_PAGE_ROWS, 2]
+    assert items == [
+        {"record_kind": "inconclusive_conclusion", "id": link["step_id"], "fact_id": link["fact_id"],
+         "description_excerpt": "Offline fixture check", "description_truncated": False}
+        for link in links
+    ]
+    assert _page(internal, project_id, capture["snapshot"], "inconclusive_conclusions").status_code == 403
     assert _authority(project_id) == before
 
 

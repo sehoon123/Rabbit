@@ -35,7 +35,12 @@ from cairn.server.project_review import (
     root_progress_from_time,
     trip_timing,
 )
-from cairn.server.project_review_audit import AUDIT_CAPTURE_PATH, AUDIT_PAGE_PATH, AUDIT_WORK_CLASSES
+from cairn.server.project_review_audit import (
+    AUDIT_CAPTURE_PATH,
+    AUDIT_PAGE_PATH,
+    AUDIT_WORK_CLASSES,
+    INCONCLUSIVE_CONCLUSIONS_SQL,
+)
 from cairn.server.project_review_storage import retained_storage_report
 
 if TYPE_CHECKING:
@@ -194,6 +199,21 @@ def _step_blocker_reports(conn: sqlite3.Connection, head: ReviewHead) -> dict:
     }
 
 
+def _inconclusive_conclusion_reports(conn: sqlite3.Connection, head: ReviewHead) -> dict:
+    params = {"project": head.project_id, "limit": REVIEW_REPORT_SAMPLE_LIMIT}
+    (total,) = conn.execute("SELECT COUNT(*) " + INCONCLUSIVE_CONCLUSIONS_SQL, params).fetchone()
+    rows = conn.execute("""
+        SELECT CASE WHEN length(CAST(s.id AS BLOB)) BETWEEN 1 AND 128 THEN s.id END,
+            CASE WHEN length(CAST(f.id AS BLOB)) BETWEEN 1 AND 128 THEN f.id END
+    """ + INCONCLUSIVE_CONCLUSIONS_SQL + " ORDER BY s.id LIMIT :limit", params)
+    items = []
+    for step_id, fact_id in rows:
+        if not _is_identity(step_id) or not _is_identity(fact_id):
+            raise ReviewStateError("invalid Step or Fact ID in inconclusive conclusions")
+        items.append({"step_id": step_id, "fact_id": fact_id})
+    return _sample(items, total)
+
+
 def render_review_report(
     conn: sqlite3.Connection, head: ReviewHead, *, project_status: str, project_created_at: str,
     lifecycle_blockers: list[str], now: str | None,
@@ -221,6 +241,7 @@ def render_review_report(
         },
         "root_progress": _root_reports(conn, head, observed_at),
         "step_blockers": _step_blocker_reports(conn, head),
+        "inconclusive_conclusions": _inconclusive_conclusion_reports(conn, head),
         "lifecycle_blockers": lifecycle_blockers,
     }
     if no_progress_requests:

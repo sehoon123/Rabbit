@@ -138,9 +138,12 @@ def test_project_review_report_is_bounded_at_k_zero_without_loading_graph_or_his
     @contextmanager
     def only_compact_reads():
         with db.get_conn() as conn:
-            conn.set_authorizer(lambda action, table, *_: (
+            conn.set_authorizer(lambda action, table, column, *_: (
                 sqlite3.SQLITE_DENY
-                if action == sqlite3.SQLITE_READ and table in {"events", "facts", "receipts", "artifacts"}
+                if action == sqlite3.SQLITE_READ and (
+                    table in {"events", "receipts", "artifacts"}
+                    or table == "facts" and column not in {"id", "project_id", "producer_step_id", "test_result"}
+                )
                 else sqlite3.SQLITE_OK
             ))
             yield conn
@@ -160,13 +163,16 @@ def test_project_review_report_is_bounded_at_k_zero_without_loading_graph_or_his
         "api_version", "project_id", "project_epoch", "project_status", "event_seq", "state", "review_revision",
         "last_evaluated_utc", "coverage_started_utc", "coverage_start_event_seq", "fresh_claims_since_coverage",
         "policy", "fresh_claim_limit", "elapsed_limit_seconds", "observed_at", "holds", "root_progress",
-        "step_blockers", "lifecycle_blockers", "storage", "audit",
+        "step_blockers", "inconclusive_conclusions", "lifecycle_blockers", "storage", "audit",
     }
     assert report["storage"] == {"status": "unconfigured", "measurement": None}
+    assert report["inconclusive_conclusions"] == {
+        "items": [], "total": 0, "limit": REVIEW_REPORT_SAMPLE_LIMIT, "partial": False,
+    }
     assert report["audit"] == {
         "capture_method": "POST", "capture_path": _review_path(project_id) + "/audit",
         "page_path_template": _review_path(project_id) + "/audit/{work_class}",
-        "work_classes": ["open_work", "quarantines", "unsuperseded_errors", "criterion_verifications"],
+        "work_classes": ["open_work", "quarantines", "unsuperseded_errors", "criterion_verifications", "inconclusive_conclusions"],
     }
     assert (report["state"], report["review_revision"], report["observed_at"]) == ("held", 2, _REVIEWED)
     assert report["coverage_started_utc"] == _START

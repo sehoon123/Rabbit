@@ -5,9 +5,9 @@ suppression, not permission. V16 installs the server-owned membership marker
 but enrolls no project. The [offline enrollment procedure](v14-release-procedure.md#enrollment-day-explicit-opt-in-offline)
 owns explicit enrollment with an operator-attested coverage cut.
 Membership survives until whole-project deletion and is independent
-of the review ledger. An absent marker after a successful lookup preserves legacy
-behavior; unreadable membership or missing/invalid governed coverage denies fresh
-work. An `observed` head is not itself authorization.
+of the review ledger. An absent marker after a successful lookup bypasses the
+review admission brake; unreadable membership or missing/invalid governed
+coverage denies fresh work. An `observed` head is not itself authorization.
 
 ## P3 server route matrix
 
@@ -73,7 +73,8 @@ Host-bound commands keep host-only ownership checks. The compatibility,
 completion, creation, publication and PATCH routes that already accept both
 host and session credentials enforce the same refusal for both. Receipt
 validation stays ahead of the fresh-work check; replay neither clears a hold
-nor grants another write. Ungoverned projects retain their existing behavior.
+nor grants another write. These review fences do not apply without membership;
+see the P7 matrix for the intentional exceptions to unenrolled live parity.
 
 ### Preserved release, evidence and negative-only lanes
 
@@ -141,12 +142,24 @@ The server refuses the next fresh command, including the independent heartbeat
 immediately before process release. The dispatcher view, latch and cancellation
 are defense in depth, not an atomic fence on an already-started or concurrently
 releasing external process. No Stop or cleanup receipt is manufactured by the
-dispatcher. The Stop reservation is in memory: after an unconfirmed Stop
-and a restart, a still-active held instance may send once with the same key
-and expected epoch. The server can apply the missing transition or replay it
-without another effect. P13 owns the full containment race and restart suite.
+dispatcher. A timeout or 503 consumes the in-memory Stop reservation for that
+instance and epoch; the same dispatcher process does not resend after recovery.
+If the request never reached the server, the project remains active and held.
+Read current lifecycle and epoch; if still active and held, use the existing
+manual authenticated Stop (`PUT /projects/{id}/status` with `stopped`) against
+that epoch. Escalate if Stop or external exit cannot be confirmed, and keep
+fresh work fenced. A restarted dispatcher with a confirmed active hold may
+resubmit once with the same key and expected epoch. The server can apply the
+missing transition or replay it without another effect. Neither Stop nor a
+returned task proves cleanup. P13 owns the containment race and restart suite.
 
 ## P7 completed-Goal and availability route matrix
+
+**Unenrolled parity exceptions.** P7's completed-Goal fresh claim denial
+(`409 STEP_GOAL_COMPLETED`) and associated availability counts apply even
+without membership. The project list also serializes `project_review_held: false`
+for unenrolled projects. The byte-identical regression covers frozen Decision
+snapshot and Apply receipt bytes, not live responses or fresh Execute eligibility.
 
 | Server path | Fresh denial / live availability | Replay / preservation | Source anchor |
 | --- | --- | --- | --- |
@@ -222,6 +235,12 @@ receipt; unavailable/backward time produces `null` ages and visibility.
   takes priority over review retirement, then completed/invalid Goal binding.
   `lifecycle_blockers` retains the existing base cleanup/reconciliation signals.
   This is a compact sample, not P11's exhaustive audit copy or planner input.
+- `inconclusive_conclusions`: exact `total` and up to 16 `step_id` / `fact_id`
+  links by Step ID, with `limit` and `partial`. Each row is a concluded Step
+  linked to its recorded `inconclusive` outcome Fact, including retained
+  conclusions before enrollment. This counts recorded conclusions, not
+  attempts, claim charges, or progress. The P11 audit class lists the full
+  set when a copy fits its capacity limits.
 
 The frontend accepts the separate `availability_blockers` review denial in a
 lifecycle response. If `project_review_required` is present, it requires
@@ -257,8 +276,9 @@ It contains no planner or evidence text.
 A governed staged Apply emits an advisory server warning at **26,214 UTF-8
 bytes**, using the selected-v4 cumulative required prefix with component counts
 before optional fitting. This does not change required or optional planner
-bytes, change a limit, or itself record a hold. Retained storage and audit
-paging are P11.
+bytes, change a limit, or itself record a hold. The P9 record's 2.4 ms median
+at the 10,000-Fact shape was an in-memory verification measurement, not
+end-to-end Apply latency. Retained storage and audit paging are P11.
 
 ## P10 dispatcher context capacity matrix
 
@@ -275,7 +295,7 @@ paging are P11.
 | Existing reviewed fresh-authority paths and independent review watchdog | With an explicit storage policy, measure already retained bytes for governed project instances. A warning is advisory. At or above the hard limit, verified bytes (including a known lower bound) latch `storage_high_water` in a separate review record. The fresh path commits the hold before returning non-retryable `409 PROJECT_REVIEW_REQUIRED` with `hold_persisted: true`. A clock, policy, or write fault that prevents confirmation is not a durable hold. | No fresh write on the refused path; prior receipt replay, Stop, cleanup and operator disposition retain their own checks. No deletion, pruning, archiving, synthetic event or limit reset. A stored hold remains authoritative after a smaller measurement or policy change. |
 | `GET /projects/{id}/review/v1` | Session-only report adds `storage` (latest observed component bytes/unknowns) and `audit` (capture and page paths). An existing storage hold's `basis.storage` gives the version, `retained_total` component, observed bytes, limit, lower-bound flag, measurement seam, time and project instance. | No scan of filesystem evidence, no storage measurement or mutation on report reads. Current observation is separate from the durable first occurrence. Existing P8 samples still say `partial` when truncated. |
 | `POST /projects/{id}/review/v1/audit` | Session operator captures a complete compact projection of one committed SQLite read snapshot. Access is scoped to governed membership and the authenticated session. Returns the snapshot ID, cutoff and supported work classes. | Capture can scan within its own read transaction, but cannot become a planner input, load Decision context or replay authority. Returns explicit capacity refusal rather than a silently sampled copy. No graph or review mutation. |
-| `GET /projects/{id}/review/v1/audit/{work_class}?snapshot=…[&cursor=…]` | The same authenticated session pages `open_work`, `quarantines`, `unsuperseded_errors`, or `criterion_verifications` in stable ID order. At most **32 rows** and **16 KiB UTF-8** per response. Continue with `next_cursor`; a null cursor ends the list. | No source-table scan, offsets or recounts per page. A cursor is specific to its copy and class. Every page gives the same cutoff, exact total or explicit unknown and candidate count. These lists are not sampled (`partial: false`). Bounded excerpts include `description_truncated` and the original record kind and ID for restricted operator lookup. |
+| `GET /projects/{id}/review/v1/audit/{work_class}?snapshot=…[&cursor=…]` | The same authenticated session pages `open_work`, `quarantines`, `unsuperseded_errors`, `criterion_verifications`, or `inconclusive_conclusions` in stable ID order. At most **32 rows** and **16 KiB UTF-8** per response. Continue with `next_cursor`; a null cursor ends the list. | No source-table scan, offsets or recounts per page. A cursor is specific to its copy and class. Every page gives the same cutoff, exact total or explicit unknown and candidate count. These lists are not sampled (`partial: false`). Bounded excerpts include `description_truncated` and the original record kind and ID for restricted operator lookup. |
 
 **Storage policy.** Set the server environment variable `CAIRN_RETAINED_STORAGE_POLICY`
 only to a trusted, absolute JSON policy path. No policy is the default: no
@@ -297,18 +317,36 @@ UTF-8 SQLite Decide snapshots; current and archived dispatcher JSON journals;
 Execute graph YAML payloads (the exact persisted JSON value bytes are split
 out of journals, plus separately retained `graph.yaml` files); per-Step
 `evidence/<step-id>.md`; actual SQLite artifact BLOBs; and the staged test-history
-lookup manifest, lookup pages and index shards. Unrelated projects and earlier instances are not
-charged. It measures logical retained payload bytes, not SQLite page/WAL
-allocation, file-system block usage, or unscoped temporary storage. Filesystem
-sources are sampled read-only, independently of the SQLite transaction; a
-local transient directory not attributable to the instance, or a container
-without a configured read-only source, remains unknown. The storage check sees
-retained bytes before staging fresh work; a write can raise the next
-measurement. The P8 report exposes the latest in-process sample with
-`known_bytes` and nullable exact bytes per component, not a live disk scan.
-The durable hold is retained independently of this observation cache. Once
-operator review has started, new storage observations do not reopen it or
-change the existing monotone transitions.
+lookup manifest, lookup pages and index shards. SQLite accounting is scoped to
+the project, and journal records are checked for their project and instance.
+Notes and staged files are charged by matching filenames in the configured
+directories, not by checking their contents for an instance identity. Configure
+exclusive directories for each instance: validation does not check overlap
+across project mappings, so shared or reused directories can charge another
+project's or an earlier instance's bytes. Measurement is of logical retained
+payload bytes, not SQLite page/WAL allocation, file-system block usage, or
+unscoped temporary storage. Filesystem samples are read-only but not part of
+the SQLite snapshot; a transient directory not attributable to the instance,
+or a container without a configured read-only source, remains unknown.
+
+The storage check sees retained bytes before staging fresh work; a write can
+raise the next measurement. The P8 report exposes the latest in-process
+sample with `known_bytes` and nullable exact bytes per component, not a live
+disk scan. The cache keeps at most 256 project instances; an evicted sample
+reports `unmeasured` even without a restart. A warning is advisory, not a
+persistent notification. A durable hold is independent of this cache. New
+storage observations neither reopen operator review nor change the existing
+monotone transitions.
+
+**Known storage cost with the opt-in enabled.** Fresh governed admission and
+each watchdog member can read and decode the configured journal namespaces
+under SQLite's writer reservation before filtering records by project. A
+64-member page bounds projects, not bytes scanned, lock time, or interference
+with other writers (including those for unenrolled projects). An invalid
+policy can also log once per member on each pass without deduplication. Keep
+the opt-in off until scans are bounded and can run outside the writer reservation
+with a short recheck before persisting a hold, and repeated policy-failure logs
+are rate-limited. These mitigations are future work.
 
 **Audit consistency.** The first membership/instance lookup in the explicit
 SQLite `BEGIN` pins the committed snapshot, including WAL. Step classifications,
@@ -328,6 +366,11 @@ ones that no longer earn credit, ordered by revision. It gives `verified_revisio
 statement excerpt, evidence basis and time, and the original `recorded_at`.
 Retain the verification command receipt; the audit helps find its revision and
 is not a receipt replay or a statement that the evidence still earns credit.
+`inconclusive_conclusions` lists recorded conclusions, not attempts. Each row
+uses `record_kind: inconclusive_conclusion`, the Step ID as `id`, the linked
+outcome `fact_id`, and a bounded Fact excerpt. Its exact total is taken from
+the captured cut and does not depend on the supersession projection; the
+recorded outcome is historical, not a current evidence verdict.
 
 Copies are in-process, session-bound and non-cacheable: one capture at a
 time, up to four copies, 50,000 rows or 8 MiB of encoded row bodies per copy,

@@ -14,7 +14,7 @@ Three commit bodies misstate the source ID. The migration literals are authorita
 
 ## P16b evaluation denominator
 
-Commit `3e0def7` describes 120 unchanged repeats. In the deterministic mock evaluation, each arm had **120 comparable proposals, of which 60 were unchanged**. Selected-v4 admitted all 60 unchanged proposals; selected-v5 admitted none. Using all comparable proposals as the denominator, the admission rates for unchanged repeats were 60/120 and 0/120, respectively. See the [evaluation table](v16-shadow-evaluation.md#L63-L67) and the [metric calculation](../cairn/tests/cairn_y_core/shadow_evaluation_metrics.py#L68-L91).
+Commit `3e0def7` describes 120 unchanged repeats. In the deterministic mock evaluation, each arm had **120 comparable proposals, of which 60 were unchanged**. Selected-v4 admitted all 60 unchanged proposals; selected-v5 admitted none. Using all comparable proposals as the denominator, the admission rates for unchanged repeats were 60/120 and 0/120, respectively. See the [evaluation table](v16-shadow-evaluation.md#metric-table--deterministic-mock-not-model-driven) and the [metric calculation](../cairn/tests/cairn_y_core/shadow_evaluation_metrics.py#L68-L91).
 
 ## P14b backend gate
 
@@ -23,3 +23,9 @@ The P14b row should show **4,020 collected / 3,995 passed / 25 skipped** for its
 ## Release asset repair
 
 The final-gate review's release asset finding recorded that the release HTML referenced JavaScript and CSS that were absent from the deployment. A successful request for the HTML alone did not verify those assets. After the review, the matching assets were deployed operationally and both assets referenced by the HTML were verified from the release origin, as recorded in the post-review fix brief. This was a deployment repair, not a change to the frozen commits.
+
+Commit `fbc68f3` says every resource fetched at 200. In the
+[recorded new-release browser probe](v14-release-acceptance-evidence.md#cold-cache-browser-mount-observed-and-recorded),
+the assets returned 200 and the unauthenticated `/api/auth/me` request correctly
+returned 401. That mount did not verify functional equivalence of the old UI
+rebuild to its unavailable historical bundle.
