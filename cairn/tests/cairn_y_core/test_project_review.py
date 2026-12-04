@@ -507,7 +507,7 @@ def _charge(conn, *, now=_EVALUATED, kind="decide", disposition="fresh", root=No
 
 
 def _trip(conn, now, *, roots=(_ROOT_A,)):
-    return evaluate_progress_trip(_ledger(conn), unresolved_roots=roots, now=now)
+    return evaluate_progress_trip(conn, _ledger(conn), unresolved_roots=roots, now=now)
 
 
 def _hold(conn, basis, *, now=_DETECTED, reason="no_verified_progress"):
@@ -580,7 +580,7 @@ def test_review_claim_budget_counts_only_committed_fresh_claims(ledger_db) -> No
         conn.execute("BEGIN IMMEDIATE")
         ledger = _ledger(conn)
         assert (ledger.state, ledger.review_revision, ledger.fresh_claims_since_coverage) == ("held", 14, 12)
-        assert root_progress(ledger, root_incarnation=_ROOT_A, now=_CUTOFF).last_verified_progress_at == _BEFORE_CUTOFF
+        assert root_progress(conn, ledger, root_incarnation=_ROOT_A, now=_CUTOFF).last_verified_progress_at == _BEFORE_CUTOFF
         assert conn.execute("SELECT details_json FROM project_review_records WHERE kind = 'hold'").fetchone()[0] == (
             '{"charged_count":12,"coverage_start_event_seq":1,"coverage_started_utc":"2026-01-01T00:00:00Z",'
             '"due_at":"2026-01-01T03:59:59Z","policy":"project-review:v1","trigger":"claim_limit"}'
@@ -602,7 +602,7 @@ def test_evaluate_progress_trip_uses_final_clock_with_elapsed_first_at_equality(
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         ledger = _ledger(conn)
-        assert evaluate_progress_trip(ledger, unresolved_roots=(_ROOT_A,), now=_BEFORE_CUTOFF) is None
+        assert evaluate_progress_trip(conn, ledger, unresolved_roots=(_ROOT_A,), now=_BEFORE_CUTOFF) is None
         # Preparation ends at exactly the cutoff, before the prospective twelfth charge.
         assert _trip(conn, _CUTOFF) == ElapsedProgressTrip(_CUTOFF, _CUTOFF, _ROOT_A, _COVERAGE, "observation_age")
         assert _ledger(conn).fresh_claims_since_coverage == 11
@@ -639,10 +639,10 @@ def test_root_progress_keeps_evidence_time_unknown_history_and_roots_separate(le
             root_incarnation="old-root", evidence_at=pre_cut, basis_kind="signed_offline", basis_ref="b" * 64,
         ), now=review_time) == "recorded"
         ledger = _ledger(conn)
-        assert root_progress(ledger, root_incarnation=_ROOT_A, now=_CUTOFF) == RootProgress(_EVALUATED, 12600, 14400)
-        assert root_progress(ledger, root_incarnation=_ROOT_B, now=_CUTOFF) == RootProgress(None, None, 14400)
-        assert root_progress(ledger, root_incarnation="old-root", now=_CUTOFF) == RootProgress(pre_cut, 14401, 14400)
-        assert root_progress(_ledger(conn, "other"), root_incarnation=_ROOT_A, now=_CUTOFF) == RootProgress(None, None, 14400)
+        assert root_progress(conn, ledger, root_incarnation=_ROOT_A, now=_CUTOFF) == RootProgress(_EVALUATED, 12600, 14400)
+        assert root_progress(conn, ledger, root_incarnation=_ROOT_B, now=_CUTOFF) == RootProgress(None, None, 14400)
+        assert root_progress(conn, ledger, root_incarnation="old-root", now=_CUTOFF) == RootProgress(pre_cut, 14401, 14400)
+        assert root_progress(conn, _ledger(conn, "other"), root_incarnation=_ROOT_A, now=_CUTOFF) == RootProgress(None, None, 14400)
         assert _trip(conn, _CUTOFF, roots=(_ROOT_A,)) is None
         assert _trip(conn, _CUTOFF, roots=(_ROOT_A, _ROOT_B)) == (
             ElapsedProgressTrip(_CUTOFF, _CUTOFF, _ROOT_B, _COVERAGE, "observation_age")
@@ -654,7 +654,7 @@ def test_root_progress_keeps_evidence_time_unknown_history_and_roots_separate(le
             ElapsedProgressTrip(_DETECTED, _DETECTED, _ROOT_A, _EVALUATED, "verified_progress")
         )
         for bad_clock in (None, _EVALUATED, "2026-01-01T04:00:60Z"):
-            assert root_progress(ledger, root_incarnation=_ROOT_A, now=bad_clock) == RootProgress(_EVALUATED, None, None)
+            assert root_progress(conn, ledger, root_incarnation=_ROOT_A, now=bad_clock) == RootProgress(_EVALUATED, None, None)
             with pytest.raises(ReviewStateError, match="review clock"):
                 _trip(conn, bad_clock)
         assert _ledger(conn).last_evaluated_utc == review_time
@@ -699,16 +699,16 @@ def test_verify_and_revoke_criterion_are_idempotent_without_recrediting(ledger_d
         assert _overlay_rows(conn) == before
         assert text.encode("utf-8") in before[1][0][5].encode("utf-8")
         assert _verify(conn, second, now=_DETECTED) == "recorded"
-        assert root_progress(_ledger(conn), root_incarnation=_ROOT_A, now=_DETECTED).last_verified_progress_at == _CUTOFF
+        assert root_progress(conn, _ledger(conn), root_incarnation=_ROOT_A, now=_DETECTED).last_verified_progress_at == _CUTOFF
         assert _revoke(conn, 2) == "recorded"
-        assert root_progress(_ledger(conn), root_incarnation=_ROOT_A, now=_DETECTED).last_verified_progress_at == _EVALUATED
+        assert root_progress(conn, _ledger(conn), root_incarnation=_ROOT_A, now=_DETECTED).last_verified_progress_at == _EVALUATED
         assert _revoke(conn, 2, now=_LATER) == "already_revoked"
         assert _verify(conn, second, now=_LATER) == "already_recorded"  # Revoked pair cannot restore credit.
         assert _ledger(conn).review_revision == 3
         assert _revoke(conn, 1) == "recorded"
-        assert root_progress(_ledger(conn), root_incarnation=_ROOT_A, now=_DETECTED) == RootProgress(None, None, 16200)
+        assert root_progress(conn, _ledger(conn), root_incarnation=_ROOT_A, now=_DETECTED) == RootProgress(None, None, 16200)
         assert _verify(conn, replace(second, basis_ref="c" * 64), now=_LATER) == "recorded"
-        assert root_progress(_ledger(conn), root_incarnation=_ROOT_A, now=_LATER).last_verified_progress_at == _CUTOFF
+        assert root_progress(conn, _ledger(conn), root_incarnation=_ROOT_A, now=_LATER).last_verified_progress_at == _CUTOFF
         assert _rows(conn, "project_review_records")[2][4:6] == ("criterion_revoked", '{"verified_revision":2}')
         assert _authority_rows(conn) == authority
 

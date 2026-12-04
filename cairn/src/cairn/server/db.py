@@ -1135,7 +1135,6 @@ V19_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V20_SCHEMA_VERSION = 20
-LATEST_SCHEMA_VERSION = V20_SCHEMA_VERSION
 V20_SOURCE_ID = "rabbit:project-review-clock-high-water:v20"
 V20_MIGRATION_STATEMENTS = (
     """CREATE TABLE project_review_clock (
@@ -1158,6 +1157,27 @@ V20_MIGRATION_STATEMENTS = (
 )
 V20_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V20_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
+V21_SCHEMA_VERSION = 21
+LATEST_SCHEMA_VERSION = V21_SCHEMA_VERSION
+V21_SOURCE_ID = "rabbit:project-review-closed-retraction:v21"
+_REVIEW_CLOSE_TRANSITION = "(OLD.state = 'under_review' AND NEW.state = 'closed' AND r.kind = 'review_closed')"
+V21_MIGRATION_STATEMENTS = (
+    V19_MIGRATION_STATEMENTS[0],
+    V19_MIGRATION_STATEMENTS[1].replace(
+        _REVIEW_CLOSE_TRANSITION,
+        _REVIEW_CLOSE_TRANSITION + """
+                            OR (OLD.state = 'closed' AND NEW.state = 'closed' AND r.kind = 'criterion_revoked'
+                                AND json_type(r.details_json, '$.verified_revision') = 'integer'
+                                AND json_extract(r.details_json, '$.verified_revision') BETWEEN 1 AND OLD.review_revision
+                                AND json_type(r.details_json, '$.retraction_event_seq') = 'integer'
+                                AND json_extract(r.details_json, '$.retraction_event_seq') BETWEEN 1 AND 9007199254740991)""",
+    ),
+)
+V21_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V21_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
 
@@ -1190,6 +1210,7 @@ MIGRATIONS = (
     Migration(V18_SCHEMA_VERSION, V18_SOURCE_ID, V18_MIGRATION_CHECKSUM, "_execute_v18_migration"),
     Migration(V19_SCHEMA_VERSION, V19_SOURCE_ID, V19_MIGRATION_CHECKSUM, "_execute_v19_migration"),
     Migration(V20_SCHEMA_VERSION, V20_SOURCE_ID, V20_MIGRATION_CHECKSUM, "_execute_v20_migration"),
+    Migration(V21_SCHEMA_VERSION, V21_SOURCE_ID, V21_MIGRATION_CHECKSUM, "_execute_v21_migration"),
 )
 
 
@@ -1424,6 +1445,11 @@ def _execute_v19_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v20_migration(conn: sqlite3.Connection) -> None:
     for statement in V20_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v21_migration(conn: sqlite3.Connection) -> None:
+    for statement in V21_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 

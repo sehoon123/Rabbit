@@ -248,12 +248,14 @@ def _apply_review_command(
                 (project_id, body.root_incarnation),
             ).fetchone() is None:
                 raise ReviewStateError("criterion verification requires a root in this project under review")
-            evidence_at, validity = read_operator_review_evidence(conn, project_id, body.evidence_event_seq)
+            evidence = read_operator_review_evidence(
+                conn, project_id, body.evidence_event_seq, through_event_seq=submission.ledger.event_seq,
+            )
             outcome = verify_criterion(
                 conn, project_id=project_id, actor_id=actor_id, recorded_at=recorded_at, submission=submission,
                 attestation=CriterionAttestation(
-                    project_id, body.root_incarnation, body.criterion_id, evidence_at,
-                    "authenticated_event", body.evidence_event_seq, validity, body.criterion_statement,
+                    project_id, body.root_incarnation, body.criterion_id, evidence.evidence_at,
+                    "authenticated_event", body.evidence_event_seq, evidence.validity, body.criterion_statement,
                 ),
             )
         else:

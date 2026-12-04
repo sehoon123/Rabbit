@@ -636,7 +636,9 @@ def test_creation_rechecks_authority_under_same_lock_against_stale_views(client,
         else:
             with db.get_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                trip = evaluate_progress_trip(read_review_ledger(conn, project_id=project_id), unresolved_roots=("g001",), now=_DUE)
+                trip = evaluate_progress_trip(
+                    conn, read_review_ledger(conn, project_id=project_id), unresolved_roots=("g001",), now=_DUE,
+                )
                 record_review_hold(conn, project_id=project_id, reason="no_verified_progress", detected_at=_DUE, basis=trip)
                 wrote.set()
                 assert commit.wait(5)

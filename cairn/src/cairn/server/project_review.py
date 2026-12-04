@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal, TypeGuard
 
+from fastapi import HTTPException
+
 from cairn.context_capacity import CapacityBasis
 from cairn.server.commands import IdempotencyConflict, canonical_json_bytes, strict_json_loads
 from cairn.server.project_review_storage import StorageHoldBasis
@@ -200,7 +202,7 @@ ReviewCommandKind = Literal[
     "review_started", "criterion_verified", "criterion_revoked", "work_disposition", "review_closed",
 ]
 WorkDisposition = Literal["same_reviewed_request_as", "retired_no_retry", "insufficient_evidence"]
-_REVIEW_COMMAND_RESULT_STATE = {
+_REVIEW_COMMAND_RESULT_STATE: dict[str, Literal["under_review", "closed"]] = {
     "review_started": "under_review", "criterion_verified": "under_review", "criterion_revoked": "under_review",
     "work_disposition": "under_review", "review_closed": "closed",
 }
@@ -210,11 +212,7 @@ MAX_CLOSURE_DISPOSITION_BYTES = 512
 
 @dataclass(frozen=True)
 class CriterionAttestation:
-    """Validated externally by an independent reviewer, not supplied by a worker or model.
-
-    The caller attests the predeclared criterion, stable root incarnation, and validity
-    and time of the authenticated event (event_seq) or signed offline evidence (SHA-256).
-    """
+    """Reviewer-supplied criterion and evidence basis; independence and prior declaration are not server checks."""
 
     project_id: str
     root_incarnation: str
@@ -222,13 +220,14 @@ class CriterionAttestation:
     evidence_at: str
     basis_kind: Literal["authenticated_event", "signed_offline"]
     basis_ref: int | str
-    validity: Literal["current", "superseded", "conflicted", "retracted"]
+    validity: Literal["current", "superseded", "conflicted", "retracted", "bound_generation_stale"]
     criterion_statement: str | None = None
 
 
 @dataclass(frozen=True)
 class VerifiedCriterion:
     review_revision: int
+    recorded_at: str
     root_incarnation: str
     criterion_id: str
     evidence_at: str
@@ -372,8 +371,35 @@ def _active_criteria(ledger: ReviewLedger) -> Iterable[VerifiedCriterion]:
     return (item for item in ledger.verifications if item.review_revision not in ledger.revoked_revisions)
 
 
-def root_progress(ledger: ReviewLedger, *, root_incarnation: str, now: str | None) -> RootProgress:
-    return root_progress_from_time(ledger, _last_verified_progress_at(_active_criteria(ledger), root_incarnation), now)
+def effective_criterion_progress(
+    conn: sqlite3.Connection, *, project_id: str, through_event_seq: int, criteria: Iterable[VerifiedCriterion],
+) -> dict[str, str]:
+    """Find the most recent still-valid evidence time per root among non-revoked verifications."""
+    from cairn.server.evidence import read_evidence_binding_state
+
+    latest: dict[str, str] = {}
+    for item in criteria:
+        if item.evidence_at <= latest.get(item.root_incarnation, ""):
+            continue
+        if item.basis_kind == "authenticated_event":
+            try:
+                binding = read_evidence_binding_state(conn, project_id, item.basis_ref, through_event_seq=through_event_seq)
+            except HTTPException as exc:
+                raise ReviewStateError("criterion binding validity is unavailable") from exc
+            if binding is not None and binding.validity != "current":
+                continue
+        latest[item.root_incarnation] = item.evidence_at
+    return latest
+
+
+def root_progress(
+    conn: sqlite3.Connection, ledger: ReviewLedger, *, root_incarnation: str, now: str | None,
+) -> RootProgress:
+    latest = effective_criterion_progress(
+        conn, project_id=ledger.project_id, through_event_seq=ledger.event_seq,
+        criteria=(item for item in _active_criteria(ledger) if item.root_incarnation == root_incarnation),
+    )
+    return root_progress_from_time(ledger, latest.get(root_incarnation), now)
 
 
 def root_progress_from_time(head: ReviewHead, last_verified: str | None, now: str | None) -> RootProgress:
@@ -409,7 +435,7 @@ def _first_progress_trip(
 
 
 def evaluate_progress_trip(
-    ledger: ReviewLedger, *, unresolved_roots: Iterable[str], now: str | None,
+    conn: sqlite3.Connection, ledger: ReviewLedger, *, unresolved_roots: Iterable[str], now: str | None,
 ) -> ClaimBudgetTrip | ElapsedProgressTrip | None:
     """Evaluate due at equality, without mutation or an authority result.
 
@@ -420,16 +446,18 @@ def evaluate_progress_trip(
     """
     if not _is_review_clock(now, ledger):
         raise ReviewStateError("unavailable or backward review clock")
-    latest: dict[str, str] = {}
-    for item in _active_criteria(ledger):
-        if item.evidence_at > latest.get(item.root_incarnation, ""):
-            latest[item.root_incarnation] = item.evidence_at
-    roots = []
+    roots: set[str] = set()
     for root in unresolved_roots:
         if not _is_identity(root):
             raise ReviewStateError("invalid observed root incarnation")
-        roots.append((root, latest.get(root)))
-    return _first_progress_trip(ledger.coverage_started_utc, ledger.claim_budget_due_at, roots, now)
+        roots.add(root)
+    latest = effective_criterion_progress(
+        conn, project_id=ledger.project_id, through_event_seq=ledger.event_seq,
+        criteria=(item for item in _active_criteria(ledger) if item.root_incarnation in roots),
+    )
+    return _first_progress_trip(
+        ledger.coverage_started_utc, ledger.claim_budget_due_at, ((root, latest.get(root)) for root in roots), now,
+    )
 
 
 def trip_timing(
@@ -519,11 +547,25 @@ def _verification_from_details(
     ):
         raise ReviewStateError("invalid criterion identity or evidence time")
     if basis_kind == "authenticated_event" and _is_counter(ref) and 0 < ref <= event_seq:
-        return VerifiedCriterion(revision, root, criterion, evidence_at, "authenticated_event", ref, statement)
+        return VerifiedCriterion(revision, recorded_at, root, criterion, evidence_at, "authenticated_event", ref, statement)
     if (not operator_command and basis_kind == "signed_offline" and type(ref) is str
             and len(ref) == 64 and all(c in "0123456789abcdef" for c in ref)):
-        return VerifiedCriterion(revision, root, criterion, evidence_at, "signed_offline", ref, None)
+        return VerifiedCriterion(revision, recorded_at, root, criterion, evidence_at, "signed_offline", ref, None)
     raise ReviewStateError("invalid attested evidence reference")
+
+
+def projected_criterion_verification(
+    head: ReviewHead, revision: int, recorded_at: str, raw: bytes, operator_command: int,
+) -> VerifiedCriterion:
+    if (
+        not _is_counter(revision) or not 0 < revision <= head.review_revision
+        or not _is_canonical_utc_second(recorded_at) or not head.coverage_started_utc <= recorded_at <= head.last_evaluated_utc
+    ):
+        raise ReviewStateError("invalid projected criterion verification")
+    return _verification_from_details(
+        _decode_record_details(raw), revision=revision, recorded_at=recorded_at,
+        event_seq=head.event_seq, operator_command=bool(operator_command),
+    )
 
 
 def _is_claim_details(details: dict) -> bool:
@@ -591,21 +633,33 @@ def _review_project_instance(conn: sqlite3.Connection, project_id: str) -> str:
 
 
 def _hold_basis_from_prefix(
-    reason: HoldReason, details: dict, *, coverage_started: str, claim_due_at: str | None,
-    active: Iterable[VerifiedCriterion], recorded_at: str,
+    conn: sqlite3.Connection, head: ReviewHead, reason: HoldReason, details: dict, *,
+    claim_due_at: str | None, active: Iterable[VerifiedCriterion], recorded_at: str, event_seq: int,
 ) -> ClaimBudgetTrip | ElapsedProgressTrip | ReconciliationBasis | CapacityBasis:
     if reason == "context_capacity_exhausted":
         return _capacity_basis_from_details(details)
     if reason == "reconciliation_required":
         return ReconciliationBasis(details.get("observed_count"), details.get("sample_complete"))
+    roots = []
     if details.get("trigger") == "elapsed_limit":
         root = details.get("root_incarnation")
         if not _is_identity(root):
             raise ReviewStateError("invalid elapsed hold root")
-        roots = [(root, _last_verified_progress_at(active, root))]
-    else:
-        roots = []
-    trip = _first_progress_trip(coverage_started, claim_due_at, roots, recorded_at)
+        # Preserve old holds which counted all non-revoked verifications. For a hold
+        # based on current credit, re-evaluate at the hold's cut, never today's head.
+        historical = _first_progress_trip(
+            head.coverage_started_utc, claim_due_at, [(root, _last_verified_progress_at(active, root))], recorded_at,
+        )
+        if historical is not None and _hold_details(
+            head.coverage_started_utc, head.coverage_start_event_seq, historical,
+        ) == details:
+            return historical
+        latest = effective_criterion_progress(
+            conn, project_id=head.project_id, through_event_seq=event_seq,
+            criteria=(item for item in active if item.root_incarnation == root),
+        )
+        roots = [(root, latest.get(root))]
+    trip = _first_progress_trip(head.coverage_started_utc, claim_due_at, roots, recorded_at)
     if trip is None:
         raise ReviewStateError("no project review trip at the recorded time")
     return trip
@@ -665,6 +719,28 @@ def _validate_review_closure(details: dict) -> None:
         raise ReviewStateError("review closure requires a documented disposition")
 
 
+def _criterion_retraction_event_seq(
+    conn: sqlite3.Connection, head: ReviewHead, original: VerifiedCriterion, *, recorded_at: str,
+) -> int:
+    from cairn.server.evidence import read_operator_review_evidence
+
+    message = "closed review correction requires a retraction of the verified binding"
+    if original.basis_kind != "authenticated_event":
+        raise ReviewStateError(message)
+    try:
+        evidence = read_operator_review_evidence(
+            conn, head.project_id, original.basis_ref, through_event_seq=head.event_seq,
+        )
+    except HTTPException as exc:
+        raise ReviewStateError(message) from exc
+    if (
+        evidence.evidence_at != original.evidence_at or evidence.retraction_event_seq is None
+        or evidence.retracted_at is None or not original.recorded_at <= evidence.retracted_at <= recorded_at
+    ):
+        raise ReviewStateError(message)
+    return evidence.retraction_event_seq
+
+
 def read_review_ledger(conn: sqlite3.Connection, *, project_id: str) -> ReviewLedger:
     """Validate the immutable review prefix for authority and writes, not report rendering."""
     head = read_review_head(conn, project_id=project_id)
@@ -717,8 +793,8 @@ def read_review_ledger(conn: sqlite3.Connection, *, project_id: str) -> ReviewLe
                     )
                 else:
                     basis = _hold_basis_from_prefix(
-                        reason, details, coverage_started=head.coverage_started_utc, claim_due_at=claim_due_at,
-                        active=active.values(), recorded_at=last_at,
+                        conn, head, reason, details, claim_due_at=claim_due_at,
+                        active=active.values(), recorded_at=last_at, event_seq=held_seq,
                     )
                 if canonical_json_bytes(_hold_details(head.coverage_started_utc, head.coverage_start_event_seq, basis)) != raw:
                     raise ReviewStateError("invalid first-trip basis for project review hold")
@@ -733,6 +809,7 @@ def read_review_ledger(conn: sqlite3.Connection, *, project_id: str) -> ReviewLe
                 claim_due_at = last_at
         elif kind in (b"criterion_verified", b"criterion_revoked") and (
             (state == "observed" and not operator_command) or (state == "under_review" and operator_command)
+            or (state == "closed" and operator_command and kind == b"criterion_revoked")
         ):
             if kind == b"criterion_verified":
                 criterion = _verification_from_details(
@@ -748,8 +825,14 @@ def read_review_ledger(conn: sqlite3.Connection, *, project_id: str) -> ReviewLe
                 evidence_seen.add(criterion.evidence_identity)
             else:
                 original = details.get("verified_revision")
-                if (details.keys() != {"verified_revision"} or not _is_counter(original)
-                        or original not in verified or original in revoked):
+                if not _is_counter(original) or original not in verified or original in revoked:
+                    raise ReviewStateError("invalid criterion revocation in project review prefix")
+                expected_details = {"verified_revision": original}
+                if state == "closed":
+                    expected_details["retraction_event_seq"] = _criterion_retraction_event_seq(
+                        conn, head, verified[original], recorded_at=last_at,
+                    )
+                if canonical_json_bytes(expected_details) != raw:
                     raise ReviewStateError("invalid criterion revocation in project review prefix")
                 revoked.add(original)
                 del active[verified[original].identity]
@@ -858,20 +941,29 @@ def enroll_project_review(
     return ledger
 
 
+def _review_command_result_state(kind: str, *, records_retraction: bool) -> Literal["under_review", "closed"]:
+    if kind not in _REVIEW_COMMAND_RESULT_STATE:
+        raise ReviewStateError("invalid stored project review command")
+    if kind == "criterion_revoked" and records_retraction:
+        return "closed"
+    return _REVIEW_COMMAND_RESULT_STATE[kind]
+
+
 def _command_receipt(conn: sqlite3.Connection, submission: ReviewSubmission) -> ReviewCommandReceipt | None:
     row = conn.execute(
-        "SELECT review_revision, kind, recorded_at, request_hash FROM project_review_records "
+        "SELECT review_revision, kind, recorded_at, request_hash, "
+        "json_type(details_json, '$.retraction_event_seq') IS NOT NULL FROM project_review_records "
         "WHERE project_id = ? AND actor_id = ? AND submission_key_sha256 = ?",
         (submission.ledger.project_id, submission.actor_id, submission.submission_key_sha256),
     ).fetchone()
     if row is None:
         return None
-    revision, kind, recorded_at, request_hash = row
+    revision, kind, recorded_at, request_hash, records_retraction = row
     if request_hash != submission.request_hash:
         raise IdempotencyConflict("Review submission key already binds a different command")
-    if kind not in _REVIEW_COMMAND_RESULT_STATE:
-        raise ReviewStateError("invalid stored project review command")
-    return ReviewCommandReceipt(revision, kind, _REVIEW_COMMAND_RESULT_STATE[kind], recorded_at)
+    return ReviewCommandReceipt(
+        revision, kind, _review_command_result_state(kind, records_retraction=bool(records_retraction)), recorded_at,
+    )
 
 
 def prepare_review_submission(
@@ -921,7 +1013,7 @@ def _append_review_event(
     if submission is not None:
         if submission.ledger is not ledger or submission.actor_id != actor_id:
             raise ReviewStateError("review command does not match its submitted identity")
-        state = _REVIEW_COMMAND_RESULT_STATE[kind]
+        state = _review_command_result_state(kind, records_retraction="retraction_event_seq" in details)
         key, request_hash = submission.submission_key_sha256, submission.request_hash
     claims = ledger.fresh_claims_since_coverage + (kind == "claim_charged")
     raw = canonical_json_bytes(details)
@@ -969,6 +1061,7 @@ def _append_review_event(
 
 def _criterion_write_ledger(
     conn: sqlite3.Connection, project_id: str, actor_id: str, recorded_at: str, submission: ReviewSubmission | None,
+    *, allow_closed: bool = False,
 ) -> ReviewLedger:
     _require_write_transaction(conn)
     if submission is None:
@@ -976,7 +1069,10 @@ def _criterion_write_ledger(
         permitted = ledger.state == "observed" and _is_reviewer(actor_id)
     else:
         ledger = submission.ledger
-        permitted = ledger.state == "under_review" and ledger.project_id == project_id and submission.actor_id == actor_id
+        permitted = (
+            (ledger.state == "under_review" or (allow_closed and ledger.state == "closed"))
+            and ledger.project_id == project_id and submission.actor_id == actor_id
+        )
     if not permitted or not _is_review_clock(recorded_at, ledger):
         required_state = "observed coverage" if submission is None else "a project under review"
         raise ReviewStateError(f"criterion review requires {required_state}, a reviewer and a current clock")
@@ -987,7 +1083,7 @@ def verify_criterion(
     conn: sqlite3.Connection, *, project_id: str, actor_id: str, recorded_at: str, attestation: CriterionAttestation,
     submission: ReviewSubmission | None = None,
 ) -> Literal["recorded", "already_recorded", "already_satisfied"]:
-    """Append independent evidence credit; the caller owns BEGIN IMMEDIATE and rollback on error."""
+    """Append evidence credit; the caller owns BEGIN IMMEDIATE and rollback on error."""
     ledger = _criterion_write_ledger(conn, project_id, actor_id, recorded_at, submission)
     if attestation.project_id != project_id or attestation.validity != "current":
         raise ReviewStateError("criterion evidence is not current for this project instance")
@@ -1021,15 +1117,19 @@ def revoke_criterion(
     conn: sqlite3.Connection, *, project_id: str, actor_id: str, recorded_at: str, verified_revision: int,
     submission: ReviewSubmission | None = None,
 ) -> Literal["recorded", "already_revoked"]:
-    """Append a correction without granting new credit."""
-    ledger = _criterion_write_ledger(conn, project_id, actor_id, recorded_at, submission)
-    if not _is_counter(verified_revision) or not any(item.review_revision == verified_revision for item in ledger.verifications):
+    """Append a correction without granting new credit; after closure require a direct retraction."""
+    ledger = _criterion_write_ledger(conn, project_id, actor_id, recorded_at, submission, allow_closed=True)
+    original = next((item for item in ledger.verifications if item.review_revision == verified_revision), None)
+    if not _is_counter(verified_revision) or original is None:
         raise ReviewStateError("criterion revocation has no original verification")
     if verified_revision in ledger.revoked_revisions:
         return "already_revoked"
+    details = {"verified_revision": verified_revision}
+    if ledger.state == "closed":
+        details["retraction_event_seq"] = _criterion_retraction_event_seq(conn, ledger, original, recorded_at=recorded_at)
     _append_review_event(
         conn, ledger, kind="criterion_revoked", actor_id=actor_id, recorded_at=recorded_at,
-        details={"verified_revision": verified_revision}, submission=submission,
+        details=details, submission=submission,
     )
     return "recorded"
 
@@ -1134,7 +1234,7 @@ def record_review_hold(
         return "already_held"
     if reason == "no_verified_progress" and isinstance(basis, (ClaimBudgetTrip, ElapsedProgressTrip)):
         roots = (basis.root_incarnation,) if isinstance(basis, ElapsedProgressTrip) else ()
-        if evaluate_progress_trip(ledger, unresolved_roots=roots, now=detected_at) != basis:
+        if evaluate_progress_trip(conn, ledger, unresolved_roots=roots, now=detected_at) != basis:
             raise ReviewStateError("first-trip basis does not match the current ledger")
     elif reason == "context_capacity_exhausted" and isinstance(basis, CapacityBasis):
         if ledger.state not in ("observed", "held"):

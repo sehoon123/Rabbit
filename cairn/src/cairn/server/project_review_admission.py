@@ -162,7 +162,7 @@ def _observed_work_check(
 ) -> tuple[tuple[str, ...], str, ClaimBudgetTrip | ElapsedProgressTrip | None]:
     roots = _unresolved_roots(conn, project_id)
     now = _review_time(conn, ledger, retain=retain_clock)
-    return roots, now, evaluate_progress_trip(ledger, unresolved_roots=roots, now=now)
+    return roots, now, evaluate_progress_trip(conn, ledger, unresolved_roots=roots, now=now)
 
 
 def project_review_hold_confirmed(conn: sqlite3.Connection, project_id: str) -> bool:
@@ -298,7 +298,7 @@ class ProjectReviewAdmission:
         # Sample time after preparation and receipt verification, at the final
         # grant boundary. Provisional work is not allowed to survive a late trip.
         now = _review_time(conn, ledger, retain=False)
-        trip = evaluate_progress_trip(ledger, unresolved_roots=roots, now=now)
+        trip = evaluate_progress_trip(conn, ledger, unresolved_roots=roots, now=now)
         if trip is not None:
             conn.execute(f"ROLLBACK TO {_SAVEPOINT}")
         conn.execute(f"RELEASE {_SAVEPOINT}")
@@ -313,7 +313,9 @@ class ProjectReviewAdmission:
                 conn, project_id=project_id, recorded_at=now, claim_kind=work.claim_kind,
                 receipt_disposition="fresh", root_incarnation=root,
             )
-            trip = evaluate_progress_trip(read_review_ledger(conn, project_id=project_id), unresolved_roots=roots, now=now)
+            trip = evaluate_progress_trip(
+                conn, read_review_ledger(conn, project_id=project_id), unresolved_roots=roots, now=now,
+            )
             if trip is not None:
                 _record_trip(conn, project_id, trip)
 

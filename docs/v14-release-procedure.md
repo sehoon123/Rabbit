@@ -69,7 +69,9 @@ relying on the brake. Rehearse the command and readback on an isolated copy.
    guess, a historical graph snapshot, or a value derived from Facts, Steps or
    prior work. The event-sequence comparison is a fence, not proof there were
    no claims; some compatibility grants do not emit a graph claim event. The
-   operator attests coverage and quiescence, which the database cannot prove.
+   human operator is responsible for an honest coverage cut and independently
+   verified quiescence; the matching sequence and enrollment record do not
+   prove either.
 3. **Write and verify while offline.** Use the release CLI with the explicitly
    checked `CUT_EVENT_SEQ` and `CUT_UTC` values from step 2:
 
@@ -139,9 +141,18 @@ external process exited. Valid historical receipt and cleanup paths remain.
 From `held`, the session operator can inspect the report and audit, issue
 `review_started`, and use the [P8 review commands](v14-p3-project-review-admission.md#p8-operator-review-route-matrix)
 to attest or revoke a criterion under review, record dispositions and close.
-Use the current `expected_review_revision` and the command's `Idempotency-Key`.
-`held` → `under_review` → `closed` never clears the hold or re-arms admission;
-verified evidence and closure do not permit Resume or fresh work.
+Humans must establish that the criterion was declared beforehand, that the
+reviewer is independent of the evidence author, and that the evidence actually
+supports the criterion. The same session can create a binding and verify it;
+the server authenticates the event and checks the binding, not independence.
+Retain verification receipts. The paged `criterion_verifications` audit class
+lists the original `verified_revision` needed for revocation even when the
+binding is no longer credited. A later retraction removes credit from progress
+reads without another command. After closure, `criterion_revoked` can document
+that correction only if the server finds the exact successor retraction of the
+verified binding. Use the current `expected_review_revision` and the command's
+`Idempotency-Key`. Closure and post-closure correction never clear the hold or
+re-arm admission; neither permits Resume or fresh work.
 
 ## Matched-restore rehearsal (performed on isolated copies)
 

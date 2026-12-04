@@ -30,6 +30,8 @@ from cairn.server.project_review import (
     _is_identity,
     _is_review_clock,
     _storage_basis_from_details,
+    effective_criterion_progress,
+    projected_criterion_verification,
     root_progress_from_time,
     trip_timing,
 )
@@ -123,29 +125,33 @@ def _root_reports(conn: sqlite3.Connection, head: ReviewHead, observed_at: str |
         "SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'active') FROM goals "
         "WHERE project_id = ? AND parent_goal_id IS NULL", (head.project_id,),
     ).fetchone()
-    rows = conn.execute(
-        "WITH roots AS (SELECT id, status FROM goals WHERE project_id = :project AND parent_goal_id IS NULL "
-        " ORDER BY id LIMIT :limit), "
-        "revoked AS (SELECT json_extract(details_json, '$.verified_revision') AS original "
-        " FROM project_review_records WHERE project_id = :project AND kind = 'criterion_revoked' "
-        " AND review_revision <= :revision) "
-        "SELECT CASE WHEN length(CAST(g.id AS BLOB)) BETWEEN 1 AND 128 THEN g.id END, "
-        "CASE WHEN g.status IN ('active','completed') THEN g.status END, "
-        "MAX(CASE WHEN r.review_revision IS NOT NULL AND revoked.original IS NULL "
-        " THEN json_extract(r.details_json, '$.evidence_at') END) "
-        "FROM roots g LEFT JOIN project_review_records r ON r.project_id = :project "
-        " AND r.kind = 'criterion_verified' AND r.review_revision <= :revision "
-        " AND json_extract(r.details_json, '$.root_incarnation') = g.id "
-        "LEFT JOIN revoked ON revoked.original = r.review_revision GROUP BY g.id, g.status ORDER BY g.id",
-        {"project": head.project_id, "limit": REVIEW_REPORT_SAMPLE_LIMIT, "revision": head.review_revision},
-    )
-    items = []
-    for root, status, last in rows:
-        if not _is_identity(root) or status is None or (
-            last is not None and (not _is_canonical_utc_second(last) or last > head.last_evaluated_utc)
-        ):
-            raise ReviewStateError("invalid root progress projection")
-        items.append({"root_incarnation": root, "status": status, **asdict(root_progress_from_time(head, last, observed_at))})
+    roots = conn.execute(
+        "SELECT CASE WHEN length(CAST(id AS BLOB)) BETWEEN 1 AND 128 THEN id END, "
+        "CASE WHEN status IN ('active','completed') THEN status END FROM goals "
+        "WHERE project_id = ? AND parent_goal_id IS NULL ORDER BY id LIMIT ?", (head.project_id, REVIEW_REPORT_SAMPLE_LIMIT),
+    ).fetchall()
+    if any(not _is_identity(root) or status is None for root, status in roots):
+        raise ReviewStateError("invalid root progress projection")
+    latest = {}
+    if roots:
+        sampled = ", ".join("?" for _ in roots)
+        rows = conn.execute(
+            "WITH revoked AS (SELECT json_extract(details_json, '$.verified_revision') AS original "
+            " FROM project_review_records WHERE project_id = ? AND kind = 'criterion_revoked' AND review_revision <= ?) "
+            "SELECT r.review_revision, r.recorded_at, CAST(r.details_json AS BLOB), r.submission_key_sha256 IS NOT NULL "
+            "FROM project_review_records r LEFT JOIN revoked ON revoked.original = r.review_revision "
+            "WHERE r.project_id = ? AND r.kind = 'criterion_verified' AND r.review_revision <= ? "
+            f"AND revoked.original IS NULL AND json_extract(r.details_json, '$.root_incarnation') IN ({sampled})",
+            (head.project_id, head.review_revision, head.project_id, head.review_revision, *(root for root, _ in roots)),
+        )
+        latest = effective_criterion_progress(
+            conn, project_id=head.project_id, through_event_seq=head.event_seq,
+            criteria=(projected_criterion_verification(head, *row) for row in rows),
+        )
+    items = [
+        {"root_incarnation": root, "status": status, **asdict(root_progress_from_time(head, latest.get(root), observed_at))}
+        for root, status in roots
+    ]
     return _sample(items, total) | {"unresolved_total": unresolved}
 
 

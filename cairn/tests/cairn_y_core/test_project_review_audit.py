@@ -14,7 +14,7 @@ from cairn.server.routers import project_review as router
 from cairn.server.routers.auth import SESSION_COOKIE_NAME
 from test_evidence_conditions import _relation
 from test_project_review_admission import _START, _authority, _enroll, _project, _step, _stop
-from test_project_review_operator import _checked_command, _latch, clients
+from test_project_review_operator import _REVIEWED, _bind_evidence, _checked_command, _command, _latch, clients
 
 
 @pytest.fixture(autouse=True)
@@ -116,7 +116,8 @@ def test_review_audit_fixed_pages_order_totals_excerpts_and_all_work_classes(cli
     assert report["step_blockers"]["dispatcher_reconciliation_sample_complete"] is False
     assert report["audit"]["capture_path"] == _capture_path(project_id)
     capture = _capture(operator, project_id)
-    assert capture["work_classes"] == list(ids)
+    assert capture["work_classes"] == [*ids, "criterion_verifications"]
+    assert _drill(operator, capture, "criterion_verifications", expected_total=0) == ([], [0])
     for work, expected_ids in ids.items():
         items, sizes = _drill(operator, capture, work, expected_total=count)
         assert [item["id"] for item in items] == expected_ids
@@ -130,6 +131,42 @@ def test_review_audit_fixed_pages_order_totals_excerpts_and_all_work_classes(cli
         if work == "quarantines":
             assert all(item["status"] == "quarantined" for item in items)
     assert _authority(project_id) == before
+
+
+def test_review_audit_pages_verification_receipts_at_fixed_revision_even_after_revocation(clients, monkeypatch):
+    internal, operator = clients
+    project_id = _project(internal)
+    evidence_at = "2026-01-01T01:00:00Z"
+    basis_ref = _bind_evidence(operator, project_id, "origin", evidence_at, monkeypatch)
+    _checked_command(operator, project_id, "start", _latch(project_id), "review_started")
+    count = audit.AUDIT_PAGE_ROWS + 2
+
+    def verify(index):
+        response = _command(operator, project_id, f"verify-{index}", index + 2, "criterion_verified", root_incarnation="g001",
+                            criterion_id=f"criterion-{index}", criterion_statement="a" * 255 + "évidence", evidence_event_seq=basis_ref)
+        assert response.status_code == 200, response.text
+        return response.json()["review_revision"]
+
+    revisions = [verify(index) for index in range(count)]
+    capture = _capture(operator, project_id)
+    assert capture["cutoff"]["review_revision"] == revisions[-1]
+    late_revision = verify(count)
+    _checked_command(operator, project_id, "revoke", late_revision, "criterion_revoked", verified_revision=revisions[0])
+    before = _authority(project_id)
+    work = "criterion_verifications"
+    records, pages = _drill(operator, capture, work, expected_total=count)
+    assert len(pages) > 1 and [row["verified_revision"] for row in records] == revisions
+    assert records[0] == {
+        "record_kind": "criterion_verified", "id": f"{revisions[0]:016d}",
+        "description_excerpt": "a" * 255, "description_truncated": True,
+        "verified_revision": revisions[0], "root_incarnation": "g001", "criterion_id": "criterion-0",
+        "evidence_at": evidence_at, "recorded_at": _REVIEWED, "basis_kind": "authenticated_event", "basis_ref": basis_ref,
+    }
+    fresh = _capture(operator, project_id)
+    fresh_records, _ = _drill(operator, fresh, work, expected_total=count + 1)
+    assert fresh_records[:-1] == records and fresh_records[-1]["verified_revision"] == late_revision
+    assert _authority(project_id) == before
+    assert _page(internal, project_id, capture["snapshot"], work).status_code == 403
 
 
 def test_review_audit_shows_retirement_and_dispute_and_lists_errors_when_supersession_unknown(clients):

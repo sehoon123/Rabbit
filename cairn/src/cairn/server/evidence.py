@@ -90,6 +90,7 @@ from cairn.server.models import (
     SupersedesEventPayload,
     SupersedesResult,
     SupersedesView,
+    _bound_condition_reason,
     _canonical_condition_history_bytes,
     _condition_assessment,
     _reduce_condition_history,
@@ -443,29 +444,92 @@ def _load_event(
     return _decode_operator_event(stored, project_id, event_seq)
 
 
+_BindingValidity = Literal["current", "retracted", "superseded", "bound_generation_stale"]
+
+
+@dataclass(frozen=True, slots=True)
+class _EvidenceBindingState:
+    fact_id: str
+    condition_ref: ConditionRef
+    validity: _BindingValidity
+    retraction_event_seq: int | None = None
+
+
+def read_evidence_binding_state(
+    conn: sqlite3.Connection, project_id: str, event_seq: int, *, through_event_seq: int,
+) -> _EvidenceBindingState | None:
+    """Read one binding at the caller's cut without loading the evidence projection."""
+    if event_seq > through_event_seq:
+        raise _invalid_projection()
+    assertion = conn.execute(
+        "SELECT fact_id, scope_id, generation FROM fact_condition_assertions "
+        "WHERE project_id = ? AND event_seq = ? AND scope_id IS NOT NULL", (project_id, event_seq),
+    ).fetchone()
+    if assertion is None:
+        return None
+    fact_id, scope_id, generation = assertion
+    # The first successor ends this binding, even if the Fact is later rebound to the same condition.
+    successor = conn.execute(
+        "SELECT event_seq, scope_id FROM fact_condition_assertions "
+        "WHERE project_id = ? AND fact_id = ? AND event_seq > ? AND event_seq <= ? ORDER BY event_seq LIMIT 1",
+        (project_id, fact_id, event_seq, through_event_seq),
+    ).fetchone()
+    try:
+        bound_ref = ConditionRef(scope_id=scope_id, generation=generation)
+        if successor is not None:
+            return (
+                _EvidenceBindingState(fact_id, bound_ref, "retracted", successor[0]) if successor[1] is None
+                else _EvidenceBindingState(fact_id, bound_ref, "superseded")
+            )
+        # Versions are contiguous and monotone: only the first advance can change this binding's validity.
+        version = conn.execute(
+            "SELECT generation FROM evidence_condition_versions WHERE project_id = ? AND scope_id = ? "
+            "AND generation BETWEEN ? AND ? AND event_seq <= ? ORDER BY generation DESC LIMIT 1",
+            (project_id, scope_id, generation, generation + 1, through_event_seq),
+        ).fetchone()
+        if version is None:
+            raise _invalid_projection()
+        reason = _bound_condition_reason(bound_ref, ConditionRef(scope_id=scope_id, generation=version[0]))
+    except (TypeError, ValidationError) as exc:
+        raise _invalid_projection() from exc
+    return _EvidenceBindingState(fact_id, bound_ref, "current" if reason == "current_generation_match" else reason)
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorReviewEvidence:
+    evidence_at: str
+    validity: _BindingValidity
+    retraction_event_seq: int | None = None
+    retracted_at: str | None = None
+
+
 def read_operator_review_evidence(
-    conn: sqlite3.Connection, project_id: str, event_seq: int,
-) -> tuple[str, Literal["current", "retracted", "superseded"]]:
-    """Read the cited event time and binding validity in the review command transaction."""
+    conn: sqlite3.Connection, project_id: str, event_seq: int, *, through_event_seq: int,
+) -> OperatorReviewEvidence:
+    """Authenticate the cited event, and any direct retraction of its binding."""
+    if event_seq > through_event_seq:
+        raise HTTPException(404, "Evidence event not found")
     try:
         row, payload = _load_event(conn, project_id, event_seq)
+        if isinstance(payload, RetractConditionEventPayload):
+            raise HTTPException(409, "A retraction cannot establish verified progress")
+        if not isinstance(payload, BindConditionEventPayload):
+            return OperatorReviewEvidence(row["created_at"], "current")
+        binding = read_evidence_binding_state(conn, project_id, event_seq, through_event_seq=through_event_seq)
+        if binding is None or (binding.fact_id, binding.condition_ref) != (payload.fact_id, payload.condition_ref):
+            raise _invalid_projection()
+        if binding.retraction_event_seq is None:
+            return OperatorReviewEvidence(row["created_at"], binding.validity)
+        retract_row, retraction = _load_event(conn, project_id, binding.retraction_event_seq)
+        if not isinstance(retraction, RetractConditionEventPayload) or (
+            retraction.fact_id, retraction.previous_ref, retraction.expected_assertion_event_seq,
+        ) != (binding.fact_id, binding.condition_ref, event_seq):
+            raise _invalid_projection()
+        return OperatorReviewEvidence(
+            row["created_at"], binding.validity, binding.retraction_event_seq, retract_row["created_at"],
+        )
     except _EvidenceStorageDecodingError as exc:
         raise _invalid_projection() from exc
-    if row["type"] == _EVENT_TYPES["retract"]:
-        raise HTTPException(409, "A retraction cannot establish verified progress")
-    if isinstance(payload, BindConditionEventPayload):
-        # The first successor ends this binding, even if the Fact is later rebound to the same condition.
-        assertions = conn.execute(
-            "SELECT event_seq, scope_id, generation FROM fact_condition_assertions "
-            "WHERE project_id = ? AND fact_id = ? AND event_seq >= ? ORDER BY event_seq LIMIT 2",
-            (project_id, payload.fact_id, event_seq),
-        ).fetchall()
-        cited_binding = (event_seq, payload.condition_ref.scope_id, payload.condition_ref.generation)
-        if not assertions or tuple(assertions[0]) != cited_binding:
-            raise _invalid_projection()
-        if len(assertions) == 2:
-            return row["created_at"], "retracted" if assertions[1]["scope_id"] is None else "superseded"
-    return row["created_at"], "current"
 
 
 def _decode_model_event(
@@ -2004,11 +2068,7 @@ def _build_evidence_view(
             current_ref = ConditionRef(
                 scope_id=bound_ref.scope_id, generation=head["generation"]
             )
-            reason = (
-                "current_generation_match"
-                if bound_ref == current_ref
-                else "bound_generation_stale"
-            )
+            reason = _bound_condition_reason(bound_ref, current_ref)
             direct[fact_id] = (reason, bound_ref, current_ref, audit)
 
     if relation_views:

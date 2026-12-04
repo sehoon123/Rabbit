@@ -21,6 +21,7 @@ from conftest import (
     rewind_v17_test_project_review_operator_commands,
     rewind_v18_test_project_review_context_capacity,
     rewind_v19_test_project_review_storage_high_water,
+    rewind_v21_test_project_review_closed_retraction,
 )
 
 
@@ -240,7 +241,7 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v20_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+def test_fresh_migration_records_ordered_v1_through_v21_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
     assert db.V13_SCHEMA_VERSION == 13
     assert db.V14_SCHEMA_VERSION == 14
     assert db.V15_SCHEMA_VERSION == 15
@@ -248,7 +249,8 @@ def test_fresh_migration_records_ordered_v1_through_v20_and_reapply_is_noop(tmp_
     assert db.V17_SCHEMA_VERSION == 17
     assert db.V18_SCHEMA_VERSION == 18
     assert db.V19_SCHEMA_VERSION == 19
-    assert db.V20_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 20
+    assert db.V20_SCHEMA_VERSION == 20
+    assert db.V21_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 21
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -341,7 +343,12 @@ def test_fresh_migration_records_ordered_v1_through_v20_and_reapply_is_noop(tmp_
     assert db.V20_MIGRATION_CHECKSUM == (
         "ea3172d1a2d134605c4da7aebd5e7a3fa76f6babfc460726a34da90a1fbec1c4"
     )
-    path = tmp_path / "v20.db"
+    assert db.V21_SOURCE_ID == "rabbit:project-review-closed-retraction:v21"
+    assert len(db.V21_MIGRATION_STATEMENTS) == 2
+    assert db.V21_MIGRATION_CHECKSUM == (
+        "2e7cae59eb30acc43c115d4df62157fdf1e880ef0ff8cb045a7f157ec1aab7dd"
+    )
+    path = tmp_path / "v21.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -402,6 +409,7 @@ def test_fresh_migration_records_ordered_v1_through_v20_and_reapply_is_noop(tmp_
         (db.V18_SCHEMA_VERSION, db.V18_SOURCE_ID, db.V18_MIGRATION_CHECKSUM),
         (db.V19_SCHEMA_VERSION, db.V19_SOURCE_ID, db.V19_MIGRATION_CHECKSUM),
         (db.V20_SCHEMA_VERSION, db.V20_SOURCE_ID, db.V20_MIGRATION_CHECKSUM),
+        (db.V21_SCHEMA_VERSION, db.V21_SOURCE_ID, db.V21_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -881,6 +889,71 @@ def test_v20_review_clock_preserves_covered_time_without_enrollment_or_progress(
                 conn.execute(sql, params)
         conn.execute("DELETE FROM projects WHERE id = 'covered'")
         assert not conn.execute("SELECT * FROM project_review_clock").fetchall()
+
+
+def test_v21_closed_retraction_guard_upgrade_preserves_records_and_other_transitions(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "closed-review.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    assert db.migrate(path)
+    at = "2026-01-01T00:00:00Z"
+    history = "SELECT * FROM schema_migrations ORDER BY version"
+    guard = "SELECT sql FROM sqlite_master WHERE name = 'project_review_update_guard'"
+    schema = "SELECT type, name, sql FROM sqlite_master WHERE name != 'project_review_update_guard' ORDER BY type, name"
+    review_tables = ("project_review", "project_review_records", "project_review_holds", "project_review_membership")
+
+    def rows(conn):
+        return [conn.execute(f"SELECT * FROM {table}").fetchall() for table in review_tables]
+
+    def check_guard(conn, *, permitted=False, kind="criterion_revoked", state="closed", details=None, key="c" * 64):
+        conn.execute("SAVEPOINT correction")
+        conn.execute("INSERT INTO project_review_records VALUES ('p', 4, 'user:1', ?, ?, ?, ?, ?)", (
+            at, kind, details or '{"retraction_event_seq":2,"verified_revision":1}', key, None if key is None else "b" * 64,
+        ))
+        update = "UPDATE project_review SET state = ?, review_revision = 4 WHERE project_id = 'p'"
+        if permitted:
+            assert conn.execute(update, (state,)).rowcount == 1
+        else:
+            with pytest.raises(sqlite3.IntegrityError, match="invalid project review head transition"):
+                conn.execute(update, (state,))
+        conn.execute("ROLLBACK TO correction")
+        conn.execute("RELEASE correction")
+
+    with sqlite3.connect(path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rewind_v21_test_project_review_closed_retraction(conn)
+        conn.execute("INSERT INTO projects (id, title, created_at) VALUES ('p', 'fixture', ?)", (at,))
+        conn.execute("INSERT INTO project_review_membership VALUES ('p', ?)", (at,))
+        conn.execute("INSERT INTO project_review VALUES ('p', 3, 'closed', ?, 0, 0, ?)", (at, at))
+        conn.execute("INSERT INTO project_review_records VALUES ('p', 3, 'user:1', ?, 'review_closed', ?, ?, ?)",
+                     (at, '{"disposition":"fixture"}', "a" * 64, "b" * 64))
+        check_guard(conn)
+        before, previous, schema_before = rows(conn), conn.execute(history).fetchall(), conn.execute(schema).fetchall()
+        conn.execute("CREATE TRIGGER skip_v21 BEFORE INSERT ON schema_migrations WHEN NEW.version = 21 "
+                     "BEGIN SELECT RAISE(IGNORE); END")
+    monkeypatch.setattr(db, "_db_path", None)
+    with pytest.raises(db.SchemaMigrationError, match="migration 21 is pending"):
+        db.configure(path)
+    with pytest.raises(db.SchemaMigrationError, match="migration 21 history was not recorded exactly"):
+        db.migrate(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(guard).fetchone()[0] == db.V19_MIGRATION_STATEMENTS[-1]
+        assert conn.execute(history).fetchall() == previous
+        assert rows(conn) == before
+        conn.execute("DROP TRIGGER skip_v21")
+    assert db.migrate(path)
+    assert not db.migrate(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(guard).fetchone()[0] == db.V21_MIGRATION_STATEMENTS[-1]
+        assert conn.execute(schema).fetchall() == schema_before
+        assert conn.execute(history).fetchall()[:-1] == previous
+        assert rows(conn) == before
+        check_guard(conn, permitted=True)
+        check_guard(conn, details='{"verified_revision":1}')
+        check_guard(conn, details='{"retraction_event_seq":"2","verified_revision":1}')
+        check_guard(conn, key=None)
+        check_guard(conn, kind="criterion_verified")
+        check_guard(conn, kind="review_started", state="under_review")
+        check_guard(conn, state="observed")
 
 
 def test_v12_fact_test_columns_enforce_kind_and_storage_bounds(tmp_path, monkeypatch) -> None:

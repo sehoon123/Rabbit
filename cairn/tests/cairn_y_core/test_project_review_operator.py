@@ -5,14 +5,17 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
-from cairn.server import db, services
+from cairn.server import db, project_review_admission, services
 from cairn.server.app import app
 from cairn.server.project_review import (
+    CriterionAttestation,
+    ElapsedProgressTrip,
     ReconciliationBasis,
     charge_fresh_claim,
     evaluate_progress_trip,
     read_review_ledger,
     record_review_hold,
+    verify_criterion,
 )
 from cairn.server.project_review_report import REVIEW_REPORT_MAX_BYTES, REVIEW_REPORT_SAMPLE_LIMIT
 from cairn.server.routers import project_review as review_router
@@ -68,7 +71,7 @@ def _code(response, code):
     assert response.json()["detail"]["code"] == code
 
 
-def _checked_command(client, project_id, key, revision, kind, *, changed=None, **payload):
+def _checked_command(client, project_id, key, revision, kind, *, changed=None, state=None, **payload):
     command = lambda expected, **data: _command(client, project_id, key, expected, kind, **data)
     _code(command(revision - 1, **payload), "PROJECT_REVIEW_REVISION_CONFLICT")
     done = command(revision, **payload)
@@ -76,7 +79,7 @@ def _checked_command(client, project_id, key, revision, kind, *, changed=None, *
     assert done.json() == {
         "review_revision": revision + 1,
         "kind": kind,
-        "state": "closed" if kind == "review_closed" else "under_review",
+        "state": state or ("closed" if kind == "review_closed" else "under_review"),
         "recorded_at": _REVIEWED,
     }
     assert done.headers["X-Rabbit-Receipt-Replayed"] == "false"
@@ -97,7 +100,7 @@ def _latch(project_id, *, quarantine_count=None):
             "SELECT id FROM goals WHERE project_id = ? AND parent_goal_id IS NULL AND status = 'active' ORDER BY id LIMIT 1",
             (project_id,),
         ).fetchone()[0]
-        basis = evaluate_progress_trip(ledger, unresolved_roots=[root], now=_DETECTED)
+        basis = evaluate_progress_trip(conn, ledger, unresolved_roots=[root], now=_DETECTED)
         record_review_hold(conn, project_id=project_id, reason="no_verified_progress", detected_at=_DETECTED, basis=basis)
         if quarantine_count is not None:
             record_review_hold(
@@ -163,7 +166,7 @@ def test_project_review_report_is_bounded_at_k_zero_without_loading_graph_or_his
     assert report["audit"] == {
         "capture_method": "POST", "capture_path": _review_path(project_id) + "/audit",
         "page_path_template": _review_path(project_id) + "/audit/{work_class}",
-        "work_classes": ["open_work", "quarantines", "unsuperseded_errors"],
+        "work_classes": ["open_work", "quarantines", "unsuperseded_errors", "criterion_verifications"],
     }
     assert (report["state"], report["review_revision"], report["observed_at"]) == ("held", 2, _REVIEWED)
     assert report["coverage_started_utc"] == _START
@@ -215,7 +218,9 @@ def test_project_review_report_distinguishes_claim_budget_from_elapsed_stagnatio
         for _ in range(12):
             charge_fresh_claim(conn, project_id=project_id, recorded_at=cap_at, claim_kind="decide",
                                receipt_disposition="fresh")
-        basis = evaluate_progress_trip(read_review_ledger(conn, project_id=project_id), unresolved_roots=["g001"], now=cap_at)
+        basis = evaluate_progress_trip(
+            conn, read_review_ledger(conn, project_id=project_id), unresolved_roots=["g001"], now=cap_at,
+        )
         record_review_hold(conn, project_id=project_id, reason="no_verified_progress", detected_at=cap_at, basis=basis)
     assert _stop(internal, project_id).status_code == 200
     _checked_command(operator, project_id, "start", 13, "review_started")
@@ -314,6 +319,81 @@ def test_project_review_verify_refuses_retracted_binding_even_after_same_conditi
     assert (verified.basis_ref, verified.evidence_at) == (rebound["event_seq"], evidence_at)
 
 
+def test_project_review_generation_stale_binding_is_not_current_for_verification_or_progress(clients, monkeypatch):
+    internal, operator = clients
+    project_id = _project(internal)
+    evidence_at = "2026-01-01T02:00:00Z"
+    monkeypatch.setattr(services, "utcnow", lambda: evidence_at)
+    bound = _evidence_command(operator, project_id, "bind", "bind", fact_id="origin",
+                              expected_assertion_event_seq=None, new_scope_label="original")
+    _checked_command(operator, project_id, "start", _latch(project_id), "review_started")
+    criterion = {"root_incarnation": "g001", "criterion_id": "existing", "criterion_statement": "Fixture matches policy.",
+                 "evidence_event_seq": bound["event_seq"]}
+    verified = _checked_command(operator, project_id, "verify", 2, "criterion_verified", **criterion)
+
+    def trip():
+        with db.get_conn() as conn:
+            conn.execute("BEGIN")
+            return evaluate_progress_trip(
+                conn, read_review_ledger(conn, project_id=project_id), unresolved_roots=["g001"], now=_REVIEWED,
+            )
+
+    assert trip() is None
+    assert operator.get(_review_path(project_id)).json()["root_progress"]["items"][0]["last_verified_progress_at"] == evidence_at
+    _evidence_command(operator, project_id, "advance", "advance", scope_id=bound["condition_ref"]["scope_id"],
+                      expected_generation=1)
+    before = _ledger(project_id)
+    _code(_command(operator, project_id, "fresh-credit", 3, "criterion_verified", **(criterion | {
+        "criterion_id": "fresh",
+    })), "PROJECT_REVIEW_COMMAND_REFUSED")
+    assert trip() == ElapsedProgressTrip(_DUE, _REVIEWED, "g001", _START, "observation_age")
+    assert operator.get(_review_path(project_id)).json()["root_progress"]["items"][0]["last_verified_progress_at"] is None
+    assert _ledger(project_id) == before and len(before.verifications) == 1 and not before.revoked_revisions
+    assert _command(operator, project_id, "verify", 2, "criterion_verified", **criterion).content == verified.content
+
+
+@pytest.mark.parametrize("retract_before_hold", [True, False], ids=["effective-credit", "historical-basis"])
+def test_project_review_elapsed_hold_validates_its_evidence_cut(clients, monkeypatch, retract_before_hold):
+    internal, operator = clients
+    project_id = _project(internal)
+    evidence_at = "2026-01-01T01:00:00Z"
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _enroll(conn, project_id)
+    bind_seq = _bind_evidence(operator, project_id, "origin", evidence_at, monkeypatch)
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # As in the offline positive control, no shipped operator route gives observed-state credit.
+        assert verify_criterion(
+            conn, project_id=project_id, actor_id="reviewer:fixture", recorded_at=evidence_at,
+            attestation=CriterionAttestation(project_id, "g001", "fixture", evidence_at,
+                                             "authenticated_event", bind_seq, "current"),
+        ) == "recorded"
+
+    def retract():
+        _evidence_command(operator, project_id, "retract", "retract", fact_id="origin", expected_assertion_event_seq=bind_seq)
+
+    if retract_before_hold:
+        monkeypatch.setattr(services, "utcnow", lambda: _DETECTED)
+        retract()
+    detected = _DETECTED if retract_before_hold else _REVIEWED
+    monkeypatch.setattr(project_review_admission, "utcnow", lambda: detected)
+    _refused(_claim(internal, project_id, "due"))
+    if not retract_before_hold:
+        monkeypatch.setattr(services, "utcnow", lambda: _REVIEWED)
+        retract()
+    ledger = _ledger(project_id)
+    assert (ledger.state, ledger.review_revision, ledger.fresh_claims_since_coverage) == ("held", 2, 0)
+    assert not ledger.revoked_revisions
+    _refused(_claim(internal, project_id, "still-held"))
+    report = operator.get(_review_path(project_id)).json()
+    hold, = report["holds"]
+    assert (hold["basis"]["anchor_kind"], hold["basis"]["anchor_at"]) == (
+        ("observation_age", _START) if retract_before_hold else ("verified_progress", evidence_at)
+    )
+    assert report["root_progress"]["items"][0]["last_verified_progress_at"] is None
+
+
 def test_project_review_verify_and_revoke_use_p2_evidence_time_and_actor_receipts(clients, monkeypatch):
     internal, operator = clients
     project_id = _project(internal)
@@ -360,13 +440,20 @@ def test_project_review_verify_and_revoke_use_p2_evidence_time_and_actor_receipt
     monkeypatch.setattr(services, "utcnow", lambda: _REVIEWED)
     _evidence_command(operator, project_id, "retract-2", "retract", fact_id="f001", expected_assertion_event_seq=second_event)
     before = _authority(project_id)
+    assert (_ledger(project_id).review_revision, _ledger(project_id).revoked_revisions) == (revision, frozenset())
+    assert progress()["last_verified_progress_at"] == first_time
+    with db.get_conn() as conn:
+        conn.execute("BEGIN")
+        assert evaluate_progress_trip(
+            conn, read_review_ledger(conn, project_id=project_id), unresolved_roots=[root], now=_REVIEWED,
+        ) == ElapsedProgressTrip(_REVIEWED, _REVIEWED, root, first_time, "verified_progress")
     # A receipt still describes its original commit; citing that event for a fresh criterion is different.
     replay = _command(operator, project_id, "verify-2", second_revision - 1, "criterion_verified", **second)
     assert replay.content == second_response.content and replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
     _code(_command(operator, project_id, "fresh-citation", revision, "criterion_verified",
                    **(second | {"criterion_id": "new-check"})), "PROJECT_REVIEW_COMMAND_REFUSED")
-    _checked_command(operator, project_id, "false-positive-2", revision, "criterion_revoked", verified_revision=second_revision,
-                     changed={"verified_revision": first_revision})
+    revoked = _checked_command(operator, project_id, "false-positive-2", revision, "criterion_revoked",
+                               verified_revision=second_revision, changed={"verified_revision": first_revision})
     revision += 1
     assert progress()["last_verified_progress_at"] == first_time
     _checked_command(operator, project_id, "false-positive-1", revision, "criterion_revoked", verified_revision=first_revision,
@@ -378,6 +465,8 @@ def test_project_review_verify_and_revoke_use_p2_evidence_time_and_actor_receipt
           "PROJECT_REVIEW_CRITERION_UNCHANGED")
     _checked_command(operator, project_id, "close", revision, "review_closed", disposition="Both assertions withdrawn.")
     assert _command(operator, project_id, "verify-1", first_revision - 1, "criterion_verified", **first).content == first_response.content
+    assert _command(operator, project_id, "false-positive-2", second_revision, "criterion_revoked",
+                    verified_revision=second_revision).content == revoked.content
     assert _authority(project_id) == before
     with db.get_conn() as conn:
         row = conn.execute(
@@ -390,6 +479,62 @@ def test_project_review_verify_and_revoke_use_p2_evidence_time_and_actor_receipt
             "root_incarnation": root, "criterion_id": first["criterion_id"], "criterion_statement": first["criterion_statement"],
             "evidence_at": first_time, "basis_kind": "authenticated_event", "basis_ref": first_event,
         }
+
+
+def test_project_review_closed_revocation_requires_exact_retraction_and_does_not_rearm(clients, monkeypatch):
+    internal, operator = clients
+    project_id = _project(internal)
+    step_id = _step(internal, project_id)
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO facts (id, project_id, description) VALUES ('other', ?, 'Other evidence')", (project_id,))
+    bind_seq = _bind_evidence(operator, project_id, "origin", "2026-01-01T02:00:00Z", monkeypatch)
+    other_seq = _bind_evidence(operator, project_id, "other", "2026-01-01T02:00:00Z", monkeypatch)
+    _checked_command(operator, project_id, "start", _latch(project_id), "review_started")
+    criterion = {"root_incarnation": "g001", "criterion_id": "policy", "criterion_statement": "Fixture matches policy.",
+                 "evidence_event_seq": bind_seq}
+    verification = _checked_command(operator, project_id, "verify", 2, "criterion_verified", **criterion)
+    closure = {"disposition": "Closed without granting work."}
+    closed = _checked_command(operator, project_id, "close", 3, "review_closed", **closure)
+    correction = {"verified_revision": 3}
+    monkeypatch.setattr(services, "utcnow", lambda: _REVIEWED)
+    unrelated = _evidence_command(operator, project_id, "other-retract", "retract", fact_id="other",
+                                  expected_assertion_event_seq=other_seq)
+    _code(_command(operator, project_id, "no-retraction", 4, "criterion_revoked", **correction),
+          "PROJECT_REVIEW_COMMAND_REFUSED")
+    assert _command(operator, project_id, "forged", 4, "criterion_revoked", **correction,
+                    retraction_event_seq=unrelated["event_seq"]).status_code == 422
+    retraction = _evidence_command(operator, project_id, "retract", "retract", fact_id="origin",
+                                   expected_assertion_event_seq=bind_seq)
+    _evidence_command(operator, project_id, "rebind", "bind", fact_id="origin",
+                      expected_assertion_event_seq=retraction["event_seq"], new_scope_label="Replacement")
+    assert _command(internal, project_id, "machine-correction", 4, "criterion_revoked", **correction).status_code == 403
+    with TestClient(app) as anonymous:
+        assert _command(anonymous, project_id, "anon-correction", 4, "criterion_revoked", **correction).status_code == 401
+    before = _authority(project_id)
+    ledger = _ledger(project_id)
+    report = operator.get(_review_path(project_id)).json()
+    _checked_command(operator, project_id, "correct", 4, "criterion_revoked", state="closed", **correction,
+                     changed={"verified_revision": 2})
+    assert _command(operator, project_id, "verify", 2, "criterion_verified", **criterion).content == verification.content
+    assert _command(operator, project_id, "close", 3, "review_closed", **closure).content == closed.content
+    _code(_command(operator, project_id, "repeat-correction", 5, "criterion_revoked", **correction),
+          "PROJECT_REVIEW_CRITERION_UNCHANGED")
+    _code(_command(operator, project_id, "reopen", 5, "review_started"), "PROJECT_REVIEW_COMMAND_REFUSED")
+    _refused(_claim(internal, project_id, "closed-decide"))
+    _refused(_claim(internal, project_id, "closed-execute", step_id=step_id))
+    fresh = operator.get(_review_path(project_id)).json()
+    assert fresh["holds"] == report["holds"] and fresh["root_progress"] == report["root_progress"]
+    assert _authority(project_id) == before
+    corrected = _ledger(project_id)
+    assert (corrected.state, corrected.review_revision, corrected.revoked_revisions) == ("closed", 5, {3})
+    assert corrected.verifications == ledger.verifications
+    assert corrected.fresh_claims_since_coverage == ledger.fresh_claims_since_coverage
+    with db.get_conn() as conn:
+        row = conn.execute("SELECT kind, details_json FROM project_review_records WHERE project_id = ? AND review_revision = 5",
+                           (project_id,)).fetchone()
+        assert row["kind"] == "criterion_revoked" and json.loads(row["details_json"]) == (
+            correction | {"retraction_event_seq": retraction["event_seq"]}
+        )
 
 
 def test_project_review_dispositions_never_change_steps_or_clear_cleanup(clients):

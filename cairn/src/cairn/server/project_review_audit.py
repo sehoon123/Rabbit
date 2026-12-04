@@ -20,12 +20,12 @@ from fastapi import HTTPException
 from cairn.server.commands import canonical_json_bytes
 from cairn.server.evidence import _load_relation_history
 from cairn.server.executions import EXECUTE_STEP_GOAL_BLOCKER_SQL, UNCLAIMED_EXECUTE_STEP_SQL
-from cairn.server.project_review import ReviewHead, ReviewStateError, _is_identity
+from cairn.server.project_review import ReviewHead, ReviewStateError, _is_identity, projected_criterion_verification
 
 AUDIT_CAPTURE_PATH = "/projects/{project_id}/review/v1/audit"
 AUDIT_PAGE_PATH = AUDIT_CAPTURE_PATH + "/{work_class}"
-AuditWorkClass = Literal["open_work", "quarantines", "unsuperseded_errors"]
-AUDIT_WORK_CLASSES: tuple[AuditWorkClass, ...] = ("open_work", "quarantines", "unsuperseded_errors")
+AuditWorkClass = Literal["open_work", "quarantines", "unsuperseded_errors", "criterion_verifications"]
+AUDIT_WORK_CLASSES: tuple[AuditWorkClass, ...] = ("open_work", "quarantines", "unsuperseded_errors", "criterion_verifications")
 AUDIT_PAGE_ROWS = 32
 AUDIT_PAGE_BYTES = 16 * 1024
 AUDIT_COPY_TTL_SECONDS = 300
@@ -161,6 +161,21 @@ def capture_audit_projection(
         append(
             "unsuperseded_errors", "fact", fact_id, excerpt, truncated,
             supersession="not_superseded" if relations is not None else "unknown", dispute=dispute,
+        )
+    records = conn.execute(
+        "SELECT review_revision, recorded_at, CAST(details_json AS BLOB), submission_key_sha256 IS NOT NULL "
+        "FROM project_review_records WHERE project_id = :project AND kind = 'criterion_verified' "
+        "AND review_revision <= :revision", params,
+    )
+    for row in records:
+        verification = projected_criterion_verification(head, *row)
+        statement = (verification.criterion_statement or "").encode("utf-8")
+        append(
+            "criterion_verifications", "criterion_verified", f"{verification.review_revision:016d}",
+            statement[:_EXCERPT_BYTES], len(statement) > _EXCERPT_BYTES,
+            verified_revision=verification.review_revision, root_incarnation=verification.root_incarnation,
+            criterion_id=verification.criterion_id, evidence_at=verification.evidence_at,
+            recorded_at=verification.recorded_at, basis_kind=verification.basis_kind, basis_ref=verification.basis_ref,
         )
     return AuditProjection(
         AuditCutoff(project_created_at, head.project_epoch, head.event_seq, head.review_revision, captured_at),

@@ -167,7 +167,8 @@ replacement work is added.
 | --- | --- | --- | --- |
 | `GET /projects/{id}/review/v1` | Read a compact, non-cacheable report from one committed SQLite snapshot. | May be opened repeatedly; does not record a view, materialize expiry, load `ProjectDetail`, freeze a Decide package, or replay runtime history. | `server/routers/project_review.py:get_project_review_report`, `server/project_review_report.py:render_review_report` |
 | `POST /projects/{id}/review/v1/commands`: `review_started` | `held` → `under_review`. | An exact replay of a previously accepted command returns its original revision, kind, resulting state, and `recorded_at`, even after later commands. It neither re-applies nor charges it. | `server/project_review.py:prepare_review_submission` / `start_review` |
-| Same POST: `criterion_verified` / `criterion_revoked` | Only `under_review`. An independent operator attests a named, predeclared criterion, records its statement, binds it to a top-level Goal and cites an existing authenticated operator evidence event in that project. Evidence time is the stored event time, not the review time. The operator attests relevance. A retraction is not a positive basis; a cited binding must still be the Fact's current assertion in the command transaction. Revocation refers to the original verification and recomputes the latest still-valid evidence time without new credit. | No re-credit of the same attested basis or a still-valid criterion. A fresh key that would only re-credit or repeat a revocation is rejected without an append. Signed offline evidence intake awaits a verifier. | `server/project_review.py:verify_criterion` / `revoke_criterion`, `server/evidence.py:read_operator_review_evidence` |
+| Same POST: `criterion_verified` | Only `under_review`. A session operator supplies a named criterion and its statement, a top-level Goal, and an existing authenticated operator evidence event in the same project. Evidence time comes from that event. Retractions are not positive evidence. A cited binding must be the Fact's current assertion and match the current condition generation. | The same criterion and basis cannot be credited twice. A different basis for an already-verified criterion requires explicit revocation first. Signed offline evidence intake awaits a verifier. | `server/project_review.py:verify_criterion`, `server/evidence.py:read_operator_review_evidence` |
+| Same POST: `criterion_revoked` | Under review, revoke by the original `verified_revision`. After closure, the same command only records a correction when the server resolves the verified binding's exact successor as a later retraction. The server adds `retraction_event_seq` to the appended revocation; callers do not supply it. | A fresh duplicate does not append. No existing record or receipt changes. A closed correction returns `state: closed`; it never reopens review, clears holds, re-arms admission, or grants credit. | `server/project_review.py:revoke_criterion`, `server/evidence.py:read_operator_review_evidence` |
 | Same POST: `work_disposition` | Only `under_review`. `insufficient_evidence` annotates a Step; `same_reviewed_request_as` references an earlier disposition for a different Step in the same project. `retired_no_retry` is irrevocable on an ordinary unclaimed, unconcluded, non-quarantined, non-abandoned open Step of a stopped project. | Records project-scoped Step identity, reviewed generation and, where applicable, the prior disposition revision and Step identity. Never changes a Step, counterfeits a conclusion, or replaces the execution-bound cleanup/retry-decline path. | `server/project_review.py:record_work_disposition` |
 | Same POST: `review_closed` | `under_review` → `closed`, with a documented disposition. | Administrative only. Holds, claim accounting, reconciliation and unconfirmed cleanup remain. No re-open/re-arm transition is introduced. | `server/project_review.py:close_review`, `server/project_review_admission.py:ProjectReviewAdmission.prepare_fresh_work` |
 
@@ -175,9 +176,21 @@ The operator POST uses `expected_review_revision` and `Idempotency-Key`, not
 planning/epoch authority. Under `BEGIN IMMEDIATE` it binds the session actor and
 project/key to a canonical request hash, distinguishes an exact committed retry
 before checking the live revision, and appends via the P2 ledger writer. Changing
-the payload or revision under an accepted key conflicts. V17 changes only the
-monotone head guard; the record and hold immutability guards and prior migrations
-remain unchanged. No legacy command receipt or graph record is changed by review.
+the payload or revision under an accepted key conflicts. V21 adds only the
+closed-to-closed retraction correction to the monotone review-head guard; the
+record and hold immutability guards and prior migrations remain unchanged. No
+legacy command receipt or graph record is changed by review.
+
+**Trust boundary.** The server authenticates the session and the cited project's
+stored operator event, checks the root and current binding (including generation),
+and enforces the ledger's append-only history and stability of a previously
+recorded criterion statement. It does **not** prove prior declaration, the
+independence of the evidence author and reviewer, evidence relevance, or the
+honesty of the enrollment coverage cut. The same session can create an evidence
+binding, supply a criterion ID and statement for the first time, and verify it.
+A human must establish prior declaration, relevance, independent review, and
+an honest, quiescent cut. Neither session authentication nor a matching event
+sequence establishes those properties.
 
 **Compact report fields and limits.** The response is at most 32 KiB UTF-8.
 It gives `api_version`, `project_id`, `project_status`, `project_epoch`,
@@ -198,7 +211,10 @@ receipt; unavailable/backward time produces `null` ages and visibility.
   `status`, `last_verified_progress_at` (or `null` for unknown),
   `seconds_since_verified_progress`, and `observation_age_seconds`.
   Includes exact `total` and `unresolved_total`, a `limit`, and a `partial`
-  truncation flag. No previously revoked evidence earns progress.
+  truncation flag. The elapsed evaluator and this report exclude explicit
+  revocations and cited bindings that have been replaced, retracted, or become
+  generation-stale. Credit recomputes without a separate revocation command;
+  verification receipts and recorded hold bases are historical and unchanged.
 - `step_blockers`: up to 16 blocked Steps by ID, with `step_id`, `blocker`, and
   `retirement_review_revision` when applicable, plus exact `total` and `counts`,
   `limit`, `partial`, and `dispatcher_reconciliation_sample_complete` (the P7
@@ -259,7 +275,7 @@ paging are P11.
 | Existing reviewed fresh-authority paths and independent review watchdog | With an explicit storage policy, measure already retained bytes for governed project instances. A warning is advisory. At or above the hard limit, verified bytes (including a known lower bound) latch `storage_high_water` in a separate review record. The fresh path commits the hold before returning non-retryable `409 PROJECT_REVIEW_REQUIRED` with `hold_persisted: true`. A clock, policy, or write fault that prevents confirmation is not a durable hold. | No fresh write on the refused path; prior receipt replay, Stop, cleanup and operator disposition retain their own checks. No deletion, pruning, archiving, synthetic event or limit reset. A stored hold remains authoritative after a smaller measurement or policy change. |
 | `GET /projects/{id}/review/v1` | Session-only report adds `storage` (latest observed component bytes/unknowns) and `audit` (capture and page paths). An existing storage hold's `basis.storage` gives the version, `retained_total` component, observed bytes, limit, lower-bound flag, measurement seam, time and project instance. | No scan of filesystem evidence, no storage measurement or mutation on report reads. Current observation is separate from the durable first occurrence. Existing P8 samples still say `partial` when truncated. |
 | `POST /projects/{id}/review/v1/audit` | Session operator captures a complete compact projection of one committed SQLite read snapshot. Access is scoped to governed membership and the authenticated session. Returns the snapshot ID, cutoff and supported work classes. | Capture can scan within its own read transaction, but cannot become a planner input, load Decision context or replay authority. Returns explicit capacity refusal rather than a silently sampled copy. No graph or review mutation. |
-| `GET /projects/{id}/review/v1/audit/{work_class}?snapshot=…[&cursor=…]` | The same authenticated session pages `open_work`, `quarantines` or `unsuperseded_errors` in stable ID order. At most **32 rows** and **16 KiB UTF-8** per response. Continue with `next_cursor`; a null cursor ends the list. | No source-table scan, offsets or recounts per page. A cursor is specific to its copy and class. Every page gives the same cutoff, exact total or explicit unknown and candidate count. These lists are not sampled (`partial: false`). Bounded excerpts include `description_truncated` and the original record kind and ID for restricted operator lookup. |
+| `GET /projects/{id}/review/v1/audit/{work_class}?snapshot=…[&cursor=…]` | The same authenticated session pages `open_work`, `quarantines`, `unsuperseded_errors`, or `criterion_verifications` in stable ID order. At most **32 rows** and **16 KiB UTF-8** per response. Continue with `next_cursor`; a null cursor ends the list. | No source-table scan, offsets or recounts per page. A cursor is specific to its copy and class. Every page gives the same cutoff, exact total or explicit unknown and candidate count. These lists are not sampled (`partial: false`). Bounded excerpts include `description_truncated` and the original record kind and ID for restricted operator lookup. |
 
 **Storage policy.** Set the server environment variable `CAIRN_RETAINED_STORAGE_POLICY`
 only to a trusted, absolute JSON policy path. No policy is the default: no
@@ -306,6 +322,12 @@ Validated evidence relations identify superseded errors and disputed Facts.
 If that history is unavailable, errors are still listed as candidates;
 `total_known: false`, `total: null` and `supersession: "unknown"` do not claim
 there are zero unresolved errors. `listed_total` counts the candidates.
+`criterion_verifications` lists historical verification records, including
+ones that no longer earn credit, ordered by revision. It gives `verified_revision`
+(the reference needed for revocation), the root and criterion IDs, a bounded
+statement excerpt, evidence basis and time, and the original `recorded_at`.
+Retain the verification command receipt; the audit helps find its revision and
+is not a receipt replay or a statement that the evidence still earns credit.
 
 Copies are in-process, session-bound and non-cacheable: one capture at a
 time, up to four copies, 50,000 rows or 8 MiB of encoded row bodies per copy,

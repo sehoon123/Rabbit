@@ -1183,6 +1183,12 @@ def _reduce_condition_history(
     )
 
 
+def _bound_condition_reason(
+    bound_ref: ConditionRef, current_ref: ConditionRef,
+) -> Literal["current_generation_match", "bound_generation_stale"]:
+    return "current_generation_match" if bound_ref == current_ref else "bound_generation_stale"
+
+
 def _condition_assessment(
     state: ConditionHistoryState, fact_id: str
 ) -> ConditionAssessmentKey:
@@ -1196,12 +1202,10 @@ def _condition_assessment(
     if head is None:
         raise ValueError("condition assertion scope has no head")
     current_ref = head.condition_ref
-    if assertion.event_type == "evidence.condition.retracted":
-        reason: ConditionReasonCode = "condition_retracted"
-    elif bound_ref == current_ref:
-        reason = "current_generation_match"
-    else:
-        reason = "bound_generation_stale"
+    reason: ConditionReasonCode = (
+        "condition_retracted" if assertion.event_type == "evidence.condition.retracted"
+        else _bound_condition_reason(bound_ref, current_ref)
+    )
     return ConditionAssessmentKey(
         reason,
         bound_ref,
