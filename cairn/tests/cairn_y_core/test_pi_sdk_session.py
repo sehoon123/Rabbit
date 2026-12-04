@@ -13,13 +13,14 @@ import signal
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
 import requests
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
-from cairn.dispatcher.protocol.client import ApiResult, CairnClient, ExecuteIdentity
+from cairn.dispatcher.protocol.client import ApiResult, CairnClient, DecisionClaim, ExecuteIdentity
 from cairn.dispatcher.runtime import startup_healthcheck
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.cleanup_delivery import CleanupDeliveryStore
@@ -48,6 +49,7 @@ from cairn.dispatcher.tools.domain import StepRef, ToolResult
 from cairn.dispatcher.tools.registry import DEFAULT_TOOL_REGISTRY
 from cairn.server import db
 from cairn.server.app import app
+from cairn.server.models import TEST_IDENTITY_FIELDS
 from conftest import (
     FakeClient, FakeLease, configure_authenticated_test_client, make_config,
     make_execute_identity, make_project, make_step,
@@ -558,6 +560,104 @@ def test_call_identity_decode_result_and_environment_are_strict(monkeypatch) -> 
         invalid.env = {**invalid.env, **updates}
         with pytest.raises(PiSdkBridgeError, match="invalid_provider_config"):
             build_child_environment(invalid)
+
+
+@pytest.mark.parametrize("metadata", [
+    pytest.param({}, id="legacy"),
+    pytest.param({
+        "test_key": "fixture-ready", "test_question": "Is the fixture ready?",
+        "test_method": "Read fixture status", "test_condition_fact_ids": ["origin"],
+    }, id="test-metadata"),
+    pytest.param({
+        "test_key": "fixture-ready", "test_question": "Is the fixture ready?",
+        "test_condition_fact_ids": [],
+    }, id="empty-conditions-no-method"),
+])
+def test_execute_claim_heartbeat_and_finish_accept_step_test_metadata(
+    server: TestClient, monkeypatch, tmp_path, metadata: dict,
+) -> None:
+    responses: list[requests.Response] = []
+
+    class InProcessAdapter(requests.adapters.BaseAdapter):
+        def send(self, request, **_kwargs):
+            wire = server.request(
+                request.method, request.path_url, headers=dict(request.headers),
+                content=request.body, follow_redirects=False,
+            )
+            response = requests.Response()
+            response.request = request
+            response.url = request.url
+            response.status_code = wire.status_code
+            response.headers.update(wire.headers)
+            response._content = wire.content
+            response._content_consumed = True
+            responses.append(response)
+            return response
+
+        def close(self):
+            pass
+
+    protocol = CairnClient("http://in-process.invalid")
+    session = protocol._session()
+    session.mount("http://", InProcessAdapter())
+    monkeypatch.setattr(protocol, "_session", lambda: session)
+    try:
+        created = server.post(
+            "/projects", headers={"Idempotency-Key": "step-response-project"},
+            json={"title": "Step response test", "origin": "fixture", "goal": "finish"},
+        )
+        assert created.status_code == 201, created.text
+        project_id = created.json()["project"]["id"]
+        decision = protocol.claim_decision(project_id, "planner", "initial", "plan-claim")
+        assert decision.ok and isinstance(decision.data, DecisionClaim), decision.text
+        applied = protocol.apply_plan(project_id, decision.data.identity, {
+            "basis": decision.data.identity.basis(),
+            "steps": [{
+                "client_key": "check-fixture", "from": ["origin"],
+                "description": "Check fixture status", **metadata,
+            }],
+        }, "apply-plan")
+        assert applied.ok, applied.text
+        step_id = applied.data.created_steps["check-fixture"]
+
+        worker = _worker()
+        claim = protocol.claim_step(project_id, step_id, worker.name, "step-claim")
+        assert claim.ok, claim.text
+        identity = ExecuteIdentity.from_headers(claim.headers)
+        project = protocol.get_project(project_id)
+        [step] = project.steps
+        assert step.id == step_id
+
+        payload = make_config().model_dump()
+        payload["runtime"]["execution"] = "local"
+        payload["container"] = None
+        payload["local"] = {"workspace_root": str(tmp_path)}
+        payload["workers"].append(worker.model_dump())
+        config = DispatchConfig.model_validate(payload)
+        adapter_argv = _fake_sidecar(tmp_path / "step_response_sidecar.py")
+        monkeypatch.setattr(pi_sdk, "default_adapter_argv", lambda: adapter_argv)
+        outcome = execute.run_execute_task(
+            config, protocol, SimpleNamespace(ensure_running=lambda _project_id: str(tmp_path)),
+            project, "facts: []", step, worker, identity, "step-release", "unused-conclude",
+            TaskCancellation(), tool_recovery_store=ToolRecoveryStore(tmp_path / "step-tools.sqlite"),
+        )
+        assert outcome == "success"
+
+        prefix = f"/projects/{project_id}/steps/{step_id}/"
+        step_responses = [r for r in responses if r.request.path_url.startswith(prefix)]
+        assert [r.request.path_url.removeprefix(prefix) for r in step_responses] == [
+            "claim", "heartbeat", "heartbeat", "facts", "finish",
+        ]
+        _, admission, launch_admission, published, finished = step_responses
+        for response in (admission, launch_admission, finished):
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert {name: body[name] for name in TEST_IDENTITY_FIELDS if name in body} == metadata
+        assert finished.json()["to"] == published.json()["id"]
+        [terminal_step] = protocol.get_project(project_id).steps
+        assert terminal_step.to == published.json()["id"] and terminal_step.concluded_at is not None
+    finally:
+        protocol.close()
 
 
 def test_fake_sidecar_commits_one_fact_finishes_and_next_decision_sees_provenance(

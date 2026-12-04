@@ -21,6 +21,7 @@ from cairn.dispatcher.protocol.client import (
     SchedulingMetadataUnavailable,
     validate_decision_state_response,
     validate_execute_heartbeat_response,
+    validate_finish_step_response,
     validate_scheduling_project_response,
 )
 from cairn.dispatcher.runtime.cleanup_delivery import (
@@ -53,7 +54,9 @@ from cairn.dispatcher.runtime.startup_healthcheck import (    StartupHealthcheck
     format_failure_summary,
 )
 from cairn.server import db
-from cairn.server.models import DispatcherLocalReapCandidate, PlanDeltaRequest, ProjectDetail, ProjectSummary
+from cairn.server.models import (
+    DispatcherLocalReapCandidate, FinishStepRequest, PlanDeltaRequest, ProjectDetail, ProjectSummary,
+)
 from conftest import make_config, make_execute_identity, make_project, make_step
 
 
@@ -98,22 +101,63 @@ def test_explicit_migration_cli_applies_then_reports_noop(tmp_path, monkeypatch)
     ]
 
 
-def test_execute_heartbeat_keeps_exact_legacy_step_projection() -> None:
-    identity = make_execute_identity()
-    headers = identity.request_headers() | {
+def _execute_heartbeat_headers(identity: ExecuteIdentity) -> dict[str, str]:
+    return identity.request_headers() | {
         "X-Rabbit-Lease-Expires-At": identity.lease_expires_at,
         "X-Rabbit-Knowledge-Revision": "0", "X-Rabbit-Planning-Revision": "0",
         "X-Rabbit-Event-Seq": "1", "X-Rabbit-Receipt-Replayed": "true",
     }
+
+
+def test_execute_heartbeat_keeps_exact_legacy_step_projection() -> None:
+    identity = make_execute_identity()
+    headers = _execute_heartbeat_headers(identity)
     step = make_step()
     step.last_heartbeat_at = step.created_at
     body = step.model_dump(mode="json", by_alias=True)
     args = {"step_id": step.id, "worker": step.worker, "identity": identity}
     assert validate_execute_heartbeat_response(body, headers, **args) == identity
+    assert validate_execute_heartbeat_response(body | {"test_key": None}, headers, **args) == identity
+    nullable_text = {"test_key": None, "test_question": None, "test_method": None}
+    assert validate_execute_heartbeat_response(body | nullable_text, headers, **args) == identity
 
-    for malformed in (body | {"test_key": None}, {key: value for key, value in body.items() if key != "goal_id"}):
-        with pytest.raises(ValueError, match="heartbeat Step fields are malformed"):
-            validate_execute_heartbeat_response(malformed, headers, **args)
+    del body["goal_id"]
+    with pytest.raises(ValueError, match="heartbeat Step fields are malformed"):
+        validate_execute_heartbeat_response(body, headers, **args)
+
+
+@pytest.mark.parametrize(("mutation", "message"), [
+    pytest.param({"test_key": 42}, "test_key", id="key-type"),
+    pytest.param({"test_question": True}, "test_question", id="question-type"),
+    pytest.param({"test_method": []}, "test_method", id="method-type"),
+    pytest.param({"test_condition_fact_ids": "f001"}, "test_condition_fact_ids", id="conditions-type"),
+    pytest.param({"test_condition_fact_ids": [1]}, "test_condition_fact_ids", id="condition-id-type"),
+    pytest.param({
+        "test_key": None, "test_question": None, "test_method": None,
+        "test_condition_fact_ids": None,
+    }, "test_condition_fact_ids", id="null-conditions"),
+    pytest.param({"test_result": "supported"}, "Step (response )?fields are malformed", id="unknown-field"),
+    pytest.param({"priority": "0"}, "priority", id="legacy-type"),
+])
+def test_execute_step_response_validators_reject_malformed_fields(
+    mutation: dict[str, object], message: str,
+) -> None:
+    step = make_step()
+    identity = make_execute_identity()
+    heartbeat = step.model_dump(mode="json", by_alias=True) | {
+        "last_heartbeat_at": step.created_at,
+        "test_key": "fixture-ready", "test_question": "Is the fixture ready?",
+        "test_method": "Read fixture status", "test_condition_fact_ids": ["f001"],
+    }
+    finish = FinishStepRequest(outcome_fact_id="f002")
+    finished = heartbeat | {"to": finish.outcome_fact_id, "concluded_at": step.created_at}
+    with pytest.raises(ValueError, match=message):
+        validate_execute_heartbeat_response(
+            heartbeat | mutation, _execute_heartbeat_headers(identity),
+            step_id=step.id, worker=step.worker, identity=identity,
+        )
+    with pytest.raises(ValueError, match=message):
+        validate_finish_step_response(finished | mutation, step_id=step.id, finish=finish)
 
 
 def test_runtime_root_uses_persistent_override_or_config_directory(tmp_path, monkeypatch) -> None:

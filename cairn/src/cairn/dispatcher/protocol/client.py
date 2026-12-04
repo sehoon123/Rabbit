@@ -524,14 +524,29 @@ def validate_execute_command_headers(
     return revisions, returned
 
 
+_STEP_RESPONSE_REQUIRED_FIELDS = frozenset(
+    field.alias or name for name, field in Step.model_fields.items()
+) - TEST_IDENTITY_FIELDS
+
+
+def _validate_step_response(data: Any, *, malformed_fields_message: str) -> Step:
+    if (
+        not isinstance(data, dict)
+        or data.keys() - TEST_IDENTITY_FIELDS != _STEP_RESPONSE_REQUIRED_FIELDS
+    ):
+        raise ValueError(malformed_fields_message)
+    # The model uses None for absence; on the wire, a present condition field is a list.
+    if "test_condition_fact_ids" in data and data["test_condition_fact_ids"] is None:
+        raise ValueError("Step response test_condition_fact_ids must be a list")
+    return Step.model_validate(data, strict=True)
+
+
 def validate_execute_heartbeat_response(
     data: Any, headers: Mapping[str, str], *, step_id: str, worker: str, identity: ExecuteIdentity,
 ) -> ExecuteIdentity:
-    # Heartbeats retain their exact Step projection from before audit metadata was added.
-    fields = {field.alias or name for name, field in Step.model_fields.items()} - TEST_IDENTITY_FIELDS
-    if not isinstance(data, dict) or data.keys() != fields:
-        raise ValueError("Execute heartbeat Step fields are malformed")
-    step = Step.model_validate(data, strict=True)
+    step = _validate_step_response(
+        data, malformed_fields_message="Execute heartbeat Step fields are malformed",
+    )
     _, renewed = validate_execute_command_headers(headers, identity)
     if (
         step.id != step_id or step.worker != worker or step.to is not None
@@ -1091,12 +1106,7 @@ def validate_finish_step_response(
     step_id: str,
     finish: FinishStepRequest,
 ) -> Step:
-    if not isinstance(data, dict) or set(data) != {
-        "id", "from", "to", "description", "goal_id", "priority", "creator",
-        "worker", "last_heartbeat_at", "created_at", "concluded_at", "abandoned",
-    }:
-        raise ValueError("Step response fields are malformed")
-    step = Step.model_validate(data, strict=True)
+    step = _validate_step_response(data, malformed_fields_message="Step response fields are malformed")
     if (
         step.id != step_id
         or step.to != finish.outcome_fact_id
