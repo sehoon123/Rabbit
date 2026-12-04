@@ -363,27 +363,25 @@ def governed_coverage_status(
     return "covered"
 
 
-def _last_verified_progress_at(criteria: Iterable[VerifiedCriterion], root_incarnation: str) -> str | None:
-    return max((item.evidence_at for item in criteria if item.root_incarnation == root_incarnation), default=None)
-
-
 def _active_criteria(ledger: ReviewLedger) -> Iterable[VerifiedCriterion]:
     return (item for item in ledger.verifications if item.review_revision not in ledger.revoked_revisions)
 
 
 def effective_criterion_progress(
     conn: sqlite3.Connection, *, project_id: str, through_event_seq: int, criteria: Iterable[VerifiedCriterion],
+    include_fact_relations: bool = True,
 ) -> dict[str, str]:
     """Find the most recent still-valid evidence time per root among non-revoked verifications."""
-    from cairn.server.evidence import read_evidence_binding_state
+    from cairn.server.evidence import EvidenceBindingCut
 
+    cut = EvidenceBindingCut(conn, project_id, through_event_seq)
     latest: dict[str, str] = {}
     for item in criteria:
         if item.evidence_at <= latest.get(item.root_incarnation, ""):
             continue
         if item.basis_kind == "authenticated_event":
             try:
-                binding = read_evidence_binding_state(conn, project_id, item.basis_ref, through_event_seq=through_event_seq)
+                binding = cut.read_binding_state(item.basis_ref, include_fact_relations=include_fact_relations)
             except HTTPException as exc:
                 raise ReviewStateError("criterion binding validity is unavailable") from exc
             if binding is not None and binding.validity != "current":
@@ -640,26 +638,29 @@ def _hold_basis_from_prefix(
         return _capacity_basis_from_details(details)
     if reason == "reconciliation_required":
         return ReconciliationBasis(details.get("observed_count"), details.get("sample_complete"))
-    roots = []
     if details.get("trigger") == "elapsed_limit":
         root = details.get("root_incarnation")
         if not _is_identity(root):
             raise ReviewStateError("invalid elapsed hold root")
-        # Preserve old holds which counted all non-revoked verifications. For a hold
-        # based on current credit, re-evaluate at the hold's cut, never today's head.
-        historical = _first_progress_trip(
-            head.coverage_started_utc, claim_due_at, [(root, _last_verified_progress_at(active, root))], recorded_at,
-        )
-        if historical is not None and _hold_details(
-            head.coverage_started_utc, head.coverage_start_event_seq, historical,
-        ) == details:
-            return historical
-        latest = effective_criterion_progress(
-            conn, project_id=head.project_id, through_event_seq=event_seq,
-            criteria=(item for item in active if item.root_incarnation == root),
-        )
-        roots = [(root, latest.get(root))]
-    trip = _first_progress_trip(head.coverage_started_utc, claim_due_at, roots, recorded_at)
+        criteria = tuple(item for item in active if item.root_incarnation == root)
+
+        def recorded_anchors() -> Iterable[str | None]:
+            # Old holds used all non-revoked credit; V21 filtered only binding conditions.
+            # Check each historical rule at the stored cut, never at today's head.
+            yield max((item.evidence_at for item in criteria), default=None)
+            for include_fact_relations in (False, True):
+                latest = effective_criterion_progress(
+                    conn, project_id=head.project_id, through_event_seq=event_seq,
+                    criteria=criteria, include_fact_relations=include_fact_relations,
+                )
+                yield latest.get(root)
+
+        for anchor in recorded_anchors():
+            trip = _first_progress_trip(head.coverage_started_utc, claim_due_at, [(root, anchor)], recorded_at)
+            if trip is not None and _hold_details(head.coverage_started_utc, head.coverage_start_event_seq, trip) == details:
+                return trip
+        raise ReviewStateError("invalid first-trip basis for project review hold")
+    trip = _first_progress_trip(head.coverage_started_utc, claim_due_at, (), recorded_at)
     if trip is None:
         raise ReviewStateError("no project review trip at the recorded time")
     return trip

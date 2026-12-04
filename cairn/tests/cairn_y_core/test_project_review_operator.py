@@ -12,6 +12,7 @@ from cairn.server.project_review import (
     ElapsedProgressTrip,
     ReconciliationBasis,
     charge_fresh_claim,
+    effective_criterion_progress,
     evaluate_progress_trip,
     read_review_ledger,
     record_review_hold,
@@ -358,6 +359,58 @@ def test_project_review_generation_stale_binding_is_not_current_for_verification
     assert _command(operator, project_id, "verify", 2, "criterion_verified", **criterion).content == verified.content
 
 
+@pytest.mark.parametrize("relation", ["supersedes", "confirm_conflict"])
+def test_project_review_fact_relation_invalidates_binding_credit_at_its_event_cut(clients, monkeypatch, relation):
+    internal, operator = clients
+    project_id = _project(internal)
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO facts (id, project_id, description) VALUES ('other', ?, 'Other fixture')", (project_id,))
+    earlier, later = "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z"
+    other = _bind_evidence(operator, project_id, "other", earlier, monkeypatch)
+    origin = _bind_evidence(operator, project_id, "origin", later, monkeypatch)
+    _checked_command(operator, project_id, "start", _latch(project_id), "review_started")
+    criterion = {"root_incarnation": "g001", "criterion_id": "original", "criterion_statement": "Fixture matches policy.",
+                 "evidence_event_seq": origin}
+    _checked_command(operator, project_id, "other-check", 2, "criterion_verified",
+                     **(criterion | {"criterion_id": "other", "evidence_event_seq": other}))
+    receipt = _checked_command(operator, project_id, "verify", 3, "criterion_verified", **criterion)
+    recorded = _ledger(project_id)
+
+    def progress():
+        response = operator.get(_review_path(project_id))
+        assert response.status_code == 200, response.text
+        root, = response.json()["root_progress"]["items"]
+        return root["last_verified_progress_at"]
+
+    assert progress() == later
+    monkeypatch.setattr(services, "utcnow", lambda: _REVIEWED)
+    support = {"kind": "fact", "fact_id": "other"}
+    if relation == "supersedes":
+        fields = {"replaced_fact_id": "origin", "replacement_fact_id": "other"}
+        statuses, expected_progress = {"origin": "superseded", "other": "usable"}, earlier
+    else:
+        fields = {"fact_ids": ["origin", "other"]}
+        candidate = _evidence_command(operator, project_id, "candidate", "conflict_candidate", evidence_ref=support, **fields)
+        assert progress() == later  # A candidate is not a confirmed conflict.
+        fields["candidate_event_seq"] = candidate["event_seq"]
+        statuses, expected_progress = {"origin": "conflicted", "other": "conflicted"}, None
+    _evidence_command(operator, project_id, "relation", relation, evidence_ref=support, **fields)
+    with db.get_conn() as conn:
+        conn.execute("BEGIN")
+        assessments = services.build_project_detail(conn, project_id).evidence.fact_assessments
+        assert {row.fact_id: row.status for row in assessments} == statuses
+        assert effective_criterion_progress(conn, project_id=project_id, through_event_seq=recorded.event_seq,
+                                            criteria=recorded.verifications) == {"g001": later}
+    assert progress() == expected_progress
+    fresh = _command(operator, project_id, "fresh", 4, "criterion_verified", **(criterion | {"criterion_id": "fresh"}))
+    _code(fresh, "PROJECT_REVIEW_COMMAND_REFUSED")
+    ledger = _ledger(project_id)
+    assert ledger.review_revision == recorded.review_revision and ledger.verifications == recorded.verifications
+    assert not ledger.revoked_revisions
+    replay = _command(operator, project_id, "verify", 3, "criterion_verified", **criterion)
+    assert replay.content == receipt.content and replay.headers["X-Rabbit-Receipt-Replayed"] == "true"
+
+
 @pytest.mark.parametrize("retract_before_hold", [True, False], ids=["effective-credit", "historical-basis"])
 def test_project_review_elapsed_hold_validates_its_evidence_cut(clients, monkeypatch, retract_before_hold):
     internal, operator = clients
@@ -397,6 +450,48 @@ def test_project_review_elapsed_hold_validates_its_evidence_cut(clients, monkeyp
     assert (hold["basis"]["anchor_kind"], hold["basis"]["anchor_at"]) == (
         ("observation_age", _START) if retract_before_hold else ("verified_progress", evidence_at)
     )
+    assert report["root_progress"]["items"][0]["last_verified_progress_at"] is None
+
+
+@pytest.mark.parametrize("binding_only_at_recording", [True, False], ids=["v21", "current"])
+def test_project_review_elapsed_hold_keeps_recorded_fact_relation_basis(clients, monkeypatch, binding_only_at_recording):
+    internal, operator = clients
+    project_id = _project(internal)
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _enroll(conn, project_id)
+        conn.execute("INSERT INTO facts (id, project_id, description) VALUES ('other', ?, 'Other fixture')", (project_id,))
+    earlier, later = "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z"
+
+    def attest(fact, at):
+        seq = _bind_evidence(operator, project_id, fact, at, monkeypatch)
+        with db.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            assert verify_criterion(
+                conn, project_id=project_id, actor_id="reviewer:fixture", recorded_at=at,
+                attestation=CriterionAttestation(project_id, "g001", fact, at, "authenticated_event", seq, "current"),
+            ) == "recorded"
+        return seq
+
+    attest("origin", earlier)
+    other = attest("other", later)
+    monkeypatch.setattr(services, "utcnow", lambda: _REVIEWED)
+    _evidence_command(operator, project_id, "retract", "retract", fact_id="other", expected_assertion_event_seq=other)
+    _evidence_command(operator, project_id, "replace", "supersedes", replaced_fact_id="origin", replacement_fact_id="other",
+                      evidence_ref={"kind": "fact", "fact_id": "other"})
+    with monkeypatch.context() as recording, db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if binding_only_at_recording:
+            # Seed V21's persisted basis: the newer binding was retracted, but the older Fact still counted.
+            basis = ElapsedProgressTrip(_REVIEWED, _REVIEWED, "g001", earlier, "verified_progress")
+            recording.setattr("cairn.server.project_review.evaluate_progress_trip", lambda *args, **kwargs: basis)
+        else:
+            basis = ElapsedProgressTrip(_DUE, _REVIEWED, "g001", _START, "observation_age")
+        assert record_review_hold(conn, project_id=project_id, reason="no_verified_progress", detected_at=_REVIEWED,
+                                  basis=basis) == "recorded"
+    _checked_command(operator, project_id, "start", 3, "review_started")
+    report = operator.get(_review_path(project_id)).json()
+    assert report["holds"][0]["basis"]["anchor_at"] == basis.anchor_at
     assert report["root_progress"]["items"][0]["last_verified_progress_at"] is None
 
 

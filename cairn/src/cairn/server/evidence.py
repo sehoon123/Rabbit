@@ -4,8 +4,9 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import cached_property
 from typing import Any, Literal
 
 from fastapi import HTTPException
@@ -444,7 +445,7 @@ def _load_event(
     return _decode_operator_event(stored, project_id, event_seq)
 
 
-_BindingValidity = Literal["current", "retracted", "superseded", "bound_generation_stale"]
+_BindingValidity = Literal["current", "retracted", "superseded", "conflicted", "bound_generation_stale"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -455,10 +456,9 @@ class _EvidenceBindingState:
     retraction_event_seq: int | None = None
 
 
-def read_evidence_binding_state(
+def _read_condition_binding_state(
     conn: sqlite3.Connection, project_id: str, event_seq: int, *, through_event_seq: int,
 ) -> _EvidenceBindingState | None:
-    """Read one binding at the caller's cut without loading the evidence projection."""
     if event_seq > through_event_seq:
         raise _invalid_projection()
     assertion = conn.execute(
@@ -493,6 +493,50 @@ def read_evidence_binding_state(
     except (TypeError, ValidationError) as exc:
         raise _invalid_projection() from exc
     return _EvidenceBindingState(fact_id, bound_ref, "current" if reason == "current_generation_match" else reason)
+
+
+@dataclass(frozen=True)
+class EvidenceBindingCut:
+    """Share one bounded relation reduction across binding reads in the caller's transaction."""
+
+    conn: sqlite3.Connection
+    project_id: str
+    through_event_seq: int
+
+    @cached_property
+    def _relations(self) -> RelationSequenceState:
+        # Only committed relation endpoints are needed here, not graph detail or frozen Decision snapshots.
+        try:
+            operator, model = _load_relation_events(self.conn, self.project_id, through_event_seq=self.through_event_seq)
+            events = operator | model
+            state = _reduce_evidence_relation_sequence([
+                _normalized_relation(seq, events[seq][1]) for seq in sorted(events)
+            ])
+        except _RelationHistoryLimit as exc:
+            raise _projection_too_large() from exc
+        except (KeyError, TypeError, ValueError) as exc:
+            raise _invalid_projection() from exc
+        if isinstance(state, RelationSequenceError):
+            raise _invalid_projection()
+        return state
+
+    def read_binding_state(self, event_seq: int, *, include_fact_relations: bool = True) -> _EvidenceBindingState | None:
+        binding = _read_condition_binding_state(
+            self.conn, self.project_id, event_seq, through_event_seq=self.through_event_seq,
+        )
+        if binding is None or binding.validity != "current" or not include_fact_relations:
+            return binding
+        if binding.fact_id in self._relations.superseded_fact_ids:
+            return replace(binding, validity="superseded")
+        if binding.fact_id in self._relations.confirmed_fact_ids:
+            return replace(binding, validity="conflicted")
+        return binding
+
+
+def read_evidence_binding_state(
+    conn: sqlite3.Connection, project_id: str, event_seq: int, *, through_event_seq: int,
+) -> _EvidenceBindingState | None:
+    return EvidenceBindingCut(conn, project_id, through_event_seq).read_binding_state(event_seq)
 
 
 @dataclass(frozen=True, slots=True)
@@ -831,13 +875,12 @@ def _decode_model_parent_storage(
         raise _EvidenceStorageDecodingError("invalid stored model evidence parent") from exc
 
 
-def _load_model_read_context(
-    conn: sqlite3.Connection,
-    project_id: str,
-    *,
-    through_event_seq: int | None,
-    historical: bool = False,
-) -> _ModelReadContext:
+def _load_relation_events(
+    conn: sqlite3.Connection, project_id: str, *, through_event_seq: int | None,
+) -> tuple[
+    dict[int, tuple[dict[str, Any], Any]],
+    dict[int, tuple[dict[str, Any], ModelConflictCandidateEventPayload]],
+]:
     through_sql = "" if through_event_seq is None else " AND event_seq <= ?"
     parameters: list[Any] = [project_id]
     if through_event_seq is not None:
@@ -868,6 +911,17 @@ def _load_model_read_context(
     for stored in model_stored:
         event_seq = _model_storage_event_seq(stored)
         model_events[event_seq] = _decode_model_event(stored, project_id, event_seq)
+    return operator_events, model_events
+
+
+def _load_model_read_context(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    through_event_seq: int | None,
+    historical: bool = False,
+) -> _ModelReadContext:
+    operator_events, model_events = _load_relation_events(conn, project_id, through_event_seq=through_event_seq)
     requested_model_event_seqs = frozenset(model_events)
 
     parent_through_sql = "" if through_event_seq is None else " AND events.event_seq <= ?"
