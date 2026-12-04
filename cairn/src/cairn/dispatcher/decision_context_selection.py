@@ -10,6 +10,7 @@ from typing import Any, Final, Literal, TYPE_CHECKING
 
 from cairn.context_capacity import (
     FINDING_COHORT_DECISION_CONTEXT_POLICY,
+    FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY,
     FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
     LIVE_SELECTED_CAPACITY_POLICIES,
     MAX_DECISION_CONTEXT_UTF8_BYTES,
@@ -60,7 +61,7 @@ SelectedDecisionContextPolicy = Literal[
     "rabbit:decision-context:selected-v1", "rabbit:decision-context:selected-v2",
     "rabbit:decision-context:selected-v3", "rabbit:decision-context:selected-v4",
     "rabbit:decision-context:selected-v5", "rabbit:decision-context:selected-v6",
-    "rabbit:decision-context:selected-v7",
+    "rabbit:decision-context:selected-v7", "rabbit:decision-context:selected-v8",
 ]
 
 
@@ -71,6 +72,7 @@ class SelectedDecisionCapabilities:
     finding_summary: Literal["none", "raw", "cohorts"] = "none"
     review_sheet: bool = False
     runnable_frontier: bool = False
+    finding_endpoint_only: bool = False
 
 
 # Fixed capabilities, not comparisons to the live default: old journals reconstruct their original bytes.
@@ -87,6 +89,9 @@ SELECTED_DECISION_CAPABILITIES: Final[dict[SelectedDecisionContextPolicy, Select
     ),
     FINDING_COHORT_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(
         True, "lookup", finding_summary="cohorts", runnable_frontier=True,
+    ),
+    FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY: SelectedDecisionCapabilities(
+        True, "lookup", finding_summary="cohorts", runnable_frontier=True, finding_endpoint_only=True,
     ),
 }
 
@@ -540,7 +545,9 @@ def _build_selected_decision_context(
     if test_results:
         index["test_results"] = test_results
     if capabilities.finding_summary == "cohorts":
-        finding_summary = _finding_cohort_summary_index(snapshot, goal_premise_fact_ids=depth_by_fact)
+        finding_summary = _finding_cohort_summary_index(
+            snapshot, goal_premise_fact_ids=depth_by_fact, endpoint_only=capabilities.finding_endpoint_only,
+        )
     elif capabilities.finding_summary == "raw":
         finding_summary = _raw_finding_summary_index(snapshot.findings)
     else:
@@ -778,10 +785,10 @@ MAX_FINDING_SUMMARY_UTF8_BYTES = 4096
 _RECENT_FINDING_COHORTS = 8
 
 
-def _finding_summary_row(finding: Finding, *, raw: bool) -> dict[str, Any]:
+def _finding_summary_row(finding: Finding, *, endpoint_only: bool) -> dict[str, Any]:
     data = finding.data if isinstance(finding.data, dict) else {}
     endpoint = data.get("endpoint") or ""
-    if raw:  # Historical raw summaries preferred url; strict cohort membership never uses it.
+    if not endpoint_only:  # Historical raw and v7 summaries preferred url; cohort membership never uses it.
         endpoint = data.get("url") or endpoint
     vuln_class = data.get("vulnerability_class") or finding.kind or ""
     return {
@@ -799,7 +806,7 @@ def _raw_finding_summary_index(findings: list[Finding]) -> list[dict[str, Any]]:
     summary: list[dict[str, Any]] = []
     total = 0
     for finding in sorted(findings, key=lambda f: f.id):
-        entry = _finding_summary_row(finding, raw=True)
+        entry = _finding_summary_row(finding, endpoint_only=False)
         entry_size = len(json.dumps(entry, separators=(",", ":")).encode("utf-8"))
         if total + entry_size > MAX_FINDING_SUMMARY_UTF8_BYTES:
             break
@@ -811,7 +818,7 @@ def _raw_finding_summary_index(findings: list[Finding]) -> list[dict[str, Any]]:
 
 
 def _finding_cohort_summary_index(
-    detail: ProjectDetail, *, goal_premise_fact_ids: Iterable[str],
+    detail: ProjectDetail, *, goal_premise_fact_ids: Iterable[str], endpoint_only: bool,
 ) -> list[dict[str, Any]]:
     if not detail.findings:
         return []
@@ -841,7 +848,7 @@ def _finding_cohort_summary_index(
             break
         members = cohorts[cohort_id]
         latest = members[-1]
-        entry = _finding_summary_row(members[0], raw=False) | {
+        entry = _finding_summary_row(members[0], endpoint_only=endpoint_only) | {
             "occurrence_count": len(members),
             "latest_finding_id": latest.id,
             "latest_fact_id": latest.fact_id,

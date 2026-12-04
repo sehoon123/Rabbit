@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import json
 import logging
@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 import pytest
 import requests
 
+from cairn.context_capacity import FINDING_COHORT_DECISION_CONTEXT_POLICY
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICY, derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import SELECTED_DECISION_CONTEXT_POLICY
@@ -40,7 +41,7 @@ from cairn.dispatcher.scheduler.loop import (
 )
 from cairn.server import db
 from cairn.server.app import app
-from cairn.server.models import DecisionState, Hint, ProjectDecide, ProjectDetail, ProjectMeta, ProjectSummary, Step
+from cairn.server.models import DecisionState, Finding, Hint, ProjectDecide, ProjectDetail, ProjectMeta, ProjectSummary, Step
 
 from conftest import (
     FakeClient,
@@ -4280,6 +4281,50 @@ def test_legacy_snapshot_upgrade_io_failure_is_not_invalid_data(
     assert durable["version"] == 1
     assert durable["status"] == "snapshot_pending"
     assert durable["snapshot_json"].encode() == snapshot_bytes
+
+
+@pytest.mark.parametrize("corrupt_digest", [False, True], ids=["pre-m-wave", "corrupt-digest"])
+def test_running_selected_v7_pin_checks_authority_only_if_historical_digest_matches(tmp_path, corrupt_digest) -> None:
+    project = make_project()
+    project.findings.append(Finding(
+        id="finding-001", title="Saved observation", description="Fixture record",
+        kind="security_vulnerability", severity="medium", fact_id="f001", created_at=project.project.created_at,
+        data={
+            "url": "https://example.test/observations/finding-001",
+            "endpoint": "https://example.test/known",
+            "vulnerability_class": "fixture-record",
+            "input_point": "status",
+        },
+    ))
+    snapshot = project.model_dump_json(by_alias=True)
+    identity = replace(make_decision_identity(), snapshot_sha256=hashlib.sha256(snapshot.encode()).hexdigest())
+    loop, store, worker, state = _decision_dispatch_loop(tmp_path, project, identity)
+    # Captured on 34b2c01, before the URL-first selected-v7 renderer was changed.
+    historical_digest = "f1867ccf2c2a0d8c6aaec570751fc624e74915d47b96bb6460ef67f0b713b0bc"
+    context_sha256 = f"{int(historical_digest, 16) ^ 1:064x}" if corrupt_digest else historical_digest
+    record = store.new_record(project.project, worker, "event", worker_identity(worker))
+    record.update(
+        asdict(identity), status="running", snapshot_json=snapshot,
+        context_policy=FINDING_COHORT_DECISION_CONTEXT_POLICY, context_sha256=context_sha256,
+    )
+    store.save(record)
+    terminal = state.model_copy(update={"status": "expired", "reason": "lease_expired", "current": False})
+    authority_calls = []
+    loop.client = SimpleNamespace(get_decision_state=lambda *args: authority_calls.append(args) or ApiResult(200, terminal))
+    loop.executor = SimpleNamespace(submit=lambda *_args: pytest.fail("terminal or corrupt checkpoint must not submit"))
+
+    assert loop._dispatch_decision(
+        project, _summary(decision_event_pending=True), "event", record=store.load(project.project.id),
+    ) is False
+    saved = store.load(project.project.id)
+    if corrupt_digest:
+        assert (saved["status"], saved["reason"]) == ("needs_attention", "decision_context_pin_mismatch")
+        assert authority_calls == []
+    else:
+        assert (saved["status"], saved["reason"]) == ("done", "authority_terminal:expired")
+        assert authority_calls == [(project.project.id, identity)]
+    assert saved["context_policy"] == FINDING_COHORT_DECISION_CONTEXT_POLICY
+    assert saved["context_sha256"] == context_sha256
 
 
 def test_running_v2_pin_quarantine_precedes_terminal_authority_after_save_cut(

@@ -7,7 +7,11 @@ import re
 
 import pytest
 
-from cairn.context_capacity import FINDING_COHORT_DECISION_CONTEXT_POLICY, RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY
+from cairn.context_capacity import (
+    FINDING_COHORT_DECISION_CONTEXT_POLICY,
+    FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY,
+    RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
+)
 from cairn.dispatcher.config import LocalConfig
 from cairn.dispatcher import decision_context_selection
 from cairn.dispatcher.decision_context import DECISION_CONTEXT_POLICY, derive_decision_context_pin
@@ -773,7 +777,7 @@ def _reportable_finding(finding_id: str, fact: Fact, *, problem: str = "known", 
     )
 
 
-def test_selected_v7_finding_summary_collapses_64_duplicates_before_fitting() -> None:
+def test_finding_cohort_summary_collapses_64_duplicates_before_fitting() -> None:
     project = _scaled_project(65)
     project.findings = [
         _reportable_finding(f"v{index:03d}", fact) for index, fact in enumerate(project.facts[1:-1], start=1)
@@ -803,7 +807,7 @@ def test_selected_v7_finding_summary_collapses_64_duplicates_before_fitting() ->
     assert pin.frozen.detail.findings == project.findings
 
 
-def test_selected_v7_finding_summary_renders_the_cohort_endpoint_instead_of_the_raw_url() -> None:
+def test_selected_v8_finding_summary_renders_the_cohort_endpoint_instead_of_the_raw_url() -> None:
     project = _scaled_project(3)
     for fact in project.facts[1:]:
         finding = _reportable_finding(f"finding-{fact.id}", fact)
@@ -812,7 +816,7 @@ def test_selected_v7_finding_summary_renders_the_cohort_endpoint_instead_of_the_
     first, _, singleton = project.findings
     del singleton.data["endpoint"]
 
-    _, _, pin = _pin(project, policy=FINDING_COHORT_DECISION_CONTEXT_POLICY)
+    _, _, pin = _pin(project, policy=FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY)
     rows = json.loads(pin.model_package().index)["finding_summary"]
     assert {row["finding_id"]: (row["endpoint"], row["occurrence_count"]) for row in rows} == {
         first.id: ("https://example.test/known", 2), singleton.id: ("", 1),
@@ -823,7 +827,7 @@ def test_selected_v7_finding_summary_renders_the_cohort_endpoint_instead_of_the_
     assert [row["endpoint"] for row in raw] == [finding.data["url"] for finding in project.findings]
 
 
-def test_selected_v7_finding_summary_prioritizes_goal_cohorts_then_recent_changes_then_id() -> None:
+def test_finding_cohort_summary_prioritizes_goal_cohorts_then_recent_changes_then_id() -> None:
     project = _scaled_project(15)
     project.facts[2].source_fact_ids = []  # Only the repeat is a Goal premise.
     producer = make_step().model_copy(update={
@@ -876,7 +880,7 @@ def test_selected_v7_finding_summary_keeps_unverifiable_or_nonreportable_finding
 
 
 @pytest.mark.parametrize("bound", ["entries", "utf8"])
-def test_selected_v7_finding_summary_bounds_count_and_serialized_utf8(monkeypatch, bound) -> None:
+def test_finding_cohort_summary_bounds_count_and_serialized_utf8(monkeypatch, bound) -> None:
     project = _scaled_project(40)
     if bound == "entries":
         # Isolate the entry cap; the normal byte cap fits fewer of these rows.

@@ -496,7 +496,7 @@ def test_default_finding_examples_supply_strict_cohort_identity(
     assert example.data == expected_identity
     assert read_finding_identity_fields(example.data) == expected_identity
 
-    [cohort] = _finding_cohort_summary_index(project, goal_premise_fact_ids=())
+    [cohort] = _finding_cohort_summary_index(project, goal_premise_fact_ids=(), endpoint_only=True)
     assert (cohort["finding_id"], cohort["latest_finding_id"], cohort["occurrence_count"]) == (example.id, repeat.id, 2)
 
 

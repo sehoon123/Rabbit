@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from cairn.context_capacity import FINDING_COHORT_DECISION_CONTEXT_POLICY
+from cairn.context_capacity import FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY
 from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import (
     SELECTED_DECISION_CONTEXT_POLICY, DecisionContextBudgetError, measure_selected_decision_required_prefix,
@@ -206,7 +206,7 @@ def test_89_90_goal_boundary_uses_typed_capacity_not_silent_denial(client, growt
         pin = derive_decision_context_pin(snapshot.content, identity, **args)
         assert measure_selected_decision_required_prefix(pin.frozen).utf8_bytes == 32_754
         context = json.loads(pin.model_package().context)
-        assert context["policy"] == FINDING_COHORT_DECISION_CONTEXT_POLICY
+        assert context["policy"] == FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY
         expected_ids = {goal.id for goal in growth_detail.goals[:89]}
         assert {row["id"] for row in context["top_level_goals"]} == expected_ids
         assert len(context["progress"]["goals"]) == 89
@@ -219,7 +219,7 @@ def test_89_90_goal_boundary_uses_typed_capacity_not_silent_denial(client, growt
     with pytest.raises(DecisionContextBudgetError) as caught:
         derive_decision_context_pin(snapshot.content, identity, **args)
     measured = caught.value.measurement.model_dump(mode="json")
-    assert measured["policy"] == FINDING_COHORT_DECISION_CONTEXT_POLICY
+    assert measured["policy"] == FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY
     assert (measured["component"], measured["item_count"], measured["unit"], measured["observed_value"], measured["limit"],
             measured["is_lower_bound"]) == ("global_progress_overview", 90, "utf8_bytes", 32_916, 32_768, False)
     reported = {"snapshot_sha256": identity.snapshot_sha256, "measurement": measured}

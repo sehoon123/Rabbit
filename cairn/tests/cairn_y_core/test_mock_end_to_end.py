@@ -2775,7 +2775,7 @@ def test_dispatcher_delivers_selected_context_capacity_report_before_release_wit
     record = loop.decision_recovery.load(pid)
     assert record["status"] == "release_pending" and record["context_budget_failure"]
     assert record["context_capacity_report"]["snapshot_sha256"] == record["snapshot_sha256"]
-    assert record["context_capacity_report"]["measurement"]["policy"] == "rabbit:decision-context:selected-v7"
+    assert record["context_capacity_report"]["measurement"]["policy"] == "rabbit:decision-context:selected-v8"
     assert any(
         "Decision context capacity refusal" in entry.message and "component=open_steps" in entry.message
         and "unit=utf8_bytes limit=32768 is_lower_bound=False item_count=65" in entry.message

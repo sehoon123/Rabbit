@@ -8,6 +8,7 @@ import rfc8785
 
 from cairn.context_capacity import (
     FINDING_COHORT_DECISION_CONTEXT_POLICY,
+    FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY,
     FINDING_SUMMARY_DECISION_CONTEXT_POLICY,
     REVIEW_SHEET_DECISION_CONTEXT_POLICY,
     RUNNABLE_FRONTIER_DECISION_CONTEXT_POLICY,
@@ -90,18 +91,20 @@ def test_historical_decision_context_pin_and_staged_file_goldens(policy, empty_s
 
 def test_selected_decision_context_capabilities_do_not_depend_on_live_default():
     assert {
-        policy: (caps.reuse_evidence, caps.history, caps.finding_summary, caps.review_sheet, caps.runnable_frontier)
+        policy: (caps.reuse_evidence, caps.history, caps.finding_summary, caps.review_sheet,
+                 caps.runnable_frontier, caps.finding_endpoint_only)
         for policy, caps in SELECTED_DECISION_CAPABILITIES.items()
     } == {
-        "rabbit:decision-context:selected-v1": (False, "none", "none", False, False),
-        "rabbit:decision-context:selected-v2": (True, "grouped", "none", False, False),
-        "rabbit:decision-context:selected-v3": (True, "lookup", "none", False, False),
-        "rabbit:decision-context:selected-v4": (True, "lookup", "raw", False, False),
-        "rabbit:decision-context:selected-v5": (True, "lookup", "raw", True, False),
-        "rabbit:decision-context:selected-v6": (True, "lookup", "raw", False, True),
-        "rabbit:decision-context:selected-v7": (True, "lookup", "cohorts", False, True),
+        "rabbit:decision-context:selected-v1": (False, "none", "none", False, False, False),
+        "rabbit:decision-context:selected-v2": (True, "grouped", "none", False, False, False),
+        "rabbit:decision-context:selected-v3": (True, "lookup", "none", False, False, False),
+        "rabbit:decision-context:selected-v4": (True, "lookup", "raw", False, False, False),
+        "rabbit:decision-context:selected-v5": (True, "lookup", "raw", True, False, False),
+        "rabbit:decision-context:selected-v6": (True, "lookup", "raw", False, True, False),
+        "rabbit:decision-context:selected-v7": (True, "lookup", "cohorts", False, True, False),
+        "rabbit:decision-context:selected-v8": (True, "lookup", "cohorts", False, True, True),
     }
-    assert SELECTED_DECISION_CONTEXT_POLICY == "rabbit:decision-context:selected-v7"
+    assert SELECTED_DECISION_CONTEXT_POLICY == "rabbit:decision-context:selected-v8"
     assert DECISION_CONTEXT_POLICIES == set(SELECTED_DECISION_CAPABILITIES) - {
         REVIEW_SHEET_DECISION_CONTEXT_POLICY,
     } | {DECISION_CONTEXT_POLICY}
@@ -136,7 +139,16 @@ def test_selected_v6_runnable_frontier_pin_and_staged_file_goldens():
     assert _sha(rfc8785.dumps(files)) == "b66befe4b9a3d77853fd774c4db17830e60e122cff7f1cf791e4fe3062e9fad6"
 
 
-def test_selected_v7_finding_cohort_pin_and_staged_file_goldens():
+@pytest.mark.parametrize("policy,endpoint_paths,pin_sha,staged_sha", [
+    # The divergent URL/endpoint v7 bytes are from the pre-M-wave tree at 34b2c01.
+    (FINDING_COHORT_DECISION_CONTEXT_POLICY, ("observations/v002", "observations/v003"),
+     "34f436c0e7698300b4f22a429e47899503512d1c6c3b1139f9503c0a36f42301",
+     "b02bcf25bca8a8dd8fbd28101dbdba7838df1ab28d13580beddf72be0e8cd793"),
+    (FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY, ("known", "new"),
+     "3eb03041746552ff774c022aa9112c9b8188f6514f017ac5fb4cc3a23fe9e754",
+     "d592060e6fd3c48d0546b2fc3ee5605795737c176e33dd3fd97f75f29d16b788"),
+], ids=["v7-url-first", "v8-endpoint-only"])
+def test_finding_cohort_pin_and_staged_file_goldens(policy, endpoint_paths, pin_sha, staged_sha):
     project = _scaled_project(3)
     fact = project.facts[2]
     fact.test_key = "fixture-ready"
@@ -149,20 +161,23 @@ def test_selected_v7_finding_cohort_pin_and_staged_file_goldens():
         _reportable_finding("v001", fact),
         _reportable_finding("v003", project.facts[3], problem="new", title="New issue"),
     ]
+    for finding in project.findings:
+        finding.data["url"] = f"https://example.test/observations/{finding.id}"
     snapshot = project.model_dump_json(by_alias=True).encode("utf-8")
     identity = replace(make_decision_identity(), snapshot_sha256=_sha(snapshot))
     pin = derive_decision_context_pin(
         snapshot, identity, project_id=project.project.id, project_created_at=project.project.created_at,
-        policy=FINDING_COHORT_DECISION_CONTEXT_POLICY,
+        policy=policy,
     )
     package = pin.model_package()
     rows = json.loads(package.index)["finding_summary"]
     assert [(row["finding_id"], row["occurrence_count"], row["latest_fact_id"]) for row in rows] == [
         ("v002", 2, "fact-0001"), ("v003", 1, "fact-0002"),
     ]
+    assert [row["endpoint"] for row in rows] == [f"https://example.test/{path}" for path in endpoint_paths]
     files = {name: _sha(content) for name, content in package.staged_files()}
-    assert pin.sha256 == "22f7a04671ef984e9f2e32654f92f3638c49065f58f7ceca4ae57e2f94e9dad7"
-    assert _sha(rfc8785.dumps(files)) == "92eff3100ba8030abae7bfa49944ff71f28d0fef82f57b2bba1cb8d27d81e0f7"
+    assert pin.sha256 == pin_sha
+    assert _sha(rfc8785.dumps(files)) == staged_sha
 
 
 def test_selected_v5_hash_covers_rfc8785_file_map_and_ordered_history_manifest():
@@ -337,7 +352,7 @@ def test_freeze_shadow_decision_snapshot_uses_the_claim_transaction_and_never_re
     assert json.loads(restored.model_package().review_sheet)["window"]["as_of"] == basis.as_of
 
 
-def test_selected_v7_live_snapshot_preserves_campaign_representative_on_timestamp_ties(client):
+def test_live_decision_snapshot_preserves_campaign_representative_on_timestamp_ties(client):
     project_id = _create_project(client, title="finding cohort timestamp ties")
     data = json.dumps({
         "endpoint": "https://example.test/known", "vulnerability_class": "fixture-record", "input_point": "status",
@@ -362,7 +377,7 @@ def test_selected_v7_live_snapshot_preserves_campaign_representative_on_timestam
     assert snapshot.status_code == 200, snapshot.text
     pin = derive_decision_context_pin(
         snapshot.content, DecisionIdentity.from_headers(response.headers), project_id=project_id,
-        project_created_at=response.json()["created_at"], policy=FINDING_COHORT_DECISION_CONTEXT_POLICY,
+        project_created_at=response.json()["created_at"], policy=SELECTED_DECISION_CONTEXT_POLICY,
     )
     assert [finding.id for finding in pin.frozen.detail.findings] == ["v002", "v001"]
     [row] = json.loads(pin.model_package().index)["finding_summary"]
@@ -372,7 +387,7 @@ def test_selected_v7_live_snapshot_preserves_campaign_representative_on_timestam
         assert conn.execute("SELECT * FROM findings WHERE project_id = ? ORDER BY rowid", (project_id,)).fetchall() == raw
 
 
-def test_ungoverned_live_claim_snapshot_omits_shadow_and_builds_v7_default(client):
+def test_ungoverned_live_claim_snapshot_omits_shadow_and_builds_v8_default(client):
     project_id = _create_project(client, title="ungoverned live-shape control")
     response = _claim(client, project_id)
     assert response.status_code == 200, response.text
@@ -383,5 +398,5 @@ def test_ungoverned_live_claim_snapshot_omits_shadow_and_builds_v7_default(clien
         snapshot, identity, project_id=project_id, project_created_at=response.json()["created_at"],
         policy=SELECTED_DECISION_CONTEXT_POLICY,
     ).model_package()
-    assert json.loads(package.context)["policy"] == FINDING_COHORT_DECISION_CONTEXT_POLICY
+    assert json.loads(package.context)["policy"] == FINDING_COHORT_ENDPOINT_DECISION_CONTEXT_POLICY
     assert not package.review_sheet
