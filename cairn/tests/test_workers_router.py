@@ -30,6 +30,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from cairn.server import db
+from cairn.server.commands import record_receipt
 from cairn.server.routers import workers
 
 from .conftest import BASE_URL
@@ -240,6 +241,42 @@ def test_last_heartbeat_seconds_ago_surfaced(client, monkeypatch):
     assert workers_by_name["alpha"]["last_heartbeat_seconds_ago"] == 3.5
     # No heartbeat entry -> None (no data).
     assert workers_by_name["beta"]["last_heartbeat_seconds_ago"] is None
+
+
+def test_worker_heartbeat_age_uses_accepted_task_receipts_not_health_or_task_history(client, monkeypatch):
+    snapshot = {
+        "workers": [{"name": name, "type": "pi", "status": "idle"} for name in ("alpha", "beta", "gamma")],
+        "heartbeats": {"alpha": {"unhealthy_until": 123, "seconds_remaining": 0}},
+        "task_history": [{"worker_name": "gamma", "duration_seconds": 1.0}],
+    }
+    _patch_proxy(monkeypatch, response=_FakeResponse(snapshot))
+    monkeypatch.setattr(workers, "utcnow", lambda: "2024-01-01T01:00:00Z")
+
+    # Even with cooldown and history entries, no project/task has reported a heartbeat.
+    assert all(w["last_heartbeat_seconds_ago"] is None for w in client.get("/api/workers").json())
+    _seed_project("p", "Project")
+    with db.get_conn() as conn:
+        conn.execute("UPDATE projects SET status = 'stopped' WHERE id = 'p'")
+        conn.execute("INSERT INTO steps (id, project_id, description, creator, created_at) "
+                     "VALUES ('s', 'p', 'step', 'operator', '2024-01-01T00:00:00Z')")
+        conn.executemany(
+            "INSERT INTO executions (execution_id, project_id, kind, step_id, worker, "
+            "owner_actor, project_epoch, generation, status) "
+            "VALUES (?, 'p', ?, ?, ?, 'host', 1, 1, 'succeeded')",
+            [("d", "decide", None, "alpha"), ("x", "execute", "s", "beta")],
+        )
+        for i, (execution, path, status, minute) in enumerate([
+            ("d", "decisions/d/heartbeat", 200, 20), ("d", "decisions/d/heartbeat", 200, 40),
+            ("x", "steps/s/heartbeat", 200, 30), ("x", "steps/s/finish", 200, 55),
+            ("d", "decisions/d/heartbeat", 409, 56),
+        ]):
+            record_receipt(conn, scope_key="project:p", project_id="p", actor_id="host",
+                           submission_key=str(i), request_hash="a" * 64, method="POST",
+                           path=f"/projects/p/{path}", execution_id=execution, status_code=status,
+                           response_body={}, response_meta={}, created_at=f"2024-01-01T00:{minute}:00Z")
+
+    ages = {w["name"]: w["last_heartbeat_seconds_ago"] for w in client.get("/api/workers").json()}
+    assert ages == {"alpha": 1200, "beta": 1800, "gamma": None}
 
 
 def test_empty_workers_snapshot_returns_empty_list(client, monkeypatch):

@@ -51,6 +51,7 @@ from cairn.dispatcher.config import (
     WorkerConfig,
     _expand_env_placeholders,
 )
+from cairn.dispatcher.pi_cli_display import pi_cli_wrapper_display_model
 from cairn.dispatcher.runtime import startup_healthcheck as startup_healthcheck_runtime
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -149,6 +150,14 @@ def _worker_payload(worker: WorkerConfig) -> dict[str, Any]:
             env[key] = value
     payload["env"] = env
     payload["secret_env_keys"] = sorted(secret_keys)
+    command = worker.env.get("PI_CLI_COMMAND_JSON")
+    if (
+        worker.type == "pi" and worker.pi_execute_backend == "cli"
+        and command and not worker.env.get("PI_MODEL")
+    ):
+        model = pi_cli_wrapper_display_model(command)
+        if model and not any(worker.env[key] and worker.env[key] in model for key in secret_keys):
+            payload["display_model"] = model
     return payload
 
 
@@ -204,6 +213,7 @@ def _preserve_masked_secrets(
                 worker_data["pi_execute_backend"] = existing.pi_execute_backend
         worker_data["env"] = env
         worker_data.pop("secret_env_keys", None)
+        worker_data.pop("display_model", None)  # Read-only metadata echoed by config clients.
         resolved.append(worker_data)
     return resolved
 

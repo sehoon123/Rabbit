@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 from pathlib import Path
 import threading
+from urllib.parse import urlsplit
 
 import anyio
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import httpx
 import pytest
@@ -16,6 +19,7 @@ from cairn.dispatcher.internal_api import SECRET_MASK, _write_dispatch_config, c
 from cairn.dispatcher.runtime.startup_healthcheck import StartupHealthcheckResult
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.sessions.pi_sdk import PiSdkBridgeError
+from cairn.server.routers import workers as workers_router
 
 
 def _config(workers: list[dict]) -> DispatchConfig:
@@ -155,6 +159,49 @@ def test_internal_worker_config_masks_secret_env_values(tmp_path):
     assert worker["env"]["ANTHROPIC_AUTH_TOKEN"] == SECRET_MASK
     assert "ANTHROPIC_AUTH_TOKEN" in worker["secret_env_keys"]
     assert "secret-token" not in str(body)
+
+
+@pytest.mark.parametrize("via_shell", [False, True], ids=["executable", "shell-entry-point"])
+def test_public_worker_config_displays_literal_pi_wrapper_model(tmp_path, monkeypatch, via_shell):
+    wrapper = tmp_path / "Pi wrapper"
+    model = "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    model_arg = f'--model="{model}"' if via_shell else f"--model '{model}'"
+    sentinel = tmp_path / "wrapper-must-not-run"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\nset -eu\n# --model commented-out\n"
+        f'export CHECK="$(touch \'{sentinel}\')"\n'
+        'export WRAPPER_TOKEN=never-echo-script-contents\n'
+        'exec "/opt/Pi Tools/pi" --provider example \\\n'
+        f'  {model_arg} --thinking high "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+    command = ["/bin/bash", str(wrapper)] if via_shell else [str(wrapper)]
+    env = {"PI_CLI_COMMAND_JSON": json.dumps(command)}
+    payload = _local_mock_config(tmp_path).model_dump(mode="json")
+    payload["workers"][0].update(name="pi-wrapper", type="pi", env=env)
+    dispatcher, loop = _client(tmp_path, DispatchConfig.model_validate(payload))
+    app = FastAPI()
+    app.include_router(workers_router.router)
+    monkeypatch.setattr(
+        workers_router.requests, "request",
+        lambda method, url, **kwargs: dispatcher.request(method, urlsplit(url).path, json=kwargs["json"]),
+    )
+
+    response = TestClient(app).get("/api/workers/config")
+    assert response.status_code == 200
+    worker = response.json()["workers"][0]
+    assert worker["display_model"] == model
+    assert worker["env"] == env
+    assert "never-echo-script-contents" not in response.text
+
+    worker["display_model"] = "client-supplied"
+    saved = dispatcher.put("/internal/workers/config", json={"workers": [worker]})
+    assert saved.status_code == 200
+    assert saved.json()["workers"][0]["display_model"] == model
+    assert loop.config.workers[0].env == env
+    assert "display_model" not in loop.config_path.read_text(encoding="utf-8")
+    assert not sentinel.exists()
 
 
 def test_internal_worker_config_older_update_preserves_sdk_backend(tmp_path):

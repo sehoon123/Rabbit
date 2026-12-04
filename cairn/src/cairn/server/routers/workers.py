@@ -40,6 +40,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from cairn.server.db import get_conn
+from cairn.server.services import utcnow
 from cairn.server.workers_models import (
     WorkerObservability,
     WorkerObservabilityOutcomes,
@@ -397,6 +398,21 @@ def _build_worker_statuses(snapshot: dict[str, Any]) -> list[WorkerStatus]:
     return result
 
 
+def _recorded_heartbeat_ages() -> dict[str, float]:
+    """Use accepted task heartbeat receipts, not claim, finish or connectivity times."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT e.worker, MAX(0, strftime('%s', ?) - strftime('%s', MAX(r.created_at))) AS age
+            FROM receipts r JOIN executions e USING (project_id, execution_id)
+            WHERE r.method = 'POST' AND r.status_code = 200 AND r.path GLOB '*/heartbeat'
+            GROUP BY e.worker
+            """,
+            (utcnow(),),
+        ).fetchall()
+    return {row["worker"]: float(row["age"]) for row in rows if row["age"] is not None}
+
+
 @router.get("", response_model=list[WorkerStatus])
 def list_workers() -> list[WorkerStatus]:
     """Return the live status of every registered worker.
@@ -405,16 +421,20 @@ def list_workers() -> list[WorkerStatus]:
     the snapshot into one :class:`WorkerStatus` per registered worker
     (requirement 9.1). For a busy worker, the current task description is
     included (truncated to 120 characters by the model — requirement 9.4). Health
-    metrics — tasks completed (requirement 10.1), average duration (requirements
-    10.2, 10.3), and last heartbeat (requirement 10.4) — are derived from the
-    snapshot. A worker whose heartbeat health window has lapsed is reported as
-    ``offline`` (requirement 10.5).
+    metrics come from the snapshot, supplemented by the server's task heartbeat
+    receipts when it contains no heartbeat age. A worker whose health window
+    has lapsed is reported as ``offline`` (requirement 10.5).
 
     When the dispatcher internal endpoint is unreachable, returns a ``503`` with
     a connectivity warning rather than raising (requirement 9.5).
     """
-    snapshot = _fetch_status_snapshot()
-    return _build_worker_statuses(snapshot)
+    statuses = _build_worker_statuses(_fetch_status_snapshot())
+    missing = [worker for worker in statuses if worker.last_heartbeat_seconds_ago is None]
+    if missing:
+        ages = _recorded_heartbeat_ages()
+        for worker in missing:
+            worker.last_heartbeat_seconds_ago = ages.get(worker.name)
+    return statuses
 
 
 @router.get("/observability", response_model=WorkerObservability)

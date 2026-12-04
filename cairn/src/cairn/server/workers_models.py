@@ -183,8 +183,13 @@ class WorkerConfigItem(BaseModel):
         return value
 
 
+class WorkerConfigView(WorkerConfigItem):
+    # Inferred wrapper label; never accepted as a model or environment setting.
+    display_model: str | None = None
+
+
 class WorkerConfigResponse(BaseModel):
-    workers: list[WorkerConfigItem]
+    workers: list[WorkerConfigView]
 
 
 class WorkerConfigUpdate(BaseModel):

@@ -29,6 +29,16 @@ test("Worker model search indexes the displayed fallback and the legacy missing-
   assert.equal(workerModelSearchText(() => assert.fail("configured model text must not be translated"), worker), rawModel);
 });
 
+test("Pi wrapper label and search use the wrapper model, not another driver's environment", async () => {
+  const { workerModelLabel, workerModelSearchText } = await import("./workerPresentation.js");
+  const wrapper = { type: "pi", env: { CODEX_MODEL: "unrelated" }, display_model: "provider/wrapper-model" };
+  for (const t of [en, ko]) {
+    assert.equal(workerModelLabel(t, wrapper), wrapper.display_model);
+    assert.equal(workerModelSearchText(t, wrapper), wrapper.display_model);
+    assert.equal(workerModelLabel(t, { ...wrapper, env: { PI_MODEL: "explicit" } }), "explicit");
+  }
+});
+
 test("Worker errors and test notices defer app copy but preserve raw server detail", async () => {
   const { workerLoadErrorDescriptor, workerTestFailureDescriptor } = await import("./workerPresentation.js");
   const raw = "원문\nhttps://example.test/cli?arg={worker}\n原文 ";

@@ -6659,7 +6659,9 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
         isManaged: configuredNames.has(worker.name),
         modelLabel: workerModelLabel(t, worker),
         runtimeLabel: workerRuntimeLabel(worker),
-        heartbeatLabel: formatRelative(live.last_heartbeat_seconds_ago),
+        heartbeatLabel: live.last_heartbeat_seconds_ago === null
+          ? t("worker.noTaskHeartbeat")
+          : formatRelative(live.last_heartbeat_seconds_ago),
         taskTypes,
         searchBlob: [
           worker.name,

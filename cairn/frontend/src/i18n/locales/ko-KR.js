@@ -712,6 +712,7 @@ export const koKR = Object.freeze({
   "worker.model": "모델",
   "worker.runtime": "실행 환경",
   "worker.lastHeartbeat": "마지막 하트비트",
+  "worker.noTaskHeartbeat": "기록된 작업 하트비트 없음",
   "worker.taskCount": "작업 수",
   "worker.averageDuration": "평균 소요 시간",
   "worker.priority": "우선순위",

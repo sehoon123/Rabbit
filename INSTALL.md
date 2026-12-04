@@ -113,5 +113,7 @@ Server 数据库位于 `./datas/cairn/`；部分运行证据位于 Docker volume
 
 - **页面缺少样式或脚本**：确认使用 v0.3.1 的 Dockerfile 重建镜像；本版本在镜像构建时生成前端静态资源。
 - **Worker 测试失败**：检查模型密钥、模型名和 Base URL；确认任务容器能访问 `TSEC_SERVER_HOST` 指向的 Server。模型服务不可用不会阻止 Web 页面启动。
+- **本地 Pi 包装脚本的模型**：卡片优先显示 Worker 配置中的模型。如果没有 `PI_MODEL`，Dispatcher 可从 `PI_CLI_COMMAND_JSON` 指定的绝对路径 shell 脚本（或 `[shell, "/绝对路径/脚本"]`）读取 `--model ID` 或 `--model=ID`，通过 `GET /api/workers/config` 的只读 `display_model` 返回。支持不超过 16 KiB 的普通文件、简单 shell 设置和最后一条 `pi …` 或 `exec pi …` 命令。不执行脚本、不展开变量、不改写环境或运行时模型来源；动态模型、分支、二进制或无法识别的脚本仍显示“模型未配置”。
+- **最后心跳为空**：Worker 的心跳是任务租约续期，不是定时在线探测。连接测试成功、轮询状态或仅创建项目都不会产生心跳。`GET /api/workers` 在 Dispatcher 未提供心跳年龄时，按 Worker 名称读取 Server 最近一次成功的自动 Decide/Execute 心跳回执；有历史回执时即使现在空闲也会显示相对时间。从未运行过任务或没有保存的心跳回执时，卡片显示“没有记录的任务心跳”，不表示连接测试失败。
 - **服务无法启动**：检查 `docker compose config -q`、`docker compose ps` 与相应服务日志；确认 8000 端口未被其他程序占用。
 - **已有本地配置不生效**：Compose 默认挂载 `dispatch.local.yaml`。如使用别的文件，可设置 `CAIRN_DISPATCH_CONFIG` 为仓库根目录内的配置文件名。

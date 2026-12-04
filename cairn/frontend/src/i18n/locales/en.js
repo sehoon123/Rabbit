@@ -713,6 +713,7 @@ export const en = Object.freeze({
   "worker.model": "Model",
   "worker.runtime": "Runtime",
   "worker.lastHeartbeat": "Last heartbeat",
+  "worker.noTaskHeartbeat": "No task heartbeat recorded",
   "worker.taskCount": "Task count",
   "worker.averageDuration": "Average duration",
   "worker.priority": "Priority",

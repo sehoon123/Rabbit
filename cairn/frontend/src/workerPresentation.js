@@ -2,6 +2,7 @@ import { errorMessageDescriptor } from "./i18n/core.js";
 
 function configuredWorkerModel(worker) {
   const env = worker.env || {};
+  if (worker.type === "pi" && worker.display_model) return env.PI_MODEL || worker.display_model;
   return env.ANTHROPIC_MODEL || env.CODEX_MODEL || env.PI_MODEL;
 }
 
