@@ -64,6 +64,7 @@ class ManagedProcess:
         self._container = container
         self._api = container.client.api
         self._exec_id: str | None = None
+        self._exec_start_attempted = False
         self._reader: threading.Thread | None = None
         self._stdout: list[str] = []
         self._stderr: list[str] = []
@@ -75,16 +76,14 @@ class ManagedProcess:
         self._read_error: str | None = None
         self._done = threading.Event()
         self._request_lock = threading.Lock()
-        self._force_requested = False
+        self._stop_requested = False
 
     def start(self, admission: Callable[[], bool] | None = None) -> None:
         if admission is not None and not admission():
             raise ProcessStartRejected("worker process admission rejected")
-        # Linearize container creation against cancellation/lease failure. A stop
-        # that acquires this lock first latches the veto; a start that acquires it
-        # first was admitted before that stop became known to this process.
+        # exec_create only prepares the handle; the reader owns the start request.
         with self._request_lock:
-            if self._cancel_reason is not None or self._force_requested:
+            if self._stop_requested:
                 raise ProcessStartRejected("worker process start was cancelled")
             exec_info = self._api.exec_create(
                 self._container.id,
@@ -126,11 +125,20 @@ class ManagedProcess:
         )
 
     def kill(self) -> None:
+        self._request_stop(None)
+
+    def cancel(self, reason: str) -> None:
+        self._request_stop(reason)
+
+    def _request_stop(self, reason: str | None) -> None:
         with self._request_lock:
-            if self._exec_id is None:
-                self._force_requested = True
+            self._stop_requested = True
+            if self._cancel_reason is None:
+                self._cancel_reason = reason
+            if not self._exec_start_attempted:
                 return
             exec_id = self._exec_id
+            assert exec_id is not None
         try:
             details = self._api.exec_inspect(exec_id)
         except DockerException as exc:
@@ -144,26 +152,23 @@ class ManagedProcess:
             return
         self._kill_pid(int(pid))
 
-    def cancel(self, reason: str) -> None:
-        with self._request_lock:
-            if self._cancel_reason is None:
-                self._cancel_reason = reason
-            if self._exec_id is None:
-                self._force_requested = True
-                return
-        self.kill()
-
     def _read_stream(self) -> None:
         assert self._exec_id is not None
         stream: Any | None = None
         try:
-            stream = self._api.exec_start(
-                self._exec_id,
-                detach=False,
-                tty=False,
-                stream=True,
-                demux=True,
-            )
+            with self._request_lock:
+                if self._stop_requested:
+                    return
+                # Fence the start request, not the stream iteration. A lost response
+                # is not proof that Docker did not start the target.
+                self._exec_start_attempted = True
+                stream = self._api.exec_start(
+                    self._exec_id,
+                    detach=False,
+                    tty=False,
+                    stream=True,
+                    demux=True,
+                )
             for chunk in stream:
                 stdout, stderr = self._split_chunk(chunk)
                 if stdout:
@@ -193,6 +198,9 @@ class ManagedProcess:
                 response_close()
 
     def _resolve_exit_code(self) -> tuple[int, bool]:
+        if not self._exec_start_attempted:
+            # A prepared handle has no target exit to observe.
+            return (137 if self._timed_out else 1), False
         assert self._exec_id is not None
         deadline = time.monotonic() + EXEC_KILL_JOIN_TIMEOUT_SECONDS
         while True:

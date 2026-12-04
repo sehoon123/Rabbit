@@ -7,9 +7,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from docker.errors import DockerException
@@ -540,19 +542,19 @@ class BrokenStream(FakeStream):
         raise DockerException("stream failed")
 
 
-def managed_process(stream: FakeStream, exit_code: int | None) -> ManagedProcess:
-    api = FakeAPI(stream, exit_code)
+def managed_process(api: FakeAPI, *, exec_run: Callable[..., Any] | None = None) -> ManagedProcess:
     container = SimpleNamespace(
         id="container-1",
         name="test-container",
         client=SimpleNamespace(api=api),
+        exec_run=exec_run,
     )
     return ManagedProcess(container, ["worker"], {})  # type: ignore[arg-type]
 
 
 def test_managed_process_reports_observed_exec_and_stream_but_unknown_children() -> None:
     stream = FakeStream([(b"out", b"err")])
-    process = managed_process(stream, 0)
+    process = managed_process(FakeAPI(stream, 0))
     process.start()
 
     result = process.communicate(timeout=1)
@@ -567,7 +569,7 @@ def test_managed_process_reports_observed_exec_and_stream_but_unknown_children()
 
 
 def test_managed_process_does_not_report_failed_stream_as_drained() -> None:
-    process = managed_process(BrokenStream([]), 0)
+    process = managed_process(FakeAPI(BrokenStream([]), 0))
     process.start()
 
     result = process.communicate(timeout=1)
@@ -579,7 +581,7 @@ def test_managed_process_does_not_report_failed_stream_as_drained() -> None:
 
 def test_managed_process_does_not_report_unobserved_exit_as_reaped(monkeypatch) -> None:
     monkeypatch.setattr(process_module, "EXEC_KILL_JOIN_TIMEOUT_SECONDS", 0.0)
-    process = managed_process(FakeStream([]), None)
+    process = managed_process(FakeAPI(FakeStream([]), None))
     process.start()
 
     result = process.communicate(timeout=1)
@@ -587,3 +589,93 @@ def test_managed_process_does_not_report_unobserved_exit_as_reaped(monkeypatch) 
     assert not result.reaped
     assert result.pipes_drained
     assert result.processes_remaining is None
+
+
+def test_managed_process_cancel_after_create_vetoes_delayed_reader(monkeypatch) -> None:
+    api = Mock(wraps=FakeAPI(FakeStream([(b"worker ran", None)]), 0))
+    exec_run = Mock()
+    process = managed_process(api, exec_run=exec_run)
+    reader_waiting = threading.Event()
+    resume_reader = threading.Event()
+    read_stream = Mock(wraps=process._read_stream)
+
+    def delayed_reader() -> None:
+        reader_waiting.set()
+        assert resume_reader.wait(5)
+        read_stream()
+
+    monkeypatch.setattr(process, "_read_stream", delayed_reader)
+    process.start()
+    try:
+        assert reader_waiting.wait(5)
+        api.exec_create.assert_called_once()
+        process.cancel("project stopped")
+        api.exec_start.assert_not_called()
+    finally:
+        resume_reader.set()
+
+    result = process.communicate(timeout=5)
+
+    read_stream.assert_called_once_with()
+    api.exec_start.assert_not_called()
+    api.exec_inspect.assert_not_called()
+    exec_run.assert_not_called()
+    assert result.cancelled and result.cancel_reason == "project stopped"
+    assert not result.timed_out and result.returncode != 0
+    assert result.stdout == result.stderr == ""
+    assert not result.reaped and not result.pipes_drained
+
+
+def test_managed_process_cancel_during_exec_start_fences_running_exec() -> None:
+    api = Mock(wraps=FakeAPI([], None))
+    start_entered = threading.Event()
+    finish_start = threading.Event()
+    killed = threading.Event()
+
+    def output() -> Iterator[tuple[bytes, None]]:
+        yield b"worker ran", None
+        assert killed.wait(5)
+
+    def exec_start(*_args, **_kwargs) -> Iterator[tuple[bytes, None]]:
+        start_entered.set()
+        assert finish_start.wait(5)
+        api.exec_inspect.return_value = {"Running": True, "Pid": 42, "ExitCode": None}
+        return output()
+
+    def kill_pid(*_args, **_kwargs) -> SimpleNamespace:
+        api.exec_inspect.return_value = {"Running": False, "ExitCode": 137}
+        killed.set()
+        return SimpleNamespace(exit_code=0)
+
+    api.exec_start.side_effect = exec_start
+    exec_run = Mock(side_effect=kill_pid)
+    process = managed_process(api, exec_run=exec_run)
+    cancel_entered = threading.Event()
+    cancel_returned = threading.Event()
+
+    def cancel() -> None:
+        cancel_entered.set()
+        process.cancel("project stopped")
+        cancel_returned.set()
+
+    process.start()
+    assert start_entered.wait(5)
+    canceller = threading.Thread(target=cancel)
+    canceller.start()
+    try:
+        assert cancel_entered.wait(5)
+        assert not cancel_returned.wait(0.1)
+        finish_start.set()
+        assert cancel_returned.wait(5)
+        exec_run.assert_called_once_with(["kill", "-KILL", "42"], stdout=False, stderr=False)
+        result = process.communicate(timeout=5)
+    finally:
+        finish_start.set()
+        killed.set()
+        canceller.join(timeout=5)
+
+    api.exec_start.assert_called_once()
+    assert result.cancelled and result.cancel_reason == "project stopped"
+    assert not result.timed_out and result.returncode == 137
+    assert result.reaped and result.pipes_drained
+    assert result.stdout == "worker ran"
