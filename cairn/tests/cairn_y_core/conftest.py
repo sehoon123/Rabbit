@@ -28,6 +28,8 @@ def configure_authenticated_test_client(monkeypatch) -> dict[str, str]:
 
 
 def rewind_v19_test_project_review_storage_high_water(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP TABLE project_review_clock")
+    conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V20_SCHEMA_VERSION,))
     conn.execute("DROP TRIGGER project_review_update_guard")
     conn.execute(db.V18_MIGRATION_STATEMENTS[-1])
     conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V19_SCHEMA_VERSION,))

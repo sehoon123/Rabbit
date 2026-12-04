@@ -2125,6 +2125,7 @@ def test_preparation_cas_miss_invalidates_runtime_candidate_for_scan(
     loop.futures = {}
     loop._project_running_task_count = lambda _project_id: 0
     loop._project_running_execute_steps = lambda _project_id: set()
+    loop.client = SimpleNamespace(get_project_without_evidence=lambda _pid: project)
     loop._project_scheduling_view = lambda _summary: (
         project,
         SchedulingProjectDetail(project, 1, 0, (), None),

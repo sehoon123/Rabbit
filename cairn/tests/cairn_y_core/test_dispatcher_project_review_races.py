@@ -1,6 +1,6 @@
 """Deterministic interleavings of the in-process server with inert dispatcher processes."""
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import time
 
@@ -11,15 +11,16 @@ from cairn.dispatcher.runtime.process import ProcessResult, ProcessStartRejected
 from cairn.dispatcher.runtime.project_review import PROJECT_REVIEW_REQUIRED
 from cairn.dispatcher.tasks.decide import run_decision_receipt_recovery
 from cairn.dispatcher.tasks.runtime_event import run_runtime_event_task
-from cairn.server import automation, db, project_review_admission
+from cairn.server import automation, db, evidence, project_review_admission
 from cairn.server.project_review import ElapsedProgressTrip, record_review_hold
 from conftest import FakeContainerManager, rewind_v16_test_project_review_membership
 from test_dispatcher_project_review import _dispatcher, _events, _hold, _review_status, advance_review_retry_clock
+from test_execution_reconciliation import _operator_client
 from test_project_review_admission import (
     _BEFORE, _DUE, _START, _authority, _claim, _enrolled, _hold_basis, _ledger, _project, _refused, _step, _stop,
     client as server, clock,
 )
-from test_project_review_capacity import _capacity_denial, _saved_capacity
+from test_project_review_capacity import _capacity_denial, _enable_evidence, _saved_capacity
 
 
 @pytest.fixture(autouse=True)
@@ -149,11 +150,15 @@ def test_replayed_claim_loses_prestart_race_to_hold_or_stop(tmp_path, server, cl
     assert not _responses(transport, "/conclude") and not loop.executor.queued
 
 
+@pytest.mark.parametrize("hold", ["elapsed", "projection-413"])
 def test_unacknowledged_cancellation_stays_visible_and_terminal_evidence_replays_on_restart(
-    tmp_path, server, clock, monkeypatch,
+    tmp_path, server, clock, monkeypatch, hold,
 ):
     pid = _enrolled(server)
     sid = _step(server, pid)
+    if hold == "projection-413":
+        with closing(_operator_client()) as operator:
+            _enable_evidence(operator, pid)
     loop, transport = _dispatcher(tmp_path, server)
     stale = _poll(loop)
     project = loop.client.get_project_without_evidence(pid)
@@ -161,7 +166,13 @@ def test_unacknowledged_cancellation_stays_visible_and_terminal_evidence_replays
     during_cancellation = []
 
     def wait_for_inert_worker():
-        _hold(clock)
+        if hold == "projection-413":
+            monkeypatch.setattr(evidence, "_MAX_EVIDENCE_OUTPUT_ENTRIES", 2)
+            assert loop._project_scheduling_view(stale) is None
+            denial, = _responses(transport, "/scheduling/capacity-report")
+            assert _capacity_denial(denial)["source"] == "scheduling_read"
+        else:
+            _hold(clock)
         held = _poll(loop)
         for _ in range(2):
             loop._contain_project_reviews([held])
@@ -171,6 +182,10 @@ def test_unacknowledged_cancellation_stays_visible_and_terminal_evidence_replays
                 _review_status(loop)[0]["cleanup_unconfirmed"], loop._try_dispatch_project(stale),
                 len(loop.executor.queued), _events(pid).count("runtime_terminal"),
             ))
+        if hold == "projection-413":
+            # This inert supervisor, unlike the cancellation request, supplies positive exit proof.
+            return ProcessResult(143, "", "", cancelled=True, cancel_reason=PROJECT_REVIEW_REQUIRED, reaped=True,
+                                 pipes_drained=True, processes_remaining=0, cleanup_supervisor_id="windows-job-object-v1")
         return ProcessResult(143, "", "", cancelled=True, cancel_reason=PROJECT_REVIEW_REQUIRED)
 
     process = InertProcess(while_running=wait_for_inert_worker)
@@ -185,12 +200,12 @@ def test_unacknowledged_cancellation_stays_visible_and_terminal_evidence_replays
     stopped, = _responses(transport, "/status")
     assert stopped.status_code == 200
     pending = loop.step_recovery.load(pid, sid)
-    evidence = {"runtime_seq": 1, "type": "runtime_terminal",
-                "payload": {"outcome": "cancelled", "exit_code": None, "reason": PROJECT_REVIEW_REQUIRED}}
-    assert pending["status"] == "runtime_event_pending" and pending["runtime_event"] == evidence
+    terminal_body = {"runtime_seq": 1, "type": "runtime_terminal",
+                     "payload": {"outcome": "cancelled", "exit_code": None, "reason": PROJECT_REVIEW_REQUIRED}}
+    assert pending["status"] == "runtime_event_pending" and pending["runtime_event"] == terminal_body
     terminal = _responses(transport, "/events")[0]
     assert terminal.status_code == 200 and terminal.json()["cleanup_confirmed"] is False
-    assert json.loads(terminal.request.body) == evidence
+    assert json.loads(terminal.request.body) == terminal_body
     assert _events(pid).count("runtime_terminal") == 1
     loop.client.close()
 
@@ -199,7 +214,20 @@ def test_unacknowledged_cancellation_stays_visible_and_terminal_evidence_replays
     assert held.status == "stopped" and held.project_review_held and held.execution_cleanup_pending
     before = _authority(pid)
     monkeypatch.setattr(time, "time", lambda: pending["retry_after"] + 1)
+    if hold == "projection-413":
+        assert server.get(f"/projects/{pid}").status_code == 413  # Still unavailable after Stop and restart.
+        for changed in ("project", "step"):
+            mismatched = restarted.client.get_project_without_evidence(pid)
+            (mismatched.project if changed == "project" else mismatched.steps[0]).created_at = "another-instance"
+            with monkeypatch.context() as patch:
+                patch.setattr(restarted.client, "get_project_without_evidence", lambda _pid: mismatched)
+                assert not restarted._try_dispatch_runtime_event(held)
+        assert not restarted.executor.queued and not _responses(transport, "/events")
+        assert restarted.step_recovery.load(pid, sid) == pending
+    transport.requests.clear()
     restarted._dispatch_available([held])
+    proof_read, = transport.requests
+    assert proof_read.status_code == 200 and proof_read.url.endswith(f"/projects/{pid}?include_evidence=false")
     (task, *_), = restarted.executor.queued
     assert task is run_runtime_event_task  # Scheduling a proof delivery, not an Execute relaunch.
     assert restarted.executor.run_next() == "delivered"
@@ -210,10 +238,26 @@ def test_unacknowledged_cancellation_stays_visible_and_terminal_evidence_replays
     assert replay.request.headers["Idempotency-Key"] == pending["runtime_terminal_key"]
     saved = restarted.step_recovery.load(pid, sid)
     assert saved["runtime_terminal_recorded"] is True and saved["cleanup_confirmed"] is False
-    restarted._dispatch_available([_poll(restarted)])
-    assert not restarted.executor.queued and _review_status(restarted)[0]["cleanup_unconfirmed"] is True
-    assert not _responses(transport, "/claim") and not _responses(transport, "/heartbeat")
     assert _authority(pid) == before and _ledger(pid).state == "held"
+    restarted._dispatch_available([_poll(restarted)])
+    if hold == "projection-413":
+        (task, *_), = restarted.executor.queued
+        assert task is run_runtime_event_task and restarted.executor.run_next() == "delivered"
+        restarted._reap_futures()
+        assert _events(pid).count("cleanup_confirmed") == 1
+        _, cleanup = _responses(transport, "/events")
+        assert json.loads(cleanup.request.body) == {
+            "runtime_seq": 2, "type": "cleanup_confirmed", "payload": saved["cleanup_payload"],
+        }
+        assert cleanup.request.headers["Idempotency-Key"] == saved["cleanup_event_key"]
+        assert restarted.step_recovery.load(pid, sid)["cleanup_confirmed"] is True
+        assert not _poll(restarted).execution_cleanup_pending and not _review_status(restarted)[0]["cleanup_unconfirmed"]
+    else:
+        assert not restarted.executor.queued and _review_status(restarted)[0]["cleanup_unconfirmed"] is True
+        assert _authority(pid) == before
+    assert not restarted._try_dispatch_project(stale) and not restarted.executor.queued
+    assert not _responses(transport, "/claim") and not _responses(transport, "/heartbeat")
+    assert _ledger(pid).state == "held" and _ledger(pid).fresh_claims_since_coverage == 1
 
 
 @pytest.mark.parametrize("delivery", ["not-delivered", "reply-lost"])

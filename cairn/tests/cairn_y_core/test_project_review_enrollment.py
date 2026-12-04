@@ -44,7 +44,7 @@ def _review_rows(project_id):
     with db.get_conn() as conn:
         return {
             table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} WHERE project_id = ?", (project_id,))]
-            for table in ("project_review_membership", "project_review", "project_review_records", "project_review_holds")
+            for table in ("project_review_membership", "project_review_clock", "project_review", "project_review_records", "project_review_holds")
         }
 
 
@@ -70,7 +70,7 @@ def test_enroll_project_review_cli_transitions_unprotected_to_observed_and_refus
     }
     enrolled = _review_rows(project_id)
     assert enrolled == {
-        "project_review_membership": [(project_id, _ENROLLED)],
+        "project_review_membership": [(project_id, _ENROLLED)], "project_review_clock": [(project_id, _ENROLLED)],
         "project_review": [(project_id, 0, "observed", _START, seq, 0, _ENROLLED)],
         "project_review_records": [], "project_review_holds": [],
     }
@@ -162,6 +162,7 @@ def test_enroll_project_review_cli_refuses_a_busy_database(project_id):
 
 @pytest.mark.parametrize(("trigger", "message"), [
     ("BEFORE INSERT ON project_review BEGIN SELECT RAISE(IGNORE); END", "initial project review head was not written"),
+    ("BEFORE INSERT ON project_review_clock BEGIN SELECT RAISE(IGNORE); END", "initial project review clock was not written"),
     ("AFTER INSERT ON project_review BEGIN UPDATE projects SET event_seq = event_seq + 1 WHERE id = NEW.project_id; END",
      "project review enrollment readback mismatch"),
 ])

@@ -325,6 +325,58 @@ def test_admission_owns_elapsed_downtime_and_does_not_need_a_watchdog(client, cl
     assert _hold_basis(project_id)[0] == now
 
 
+def _clock_high_water(project_id):
+    with db.get_conn() as conn:
+        return conn.execute("SELECT high_water_utc FROM project_review_clock WHERE project_id = ?", (project_id,)).fetchone()[0]
+
+
+def test_no_trip_watchdog_clock_survives_reopen_and_refuses_regressed_admission(client, clock, monkeypatch):
+    pid = _enrolled(client)
+    ledger, authority = _ledger(pid), _authority(pid)
+    for sample in ("2026-01-01T02:00:00Z", "2026-01-01T03:59:00Z"):
+        clock.now = sample
+        page = project_review_admission.sweep_project_review()
+        assert (page.inspected, page.recorded, _clock_high_water(pid)) == (1, 0, sample)
+        assert _ledger(pid) == ledger  # A clock observation is neither a charge nor verified progress.
+    path = db._db_path
+    monkeypatch.setattr(db, "_db_path", None)
+    db.configure(path)
+    clock.now = "2026-01-01T03:00:00Z"
+    _refused(_claim(client, pid, "regressed-after-sweep"), "clock_unavailable")
+    assert _clock_high_water(pid) == "2026-01-01T03:59:00Z"
+    assert _authority(pid) == authority and _ledger(pid) == ledger
+    clock.now = _DUE
+    _refused(_claim(client, pid, "still-due-at-original-cutoff"))
+    detected, _, basis = _hold_basis(pid)
+    assert (detected, basis["due_at"], basis["anchor_kind"], basis["anchor_at"]) == (_DUE, _DUE, "observation_age", _START)
+    assert _clock_high_water(pid) == _DUE and _authority(pid) == authority
+
+
+def test_uncharged_admission_retains_its_final_clock_without_a_review_record(client, clock, monkeypatch):
+    pid = _enrolled(client)
+    prepare = "2026-01-01T01:00:00Z"
+    samples = iter((prepare, _BEFORE))
+    with monkeypatch.context() as patch:
+        patch.setattr(project_review_admission, "utcnow", lambda: next(samples))
+        _step(client, pid)
+    assert _clock_high_water(pid) == _BEFORE
+    head = _ledger(pid)
+    assert (head.review_revision, head.fresh_claims_since_coverage, head.last_evaluated_utc) == (0, 0, _START)
+    clock.now = prepare
+    _refused(_claim(client, pid, "regressed-after-uncharged-write"), "clock_unavailable")
+    assert _ledger(pid) == head
+
+
+def test_unwritten_clock_sample_cannot_grant_fresh_work(client, clock):
+    pid = _enrolled(client)
+    with db.get_conn() as conn:
+        conn.execute("CREATE TRIGGER skip_clock BEFORE UPDATE ON project_review_clock BEGIN SELECT RAISE(IGNORE); END")
+    authority = _authority(pid)
+    _refused(_claim(client, pid, "clock-write-failed"), "storage_unavailable")
+    assert _clock_high_water(pid) == _START and _ledger(pid).review_revision == 0
+    assert _authority(pid) == authority
+
+
 @pytest.mark.parametrize("fault", ["unavailable", "backward", "backward_at_commit"])
 def test_governed_clock_fault_denies_without_false_hold(client, clock, monkeypatch, fault):
     project_id = _enrolled(client)

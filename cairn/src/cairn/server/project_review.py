@@ -799,6 +799,17 @@ def read_review_membership(conn: sqlite3.Connection, *, project_id: str) -> str 
     return row[0].decode("ascii")
 
 
+def read_review_clock_high_water(conn: sqlite3.Connection, *, project_id: str) -> str:
+    _require_write_transaction(conn)
+    row = conn.execute(
+        "SELECT CASE WHEN typeof(high_water_utc) = 'text' THEN CAST(high_water_utc AS BLOB) END "
+        "FROM project_review_clock WHERE project_id = ?", (project_id,),
+    ).fetchone()
+    if row is None or not _is_stored_utc_second(row[0]):
+        raise ReviewStateError("missing or invalid project review clock high-water mark")
+    return row[0].decode("ascii")
+
+
 def enroll_project_review(
     conn: sqlite3.Connection, *, project_id: str, enrolled_at: str,
     coverage_started_utc: str, coverage_start_event_seq: int,
@@ -830,9 +841,14 @@ def enroll_project_review(
         (project_id, coverage_started_utc, coverage_start_event_seq, enrolled_at),
     ).rowcount != 1:
         raise ReviewStateError("initial project review head was not written")
+    if conn.execute(
+        "INSERT INTO project_review_clock (project_id, high_water_utc) VALUES (?, ?)", (project_id, enrolled_at),
+    ).rowcount != 1:
+        raise ReviewStateError("initial project review clock was not written")
     ledger = read_review_ledger(conn, project_id=project_id)
     if (
-        read_review_membership(conn, project_id=project_id) != enrolled_at
+        read_review_clock_high_water(conn, project_id=project_id) != enrolled_at
+        or read_review_membership(conn, project_id=project_id) != enrolled_at
         or ledger.state != "observed" or ledger.review_revision != 0
         or ledger.event_seq != coverage_start_event_seq
         or ledger.coverage_started_utc != coverage_started_utc or ledger.coverage_start_event_seq != coverage_start_event_seq

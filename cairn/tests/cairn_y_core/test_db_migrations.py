@@ -10,7 +10,9 @@ import pytest
 from cairn.server import automation, db
 from cairn.server.finding_projection import sync_project_findings
 from cairn.server.models import DecideClaimRequest, HeartbeatRequest
-from cairn.server.project_review import ElapsedProgressTrip, ReconciliationBasis, record_no_verified_progress_hold, record_review_hold
+from cairn.server.project_review import (
+    ElapsedProgressTrip, ReconciliationBasis, charge_fresh_claim, record_no_verified_progress_hold, record_review_hold,
+)
 from conftest import (
     rewind_v12_test_fact_schema,
     rewind_v13_test_step_schema,
@@ -238,14 +240,15 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v19_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+def test_fresh_migration_records_ordered_v1_through_v20_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
     assert db.V13_SCHEMA_VERSION == 13
     assert db.V14_SCHEMA_VERSION == 14
     assert db.V15_SCHEMA_VERSION == 15
     assert db.V16_SCHEMA_VERSION == 16
     assert db.V17_SCHEMA_VERSION == 17
     assert db.V18_SCHEMA_VERSION == 18
-    assert db.V19_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 19
+    assert db.V19_SCHEMA_VERSION == 19
+    assert db.V20_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 20
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -333,7 +336,12 @@ def test_fresh_migration_records_ordered_v1_through_v19_and_reapply_is_noop(tmp_
     assert db.V19_MIGRATION_CHECKSUM == (
         "e6844206e20f5cdab588db3ac99aea2778d8c237953e96bf73a890f4b770b458"
     )
-    path = tmp_path / "v19.db"
+    assert db.V20_SOURCE_ID == "rabbit:project-review-clock-high-water:v20"
+    assert len(db.V20_MIGRATION_STATEMENTS) == 5
+    assert db.V20_MIGRATION_CHECKSUM == (
+        "ea3172d1a2d134605c4da7aebd5e7a3fa76f6babfc460726a34da90a1fbec1c4"
+    )
+    path = tmp_path / "v20.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -353,7 +361,7 @@ def test_fresh_migration_records_ordered_v1_through_v19_and_reapply_is_noop(tmp_
         "schema_migrations", "executions", "events", "receipts", "artifacts",
         "fact_artifacts", "fact_sources", "evidence_condition_versions",
         "fact_condition_assertions", "project_review", "project_review_records", "project_review_holds",
-        "project_review_membership", "project_review_unresolved_roots",
+        "project_review_membership", "project_review_unresolved_roots", "project_review_clock",
     } <= {row["name"] for row in schema_before}
     assert "fact_sources_by_source" in {row["name"] for row in schema_before}
     assert {
@@ -393,6 +401,7 @@ def test_fresh_migration_records_ordered_v1_through_v19_and_reapply_is_noop(tmp_
         (db.V17_SCHEMA_VERSION, db.V17_SOURCE_ID, db.V17_MIGRATION_CHECKSUM),
         (db.V18_SCHEMA_VERSION, db.V18_SOURCE_ID, db.V18_MIGRATION_CHECKSUM),
         (db.V19_SCHEMA_VERSION, db.V19_SOURCE_ID, db.V19_MIGRATION_CHECKSUM),
+        (db.V20_SCHEMA_VERSION, db.V20_SOURCE_ID, db.V20_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -829,8 +838,10 @@ def test_v19_storage_guard_upgrade_is_atomic_and_only_enables_storage_high_water
         assert conn.execute(history).fetchall() == previous
         assert authority(conn) == before
         conn.execute("DROP TRIGGER skip_v19")
-    assert db.migrate(path)
-    assert not db.migrate(path)
+    with monkeypatch.context() as prefix:
+        prefix.setattr(db, "MIGRATIONS", db.MIGRATIONS[:db.V19_SCHEMA_VERSION])
+        assert db.migrate(path)
+        assert not db.migrate(path)
     with sqlite3.connect(path) as conn:
         assert conn.execute(guard).fetchone()[0].replace(", 'storage_high_water'", "") == db.V18_MIGRATION_STATEMENTS[-1]
         assert conn.execute(schema).fetchall() == schema_before
@@ -838,6 +849,38 @@ def test_v19_storage_guard_upgrade_is_atomic_and_only_enables_storage_high_water
         assert authority(conn) == before
         check_guard(conn, "storage_high_water", permitted=True)
         check_guard(conn, "review_state_invalid", permitted=False)
+
+
+def test_v20_review_clock_preserves_covered_time_without_enrollment_or_progress(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "review-clock.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    with monkeypatch.context() as prefix:
+        prefix.setattr(db, "MIGRATIONS", db.MIGRATIONS[:db.V19_SCHEMA_VERSION])
+        assert db.migrate(path)
+    start, last = "2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z"
+    with db.get_conn() as conn:
+        for pid in ("covered", "overlay-only", "outside"):
+            conn.execute("INSERT INTO projects (id, title, created_at) VALUES (?, 'fixture', ?)", (pid, start))
+        conn.execute("INSERT INTO project_review_membership VALUES ('covered', ?)", (start,))
+        for pid in ("covered", "overlay-only"):
+            conn.execute("INSERT INTO project_review VALUES (?, 0, 'observed', ?, 0, 0, ?)", (pid, start, start))
+        charge_fresh_claim(conn, project_id="covered", recorded_at=last, claim_kind="decide", receipt_disposition="fresh")
+        tables = ("project_review_membership", "project_review", "project_review_records", "project_review_holds")
+        before = [conn.execute(f"SELECT * FROM {table}").fetchall() for table in tables]
+    assert db.migrate(path)
+    with db.get_conn() as conn:
+        assert [tuple(row) for row in conn.execute("SELECT * FROM project_review_clock")] == [("covered", last)]
+        assert [conn.execute(f"SELECT * FROM {table}").fetchall() for table in tables] == before
+        conn.execute("PRAGMA recursive_triggers=OFF")
+        for sql, params in (
+            ("UPDATE project_review_clock SET high_water_utc = ? WHERE project_id = 'covered'", (start,)),
+            ("REPLACE INTO project_review_clock VALUES ('covered', ?)", (start,)),
+            ("DELETE FROM project_review_clock WHERE project_id = 'covered'", ()),
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="project review clock"):
+                conn.execute(sql, params)
+        conn.execute("DELETE FROM projects WHERE id = 'covered'")
+        assert not conn.execute("SELECT * FROM project_review_clock").fetchall()
 
 
 def test_v12_fact_test_columns_enforce_kind_and_storage_bounds(tmp_path, monkeypatch) -> None:
@@ -2869,6 +2912,8 @@ def test_migration_history_corruption_fails_closed(tmp_path, monkeypatch) -> Non
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 16", "wrong-v16", "source identifier"),
         ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 19", "f" * 64, "checksum"),
         ("UPDATE schema_migrations SET source_commit = ? WHERE version = 19", "wrong-v19", "source identifier"),
+        ("UPDATE schema_migrations SET migration_checksum = ? WHERE version = 20", "0" * 64, "checksum"),
+        ("UPDATE schema_migrations SET source_commit = ? WHERE version = 20", "wrong-v20", "source identifier"),
     ]
     for statement, value, message in corruptions:
         copy = tmp_path / f"corrupt-{value[:8]}-{message.replace(' ', '-')}.db"

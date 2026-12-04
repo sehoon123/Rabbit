@@ -1121,7 +1121,6 @@ V18_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V19_SCHEMA_VERSION = 19
-LATEST_SCHEMA_VERSION = V19_SCHEMA_VERSION
 V19_SOURCE_ID = "rabbit:project-review-storage-high-water:v19"
 V19_MIGRATION_STATEMENTS = (
     V18_MIGRATION_STATEMENTS[0],
@@ -1132,6 +1131,33 @@ V19_MIGRATION_STATEMENTS = (
 )
 V19_MIGRATION_CHECKSUM = hashlib.sha256(
     "\n".join(statement.strip() for statement in V19_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
+V20_SCHEMA_VERSION = 20
+LATEST_SCHEMA_VERSION = V20_SCHEMA_VERSION
+V20_SOURCE_ID = "rabbit:project-review-clock-high-water:v20"
+V20_MIGRATION_STATEMENTS = (
+    """CREATE TABLE project_review_clock (
+        project_id TEXT NOT NULL PRIMARY KEY REFERENCES project_review_membership(project_id) ON DELETE CASCADE,
+        high_water_utc TEXT NOT NULL
+            CHECK (typeof(high_water_utc) = 'text' AND length(CAST(high_water_utc AS BLOB)) = 20)
+    ) WITHOUT ROWID""",
+    # Preserve the last known time of covered instances; do not invent a migration-time sample or enroll anyone.
+    "INSERT INTO project_review_clock (project_id, high_water_utc) "
+    "SELECT m.project_id, r.last_evaluated_utc FROM project_review_membership m JOIN project_review r USING (project_id)",
+    """CREATE TRIGGER project_review_clock_insert_guard BEFORE INSERT ON project_review_clock
+        WHEN EXISTS (SELECT 1 FROM project_review_clock WHERE project_id = NEW.project_id)
+        BEGIN SELECT RAISE(ABORT, 'project review clock cannot be replaced'); END""",
+    """CREATE TRIGGER project_review_clock_update_guard BEFORE UPDATE ON project_review_clock
+        WHEN NEW.project_id IS NOT OLD.project_id OR NEW.high_water_utc < OLD.high_water_utc
+        BEGIN SELECT RAISE(ABORT, 'project review clock cannot move backward or change projects'); END""",
+    """CREATE TRIGGER project_review_clock_delete_guard BEFORE DELETE ON project_review_clock
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+        BEGIN SELECT RAISE(ABORT, 'project review clock is retained until project deletion'); END""",
+)
+V20_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V20_MIGRATION_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
 
@@ -1163,6 +1189,7 @@ MIGRATIONS = (
     Migration(V17_SCHEMA_VERSION, V17_SOURCE_ID, V17_MIGRATION_CHECKSUM, "_execute_v17_migration"),
     Migration(V18_SCHEMA_VERSION, V18_SOURCE_ID, V18_MIGRATION_CHECKSUM, "_execute_v18_migration"),
     Migration(V19_SCHEMA_VERSION, V19_SOURCE_ID, V19_MIGRATION_CHECKSUM, "_execute_v19_migration"),
+    Migration(V20_SCHEMA_VERSION, V20_SOURCE_ID, V20_MIGRATION_CHECKSUM, "_execute_v20_migration"),
 )
 
 
@@ -1392,6 +1419,11 @@ def _execute_v18_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v19_migration(conn: sqlite3.Connection) -> None:
     for statement in V19_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v20_migration(conn: sqlite3.Connection) -> None:
+    for statement in V20_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 

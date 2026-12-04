@@ -1278,13 +1278,13 @@ def test_runtime_event_running_task_excludes_canonical_sdk_journal_during_termin
     loop._log_state = {}
     loop.step_recovery, loop.decision_recovery, loop.cleanup_delivery = steps, decisions, delivery
     loop.client = Client()
-    loop._project_scheduling_view = lambda _summary: (project, None, False)
+    loop.client.get_project_without_evidence = lambda _pid: project
     checkpoint = steps._path("project", "step")
     before = checkpoint.read_bytes()
     with ThreadPoolExecutor(max_workers=1) as pool:
         loop.executor = pool
         try:
-            assert loop._try_dispatch_runtime_event(SimpleNamespace(id="project"))
+            assert loop._try_dispatch_runtime_event(SimpleNamespace(id="project", created_at=project.project.created_at))
             assert entered.wait(5)
             assert next(iter(loop.futures.values())).execution_identity.execution_id == EXECUTION_ID
             _write_helper(linux.spec(ATTEMPT_ID, owner, 1), _helper_record(owner))

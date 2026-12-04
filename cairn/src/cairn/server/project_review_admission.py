@@ -23,6 +23,7 @@ from cairn.server.project_review import (
     charge_fresh_claim,
     evaluate_progress_trip,
     governed_coverage_status,
+    read_review_clock_high_water,
     read_review_head,
     read_review_ledger,
     read_review_membership,
@@ -135,21 +136,32 @@ def _claim_root(conn: sqlite3.Connection, project_id: str, goal_id: str | None) 
     return None if row is None else row[0]
 
 
-def _review_time(ledger: ReviewLedger, *, not_before: str | None = None) -> str:
+def _retain_review_time(conn: sqlite3.Connection, project_id: str, now: str) -> None:
+    if conn.execute(
+        "UPDATE project_review_clock SET high_water_utc = ? WHERE project_id = ? AND high_water_utc <= ?",
+        (now, project_id, now),
+    ).rowcount != 1 or read_review_clock_high_water(conn, project_id=project_id) != now:
+        raise ReviewStateError("project review clock sample was not retained")
+
+
+def _review_time(conn: sqlite3.Connection, ledger: ReviewLedger, *, retain: bool) -> str:
     try:
         now = utcnow()
-    except (OSError, OverflowError, ValueError) as exc:
+        high_water = read_review_clock_high_water(conn, project_id=ledger.project_id)
+    except (OSError, OverflowError, ValueError, ReviewStateError) as exc:
         raise _AdmissionFault("clock_unavailable") from exc
-    if not _is_review_clock(now, ledger) or (not_before is not None and now < not_before):
+    if not _is_review_clock(now, ledger) or now < high_water:
         raise _AdmissionFault("clock_unavailable")
+    if retain and now > high_water:
+        _retain_review_time(conn, ledger.project_id, now)
     return now
 
 
 def _observed_work_check(
-    conn: sqlite3.Connection, project_id: str, ledger: ReviewLedger,
+    conn: sqlite3.Connection, project_id: str, ledger: ReviewLedger, *, retain_clock: bool,
 ) -> tuple[tuple[str, ...], str, ClaimBudgetTrip | ElapsedProgressTrip | None]:
     roots = _unresolved_roots(conn, project_id)
-    now = _review_time(ledger)
+    now = _review_time(conn, ledger, retain=retain_clock)
     return roots, now, evaluate_progress_trip(ledger, unresolved_roots=roots, now=now)
 
 
@@ -174,7 +186,7 @@ def project_review_blocks_fresh_work(conn: sqlite3.Connection, project_id: str) 
             return False
         if ledger.state != "observed":
             return True
-        _, _, trip = _observed_work_check(conn, project_id, ledger)
+        _, _, trip = _observed_work_check(conn, project_id, ledger, retain_clock=False)
         return trip is not None
     except (_AdmissionFault, ReviewStateError, sqlite3.Error):
         return True
@@ -200,7 +212,7 @@ def _observe_retained_storage(
 ) -> bool:
     try:
         observation = measure_retained_storage(
-            conn, ledger.project_id, policy, clock=lambda: _review_time(ledger),
+            conn, ledger.project_id, policy, clock=lambda: _review_time(conn, ledger, retain=True),
         )
     except StorageMeasurementError as exc:
         raise _AdmissionFault("storage_unavailable") from exc
@@ -249,7 +261,7 @@ class ProjectReviewAdmission:
             raise capacity_review_refusal()
         record_review_hold(
             self._conn, project_id=self._project_id, reason=reason, basis=basis,
-            detected_at=ledger.last_evaluated_utc if already_held else _review_time(ledger),
+            detected_at=ledger.last_evaluated_utc if already_held else _review_time(self._conn, ledger, retain=True),
         )
         raise _HeldForReview(capacity_review_refusal(basis))
 
@@ -262,7 +274,7 @@ class ProjectReviewAdmission:
         self._governed = True
         if ledger.state != "observed":
             raise _HeldForReview
-        roots, now, trip = _observed_work_check(conn, project_id, ledger)
+        roots, now, trip = _observed_work_check(conn, project_id, ledger, retain_clock=True)
         if trip is not None:
             _record_trip(conn, project_id, trip)
             raise _HeldForReview
@@ -285,11 +297,14 @@ class ProjectReviewAdmission:
         root = _claim_root(conn, project_id, work.goal_id)
         # Sample time after preparation and receipt verification, at the final
         # grant boundary. Provisional work is not allowed to survive a late trip.
-        now = _review_time(ledger, not_before=work.checked_at)
+        now = _review_time(conn, ledger, retain=False)
         trip = evaluate_progress_trip(ledger, unresolved_roots=roots, now=now)
         if trip is not None:
             conn.execute(f"ROLLBACK TO {_SAVEPOINT}")
         conn.execute(f"RELEASE {_SAVEPOINT}")
+        # The final clock sample survives even when the staged grant was rolled back.
+        if now > work.checked_at:
+            _retain_review_time(conn, project_id, now)
         if trip is not None:
             _record_trip(conn, project_id, trip)
             raise _HeldForReview
@@ -375,7 +390,7 @@ def sweep_project_review(after_project_id: str = "") -> ReviewWatchdogPage:
                 if ledger is None:
                     continue
                 if ledger.state == "observed":
-                    _, _, trip = _observed_work_check(conn, project_id, ledger)
+                    _, _, trip = _observed_work_check(conn, project_id, ledger, retain_clock=True)
                     if trip is not None:
                         _record_trip(conn, project_id, trip)
         except _AdmissionFault as exc:

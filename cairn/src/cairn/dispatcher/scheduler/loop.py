@@ -1693,18 +1693,41 @@ class DispatcherLoop:
             return False
         if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
             return False
-        view = self._project_scheduling_view(summary)
-        if view is None:
-            return False
-        project, scheduling, _metadata_available = view
         running_step_ids = self._project_running_execute_steps(summary.id)
         store = self.step_recovery
+        inspect = getattr(store, "journaled_runtime_proof_for_project", None)
+        journaled = {
+            record["step_id"]: record for record in (inspect(summary.id) if callable(inspect) else ())
+            if record["step_id"] not in running_step_ids
+        }
+        bound_steps: set[str] = set()
+        if journaled:
+            try:
+                project = self.client.get_project_without_evidence(summary.id)
+            except Exception:
+                LOG.exception("runtime proof project read failed project=%s", summary.id)
+                return False
+            if project_instance(project.project) != project_instance(summary):
+                return False
+            bound_steps = {
+                step.id for step in project.steps if step.id in journaled
+                and journaled[step.id].get("instance") == [project.project.created_at, step.created_at]
+            }
+        if bound_steps:
+            scheduling = None  # Never feed a proof-only read to scheduling or fresh admission.
+        else:
+            view = self._project_scheduling_view(summary)
+            if view is None:
+                return False
+            project, scheduling, _metadata_available = view
         pending_steps: list[tuple[Step, bool, dict, str, float | int]] = []
         for step in project.steps:
-            if step.id in running_step_ids:
+            if step.id in running_step_ids or (bound_steps and step.id not in bound_steps):
                 continue
             record = store.for_step(project, step)
-            if record is None:
+            if record is None or (step.id in journaled and (
+                step.id not in bound_steps or record != journaled[step.id]
+            )):
                 continue
             record = self._prepare_execute_cleanup_recovery(
                 project, step, record, scheduling,

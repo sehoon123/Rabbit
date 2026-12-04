@@ -24,7 +24,9 @@ from cairn.dispatcher.config import (
     validate_worker_environment,
 )
 from cairn.dispatcher.protocol.client import ExecuteIdentity
-from cairn.dispatcher.runtime.cleanup_recovery import cleanup_event_matches, has_cleanup_evidence
+from cairn.dispatcher.runtime.cleanup_recovery import (
+    cleanup_event_matches, has_cleanup_evidence, is_linux_cleanup_payload, verified_cleanup_payload,
+)
 from cairn.dispatcher.runtime.fs import (
     decode_recovery_json,
     fsync_directory_if_supported,
@@ -32,7 +34,7 @@ from cairn.dispatcher.runtime.fs import (
     RecoveryNamespaceLock,
     restrict_private_directory,
 )
-from cairn.dispatcher.runtime.runtime_terminal import validate_cleanup_observation
+from cairn.dispatcher.runtime.runtime_terminal import cleanup_payload, validate_cleanup_observation
 from cairn.server.models import RuntimeLifecycleEventRequest
 
 
@@ -336,6 +338,28 @@ class StepRecoveryStore:
 
     def commit_pending_for_project(self, project_id: str) -> list[dict]:
         return self._canonical_records_for_project(project_id, {'commit_pending'})
+
+    def journaled_runtime_proof_for_project(self, project_id: str) -> list[dict]:
+        """Find due proof without depending on the scheduling projection that may be refused."""
+        due: list[dict] = []
+        for record in self._canonical_records_for_project(
+            project_id, {'runtime_event_pending', 'cleanup_event_pending', 'needs_attention', 'done'},
+        ):
+            if record['status'] == 'runtime_event_pending':
+                if not record.get('runtime_delivery_blocked') and self.eligible(record):
+                    due.append(record)
+                continue
+            if (record.get('runtime_terminal_recorded') is not True or record.get('cleanup_confirmed')
+                    or record.get('cleanup_delivery_blocked') or record.get('runtime_delivery_blocked')):
+                continue
+            # After the terminal receipt, a later tick can freeze the recorded cleanup
+            # observation. Linux sequence 2 still belongs exclusively to its scanner.
+            payload = cleanup_payload(record.get('cleanup_observation'))
+            if (payload is not None and not is_linux_cleanup_payload(payload)
+                    and verified_cleanup_payload(record, 'execute', None, payload) is not None
+                    and (record['status'] != 'cleanup_event_pending' or self.eligible(record))):
+                due.append(record)
+        return due
 
     def pending_runtime_terminal_ids(self, project_id: str) -> set[str]:
         """Identify executions whose commit or runtime receipt lane owns sequence 1."""
