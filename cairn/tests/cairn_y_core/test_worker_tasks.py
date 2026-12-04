@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -3510,6 +3511,151 @@ def test_execute_docker_timeout_blocks_conclude_only_for_pending_stop(monkeypatc
         if start_entered.is_set():
             assert killed.wait(5)
             process.communicate(timeout=5)
+
+
+@pytest.mark.parametrize("ordering", ["before-start", "in-start-rpc", "ordinary-timeout"])
+def test_execute_stop_during_docker_phase_wait(monkeypatch, tmp_path, ordering: str) -> None:
+    config = make_config()
+    worker = config.workers[0]
+    worker.type = "pi"
+    step = make_step()
+    project = make_project(steps=[step])
+    client = FakeClient(project)
+    driver = FakeDriver()
+    session_statuses: list[str] = []
+
+    class Store(StepRecoveryStore):
+        def save(self, value: dict) -> None:
+            super().save(value)
+            if value.get("session"):
+                session_statuses.append(value["status"])
+
+    store = Store(tmp_path / "steps")
+    cancellation = TaskCancellation()
+    monkeypatch.setattr(execute, "get_driver", lambda *_a, **_k: driver)
+    monkeypatch.setattr(execute.HeartbeatLease, "for_step", _lease_factory(FakeLease()))
+    cleanup_window = 0.5
+    monkeypatch.setattr(process_module, "EXEC_KILL_JOIN_TIMEOUT_SECONDS", cleanup_window)
+    if ordering == "ordinary-timeout":
+        monkeypatch.setattr(common, "communicate_timeout", lambda _: 0.05)
+
+    reader_at_gate = threading.Event()
+    release_reader = threading.Event()
+    phase_waiting = threading.Event()
+    killed = threading.Event()
+    starts: list[str] = []
+
+    def output():
+        assert killed.wait(5)
+        yield b"", None
+
+    def exec_start(exec_id, **_kwargs):
+        starts.append(exec_id)
+        if exec_id == "conclude":
+            return [(b'{"accepted":true,"data":{"description":"summary"}}', None)]
+        reader_at_gate.set()
+        if ordering == "in-start-rpc":
+            assert release_reader.wait(5)
+        return output()
+
+    def inspect(exec_id):
+        if exec_id == "conclude" or killed.is_set():
+            return {"Running": False, "ExitCode": 0 if exec_id == "conclude" else 137}
+        return {"Running": True, "Pid": 42, "ExitCode": None}
+
+    api = SimpleNamespace(
+        exec_create=lambda _, argv, **_kwargs: {"Id": argv[0]},
+        exec_start=exec_start, exec_inspect=Mock(side_effect=inspect),
+    )
+
+    def kill_pid(*_args, **_kwargs):
+        killed.set()
+        return SimpleNamespace(exit_code=0)
+
+    kill = Mock(side_effect=kill_pid)
+    container = SimpleNamespace(id="test", client=SimpleNamespace(api=api), exec_run=kill)
+    results: list[ProcessResult] = []
+
+    class FirstPhase(ManagedProcess):
+        def _read_stream(self) -> None:
+            if ordering == "before-start":
+                reader_at_gate.set()
+                assert release_reader.wait(5)
+            super()._read_stream()
+
+        def communicate(self, timeout: float | None) -> ProcessResult:
+            assert reader_at_gate.wait(5)
+            result = super().communicate(timeout)
+            results.append(result)
+            return result
+
+    first = FirstPhase(container, ["execute"], {})
+    wait = first._state_changed.wait
+
+    def observed_wait(timeout=None):
+        if not phase_waiting.is_set() and ordering != "ordinary-timeout":
+            assert timeout > 5  # The real phase budget outlasts the blocked fake RPC.
+        # The task owns the condition until wait() releases it. Stop cannot latch before then.
+        phase_waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(first._state_changed, "wait", observed_wait)
+
+    class Containers(FakeContainerManager):
+        def build_exec_process(self, _name, env, argv, **_kwargs):
+            return first if argv == ["execute"] else ManagedProcess(container, argv, env)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(
+            execute.run_execute_task, config, client, Containers(), project, "graph", step,
+            worker, make_execute_identity(), "release-key", "commit-key", cancellation,
+            recovery_store=store,
+        )
+        try:
+            assert phase_waiting.wait(5)
+            if ordering != "ordinary-timeout":
+                # One budget from Stop, not one per waiter (plus scheduling and journal I/O).
+                limit = time.monotonic() + cleanup_window + 0.4
+                assert cancellation.cancel("project stopped")
+                outcome = task.result(timeout=max(0, limit - time.monotonic()))
+                assert time.monotonic() < limit
+            else:
+                outcome = task.result(timeout=5)
+            result, = results
+            saved = store.load(project.project.id, step.id)
+            assert saved is not None and saved["session"] == "session-001"
+            if ordering == "ordinary-timeout":
+                assert result.timed_out and not result.cancelled and not result.docker_stop_pending
+                assert result.reaped and result.pipes_drained
+                assert outcome == "success" and saved["status"] == "done"
+                assert saved["interruption_reason"] == "execution_timeout"
+                assert starts == ["execute", "conclude"]
+            else:
+                assert outcome == "cancelled" and result.cancel_reason == "project stopped"
+                assert result.cancelled and result.docker_stop_pending is (ordering == "in-start-rpc")
+                assert not result.reaped and not result.pipes_drained and result.processes_remaining is None
+                assert saved["status"] == "needs_attention" and not store.eligible(saved)
+                if ordering == "in-start-rpc":
+                    assert session_statuses and "summary_pending" not in session_statuses
+                assert driver.conclude_prompts == [] and client.concluded == []
+                assert starts == (["execute"] if ordering == "in-start-rpc" else [])
+                api.exec_inspect.assert_not_called()
+                kill.assert_not_called()
+        finally:
+            release_reader.set()
+            if first._reader is not None:
+                first._reader.join(5)
+                assert not first._reader.is_alive()
+            if first._stopper is not None:
+                first._stopper.join(5)
+                assert not first._stopper.is_alive()
+
+    if ordering == "before-start":
+        assert starts == []  # Releasing the delayed reader must not launch the vetoed exec.
+        kill.assert_not_called()
+    else:
+        assert starts.count("execute") == 1
+        kill.assert_called_once_with(["kill", "-KILL", "42"], stdout=False, stderr=False)
 
 
 def test_execute_checkpoints_pi_session_from_incomplete_capture_without_accepting_answer(monkeypatch, tmp_path) -> None:

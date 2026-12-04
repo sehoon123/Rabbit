@@ -107,7 +107,9 @@ class ManagedProcess:
         self._cancel_reason: str | None = None
         self._read_error: str | None = None
         self._request_lock = threading.Lock()
-        self._stop_lock = threading.Lock()
+        self._state_changed = threading.Condition()
+        self._reader_done = False
+        self._phase_interrupted = False
         self._stop_deadline: float | None = None
         self._stopper: threading.Thread | None = None
 
@@ -119,7 +121,7 @@ class ManagedProcess:
             raise ProcessStartRejected("worker process admission rejected")
         # exec_create only prepares the handle; the reader owns the start request.
         with self._request_lock:
-            with self._stop_lock:
+            with self._state_changed:
                 if self._stop_deadline is not None:
                     raise ProcessStartRejected("worker process start was cancelled")
             exec_info = self._api.exec_create(
@@ -132,20 +134,35 @@ class ManagedProcess:
                 environment=self.env,
             )
             self._exec_id = exec_info["Id"]
-        self._reader = threading.Thread(target=self._read_stream, daemon=True)
+        self._reader = threading.Thread(target=self._run_reader, daemon=True)
         self._reader.start()
+
+    def _run_reader(self) -> None:
+        try:
+            self._read_stream()
+        finally:
+            with self._state_changed:
+                self._reader_done = True
+                self._state_changed.notify_all()
 
     def communicate(self, timeout: float | None) -> ProcessResult:
         assert self._reader is not None
-        self._reader.join(timeout=timeout)
-        if self._reader.is_alive():
+        with self._state_changed:
+            phase_ended = self._state_changed.wait_for(
+                lambda: self._reader_done or self._phase_interrupted, timeout=timeout,
+            )
+            deadline = self._stop_deadline
+        if not phase_ended:
             self._timed_out = True
-            deadline = self._request_stop(None)
-            self._reader.join(timeout=max(0.0, deadline - time.monotonic()))
-        with self._stop_lock:
+            deadline = self._request_stop(None, interrupt_phase=False)
+        with self._state_changed:
+            if deadline is not None and not self._state_changed.wait_for(
+                lambda: self._reader_done, timeout=max(0.0, deadline - time.monotonic()),
+            ):
+                self._timed_out = True
             docker_stop_pending = self._stopper is not None and self._stopper.is_alive()
             cancel_reason = self._cancel_reason
-        settled = not docker_stop_pending and not self._reader.is_alive()
+            settled = not docker_stop_pending and self._reader_done
         drained = settled and self._streams_drained
         returncode = self._returncode if settled else None
         stdout, stdout_overflow = self._stdout.finish(complete=drained)
@@ -171,12 +188,17 @@ class ManagedProcess:
     def cancel(self, reason: str) -> None:
         self._request_stop(reason)
 
-    def _request_stop(self, reason: str | None) -> float:
+    def _request_stop(self, reason: str | None, *, interrupt_phase: bool = True) -> float:
         # Latch the launch veto without waiting for Docker. Every Stop waiter
         # and the stream reader share the first request's cleanup deadline.
-        with self._stop_lock:
+        with self._state_changed:
             if self._stop_deadline is None:
                 self._stop_deadline = time.monotonic() + EXEC_KILL_JOIN_TIMEOUT_SECONDS
+            # A phase timing out has already ended its own wait. Only an external
+            # Stop interrupts a caller waiting to observe the reader.
+            if interrupt_phase:
+                self._phase_interrupted = True
+                self._state_changed.notify_all()
             deadline = self._stop_deadline
             if self._cancel_reason is None:
                 self._cancel_reason = reason
@@ -213,7 +235,7 @@ class ManagedProcess:
         stream: Any | None = None
         try:
             with self._request_lock:
-                with self._stop_lock:
+                with self._state_changed:
                     if self._stop_deadline is not None:
                         return
                     # A lost response is not proof that Docker did not start the target.
