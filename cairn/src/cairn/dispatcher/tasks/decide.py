@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import logging
+import re
 import sys
 import time
 import uuid
@@ -95,6 +96,16 @@ def derive_candidate_model_source(
         )
 
 
+def _normalize_step_test_key(step: dict) -> dict:
+    normalized = dict(step)
+    test_key = normalized.get("test_key")
+    if isinstance(test_key, str):
+        normalized["test_key"] = re.sub(
+            r"-+", "-", test_key.lower().replace("/", "-").replace(":", "-").replace("_", "-"),
+        )
+    return normalized
+
+
 def normalize_plan_delta(
     kind: str | ParsedDecide,
     data: dict | None = None,
@@ -122,7 +133,7 @@ def normalize_plan_delta(
     else:
         mutations = data or {}
         value["steps"] = [
-            {"client_key": f"step-{index:03d}", **step}
+            {"client_key": f"step-{index:03d}", **_normalize_step_test_key(step)}
             for index, step in enumerate(mutations.get("steps", []))
         ]
         value["step_updates"] = mutations.get("step_updates", [])

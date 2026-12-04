@@ -263,6 +263,54 @@ def test_candidate_plan_normalization_is_canonical_and_candidate_free_bytes_stay
     assert "candidate_model" not in legacy
 
 
+@pytest.mark.parametrize(
+    ("test_key", "expected"),
+    [
+        ("recon/root-baseline", "recon-root-baseline"),
+        ("recon:homepage:stack", "recon-homepage-stack"),
+        ("fixture-ready", "fixture-ready"),
+        ("RECON__ROOT//:Baseline", "recon-root-baseline"),
+    ],
+)
+def test_decide_normalizes_model_test_keys_before_plan_validation(
+    test_key: str, expected: str,
+) -> None:
+    parsed = validate_decide_payload(
+        {"steps": [{
+            "from": ["origin"],
+            "description": "Inspect the fixture",
+            "test_key": test_key,
+            "test_question": "Is the fixture ready?",
+            "test_condition_fact_ids": [],
+        }]},
+        open_steps_empty=True,
+        max_steps=1,
+    )
+
+    delta = normalize_plan_delta(parsed, identity=_identity())
+
+    assert delta.steps[0].test_key == expected
+
+
+@pytest.mark.parametrize("test_key", ["", "/:_--"])
+def test_decide_rejects_test_keys_empty_before_or_after_normalization(
+    test_key: str,
+) -> None:
+    with pytest.raises(ValueError):
+        parsed = validate_decide_payload(
+            {"steps": [{
+                "from": ["origin"],
+                "description": "Inspect the fixture",
+                "test_key": test_key,
+                "test_question": "Is the fixture ready?",
+                "test_condition_fact_ids": [],
+            }]},
+            open_steps_empty=True,
+            max_steps=1,
+        )
+        normalize_plan_delta(parsed, identity=_identity())
+
+
 def _candidate_delta(identity: DecisionIdentity):
     candidates = tuple(
         ModelConflictCandidate.model_validate(value, strict=True)
@@ -599,6 +647,14 @@ def test_decide_prompt_documents_bounded_untrusted_candidate_contract_without_ne
         "{fact_ids}", "{active_goal_ids}", "{open_steps}", "{max_steps}",
     )
     assert MOCK_DEFAULT_BEHAVIOR["decide"]["outcomes"]["conflict_candidate"] == "0.0"
+
+
+def test_decide_prompt_documents_test_key_format() -> None:
+    prompt = resources.files("cairn.dispatcher.prompts").joinpath(
+        "default", "decide.md",
+    ).read_text(encoding="utf-8")
+    assert "test_key must be lowercase alphanumeric with hyphens only" in prompt
+    assert "Do not use slashes, colons, underscores, or uppercase." in prompt
 
 
 def test_opt_in_mock_conflict_candidate_is_deterministic_and_never_invents_ids() -> None:
