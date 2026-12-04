@@ -17,10 +17,13 @@ from cairn.dispatcher.config import (
     WorkerConfig,
     validate_prompt_resources,
 )
+from cairn.dispatcher.prompting import load_prompt
 from cairn.dispatcher.runtime.step_recovery import StepRecoveryStore, worker_identity
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.workers.adapters.codex import CodexDriver
 from cairn.dispatcher.workers.adapters.pi import PiDriver
+from cairn.server.finding_data import read_finding_identity_fields
+from cairn.server.finding_projection import finding_cohort_id
 
 from conftest import make_config, make_execute_identity, make_project, make_step
 
@@ -455,6 +458,34 @@ def test_bundled_prompt_groups_have_required_placeholders() -> None:
     )
     validate_prompt_resources("default")
     validate_prompt_resources("mock")
+
+
+@pytest.mark.parametrize(("prompt_name", "expected_identity"), [
+    ("execute.md", {
+        "endpoint": "https://example.test/api/login",
+        "vulnerability_class": "sql_injection",
+        "input_point": "username",
+    }),
+    ("execute_conclude.md", {
+        "endpoint": "https://example.test/search",
+        "vulnerability_class": "xss",
+        "input_point": "q",
+    }),
+])
+def test_default_finding_examples_supply_strict_cohort_identity(
+    prompt_name: str, expected_identity: dict[str, str],
+) -> None:
+    example_line = next(
+        line for line in load_prompt("default", prompt_name).splitlines()
+        if '"finding":' in line
+    )
+    identity = json.loads(example_line)["data"]["finding"]["data"]
+
+    assert identity == expected_identity
+    assert read_finding_identity_fields(identity) == expected_identity
+    assert finding_cohort_id("project", "finding-a", identity) == finding_cohort_id(
+        "project", "finding-b", identity,
+    )
 
 
 def test_pi_driver_models_json_and_execute_argv_include_context_window_and_tools() -> None:

@@ -28,7 +28,7 @@ If the Step was a check, also include `test_result` and `test` inside `data`:
 
 Return with a durable structured Finding discovered during the search:
 ```json
-{"accepted": true, "data": {"description": "...", "finding": {"kind": "security_vulnerability", "title": "SQL Injection in /api/login", "severity": "high", "description": "...", "data": {"endpoint": "/api/login"}}}}
+{"accepted": true, "data": {"description": "...", "finding": {"kind": "security_vulnerability", "title": "SQL Injection in /api/login", "severity": "high", "description": "...", "data": {"endpoint": "https://example.test/api/login", "vulnerability_class": "sql_injection", "input_point": "username"}}}}
 ```
 
 # Rules

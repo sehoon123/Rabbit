@@ -30,7 +30,7 @@ For a check, also include `test_result` and `test` inside `data`:
 
 If a durable result was already verified in this session, preserve it as an optional Finding:
 ```json
-{"accepted": true, "data": {"description": "Confirmed incremental fact", "finding": {"kind": "verification", "title": "Verified result", "severity": "info", "description": "Evidence already obtained", "data": {}}}}
+{"accepted": true, "data": {"description": "...", "finding": {"kind": "verification", "title": "...", "severity": "info", "description": "...", "data": {"endpoint": "https://example.test/search", "vulnerability_class": "xss", "input_point": "q"}}}}
 ```
 Do not invent a Finding or execute additional work during conclusion.
 
