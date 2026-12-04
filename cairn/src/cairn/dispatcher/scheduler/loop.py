@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import os
-import shutil
 import tempfile
 import threading
 import time
@@ -61,7 +60,7 @@ from cairn.dispatcher.runtime.decision_recovery import (
     persist_decision_admission_failure,
 )
 from cairn.dispatcher.runtime.fs import local_dispatcher_lock
-from cairn.dispatcher.runtime.local_backend import LocalBackend
+from cairn.dispatcher.runtime.local_backend import LocalBackend, resolve_local_cli_command
 from cairn.dispatcher.runtime.local_process import LocalProcess
 from cairn.dispatcher.runtime.project_review import (
     PROJECT_REVIEW_REQUIRED,
@@ -794,33 +793,12 @@ class DispatcherLoop:
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> tuple[tuple[str, ...] | None, bool, bool]:
-        command = (prefix,) if isinstance(prefix, str) else prefix
-        search_path = env.get("PATH") if env is not None else None
-        if search_path is not None and any(
-            not entry or not Path(entry).is_absolute()
-            for entry in search_path.split(os.pathsep)
-        ):
-            return None, False, True
-        executable = command[0]
-        if os.path.dirname(executable) and not Path(executable).is_absolute():
-            return None, False, True
-        # Multi-part prefixes are supported only as an interpreter plus one
-        # host-absolute entry-point file. Module names, -m/-e forms, and
-        # relative arguments can change meaning when the later worker cwd is a
-        # checkout.
-        if len(command) > 2 or (
-            len(command) == 2 and not Path(command[1]).is_absolute()
-        ):
-            return None, False, True
-        resolved_arguments = tuple(
-            os.path.realpath(argument) for argument in command[1:]
+        resolved_command = resolve_local_cli_command(
+            (prefix,) if isinstance(prefix, str) else prefix,
+            search_path=env.get("PATH") if env is not None else None,
         )
-        if resolved_arguments and not os.path.isfile(resolved_arguments[0]):
+        if resolved_command is None:
             return None, False, True
-        path = shutil.which(executable, path=search_path)
-        if path is None:
-            return None, False, True
-        resolved_command = (os.path.realpath(path), *resolved_arguments)
         process = LocalProcess(
             [*resolved_command, "--help"],
             cwd=cwd or os.getcwd(),

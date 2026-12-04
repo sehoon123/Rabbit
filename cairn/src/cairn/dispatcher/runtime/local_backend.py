@@ -33,6 +33,37 @@ _WORKER_CONTROL_ENV = frozenset(
 )
 
 
+def resolve_local_cli_command(
+    command: tuple[str, ...], *, search_path: str | None,
+) -> tuple[str, ...] | None:
+    """Resolve a host CLI prefix without launching it."""
+    if search_path is not None and any(
+        not entry or not Path(entry).is_absolute()
+        for entry in search_path.split(os.pathsep)
+    ):
+        return None
+    executable = command[0]
+    if os.path.dirname(executable) and not Path(executable).is_absolute():
+        return None
+    # Multi-part prefixes are supported only as an interpreter plus one
+    # host-absolute entry-point file. Module names, -m/-e forms, and
+    # relative arguments can change meaning when the later worker cwd is a
+    # checkout.
+    if len(command) > 2 or (
+        len(command) == 2 and not Path(command[1]).is_absolute()
+    ):
+        return None
+    resolved_arguments = tuple(
+        os.path.realpath(argument) for argument in command[1:]
+    )
+    if resolved_arguments and not os.path.isfile(resolved_arguments[0]):
+        return None
+    path = shutil.which(executable, path=search_path)
+    if path is None:
+        return None
+    return (os.path.realpath(path), *resolved_arguments)
+
+
 class LocalBackend:
     """Runs workers directly on the dispatcher host instead of in per-project containers.
 

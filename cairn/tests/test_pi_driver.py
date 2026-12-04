@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -24,6 +26,17 @@ def _worker(provider_api: str = "openai-completions") -> WorkerConfig:
                 "PI_PROVIDER_API": provider_api,
             },
         }
+    )
+
+
+def _local_worker(**env: str) -> WorkerConfig:
+    return WorkerConfig(
+        name="pi-local",
+        type="pi",
+        task_types=["decide", "execute"],
+        max_running=1,
+        priority=0,
+        env=env,
     )
 
 
@@ -132,6 +145,123 @@ def test_pi_in_process_healthcheck_accepts_success(monkeypatch):
     result = PiDriver().check_health(_worker(), timeout=10)
     assert result.ok is True
     assert result.status == 200
+
+
+@pytest.fixture
+def local_health_driver(monkeypatch, tmp_path):
+    def unexpected_io(*_args, **_kwargs):
+        pytest.fail("local Pi CLI health must not launch a process or call a provider")
+
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr("cairn.dispatcher.workers.adapters.pi.http_ping", unexpected_io)
+    monkeypatch.setattr("subprocess.Popen", unexpected_io)
+    return PiDriver(local=True)
+
+
+def _create_local_executable(directory: Path, name: str) -> None:
+    executable = directory / (f"{name}.exe" if os.name == "nt" else name)
+    executable.touch(mode=0o755)
+
+
+@pytest.mark.parametrize(
+    ("has_interpreter", "has_entry_point", "available"),
+    [
+        pytest.param(False, True, False, id="missing-interpreter"),
+        pytest.param(True, False, False, id="missing-entry-point"),
+        pytest.param(True, True, True, id="both-present"),
+    ],
+)
+def test_pi_check_health_resolves_interpreter_and_entry_point(
+    local_health_driver, tmp_path, has_interpreter, has_entry_point, available,
+):
+    entry_point = tmp_path / "pi entry.js"
+    if has_interpreter:
+        _create_local_executable(tmp_path, "pi-interpreter")
+    if has_entry_point:
+        entry_point.touch()
+    worker = _local_worker(
+        PI_CLI_COMMAND_JSON=json.dumps(["pi-interpreter", str(entry_point)]),
+    )
+
+    result = local_health_driver.check_health(worker, timeout=1)
+
+    assert result.ok is available
+    assert result.status is None
+
+
+def test_pi_check_health_searches_worker_path(local_health_driver, tmp_path):
+    worker_path = tmp_path / "worker bin"
+    worker_path.mkdir()
+    _create_local_executable(worker_path, "pi-worker-path")
+    worker = _local_worker(
+        PI_CLI_COMMAND_JSON='["pi-worker-path"]', PATH=str(worker_path),
+    )
+
+    result = local_health_driver.check_health(worker, timeout=1)
+
+    assert result.ok is True
+    assert result.status is None
+
+
+def test_pi_health_uses_cli_for_blank_base_url(local_health_driver, tmp_path):
+    _create_local_executable(tmp_path, "pi-blank-url")
+    worker = _local_worker(
+        PI_BASE_URL=" \t ", PI_MODEL="", PI_API_KEY="", PI_PROVIDER_API="",
+        PI_CLI_COMMAND_JSON='["pi-blank-url"]',
+    )
+
+    result = local_health_driver.check_health(worker, timeout=1)
+
+    assert result.ok is True
+    assert result.status is None
+    assert local_health_driver.describe_health(worker).endswith('["pi-blank-url"]')
+
+
+def test_pi_health_uses_pi_cli_override(local_health_driver, tmp_path):
+    _create_local_executable(tmp_path, "pi-override")
+    worker = _local_worker(PI_CLI=" pi-override ")
+
+    result = local_health_driver.check_health(worker, timeout=1)
+
+    assert result.ok is True
+    assert result.status is None
+    assert local_health_driver.describe_health(worker).endswith('["pi-override"]')
+
+
+def test_pi_health_uses_default_pi_command(local_health_driver, tmp_path):
+    _create_local_executable(tmp_path, "pi")
+    worker = _local_worker()
+
+    result = local_health_driver.check_health(worker, timeout=1)
+
+    assert result.ok is True
+    assert result.status is None
+    assert local_health_driver.describe_health(worker).endswith('["pi"]')
+
+
+def test_pi_describe_health_preserves_cli_argv_boundaries(local_health_driver, tmp_path):
+    command = [str(tmp_path / "Node tools" / "node"), str(tmp_path / "Pi tools" / "cli entry.js")]
+    worker = _local_worker(PI_CLI_COMMAND_JSON=json.dumps(command))
+
+    description = local_health_driver.describe_health(worker)
+
+    label, _, argv = description.partition(": ")
+    assert label == "local Pi CLI availability check (no provider request)"
+    assert json.loads(argv) == command
+
+
+@pytest.mark.parametrize("configured", ['{"program": "pi"}', '["pi", 1]'])
+def test_pi_health_rejects_invalid_cli_argv_if_config_validation_is_bypassed(
+    local_health_driver, configured,
+):
+    worker = _local_worker().model_copy(update={"env": {"PI_CLI_COMMAND_JSON": configured}})
+
+    result = local_health_driver.check_health(worker, timeout=1)
+
+    assert result.ok is False
+    assert result.status is None
+    assert "PI_CLI_COMMAND_JSON" in result.detail
+    assert "PI_CLI_COMMAND_JSON" in local_health_driver.describe_health(worker)
 
 
 def test_pi_sdk_direct_health_refuses_network_without_key_error(monkeypatch):

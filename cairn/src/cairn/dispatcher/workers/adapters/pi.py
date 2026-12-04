@@ -18,6 +18,7 @@ from cairn.dispatcher.runtime.fs import (
     restrict_private_directory,
     restrict_private_file_descriptor,
 )
+from cairn.dispatcher.runtime.local_backend import LocalBackend, resolve_local_cli_command
 from cairn.dispatcher.workers.base import (
     DriverResult,
     WorkerDriver,
@@ -171,33 +172,24 @@ class PiDriver(WorkerDriver):
                 detail="Pi SDK health uses the local startup preflight",
             )
         env = worker.env
-        if "PI_BASE_URL" not in env:
-            configured = env.get("PI_CLI_COMMAND_JSON", "").strip()
-            if configured:
-                import json as _json
-                import shutil as _shutil
-                try:
-                    command = _json.loads(configured)
-                    binary = command[0] if command else ""
-                    if binary and _shutil.which(binary):
-                        return HealthResult(
-                            ok=True,
-                            status=None,
-                            detail=f"CLI command available: {binary}",
-                        )
-                    return HealthResult(
-                        ok=False,
-                        status=None,
-                        detail=f"CLI binary not found: {binary}",
-                    )
-                except (ValueError, IndexError):
-                    pass
+        base = env.get("PI_BASE_URL", "").strip()
+        if not base:
+            try:
+                command = self.local_probe_prefix(worker)
+            except ValueError as exc:
+                return HealthResult(ok=False, status=None, detail=str(exc))
+            available = resolve_local_cli_command(
+                command, search_path=LocalBackend.worker_environment(env).get("PATH"),
+            ) is not None
             return HealthResult(
-                ok=False,
+                ok=available,
                 status=None,
-                detail="no PI_BASE_URL or PI_CLI_COMMAND_JSON configured",
+                detail=(
+                    "Pi CLI command available (local lookup only)"
+                    if available else "Pi CLI command not found or unsupported"
+                ),
             )
-        base = env["PI_BASE_URL"].rstrip("/")
+        base = base.rstrip("/")
         model = env["PI_MODEL"]
         api = env["PI_PROVIDER_API"]
         proxies = proxies_from_env(env)
@@ -230,17 +222,15 @@ class PiDriver(WorkerDriver):
         if worker.pi_execute_backend == "sdk":
             return "local Pi SDK preflight (no provider request)"
         env = worker.env
-        if "PI_BASE_URL" not in env:
-            configured = env.get("PI_CLI_COMMAND_JSON", "").strip()
-            if configured:
-                import json as _json
-                try:
-                    command = _json.loads(configured)
-                    return f"CLI command: {' '.join(command)}"
-                except (ValueError, IndexError):
-                    pass
-            return "no PI_BASE_URL or PI_CLI_COMMAND_JSON configured"
-        return f"POST {env['PI_BASE_URL']} (api={env['PI_PROVIDER_API']}, model={env['PI_MODEL']})"
+        base = env.get("PI_BASE_URL", "").strip()
+        if base:
+            return f"POST {base} (api={env['PI_PROVIDER_API']}, model={env['PI_MODEL']})"
+        label = "local Pi CLI availability check (no provider request)"
+        try:
+            command = self.local_probe_prefix(worker)
+        except ValueError as exc:
+            return f"{label}: {exc}"
+        return f"{label}: {json.dumps(command)}"
 
     def _has_custom_provider(self, worker: WorkerConfig) -> bool:
         env = worker.env

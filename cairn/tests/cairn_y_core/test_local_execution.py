@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import sys
 import threading
 import time
@@ -528,9 +529,7 @@ def test_local_cli_check_passes_when_cli_present() -> None:
 
 
 def test_local_cli_check_exits_when_no_cli_installed(monkeypatch) -> None:
-    monkeypatch.setattr(
-        loop_module.shutil, "which", lambda _binary, **_kwargs: None,
-    )
+    monkeypatch.setattr(shutil, "which", lambda _binary, **_kwargs: None)
     config = DispatchConfig.model_validate(_local_payload())
 
     with pytest.raises(RuntimeError, match="none of the configured worker CLIs"):
@@ -554,9 +553,7 @@ def test_local_pi_startup_probes_full_configured_command(monkeypatch, tmp_path) 
     }]
     config = DispatchConfig.model_validate(payload)
     calls: list[tuple[list[str], dict]] = []
-    monkeypatch.setattr(
-        loop_module.shutil, "which", lambda _binary, **_kwargs: "/usr/bin/node-test",
-    )
+    monkeypatch.setattr(shutil, "which", lambda _binary, **_kwargs: "/usr/bin/node-test")
 
     class ProbeProcess:
         def __init__(self, command, *, cwd, env, **_kwargs):
@@ -606,7 +603,7 @@ def test_local_pi_startup_rejects_workspace_relative_prefix_paths(
     directory_entry.mkdir()
     missing_entry = tmp_path / "missing-pi.js"
     monkeypatch.setattr(
-        loop_module.shutil,
+        shutil,
         "which",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("relative prefix must fail before resolution")
@@ -1055,9 +1052,7 @@ def test_local_pi_help_failure_is_not_startup_ready(monkeypatch, tmp_path) -> No
         "env": {"PI_CLI_COMMAND_JSON": json.dumps(["node-test", str(entry_point)])},
     }]
     config = DispatchConfig.model_validate(payload)
-    monkeypatch.setattr(
-        loop_module.shutil, "which", lambda _binary, **_kwargs: "/usr/bin/node-test",
-    )
+    monkeypatch.setattr(shutil, "which", lambda _binary, **_kwargs: "/usr/bin/node-test")
     class FailedProbeProcess:
         def __init__(self, *_args, **_kwargs):
             pass
@@ -1109,9 +1104,7 @@ def test_local_startup_veto_excludes_only_failed_worker(monkeypatch, tmp_path) -
     loop.worker_unhealthy_until = {}
     loop.worker_rejected_until = {}
     loop.worker_failed_until = {}
-    monkeypatch.setattr(
-        loop_module.shutil, "which", lambda _binary, **_kwargs: "/usr/bin/node-test",
-    )
+    monkeypatch.setattr(shutil, "which", lambda _binary, **_kwargs: "/usr/bin/node-test")
 
     class SelectiveProbeProcess:
         def __init__(self, command, **_kwargs):
@@ -1177,9 +1170,7 @@ def test_local_sdk_startup_fails_when_adapter_preflight_is_unavailable(monkeypat
         raise PiSdkBridgeError("node_unavailable")
 
     monkeypatch.setattr(startup_healthcheck, "default_adapter_argv", unavailable)
-    monkeypatch.setattr(
-        loop_module.shutil, "which", lambda _binary, **_kwargs: None,
-    )
+    monkeypatch.setattr(shutil, "which", lambda _binary, **_kwargs: None)
 
     with pytest.raises(RuntimeError, match="node_unavailable"):
         _bare_loop(_local_sdk_config())._run_local_binary_check()
