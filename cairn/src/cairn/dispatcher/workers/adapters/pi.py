@@ -254,10 +254,10 @@ class PiDriver(WorkerDriver):
 
     def build_decide(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
         if self.local and self._has_custom_provider(worker):
-            return DriverResult(argv=self._custom_local_argv(worker, prompt, session, tools="read"), session=session)
+            return DriverResult(argv=self._custom_local_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"), session=session)
         if self.local:
-            return DriverResult(argv=self._local_argv(worker, prompt, session, tools="read"), session=session)
-        return DriverResult(argv=self._container_argv(worker, prompt, session, tools="read"), session=session)
+            return DriverResult(argv=self._local_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"), session=session)
+        return DriverResult(argv=self._container_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"), session=session)
 
     def build_conclude(self, worker: WorkerConfig, prompt: str, session: str) -> list[str]:
         if self.local and self._has_custom_provider(worker):

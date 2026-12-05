@@ -551,7 +551,12 @@ def test_codex_driver_execute_argv_passes_model_endpoint_and_prompt() -> None:
     assert argv[-2:] == ["--", "prompt"]
 
 
-def test_decide_drivers_remove_world_mutating_tools() -> None:
+def test_decide_drivers_expose_full_tools() -> None:
+    """The Decide role is prompt-controlled, not harness-restricted.
+
+    The decide.md prompt directs the model to plan without executing.
+    The driver must not remove tools as a harness-level constraint.
+    """
     pi_worker = WorkerConfig.model_validate(
         {
             "name": "pi-worker",
@@ -569,7 +574,7 @@ def test_decide_drivers_remove_world_mutating_tools() -> None:
     )
     pi_argv = PiDriver().build_decide(pi_worker, "prompt", None).argv
     tools_index = pi_argv.index("--tools")
-    assert pi_argv[tools_index + 1] == "read"
+    assert "bash" in pi_argv[tools_index + 1]
 
     codex_worker = WorkerConfig.model_validate(
         {
