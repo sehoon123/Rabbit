@@ -2383,11 +2383,58 @@ def test_execute_epoch_normalization_preserves_isolation_sentinel_bytes(tmp_path
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("quarantined", [False, True])
+def test_pre_claim_attention_archives_only_when_server_step_is_claimable(
+    tmp_path, quarantined: bool,
+) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    if quarantined:
+        project.reconciliation_required_step_ids = [step.id]
+    worker = make_config().workers[0]
+    store = StepRecoveryStore(tmp_path / f"pre-claim-{'quarantined' if quarantined else 'claimable'}")
+    record = {
+        "project_id": project.project.id,
+        "step_id": step.id,
+        "status": "needs_attention",
+        "instance": [project.project.created_at, step.created_at],
+        "worker": worker.name,
+        "worker_identity": worker_identity(worker),
+        "submission_key": "pre-claim-submission",
+        "claim_project_epoch": 0,
+        "release_key": "pre-claim-release",
+        "commit_key": "pre-claim-commit",
+        "runtime_seq": 0,
+        "runtime_terminal_recorded": False,
+        "runtime_terminal_key": "pre-claim-runtime-terminal",
+        "cleanup_confirmed": False,
+        "cleanup_event_key": "pre-claim-cleanup",
+        "created_at": 1.0,
+        "retry_after": 0,
+        "execution_id": None,
+    }
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    loop._scheduling_ordinary_step_generations = {
+        project.project.id: {step.id: record["claim_project_epoch"] + 2},
+    }
+
+    assert loop._step_ready(
+        project.project.id, step.id, project=project, step=step,
+    ) is not quarantined
+    assert (store.load(project.project.id, step.id) is not None) is quarantined
+    assert len(list(store.root.glob("archived-*.json"))) == (0 if quarantined else 1)
+
+
 def test_automatic_retry_archives_terminal_failure_only_after_server_g_plus_two(tmp_path) -> None:
     step = make_step().model_copy(update={"worker": None})
     project = make_project(steps=[step])
     store = StepRecoveryStore(tmp_path / "automatic-retry")
     record = _failed_terminal_recovery_record(project, step)
+    assert record["execution_id"] is not None
     store.save(record)
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()

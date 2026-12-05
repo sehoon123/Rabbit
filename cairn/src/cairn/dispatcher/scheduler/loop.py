@@ -3331,6 +3331,49 @@ class DispatcherLoop:
                 "retry_after": 0,
             }
 
+        pre_claim_generation = record.get("generation")
+        if pre_claim_generation is None:
+            pre_claim_generation = record.get("claim_project_epoch")
+        pre_claim_generation_advanced = (
+            step_generation is not None
+            and (
+                type(pre_claim_generation) is int
+                and pre_claim_generation >= 0
+                and step_generation >= pre_claim_generation + 2
+                or pre_claim_generation is None
+                and step_generation >= 2
+            )
+        )
+        pre_claim_retry_authority = (
+            record.get("status") == "needs_attention"
+            and record.get("execution_id") is None
+            and project.project.status == "active"
+            and step.worker is None
+            and step.to is None
+            and step.concluded_at is None
+            and not step.abandoned
+            and step.id not in project.reconciliation_required_step_ids
+            and pre_claim_generation_advanced
+        )
+        if pre_claim_retry_authority:
+            expected_digest = self._checkpoint_digest_for_record(store, record)
+            if expected_digest is not None:
+                archive_result = store.archive_if_digest(
+                    project.project.id, step.id, expected_digest,
+                )
+                if archive_result in {"archived", "absent"}:
+                    LOG.info(
+                        "领取前恢复记录过期，重新领取步骤 项目=%s 步骤=%s 旧generation=%s 新generation=%s",
+                        project.project.id, step.id, pre_claim_generation, step_generation,
+                    )
+                    return None
+            return {
+                **record,
+                "status": "needs_attention",
+                "reason": "checkpoint_changed_during_normalization",
+                "retry_after": 0,
+            }
+
         if type(observed_epoch) is int and observed_epoch == current_epoch:
             return record
 
