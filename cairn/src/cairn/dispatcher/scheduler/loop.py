@@ -21,7 +21,10 @@ class DispatcherLoop:
 
     def __init__(self, config_path: Path):
         self.config = DispatchConfig.load(config_path)
-        self.client = CairnClient(self.config.server)
+        self.client = CairnClient(
+            self.config.server,
+            internal_token=os.environ.get("CAIRN_INTERNAL_TOKEN"),
+        )
         self.manager = (
             LocalBackend(self.config.local or LocalConfig())
             if self.config.runtime.execution == "local"
