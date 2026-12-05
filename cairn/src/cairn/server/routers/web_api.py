@@ -220,6 +220,84 @@ def project_campaign(project_id: str):
     }
 
 
+# ── Timeline (project detail) ───────────────────────────────────────
+
+@router.get("/projects/{project_id}/timeline")
+def project_timeline(project_id: str):
+    """Timeline events for the project detail page."""
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT id, title, status FROM projects WHERE id=?", (project_id,)
+        ).fetchone()
+        if not project:
+            raise HTTPException(404, "Project not found")
+        steps = conn.execute(
+            "SELECT id, description, worker, concluded_at, created_at FROM steps WHERE project_id=? ORDER BY created_at",
+            (project_id,),
+        ).fetchall()
+        facts = conn.execute(
+            "SELECT id, description, producer_step_id, created_at FROM facts WHERE project_id=? ORDER BY created_at",
+            (project_id,),
+        ).fetchall()
+        goals = conn.execute(
+            "SELECT id, description, status, created_at FROM goals WHERE project_id=? ORDER BY created_at",
+            (project_id,),
+        ).fetchall()
+    events: list[dict] = []
+    for goal in goals:
+        events.append({
+            "id": f"goal-{goal['id']}",
+            "kind": "goal",
+            "action": "created",
+            "target": goal["id"],
+            "description": (goal["description"] or "")[:200],
+            "actor": "system",
+            "created_at": goal["created_at"],
+        })
+        if goal["status"] != "active":
+            events.append({
+                "id": f"goal-{goal['id']}-status",
+                "kind": "goal",
+                "action": goal["status"],
+                "target": goal["id"],
+                "description": f"Goal {goal['id']} is {goal['status']}",
+                "actor": "system",
+                "created_at": goal["created_at"],
+            })
+    for step in steps:
+        events.append({
+            "id": f"step-{step['id']}",
+            "kind": "step",
+            "action": "created",
+            "target": step["id"],
+            "description": (step["description"] or "")[:200],
+            "actor": step["worker"] or "system",
+            "created_at": step["created_at"],
+        })
+        if step["concluded_at"]:
+            events.append({
+                "id": f"step-{step['id']}-done",
+                "kind": "step",
+                "action": "concluded",
+                "target": step["id"],
+                "description": f"Step {step['id']} concluded",
+                "actor": step["worker"] or "system",
+                "created_at": step["concluded_at"],
+            })
+    for fact in facts:
+        events.append({
+            "id": f"fact-{fact['id']}",
+            "kind": "fact",
+            "action": "created",
+            "target": fact["id"],
+            "description": (fact["description"] or "")[:200],
+            "actor": fact["producer_step_id"] or "system",
+            "created_at": fact["created_at"],
+        })
+    events.sort(key=lambda e: e["created_at"] or "")
+    return events
+
+
 # ── Password change ──────────────────────────────────────────────────
 
 class PasswordBody(BaseModel):
