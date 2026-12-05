@@ -1196,6 +1196,10 @@ V22_MIGRATION_STATEMENTS = (
          AND typeof(s.generation) = 'integer'
          AND s.generation >= 1
          AND s.generation < 9007199254740991
+         AND (SELECT COUNT(*) FROM executions attempts
+              WHERE attempts.project_id = s.project_id
+                AND attempts.step_id = s.id
+                AND attempts.kind = 'execute') < 12
          AND (SELECT COUNT(*) FROM executions matching
               WHERE matching.project_id = s.project_id
                 AND matching.step_id = s.id
