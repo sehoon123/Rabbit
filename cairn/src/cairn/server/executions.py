@@ -89,52 +89,38 @@ def _now_and_expiry(timeout_seconds: int) -> tuple[str, str]:
     )
 
 
-def _consecutive_execution_failure_reason(
+_CONSECUTIVE_TERMINAL_FAILURE_REASON = "consecutive_terminal_executions_without_conclusion"
+
+
+def _has_consecutive_terminal_executions(
     conn: sqlite3.Connection, *, project_id: str, step_id: str, execution_id: str,
-) -> str | None:
+) -> bool:
     attempts = conn.execute(
         "SELECT execution_id, status, cleanup_confirmed FROM executions "
         "WHERE project_id = ? AND step_id = ? AND kind = 'execute' "
         "ORDER BY generation DESC, rowid DESC LIMIT 3",
         (project_id, step_id),
     ).fetchall()
-    if len(attempts) != 3 or attempts[0]["execution_id"] != execution_id:
-        return None
-
-    reasons: list[str] = []
-    for attempt in attempts:
-        if attempt["status"] not in {"cancelled", "expired"} or attempt["cleanup_confirmed"] != 1:
-            return None
-        events = conn.execute(
-            "SELECT payload_json FROM events WHERE project_id = ? AND execution_id = ? "
-            "AND type = 'runtime_terminal' ORDER BY event_seq",
-            (project_id, attempt["execution_id"]),
-        ).fetchall()
-        if len(events) != 1:
-            return None
-        try:
-            envelope = json.loads(events[0]["payload_json"])
-            payload = envelope["payload"]
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-            return None
-        if type(payload) is not dict or payload.get("outcome") != "failed":
-            return None
-        reason = payload.get("reason")
-        if type(reason) is not str or not reason.strip() or reason != reason.strip():
-            return None
-        reasons.append(reason)
-    return reasons[0] if len(set(reasons)) == 1 else None
+    return (
+        len(attempts) == 3
+        and attempts[0]["execution_id"] == execution_id
+        and all(
+            attempt["status"] in {"cancelled", "expired"}
+            and attempt["cleanup_confirmed"] == 1
+            for attempt in attempts
+        )
+    )
 
 
-def _fail_step_after_repeated_execution_error(
+def _fail_step_after_consecutive_terminal_executions(
     conn: sqlite3.Connection, *, project_id: str, step_id: str, execution_id: str,
     step_generation: int,
 ) -> bool:
-    reason = _consecutive_execution_failure_reason(
+    if not _has_consecutive_terminal_executions(
         conn, project_id=project_id, step_id=step_id, execution_id=execution_id,
-    )
-    if reason is None:
+    ):
         return False
+    reason = _CONSECUTIVE_TERMINAL_FAILURE_REASON
     concluded_at = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
     updated = conn.execute(
         "UPDATE steps SET reconciliation_required = 0, concluded_at = ?, outcome = 'failed', "
@@ -208,7 +194,7 @@ def enable_step_retry_after_cleanup(
     ):
         return False
 
-    if _fail_step_after_repeated_execution_error(
+    if _fail_step_after_consecutive_terminal_executions(
         conn,
         project_id=project_id,
         step_id=step_id,
