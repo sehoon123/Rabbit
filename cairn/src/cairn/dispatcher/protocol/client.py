@@ -151,9 +151,12 @@ class CairnClient:
         )
 
     def get_decision_snapshot(self, project_id: str, identity: DecisionIdentity) -> bytes:
+        headers = identity.request_headers()
+        if self.internal_token:
+            headers["X-Cairn-Internal-Token"] = self.internal_token
         response = self._session().get(
             self.base_url + f"/projects/{project_id}/decisions/{identity.execution_id}/snapshot",
-            headers=identity.request_headers(), timeout=30, allow_redirects=False,
+            headers=headers, timeout=30, allow_redirects=False,
         )
         if response.status_code >= 300:
             raise ProtocolError(response.status_code)
@@ -208,8 +211,12 @@ class CairnClient:
         guard = kwargs.pop("send_guard", None)
         if guard:
             guard()
+        headers = {}
+        if self.internal_token:
+            headers["X-Cairn-Internal-Token"] = self.internal_token
         response = self._session().get(
             self.base_url + f"/projects/{project_id}/artifacts/{artifact_id}/content",
+            headers=headers,
             timeout=kwargs.get("timeout"), allow_redirects=kwargs.get("allow_redirects", False),
         )
         if response.status_code >= 300:
