@@ -529,15 +529,17 @@ def validate_execute_command_headers(
     return revisions, returned
 
 
+_STEP_FAILURE_FIELDS = frozenset({"outcome", "failure_reason", "failure_count"})
+_STEP_OPTIONAL_FIELDS = TEST_IDENTITY_FIELDS | _STEP_FAILURE_FIELDS
 _STEP_RESPONSE_REQUIRED_FIELDS = frozenset(
     field.alias or name for name, field in Step.model_fields.items()
-) - TEST_IDENTITY_FIELDS
+) - _STEP_OPTIONAL_FIELDS
 
 
 def _validate_step_response(data: Any, *, malformed_fields_message: str) -> Step:
     if (
         not isinstance(data, dict)
-        or data.keys() - TEST_IDENTITY_FIELDS != _STEP_RESPONSE_REQUIRED_FIELDS
+        or data.keys() - _STEP_OPTIONAL_FIELDS != _STEP_RESPONSE_REQUIRED_FIELDS
     ):
         raise ValueError(malformed_fields_message)
     # The model uses None for absence; on the wire, a present condition field is a list.

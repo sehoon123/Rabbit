@@ -24,8 +24,8 @@ test("completed steps are fact-to-fact edges with their own selectable identity"
 
 test("open steps remain selectable compact placeholders, not overflowing text boxes", () => {
   const data = fixture();
-  for (const [fields, type] of [[{}, "unclaimed"], [{ worker: "test" }, "in_progress"], [{ abandoned: true }, "step_abandoned"]]) {
-    Object.assign(data.steps[1], { worker: null, abandoned: false }, fields);
+  for (const [fields, type] of [[{}, "unclaimed"], [{ worker: "test" }, "in_progress"], [{ abandoned: true }, "step_abandoned"], [{ outcome: "failed", concluded_at: "2026-01-01T00:00:00Z" }, "step_failed"]]) {
+    Object.assign(data.steps[1], { worker: null, abandoned: false, outcome: null, concluded_at: null }, fields);
     const node = buildFactGraph(data).find(el => el.data.id === "s002");
     assert.equal(node.data.nodeType, type);
     assert.equal(node.data.label, "?");

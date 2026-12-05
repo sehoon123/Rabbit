@@ -190,6 +190,9 @@ class Step(BaseModel):
     created_at: str
     concluded_at: str | None = None
     abandoned: bool = False
+    outcome: Literal["failed"] | None = None
+    failure_reason: str | None = None
+    failure_count: int | None = Field(default=None, ge=3)
     test_key: _TestKey | None = None
     test_question: _TestText | None = None
     test_method: _TestText | None = None
@@ -198,13 +201,23 @@ class Step(BaseModel):
     model_config = {"populate_by_name": True}
 
     @model_validator(mode="after")
-    def validate_test_identity(self) -> "Step":
+    def validate_step_state(self) -> "Step":
         _validate_optional_test_identity(self)
+        failure_values = (self.failure_reason, self.failure_count)
+        if self.outcome == "failed":
+            if self.concluded_at is None or self.to is not None or any(value is None for value in failure_values):
+                raise ValueError("failed Step conclusion metadata is incomplete")
+        elif any(value is not None for value in failure_values):
+            raise ValueError("non-failed Step cannot have failure metadata")
         return self
 
     @model_serializer(mode="wrap")
-    def serialize_test_identity(self, handler):
-        return _omit_null_test_fields(handler(self), TEST_IDENTITY_FIELDS)
+    def serialize_step_state(self, handler):
+        data = _omit_null_test_fields(handler(self), TEST_IDENTITY_FIELDS)
+        if self.outcome is None:
+            for field in ("outcome", "failure_reason", "failure_count"):
+                data.pop(field, None)
+        return data
 
 
 class Finding(BaseModel):

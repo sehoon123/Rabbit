@@ -478,6 +478,7 @@ export const koKR = Object.freeze({
   "stepStatus.pending": "대기 중",
   "stepStatus.in_progress": "진행 중",
   "stepStatus.completed": "완료됨",
+  "stepStatus.failed": "실패함",
   "stepStatus.abandoned": "중단됨",
   "stepStatus.concluded": "정리됨",
   "stepStatus.unclaimed": "할당 안 됨",

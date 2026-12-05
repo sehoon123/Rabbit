@@ -34,7 +34,7 @@ const LABEL_KEYS = Object.freeze({
   review: { confirmed: "review.confirmed", ignored: "review.ignored" },
   project: { active: "projectStatus.active", stopped: "projectStatus.stopped", completed: "projectStatus.completed" },
   goal: { achieved: "goalStatus.achieved", in_progress: "goalStatus.in_progress", blocked: "goalStatus.blocked", completed: "goalStatus.completed", active: "goalStatus.active" },
-  step: { pending: "stepStatus.pending", in_progress: "stepStatus.in_progress", completed: "stepStatus.completed", abandoned: "stepStatus.abandoned", concluded: "stepStatus.concluded", unclaimed: "stepStatus.unclaimed" },
+  step: { pending: "stepStatus.pending", in_progress: "stepStatus.in_progress", completed: "stepStatus.completed", failed: "stepStatus.failed", abandoned: "stepStatus.abandoned", concluded: "stepStatus.concluded", unclaimed: "stepStatus.unclaimed" },
   worker: { idle: "workerStatus.idle", busy: "workerStatus.busy", offline: "workerStatus.offline", disabled: "workerStatus.disabled" },
   confidence: { confirmed: "confidence.confirmed", supported: "confidence.supported", tentative: "confidence.tentative", unverified: "confidence.unverified" },
   source: { vulnerability: "source.vulnerability", fact: "source.fact", hint: "source.hint" },

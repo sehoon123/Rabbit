@@ -57,7 +57,7 @@ export function buildFactGraph(detail, t = defaultTranslate) {
       nodes.push({ data: {
         id: step.id, stepId: step.id, label: step.priority > 0 ? `P${step.priority}` : "?",
         description: step.description, sourceIds: step.from || [],
-        nodeType: step.abandoned ? "step_abandoned" : step.worker ? "in_progress" : "unclaimed",
+        nodeType: step.outcome === "failed" ? "step_failed" : step.abandoned ? "step_abandoned" : step.worker ? "in_progress" : "unclaimed",
         width: 24, height: 24,
       } });
     }
@@ -65,7 +65,7 @@ export function buildFactGraph(detail, t = defaultTranslate) {
       edges.push({ data: {
         id: `step:${step.id}:${source}`, source, target: step.to || step.id,
         stepId: step.id, label: step.description,
-        status: step.to ? "concluded" : step.abandoned ? "unclaimed" : step.worker ? "in_progress" : "unclaimed",
+        status: step.to ? "concluded" : step.outcome === "failed" ? "failed" : step.abandoned ? "unclaimed" : step.worker ? "in_progress" : "unclaimed",
       } });
     }
     if (step.goal_id) {

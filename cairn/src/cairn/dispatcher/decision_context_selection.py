@@ -240,6 +240,7 @@ def decision_open_steps(
 class _SelectedDecisionInputs:
     def __init__(self, detail: ProjectDetail, policy: SelectedDecisionContextPolicy):
         self.detail = detail
+        self.policy = policy
         self.open_steps = decision_open_steps(detail, policy=policy)
         self.progress_steps = (
             snapshot_execute_frontier(detail, include_in_progress=True)
@@ -254,6 +255,10 @@ class _SelectedDecisionInputs:
             relation.replaced_fact_id for relation in relations if isinstance(relation, SupersedesView)
         }
         self.open_ids = {step.id for step in self.open_steps}
+        self.failed_steps = sorted(
+            (step for step in detail.steps if step.outcome == "failed"),
+            key=lambda step: step.id,
+        )
         self.goals = sorted(detail.goals, key=lambda goal: goal.id)
         self.relation_rows, self.relation_fact_ids = _relation_signals(relations)
         self.failure_facts = sorted(
@@ -280,6 +285,17 @@ class _SelectedDecisionInputs:
             "open_steps", [_step_row(step) for step in self.open_steps],
             "open_steps", "open steps", len(self.open_steps),
         )
+        if self.policy == SELECTED_DECISION_CONTEXT_POLICY and self.failed_steps:
+            yield "failed_steps", [
+                {
+                    "id": step.id,
+                    "goal_id": step.goal_id,
+                    "consecutive_failure_count": step.failure_count,
+                    "failure_reason": step.failure_reason,
+                    **_excerpt("description", step.description, _MAX_STEP_EXCERPT_BYTES),
+                }
+                for step in self.failed_steps
+            ], "failed_steps", "failed steps", len(self.failed_steps)
         yield "unresolved_failures", [
             {
                 "fact_id": fact.id,

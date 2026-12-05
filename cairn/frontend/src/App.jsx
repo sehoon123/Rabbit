@@ -3998,6 +3998,18 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
           },
         },
         {
+          selector: 'node[nodeType="step_failed"]',
+          style: {
+            label: "data(label)", shape: "ellipse",
+            "background-color": "#dc2626", color: "#fef2f2",
+            "font-family": "sans-serif", "font-size": 10, "font-weight": "bold",
+            width: 24, height: 24,
+            "border-width": 2, "border-color": "#991b1b",
+            "text-wrap": "wrap", "text-max-width": 104,
+            "text-valign": "center", "text-halign": "center",
+          },
+        },
+        {
           selector: 'node[nodeType="step_abandoned"]',
           style: {
             label: "data(label)", shape: "ellipse",

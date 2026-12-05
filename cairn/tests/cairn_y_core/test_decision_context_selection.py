@@ -173,6 +173,31 @@ def test_selected_context_byte_budgets_at_scale(count: int) -> None:
     assert "Unstaged text and records are unavailable; omission is not absence." in index["advisory"]
 
 
+def test_failed_step_is_required_decision_context_with_breaker_reason() -> None:
+    project = make_project()
+    failed = make_step("s-failed").model_copy(update={
+        "worker": None,
+        "goal_id": project.goals[0].id,
+        "concluded_at": "2026-01-01T00:00:03Z",
+        "outcome": "failed",
+        "failure_reason": "provider_error",
+        "failure_count": 3,
+    })
+    project.steps.append(failed)
+
+    _, _, pin = _pin(project)
+    selected = json.loads(pin.model_package().context)
+
+    assert selected["failed_steps"] == [{
+        "id": "s-failed",
+        "goal_id": project.goals[0].id,
+        "consecutive_failure_count": 3,
+        "failure_reason": "provider_error",
+        "description": "investigate",
+    }]
+    assert all(step["id"] != "s-failed" for step in selected["open_steps"])
+
+
 def test_negative_results_at_scale_do_not_grow_mandatory_context() -> None:
     project = _scaled_project(3_001)
     for fact in project.facts[1:-1]:

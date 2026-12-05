@@ -479,6 +479,7 @@ export const en = Object.freeze({
   "stepStatus.pending": "Pending",
   "stepStatus.in_progress": "In progress",
   "stepStatus.completed": "Completed",
+  "stepStatus.failed": "Failed",
   "stepStatus.abandoned": "Abandoned",
   "stepStatus.concluded": "Concluded",
   "stepStatus.unclaimed": "Unclaimed",

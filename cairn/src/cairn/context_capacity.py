@@ -33,7 +33,7 @@ EVIDENCE_CAPACITY_POLICY = "rabbit:evidence-projection:capacity-v1"
 
 CapacityComponent = Literal[
     "origin_and_project_metadata", "top_level_goals", "global_progress_overview",
-    "open_steps", "unresolved_failures", "evidence_corrections_and_reviews", "inconclusive_tests",
+    "open_steps", "failed_steps", "unresolved_failures", "evidence_corrections_and_reviews", "inconclusive_tests",
     "decision_review", "context_index", "fact_originals_index", "snapshot_bytes", "evidence_entries",
     "evidence_review_entries", "evidence_path_ids", "evidence_condition_transitions", "evidence_condition_history",
 ]

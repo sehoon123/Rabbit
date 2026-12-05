@@ -27,7 +27,14 @@ def configure_authenticated_test_client(monkeypatch) -> dict[str, str]:
     return {"X-Cairn-Internal-Token": TEST_INTERNAL_TOKEN}
 
 
+def rewind_v23_test_step_failure_outcome(conn: sqlite3.Connection) -> None:
+    for column in ("failure_count", "failure_reason", "outcome"):
+        conn.execute(f"ALTER TABLE steps DROP COLUMN {column}")
+    conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V23_SCHEMA_VERSION,))
+
+
 def rewind_v22_test_automatic_step_retry(conn: sqlite3.Connection) -> None:
+    rewind_v23_test_step_failure_outcome(conn)
     # V22 has no schema objects; test rewinds use databases without eligible
     # quarantines, so removing its exact history row restores a V21 prefix.
     conn.execute("DELETE FROM schema_migrations WHERE version = ?", (db.V22_SCHEMA_VERSION,))

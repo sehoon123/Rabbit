@@ -146,6 +146,26 @@ def _release(client: TestClient, project_id: str, step_id: str, claim, key: str)
     assert response.status_code == 200, response.text
 
 
+def _failed_attempt(
+    client: TestClient, project_id: str, step_id: str, index: int, reason: str,
+):
+    claim = _claim(client, project_id, step_id, f"breaker-claim-{index}")
+    _release(client, project_id, step_id, claim, f"breaker-release-{index}")
+    terminal = client.post(
+        _path(project_id, claim),
+        headers=_identity(claim, f"breaker-terminal-{index}"),
+        json=_terminal(1, payload={"outcome": "failed", "exit_code": 1, "reason": reason}),
+    )
+    assert terminal.status_code == 200, terminal.text
+    cleanup = client.post(
+        _path(project_id, claim),
+        headers=_identity(claim, f"breaker-cleanup-{index}"),
+        json=_cleanup(2),
+    )
+    assert cleanup.status_code == 200, cleanup.text
+    return claim
+
+
 def _runtime_storage_state(project_id: str, execution_id: str) -> tuple:
     with db.get_conn() as conn:
         return (
@@ -1653,6 +1673,93 @@ def test_expired_execute_cleanup_enables_same_automatic_retry_path(client) -> No
             "SELECT generation, reconciliation_required FROM steps WHERE project_id=? AND id=?",
             (project_id, step_id),
         ).fetchone()) == (3, 0)
+
+
+def test_three_same_reason_failures_fail_step_and_trigger_decide(client) -> None:
+    project_id = _project(client, "consecutive-failure-project")
+    failed_step_id = _step(project_id, "provider rejects this content")
+    other_step_id = _step(project_id, "independent progress")
+
+    for index in range(2):
+        _failed_attempt(client, project_id, failed_step_id, index, "provider_error")
+        with db.get_conn() as conn:
+            row = conn.execute(
+                "SELECT concluded_at, outcome, reconciliation_required FROM steps "
+                "WHERE project_id=? AND id=?", (project_id, failed_step_id),
+            ).fetchone()
+        assert tuple(row) == (None, None, 0)
+
+    _failed_attempt(client, project_id, failed_step_id, 2, "provider_error")
+
+    detail = client.get(f"/projects/{project_id}").json()
+    failed = next(step for step in detail["steps"] if step["id"] == failed_step_id)
+    assert failed["outcome"] == "failed"
+    assert failed["failure_reason"] == "provider_error"
+    assert failed["failure_count"] == 3
+    assert failed["concluded_at"] is not None
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT knowledge_revision, acknowledged_knowledge_revision FROM projects WHERE id=?",
+            (project_id,),
+        ).fetchone()
+        event = conn.execute(
+            "SELECT actor_id, payload_json FROM events WHERE project_id=? AND type='step.failed'",
+            (project_id,),
+        ).fetchone()
+        assert conn.execute(
+            f"SELECT 1 FROM steps s WHERE s.project_id=? AND s.id=? AND {EXECUTE_CANDIDATE_SQL}",
+            (project_id, failed_step_id),
+        ).fetchone() is None
+        assert conn.execute(
+            f"SELECT 1 FROM steps s WHERE s.project_id=? AND s.id=? AND {EXECUTE_CANDIDATE_SQL}",
+            (project_id, other_step_id),
+        ).fetchone() is not None
+    assert tuple(project) == (1, 0)
+    assert event["actor_id"] == "system:consecutive-failure-circuit-breaker"
+    assert json.loads(event["payload_json"])["failure_reason"] == "provider_error"
+    summary = client.get("/projects").json()[0]
+    assert summary["decision_event_pending"] is True
+    assert summary["unclaimed_step_count"] == 1
+
+
+def test_mixed_failure_reasons_do_not_trip_step_breaker(client) -> None:
+    project_id = _project(client, "mixed-failure-project")
+    step_id = _step(project_id)
+    for index, reason in enumerate(("provider_error", "invalid_response", "provider_error")):
+        _failed_attempt(client, project_id, step_id, index, reason)
+    with db.get_conn() as conn:
+        step = conn.execute(
+            "SELECT concluded_at, outcome, reconciliation_required FROM steps WHERE project_id=? AND id=?",
+            (project_id, step_id),
+        ).fetchone()
+    assert tuple(step) == (None, None, 0)
+    assert _claim(client, project_id, step_id, "mixed-next-claim").status_code == 200
+
+
+def test_success_between_failures_resets_step_breaker(client) -> None:
+    project_id = _project(client, "reset-failure-project")
+    step_id = _step(project_id)
+    _failed_attempt(client, project_id, step_id, 0, "provider_error")
+    _failed_attempt(client, project_id, step_id, 1, "provider_error")
+    with db.get_conn() as conn:
+        generation = conn.execute(
+            "SELECT generation FROM steps WHERE project_id=? AND id=?", (project_id, step_id),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO executions (execution_id, project_id, kind, step_id, worker, owner_actor, "
+            "project_epoch, generation, status, cleanup_confirmed) VALUES "
+            "('00000000-0000-4000-8000-000000000099', ?, 'execute', ?, 'executor', "
+            "'service:dispatcher', 0, ?, 'succeeded', 1)",
+            (project_id, step_id, generation),
+        )
+    _failed_attempt(client, project_id, step_id, 2, "provider_error")
+    _failed_attempt(client, project_id, step_id, 3, "provider_error")
+    with db.get_conn() as conn:
+        step = conn.execute(
+            "SELECT concluded_at, outcome, reconciliation_required FROM steps WHERE project_id=? AND id=?",
+            (project_id, step_id),
+        ).fetchone()
+    assert tuple(step) == (None, None, 0)
 
 
 def test_cleanup_retries_step_after_more_than_fifteen_prior_attempts(client) -> None:

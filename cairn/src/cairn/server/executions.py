@@ -46,6 +46,7 @@ from cairn.server.services import (
     get_step_timeout,
     next_fact_id,
     next_finding_id,
+    record_planning_change,
     step_to_model,
     validate_facts_exist,
 )
@@ -86,6 +87,79 @@ def _now_and_expiry(timeout_seconds: int) -> tuple[str, str]:
         now.strftime(_TIMESTAMP_FORMAT),
         (now + timedelta(seconds=timeout_seconds)).strftime(_TIMESTAMP_FORMAT),
     )
+
+
+def _consecutive_execution_failure_reason(
+    conn: sqlite3.Connection, *, project_id: str, step_id: str, execution_id: str,
+) -> str | None:
+    attempts = conn.execute(
+        "SELECT execution_id, status, cleanup_confirmed FROM executions "
+        "WHERE project_id = ? AND step_id = ? AND kind = 'execute' "
+        "ORDER BY generation DESC, rowid DESC LIMIT 3",
+        (project_id, step_id),
+    ).fetchall()
+    if len(attempts) != 3 or attempts[0]["execution_id"] != execution_id:
+        return None
+
+    reasons: list[str] = []
+    for attempt in attempts:
+        if attempt["status"] not in {"cancelled", "expired"} or attempt["cleanup_confirmed"] != 1:
+            return None
+        events = conn.execute(
+            "SELECT payload_json FROM events WHERE project_id = ? AND execution_id = ? "
+            "AND type = 'runtime_terminal' ORDER BY event_seq",
+            (project_id, attempt["execution_id"]),
+        ).fetchall()
+        if len(events) != 1:
+            return None
+        try:
+            envelope = json.loads(events[0]["payload_json"])
+            payload = envelope["payload"]
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+        if type(payload) is not dict or payload.get("outcome") != "failed":
+            return None
+        reason = payload.get("reason")
+        if type(reason) is not str or not reason.strip() or reason != reason.strip():
+            return None
+        reasons.append(reason)
+    return reasons[0] if len(set(reasons)) == 1 else None
+
+
+def _fail_step_after_repeated_execution_error(
+    conn: sqlite3.Connection, *, project_id: str, step_id: str, execution_id: str,
+    step_generation: int,
+) -> bool:
+    reason = _consecutive_execution_failure_reason(
+        conn, project_id=project_id, step_id=step_id, execution_id=execution_id,
+    )
+    if reason is None:
+        return False
+    concluded_at = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
+    updated = conn.execute(
+        "UPDATE steps SET reconciliation_required = 0, concluded_at = ?, outcome = 'failed', "
+        "failure_reason = ?, failure_count = 3 WHERE project_id = ? AND id = ? AND generation = ? "
+        "AND reconciliation_required = 1 AND to_fact_id IS NULL AND concluded_at IS NULL "
+        "AND abandoned = 0 AND worker IS NULL AND active_execution_id IS NULL",
+        (concluded_at, reason, project_id, step_id, step_generation),
+    )
+    if updated.rowcount != 1:
+        return False
+    record_planning_change(
+        conn,
+        project_id,
+        "step.failed",
+        "system:consecutive-failure-circuit-breaker",
+        {
+            "step_id": step_id,
+            "execution_id": execution_id,
+            "consecutive_failure_count": 3,
+            "failure_reason": reason,
+        },
+        increment_knowledge=True,
+        created_at=concluded_at,
+    )
+    return True
 
 
 def enable_step_retry_after_cleanup(
@@ -131,6 +205,15 @@ def enable_step_retry_after_cleanup(
             "AND kind = 'execute' AND generation > ? LIMIT 1",
             (project_id, step_id, execution["generation"]),
         ).fetchone() is not None
+    ):
+        return False
+
+    if _fail_step_after_repeated_execution_error(
+        conn,
+        project_id=project_id,
+        step_id=step_id,
+        execution_id=execution_id,
+        step_generation=step["generation"],
     ):
         return False
 

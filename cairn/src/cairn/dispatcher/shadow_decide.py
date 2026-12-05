@@ -52,7 +52,7 @@ def _shadow_contract(policy: str, contract: str | None) -> bool:
 
 def load_pinned_decide_prompt(*, policy: str, contract: str | None, group: str, prompt_sha256: str | None) -> str:
     if not _shadow_contract(policy, contract):
-        return load_prompt(group, "decide.md")
+        return load_prompt(group, "decide.legacy.md" if group == "default" else "decide.md")
     if group not in {"mock", "default"}:
         raise ValueError("unsupported evidence review prompt group")
     resource = resources.files("cairn.dispatcher.prompts").joinpath(group, "decide.v5.md").read_bytes()

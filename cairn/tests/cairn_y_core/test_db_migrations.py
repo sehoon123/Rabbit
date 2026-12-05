@@ -241,7 +241,7 @@ def test_migrate_converts_legacy_goal_fact_and_completion_intent(tmp_path, monke
     assert "intent_sources" not in tables
 
 
-def test_fresh_migration_records_ordered_v1_through_v22_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
+def test_fresh_migration_records_ordered_v1_through_v23_and_reapply_is_noop(tmp_path, monkeypatch) -> None:
     assert db.V13_SCHEMA_VERSION == 13
     assert db.V14_SCHEMA_VERSION == 14
     assert db.V15_SCHEMA_VERSION == 15
@@ -251,7 +251,8 @@ def test_fresh_migration_records_ordered_v1_through_v22_and_reapply_is_noop(tmp_
     assert db.V19_SCHEMA_VERSION == 19
     assert db.V20_SCHEMA_VERSION == 20
     assert db.V21_SCHEMA_VERSION == 21
-    assert db.V22_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 22
+    assert db.V22_SCHEMA_VERSION == 22
+    assert db.V23_SCHEMA_VERSION == db.LATEST_SCHEMA_VERSION == 23
     assert db.R1_MIGRATION_CHECKSUM == (
         "da05d92a4f2c35b101f71ee0696029f884ccc6fe5b99372580f7a45fbd672f6a"
     )
@@ -354,7 +355,12 @@ def test_fresh_migration_records_ordered_v1_through_v22_and_reapply_is_noop(tmp_
     assert db.V22_MIGRATION_CHECKSUM == (
         "cf1d106f94b565db5dccc2da66ec0a5abcaf9026cf944bf13e010d45ef83b50c"
     )
-    path = tmp_path / "v22.db"
+    assert db.V23_SOURCE_ID == "rabbit:consecutive-step-failure-circuit-breaker:v23"
+    assert len(db.V23_MIGRATION_STATEMENTS) == 3
+    assert db.V23_MIGRATION_CHECKSUM == (
+        "d47cf408f89243d47650101ccb01ebe95bdcc2495ba86cfb36bb53a69b1362b7"
+    )
+    path = tmp_path / "v23.db"
     monkeypatch.setattr(db, "_db_path", None)
 
     assert db.migrate(path) is True
@@ -385,6 +391,7 @@ def test_fresh_migration_records_ordered_v1_through_v22_and_reapply_is_noop(tmp_
     } <= columns["projects"]
     assert {
         "generation", "active_execution_id", "reconciliation_required",
+        "outcome", "failure_reason", "failure_count",
         "test_key", "test_question", "test_method", "test_condition_fact_ids",
     } <= columns["steps"]
     assert "test_result" not in columns["steps"]
@@ -417,6 +424,7 @@ def test_fresh_migration_records_ordered_v1_through_v22_and_reapply_is_noop(tmp_
         (db.V20_SCHEMA_VERSION, db.V20_SOURCE_ID, db.V20_MIGRATION_CHECKSUM),
         (db.V21_SCHEMA_VERSION, db.V21_SOURCE_ID, db.V21_MIGRATION_CHECKSUM),
         (db.V22_SCHEMA_VERSION, db.V22_SOURCE_ID, db.V22_MIGRATION_CHECKSUM),
+        (db.V23_SCHEMA_VERSION, db.V23_SOURCE_ID, db.V23_MIGRATION_CHECKSUM),
     ]
     assert all(len(row["migration_checksum"]) == 64 for row in first)
     assert db.migrate(path) is False
@@ -1031,7 +1039,7 @@ def test_v21_closed_retraction_guard_upgrade_preserves_records_and_other_transit
     at = "2026-01-01T00:00:00Z"
     history = "SELECT * FROM schema_migrations ORDER BY version"
     guard = "SELECT sql FROM sqlite_master WHERE name = 'project_review_update_guard'"
-    schema = "SELECT type, name, sql FROM sqlite_master WHERE name != 'project_review_update_guard' ORDER BY type, name"
+    schema = "SELECT type, name, sql FROM sqlite_master WHERE name NOT IN ('project_review_update_guard', 'steps') ORDER BY type, name"
     review_tables = ("project_review", "project_review_records", "project_review_holds", "project_review_membership")
 
     def rows(conn):
@@ -1078,7 +1086,7 @@ def test_v21_closed_retraction_guard_upgrade_preserves_records_and_other_transit
     with sqlite3.connect(path) as conn:
         assert conn.execute(guard).fetchone()[0] == db.V21_MIGRATION_STATEMENTS[-1]
         assert conn.execute(schema).fetchall() == schema_before
-        assert conn.execute(history).fetchall()[:-2] == previous
+        assert conn.execute(history).fetchall()[:-3] == previous
         assert rows(conn) == before
         check_guard(conn, permitted=True)
         check_guard(conn, details='{"verified_revision":1}')
@@ -1213,7 +1221,7 @@ def test_v13_migration_rolls_back_and_preserves_legacy_steps(tmp_path, monkeypat
     assert db.migrate(path) is True
     assert db.migrate(path) is False
     with sqlite3.connect(path) as conn:
-        assert conn.execute(steps).fetchall() == [row + (None,) * 4 for row in legacy_steps]
+        assert conn.execute(steps).fetchall() == [row + (None,) * 7 for row in legacy_steps]
 
 
 @pytest.mark.parametrize("failure", ["after-backfill", "restored-envelope", "rewritten-tip", "rewritten-digest", "blob-digest"])

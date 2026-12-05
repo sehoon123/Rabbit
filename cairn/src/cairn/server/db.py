@@ -1181,7 +1181,6 @@ V21_MIGRATION_CHECKSUM = hashlib.sha256(
 
 
 V22_SCHEMA_VERSION = 22
-LATEST_SCHEMA_VERSION = V22_SCHEMA_VERSION
 V22_SOURCE_ID = "rabbit:automatic-step-retry:v22"
 V22_MIGRATION_STATEMENTS = (
     """UPDATE steps AS s
@@ -1226,6 +1225,19 @@ V22_MIGRATION_CHECKSUM = hashlib.sha256(
 ).hexdigest()
 
 
+V23_SCHEMA_VERSION = 23
+LATEST_SCHEMA_VERSION = V23_SCHEMA_VERSION
+V23_SOURCE_ID = "rabbit:consecutive-step-failure-circuit-breaker:v23"
+V23_MIGRATION_STATEMENTS = (
+    "ALTER TABLE steps ADD COLUMN outcome TEXT CHECK(outcome IS NULL OR outcome = 'failed')",
+    "ALTER TABLE steps ADD COLUMN failure_reason TEXT",
+    "ALTER TABLE steps ADD COLUMN failure_count INTEGER CHECK(failure_count IS NULL OR failure_count >= 3)",
+)
+V23_MIGRATION_CHECKSUM = hashlib.sha256(
+    "\n".join(statement.strip() for statement in V23_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -1257,6 +1269,7 @@ MIGRATIONS = (
     Migration(V20_SCHEMA_VERSION, V20_SOURCE_ID, V20_MIGRATION_CHECKSUM, "_execute_v20_migration"),
     Migration(V21_SCHEMA_VERSION, V21_SOURCE_ID, V21_MIGRATION_CHECKSUM, "_execute_v21_migration"),
     Migration(V22_SCHEMA_VERSION, V22_SOURCE_ID, V22_MIGRATION_CHECKSUM, "_execute_v22_migration"),
+    Migration(V23_SCHEMA_VERSION, V23_SOURCE_ID, V23_MIGRATION_CHECKSUM, "_execute_v23_migration"),
 )
 
 
@@ -1501,6 +1514,11 @@ def _execute_v21_migration(conn: sqlite3.Connection) -> None:
 
 def _execute_v22_migration(conn: sqlite3.Connection) -> None:
     for statement in V22_MIGRATION_STATEMENTS:
+        conn.execute(statement)
+
+
+def _execute_v23_migration(conn: sqlite3.Connection) -> None:
+    for statement in V23_MIGRATION_STATEMENTS:
         conn.execute(statement)
 
 
