@@ -2012,13 +2012,21 @@ def test_explore_runs_real_local_cli_end_to_end(tmp_path: Path, monkeypatch) -> 
     else:
         assert private_entries == []
         journal = recovery_store.load(project.project.id, step.id)
-        assert journal["status"] == "done" and journal["cleanup_confirmed"] is False
-        assert runtime_events == [{
-            "project_id": project.project.id, "identity": identity,
-            "runtime_seq": 1, "type": "runtime_terminal",
-            "payload": journal["runtime_event"]["payload"],
-            "key": journal["runtime_terminal_key"], "single_attempt": False,
-        }]
+        assert journal["status"] == "done" and journal["cleanup_confirmed"] is True
+        assert runtime_events == [
+            {
+                "project_id": project.project.id, "identity": identity,
+                "runtime_seq": 1, "type": "runtime_terminal",
+                "payload": journal["runtime_event"]["payload"],
+                "key": journal["runtime_terminal_key"], "single_attempt": False,
+            },
+            {
+                "project_id": project.project.id, "identity": identity,
+                "runtime_seq": 2, "type": "cleanup_confirmed",
+                "payload": journal["cleanup_event"]["payload"],
+                "key": journal["cleanup_event_key"], "single_attempt": False,
+            },
+        ]
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="native Linux recovery")

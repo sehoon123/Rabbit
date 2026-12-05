@@ -38,7 +38,8 @@ tasks:
     conclude_timeout: 120
 
 # Optional. If omitted: workspace_root defaults to the dispatcher's current directory,
-# private_root defaults to <workspace_root>/.cairn-private, and completed_action defaults to keep.
+# private_root defaults to <workspace_root>/.cairn-private, completed_action defaults to keep,
+# and macOS local execution uses dispatcher_reap so exited CLI attempts retry automatically.
 # Each project gets an isolated <workspace_root>/<project_id>/; transient prompts and snapshots
 # are staged under private_root and removed after each attempt.
 local:

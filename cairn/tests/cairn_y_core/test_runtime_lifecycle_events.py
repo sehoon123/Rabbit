@@ -2361,6 +2361,57 @@ def _local_reap_dispatcher(tmp_path, monkeypatch, client, resolution):
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='tests the unsupervised macOS local runtime')
+def test_default_mac_local_reap_makes_failed_step_retry_eligible(
+    client, tmp_path, monkeypatch,
+):
+    from cairn.dispatcher.runtime.cleanup_recovery import reconcile_dispatcher_local_cleanup
+
+    loop = _local_reap_dispatcher(tmp_path, monkeypatch, client, None)
+    project_id = _project(client)
+    step_id = _step(project_id)
+    claim = _claim(client, project_id, step_id, 'failed-default-claim')
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    _release(client, project_id, step_id, claim, 'failed-default-release')
+    terminal = client.post(
+        _path(project_id, claim),
+        headers=_identity(claim, 'failed-default-terminal'),
+        json=_terminal(1, payload={
+            'outcome': 'failed', 'exit_code': 1, 'reason': 'response parsing failed',
+        }),
+    )
+    assert terminal.status_code == 200, terminal.text
+    with db.get_conn() as conn:
+        assert tuple(conn.execute(
+            "SELECT generation, reconciliation_required FROM steps "
+            "WHERE project_id=? AND id=?", (project_id, step_id),
+        ).fetchone()) == (identity.generation + 1, 1)
+
+    try:
+        reconcile_dispatcher_local_cleanup(
+            client=loop.client,
+            step_store=loop.step_recovery,
+            decision_store=loop.decision_recovery,
+            active_execution_ids=frozenset(),
+            shutting_down=lambda: False,
+        )
+        with db.get_conn() as conn:
+            execution = conn.execute(
+                "SELECT cleanup_confirmed FROM executions WHERE execution_id=?",
+                (identity.execution_id,),
+            ).fetchone()
+            step = conn.execute(
+                "SELECT generation, reconciliation_required FROM steps "
+                "WHERE project_id=? AND id=?", (project_id, step_id),
+            ).fetchone()
+        assert execution['cleanup_confirmed'] == 1
+        assert tuple(step) == (identity.generation + 2, 0)
+        retry = _claim(client, project_id, step_id, 'failed-default-retry')
+        assert retry.status_code == 200, retry.text
+    finally:
+        loop.close()
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='tests the unsupervised macOS local runtime')
 @pytest.mark.parametrize('resolution', [None, 'dispatcher_reap'])
 def test_dispatcher_local_reap_sweep_unblocks_stopped_cli_project(client, tmp_path, monkeypatch, resolution):
     project_id = _project(client)
@@ -2381,13 +2432,13 @@ def test_dispatcher_local_reap_sweep_unblocks_stopped_cli_project(client, tmp_pa
     _local_reap_dispatcher(tmp_path, monkeypatch, client, resolution).run(once=True)
 
     after = _status(client, project_id, 'active', 'resume-after-sweep', 1)
-    assert after.status_code == (200 if resolution == 'dispatcher_reap' else 409), after.text
+    assert after.status_code == 200, after.text
     with db.get_conn() as conn:
         cleanup_events = conn.execute(
             "SELECT payload_json FROM events WHERE project_id=? AND type='cleanup_confirmed'",
             (project_id,),
         ).fetchall()
-    assert len(cleanup_events) == (3 if resolution == 'dispatcher_reap' else 0)
+    assert len(cleanup_events) == 3
     assert all(json.loads(row[0])['payload']['supervisor_id'] == 'dispatcher-local-reap-v1'
                for row in cleanup_events)
 
@@ -2422,6 +2473,16 @@ def test_local_process_cleanup_confirmation_unblocks_lifecycle(
     communicate = LocalProcess.communicate
 
     def stop_after_reap(process, timeout):
+        assert process._process is not None and process._process.poll() is None
+        with db.get_conn() as conn:
+            assert tuple(conn.execute(
+                "SELECT status, cleanup_confirmed FROM executions WHERE execution_id=?",
+                (identity.execution_id,),
+            ).fetchone()) == ('running', 0)
+            assert tuple(conn.execute(
+                "SELECT generation, reconciliation_required, active_execution_id "
+                "FROM steps WHERE project_id=? AND id=?", (project_id, step_id),
+            ).fetchone()) == (identity.generation, 0, identity.execution_id)
         result = communicate(process, timeout)
         assert result.reaped
         if action in {'reopen', 'delete'}:
@@ -2456,21 +2517,14 @@ def test_local_process_cleanup_confirmation_unblocks_lifecycle(
                 "AND type IN ('runtime_terminal','cleanup_confirmed') ORDER BY event_seq",
                 (identity.execution_id,),
             ).fetchall()
-        gate_on = resolution == 'dispatcher_reap'
-        assert [row['type'] for row in events] == (
-            ['runtime_terminal', 'cleanup_confirmed'] if gate_on else ['runtime_terminal']
-        )
-        if gate_on:
-            assert json.loads(events[1]['payload_json']) == {'runtime_seq': 2, 'payload': {
-                'supervisor_id': 'dispatcher-local-reap-v1', 'processes_remaining': 0,
-                'reaped': True, 'pipes_drained': True,
-                'note': TRUSTED_CLEANUP_SUPERVISORS['dispatcher-local-reap-v1'],
-            }}
-        else:
-            assert json.loads(events[0]['payload_json']) == {'runtime_seq': 1, 'payload': {
-                'outcome': 'cancelled', 'exit_code': None, 'reason':
-                'project_completed' if action in {'reopen', 'delete'} else 'project_stopped',
-            }}
+        assert [row['type'] for row in events] == [
+            'runtime_terminal', 'cleanup_confirmed',
+        ]
+        assert json.loads(events[1]['payload_json']) == {'runtime_seq': 2, 'payload': {
+            'supervisor_id': 'dispatcher-local-reap-v1', 'processes_remaining': 0,
+            'reaped': True, 'pipes_drained': True,
+            'note': TRUSTED_CLEANUP_SUPERVISORS['dispatcher-local-reap-v1'],
+        }}
         if action == 'resume':
             response = _status(client, project_id, 'active', 'forward-resume', 1)
         elif action == 'reopen':
@@ -2478,12 +2532,10 @@ def test_local_process_cleanup_confirmation_unblocks_lifecycle(
         elif action == 'delete':
             response = client.delete(root)
         else:
-            response = (
-                _status(client, project_id, 'active', 'forward-automatic-retry', 1)
-                if gate_on
-                else _approve_local_retry(client, project_id, step_id, claim, 'forward-approve')
+            response = _status(
+                client, project_id, 'active', 'forward-automatic-retry', 1,
             )
-        assert response.status_code == (success_status if gate_on else 409), response.text
+        assert response.status_code == success_status, response.text
     finally:
         loop.close()
 

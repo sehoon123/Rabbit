@@ -200,7 +200,7 @@ class LocalConfig(BaseModel):
     workspace_root: str | None = None
     private_root: str | None = None
     completed_action: LocalCompletedAction = "keep"
-    cleanup_resolution: LocalCleanupResolution = "none"
+    cleanup_resolution: LocalCleanupResolution = "dispatcher_reap"
 
 
 class RuntimeConfig(BaseModel):
