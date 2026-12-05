@@ -831,6 +831,7 @@ class DispatcherLoop:
             return
         self._scheduling_views = {}
         self._scheduling_ordinary_step_generations: dict[str, dict[str, int]] = {}
+        self._scheduling_step_generations: dict[str, dict[str, int]] = {}
         # Observe pending knowledge even when capacity or recovery prevents admission.
         self._observe_decision_knowledge(summaries)
         self._update_reconciliation_attention(summaries)
@@ -910,8 +911,15 @@ class DispatcherLoop:
                     return
                 if self._running_project_count(active) >= self.config.runtime.max_running_projects:
                     return
+                running_before = self._project_running_task_count(summary.id)
                 if self._try_dispatch_project(summary):
                     dispatched = True
+                    if self._project_running_task_count(summary.id) > running_before:
+                        # This project became running during this pass. Revisit
+                        # it through the running lane so one scheduler sweep can
+                        # fill all of its remaining Execute slots.
+                        running_projects.append(summary)
+                        idle_projects.remove(summary)
                     break
 
     def _update_reconciliation_attention(
@@ -1238,6 +1246,13 @@ class DispatcherLoop:
                     generation_views[summary.id] = dict(
                         scheduling.authoritative_ordinary_step_generations
                     )
+                step_generation_views = getattr(
+                    self, "_scheduling_step_generations", None,
+                )
+                if step_generation_views is not None:
+                    step_generation_views[summary.id] = dict(
+                        scheduling.step_generations
+                    )
                 view = (scheduling.project, scheduling, True)
         if views is not None and (view is None or not view[2]):
             views[summary.id] = view
@@ -1386,6 +1401,11 @@ class DispatcherLoop:
         )
         if generation_views is not None:
             generation_views[summary.id] = dict(ordinary_generations)
+        step_generation_views = getattr(
+            self, "_scheduling_step_generations", None,
+        )
+        if step_generation_views is not None:
+            step_generation_views[summary.id] = dict(step_generations)
         self._clear_log_state(
             f"project:{summary.id}:scheduling_pagination_invalid"
         )
@@ -3230,13 +3250,15 @@ class DispatcherLoop:
     def _step_generation_for_recovery(
         self, project_id: str, step: Step,
     ) -> int | None:
-        generation_views = getattr(
-            self, "_scheduling_ordinary_step_generations", None,
-        )
-        if isinstance(generation_views, dict):
-            generation = generation_views.get(project_id, {}).get(step.id)
-            if type(generation) is int:
-                return generation
+        for attribute in (
+            "_scheduling_step_generations",
+            "_scheduling_ordinary_step_generations",
+        ):
+            generation_views = getattr(self, attribute, None)
+            if isinstance(generation_views, dict):
+                generation = generation_views.get(project_id, {}).get(step.id)
+                if type(generation) is int:
+                    return generation
         return None
 
     def _normalize_execute_recovery_epoch(
@@ -3285,6 +3307,82 @@ class DispatcherLoop:
         step_generation = self._step_generation_for_recovery(
             project.project.id, step,
         )
+        payload_commit_attention = (
+            record.get("status") == "needs_attention"
+            and record.get("payload") is not None
+            and record.get("execution_id") is not None
+        )
+        if payload_commit_attention:
+            expected_digest = self._checkpoint_digest_for_record(store, record)
+            if expected_digest is None:
+                return {
+                    **record,
+                    "status": "needs_attention",
+                    "reason": "checkpoint_changed_during_normalization",
+                    "retry_after": 0,
+                }
+            try:
+                validate_execute_payload({"accepted": True, "data": record.get("payload")})
+            except (TypeError, ValueError):
+                archive_result = store.archive_if_digest(
+                    project.project.id, step.id, expected_digest,
+                )
+                if archive_result in {"archived", "absent"}:
+                    return None
+                return {
+                    **record,
+                    "status": "needs_attention",
+                    "reason": "checkpoint_changed_during_normalization",
+                    "retry_after": 0,
+                }
+            record_generation = record.get("generation")
+            stale_payload = (
+                type(step_generation) is int
+                and type(record_generation) is int
+                and step_generation > record_generation
+            )
+            open_payload_target = (
+                project.project.status == "active"
+                and step.worker is None
+                and step.to is None
+                and step.concluded_at is None
+                and not step.abandoned
+            )
+            if stale_payload or step_generation is not None and not open_payload_target:
+                archive_result = store.archive_if_digest(
+                    project.project.id, step.id, expected_digest,
+                )
+                if archive_result in {"archived", "absent"}:
+                    return None
+                return {
+                    **record,
+                    "status": "needs_attention",
+                    "reason": "checkpoint_changed_during_normalization",
+                    "retry_after": 0,
+                }
+            if (
+                type(step_generation) is int
+                and type(record_generation) is int
+                and step_generation <= record_generation
+                and open_payload_target
+            ):
+                updated = {
+                    **record,
+                    "status": "commit_pending",
+                    "retry_after": 0,
+                }
+                updated.pop("reason", None)
+                if self._save_checkpoint_if_current(
+                    store, updated, expected_digest,
+                ) is None:
+                    return {
+                        **record,
+                        "status": "needs_attention",
+                        "reason": "checkpoint_changed_during_normalization",
+                        "retry_after": 0,
+                    }
+                return updated
+
         terminal_failure_lane = (
             record.get("status") in {"needs_attention", "done"}
             and isinstance(record.get("execution_id"), str)
@@ -3478,6 +3576,8 @@ class DispatcherLoop:
             return False
         if project is not None and step is not None:
             record = self._normalize_execute_recovery_epoch(project, step, record)
+        if record and record.get("status") == "commit_pending":
+            return False
         if record and record.get("reason") == "checkpoint_changed_during_normalization":
             return False
         if record and record.get("status") in {

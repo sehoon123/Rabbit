@@ -422,6 +422,85 @@ def test_partial_scheduling_metadata_caches_rejection_but_rereads_success(
     assert len([r for r in caplog.records if "scheduling_metadata_invalid" in r.message]) == 1
 
 
+def test_dispatch_loop_fills_ten_execute_slots_in_one_pass() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    config = make_config()
+    loop.config = config.model_copy(update={
+        "runtime": config.runtime.model_copy(update={
+            "max_workers": 10,
+            "max_project_workers": 10,
+        }),
+        "workers": [config.workers[0].model_copy(update={"max_running": 10})],
+    })
+    loop.futures = {}
+    loop._cleanup_pending = set()
+    loop._log_state = {}
+    loop.step_recovery = None
+    loop.decision_recovery = None
+    loop.runtime_project_ids = set()
+    loop.project_cursor = 0
+    steps = [
+        make_step().model_copy(update={
+            "id": f"s{index:03d}",
+            "worker": None,
+            "created_at": f"2026-01-01T00:00:{index:02d}Z",
+        })
+        for index in range(1, 11)
+    ]
+    project = make_project(steps=steps)
+    generations = {step.id: 0 for step in steps}
+    loop.client = SimpleNamespace(
+        get_project_for_scheduling=lambda _project_id: SchedulingProjectDetail(
+            project,
+            10,
+            0,
+            (),
+            None,
+            generations,
+            generations,
+            True,
+        ),
+    )
+    loop.container_manager = SimpleNamespace(
+        container_name=lambda project_id: f"container-{project_id}",
+    )
+    dispatched: list[str] = []
+
+    def start_execute(project_detail, _export, step, *, fresh_claim_allowed):
+        assert fresh_claim_allowed is True
+        dispatched.append(step.id)
+        loop.futures[Future()] = RunningTask(
+            project_detail.project.id,
+            "execute",
+            "test-worker",
+            None,
+            execution_identity=make_execute_identity(),
+            release_key=f"release-{step.id}",
+            step_id=step.id,
+            intent_id=step.id,
+        )
+        loop.runtime_project_ids.add(project_detail.project.id)
+        return True
+
+    loop._dispatch_execute = start_execute
+
+    loop._dispatch_available([_summary(
+        step_count=10,
+        unclaimed_step_count=10,
+        reconciliation_required_count=0,
+    )])
+
+    assert dispatched == [step.id for step in steps]
+    assert len(loop.futures) == 10
+    assert {
+        (task.step_id, task.worker_name, task.task_type)
+        for task in loop.futures.values()
+    } == {
+        (step.id, "test-worker", "execute")
+        for step in steps
+    }
+
+
 def test_claimable_v2_excludes_stale_pointer_from_fresh_execute_selection() -> None:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()
@@ -2427,6 +2506,94 @@ def test_pre_claim_attention_archives_only_when_server_step_is_claimable(
     ) is not quarantined
     assert (store.load(project.project.id, step.id) is not None) is quarantined
     assert len(list(store.root.glob("archived-*.json"))) == (0 if quarantined else 1)
+
+
+def test_payload_bearing_attention_replays_commit_at_current_generation(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / "attention-commit")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        status="needs_attention",
+        reason="commit_failed",
+        payload={"description": "validated frozen result"},
+        session=None,
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = make_config()
+    loop.step_recovery = store
+    loop._log_state = {}
+    loop._scheduling_step_generations = {
+        project.project.id: {step.id: record["generation"]},
+    }
+
+    normalized = loop._normalize_execute_recovery_epoch(
+        project, step, store.load(project.project.id, step.id),
+    )
+
+    assert normalized is not None
+    assert normalized["status"] == "commit_pending"
+    assert "reason" not in normalized
+    assert store.load(project.project.id, step.id)["status"] == "commit_pending"
+
+    loop.futures = {}
+    loop.client = SimpleNamespace(get_project_without_evidence=lambda _project_id: project)
+    submitted = []
+    loop.executor = SimpleNamespace(
+        submit=lambda *args, **kwargs: submitted.append((args, kwargs)) or Future(),
+    )
+
+    assert loop._try_dispatch_execute_commit_replay(_summary()) is True
+    assert submitted[0][0][0].__name__ == "run_execute_commit_replay"
+    assert next(iter(loop.futures.values())).task_type == "execute_commit_replay"
+
+
+def test_payload_bearing_attention_archives_when_server_generation_advanced(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / "stale-attention-commit")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        status="needs_attention",
+        reason="commit_failed",
+        payload={"description": "stale frozen result"},
+        session=None,
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+    loop._scheduling_step_generations = {
+        project.project.id: {step.id: record["generation"] + 1},
+    }
+
+    assert loop._normalize_execute_recovery_epoch(
+        project, step, store.load(project.project.id, step.id),
+    ) is None
+    assert store.load(project.project.id, step.id) is None
+    assert len(list(store.root.glob("archived-*.json"))) == 1
+
+
+def test_payload_bearing_attention_archives_malformed_payload(tmp_path) -> None:
+    step = make_step().model_copy(update={"worker": None})
+    project = make_project(steps=[step])
+    store = StepRecoveryStore(tmp_path / "malformed-attention-commit")
+    record = _summary_pending_recovery_record(project, step, project_epoch=0)
+    record.update(
+        status="needs_attention",
+        reason="commit_failed",
+        payload={"finding": {}},
+        session=None,
+    )
+    store.save(record)
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.step_recovery = store
+
+    assert loop._normalize_execute_recovery_epoch(
+        project, step, store.load(project.project.id, step.id),
+    ) is None
+    assert store.load(project.project.id, step.id) is None
+    assert len(list(store.root.glob("archived-*.json"))) == 1
 
 
 def test_automatic_retry_archives_terminal_failure_only_after_server_g_plus_two(tmp_path) -> None:
