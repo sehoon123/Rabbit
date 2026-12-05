@@ -4,8 +4,6 @@ import sqlite3
 from cairn.server.models import ProjectDetail, Step
 
 
-MAX_EXECUTE_ATTEMPTS_PER_STEP = 12
-
 # Step predicates use alias s; project status, review and lease admission are separate gates.
 EXECUTE_STEP_GOAL_BLOCKER_SQL = (
     "CASE WHEN s.goal_id IS NOT NULL THEN CASE (SELECT g.status FROM goals g "
@@ -19,17 +17,7 @@ _ADMISSIBLE_GOAL_SQL = f"({EXECUTE_STEP_GOAL_BLOCKER_SQL}) IS NULL"
 UNCLAIMED_EXECUTE_STEP_SQL = (
     f"{_UNQUARANTINED_OPEN_STEP_SQL} AND s.worker IS NULL AND s.active_execution_id IS NULL"
 )
-EXECUTE_ATTEMPT_BUDGET_SQL = (
-    "(SELECT COUNT(*) FROM executions execute_attempt "
-    "WHERE execute_attempt.project_id = s.project_id "
-    "AND execute_attempt.step_id = s.id "
-    "AND execute_attempt.kind = 'execute') "
-    f"< {MAX_EXECUTE_ATTEMPTS_PER_STEP}"
-)
-EXECUTE_CANDIDATE_SQL = (
-    f"{UNCLAIMED_EXECUTE_STEP_SQL} AND {_ADMISSIBLE_GOAL_SQL} "
-    f"AND {EXECUTE_ATTEMPT_BUDGET_SQL}"
-)
+EXECUTE_CANDIDATE_SQL = f"{UNCLAIMED_EXECUTE_STEP_SQL} AND {_ADMISSIBLE_GOAL_SQL}"
 
 
 def has_execute_frontier(
@@ -40,8 +28,7 @@ def has_execute_frontier(
     if include_in_progress:
         predicate = (
             f"{_UNQUARANTINED_OPEN_STEP_SQL} AND {_ADMISSIBLE_GOAL_SQL} "
-            "AND (s.worker IS NOT NULL OR s.active_execution_id IS NULL) "
-            f"AND {EXECUTE_ATTEMPT_BUDGET_SQL}"
+            "AND (s.worker IS NOT NULL OR s.active_execution_id IS NULL)"
         )
     return conn.execute(
         f"SELECT 1 FROM steps s WHERE s.project_id = ? AND {predicate} "

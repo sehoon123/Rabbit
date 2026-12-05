@@ -352,7 +352,7 @@ def test_fresh_migration_records_ordered_v1_through_v22_and_reapply_is_noop(tmp_
     assert db.V22_SOURCE_ID == "rabbit:automatic-step-retry:v22"
     assert len(db.V22_MIGRATION_STATEMENTS) == 1
     assert db.V22_MIGRATION_CHECKSUM == (
-        "cf1d106f94b565db5dccc2da66ec0a5abcaf9026cf944bf13e010d45ef83b50c"
+        "485a167a3f3b934d3eb7f4a6dc131e0c05cea1b0229c61c8dbe4cac8cc906b0d"
     )
     path = tmp_path / "v22.db"
     monkeypatch.setattr(db, "_db_path", None)
@@ -495,7 +495,7 @@ def test_v22_releases_well_formed_v21_quarantine_at_second_fence(
 
 
 @pytest.mark.parametrize("case", ["active", "concluded", "abandoned", "ambiguous", "overflow", "exhausted"])
-def test_v22_leaves_ineligible_v21_quarantines_unchanged(
+def test_v22_releases_attempt_exhausted_quarantine_but_leaves_other_ineligible_rows(
     v21_automatic_retry_db, monkeypatch, case,
 ) -> None:
     path = v21_automatic_retry_db
@@ -516,7 +516,7 @@ def test_v22_leaves_ineligible_v21_quarantines_unchanged(
     with sqlite3.connect(path) as conn:
         assert conn.execute(
             "SELECT generation, reconciliation_required FROM steps WHERE project_id=?", (case,),
-        ).fetchone() == (generation, 1)
+        ).fetchone() == ((generation + 1, 0) if case == "exhausted" else (generation, 1))
 
 
 def test_v22_retry_release_executor_is_idempotent(v21_automatic_retry_db) -> None:

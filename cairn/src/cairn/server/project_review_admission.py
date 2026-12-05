@@ -165,29 +165,32 @@ def _observed_work_check(
     return roots, now, evaluate_progress_trip(conn, ledger, unresolved_roots=roots, now=now)
 
 
+def _review_state_blocks_fresh_work(ledger: ReviewLedger) -> bool:
+    """Ignore the retired no-progress brake while preserving unrelated review holds."""
+    return ledger.state != "observed" and ledger.hold_reasons != frozenset({"no_verified_progress"})
+
+
 def project_review_hold_confirmed(conn: sqlite3.Connection, project_id: str) -> bool:
-    """Only a verified membership and held head can authorize summary-based containment."""
+    """Only a verified non-no-progress hold can authorize summary-based containment."""
     try:
         enrolled_at = read_review_membership(conn, project_id=project_id)
         if enrolled_at is None:
             return False
-        head = read_review_head(conn, project_id=project_id)
-        return head.state != "observed" and head.coverage_started_utc <= enrolled_at <= head.last_evaluated_utc
+        ledger = read_review_ledger(conn, project_id=project_id)
+        return (
+            _review_state_blocks_fresh_work(ledger)
+            and ledger.coverage_started_utc <= enrolled_at <= ledger.last_evaluated_utc
+        )
     except (ReviewStateError, sqlite3.Error, UnicodeError):
         # Cannot confirm a durable hold. The fresh-work fence denies independently.
         return False
 
 
 def project_review_blocks_fresh_work(conn: sqlite3.Connection, project_id: str) -> bool:
-    """Read the admission brake without recording a hold or preparing a write."""
+    """Read the remaining admission holds without creating a no-progress brake."""
     try:
         ledger = _read_governed_ledger(conn, project_id)
-        if ledger is None:
-            return False
-        if ledger.state != "observed":
-            return True
-        _, _, trip = _observed_work_check(conn, project_id, ledger, retain_clock=False)
-        return trip is not None
+        return ledger is not None and _review_state_blocks_fresh_work(ledger)
     except (_AdmissionFault, ReviewStateError, sqlite3.Error):
         return True
 
@@ -272,12 +275,12 @@ class ProjectReviewAdmission:
         if ledger is None:
             return
         self._governed = True
-        if ledger.state != "observed":
+        if _review_state_blocks_fresh_work(ledger):
             raise _HeldForReview
         roots, now, trip = _observed_work_check(conn, project_id, ledger, retain_clock=True)
-        if trip is not None:
+        if trip is not None and ledger.state == "observed":
             _record_trip(conn, project_id, trip)
-            raise _HeldForReview
+            ledger = read_review_ledger(conn, project_id=project_id)
         policy = _retained_storage_policy()
         if policy is not None and _observe_retained_storage(conn, ledger, policy):
             raise _HeldForReview(_review_refusal("storage_high_water"))
@@ -290,7 +293,11 @@ class ProjectReviewAdmission:
             return
         project_id, conn = self._project_id, self._conn
         ledger = _read_governed_ledger(conn, project_id)
-        if ledger is None or ledger.state != "observed" or ledger.review_revision != work.review_revision:
+        if (
+            ledger is None
+            or _review_state_blocks_fresh_work(ledger)
+            or ledger.review_revision != work.review_revision
+        ):
             raise _AdmissionFault("coverage_unavailable")
         # A staged completion cannot remove an unresolved root from its own check.
         roots = work.unresolved_roots
@@ -299,16 +306,13 @@ class ProjectReviewAdmission:
         # grant boundary. Provisional work is not allowed to survive a late trip.
         now = _review_time(conn, ledger, retain=False)
         trip = evaluate_progress_trip(conn, ledger, unresolved_roots=roots, now=now)
-        if trip is not None:
-            conn.execute(f"ROLLBACK TO {_SAVEPOINT}")
         conn.execute(f"RELEASE {_SAVEPOINT}")
-        # The final clock sample survives even when the staged grant was rolled back.
         if now > work.checked_at:
             _retain_review_time(conn, project_id, now)
-        if trip is not None:
+        if trip is not None and ledger.state == "observed":
             _record_trip(conn, project_id, trip)
-            raise _HeldForReview
-        if work.claim_kind is not None:
+            ledger = read_review_ledger(conn, project_id=project_id)
+        if work.claim_kind is not None and ledger.state == "observed":
             charge_fresh_claim(
                 conn, project_id=project_id, recorded_at=now, claim_kind=work.claim_kind,
                 receipt_disposition="fresh", root_incarnation=root,

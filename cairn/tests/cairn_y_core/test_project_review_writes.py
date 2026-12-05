@@ -34,7 +34,7 @@ _RECEIPTED_WRITES = (
     "decisions/apply", "decisions/heartbeat", "steps/facts", "steps/finish",
     "steps/conclude", "intents/conclude", "steps/heartbeat", "intents/heartbeat",
 )
-_REFUSALS = ("held", "clock_unavailable", "storage_unavailable")
+_REFUSALS = ("clock_unavailable", "storage_unavailable")
 _PUBLISH = {"description": "Inert inference", "kind": "inference", "source_fact_ids": ["origin"]}
 _COMPLETE = {"description": "Fixture completed", "from": ["origin"]}
 
@@ -129,8 +129,12 @@ def test_review_preserves_exact_write_receipts_without_granting_renewal(client, 
         if header.startswith("x-rabbit-") and header != "x-rabbit-receipt-replayed":
             assert replay.headers[header] == value
     if route.endswith("/heartbeat"):
-        _refused(write.send(client, "new-renewal"))
-    assert _authority(project_id) == before
+        renewal = write.send(client, "new-renewal")
+        assert renewal.status_code == 200, renewal.text
+        assert renewal.headers["X-Rabbit-Receipt-Replayed"] == "false"
+        assert _authority(project_id) != before
+    else:
+        assert _authority(project_id) == before
     assert _ledger(project_id) == ledger
 
 
@@ -163,74 +167,6 @@ def test_review_refuses_legacy_fresh_authority_for_host_and_session(client, cloc
         _refused(_Write(method, path, body).send(authenticated), reason)
     assert _authority(project_id) == before
     assert _ledger(project_id) == ledger
-
-
-@pytest.mark.parametrize("route,module,seam", [
-    ("decisions/apply", automation, "record_receipt"),
-    ("complete", projects, "record_planning_change"),
-    ("goals/g001/complete", goals, "record_planning_change"),
-])
-def test_review_rechecks_original_root_after_staging_completion(client, clock, monkeypatch, route, module, seam):
-    project_id = _enrolled(client)
-    if route == "decisions/apply":
-        write = _claimed_write(client, project_id, route, completion=True)
-    else:
-        claim = _claim(client, project_id, "before-completion")
-        assert claim.status_code == 200, claim.text
-        write = _Write("POST", f"/projects/{project_id}/{route}", _COMPLETE | {"worker": "inert-decider"})
-    original = getattr(module, seam)
-
-    def completion_crosses_cutoff(conn, *args, **kwargs):
-        result = original(conn, *args, **kwargs)
-        assert conn.execute("SELECT status FROM goals WHERE project_id = ? AND id = 'g001'", (project_id,)).fetchone()[0] == "completed"
-        clock.now = _DUE
-        return result
-
-    monkeypatch.setattr(module, seam, completion_crosses_cutoff)
-    before, ledger = _authority(project_id), _ledger(project_id)
-    _refused(write.send(client))  # No watchdog: the transaction must roll back the completion before recording the hold.
-    assert _authority(project_id) == before
-    detected_at, event_seq, basis = _hold_basis(project_id)
-    assert (detected_at, event_seq, basis["root_incarnation"]) == (_DUE, ledger.event_seq, "g001")
-    assert _ledger(project_id).fresh_claims_since_coverage == ledger.fresh_claims_since_coverage
-
-
-def test_review_rolls_back_staged_heartbeat_and_receipt_when_cutoff_crosses(client, clock, monkeypatch):
-    project_id = _enrolled(client)
-    write = _claimed_write(client, project_id, "steps/heartbeat")
-    original = steps.record_receipt
-
-    def heartbeat_crosses_cutoff(*args, **kwargs):
-        result = original(*args, **kwargs)
-        clock.now = _DUE
-        return result
-
-    monkeypatch.setattr(steps, "record_receipt", heartbeat_crosses_cutoff)
-    before = _authority(project_id)
-    _refused(write.send(client))
-    assert _ledger(project_id).state == "held"
-    assert _authority(project_id) == before
-
-
-def test_held_project_allows_only_negative_step_patch_and_unused_sub_goal_removal(client, clock):
-    project_id = _enrolled(client)
-    step_id = _step(client, project_id)
-    path = f"/projects/{project_id}"
-    child = client.post(f"{path}/goals", json={"description": "Unused", "parent_goal_id": "g001", "creator": "operator"})
-    assert child.status_code == 201, child.text
-    _watchdog_hold(clock)
-    step_path = f"{path}/steps/{step_id}"
-    before = _authority(project_id)
-    with closing(_operator_client()) as operator:
-        assert operator.patch(f"{path}/goals/g001", json={"priority": 0}).status_code == 200
-        assert operator.patch(step_path, json={"priority": 0}).status_code == 200
-        _refused(operator.patch(step_path, json={"priority": 4, "abandoned": True}))
-        assert _authority(project_id) == before
-        abandoned = operator.patch(step_path, json={"abandoned": True})
-        assert abandoned.status_code == 200 and abandoned.json()["abandoned"] is True, abandoned.text
-        deleted = operator.delete(f"{path}/goals/{child.json()['id']}")
-        assert deleted.status_code == 204, deleted.text
-    assert _ledger(project_id).state == "held"
 
 
 @pytest.mark.parametrize("reason", _REFUSALS)

@@ -1655,26 +1655,24 @@ def test_expired_execute_cleanup_enables_same_automatic_retry_path(client) -> No
         ).fetchone()) == (3, 0)
 
 
-def test_twelfth_attempt_cleanup_stays_quarantined_and_attempt_thirteen_is_not_admitted(
-    client,
-) -> None:
-    project_id = _project(client, "attempt-budget-project")
+def test_cleanup_retries_step_after_more_than_fifteen_prior_attempts(client) -> None:
+    project_id = _project(client, "unbounded-retry-project")
     step_id = _step(project_id)
-    claim = _claim(client, project_id, step_id, "attempt-budget-current")
+    claim = _claim(client, project_id, step_id, "unbounded-retry-current")
     with db.get_conn() as conn:
         conn.executemany(
             "INSERT INTO executions (execution_id, project_id, kind, step_id, worker, owner_actor, "
             "project_epoch, generation, status, cleanup_confirmed) "
             "VALUES (?, ?, 'execute', ?, 'executor', 'service:dispatcher', 0, 0, 'cancelled', 1)",
-            [(f"attempt-budget-{index:02d}", project_id, step_id) for index in range(11)],
+            [(f"unbounded-retry-{index:02d}", project_id, step_id) for index in range(15)],
         )
-    _release(client, project_id, step_id, claim, "attempt-budget-release")
+    _release(client, project_id, step_id, claim, "unbounded-retry-release")
     assert client.post(
-        _path(project_id, claim), headers=_identity(claim, "attempt-budget-terminal"),
+        _path(project_id, claim), headers=_identity(claim, "unbounded-retry-terminal"),
         json=_terminal(1, payload={"outcome": "failed"}),
     ).status_code == 200
     cleanup = client.post(
-        _path(project_id, claim), headers=_identity(claim, "attempt-budget-cleanup"),
+        _path(project_id, claim), headers=_identity(claim, "unbounded-retry-cleanup"),
         json=_cleanup(2),
     )
     assert cleanup.status_code == 200
@@ -1682,22 +1680,18 @@ def test_twelfth_attempt_cleanup_stays_quarantined_and_attempt_thirteen_is_not_a
         assert tuple(conn.execute(
             "SELECT generation, reconciliation_required FROM steps WHERE project_id=? AND id=?",
             (project_id, step_id),
-        ).fetchone()) == (2, 1)
-        conn.execute(
-            "UPDATE steps SET reconciliation_required=0 WHERE project_id=? AND id=?",
-            (project_id, step_id),
-        )
+        ).fetchone()) == (3, 0)
         assert conn.execute(
             f"SELECT 1 FROM steps s WHERE s.project_id=? AND s.id=? AND {EXECUTE_CANDIDATE_SQL}",
             (project_id, step_id),
-        ).fetchone() is None
-    denied = client.post(
+        ).fetchone() is not None
+    retry = client.post(
         f"/projects/{project_id}/steps/{step_id}/claim",
-        headers={"Idempotency-Key": "attempt-budget-thirteenth"},
+        headers={"Idempotency-Key": "unbounded-retry-next"},
         json={"worker": "executor"},
     )
-    assert denied.status_code == 409
-    assert denied.json()["detail"] == "Step Execute attempt budget is exhausted"
+    assert retry.status_code == 200, retry.text
+    assert retry.headers["X-Rabbit-Generation"] == "4"
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="native Linux only")
