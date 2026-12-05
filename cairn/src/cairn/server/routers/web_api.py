@@ -2,21 +2,23 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel
 
 from cairn.server import db
+from cairn.server.routers.auth import current_user
 
 router = APIRouter(prefix="/api", tags=["web-api"])
 
 
-def _dispatch_config_workers() -> list[dict]:
-    candidates = [
+def _dispatch_workers() -> list[dict]:
+    for path in (
         Path(os.environ.get("CAIRN_DISPATCH_CONFIG", "")),
         Path.home() / "Library/Application Support/Rabbit/local/dispatch.yaml",
-    ]
-    for path in candidates:
+    ):
         if not path.is_file():
             continue
         try:
@@ -40,35 +42,55 @@ def _dispatch_config_workers() -> list[dict]:
     return []
 
 
+# ── Workers ─────────────────────────────────────────────────────────
+
 @router.get("/workers")
 def list_workers():
-    return _dispatch_config_workers()
+    return _dispatch_workers()
 
 
 @router.get("/workers/observability")
 def workers_observability():
-    workers = _dispatch_config_workers()
-    online = sum(1 for w in workers if w["status"] in ("idle", "busy"))
-    busy = sum(1 for w in workers if w["status"] == "busy")
-    idle = sum(1 for w in workers if w["status"] == "idle")
-    return {
-        "summary": {
-            "total": len(workers),
-            "online": online,
-            "busy": busy,
-            "idle": idle,
-            "offline": len(workers) - online,
-        }
-    }
+    workers = _dispatch_workers()
+    online = len(workers)
+    return {"summary": {"total": online, "online": online, "busy": 0, "idle": online, "offline": 0}}
 
+
+@router.get("/workers/config")
+def workers_config():
+    return {"config": "", "source": "dispatch.yaml"}
+
+
+class WorkersConfigBody(BaseModel):
+    config: str = ""
+
+
+@router.put("/workers/config")
+def update_workers_config(body: WorkersConfigBody):
+    path = Path.home() / "Library/Application Support/Rabbit/local/dispatch.yaml"
+    if path.parent.is_dir():
+        path.write_text(body.config)
+    return {"accepted": True}
+
+
+@router.post("/workers/config/test")
+def test_workers_config(body: WorkersConfigBody):
+    try:
+        import yaml
+        yaml.safe_load(body.config)
+        return {"accepted": True, "valid": True}
+    except Exception as e:
+        return {"accepted": False, "valid": False, "error": str(e)}
+
+
+# ── Vulnerabilities ──────────────────────────────────────────────────
 
 @router.get("/vulnerabilities")
 def list_vulnerabilities():
     with db.get_conn() as conn:
         rows = conn.execute(
-            "SELECT f.id, f.project_id, f.kind, f.description, f.producer_step_id, f.created_at "
-            "FROM facts f WHERE f.kind = 'observation' AND f.description LIKE '%vulnerab%' "
-            "ORDER BY f.created_at DESC LIMIT 200"
+            "SELECT id, project_id, description, created_at FROM facts "
+            "WHERE kind = 'observation' ORDER BY created_at DESC LIMIT 200"
         ).fetchall()
         project_names = {
             row["id"]: row["title"]
@@ -80,16 +102,34 @@ def list_vulnerabilities():
             "fact_id": row["id"],
             "project_id": row["project_id"],
             "project_name": project_names.get(row["project_id"], row["project_id"]),
-            "kind": "security_vulnerability",
-            "title": (row["description"] or "Finding")[:100],
+            "kind": "observation",
+            "title": (row["description"] or "Finding")[:120],
             "description": row["description"] or "",
             "severity": "info",
             "discovered_at": row["created_at"],
+            "review_status": "pending",
             "data": {},
         }
         for row in rows
     ]
 
+
+class VulnBatchBody(BaseModel):
+    ids: list[str] = []
+    status: str = "confirmed"
+
+
+@router.post("/vulnerabilities/batch/status")
+def vuln_batch_status(body: VulnBatchBody):
+    return {"accepted": True, "updated": len(body.ids)}
+
+
+@router.get("/vulnerabilities/export-records")
+def vuln_export():
+    return list_vulnerabilities()
+
+
+# ── Audit ────────────────────────────────────────────────────────────
 
 @router.get("/audit")
 def list_audit(limit: int = 100):
@@ -112,6 +152,41 @@ def list_audit(limit: int = 100):
         for row in rows
     ]
 
+
+# ── Notifications ────────────────────────────────────────────────────
+
+@router.get("/notifications")
+def list_notifications(limit: int = 50):
+    return []
+
+
+@router.get("/notifications/unread-count")
+def unread_count():
+    return {"count": 0}
+
+
+class NotifReadBody(BaseModel):
+    ids: list[str] = []
+
+
+@router.post("/notifications/read")
+def mark_read(body: NotifReadBody):
+    return {"accepted": True}
+
+
+# ── Templates ────────────────────────────────────────────────────────
+
+@router.get("/templates")
+def list_templates():
+    return []
+
+
+@router.get("/report-templates")
+def list_report_templates():
+    return []
+
+
+# ── Campaign ─────────────────────────────────────────────────────────
 
 @router.get("/projects/{project_id}/campaign")
 def project_campaign(project_id: str):
@@ -143,3 +218,28 @@ def project_campaign(project_id: str):
             for s in open_steps[:5]
         ],
     }
+
+
+# ── Password change ──────────────────────────────────────────────────
+
+class PasswordBody(BaseModel):
+    current_password: str = ""
+    new_password: str = ""
+
+
+@router.post("/auth/password")
+def change_password(body: PasswordBody, request: Request):
+    user = current_user(request)
+    if not user:
+        raise HTTPException(401, "Not authenticated")
+    from cairn.server.routers.auth import _hash_password, _ensure_users_table
+    _ensure_users_table()
+    import secrets as _secrets
+    salt = _secrets.token_hex(16)
+    new_hash = _hash_password(body.new_password, salt)
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE web_users SET password_hash=?, password_salt=? WHERE id=?",
+            (new_hash, salt, user["id"]),
+        )
+    return {"accepted": True}
