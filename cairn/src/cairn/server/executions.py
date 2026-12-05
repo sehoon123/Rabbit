@@ -90,6 +90,12 @@ def _now_and_expiry(timeout_seconds: int) -> tuple[str, str]:
 
 
 _CONSECUTIVE_TERMINAL_FAILURE_REASON = "consecutive_terminal_executions_without_conclusion"
+_NON_STEP_TERMINAL_REASONS = (
+    "dispatcher_shutdown",
+    "dispatcher_release",
+    "project_stopped",
+    "project_completed",
+)
 
 
 def _has_consecutive_terminal_executions(
@@ -98,8 +104,9 @@ def _has_consecutive_terminal_executions(
     attempts = conn.execute(
         "SELECT execution_id, status, cleanup_confirmed FROM executions "
         "WHERE project_id = ? AND step_id = ? AND kind = 'execute' "
+        "AND (reason IS NULL OR reason NOT IN (?, ?, ?, ?)) "
         "ORDER BY generation DESC, rowid DESC LIMIT 3",
-        (project_id, step_id),
+        (project_id, step_id, *_NON_STEP_TERMINAL_REASONS),
     ).fetchall()
     return (
         len(attempts) == 3

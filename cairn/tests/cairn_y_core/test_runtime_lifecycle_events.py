@@ -148,9 +148,16 @@ def _release(client: TestClient, project_id: str, step_id: str, claim, key: str)
 
 def _terminal_attempt(
     client: TestClient, project_id: str, step_id: str, index: int, outcome: str, reason: str,
+    *, release_reason: str | None = None,
 ):
     claim = _claim(client, project_id, step_id, f"breaker-claim-{index}")
     _release(client, project_id, step_id, claim, f"breaker-release-{index}")
+    if release_reason is not None:
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE executions SET reason=? WHERE execution_id=?",
+                (release_reason, claim.headers["X-Rabbit-Execution-Id"]),
+            )
     terminal = client.post(
         _path(project_id, claim),
         headers=_identity(claim, f"breaker-terminal-{index}"),
@@ -1701,6 +1708,7 @@ def test_live_shape_generation_291_cancelled_executions_fail_step_and_trigger_de
         90,
         "lost",
         "runtime_observation_recovered_after_non_runnable_projection",
+        release_reason="runtime_observation_recovered_after_non_runnable_projection",
     )
     assert claim.headers["X-Rabbit-Generation"] == "291"
 
@@ -1749,10 +1757,13 @@ def test_mixed_runtime_terminal_classifications_still_trip_step_breaker(client) 
     runtime_results = (
         ("failed", "provider_error"),
         ("lost", "runtime_observation_recovered_after_non_runnable_projection"),
-        ("cancelled", "dispatcher_shutdown"),
+        ("cancelled", "provider_error"),
     )
     for index, (outcome, reason) in enumerate(runtime_results):
-        _terminal_attempt(client, project_id, step_id, index, outcome, reason)
+        _terminal_attempt(
+            client, project_id, step_id, index, outcome, reason,
+            release_reason=reason,
+        )
     with db.get_conn() as conn:
         step = conn.execute(
             "SELECT concluded_at, outcome, failure_count FROM steps WHERE project_id=? AND id=?",
@@ -1760,6 +1771,23 @@ def test_mixed_runtime_terminal_classifications_still_trip_step_breaker(client) 
         ).fetchone()
     assert step["concluded_at"] is not None
     assert tuple(step)[1:] == ("failed", 3)
+
+
+def test_dispatcher_shutdown_cancellations_do_not_trip_step_breaker(client) -> None:
+    project_id = _project(client, "dispatcher-shutdown-terminal-project")
+    step_id = _step(project_id)
+    for index in range(3):
+        _terminal_attempt(
+            client, project_id, step_id, index, "cancelled", "dispatcher_shutdown",
+            release_reason="dispatcher_shutdown",
+        )
+    with db.get_conn() as conn:
+        step = conn.execute(
+            "SELECT concluded_at, outcome, failure_count, reconciliation_required "
+            "FROM steps WHERE project_id=? AND id=?",
+            (project_id, step_id),
+        ).fetchone()
+    assert tuple(step) == (None, None, None, 0)
 
 
 def test_success_between_terminal_executions_resets_step_breaker(client) -> None:

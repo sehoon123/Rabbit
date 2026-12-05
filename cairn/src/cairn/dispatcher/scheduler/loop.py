@@ -1871,7 +1871,11 @@ class DispatcherLoop:
                 step_record = store.for_step(project, step)
                 if step_record is None or step_record.get("status") not in {
                     "submit_pending", "summary_pending",
-                }:
+                } and not (
+                    step_record.get("status") == "needs_attention"
+                    and step_record.get("payload") is not None
+                    and step_record.get("execution_id") is not None
+                ):
                     continue
                 step_record = self._normalize_execute_recovery_epoch(project, step, step_record)
                 if step_record is None or not store.eligible(step_record):
@@ -3341,12 +3345,47 @@ class DispatcherLoop:
                 and type(record_generation) is int
                 and step_generation > record_generation
             )
+            current_payload_execution = False
+            if step.worker is not None and step.worker == record.get("worker"):
+                try:
+                    identity = ExecuteIdentity.from_headers({
+                        "X-Rabbit-Execution-Id": record["execution_id"],
+                        "X-Rabbit-Project-Epoch": str(record["project_epoch"]),
+                        "X-Rabbit-Generation": str(record["generation"]),
+                        "X-Rabbit-Lease-Expires-At": record["lease_expires_at"],
+                    })
+                    observation = self.client.get_execute_execution_state(
+                        project.project.id, step.id, identity,
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    observation = None
+                state = (
+                    observation.data
+                    if observation is not None and observation.ok and not observation.uncertain
+                    else None
+                )
+                current_payload_execution = bool(
+                    isinstance(state, ExecuteExecutionState)
+                    and state.current
+                    and state.project_id == project.project.id
+                    and state.step_id == step.id
+                    and state.execution_id == identity.execution_id
+                    and state.project_epoch == identity.project_epoch
+                    and state.generation == identity.generation
+                )
             open_payload_target = (
                 project.project.status == "active"
-                and step.worker is None
+                and step.worker in (None, record.get("worker"))
                 and step.to is None
                 and step.concluded_at is None
                 and not step.abandoned
+                and (step.worker is None or current_payload_execution)
+            )
+            idle_payload_generation_current = (
+                type(step_generation) is int
+                and type(record_generation) is int
+                and step_generation <= record_generation
+                and step.worker is None
             )
             if stale_payload or step_generation is not None and not open_payload_target:
                 archive_result = store.archive_if_digest(
@@ -3360,11 +3399,8 @@ class DispatcherLoop:
                     "reason": "checkpoint_changed_during_normalization",
                     "retry_after": 0,
                 }
-            if (
-                type(step_generation) is int
-                and type(record_generation) is int
-                and step_generation <= record_generation
-                and open_payload_target
+            if open_payload_target and (
+                idle_payload_generation_current or current_payload_execution
             ):
                 updated = {
                     **record,
@@ -3772,7 +3808,7 @@ class DispatcherLoop:
                 else:
                     self.worker_rejected_until.pop(rejection_key, None)
                 failure_key = (task.project_id, task.task_type, task.worker_name)
-                if outcome == "failed":
+                if outcome in {"failed", "unhealthy"}:
                     failures = self.worker_failure_counts.get(failure_key, 0) + 1
                     delay = min(FAILED_RETRY_MAX_SECONDS, FAILED_RETRY_BASE_SECONDS * (2 ** (failures - 1)))
                     self.worker_failure_counts[failure_key] = failures

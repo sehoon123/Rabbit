@@ -27,7 +27,8 @@ from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import (
     ApiResult, CairnClient, DecisionClaim, DecisionIdentity, ExecuteIdentity, SchedulingProjectDetail,
     validate_decision_project_response, validate_decision_state_response,
-    validate_plan_commit_response, validate_scheduling_project_response,
+    validate_execute_execution_state_response, validate_plan_commit_response,
+    validate_scheduling_project_response,
 )
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.cleanup_delivery import CleanupDeliveryStore
@@ -84,6 +85,26 @@ class InProcessClient:
         return validate_scheduling_project_response(
             response.json(), response.headers, project_id=project_id,
         )
+
+    def get_execute_execution_state(
+        self, project_id: str, step_id: str, identity: ExecuteIdentity,
+    ) -> ApiResult:
+        response = self.http.get(
+            f"/projects/{project_id}/executions/{identity.execution_id}/state",
+            headers=identity.request_headers(),
+        )
+        data = response.json() if response.headers.get("content-type", "").startswith(
+            "application/json"
+        ) else None
+        result = ApiResult(
+            response.status_code, data, response.text, response.headers.copy(),
+        )
+        if result.status_code == 200:
+            result.data = validate_execute_execution_state_response(
+                result.data, result.headers, project_id=project_id, step_id=step_id,
+                identity=identity,
+            )
+        return result
 
     def get_settings(self) -> Settings:
         response = self.http.get("/settings")
@@ -3746,6 +3767,69 @@ def test_scheduler_sdk_finish_marker_recovery_is_worker_independent(
     assert after == before
     assert runtime_events == 1
     assert cleanup_events == 0
+
+
+def test_claimed_execute_payload_attention_promotes_and_replays_real_result(
+    http_client: TestClient, tmp_path,
+) -> None:
+    client = InProcessClient(http_client)
+    project_id, step_id = _seed_open_execute_step(client, http_client)
+    loop = _prepare_execute_loop(client, tmp_path / "recovery")
+    assert loop._try_dispatch_project(client.list_projects()[0]) is True
+    [(args, kwargs)] = loop.executor.calls
+
+    class RejectFirstConclude:
+        def __init__(self, delegate: InProcessClient):
+            self.delegate = delegate
+            self.rejected = False
+
+        def __getattr__(self, name):
+            return getattr(self.delegate, name)
+
+        def conclude_step(self, *call_args, **call_kwargs):
+            assert not self.rejected
+            self.rejected = True
+            return ApiResult(422, text="injected conclude rejection")
+
+    rejecting_client = RejectFirstConclude(client)
+    assert args[0](
+        args[1], rejecting_client, *args[3:], **kwargs,
+    ) == "needs_attention"
+    assert rejecting_client.rejected
+    attention = loop.step_recovery.load(project_id, step_id)
+    assert attention is not None
+    assert attention["status"] == "needs_attention"
+    assert set(attention["payload"]) == {"description"}
+    assert attention["payload"]["description"].startswith("mock fact for ")
+    claimed = client.get_project(project_id)
+    claimed_step = next(step for step in claimed.steps if step.id == step_id)
+    assert claimed_step.worker == attention["worker"]
+    state = client.get_execute_execution_state(
+        project_id, step_id, ExecuteIdentity.from_headers({
+            "X-Rabbit-Execution-Id": attention["execution_id"],
+            "X-Rabbit-Project-Epoch": str(attention["project_epoch"]),
+            "X-Rabbit-Generation": str(attention["generation"]),
+            "X-Rabbit-Lease-Expires-At": attention["lease_expires_at"],
+        }),
+    )
+    assert state.ok and state.data.current
+
+    loop.futures.clear()
+    loop.runtime_project_ids.clear()
+    loop.executor.calls.clear()
+    summary = client.list_projects()[0]
+    assert loop._try_dispatch_project(summary) is False
+    promoted = loop.step_recovery.load(project_id, step_id)
+    assert promoted is not None and promoted["status"] == "commit_pending"
+
+    assert loop._try_dispatch_execute_commit_replay(summary) is True
+    [(replay_args, replay_kwargs)] = loop.executor.calls
+    assert replay_args[0](*replay_args[1:], **replay_kwargs) == "success"
+    recovered = client.get_project(project_id)
+    recovered_step = next(step for step in recovered.steps if step.id == step_id)
+    assert recovered_step.to is not None
+    assert recovered_step.concluded_at is not None
+    assert loop.step_recovery.load(project_id, step_id)["status"] == "done"
 
 
 def test_scheduler_commit_recovery_submits_stored_identity_without_replacement_claim(

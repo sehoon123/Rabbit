@@ -5321,6 +5321,38 @@ def test_decision_receipt_reap_applies_only_failed_decide_backoff(outcome) -> No
         assert list(loop.task_history) == []
 
 
+def test_repeated_unhealthy_outcomes_ramp_worker_failure_backoff() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.runtime_project_ids = set()
+    loop.worker_unhealthy_until = {}
+    loop.worker_rejected_until = {}
+    loop.worker_failed_until = {}
+    loop.worker_failure_counts = {}
+    loop.task_history = deque(maxlen=10)
+    loop._log_state = {}
+    failure_key = ("proj_001", "execute", "test-worker")
+    deadlines = []
+
+    with patch("cairn.dispatcher.scheduler.loop.time.time", return_value=100.0):
+        for _ in range(3):
+            future: Future[str] = Future()
+            future.set_result("unhealthy")
+            loop.futures = {
+                future: RunningTask(
+                    "proj_001", "execute", "test-worker", None,
+                    execution_identity=make_execute_identity(), release_key="release-key",
+                    step_id="s001",
+                )
+            }
+            loop._reap_futures()
+            deadlines.append(loop.worker_failed_until[failure_key])
+
+    assert loop.worker_failure_counts[failure_key] == 3
+    assert deadlines == [105.0, 110.0, 120.0]
+    assert loop.worker_unhealthy_until["test-worker"] == 105.0
+    assert [item["outcome"] for item in loop.task_history] == ["failed"] * 3
+
+
 def test_runtime_event_reap_does_not_change_worker_or_project_accounting() -> None:
     from cairn.dispatcher.models import RunningTask
 
