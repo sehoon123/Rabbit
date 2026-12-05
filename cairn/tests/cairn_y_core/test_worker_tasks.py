@@ -841,7 +841,7 @@ def test_decide_compatibility_near_arg_limit_preserves_frozen_hint(monkeypatch, 
     config = make_config()
     project = make_project()
     # Leave space for the current template and staged paths while staying near the limit.
-    frozen_hint = "x" * 120_390
+    frozen_hint = "x" * 120_070
     project.hints[0].id = "h"
     project.hints[0].content = frozen_hint
     client = FakeClient(project)
@@ -1163,7 +1163,7 @@ def test_execute_nonmock_context_precedes_hints_and_unchanged_staged_graph(monke
 def test_execute_compatibility_near_arg_limit_sheds_only_context(monkeypatch) -> None:
     config = make_config()
     worker = config.workers[0].model_copy(update={"type": "pi"})
-    description = "x" * 122_580
+    description = "x" * 122_010
     step = make_step().model_copy(update={"description": description, "goal_id": "g001"})
     project = make_project(steps=[step])
     latest_hint = "latest-authority-hint-".ljust(1_450, "h")
