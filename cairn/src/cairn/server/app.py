@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from cairn import __version__
 from cairn.server import db
 from cairn.server.middleware.auth import require_auth
-from cairn.server.routers import artifacts, facts, goals, hints, projects, steps
+from cairn.server.routers import artifacts, auth, facts, goals, hints, projects, steps
 
 
 @asynccontextmanager
@@ -27,8 +27,9 @@ app = FastAPI(
     openapi_url="/openapi.json" if docs else None,
 )
 protected = [Depends(require_auth)]
-for router in (projects.router, goals.router, steps.router, facts.router, hints.router, artifacts.router):
-    app.include_router(router, dependencies=protected)
+app.include_router(auth.router)
+for included in (projects.router, goals.router, steps.router, facts.router, hints.router, artifacts.router):
+    app.include_router(included, dependencies=protected)
 
 static = Path(__file__).parent / "static"
 if static.exists():
