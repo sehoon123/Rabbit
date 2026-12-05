@@ -3762,7 +3762,8 @@ def test_execute_conclude_timeout_only_keeps_recovery_eligible_after_settled_sto
     reopened = StepRecoveryStore(store.root)
     saved = reopened.load(pid, step.id)
     assert before_release["session"] == saved["session"] == "session-001"
-    assert before_release["summary_attempts"] == saved["summary_attempts"] == 1
+    assert before_release["summary_attempts"] == 1
+    assert saved["summary_attempts"] == (1 if stop_pending else 2)
     if not stop_pending:
         assert saved["retry_after"] > now and not reopened.ready(saved, identity)
     now = max(now, saved["retry_after"])
@@ -3956,7 +3957,8 @@ def test_execute_saved_conclude_only_commits_complete_cli_response(monkeypatch, 
     assert [call.kwargs["phase"] for call in process.call_args_list] == ["execute_conclude"]
     assert driver.execute_prompts == [] and len(driver.conclude_prompts) == 1
     saved = store.load(pid, step.id)
-    assert saved["session"] == record["session"] and saved["summary_attempts"] == 1
+    assert saved["session"] == record["session"]
+    assert saved["summary_attempts"] == (1 if complete else 2)
     if complete:
         assert outcome == "success" and saved["status"] == "done"
         assert client.concluded == [(pid, step.id, worker.name, "Saved report")] and client.released == []
@@ -4012,6 +4014,40 @@ def test_execute_summary_admission_retry_persists_backoff_and_exhausts_attempts(
     assert client.released == [(pid, step.id, worker.name)]
     assert saved["release_outcome"] == {"status_code": 200, "uncertain": False}
     assert client.concluded == []
+
+
+def test_execute_summary_dispatch_retry_increments_backoff_and_exhausts_attempts(
+    monkeypatch, tmp_path,
+) -> None:
+    config, project, identity, store, record = _execute_summary_recovery(tmp_path)
+    config.tasks.execute.recovery_attempts = 3
+    pid, step = project.project.id, project.steps[0]
+    worker = config.workers[0]
+    client = FakeClient(project)
+    monkeypatch.setattr(execute, "_run_execute_task_once", lambda *_args, **_kwargs: "failed")
+    now = 10.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    for attempt in range(1, config.tasks.execute.recovery_attempts + 1):
+        outcome = execute.run_execute_task(
+            config, client, FakeContainerManager(), project, "graph", step, worker, identity,
+            record["release_key"], record["commit_key"], TaskCancellation(), recovery_store=store,
+        )
+        store = StepRecoveryStore(store.root)
+        saved = store.load(pid, step.id)
+        assert saved["summary_attempts"] == attempt
+        if attempt < config.tasks.execute.recovery_attempts:
+            assert saved["status"] == "summary_pending"
+            assert outcome == "summary_pending"
+            assert saved["retry_after"] == now + 5 * 2 ** attempt
+            assert not store.eligible(saved)
+            now = saved["retry_after"]
+        else:
+            assert outcome == "failed"
+            assert saved["status"] == "needs_attention"
+            assert saved["reason"] == "recovery_attempts_exhausted"
+            assert saved["retry_after"] == 0
+            assert saved["runtime_event"]["payload"]["reason"] == "recovery_attempts_exhausted"
 
 
 @pytest.mark.parametrize(("heartbeat_status", "detail"), [

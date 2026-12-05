@@ -741,19 +741,28 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
         attempts = record.get("commit_attempts", 0)
     elif record.get("session") and worker.type == "pi":
         pending = "summary_pending"
-        attempts = record.get("summary_attempts", 0)
+        attempts = record.get("summary_attempts", 0) + 1
     else:
         pending, attempts = "needs_attention", 0
 
+    summary_attempts_exhausted = (
+        result not in {"rejected", "needs_attention"}
+        and pending == "summary_pending"
+        and attempts >= config.tasks.execute.recovery_attempts
+    )
     if result in {"rejected", "needs_attention"} or (
         result != "commit_pending" and attempts >= config.tasks.execute.recovery_attempts
     ):
         pending = "needs_attention"
+    if summary_attempts_exhausted:
+        record["summary_attempts"] = attempts
+        record["reason"] = "recovery_attempts_exhausted"
     delay = execute_recovery_retry_delay(attempts)
 
     if pending == "summary_pending":
         checkpoint(
             status=pending,
+            summary_attempts=attempts,
             retry_after=time.time() + delay,
             last_outcome=result,
         )
@@ -766,10 +775,12 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
     if not record["runtime_terminal_recorded"]:
         record["last_outcome"] = result
         event_outcome = "cancelled" if result == PROJECT_REVIEW_REQUIRED else result
-        reason = (
-            PROJECT_REVIEW_REQUIRED if result == PROJECT_REVIEW_REQUIRED
-            else record.get("interruption_reason") or cancellation.reason
-        )
+        if result == PROJECT_REVIEW_REQUIRED:
+            reason = PROJECT_REVIEW_REQUIRED
+        elif summary_attempts_exhausted:
+            reason = "recovery_attempts_exhausted"
+        else:
+            reason = record.get("interruption_reason") or cancellation.reason
         try:
             report_runtime_terminal(
                 client,
