@@ -23,6 +23,19 @@ class PiDriver(WorkerDriver):
                 return configured
         return "pi"
 
+    def _local_command_argv(self, worker: WorkerConfig | None = None) -> list[str]:
+        """Return the pi invocation prefix, honoring PI_CLI_COMMAND_JSON."""
+        raw = worker.env.get("PI_CLI_COMMAND_JSON") if worker else None
+        if raw:
+            try:
+                import json
+                parsed = json.loads(raw)
+                if isinstance(parsed, list) and parsed and all(isinstance(x, str) for x in parsed):
+                    return parsed
+            except (ValueError, TypeError):
+                pass
+        return [self.local_binary(worker) or "pi"]
+
     def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
         env = worker.env
         base = env["PI_BASE_URL"].rstrip("/")
@@ -131,7 +144,7 @@ class PiDriver(WorkerDriver):
         if "bash" in tools.split(","):
             pi_argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
         pi_argv.extend(["-p", prompt])
-        return [self.local_binary(worker) or "pi", *pi_argv]
+        return [*self._local_command_argv(worker), *pi_argv]
 
     def _container_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Container mode: inject models.json via shell wrapper."""
