@@ -669,6 +669,43 @@ def report_cleanup_confirmed(
             cleanup_grant.release_send_boundary()
 
 
+def report_cleanup_confirmed_best_effort(
+    client: CairnClient,
+    project_id: str,
+    identity: ExecuteIdentity,
+    cleanup_event_key: str,
+    payload: dict[str, object],
+) -> None:
+    """Report cleanup once; transport failure never creates a local gate."""
+    try:
+        result = client.record_runtime_event(
+            project_id,
+            identity,
+            2,
+            "cleanup_confirmed",
+            payload,
+            cleanup_event_key,
+            single_attempt=True,
+        )
+    except Exception:
+        LOG.exception(
+            "cleanup confirmation send failed without durable recovery "
+            "project=%s execution=%s",
+            project_id,
+            identity.execution_id,
+        )
+        return
+    if not result.ok:
+        LOG.warning(
+            "cleanup confirmation was not accepted project=%s execution=%s "
+            "status=%s uncertain=%s",
+            project_id,
+            identity.execution_id,
+            result.status_code,
+            result.uncertain,
+        )
+
+
 def report_runtime_terminal_best_effort(
     client: CairnClient,
     project_id: str,

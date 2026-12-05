@@ -143,7 +143,6 @@ class DecideTaskConfig(BaseModel):
 
 
 class ExecuteTaskConfig(BaseModel):
-    recovery_attempts: int = Field(ge=1, le=10, default=3)
     conclude_reserve_seconds: int = Field(ge=0, le=120, default=0)
     timeout: int = Field(gt=0)
     conclude_timeout: int = Field(gt=0)

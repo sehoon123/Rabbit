@@ -19,7 +19,6 @@ tasks:
     conclude_timeout: 90
     conclude_reserve_seconds: 60
     format_retries: 1
-    recovery_attempts: 3
 container:
   image: rabbit-pentest-worker:pi-0.84.4-jdk
   network_mode: host

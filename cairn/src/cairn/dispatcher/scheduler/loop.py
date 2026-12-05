@@ -19,7 +19,6 @@ import requests
 
 from cairn.context_capacity import DecisionCapacityReport
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
-from cairn.dispatcher.contracts import validate_execute_payload
 from cairn.dispatcher.decision_context import derive_decision_context_pin
 from cairn.dispatcher.decision_context_selection import (
     SELECTED_DECISION_CONTEXT_POLICY,
@@ -33,7 +32,6 @@ from cairn.dispatcher.protocol.client import (
     CairnClient,
     DecisionClaim,
     DecisionIdentity,
-    ExecuteExecutionState,
     ExecuteIdentity,
     ProjectEvidenceProjectionTooLarge,
     ProjectEvidenceProjectionUnavailable,
@@ -90,14 +88,9 @@ from cairn.dispatcher.tasks.decide import (
 )
 from cairn.dispatcher.tasks.execute import (
     run_diagnostic_trace_sweep,
-    run_execute_commit_replay,
     run_execute_task,
 )
-from cairn.dispatcher.tasks.runtime_event import (
-    run_runtime_cleanup_task,
-    run_runtime_event_task,
-    sdk_finish_marker_project_reason,
-)
+from cairn.dispatcher.tasks.runtime_event import run_runtime_cleanup_task
 from cairn.server.models import (
     PROJECT_SUMMARY_RECONCILIATION_STEP_LIMIT,
     DecisionState,
@@ -842,42 +835,12 @@ class DispatcherLoop:
             self._log_changed("dispatch/global", logging.INFO,
                               "跳过调度 max_workers 已满 运行任务=%s", len(self.futures))
             return
-        step_store = getattr(self, "step_recovery", None)
-        inspect_commits = getattr(step_store, "commit_pending_for_project", None)
-        has_local_commits = bool(
-            callable(inspect_commits)
-            and any(inspect_commits(summary.id) for summary in summaries)
-        )
-        if has_local_commits:
-            # Keep one fair order for this phase and traverse it repeatedly.
-            # A held replay excludes only its Step, allowing another eligible
-            # receipt (including from the same project) to use remaining slots.
-            commit_order = self._ordered_projects(summaries)
-            while len(self.futures) < self.config.runtime.max_workers:
-                admitted = False
-                for summary in commit_order:
-                    if self._shutdown_requested:
-                        return
-                    if self._try_dispatch_execute_commit_replay(summary):
-                        admitted = True
-                        if len(self.futures) >= self.config.runtime.max_workers:
-                            return
-                if not admitted:
-                    break
         decision_store = getattr(self, "decision_recovery", None)
         if decision_store is not None:
             for summary in self._ordered_projects(summaries):
                 if self._shutdown_requested:
                     return
                 if self._try_dispatch_decision_receipt(summary):
-                    if len(self.futures) >= self.config.runtime.max_workers:
-                        return
-        store = getattr(self, "step_recovery", None)
-        if store is not None:
-            for summary in self._ordered_projects(summaries):
-                if self._shutdown_requested:
-                    return
-                if self._try_dispatch_runtime_event(summary):
                     if len(self.futures) >= self.config.runtime.max_workers:
                         return
         active = [summary for summary in summaries if summary.status == "active"]
@@ -1005,66 +968,6 @@ class DispatcherLoop:
         by_id = {summary.id: summary for summary in summaries}
         self.project_cursor += 1
         return [by_id[project_id] for project_id in ordered_ids]
-
-    def _try_dispatch_execute_commit_replay(self, summary: ProjectSummary) -> bool:
-        """Admit frozen conclude receipt recovery before lifecycle/backend gates."""
-        if getattr(self, "_shutdown_requested", False):
-            return False
-        inspect = getattr(self.step_recovery, "commit_pending_for_project", None)
-        if not callable(inspect):
-            return False
-        pending = inspect(summary.id)
-        if not pending:
-            return False
-        try:
-            # Receipt replay needs only the ordinary project/Step instance,
-            # never scheduling metadata or an evidence projection.
-            project = self.client.get_project_without_evidence(summary.id)
-        except Exception:
-            LOG.exception("commit receipt project read failed project=%s", summary.id)
-            return False
-        if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
-            return False
-        running_step_ids = self._project_running_execute_steps(summary.id)
-        pending_by_step = {
-            record.get("step_id"): record for record in pending
-            if type(record) is dict
-        }
-        due: list[tuple[Step, dict]] = []
-        for step in project.steps:
-            if step.id in running_step_ids:
-                continue
-            record = (
-                self.step_recovery.for_step(project, step)
-                if step.id in pending_by_step
-                else None
-            )
-            if type(record) is not dict or record.get("status") != "commit_pending":
-                continue
-            try:
-                validate_execute_payload({"accepted": True, "data": record.get("payload")})
-            except (TypeError, ValueError):
-                record.update(
-                    status="needs_attention",
-                    reason="malformed_commit_pending_payload",
-                    retry_after=0,
-                )
-                self.step_recovery.save(record)
-                continue
-            if self.step_recovery.eligible(record):
-                due.append((step, record))
-        if not due:
-            return False
-        due.sort(key=lambda item: (
-            item[1].get("retry_after", 0),
-            -item[0].priority,
-            item[0].created_at,
-            item[0].id,
-        ))
-        step, record = due[0]
-        if getattr(self, "_shutdown_requested", False):
-            return False
-        return self._dispatch_execute_commit_replay(summary.id, step.id, record)
 
     def _transition_decision_cleanup_proof(self, summary: ProjectSummary) -> dict | None:
         store = self.decision_recovery
@@ -1454,364 +1357,6 @@ class DispatcherLoop:
             # Diagnostics must not stop or back off authority scheduling.
             LOG.exception("execution trace 진단 sweep 실패")
 
-    @staticmethod
-    def _checkpoint_digest_for_record(
-        store: StepRecoveryStore, record: dict,
-    ) -> str | None:
-        """Bind a mutation to one bounded, store-validated checkpoint read."""
-        try:
-            stored, digest = store.load_with_digest(
-                record["project_id"], record["step_id"],
-            )
-        except (KeyError, OSError, TypeError, ValueError, UnicodeError):
-            return None
-        expected = {**record, "version": 1}
-        if digest is None or stored != expected:
-            return None
-        return digest
-
-    @staticmethod
-    def _save_checkpoint_if_current(
-        store: StepRecoveryStore,
-        value: dict,
-        expected_digest: str | None,
-    ) -> str | None:
-        if expected_digest is None:
-            return None
-        encoded = store.encoded_checkpoint(value)
-        if not store.save_if_digest(value, expected_digest):
-            return None
-        return hashlib.sha256(encoded).hexdigest()
-
-    def _prepare_execute_cleanup_recovery(
-        self,
-        project: ProjectDetail,
-        step: Step,
-        record: dict,
-        scheduling: SchedulingProjectDetail | None,
-    ) -> dict | None:
-        linux_store = getattr(getattr(self, "container_manager", None), "linux_supervisor_store", None)
-        confirmed_cleanup = verified_cleanup_payload(
-            record, "execute", linux_store, cleanup_payload(record.get("cleanup_observation")),
-        )
-        if confirmed_cleanup is None or record.get("cleanup_confirmed") is True:
-            return record
-
-        original_record = dict(record)
-        expected_digest = self._checkpoint_digest_for_record(
-            self.step_recovery, original_record,
-        )
-        if expected_digest is None:
-            return None
-
-        # Import verified helper proof regardless of current server liveness.
-        # Proof alone never creates a synthetic terminal event or changes a
-        # commit-owned phase.
-        updates: dict[str, object] = {
-            "cleanup_payload": confirmed_cleanup,
-            "cleanup_event_key": record.get("cleanup_event_key") or uuid.uuid4().hex,
-        }
-        if any(record.get(key) != value for key, value in updates.items()):
-            prepared = {**record, **updates}
-            written_digest = self._save_checkpoint_if_current(
-                self.step_recovery, prepared, expected_digest,
-            )
-            if written_digest is None:
-                return None
-            record = prepared
-            expected_digest = written_digest
-        if (
-            record.get("cleanup_delivery_blocked") is True
-            or record.get("runtime_delivery_blocked") is True
-            or record.get("status") in {"cleanup_event_pending", "commit_pending"}
-            or StepRecoveryStore.sdk_finish_marker(record)
-        ):
-            return record
-        if record.get("status") == "runtime_event_pending":
-            # Preserve transport backoff for an already-pending receipt.
-            return record
-
-        if record.get("runtime_terminal_recorded") is True:
-            # Sequence 2 is always a later-tick event-only transition. Linux is
-            # materialized only by its complete scanner; other platforms can be
-            # frozen here without selecting a worker or provider.
-            if is_linux_cleanup_payload(confirmed_cleanup):
-                return record
-            updates.update(
-                status="cleanup_event_pending",
-                retry_after=0,
-                cleanup_event={
-                    "runtime_seq": record["runtime_seq"] + 1,
-                    "type": "cleanup_confirmed",
-                    "payload": confirmed_cleanup,
-                },
-                cleanup_post_event_status=(
-                    "done" if record.get("status") == "done" else "needs_attention"
-                ),
-            )
-            prepared = {**record, **updates}
-            if self._save_checkpoint_if_current(
-                self.step_recovery, prepared, expected_digest,
-            ) is None:
-                return None
-            return prepared
-
-        record_generation = record.get("generation")
-        reconciliation_generation_fenced = (
-            scheduling is not None
-            and scheduling.generation_map_complete
-            and step.id in scheduling.reconciliation_required_step_ids
-            and type(record_generation) is int
-            and scheduling.step_generations.get(step.id) == record_generation + 1
-        )
-        ordinary_unclaimed_generation_current = (
-            scheduling is not None
-            and step.id in scheduling.authoritative_ordinary_step_generations
-            and type(record_generation) is int
-            and scheduling.authoritative_ordinary_step_generations.get(step.id)
-            == record_generation
-        )
-        stopped_projection = project.project.status == "stopped"
-        exact_non_runnable_projection = (
-            step.worker is None
-            and step.to is None
-            and step.concluded_at is None
-            and (stopped_projection or not step.abandoned)
-            and (
-                stopped_projection
-                or reconciliation_generation_fenced
-                or ordinary_unclaimed_generation_current
-            )
-        )
-        if not exact_non_runnable_projection:
-            return record
-
-        try:
-            identity = ExecuteIdentity.from_headers({
-                "X-Rabbit-Execution-Id": record["execution_id"],
-                "X-Rabbit-Project-Epoch": str(record["project_epoch"]),
-                "X-Rabbit-Generation": str(record["generation"]),
-                "X-Rabbit-Lease-Expires-At": record["lease_expires_at"],
-            })
-            observe = getattr(self.client, "get_execute_execution_state", None)
-            if not callable(observe):
-                return record
-            observation = observe(project.project.id, step.id, identity)
-        except (KeyError, TypeError, ValueError):
-            return record
-        state = observation.data if observation.ok and not observation.uncertain else None
-        if (
-            not isinstance(state, ExecuteExecutionState)
-            or state.project_id != project.project.id
-            or state.step_id != step.id
-            or state.execution_id != identity.execution_id
-            or state.project_epoch != identity.project_epoch
-            or state.generation != identity.generation
-            or not state.historical_non_runnable
-            or (stopped_projection and state.project_status != "stopped")
-        ):
-            return record
-
-        updates.update(
-            status="runtime_event_pending",
-            retry_after=0,
-            runtime_event={
-                "runtime_seq": record["runtime_seq"] + 1,
-                "type": "runtime_terminal",
-                "payload": {
-                    "outcome": "lost",
-                    "exit_code": None,
-                    "reason": "runtime_observation_recovered_after_non_runnable_projection",
-                },
-            },
-            post_event_status="needs_attention",
-            runtime_event_outcome="failed",
-            last_outcome="failed",
-        )
-        prepared = {**record, **updates}
-        if self._save_checkpoint_if_current(
-            self.step_recovery, prepared, expected_digest,
-        ) is None:
-            return None
-        return prepared
-
-    def _prepare_stopped_cleanup_recovery(
-        self,
-        project: ProjectDetail,
-        record: dict,
-    ) -> dict | None:
-        """Compatibility seam for direct stopped-project recovery callers."""
-        if self._checkpoint_digest_for_record(self.step_recovery, record) is None:
-            return None
-        step = next(
-            (candidate for candidate in project.steps if candidate.id == record.get("step_id")),
-            None,
-        )
-        if step is None:
-            return record
-        prepared = self._prepare_execute_cleanup_recovery(
-            project, step, record, None,
-        )
-        if prepared is None:
-            return None
-        if self._checkpoint_digest_for_record(self.step_recovery, prepared) is None:
-            return None
-        if (
-            project.project.status == "stopped"
-            and prepared.get("runtime_terminal_recorded") is True
-            and prepared.get("cleanup_confirmed") is not True
-            and prepared.get("status") not in {"cleanup_event_pending", "commit_pending"}
-            and is_linux_cleanup_payload(prepared.get("cleanup_payload"))
-        ):
-            expected_digest = self._checkpoint_digest_for_record(
-                self.step_recovery, prepared,
-            )
-            transitioned = {
-                **prepared,
-                "status": "cleanup_event_pending",
-                "retry_after": 0,
-                "cleanup_event": {
-                    "runtime_seq": prepared["runtime_seq"] + 1,
-                    "type": "cleanup_confirmed",
-                    "payload": prepared["cleanup_payload"],
-                },
-                "cleanup_post_event_status": (
-                    "done" if prepared.get("status") == "done" else "needs_attention"
-                ),
-            }
-            if self._save_checkpoint_if_current(
-                self.step_recovery, transitioned, expected_digest,
-            ):
-                return transitioned
-            return None
-        return prepared
-
-    def _try_dispatch_runtime_event(self, summary: ProjectSummary) -> bool:
-        if getattr(self, "_shutdown_requested", False):
-            return False
-        if self._project_running_task_count(summary.id) >= self.config.runtime.max_project_workers:
-            return False
-        running_step_ids = self._project_running_execute_steps(summary.id)
-        store = self.step_recovery
-        inspect = getattr(store, "journaled_runtime_proof_for_project", None)
-        journaled = {
-            record["step_id"]: record for record in (inspect(summary.id) if callable(inspect) else ())
-            if record["step_id"] not in running_step_ids
-        }
-        bound_steps: set[str] = set()
-        if journaled:
-            try:
-                project = self.client.get_project_without_evidence(summary.id)
-            except Exception:
-                LOG.exception("runtime proof project read failed project=%s", summary.id)
-                return False
-            if project_instance(project.project) != project_instance(summary):
-                return False
-            bound_steps = {
-                step.id for step in project.steps if step.id in journaled
-                and journaled[step.id].get("instance") == [project.project.created_at, step.created_at]
-            }
-        if bound_steps:
-            scheduling = None  # Never feed a proof-only read to scheduling or fresh admission.
-        else:
-            view = self._project_scheduling_view(summary)
-            if view is None:
-                return False
-            project, scheduling, _metadata_available = view
-        pending_steps: list[tuple[Step, bool, dict, str, float | int]] = []
-        for step in project.steps:
-            if step.id in running_step_ids or (bound_steps and step.id not in bound_steps):
-                continue
-            record = store.for_step(project, step)
-            if record is None or (step.id in journaled and (
-                step.id not in bound_steps or record != journaled[step.id]
-            )):
-                continue
-            record = self._prepare_execute_cleanup_recovery(
-                project, step, record, scheduling,
-            )
-            if record is None:
-                continue
-            expected_digest = self._checkpoint_digest_for_record(store, record)
-            if expected_digest is None:
-                continue
-            if (
-                record.get("status") in {"runtime_event_pending", "cleanup_event_pending"}
-                and not (
-                    record.get("status") == "cleanup_event_pending"
-                    and (
-                        record.get("cleanup_delivery_blocked") is True
-                        or is_linux_cleanup_payload(record.get("cleanup_payload"))
-                    )
-                )
-                and store.eligible(record)
-            ):
-                pending_steps.append((
-                    step, False, record, expected_digest,
-                    record.get("retry_after", 0),
-                ))
-                continue
-            if not store.sdk_finish_marker_due(record):
-                continue
-            reason = sdk_finish_marker_project_reason(project, step, record)
-            if reason is not None:
-                store.save_if_digest({
-                    **record,
-                    "status": "needs_attention",
-                    "reason": reason,
-                    "retry_after": 0,
-                }, expected_digest)
-                continue
-            pending_steps.append((
-                step, True, record, expected_digest,
-                record.get("retry_after", 0),
-            ))
-        if not pending_steps:
-            return False
-        pending_steps.sort(key=lambda item: (-item[0].priority, item[0].created_at))
-        step, marker, record, expected_digest, admitted_due_at = pending_steps[0]
-        linux_store = getattr(getattr(self, "container_manager", None), "linux_supervisor_store", None)
-        try:
-            args = (self.client, project.project.id, step.id, store)
-            if marker:
-                args += (project,)
-            identity = ExecuteIdentity.from_headers({
-                "X-Rabbit-Execution-Id": record["execution_id"],
-                "X-Rabbit-Project-Epoch": str(record["project_epoch"]),
-                "X-Rabbit-Generation": str(record["generation"]),
-                "X-Rabbit-Lease-Expires-At": record["lease_expires_at"],
-            })
-            task_kwargs = {
-                "expected_digest": expected_digest,
-                "admitted_due_at": admitted_due_at,
-            }
-            if linux_store is not None:
-                task_kwargs["linux_store"] = linux_store
-            if getattr(self, "_shutdown_requested", False):
-                return False
-            future = self.executor.submit(
-                run_runtime_event_task, *args, **task_kwargs,
-            )
-        except Exception:
-            LOG.exception(
-                "提交 runtime_terminal 恢复任务失败 项目=%s 步骤=%s",
-                project.project.id,
-                step.id,
-            )
-            return False
-        self.futures[future] = RunningTask(
-            project.project.id,
-            "runtime_event",
-            None,
-            None,
-            execution_identity=identity,
-            step_id=step.id,
-            intent_id=step.id,
-        )
-        self._clear_project_log_state(project.project.id)
-        LOG.info("提交 runtime_terminal 恢复 项目=%s 步骤=%s", project.project.id, step.id)
-        return True
-
     def _try_dispatch_project(self, summary: ProjectSummary) -> bool:
         # Scheduler-wide receipt, runtime event and cleanup passes remain separate.
         if summary.project_review_held or self._project_review_blocks(summary):
@@ -1860,37 +1405,6 @@ class DispatcherLoop:
             if scheduling is not None
             else summary.reconciliation_sample_complete
         )
-
-        # Existing Execute authority continues before any fresh Decision or
-        # Server display barrier; these paths do not create a new claim.
-        if store is not None:
-            recovery_steps = []
-            for step in project.steps:
-                if step.id in running_step_ids:
-                    continue
-                step_record = store.for_step(project, step)
-                if step_record is None or step_record.get("status") not in {
-                    "submit_pending", "summary_pending",
-                } and not (
-                    step_record.get("status") == "needs_attention"
-                    and step_record.get("payload") is not None
-                    and step_record.get("execution_id") is not None
-                ):
-                    continue
-                step_record = self._normalize_execute_recovery_epoch(project, step, step_record)
-                if step_record is None or not store.eligible(step_record):
-                    continue
-                if step_record["status"] == "submit_pending" and (
-                    step.worker != step_record["worker"] or step.to is not None
-                    or step.concluded_at is not None or step.abandoned or step.id in quarantined_step_ids
-                ):
-                    continue
-                recovery_steps.append(step)
-            if recovery_steps:
-                recovery_steps.sort(key=lambda s: (-s.priority, s.created_at))
-                return self._dispatch_execute(
-                    project, None, recovery_steps[0], fresh_claim_allowed=False,
-                )
 
         pending_decision = decision_record and decision_record.get("status") in {
             "claim_pending", "snapshot_pending", "running",
@@ -2030,92 +1544,6 @@ class DispatcherLoop:
                 "Decide deferred: sufficient ready work project=%s", summary.id,
             )
 
-        claim_receipt_replay_available = bool(
-            scheduling is not None
-            and scheduling.claim_receipt_replay_supported
-            and callable(getattr(self.client, "replay_step_claim_receipt", None))
-        )
-        deferred_receipt_reasons = {
-            "claim_receipt_not_committed",
-            "claim_receipt_replay_unsupported",
-        }
-
-        # A claim_pending journal precedes the request and therefore proves no
-        # Execute identity. Replay it only after both Decision barriers clear.
-        deferred_receipt_steps: list[Step] = []
-        if store is not None:
-            deferred_receipt_steps = [
-                step for step in project.steps
-                if reconciliation_sample_complete
-                and step.id not in quarantined_step_ids
-                and step.id not in running_step_ids
-                and step.to is None
-                and step.concluded_at is None
-                and not step.abandoned
-                and (step_record := store.for_step(project, step)) is not None
-                and step_record.get("status") == "claim_pending"
-                and step_record.get("reason") in deferred_receipt_reasons
-                and not fresh_claim_admitted(step.id)
-                and claim_receipt_replay_available
-                and (
-                    step_record.get("claim_project_epoch") is None
-                    or (
-                        type(step_record.get("claim_project_epoch")) is int
-                        and step_record["claim_project_epoch"]
-                            == project.project.project_epoch
-                    )
-                )
-                and store.eligible(step_record)
-            ]
-            pending_steps = [
-                step for step in project.steps
-                if reconciliation_sample_complete
-                and step.id not in quarantined_step_ids
-                and step.id not in running_step_ids
-                and step.to is None
-                and step.concluded_at is None
-                and not step.abandoned
-                and (step_record := store.for_step(project, step)) is not None
-                and step_record.get("status") == "claim_pending"
-                and (
-                    fresh_claim_admitted(step.id)
-                    or (
-                        claim_receipt_replay_available
-                        and step_record.get("reason") != PROJECT_REVIEW_REQUIRED
-                        and step_record.get("reason") not in deferred_receipt_reasons
-                        and (
-                            step_record.get("claim_project_epoch") is None
-                            or (
-                                type(step_record.get("claim_project_epoch")) is int
-                                and step_record["claim_project_epoch"]
-                                    == project.project.project_epoch
-                            )
-                        )
-                    )
-                )
-                and store.eligible(step_record)
-            ]
-            if pending_steps:
-                if project.project.decide is not None or self._project_has_running_decide(summary.id):
-                    return False
-                for step in sorted(pending_steps, key=lambda s: (-s.priority, s.created_at, s.id)):
-                    record = store.for_step(project, step)
-                    if record is None or record.get("status") != "claim_pending":
-                        continue
-                    if record.get("execution_id") is not None:
-                        record.update(
-                            status="needs_attention",
-                            reason="claim_pending_has_execution_identity",
-                            retry_after=0,
-                        )
-                        store.save(record)
-                        return False
-                    if not self._claim_pending_worker_available(summary.id, record):
-                        continue
-                    return self._dispatch_execute(
-                        project, None, step, fresh_claim_allowed=fresh_claim_admitted(step.id),
-                    )
-
         # Unclaimed steps → Execute. Both the server display and an unreaped
         # local Decide future are admission barriers for a new claim.
         if unclaimed_steps is None:
@@ -2129,23 +1557,6 @@ class DispatcherLoop:
                 project, None, unclaimed_steps[0], fresh_claim_allowed=True,
             )
 
-        if deferred_receipt_steps:
-            if project.project.decide is not None or self._project_has_running_decide(summary.id):
-                return False
-            for step in sorted(deferred_receipt_steps, key=lambda s: (-s.priority, s.created_at, s.id)):
-                record = store.for_step(project, step)
-                if record is None or record.get("status") != "claim_pending":
-                    continue
-                if record.get("execution_id") is not None:
-                    record.update(
-                        status="needs_attention",
-                        reason="claim_pending_has_execution_identity",
-                        retry_after=0,
-                    )
-                    store.save(record)
-                    return False
-                if self._claim_pending_worker_available(summary.id, record):
-                    return self._dispatch_execute(project, None, step, fresh_claim_allowed=False)
 
         return False
 
@@ -2739,114 +2150,6 @@ class DispatcherLoop:
 
     # ── Execute dispatch ───────────────────────────────────────────────
 
-    def _dispatch_execute_commit_replay(
-        self, project_id: str, step_id: str, record: dict,
-    ) -> bool:
-        try:
-            identity = ExecuteIdentity(
-                execution_id=record["execution_id"],
-                project_epoch=record["project_epoch"],
-                generation=record["generation"],
-                lease_expires_at=record["lease_expires_at"],
-            )
-            if getattr(self, "_shutdown_requested", False):
-                return False
-            future = self.executor.submit(
-                run_execute_commit_replay,
-                self.client,
-                project_id,
-                step_id,
-                self.step_recovery,
-                identity,
-            )
-        except (KeyError, TypeError, ValueError):
-            record.update(status="needs_attention", reason="recovery_authority_incomplete")
-            self.step_recovery.save(record)
-            return False
-        self.futures[future] = RunningTask(
-            project_id,
-            "execute_commit_replay",
-            None,
-            None,
-            execution_identity=identity,
-            step_id=step_id,
-            intent_id=step_id,
-        )
-        self._clear_project_log_state(project_id)
-        return True
-
-    def _replay_execute_claim_receipt(
-        self,
-        replay_claim: Callable[..., ApiResult],
-        record: dict,
-        checkpoint_digest: str,
-        *,
-        expected_identity: ExecuteIdentity | None = None,
-    ) -> ApiResult | None:
-        args = (
-            record["project_id"], record["step_id"], record["worker"], record["submission_key"],
-        )
-        expected_epoch = record["claim_project_epoch"]
-
-        def defer_read() -> None:
-            self.step_recovery.save_if_digest({
-                **record, "retry_after": time.time() + max(2, self.config.runtime.interval + 1),
-            }, checkpoint_digest)
-
-        try:
-            receipt = replay_claim(*args, expected_project_epoch=expected_epoch)
-            detail = receipt.data.get("detail") if isinstance(receipt.data, dict) else None
-            legacy = (
-                receipt.status_code == 409 and not receipt.uncertain
-                and isinstance(detail, dict) and detail.get("code") == "IDEMPOTENCY_CONFLICT"
-            )
-            if legacy:
-                # The old request hash omitted the epoch. Retry only the receipt read.
-                receipt = replay_claim(*args)
-        except (requests.RequestException, ConnectionError, TimeoutError):
-            defer_read()
-            return None
-
-        if self._record_project_review_refusal((record["project_id"], record["instance"][0]), receipt):
-            self.step_recovery.save_if_digest({
-                **record, "status": "needs_attention", "reason": PROJECT_REVIEW_REQUIRED, "retry_after": 0,
-            }, checkpoint_digest)
-            return None
-        if (
-            receipt.uncertain or receipt.status_code in {0, 408, 425, 429} or receipt.status_code >= 500
-            or 300 <= receipt.status_code < 400
-            or receipt.ok and (
-                receipt.status_code != 200 or receipt.headers.get("X-Rabbit-Receipt-Replayed") != "true"
-            )
-        ):
-            defer_read()
-            return None
-        if receipt.ok:
-            try:
-                identity = ExecuteIdentity.from_headers(receipt.headers)
-                step = Step.model_validate(receipt.data, strict=True)
-            except ValueError:
-                defer_read()
-                return None
-            if (
-                identity.project_epoch == expected_epoch
-                and (expected_identity is None or identity == expected_identity)
-                and step.id == record["step_id"] and step.worker == record["worker"]
-            ):
-                return receipt
-        elif not 400 <= receipt.status_code < 500:
-            defer_read()
-            return None
-        elif not legacy and expected_identity is None:
-            # A claim_pending journal has not accepted an execution yet. Its
-            # caller still distinguishes a missing receipt from a rejected one.
-            return receipt
-        self.step_recovery.save_if_digest({
-            **record, "status": "needs_attention", "retry_after": 0,
-            "reason": "legacy_claim_receipt_mismatch" if legacy else "claim_receipt_mismatch",
-        }, checkpoint_digest)
-        return None
-
     def _dispatch_execute(
         self,
         project: ProjectDetail,
@@ -2855,386 +2158,82 @@ class DispatcherLoop:
         *,
         fresh_claim_allowed: bool,
     ) -> bool:
-        if self._shutdown_requested or self._project_review_blocks(project.project):
+        """Claim, execute, and report without a harness recovery policy."""
+        if (
+            not fresh_claim_allowed
+            or self._shutdown_requested
+            or self._project_review_blocks(project.project)
+        ):
             return False
-        store = getattr(self, "step_recovery", None)
-        record = store.for_step(project, step) if store else None
-        if store:
-            record = self._normalize_execute_recovery_epoch(project, step, record)
-            if record and record.get("reason") == "checkpoint_changed_during_normalization":
-                return False
-            if record is None and not fresh_claim_allowed:
-                return False
-            if not self._step_ready(
-                project.project.id, step.id, project=project, step=step,
-            ):
-                return False
-        preferred = record.get("worker") if record else None
-        selection = self._select_worker(project.project.id, "execute", preferred_worker=preferred)
+        selection = self._select_worker(project.project.id, "execute")
         live_worker = selection.worker
         if live_worker is None:
-            if (
-                record is not None
-                and preferred is not None
-                and f"{preferred}(invalid-config)" in selection.blocked_unhealthy
-            ):
-                record.update(
-                    status="needs_attention",
-                    reason="worker_identity_changed",
-                    retry_after=0,
-                )
-                store.save(record)
             return False
         try:
             worker = live_worker.model_copy(deep=True)
-            current_worker_identity = worker_identity(worker)
-        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
-            LOG.error(
-                "拒绝无效 Execute worker 配置 worker=%s",
-                getattr(live_worker, "name", "<unknown>"),
-            )
-            return False
-        try:
+            worker_identity(worker)
             resolved_local_command = self._frozen_local_pi_command(worker)
-        except RuntimeError as exc:
-            LOG.error("拒绝未探测的本地 Pi Execute worker=%s error=%s", worker.name, exc)
-            return False
-        if record and record.get("worker_identity") != current_worker_identity:
-            record.update(status="needs_attention", reason="worker_identity_changed")
-            store.save(record)
-            LOG.error("步骤恢复需要检查：原工人配置已改变 项目=%s 步骤=%s", project.project.id, step.id)
-            return False
-
-        if record and record.get("status") in {"submit_pending", "summary_pending", "commit_pending"}:
-            lease_expires_at = record.get("lease_expires_at")
-            release_key = record.get("release_key")
-            if not isinstance(lease_expires_at, str) or not lease_expires_at or not release_key:
-                record.update(status="needs_attention", reason="recovery_authority_incomplete")
-                store.save(record)
-                return False
-            identity = ExecuteIdentity(
-                execution_id=record["execution_id"],
-                project_epoch=record["project_epoch"],
-                generation=record["generation"],
-                lease_expires_at=lease_expires_at,
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError, RecursionError) as exc:
+            LOG.error(
+                "拒绝无效 Execute worker 配置 worker=%s error=%s",
+                getattr(live_worker, "name", "<unknown>"), exc,
             )
-            if self._shutdown_requested:
-                return False
-            expected_submit_digest = None
-            if record["status"] == "submit_pending":
-                # Receipt-only replay binds the original key to a still-current
-                # execution. It cannot create a replacement claim.
-                replay_claim = getattr(self.client, "replay_step_claim_receipt", None)
-                if not callable(replay_claim):
-                    return False
-                expected_submit_digest = self._checkpoint_digest_for_record(store, record)
-                if expected_submit_digest is None:
-                    return False
-                receipt = self._replay_execute_claim_receipt(
-                    replay_claim, record, expected_submit_digest, expected_identity=identity,
-                )
-                if receipt is None or self._checkpoint_digest_for_record(store, record) != expected_submit_digest:
-                    return False
-            try:
-                if self._shutdown_requested or self._project_review_blocks(project.project):
-                    return False
-                tool_recovery_path = self._tool_recovery_path(identity, worker)
-                if self._shutdown_requested or self._project_review_blocks(project.project):
-                    return False
-                cancellation = self._task_cancellation(project.project)
-                future = self.executor.submit(
-                    run_execute_task, self.config, self.client, self.container_manager,
-                    project, record["graph_yaml"], step, worker, identity, release_key,
-                    record["commit_key"], cancellation,
-                    recovery_store=store,
-                    tool_recovery_path=tool_recovery_path,
-                    resolved_local_command=resolved_local_command,
-                    expected_submit_digest=expected_submit_digest,
-                )
-            except Exception:
-                LOG.exception("提交执行恢复任务失败 项目=%s 步骤=%s", project.project.id, step.id)
-                record.update(status="needs_attention", reason="recovery_submit_failed")
-                if expected_submit_digest is None:
-                    store.save(record)
-                else:
-                    store.save_if_digest(record, expected_submit_digest)
-                return False
-            self.futures[future] = RunningTask(
-                project.project.id,
-                "execute",
-                worker.name,
-                cancellation,
-                execution_identity=identity,
-                release_key=release_key,
-                step_id=step.id,
-                intent_id=step.id,
-            )
-            self.runtime_project_ids.add(project.project.id)
-            self._clear_project_log_state(project.project.id)
-            LOG.info("恢复执行提交 项目=%s 步骤=%s 工人=%s", project.project.id, step.id, worker.name)
-            return True
-
-        if (
-            not fresh_claim_allowed
-            and (
-                record is None or record.get("status") != "claim_pending"
-                or record.get("reason") == PROJECT_REVIEW_REQUIRED
-            )
-        ):
             return False
+        if export_yaml is None:
+            export_yaml = self.client.export_project(project.project.id)
 
-        if record is None or record.get("status") != "claim_pending":
-            # Only a selected worker needs a graph; receipt recovery uses its frozen copy.
-            if export_yaml is None:
-                export_yaml = self.client.export_project(project.project.id)
-            record = {
-                **(record or {}),
-                "project_id": project.project.id,
-                "step_id": step.id,
-                "status": "claim_pending",
-                "instance": [project.project.created_at, step.created_at],
-                "worker": worker.name,
-                "worker_identity": current_worker_identity,
-                "submission_key": uuid.uuid4().hex,
-                "claim_project_epoch": project.project.project_epoch,
-                "release_key": uuid.uuid4().hex,
-                "commit_key": (record or {}).get("commit_key", uuid.uuid4().hex),
-                "runtime_seq": (record or {}).get("runtime_seq", 0),
-                "runtime_terminal_recorded": (
-                    record["runtime_terminal_recorded"] if record else False
-                ),
-                "runtime_terminal_key": (record or {}).get(
-                    "runtime_terminal_key", uuid.uuid4().hex
-                ),
-                "cleanup_confirmed": (record or {}).get("cleanup_confirmed", False),
-                "cleanup_event_key": (record or {}).get(
-                    "cleanup_event_key", uuid.uuid4().hex
-                ),
-                "claim_attempts": 0,
-                "session": (record or {}).get("session"),
-                "graph_yaml": (record or {}).get("graph_yaml", export_yaml),
-                "summary_attempts": (record or {}).get("summary_attempts", 0),
-                "commit_attempts": (record or {}).get("commit_attempts", 0),
-                "created_at": (record or {}).get("created_at", time.time()),
-                "retry_after": 0,
-            }
-            if store:
-                store.save(record)  # Claim authority and key are durable before HTTP send.
-
-        record.update(
-            claim_attempts=record.get("claim_attempts", 0) + 1,
-            last_claim_attempt=time.time(),
-            retry_after=0,
-        )
-        if store:
-            store.save(record)
+        submission_key = uuid.uuid4().hex
+        release_key = uuid.uuid4().hex
+        commit_key = uuid.uuid4().hex
         self._clear_log_state(f"project:{project.project.id}:worker:execute")
-        if self._shutdown_requested or self._project_review_blocks(project.project):
+        if self._shutdown_requested:
             return False
-        receipt_digest = None
-        review = getattr(self, "_project_review", None)
-        instance = project_instance(project.project)
-        recheck_at = review.recheck_deadline(instance) if review is not None and fresh_claim_allowed else None
-        if fresh_claim_allowed:
-            claim = self.client.claim_step(
-                project.project.id,
-                step.id,
-                worker.name,
-                record["submission_key"],
-                expected_project_epoch=record["claim_project_epoch"],
-            )
-        else:
-            replay_claim = getattr(
-                self.client, "replay_step_claim_receipt", None,
-            )
-            if not callable(replay_claim):
-                record.update(
-                    status="claim_pending",
-                    reason="claim_receipt_replay_unavailable",
-                    retry_after=time.time()
-                    + max(2, self.config.runtime.interval + 1),
-                )
-                if store:
-                    store.save(record)
-                return False
-            receipt_digest = self._checkpoint_digest_for_record(store, record)
-            if receipt_digest is None:
-                return False
-            claim = self._replay_execute_claim_receipt(replay_claim, record, receipt_digest)
-            if claim is None:
-                return False
+        claim = self.client.claim_step(
+            project.project.id,
+            step.id,
+            worker.name,
+            submission_key,
+            expected_project_epoch=project.project.project_epoch,
+        )
         if not claim.ok:
-            uncertain = claim.status_code == 0 or claim.uncertain or claim.status_code >= 500
-            detail = claim.data.get("detail", claim.data) if isinstance(claim.data, dict) else None
-            code = detail.get("code") if isinstance(detail, dict) else None
-            if (refusal := self._record_project_review_refusal(instance, claim)) is not None:
-                self._record_claim_review_denial(record, refusal, uncertain=claim.uncertain)
-                record["last_claim_status"] = claim.status_code
-            elif uncertain:
-                delay = (
-                    0
-                    if claim.status_code and claim.uncertain
-                    else min(60, 2 ** min(record.get("claim_attempts", 1), 5))
-                )
-                record.update(
-                    status="claim_pending",
-                    reason="claim_outcome_uncertain",
-                    last_claim_status=claim.status_code,
-                    retry_after=time.time() + delay,
-                )
-            elif (
-                not fresh_claim_allowed
-                and (
-                    (
-                        claim.status_code == 409
-                        and code == "CLAIM_RECEIPT_NOT_FOUND"
-                    )
-                    or claim.status_code == 404
-                )
-            ):
-                record.update(
-                    status="claim_pending",
-                    reason=(
-                        "claim_receipt_not_committed"
-                        if claim.status_code == 409
-                        else "claim_receipt_replay_unsupported"
-                    ),
-                    last_claim_status=claim.status_code,
-                    retry_after=time.time()
-                    + max(2, self.config.runtime.interval + 1),
-                )
-            elif fresh_claim_allowed and claim.status_code == 409 and code == "PROJECT_EPOCH_CONFLICT":
-                # Keep the key and its original epoch until the next projection
-                # can safely roll this pre-claim journal forward.
-                record.update(
-                    status="claim_pending",
-                    reason="stale_project_epoch",
-                    last_claim_status=claim.status_code,
-                    retry_after=0,
-                )
-            elif claim.status_code == 409 and code == "ACTIVE_DECISION":
-                record.update(
-                    status="claim_pending",
-                    reason="active_decision",
-                    last_claim_status=claim.status_code,
-                    retry_after=time.time()
-                    + min(60, 2 ** min(record.get("claim_attempts", 1), 5)),
-                )
-            else:
-                record.update(
-                    status="needs_attention",
-                    reason="claim_rejected",
-                    last_claim_status=claim.status_code,
-                    retry_after=0,
-                )
-            if receipt_digest is not None:
-                store.save_if_digest(record, receipt_digest)
-            elif store:
-                store.save(record)
             return False
         try:
             identity = ExecuteIdentity.from_headers(claim.headers)
         except ValueError:
-            record.update(status="claim_pending", reason="claim_identity_unreadable")
-            if store:
-                store.save(record)
             LOG.error(
-                "执行 claim 缺少有效身份；保留原 key 重试 项目=%s 步骤=%s",
-                project.project.id,
-                step.id,
+                "执行 claim 缺少有效身份 项目=%s 步骤=%s",
+                project.project.id, step.id,
             )
             return False
-
-        original_identity = (
-            record.get("execution_id"),
-            record.get("project_epoch"),
-            record.get("generation"),
-        )
-        acquired_identity = (
-            identity.execution_id,
-            identity.project_epoch,
-            identity.generation,
-        )
-        release_key = record["release_key"]
-        if (
-            identity.project_epoch != record["claim_project_epoch"]
-            or (original_identity[0] is not None and original_identity != acquired_identity)
-        ):
-            release = self._best_effort_release(
+        if identity.project_epoch != project.project.project_epoch:
+            self._best_effort_release(
                 project.project.id, step.id, worker.name, identity, release_key,
             )
-            record.update(
-                status="needs_attention",
-                reason="execution_identity_changed",
-                acquired_execution_identity={
-                    "execution_id": identity.execution_id,
-                    "project_epoch": identity.project_epoch,
-                    "generation": identity.generation,
-                },
-                release_outcome={"status_code": release.status_code, "uncertain": release.uncertain},
-            )
-            if store:
-                store.save(record)
-            if release.ok:
-                LOG.error("步骤恢复需要检查：新执行已精确释放 项目=%s 步骤=%s", project.project.id, step.id)
-            else:
-                LOG.error(
-                    "步骤恢复需要检查：新执行释放未确认 项目=%s 步骤=%s 状态=%s 不确定=%s",
-                    project.project.id, step.id, release.status_code, release.uncertain,
-                )
-            return False
-
-        if recheck_at is not None and claim.headers.get("X-Rabbit-Receipt-Replayed") == "false":
-            review.confirm_recheck(instance, recheck_at)
-        record.update(
-            status="submit_pending",
-            execution_id=identity.execution_id,
-            project_epoch=identity.project_epoch,
-            generation=identity.generation,
-            lease_expires_at=identity.lease_expires_at,
-        )
-        expected_submit_digest = None
-        if store:
-            # Bind the accepted identity before task submission.
-            if receipt_digest is None:
-                store.save(record)
-            elif not store.save_if_digest(record, receipt_digest):
-                return False
-            if self._shutdown_requested:
-                return False
-            expected_submit_digest = self._checkpoint_digest_for_record(store, record)
-            if expected_submit_digest is None:
-                return False
-        if self._shutdown_requested or self._project_review_blocks(project.project):
             return False
         try:
-            tool_recovery_path = self._tool_recovery_path(identity, worker)
-            if self._shutdown_requested or self._project_review_blocks(project.project):
-                return False
             cancellation = self._task_cancellation(project.project)
             future = self.executor.submit(
-                run_execute_task, self.config, self.client, self.container_manager,
-                project, record["graph_yaml"], step, worker, identity, release_key,
-                record["commit_key"], cancellation,
-                tool_recovery_path=tool_recovery_path,
+                run_execute_task,
+                self.config,
+                self.client,
+                self.container_manager,
+                project,
+                export_yaml,
+                step,
+                worker,
+                identity,
+                release_key,
+                commit_key,
+                cancellation,
+                recovery_store=getattr(self, "step_recovery", None),
+                tool_recovery_path=self._tool_recovery_path(identity, worker),
                 resolved_local_command=resolved_local_command,
-                **({
-                    "recovery_store": store,
-                    "expected_submit_digest": expected_submit_digest,
-                } if store else {}),
             )
         except Exception:
             LOG.exception("提交执行任务失败 项目=%s 步骤=%s", project.project.id, step.id)
-            release = self._best_effort_release(
+            self._best_effort_release(
                 project.project.id, step.id, worker.name, identity, release_key,
             )
-            record.update(
-                status="needs_attention",
-                reason="executor_submit_failed",
-                release_outcome={"status_code": release.status_code, "uncertain": release.uncertain},
-            )
-            if store:
-                store.save(record)
             return False
         self.futures[future] = RunningTask(
             project.project.id,
@@ -3248,22 +2247,11 @@ class DispatcherLoop:
         )
         self.runtime_project_ids.add(project.project.id)
         self._clear_project_log_state(project.project.id)
-        LOG.info("派发执行 项目=%s 步骤=%s 工人=%s", project.project.id, step.id, worker.name)
+        LOG.info(
+            "派发执行 项目=%s 步骤=%s 工人=%s",
+            project.project.id, step.id, worker.name,
+        )
         return True
-
-    def _step_generation_for_recovery(
-        self, project_id: str, step: Step,
-    ) -> int | None:
-        for attribute in (
-            "_scheduling_step_generations",
-            "_scheduling_ordinary_step_generations",
-        ):
-            generation_views = getattr(self, attribute, None)
-            if isinstance(generation_views, dict):
-                generation = generation_views.get(project_id, {}).get(step.id)
-                if type(generation) is int:
-                    return generation
-        return None
 
     def _normalize_execute_recovery_epoch(
         self,
@@ -3271,332 +2259,22 @@ class DispatcherLoop:
         step: Step,
         record: dict | None,
     ) -> dict | None:
+        """Discard a journal that is not owned by a live local task.
+
+        Journals carry no recovery or admission authority. Server generation
+        fencing decides whether a later claim is safe.
+        """
         if record is None:
             return None
-        # Isolation sentinels are non-rolling admission fences. They deliberately
-        # carry no claim epoch and must remain byte-exact until explicit repair.
-        if record.get("reason") == "checkpoint_identity_isolated":
-            return record
-        store = self.step_recovery
-        current_epoch = project.project.project_epoch
-        pre_claim = record.get("execution_id") is None
-        observed_epoch = (
-            record.get("claim_project_epoch")
-            if pre_claim
-            else record.get("project_epoch")
-        )
-        if observed_epoch is None and pre_claim and record.get("status") == "claim_pending":
-            # Pre-upgrade claims never launched a process without a server identity.
-            # Bind them to the epoch in which they are first retried after upgrade.
-            expected_digest = self._checkpoint_digest_for_record(store, record)
-            if expected_digest is None:
-                return {
-                    **record,
-                    "status": "needs_attention",
-                    "reason": "checkpoint_changed_during_normalization",
-                    "retry_after": 0,
-                }
-            updated = {**record, "claim_project_epoch": current_epoch}
-            if self._save_checkpoint_if_current(
-                store, updated, expected_digest,
-            ) is None:
-                return {
-                    **record,
-                    "status": "needs_attention",
-                    "reason": "checkpoint_changed_during_normalization",
-                    "retry_after": 0,
-                }
-            return updated
-
-        step_generation = self._step_generation_for_recovery(
-            project.project.id, step,
-        )
-        payload_commit_attention = (
-            record.get("status") == "needs_attention"
-            and record.get("payload") is not None
-            and record.get("execution_id") is not None
-        )
-        if payload_commit_attention:
-            expected_digest = self._checkpoint_digest_for_record(store, record)
-            if expected_digest is None:
-                return {
-                    **record,
-                    "status": "needs_attention",
-                    "reason": "checkpoint_changed_during_normalization",
-                    "retry_after": 0,
-                }
-            try:
-                validate_execute_payload({"accepted": True, "data": record.get("payload")})
-            except (TypeError, ValueError):
-                archive_result = store.archive_if_digest(
-                    project.project.id, step.id, expected_digest,
-                )
-                if archive_result in {"archived", "absent"}:
-                    return None
-                return {
-                    **record,
-                    "status": "needs_attention",
-                    "reason": "checkpoint_changed_during_normalization",
-                    "retry_after": 0,
-                }
-            record_generation = record.get("generation")
-            stale_payload = (
-                type(step_generation) is int
-                and type(record_generation) is int
-                and step_generation > record_generation
-            )
-            current_payload_execution = False
-            if step.worker is not None and step.worker == record.get("worker"):
-                try:
-                    identity = ExecuteIdentity.from_headers({
-                        "X-Rabbit-Execution-Id": record["execution_id"],
-                        "X-Rabbit-Project-Epoch": str(record["project_epoch"]),
-                        "X-Rabbit-Generation": str(record["generation"]),
-                        "X-Rabbit-Lease-Expires-At": record["lease_expires_at"],
-                    })
-                    observation = self.client.get_execute_execution_state(
-                        project.project.id, step.id, identity,
-                    )
-                except (AttributeError, KeyError, TypeError, ValueError):
-                    observation = None
-                state = (
-                    observation.data
-                    if observation is not None and observation.ok and not observation.uncertain
-                    else None
-                )
-                current_payload_execution = bool(
-                    isinstance(state, ExecuteExecutionState)
-                    and state.current
-                    and state.project_id == project.project.id
-                    and state.step_id == step.id
-                    and state.execution_id == identity.execution_id
-                    and state.project_epoch == identity.project_epoch
-                    and state.generation == identity.generation
-                )
-            open_payload_target = (
-                project.project.status == "active"
-                and step.worker in (None, record.get("worker"))
-                and step.to is None
-                and step.concluded_at is None
-                and not step.abandoned
-                and (step.worker is None or current_payload_execution)
-            )
-            idle_payload_generation_current = (
-                type(step_generation) is int
-                and type(record_generation) is int
-                and step_generation <= record_generation
-                and step.worker is None
-            )
-            if stale_payload or step_generation is not None and not open_payload_target:
-                archive_result = store.archive_if_digest(
-                    project.project.id, step.id, expected_digest,
-                )
-                if archive_result in {"archived", "absent"}:
-                    return None
-                return {
-                    **record,
-                    "status": "needs_attention",
-                    "reason": "checkpoint_changed_during_normalization",
-                    "retry_after": 0,
-                }
-            if open_payload_target and (
-                idle_payload_generation_current or current_payload_execution
-            ):
-                updated = {
-                    **record,
-                    "status": "commit_pending",
-                    "retry_after": 0,
-                }
-                updated.pop("reason", None)
-                if self._save_checkpoint_if_current(
-                    store, updated, expected_digest,
-                ) is None:
-                    return {
-                        **record,
-                        "status": "needs_attention",
-                        "reason": "checkpoint_changed_during_normalization",
-                        "retry_after": 0,
-                    }
-                return updated
-
-        terminal_failure_lane = (
-            record.get("status") in {"needs_attention", "done"}
-            and isinstance(record.get("execution_id"), str)
-            and bool(record["execution_id"])
-            and type(record.get("generation")) is int
-            and record.get("runtime_terminal_recorded") is True
-            and record.get("last_outcome") in {
-                "cancelled", "failed", "unhealthy", "rejected",
-                "needs_attention", PROJECT_REVIEW_REQUIRED,
-            }
-            and record.get("sdk_domain_finished") is not True
-            and record.get("payload") is None
-        )
-        automatic_retry_authority = (
-            project.project.status == "active"
-            and step.worker is None
-            and step.to is None
-            and step.concluded_at is None
-            and not step.abandoned
-            and step.id not in project.reconciliation_required_step_ids
-            and step_generation is not None
-            and type(record.get("generation")) is int
-            and step_generation >= record["generation"] + 2
-            and terminal_failure_lane
-        )
-        if automatic_retry_authority:
-            # The server's g+2 projection is cleanup authority for normal
-            # records and the explicit cutover authority for V22 legacy rows.
-            expected_digest = self._checkpoint_digest_for_record(store, record)
-            if expected_digest is not None:
-                archive_result = store.archive_if_digest(
-                    project.project.id, step.id, expected_digest,
-                )
-                if archive_result in {"archived", "absent"}:
-                    LOG.info(
-                        "清理确认后重新领取步骤 项目=%s 步骤=%s 旧generation=%s 新generation=%s",
-                        project.project.id, step.id, record["generation"], step_generation,
-                    )
-                    return None
-            return {
-                **record,
-                "status": "needs_attention",
-                "reason": "checkpoint_changed_during_normalization",
-                "retry_after": 0,
-            }
-
-        pre_claim_generation = record.get("generation")
-        if pre_claim_generation is None:
-            pre_claim_generation = record.get("claim_project_epoch")
-        pre_claim_generation_advanced = (
-            step_generation is not None
-            and (
-                type(pre_claim_generation) is int
-                and pre_claim_generation >= 0
-                and step_generation >= pre_claim_generation + 2
-                or pre_claim_generation is None
-                and step_generation >= 2
-            )
-        )
-        pre_claim_retry_authority = (
-            record.get("status") == "needs_attention"
-            and record.get("execution_id") is None
-            and project.project.status == "active"
-            and step.worker is None
-            and step.to is None
-            and step.concluded_at is None
-            and not step.abandoned
-            and step.id not in project.reconciliation_required_step_ids
-            and pre_claim_generation_advanced
-        )
-        if pre_claim_retry_authority:
-            expected_digest = self._checkpoint_digest_for_record(store, record)
-            if expected_digest is not None:
-                archive_result = store.archive_if_digest(
-                    project.project.id, step.id, expected_digest,
-                )
-                if archive_result in {"archived", "absent"}:
-                    LOG.info(
-                        "领取前恢复记录过期，重新领取步骤 项目=%s 步骤=%s 旧generation=%s 新generation=%s",
-                        project.project.id, step.id, pre_claim_generation, step_generation,
-                    )
-                    return None
-            return {
-                **record,
-                "status": "needs_attention",
-                "reason": "checkpoint_changed_during_normalization",
-                "retry_after": 0,
-            }
-
-        if type(observed_epoch) is int and observed_epoch == current_epoch:
-            return record
-
-        expected_digest = self._checkpoint_digest_for_record(store, record)
-        if expected_digest is None:
-            return {
-                **record,
-                "status": "needs_attention",
-                "reason": "checkpoint_changed_during_normalization",
-                "retry_after": 0,
-            }
-        if (
-            not pre_claim
-            and type(record.get("generation")) is int
-            and type(observed_epoch) is int
-            and current_epoch >= observed_epoch + 2
-            and step_generation is None
-        ):
-            blocked = dict(record)
-            blocked.update(
-                status="needs_attention",
-                reason="scheduling_generation_unavailable",
-                retry_after=0,
-            )
-            return blocked
-
-        fresh_retry_allowed = (
-            type(observed_epoch) is int
-            and observed_epoch >= 0
-            and current_epoch >= observed_epoch + 2
-            and project.project.status == "active"
-            and step.worker is None
-            and step.to is None
-            and step.concluded_at is None
-            and not step.abandoned
-            and (
-                pre_claim
-                or type(record.get("generation")) is int
-                and step_generation is not None
-                and step_generation >= record["generation"] + 2
-            )
-            and record.get("status") in {
-                "claim_pending", "submit_pending", "running", "summary_pending",
-                "runtime_event_pending", "cleanup_event_pending", "needs_attention", "done",
-            }
-            and record.get("sdk_domain_finished") is not True
-        )
-        if fresh_retry_allowed:
-            # Explicit retry-safe approval advanced the Step generation. Keep
-            # any frozen payload only in the archived checkpoint as evidence;
-            # it must never be replayed under this fresh authority.
-            archive_result = store.archive_if_digest(
-                project.project.id, step.id, expected_digest,
-            )
-            if archive_result == "archived":
-                LOG.info(
-                    "安全恢复后重新领取步骤 项目=%s 步骤=%s 旧epoch=%s 新epoch=%s",
-                    project.project.id, step.id, observed_epoch, current_epoch,
-                )
-                return None
-            if archive_result == "absent":
-                return None
-            return {
-                **record,
-                "status": "needs_attention",
-                "reason": "checkpoint_changed_during_normalization",
-                "retry_after": 0,
-            }
-
-        updated = {
-            **record,
-            "status": "needs_attention",
-            "reason": "stale_project_epoch",
-            "retry_after": 0,
+        active_ids = {
+            identity.execution_id
+            for task in self.futures.values()
+            if (identity := task.execution_identity) is not None
         }
-        if self._save_checkpoint_if_current(
-            store, updated, expected_digest,
-        ) is None:
-            return {
-                **record,
-                "status": "needs_attention",
-                "reason": "checkpoint_changed_during_normalization",
-                "retry_after": 0,
-            }
-        LOG.error(
-            "步骤恢复epoch过期，禁止继续旧进程 项目=%s 步骤=%s 记录epoch=%s 当前epoch=%s",
-            project.project.id, step.id, observed_epoch, current_epoch,
-        )
-        return updated
+        if record.get("execution_id") in active_ids:
+            return record
+        self.step_recovery.delete(project.project.id, step.id)
+        return None
 
     def _step_ready(
         self, project_id: str, step_id: str, *, project=None, step=None,
@@ -3605,36 +2283,14 @@ class DispatcherLoop:
         store = getattr(self, "step_recovery", None)
         if store is None:
             return True
-        record = store.for_step(project, step) if project is not None else store.load(project_id, step_id)
-        if record and record.get("status") == "commit_pending":
-            # Commit replay is scheduler-wide phase-owned work and must never be
-            # normalized or admitted by ordinary active-project fallback.
-            return False
+        record = (
+            store.for_step(project, step)
+            if project is not None and step is not None
+            else store.load(project_id, step_id)
+        )
         if project is not None and step is not None:
             record = self._normalize_execute_recovery_epoch(project, step, record)
-        if record and record.get("status") == "commit_pending":
-            return False
-        if record and record.get("reason") == "checkpoint_changed_during_normalization":
-            return False
-        if record and record.get("status") in {
-            "runtime_event_pending", "cleanup_event_pending",
-        }:
-            return False
-        ready = store.eligible(record)
-        if record and not ready and record.get("status") in {"needs_attention", "running"}:
-            self._log_changed(f"recovery:{project_id}:{step_id}", logging.ERROR,
-                "步骤恢复状态存在歧义，禁止自动重跑 项目=%s 步骤=%s 状态=%s",
-                project_id, step_id, record["status"])
-        if record and ready and not any(w.name == record.get("worker") for w in self.config.workers):
-            self._log_changed(f"recovery:{project_id}:{step_id}", logging.ERROR,
-                "步骤恢复缺少原工人 项目=%s 步骤=%s", project_id, step_id)
-            return False
-        if ready and require_available_worker and record and record["status"] == "claim_pending":
-            return self._claim_pending_worker_available(project_id, record)
-        return ready
-
-    def _claim_pending_worker_available(self, project_id: str, record: dict) -> bool:
-        return self._select_worker(project_id, "execute", preferred_worker=record["worker"]).worker is not None
+        return record is None
 
     def _project_running_execute_tasks(self, project_id: str) -> Iterator[RunningTask]:
         return (

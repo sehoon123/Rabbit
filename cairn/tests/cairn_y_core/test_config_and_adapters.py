@@ -551,12 +551,7 @@ def test_codex_driver_execute_argv_passes_model_endpoint_and_prompt() -> None:
     assert argv[-2:] == ["--", "prompt"]
 
 
-def test_decide_drivers_expose_full_tools() -> None:
-    """The Decide role is prompt-controlled, not harness-restricted.
-
-    The decide.md prompt directs the model to plan without executing.
-    The driver must not remove tools as a harness-level constraint.
-    """
+def test_decide_drivers_remove_world_mutating_tools() -> None:
     pi_worker = WorkerConfig.model_validate(
         {
             "name": "pi-worker",
@@ -574,7 +569,7 @@ def test_decide_drivers_expose_full_tools() -> None:
     )
     pi_argv = PiDriver().build_decide(pi_worker, "prompt", None).argv
     tools_index = pi_argv.index("--tools")
-    assert "bash" in pi_argv[tools_index + 1]
+    assert pi_argv[tools_index + 1] == "read"
 
     codex_worker = WorkerConfig.model_validate(
         {
@@ -623,31 +618,6 @@ def test_dispatch_startup_validation_does_not_render_secret_input(tmp_path, monk
     assert sentinel not in result.output
 
 
-def test_pre_upgrade_cli_commit_pending_identity_remains_eligible(tmp_path) -> None:
-    worker = make_config().workers[0]
-    legacy = [worker.name, worker.type, {key: worker.env.get(key) for key in
-              ("PI_MODEL", "PI_BASE_URL", "PI_PROVIDER_API", "PI_CLI")}]
-    legacy_digest = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
-    project = make_project(steps=[make_step()])
-    step = project.steps[0]
-    identity = make_execute_identity()
-    record = {
-        "project_id": project.project.id, "step_id": step.id,
-        "status": "commit_pending", "instance": [project.project.created_at, step.created_at],
-        "execution_id": identity.execution_id, "project_epoch": identity.project_epoch,
-        "generation": identity.generation, "lease_expires_at": identity.lease_expires_at,
-        "worker": worker.name, "worker_identity": legacy_digest,
-        "commit_key": "pre-upgrade-commit", "release_key": "pre-upgrade-release",
-        "runtime_seq": 0, "runtime_terminal_recorded": False,
-        "runtime_terminal_key": "pre-upgrade-runtime", "created_at": time.time(),
-        "payload": {"description": "pre-upgrade result"}, "retry_after": 0,
-    }
-    store = StepRecoveryStore(tmp_path / "recovery")
-    store.save(record)
-    loaded = store.for_step(project, step)
-
-    assert loaded is not None and store.eligible(loaded)
-    assert loaded["worker_identity"] == worker_identity(worker)
 
 
 def test_sdk_tool_recovery_store_is_isolated_per_execution(tmp_path) -> None:

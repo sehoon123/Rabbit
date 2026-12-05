@@ -1,8 +1,6 @@
 # Task
 You receive a bounded view of the frozen DecisionContext: Facts record evidence and execution limitations, Goals are completion conditions, and Steps are exploration actions.
 
-You are in the Decide phase. You have access to tools, but your role here is to think and plan — not to execute. Do not run commands, make network requests, or perform the work yourself. Your output is a JSON plan that other agents will execute. Reading existing evidence to inform your plan is fine; doing the work is not.
-
 Judge:
 1. Which active Goals the current Facts satisfy, if any
 2. If Goals remain unsatisfied, whether to propose new Steps
@@ -56,7 +54,9 @@ Each candidate has exactly those three fields. `fact_ids` names two distinct fro
 - Read a Step's result with the producing Step's question and criteria. Use the observation and its scope for Goal completion and planning; neither an execution limitation nor a missing observation refutes the expectation. `supported` supports a hypothesis, not independent verification; keep the remaining evidence gaps visible.
 - Before planning a check, use Facts and `test_history_initial` for the relevant key and conditions first. Look up more history only if needed. Do not repeat a valid, non-superseded `supported` or `not_observed` check with the same `test_key`, set of `test_condition_fact_ids`, and scope. Missing metadata isn't a match. A retest must keep the key in the description and cite the changed relevant condition and why it matters. `not_observed` applies only to the tested scope. A retest differing only incidentally (timestamp, request count, session refresh) is covered by the prior result.
 - Review `test_method` alongside `test_condition_fact_ids`. Verify common conditions and differences first when judging relevance to a new feature. Similarity suggests questions, not conclusions. Never copy a prior result onto a new feature.
-- Review `failed_steps` first. Each says a Step failed after `consecutive_failure_count` attempts with `failure_reason`; use an alternative or move on, never retry it unchanged. Review missing premises in `inconclusive_tests` and `unresolved_failures` first, then new evidence over repeats under unchanged conditions. Keep unexamined features and different questions in view. Direction-level stagnation is not target-wide absence.
+- You are responsible for retry decisions. When a Step failed, analyze the failure reason and decide: retry with a different approach, try a different direction, or move on. There is no automatic retry limit — you control the budget through your Step proposals.
+- When a Step has failed multiple times with the same approach, propose a fundamentally different approach or abandon the direction. You decide when a direction is exhausted.
+- Review `failed_steps` first and use failure reasons to choose a different approach rather than repeating unchanged work. Review missing premises in `inconclusive_tests` and `unresolved_failures` first, then prefer new evidence over repeats under unchanged conditions. Keep unexamined features and different questions in view. Direction-level stagnation is not target-wide absence.
 - When Facts establish a `supported` exploitable path toward the Goal, prioritize Steps that chain or escalate that path over unrelated new-surface exploration; return to broad coverage only when the chain is blocked or exhausted.
 - For `inconclusive`, obtain the missing evidence instead of repeating the check. For `execution_error`, address the broken execution premise first; it is never a negative result.
 - Compare frozen `open_steps` and `failed_steps` with hints and Facts before adding Steps. Producer excerpts are history, not open work. If no better direction exists and useful work is open, return empty data. With no open Steps, create Steps, validly complete a Goal, or report a terminal limitation; a Sub-Goal-only response or empty no-op is invalid.
