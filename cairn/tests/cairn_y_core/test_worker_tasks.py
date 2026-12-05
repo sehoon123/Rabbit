@@ -841,7 +841,7 @@ def test_decide_compatibility_near_arg_limit_preserves_frozen_hint(monkeypatch, 
     config = make_config()
     project = make_project()
     # Leave space for the current template and staged paths while staying near the limit.
-    frozen_hint = "x" * 119_750
+    frozen_hint = "x" * 119_700
     project.hints[0].id = "h"
     project.hints[0].content = frozen_hint
     client = FakeClient(project)

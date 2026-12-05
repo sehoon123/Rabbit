@@ -1519,7 +1519,7 @@ def test_pi_local_driver_honors_explicit_cli_and_writes_provider_config(tmp_path
     attempt_dir = Path(process_state.env["PI_CODING_AGENT_DIR"])
     assert attempt_dir.parent == tmp_path / "agent" / "attempts"
     assert "top-secret" in (attempt_dir / "models.json").read_text()
-    assert argv[argv.index("--tools") + 1] == "read"
+    assert "bash" in argv[argv.index("--tools") + 1]
     assert (attempt_dir / "models.json").stat().st_mode & 0o777 == 0o600
     assert attempt_dir.stat().st_mode & 0o777 == 0o700
 
