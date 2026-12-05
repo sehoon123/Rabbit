@@ -2406,12 +2406,15 @@ def test_automatic_retry_archives_terminal_failure_only_after_server_g_plus_two(
     assert len(list(store.root.glob("archived-*.json"))) == 1
 
 
-def test_v22_migrated_terminal_checkpoint_archives_without_cleanup_marker(tmp_path) -> None:
+def test_v22_migrated_terminal_checkpoint_without_cleanup_marker_with_retained_session_archives(
+    tmp_path,
+) -> None:
     step = make_step().model_copy(update={"worker": None})
     project = make_project(steps=[step])
     store = StepRecoveryStore(tmp_path / "migrated-retry")
     record = _failed_terminal_recovery_record(project, step)
     record["cleanup_confirmed"] = False
+    record["session"] = "retained-provider-session"
     store.save(record)
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = make_config()

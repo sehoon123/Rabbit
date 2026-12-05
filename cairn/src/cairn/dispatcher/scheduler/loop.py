@@ -3297,7 +3297,6 @@ class DispatcherLoop:
             }
             and record.get("sdk_domain_finished") is not True
             and record.get("payload") is None
-            and record.get("session") is None
         )
         automatic_retry_authority = (
             project.project.status == "active"
