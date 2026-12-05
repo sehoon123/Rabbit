@@ -666,10 +666,19 @@ def _run_execute_task(config, client, container_manager, project, export_yaml, s
     if result in {_SUMMARY_ADMISSION_RETRY, _RECOVERY_AUTHORITY_LOST}:
         # The pre-launch gate may have failed after the summary attempt was saved.
         attempts = max(prior_summary_attempts + 1, record.get("summary_attempts", 0))
-        reason = None
         if result == _RECOVERY_AUTHORITY_LOST:
-            reason = result
-        elif attempts >= config.tasks.execute.recovery_attempts:
+            try:
+                best_effort_release(client, pid, step.id, worker.name, identity, release_key)
+            except Exception:
+                LOG.exception("Execute admission release failed project=%s step=%s", pid, step.id)
+            recovery_store.archive(pid, step.id)
+            LOG.info(
+                "步骤恢复权限已转移，归档本地记录 项目=%s 步骤=%s 尝试=%s",
+                pid, step.id, attempts,
+            )
+            return "failed"
+        reason = None
+        if attempts >= config.tasks.execute.recovery_attempts:
             reason = "recovery_attempts_exhausted"
         if reason is None:
             # Releasing here would fence the identity that the next cycle needs.
@@ -863,7 +872,9 @@ def _run_pi_sdk_task(
     if cancellation.is_cancelled or not lease.admit() or cancellation.is_cancelled:
         if project_review_blocks_work(cancellation, lease):
             return PROJECT_REVIEW_REQUIRED
-        if pristine_submission and not cancellation.is_cancelled and not _execute_heartbeat_authority_lost(lease):
+        if not cancellation.is_cancelled and _execute_heartbeat_authority_lost(lease):
+            return _RECOVERY_AUTHORITY_LOST
+        if pristine_submission and not cancellation.is_cancelled:
             return _SUBMIT_ADMISSION_RETRY
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
@@ -1048,6 +1059,8 @@ def _run_pi_sdk_task(
         )
         if domain_finished:
             return "success"
+        if not cancellation.is_cancelled and _execute_heartbeat_authority_lost(lease):
+            return _RECOVERY_AUTHORITY_LOST
         best_effort_release(
             client, project.project.id, step.id, worker.name, identity, release_key,
         )
@@ -1079,10 +1092,6 @@ def _run_pi_sdk_task(
 def _execute_heartbeat_authority_lost(lease: HeartbeatLease) -> bool:
     failure = lease.failure
     return failure is not None and is_definitive_heartbeat_rejection(failure)
-
-
-def _summary_admission_failure(lease: HeartbeatLease) -> str:
-    return _RECOVERY_AUTHORITY_LOST if _execute_heartbeat_authority_lost(lease) else _SUMMARY_ADMISSION_RETRY
 
 
 def _has_saved_summary(recovery: dict | None) -> bool:
@@ -1146,9 +1155,11 @@ def _run_execute_task_once(
         if project_review_blocks_work(cancellation, lease):
             return PROJECT_REVIEW_REQUIRED
         if not cancellation.is_cancelled:
+            if _execute_heartbeat_authority_lost(lease):
+                return _RECOVERY_AUTHORITY_LOST
             if _has_saved_summary(recovery):
-                return _summary_admission_failure(lease)
-            if pristine_submission and not _execute_heartbeat_authority_lost(lease):
+                return _SUMMARY_ADMISSION_RETRY
+            if pristine_submission:
                 return _SUBMIT_ADMISSION_RETRY
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
@@ -1191,6 +1202,8 @@ def _run_execute_task_once(
                 best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
                 return "cancelled"
             if lease.failure is not None:
+                if _execute_heartbeat_authority_lost(lease):
+                    return _RECOVERY_AUTHORITY_LOST
                 best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
                 return lease_failure_outcome(lease)
             if not health.ok:
@@ -1289,6 +1302,8 @@ def _run_execute_task_once(
             best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
             return "needs_attention"
         if lease.failure is not None:
+            if _execute_heartbeat_authority_lost(lease):
+                return _RECOVERY_AUTHORITY_LOST
             best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
             return lease_failure_outcome(lease)
         if not did_timeout(first) and first.returncode == 0:
@@ -1354,8 +1369,11 @@ def _run_execute_task_once(
     except WorkerProcessAdmissionError:
         if project_review_blocks_work(cancellation, lease):
             return PROJECT_REVIEW_REQUIRED
-        if _has_saved_summary(recovery) and lease.failure is not None and not cancellation.is_cancelled:
-            return _summary_admission_failure(lease)
+        if lease.failure is not None and not cancellation.is_cancelled:
+            if _execute_heartbeat_authority_lost(lease):
+                return _RECOVERY_AUTHORITY_LOST
+            if _has_saved_summary(recovery):
+                return _SUMMARY_ADMISSION_RETRY
         best_effort_release(client, project.project.id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
     except Exception:
@@ -1437,8 +1455,11 @@ def _try_conclude_fallback(
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "failed"
     if lease.failure is not None or cancellation.is_cancelled:
-        if _has_saved_summary(recovery) and not cancellation.is_cancelled:
-            return _summary_admission_failure(lease)
+        if not cancellation.is_cancelled:
+            if _execute_heartbeat_authority_lost(lease):
+                return _RECOVERY_AUTHORITY_LOST
+            if _has_saved_summary(recovery):
+                return _SUMMARY_ADMISSION_RETRY
         best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
         return "cancelled" if cancellation.is_cancelled else lease_failure_outcome(lease)
 
@@ -1551,6 +1572,8 @@ def _try_conclude_fallback(
             best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
             return "cancelled"
         if lease.failure is not None:
+            if _execute_heartbeat_authority_lost(lease):
+                return _RECOVERY_AUTHORITY_LOST
             best_effort_release(client, project_id, step.id, worker.name, identity, release_key)
             return lease_failure_outcome(lease)
         if did_timeout(result) or result.returncode != 0:

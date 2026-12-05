@@ -1810,7 +1810,7 @@ def _failed_terminal_recovery_record(project, step, *, project_epoch: int = 0) -
     return record
 
 
-def test_execute_summary_pending_server_cancelled_is_admitted_only_once(tmp_path, monkeypatch) -> None:
+def test_execute_authority_lost_archives_journal_and_allows_cleanup_reclaim(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(db, "_db_path", None)
     db.migrate(tmp_path / "cairn.db")
     headers = configure_authenticated_test_client(monkeypatch)
@@ -1895,16 +1895,35 @@ def test_execute_summary_pending_server_cancelled_is_admitted_only_once(tmp_path
             loop.futures.clear()
             now += 301
 
+        terminal = client.record_runtime_event(
+            pid, identity, 1, "runtime_terminal",
+            {"outcome": "failed", "exit_code": None, "reason": "authority_transferred"},
+            "cleanup-terminal",
+        )
+        cleanup_result = client.record_runtime_event(
+            pid, identity, 2, "cleanup_confirmed",
+            {
+                "supervisor_id": "host-supervisor", "processes_remaining": 0,
+                "reaped": True, "pipes_drained": True,
+                "note": "process tree observed stopped",
+            },
+            "cleanup-confirmed",
+        )
+        reclaimed = client.claim_step(
+            pid, sid, worker.name, "reclaim", expected_project_epoch=identity.project_epoch,
+        )
+
     assert heartbeats == [409]
-    assert outcomes == ["needs_attention"]
-    saved = store.load(pid, sid)
-    assert saved["status"] == "runtime_event_pending"
-    assert saved["post_event_status"] == "needs_attention"
-    assert saved["reason"] == "recovery_authority_lost"
-    assert saved["summary_attempts"] == 1
-    assert saved["retry_after"] == 0
-    assert saved["cleanup_observation"] == cleanup
-    assert saved["release_outcome"] == {"status_code": 409, "uncertain": False}
+    assert outcomes == ["failed"]
+    assert terminal.ok and cleanup_result.ok
+    assert reclaimed.ok
+    assert ExecuteIdentity.from_headers(reclaimed.headers).generation == identity.generation + 3
+    assert store.load(pid, sid) is None
+    [archive] = store.root.glob("archived-*.json")
+    archived = json.loads(archive.read_text())
+    assert archived["status"] == "summary_pending"
+    assert archived["summary_attempts"] == 0
+    assert archived["cleanup_observation"] == cleanup
 
 
 def test_stopped_summary_recovery_prepares_terminal_and_cleanup_delivery(tmp_path) -> None:

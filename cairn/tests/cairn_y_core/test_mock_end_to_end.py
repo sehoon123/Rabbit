@@ -2223,10 +2223,11 @@ def test_execute_submit_pending_rechecks_claim_after_cas_and_at_process_admissio
         assert outcome == "failed"
         assert heartbeat_codes == ([409] if lease_loss == "before-cas" else [200, 409])
         assert launches == [] and release_codes == [409]
-        saved = restarted.step_recovery.load(project_id, step_id)
-        assert saved["status"] == "needs_attention"
-        assert saved["last_outcome"] == "failed" and saved["runtime_terminal_recorded"] is True
-        assert saved.get("cleanup_observation") is None
+        assert restarted.step_recovery.load(project_id, step_id) is None
+        [archive] = restarted.step_recovery.root.glob("archived-*.json")
+        archived = json.loads(archive.read_text())
+        assert archived["status"] == "running"
+        assert archived["runtime_terminal_recorded"] is False
 
     client.list_projects()  # Materialize lease expiry through the normal poll.
     with db.get_conn() as conn:

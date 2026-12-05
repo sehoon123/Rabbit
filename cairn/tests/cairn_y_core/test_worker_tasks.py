@@ -4014,22 +4014,77 @@ def test_execute_summary_admission_retry_persists_backoff_and_exhausts_attempts(
     assert client.concluded == []
 
 
-@pytest.mark.parametrize(("heartbeat_status", "reason"), [
-    (409, "recovery_authority_lost"),
-    (503, "recovery_attempts_exhausted"),
+@pytest.mark.parametrize(("heartbeat_status", "detail"), [
+    (403, "Execute heartbeat requires authenticated host authority"),
+    (409, "Execute identity is not current"),
 ])
+def test_definitive_summary_admission_rejection_archives_stale_journal(
+    tmp_path, heartbeat_status, detail,
+) -> None:
+    config, project, identity, store, record = _execute_summary_recovery(tmp_path)
+    pid, step = project.project.id, project.steps[0]
+    worker = config.workers[0]
+    client = FakeClient(project)
+    client.step_heartbeat = lambda *_args: ApiResult(heartbeat_status, {"detail": detail})
+    containers = SimpleNamespace(ensure_running=lambda *_args: pytest.fail("must not start worker"))
+
+    assert execute.run_execute_task(
+        config, client, containers, project, "graph", step, worker, identity,
+        record["release_key"], record["commit_key"], TaskCancellation(), recovery_store=store,
+    ) == "failed"
+    assert store.load(pid, step.id) is None
+    [archive] = store.root.glob("archived-*.json")
+    archived = json.loads(archive.read_text())
+    assert archived["status"] == "summary_pending"
+    assert archived["session"] == record["session"]
+    assert client.released == [(pid, step.id, worker.name)]
+    assert client.runtime_events == []
+
+
+def test_definitive_sdk_initial_admission_rejection_archives_stale_journal(tmp_path) -> None:
+    config, project, identity, store, record = _execute_summary_recovery(tmp_path)
+    pid, step = project.project.id, project.steps[0]
+    worker = config.workers[0]
+    worker.type = "pi"
+    worker.pi_execute_backend = "sdk"
+    worker.env = {
+        "PI_PROVIDER": "anthropic",
+        "PI_MODEL": "test-model",
+        "PI_API_KEY": "test-secret",
+    }
+    record.update(
+        status="running",
+        session=None,
+        worker_identity=worker_identity(worker),
+    )
+    store.save(record)
+    client = FakeClient(project)
+    client.step_heartbeat = lambda *_args: ApiResult(
+        409, {"detail": "Execute identity is not current"},
+    )
+    containers = SimpleNamespace(ensure_running=lambda *_args: pytest.fail("must not start worker"))
+
+    assert execute.run_execute_task(
+        config, client, containers, project, "graph", step, worker, identity,
+        record["release_key"], record["commit_key"], TaskCancellation(), recovery_store=store,
+    ) == "failed"
+    assert store.load(pid, step.id) is None
+    [archive] = store.root.glob("archived-*.json")
+    assert json.loads(archive.read_text())["status"] == "running"
+    assert client.released == [(pid, step.id, worker.name)]
+    assert client.runtime_events == []
+
+
 @pytest.mark.parametrize("delivery_status", [200, 403, 503])
-def test_final_summary_admission_disposition_freezes_event_without_cleanup(
-    tmp_path, heartbeat_status, reason, delivery_status,
+def test_exhausted_summary_admission_freezes_event_without_cleanup(
+    tmp_path, delivery_status,
 ) -> None:
     config, project, identity, store, record = _execute_summary_recovery(tmp_path)
     config.tasks.execute.recovery_attempts = 1
     pid, step = project.project.id, project.steps[0]
     worker = config.workers[0]
     client = FakeClient(project)
-    client.step_heartbeat = lambda *_args: ApiResult(
-        heartbeat_status, {"detail": "Execute identity is not current"} if heartbeat_status == 409 else None,
-    )
+    client.step_heartbeat = lambda *_args: ApiResult(503)
     containers = SimpleNamespace(ensure_running=lambda *_args: pytest.fail("must not start worker"))
 
     assert execute.run_execute_task(
@@ -4038,11 +4093,11 @@ def test_final_summary_admission_disposition_freezes_event_without_cleanup(
     ) == "needs_attention"
     saved = store.load(pid, step.id)
     assert saved["status"] == "runtime_event_pending"
-    assert saved["reason"] == reason
+    assert saved["reason"] == "recovery_attempts_exhausted"
     assert saved["post_event_status"] == "needs_attention"
     assert saved["runtime_event"] == {
         "runtime_seq": 1, "type": "runtime_terminal",
-        "payload": {"outcome": "failed", "exit_code": None, "reason": reason},
+        "payload": {"outcome": "failed", "exit_code": None, "reason": "recovery_attempts_exhausted"},
     }
     assert client.runtime_events == []
 
@@ -4054,7 +4109,7 @@ def test_final_summary_admission_disposition_freezes_event_without_cleanup(
     assert delivered == [(pid, identity, 1, "runtime_terminal", saved["runtime_event"]["payload"], record["runtime_terminal_key"])]
     final = store.load(pid, step.id)
     assert final["status"] == ("runtime_event_pending" if delivery_status == 503 else "needs_attention")
-    assert final["reason"] == reason
+    assert final["reason"] == "recovery_attempts_exhausted"
     assert final["runtime_terminal_recorded"] is (delivery_status == 200)
     assert final.get("cleanup_confirmed", False) is False
 
@@ -4113,17 +4168,19 @@ def test_execute_summary_recovery_runs_only_the_saved_session(
     saved = store.load(pid, step.id)
     assert calls == [(pid, step.id, worker.name, identity)] * 2
     assert driver.execute_prompts == []
-    assert saved["summary_attempts"] == 1
     if final_heartbeat_status != 200:
-        assert outcome == "needs_attention"
-        assert saved["status"] == "runtime_event_pending"
-        assert saved["post_event_status"] == "needs_attention"
-        assert saved["reason"] == "recovery_authority_lost"
-        assert saved.get("cleanup_observation") is None
+        assert outcome == "failed"
+        assert saved is None
+        [archive] = store.root.glob("archived-*.json")
+        archived = json.loads(archive.read_text())
+        assert archived["summary_attempts"] == 1
+        assert archived.get("cleanup_observation") is None
         assert launched == []
         assert client.concluded == []
+        assert client.released == [(pid, step.id, worker.name)]
     else:
         assert outcome == "success"
+        assert saved["summary_attempts"] == 1
         assert saved["status"] == "done"
         assert launched == ["conclude"]
         assert client.concluded == [(pid, step.id, worker.name, "saved result")]
