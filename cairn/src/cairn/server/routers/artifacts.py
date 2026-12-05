@@ -1,134 +1,70 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
-from typing import Annotated, Any
-from uuid import UUID
+import uuid
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response
-from pydantic import ValidationError
-from starlette.concurrency import run_in_threadpool
+from fastapi import APIRouter, HTTPException, Request, Response
 
-from cairn.server.artifacts import (
-    ArtifactCommandResult,
-    get_artifact_content,
-    get_artifact_metadata,
-    register_artifact,
-)
+from cairn.server import db
 from cairn.server.models import ArtifactMetadata, RegisterArtifactRequest
+from cairn.server.services import utcnow
 
-router = APIRouter(tags=["artifacts"])
-
-# 11,184,812 base64 characters plus 16,384 bytes of JSON overhead.
-_MAX_ARTIFACT_REQUEST_BYTES = 11_201_196
-_REGISTER_ARTIFACT_REQUEST_SCHEMA = RegisterArtifactRequest.model_json_schema()
+router = APIRouter()
 
 
-async def _read_register_artifact_request(request: Request) -> RegisterArtifactRequest:
-    content_length = request.headers.get("content-length")
-    if content_length is not None:
-        try:
-            if int(content_length) > _MAX_ARTIFACT_REQUEST_BYTES:
-                raise HTTPException(413, "Artifact request body exceeds the byte limit")
-        except ValueError:
-            pass
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > _MAX_ARTIFACT_REQUEST_BYTES:
-            raise HTTPException(413, "Artifact request body exceeds the byte limit")
-        chunks.append(chunk)
-    try:
-        value: Any = json.loads(b"".join(chunks))
-    except (RecursionError, UnicodeError, ValueError) as exc:
-        raise HTTPException(422, "Artifact request body must be valid JSON") from exc
-    if type(value) is not dict:
-        raise HTTPException(422, "Artifact request body must be a JSON object")
-    try:
-        return RegisterArtifactRequest.model_validate(value, strict=True)
-    except ValidationError as exc:
-        raise HTTPException(422, "Artifact request body is invalid") from exc
-
-
-def _require_internal_actor(request: Request) -> str:
-    actor_id = getattr(request.state, "actor_id", None)
-    if getattr(request.state, "auth_kind", None) != "internal" or not actor_id:
-        raise HTTPException(403, "Artifact registration requires authenticated host authority")
-    return actor_id
-
-
-def _set_command_headers(response: Response, result: ArtifactCommandResult) -> None:
-    for header, key in (
-        ("X-Rabbit-Execution-Id", "execution_id"),
-        ("X-Rabbit-Project-Epoch", "project_epoch"),
-        ("X-Rabbit-Generation", "generation"),
-        ("X-Rabbit-Lease-Expires-At", "lease_expires_at"),
-        ("X-Rabbit-Knowledge-Revision", "knowledge_revision"),
-        ("X-Rabbit-Planning-Revision", "planning_revision"),
-        ("X-Rabbit-Event-Seq", "event_seq"),
-    ):
-        response.headers[header] = str(result.metadata[key])
-    response.headers["X-Rabbit-Receipt-Replayed"] = str(result.replayed).lower()
-
-
-@router.post(
-    "/projects/{project_id}/artifacts",
-    response_model=ArtifactMetadata,
-    status_code=201,
-    openapi_extra={
-        "requestBody": {
-            "required": True,
-            "content": {"application/json": {"schema": _REGISTER_ARTIFACT_REQUEST_SCHEMA}},
-        }
-    },
-)
-async def create_artifact(
-    project_id: str,
-    request: Request,
-    response: Response,
-    submission_key: Annotated[
-        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
-    ],
-    execution_id: Annotated[UUID, Header(alias="X-Rabbit-Execution-Id")],
-    project_epoch: Annotated[int, Header(alias="X-Rabbit-Project-Epoch", ge=0, le=2**53 - 1)],
-    generation: Annotated[int, Header(alias="X-Rabbit-Generation", ge=1, le=2**53 - 1)],
-):
-    actor_id = _require_internal_actor(request)
-    body = await _read_register_artifact_request(request)
-    result = await run_in_threadpool(
-        register_artifact,
-        project_id=project_id,
-        body=body,
-        actor_id=actor_id,
-        submission_key=submission_key,
-        execution_id=str(execution_id),
-        project_epoch=project_epoch,
-        generation=generation,
+def _metadata(row) -> ArtifactMetadata:
+    return ArtifactMetadata(
+        artifact_id=row["id"], project_id=row["project_id"], execution_id=row["execution_id"],
+        kind=row["kind"], media_type=row["media_type"], byte_length=row["byte_length"],
+        sha256=row["sha256"], redaction=row["redaction"],
+        provenance=json.loads(row["provenance_json"]) if row["provenance_json"] else None,
+        created_at=row["created_at"],
     )
-    _set_command_headers(response, result)
-    return result.artifact
 
 
-@router.get(
-    "/projects/{project_id}/artifacts/{artifact_id}",
-    response_model=ArtifactMetadata,
-)
-def read_artifact_metadata(project_id: str, artifact_id: str):
-    return get_artifact_metadata(project_id, artifact_id)
+@router.post("/projects/{project_id}/artifacts", response_model=ArtifactMetadata, status_code=201)
+def register_artifact(project_id: str, body: RegisterArtifactRequest, request: Request):
+    execution_id = request.headers.get("X-Rabbit-Execution-Id")
+    if not execution_id:
+        raise HTTPException(409, "Execution identity required")
+    try:
+        content = base64.b64decode(body.content_base64, validate=True)
+    except ValueError:
+        raise HTTPException(422, "Invalid artifact content")
+    digest = hashlib.sha256(content).hexdigest()
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE id=? AND project_id=?", (execution_id, project_id)
+        ).fetchone()
+        if execution is None or execution["status"] not in {"claimed", "running"}:
+            raise HTTPException(409, "Execution is not active")
+        artifact_id = "art_" + uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO artifacts(id,project_id,execution_id,kind,media_type,byte_length,sha256,content,redaction,provenance_json,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (artifact_id, project_id, execution_id, body.kind, body.media_type, len(content), digest,
+             content, body.redaction, json.dumps(body.provenance) if body.provenance else None, utcnow()),
+        )
+        return _metadata(conn.execute("SELECT * FROM artifacts WHERE id=?", (artifact_id,)).fetchone())
+
+
+@router.get("/projects/{project_id}/artifacts/{artifact_id}", response_model=ArtifactMetadata)
+def artifact_metadata(project_id: str, artifact_id: str):
+    with db.get_conn() as conn:
+        row = conn.execute("SELECT * FROM artifacts WHERE id=? AND project_id=?", (artifact_id, project_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Artifact not found")
+        return _metadata(row)
 
 
 @router.get("/projects/{project_id}/artifacts/{artifact_id}/content")
-def read_artifact_content(project_id: str, artifact_id: str):
-    stored = get_artifact_content(project_id, artifact_id)
-    digest = stored.metadata.sha256
-    return Response(
-        content=stored.content,
-        headers={
-            "Content-Type": stored.metadata.media_type,
-            "Content-Length": str(stored.metadata.byte_length),
-            "ETag": f'"{digest}"',
-            "X-Content-SHA256": digest,
-            "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": f'attachment; filename="{stored.metadata.artifact_id}"',
-        },
-    )
+def artifact_content(project_id: str, artifact_id: str):
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT content,media_type FROM artifacts WHERE id=? AND project_id=?", (artifact_id, project_id)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Artifact not found")
+        return Response(content=row["content"], media_type=row["media_type"])

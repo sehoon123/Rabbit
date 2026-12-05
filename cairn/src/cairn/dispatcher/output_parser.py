@@ -4,6 +4,8 @@ import json
 import re
 from typing import Any
 
+FENCED_BLOCK_RE = re.compile(r"^[ \t]*```(?:json)?[ \t]*\n(.*?)\n[ \t]*```[ \t]*$", re.IGNORECASE | re.DOTALL | re.MULTILINE)
+
 
 def _unique_object(pairs):
     result = {}
@@ -18,92 +20,46 @@ def _reject_constant(_value):
     raise ValueError("non-finite numbers are not valid JSON")
 
 
-def parse_pi_event(line: str) -> dict[str, Any] | None:
-    try:
-        value = json.loads(line, object_pairs_hook=_unique_object)
-    except (ValueError, TypeError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def pi_assistant_message(event: dict[str, Any]) -> dict[str, Any] | None:
-    event_type = event.get("type")
-    if event_type == "agent_end":
-        messages = event.get("messages")
-    elif event_type in ("message", "message_end", "turn_end"):
-        messages = [event.get("message")]
-    else:
-        return None
-    if isinstance(messages, list):
-        for message in reversed(messages):
-            if isinstance(message, dict) and message.get("role") == "assistant":
-                return message
-    return None
-
-
-def _line_spans(text: str):
-    """Yield line content and content-preserving character offsets.
-
-    Only CR and LF delimit transport lines. JSON strings may contain U+2028 or
-    U+2029, and those characters must remain part of a candidate object.
-    """
-    start = 0
-    for match in re.finditer(r"\r\n|\n|\r", text):
-        yield text[start:match.start()], start, match.end()
-        start = match.end()
-    yield text[start:], start, len(text)
-
-
-def _fenced_json_segments(text: str):
-    opening_end: int | None = None
-    for line, line_start, next_start in _line_spans(text):
-        delimiter = line.strip().lower()
-        if opening_end is None:
-            if delimiter in {"```", "```json"}:
-                opening_end = next_start
-        elif line.strip() == "```":
-            yield text[opening_end:line_start]
-            opening_end = None
-
-
-def _first_decodable_object(text: str, decoder: json.JSONDecoder) -> dict[str, Any] | None:
-    """Return the first syntactically valid JSON object beginning in *text*."""
-    for index, char in enumerate(text):
-        if char != "{":
-            continue
-        try:
-            value, _end = decoder.raw_decode(text, index)
-        except (ValueError, TypeError, RecursionError):
-            continue
-        if isinstance(value, dict):
-            return value
-    return None
-
-
 def extract_json_object(text: str) -> dict[str, Any]:
-    """Extract the first valid object from a model response.
+    """Read one complete object, never salvage children of a damaged envelope.
 
-    Models may emit private-thinking residue, an explanation, or Markdown around
-    the requested object. Prefer valid objects in JSON/untagged code fences, then
-    scan the complete response so malformed prose before one object is harmless.
-    Duplicate keys and non-JSON numeric constants never make a candidate valid.
+    Markdown fences and prose around an object remain supported. An invalid
+    outer object is an error, even if a nested Step/Finding is independently
+    valid JSON. Multiple answers, duplicate keys and non-JSON numbers fail closed.
     """
     if not isinstance(text, str) or not text.strip():
         raise ValueError("no JSON object found in output")
+    segment = text.strip()
+    fences = list(FENCED_BLOCK_RE.finditer(segment))
+    if segment.startswith(("{", "[")):
+        fences = []  # Backticks inside a JSON string are just data.
+    elif fences:
+        if len(fences) != 1:
+            raise ValueError("expected exactly one JSON response")
+        match = fences[0]
+        outside = segment[:match.start()] + segment[match.end():]
+        if any(c in outside for c in "{[}"):
+            raise ValueError("ambiguous JSON outside response fence")
+        segment = match.group(1).strip()
+    elif segment.startswith("```"):
+        raise ValueError("unclosed JSON response fence")
+    elif not segment.startswith(("{", "[")):
+        start = segment.find("{")
+        if start < 0:
+            raise ValueError("no JSON object found in output")
+        segment = segment[start:]
 
-    decoder = json.JSONDecoder(
-        object_pairs_hook=_unique_object,
-        parse_constant=_reject_constant,
-    )
-    for segment in _fenced_json_segments(text):
-        parsed = _first_decodable_object(segment, decoder)
-        if parsed is not None:
-            return parsed
-
-    parsed = _first_decodable_object(text, decoder)
-    if parsed is not None:
-        return parsed
-    raise ValueError("no valid JSON object found in output")
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    try:
+        parsed, end = decoder.raw_decode(segment)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON response at line {exc.lineno}, column {exc.colno}") from exc
+    remainder = segment[end:].strip()
+    if remainder and (fences or any(c in remainder for c in '{}[]`')):
+        raise ValueError("unexpected content after JSON response")
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON response must be an object")
+    return parsed
 
 
 def serialization_diagnostic(text: str) -> str:

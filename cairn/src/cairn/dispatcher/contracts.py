@@ -1,24 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-
-from pydantic import ValidationError
+from typing import Any
 
 from cairn.dispatcher.output_parser import extract_json_object
-from cairn.server.models import (
-    ArtifactEvidenceRef,
-    ConcludeTestIdentity,
-    ConcludeTestMetadata,
-    EvidenceViewV2,
-    FactEvidenceRef,
-    ModelConflictCandidate,
-    ProjectDetail,
-)
-
-if TYPE_CHECKING:
-    from cairn.dispatcher.decision_context import DecisionContext
-    from cairn.dispatcher.shadow_plan import EvidenceReview
 
 
 def parse_json_output(stdout: str) -> dict[str, Any]:
@@ -38,22 +22,6 @@ def _unwrap_wrapped_payload(payload: dict[str, Any]) -> tuple[bool | None, dict[
 
 
 # ── Decide payload validation ──────────────────────────────────────────
-
-
-@dataclass(frozen=True, slots=True)
-class ParsedDecide:
-    kind: str
-    data: dict[str, Any] | None
-    conflict_candidates: tuple[ModelConflictCandidate, ...] = ()
-    review: EvidenceReview | None = None
-    # In proposal order, derived from frozen cards, never from model-supplied test metadata.
-    step_test_identities: tuple[ConcludeTestIdentity, ...] = ()
-
-    def __iter__(self):
-        """Retain the historical ``kind, data = parsed`` call shape."""
-        yield self.kind
-        yield self.data
-
 
 def _non_empty_string(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
@@ -76,12 +44,6 @@ def _fact_ids(value: Any, field: str) -> list[str]:
     return result
 
 
-def _test_condition_fact_ids(value: Any, field: str) -> list[str]:
-    if not isinstance(value, list):
-        raise ValueError(f"{field} must be an array")
-    return _fact_ids(value, field) if value else []
-
-
 def _validate_complete(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != {"goal_id", "from", "description"}:
         raise ValueError("complete must contain only goal_id, from, and description")
@@ -101,10 +63,7 @@ def _validate_steps(value: Any, max_steps: int) -> list[dict[str, Any]]:
     for index, step in enumerate(value):
         if not isinstance(step, dict):
             raise ValueError(f"steps[{index}] must be an object")
-        extra = set(step) - {
-            "from", "description", "goal_id", "priority",
-            "test_key", "test_question", "test_method", "test_condition_fact_ids",
-        }
+        extra = set(step) - {"from", "description", "goal_id", "priority"}
         if extra or "from" not in step or "description" not in step:
             raise ValueError(f"invalid step at index {index}")
         item: dict[str, Any] = {
@@ -115,15 +74,6 @@ def _validate_steps(value: Any, max_steps: int) -> list[dict[str, Any]]:
         if goal_id is not None:
             item["goal_id"] = _non_empty_string(goal_id, f"steps[{index}].goal_id")
         item["priority"] = _integer(step.get("priority", 0), f"steps[{index}].priority")
-        for field in ("test_key", "test_question", "test_method"):
-            value = step.get(field)
-            if value is not None:
-                item[field] = _non_empty_string(value, f"steps[{index}].{field}")
-        conditions = step.get("test_condition_fact_ids")
-        if conditions is not None:
-            item["test_condition_fact_ids"] = _test_condition_fact_ids(
-                conditions, f"steps[{index}].test_condition_fact_ids",
-            )
         result.append(item)
     return result
 
@@ -179,76 +129,12 @@ def _validate_sub_goals(value: Any) -> list[dict[str, Any]]:
         raise ValueError(f"invalid sub-goal action at index {index}")
     return result
 
-def _validate_terminal_limitation(value: Any) -> dict[str, str]:
-    if not isinstance(value, dict) or set(value) != {"code", "description"}:
-        raise ValueError("terminal_limitation must contain only code and description")
-    return {
-        "code": _non_empty_string(value["code"], "terminal_limitation.code"),
-        "description": _non_empty_string(
-            value["description"], "terminal_limitation.description"
-        ),
-    }
-
-
-def _validate_conflict_candidates(
-    value: Any,
-) -> tuple[ModelConflictCandidate, ...]:
-    if not isinstance(value, list) or len(value) > 8:
-        raise ValueError("invalid conflict_candidates")
-    try:
-        candidates = tuple(
-            ModelConflictCandidate.model_validate(item, strict=True)
-            for item in value
-        )
-    except (IndexError, RecursionError, TypeError, ValueError, ValidationError):
-        # Pydantic's ValidationError includes rejected model input.  Candidate text is
-        # untrusted evidence and must not survive as an exception cause for outer logs.
-        raise ValueError("invalid conflict_candidates") from None
-    candidates = tuple(sorted(candidates, key=lambda item: tuple(item.fact_ids)))
-    pairs = [tuple(candidate.fact_ids) for candidate in candidates]
-    if len(pairs) != len(set(pairs)):
-        raise ValueError("invalid conflict_candidates")
-    return candidates
-
-
-def validate_frozen_candidate_authority(
-    snapshot: ProjectDetail | DecisionContext,
-    candidates: tuple[ModelConflictCandidate, ...],
-) -> None:
-    """Validate proposal references against the full frozen graph, never the read surface."""
-    if not candidates:
-        return
-    if isinstance(snapshot, ProjectDetail):
-        fact_ids = {fact.id for fact in snapshot.facts}
-        artifact_ids = {artifact_id for fact in snapshot.facts for artifact_id in fact.artifact_ids}
-        if isinstance(snapshot.evidence, EvidenceViewV2):
-            artifact_ids.update(
-                row.evidence_ref.artifact_id for row in snapshot.evidence.relations
-                if isinstance(row.evidence_ref, ArtifactEvidenceRef)
-            )
-    else:
-        fact_ids = {fact.id for fact in snapshot.graph.facts}
-        artifact_ids = {artifact.artifact_id for artifact in snapshot.index.artifacts}
-    for candidate in candidates:
-        if any(fact_id not in fact_ids for fact_id in candidate.fact_ids):
-            raise ValueError("invalid conflict candidate references")
-        support = candidate.evidence_ref
-        if isinstance(support, FactEvidenceRef):
-            valid_support = support.fact_id in fact_ids
-        elif isinstance(support, ArtifactEvidenceRef):
-            valid_support = support.artifact_id in artifact_ids
-        else:  # The strict wire union currently makes this branch unreachable.
-            valid_support = False
-        if not valid_support:
-            raise ValueError("invalid conflict candidate references")
-
-
 def validate_decide_payload(
     payload: dict[str, Any], open_steps_empty: bool, max_steps: int,
-) -> ParsedDecide:
+) -> tuple[str, dict[str, Any] | None]:
     accepted, data = _unwrap_wrapped_payload(payload)
     if accepted is False:
-        return ParsedDecide("rejected", None)
+        return "rejected", None
     if accepted is None:
         if not isinstance(payload, dict):
             raise ValueError("accepted must be true or false")
@@ -257,59 +143,34 @@ def validate_decide_payload(
     if not isinstance(data, dict):
         raise ValueError("accepted must be true or false")
 
-    allowed = {
-        "complete", "steps", "step_updates", "sub_goals", "terminal_limitation",
-        "conflict_candidates",
-    }
+    allowed = {"complete", "steps", "step_updates", "sub_goals"}
     extra = set(data) - allowed
     if extra:
         raise ValueError(f"unexpected decide data keys: {', '.join(sorted(extra))}")
 
-    conflict_candidates = (
-        _validate_conflict_candidates(data["conflict_candidates"])
-        if "conflict_candidates" in data
-        else ()
-    )
-    ordinary_data = {
-        key: value for key, value in data.items() if key != "conflict_candidates"
-    }
-
-    if "complete" in ordinary_data:
-        if set(ordinary_data) != {"complete"}:
+    complete = data.get("complete")
+    if complete is not None:
+        if set(data) != {"complete"}:
             raise ValueError("complete cannot coexist with graph mutations")
-        return ParsedDecide(
-            "complete", _validate_complete(ordinary_data["complete"]), conflict_candidates,
-        )
-
-    if "terminal_limitation" in ordinary_data:
-        if set(ordinary_data) != {"terminal_limitation"}:
-            raise ValueError("terminal_limitation cannot coexist with graph mutations")
-        return ParsedDecide(
-            "terminal_limitation",
-            _validate_terminal_limitation(ordinary_data["terminal_limitation"]),
-            conflict_candidates,
-        )
+        return "complete", _validate_complete(complete)
 
     mutations: dict[str, Any] = {}
-    if "steps" in ordinary_data:
-        mutations["steps"] = _validate_steps(ordinary_data["steps"], max_steps)
-    if "step_updates" in ordinary_data:
-        mutations["step_updates"] = _validate_step_updates(ordinary_data["step_updates"])
-    if "sub_goals" in ordinary_data:
-        mutations["sub_goals"] = _validate_sub_goals(ordinary_data["sub_goals"])
+    if "steps" in data:
+        mutations["steps"] = _validate_steps(data["steps"], max_steps)
+    if "step_updates" in data:
+        mutations["step_updates"] = _validate_step_updates(data["step_updates"])
+    if "sub_goals" in data:
+        mutations["sub_goals"] = _validate_sub_goals(data["sub_goals"])
 
     if open_steps_empty and not mutations.get("steps"):
         raise ValueError("at least one step is required when open_steps is empty")
     if any(mutations.values()):
         populated = [key for key, value in mutations.items() if value]
         if len(populated) == 1:
-            return ParsedDecide(
-                populated[0], {populated[0]: mutations[populated[0]]},
-                conflict_candidates,
-            )
-        return ParsedDecide("mutations", mutations, conflict_candidates)
+            return populated[0], {populated[0]: mutations[populated[0]]}
+        return "mutations", mutations
 
-    return ParsedDecide("noop", None, conflict_candidates)
+    return "noop", None
 
 
 # ── Execute payload validation ─────────────────────────────────────────
@@ -326,8 +187,7 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
     if not isinstance(data, dict):
         raise ValueError("accepted must be true or false")
 
-    test_fields = ConcludeTestMetadata.model_fields.keys()
-    extra = set(data) - {"description", "finding"} - test_fields
+    extra = set(data) - {"description", "finding"}
     if extra:
         raise ValueError(
             f"unexpected execute data keys: {', '.join(sorted(extra))}"
@@ -347,9 +207,7 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
         if extra or "title" not in finding or "description" not in finding:
             raise ValueError("finding must contain title and description")
         severity = finding.get("severity", "info")
-        if not isinstance(severity, str) or severity not in {
-            "critical", "high", "medium", "low", "info"
-        }:
+        if severity not in {"critical", "high", "medium", "low", "info"}:
             raise ValueError("finding.severity is invalid")
         structured_data = finding.get("data", {})
         if not isinstance(structured_data, dict):
@@ -362,11 +220,4 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
             "data": structured_data,
         }
 
-    try:
-        metadata = ConcludeTestMetadata.model_validate(
-            {key: data[key] for key in test_fields if key in data}, strict=True,
-        )
-    except ValidationError:
-        raise ValueError("invalid Execute test metadata") from None
-    result.update(metadata.model_dump(mode="json"))
     return "fact", result

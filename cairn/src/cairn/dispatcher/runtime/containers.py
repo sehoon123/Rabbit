@@ -15,7 +15,6 @@ from cairn.dispatcher.config import ContainerConfig
 from cairn.dispatcher.runtime.process import ManagedProcess
 
 LOG = logging.getLogger(__name__)
-_STOPPED_OR_ABSENT = {"exited", "created", None}
 
 
 class ContainerManager:
@@ -106,14 +105,10 @@ class ContainerManager:
             return None
         try:
             container.reload()
-        except NotFound:
-            return None
         except DockerException as exc:
             raise RuntimeError(f"failed to inspect container {name}: {exc}") from exc
         state = container.attrs.get("State", {}).get("Status")
-        if not isinstance(state, str) or not state:
-            raise RuntimeError(f"missing state for container {name}")
-        return state
+        return str(state) if state else None
 
     def cleanup_completed(self, project_id: str) -> bool:
         name = self.container_name(project_id)
@@ -140,14 +135,14 @@ class ContainerManager:
             except DockerException as exc:
                 LOG.warning("failed to stop container=%s error=%s", name, exc)
                 return False
-            return self.inspect_state(name) in _STOPPED_OR_ABSENT
-        return state in _STOPPED_OR_ABSENT
+            return self.inspect_state(name) != "running"
+        return True
 
     def cleanup_stopped(self, project_id: str) -> bool:
         name = self.container_name(project_id)
         state = self.inspect_state(name)
         if state != "running":
-            return state in _STOPPED_OR_ABSENT
+            return True
         LOG.info("stopping stopped project container project=%s container=%s", project_id, name)
         container = self._require_container(name)
         try:
@@ -157,7 +152,7 @@ class ContainerManager:
         except DockerException as exc:
             LOG.warning("failed to stop stopped project container=%s error=%s", name, exc)
             return False
-        return self.inspect_state(name) in _STOPPED_OR_ABSENT
+        return self.inspect_state(name) != "running"
 
     def cleanup_orphan(self, name: str) -> bool:
         state = self.inspect_state(name)
@@ -208,7 +203,6 @@ class ContainerManager:
         command: list[str],
         timeout_seconds: int | None = None,
         kill_after_seconds: int = 5,
-        cleanup_attempt: object | None = None,
     ) -> ManagedProcess:
         container = self._require_container(container_name)
         argv: list[str] = []

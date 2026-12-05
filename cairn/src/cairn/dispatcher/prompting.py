@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import yaml
 from importlib import resources
 from typing import Any
@@ -18,27 +17,30 @@ def render_prompt(template: str, replacements: dict[str, str]) -> str:
     return text
 
 
-def step_evidence_path(step_id: str) -> str | None:
-    # A Step ID must be a single portable path component, not a path from model output.
-    if re.fullmatch(r"s[a-z0-9_-]{1,63}", step_id) is None:
-        return None
-    return f"evidence/{step_id}.md"
+GRAPH_CONTEXT_BYTE_LIMIT = 1024 * 1024
 
 
-def format_project_detail_yaml(project) -> str:
-    """Deterministically render the established evidence-free graph view."""
+def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:
+    """Render the core graph, dropping only trailing records past one byte cap."""
     data = project.model_dump(by_alias=True, mode="json")
     data["project"] = {
         "id": project.project.id, "title": project.project.title,
         "origin": next((f.description for f in project.facts if f.id == "origin"), ""),
     }
-    # Do not inherit ProjectDetail's storage-field order: operator hints must
-    # not disappear behind hundreds of lines of accumulated graph data.
-    keys = ["project", "hints", "goals", "facts", "steps", "findings"]
-    return yaml.safe_dump({key: data[key] for key in keys}, allow_unicode=True, sort_keys=False)
-
-
-serialize_graph = format_project_detail_yaml
+    data["steps"] = [
+        step for step in data["steps"]
+        if step.get("concluded_at") is None or step.get("outcome") == "failed"
+    ]
+    ordered = {key: data[key] for key in ("project", "hints", "goals", "facts", "steps", "findings")}
+    rendered = yaml.safe_dump(ordered, allow_unicode=True, sort_keys=False)
+    while len(rendered.encode("utf-8")) > byte_limit:
+        candidates = [key for key in ("facts", "steps", "goals", "hints") if ordered[key]]
+        if not candidates:
+            raise ValueError("graph context byte limit is too small")
+        largest = max(candidates, key=lambda key: len(ordered[key]))
+        ordered[largest].pop()
+        rendered = yaml.safe_dump(ordered, allow_unicode=True, sort_keys=False)
+    return rendered
 
 
 def operator_context(project) -> str:

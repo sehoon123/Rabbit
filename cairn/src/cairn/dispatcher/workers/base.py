@@ -4,7 +4,6 @@ import abc
 import re
 import uuid
 from dataclasses import dataclass
-from typing import Callable
 
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.workers.health import HealthResult
@@ -14,16 +13,6 @@ from cairn.dispatcher.workers.health import HealthResult
 class DriverResult:
     argv: list[str]
     session: str | None = None
-
-
-@dataclass(slots=True)
-class WorkerProcessState:
-    env: dict[str, str]
-    cleanup_callback: Callable[[], None] | None = None
-
-    def cleanup(self) -> None:
-        if self.cleanup_callback is not None:
-            self.cleanup_callback()
 
 
 class WorkerDriver(abc.ABC):
@@ -39,20 +28,7 @@ class WorkerDriver(abc.ABC):
         """
         return None
 
-    def local_probe_prefix(self, worker: WorkerConfig) -> tuple[str, ...] | None:
-        """Return the exact command prefix whose ``--help`` path must work."""
-        binary = self.local_binary(worker)
-        return (binary,) if binary else None
-
-    def prepare_process_state(self, worker: WorkerConfig) -> WorkerProcessState:
-        """Return environment and an attempt-owned transient-state cleanup."""
-        return WorkerProcessState(env={})
-
     def prepare_session(self) -> str | None:
-        return None
-
-    def candidate_model_id(self, worker: WorkerConfig) -> str | None:
-        """Return only the model label this adapter actually passes for this run."""
         return None
 
     @abc.abstractmethod
