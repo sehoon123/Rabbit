@@ -37,5 +37,11 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
             project.project.id, step.id, published.data.id, identity, "finish-" + uuid.uuid4().hex,
         )
         return "success" if finished.ok else "failed"
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError) as exc:
+        import logging
+        logging.getLogger(__name__).warning(
+            "execute result parsing failed project=%s step=%s error=%s:%s stdout_len=%d",
+            project.project.id, step.id, type(exc).__name__, str(exc)[:200],
+            len(result.stdout) if result and result.stdout else 0,
+        )
         return "failed"
