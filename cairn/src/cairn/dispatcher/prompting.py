@@ -245,7 +245,9 @@ def build_execute_context(
     shown = 0
     for fact in related_facts:
         description_limit = (
-            MAX_EVIDENCE_DESCRIPTION if is_evidence_bearing(fact) else MAX_NORMAL_DESCRIPTION
+            MAX_EVIDENCE_DESCRIPTION
+            if (is_evidence_bearing(fact) or fact.kind == "negative_result")
+            else MAX_NORMAL_DESCRIPTION
         )
         description = _context_fact_description(fact.description, mode)
         if len(description) > description_limit:
@@ -278,6 +280,7 @@ def build_decision_context(
     *,
     capabilities=(),
     worker_capacity: tuple[int, int] | None = None,
+    graph_age_seconds: float | None = None,
 ) -> str:
     """Build a bounded, relevance-ranked context for the Decide prompt.
 
@@ -302,6 +305,11 @@ def build_decision_context(
     if worker_capacity is not None:
         idle_workers, total_workers = worker_capacity
         header += f"# Worker capacity: {idle_workers} of {total_workers} execute workers idle\n"
+    if graph_age_seconds is not None and graph_age_seconds >= 300:
+        header += (
+            f"# Liveness: no graph changes (new Facts, Step outcomes) in the last "
+            f"{int(graph_age_seconds)}s\n"
+        )
     if mode == "ctf":
         header += (
             "# Mode: CTF\n"

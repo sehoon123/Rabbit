@@ -526,7 +526,7 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
     assert rendered_descriptions["f001"] == supported_description[:500 - len(marker)] + marker
     assert rendered_descriptions["f002"] == keyword_description[:500 - len(marker)] + marker
     assert rendered_descriptions["f003"] == normal_description[:200 - len(marker)] + marker
-    assert rendered_descriptions["f004"] == negative_description[:200 - len(marker)] + marker
+    assert rendered_descriptions["f004"] == negative_description[:500 - len(marker)] + marker
     assert rendered_descriptions["f005"] == another_unstructured_description[:200 - len(marker)] + marker
 
 

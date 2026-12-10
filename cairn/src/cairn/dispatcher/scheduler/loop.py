@@ -384,6 +384,7 @@ class DispatcherLoop:
                         project,
                         capabilities=capabilities,
                         worker_capacity=execute_capacity,
+                        graph_age_seconds=now - signature_times.get(summary.id, now),
                     )
                     claim = self.client.claim_decide(
                         summary.id, worker.name, "initial" if not project.steps else "graph",
