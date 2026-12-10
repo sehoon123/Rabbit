@@ -9,9 +9,36 @@ import yaml
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.workers.adapters.pi import PiDriver
+from cairn.server.routers import web_api
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_dispatch_yaml_path_resolution_order(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(web_api.Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("CAIRN_DISPATCH_CONFIG", raising=False)
+    monkeypatch.delenv("CAIRN_REPORT_COMPOSER_CONFIG_PATH", raising=False)
+
+    mac_path = (
+        tmp_path / "Library" / "Application Support" / "Rabbit" / "local" / "dispatch.yaml"
+    )
+    mac_path.parent.mkdir(parents=True)
+    mac_path.touch()
+    assert web_api._dispatch_yaml_path() == mac_path
+
+    report_composer_path = tmp_path / "report-composer.yaml"
+    monkeypatch.setenv("CAIRN_REPORT_COMPOSER_CONFIG_PATH", str(report_composer_path))
+    assert web_api._dispatch_yaml_path() == report_composer_path
+
+    dispatch_path = tmp_path / "dispatch.yaml"
+    monkeypatch.setenv("CAIRN_DISPATCH_CONFIG", str(dispatch_path))
+    assert web_api._dispatch_yaml_path() == dispatch_path
+
+    monkeypatch.delenv("CAIRN_DISPATCH_CONFIG")
+    monkeypatch.delenv("CAIRN_REPORT_COMPOSER_CONFIG_PATH")
+    mac_path.unlink()
+    assert web_api._dispatch_yaml_path() == tmp_path / ".config" / "rabbit" / "dispatch.yaml"
 
 
 @pytest.mark.parametrize(

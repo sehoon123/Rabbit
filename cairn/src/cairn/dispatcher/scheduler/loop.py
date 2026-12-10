@@ -63,8 +63,11 @@ class DispatcherLoop:
         for future in [future for future in self.futures if future.done()]:
             try:
                 future.result()
-            except Exception:
-                pass  # Task errors are already logged by the task itself
+            except Exception as exc:
+                LOG.warning(
+                    "task failed worker=%s error=%s",
+                    self.futures[future].worker_name, exc,
+                )
             self.futures.pop(future)
 
     def _counts(self) -> dict[str, int]:

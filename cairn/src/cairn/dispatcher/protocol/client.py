@@ -73,6 +73,8 @@ class CairnClient:
         self.base_url = base_url.rstrip("/")
         self.internal_token = internal_token
         self._http = requests.Session()
+        # Default timeout for all requests: 5s connect, 60s read
+        self._default_timeout = (5, 60)
 
     def close(self) -> None:
         self._http.close()
@@ -82,7 +84,8 @@ class CairnClient:
 
     def _request_json(
         self, method: str, path: str, json: dict | None, headers: dict[str, str] | None,
-        *, timeout: float | None = None, send_guard=None, allow_redirects: bool = False,
+        *, timeout: float | tuple[float, float] | None = None, send_guard=None,
+        allow_redirects: bool = False,
     ) -> ApiResult:
         if send_guard:
             send_guard()
@@ -92,7 +95,7 @@ class CairnClient:
         try:
             response = self._http.request(
                 method, self.base_url + path, json=json, headers=request_headers,
-                timeout=timeout, allow_redirects=allow_redirects,
+                timeout=timeout or self._default_timeout, allow_redirects=allow_redirects,
             )
         except requests.RequestException:
             return ApiResult(599, uncertain=True)
@@ -150,13 +153,16 @@ class CairnClient:
             {"Idempotency-Key": f"decide-{project_id}-{worker}"},
         )
 
-    def get_decision_snapshot(self, project_id: str, identity: DecisionIdentity) -> bytes:
+    def get_decision_snapshot(
+        self, project_id: str, identity: DecisionIdentity,
+        *, timeout: float | tuple[float, float] | None = None,
+    ) -> bytes:
         headers = identity.request_headers()
         if self.internal_token:
             headers["X-Cairn-Internal-Token"] = self.internal_token
         response = self._session().get(
             self.base_url + f"/projects/{project_id}/decisions/{identity.execution_id}/snapshot",
-            headers=headers, timeout=30, allow_redirects=False,
+            headers=headers, timeout=timeout or self._default_timeout, allow_redirects=False,
         )
         if response.status_code >= 300:
             raise ProtocolError(response.status_code)
@@ -224,7 +230,8 @@ class CairnClient:
         response = self._session().get(
             self.base_url + f"/projects/{project_id}/artifacts/{artifact_id}/content",
             headers=headers,
-            timeout=kwargs.get("timeout"), allow_redirects=kwargs.get("allow_redirects", False),
+            timeout=kwargs.get("timeout") or self._default_timeout,
+            allow_redirects=kwargs.get("allow_redirects", False),
         )
         if response.status_code >= 300:
             raise ProtocolError(response.status_code)

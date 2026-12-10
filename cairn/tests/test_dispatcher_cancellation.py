@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+import logging
 from types import SimpleNamespace
 import threading
 
@@ -102,6 +103,23 @@ def test_execute_cancellation_terminates_process_and_releases_step(monkeypatch) 
     assert process.cancel_reason == "project stopped"
     assert len(client.releases) == 1
     assert client.releases[0][:4] == ("project-1", "step-1", "worker-1", identity)
+
+
+def test_reap_logs_task_failures(caplog) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    future: Future[str] = Future()
+    future.set_exception(RuntimeError("worker crashed"))
+    loop.futures = {
+        future: RunningTask(
+            "project-1", "execute", "worker-1", TaskCancellation(), step_id="step-1",
+        )
+    }
+
+    with caplog.at_level(logging.WARNING):
+        loop._reap()
+
+    assert not loop.futures
+    assert "task failed worker=worker-1 error=worker crashed" in caplog.text
 
 
 def test_dispatch_cancels_stopped_projects_even_at_worker_capacity() -> None:

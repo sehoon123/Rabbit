@@ -14,6 +14,7 @@ from cairn.server import db
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
+# Sessions are process-local and do not survive server restarts.
 _SESSIONS: dict[str, dict] = {}
 _CAPTCHAS: dict[str, tuple[str, float]] = {}
 _CAPTCHA_TTL = 300
