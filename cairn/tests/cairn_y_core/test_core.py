@@ -1,6 +1,9 @@
 import base64
 import json
+import logging
+import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +11,8 @@ from fastapi.testclient import TestClient
 
 from cairn.dispatcher.contracts import validate_decide_payload, validate_execute_payload
 from cairn.dispatcher.protocol.client import ExecuteIdentity
+from cairn.dispatcher.runtime import local_process as local_process_module
+from cairn.dispatcher.runtime.local_process import LocalProcess
 from cairn.dispatcher.tasks import execute as execute_task
 from cairn.server import db
 from cairn.server.app import _static_cache_control, app
@@ -808,6 +813,57 @@ def test_step_heartbeat_renews_execution_lease(client):
     assert execution["lease_expires_at"] > "2000-01-01T00:00:00Z"
 
 
+def test_local_process_heartbeat_reaches_server_and_renews_execution_lease(
+    client, monkeypatch, tmp_path,
+):
+    project_id = project(client)
+    step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "work", "creator": "planner"
+    }).json()
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-1"}
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    headers = {
+        key: value for key, value in claim.headers.items() if key.lower().startswith("x-rabbit-")
+    }
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+            (execution_id,),
+        )
+
+    heartbeat_statuses: list[int] = []
+
+    def heartbeat() -> None:
+        response = client.post(
+            f"/projects/{project_id}/steps/{step['id']}/heartbeat",
+            headers=headers,
+            json={"worker": "worker-1"},
+        )
+        heartbeat_statuses.append(response.status_code)
+
+    monkeypatch.setattr(local_process_module, "HEARTBEAT_INTERVAL_SECONDS", 0.01)
+    process = LocalProcess(
+        [sys.executable, "-c", "import time; time.sleep(0.08)"],
+        cwd=str(tmp_path),
+        env=os.environ.copy(),
+        heartbeat_callback=heartbeat,
+    )
+    process.start()
+    result = process.communicate(timeout=1)
+
+    assert result.returncode == 0
+    assert heartbeat_statuses
+    assert set(heartbeat_statuses) == {200}
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status,lease_expires_at FROM executions WHERE id=?", (execution_id,)
+        ).fetchone()
+    assert execution["status"] == "running"
+    assert execution["lease_expires_at"] > "2000-01-01T00:00:00Z"
+
+
 def test_decide_heartbeat_renews_execution_lease(client):
     project_id = project(client)
     claim = client.post(
@@ -866,6 +922,31 @@ def test_expired_step_lease_is_reclaimed(client):
         ).fetchone()
     assert old_execution["status"] == "expired"
     assert old_execution["finished_at"] is not None
+
+
+def test_expire_stale_sweep_logs_expired_execution_id(client, caplog):
+    project_id = project(client)
+    step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "work", "creator": "planner"
+    }).json()
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-1"}
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+            (execution_id,),
+        )
+    caplog.set_level(logging.INFO, logger="cairn.server.routers.steps")
+
+    response = client.post("/executions/expire-stale")
+
+    assert response.status_code == 200
+    assert response.json() == {"expired": 1}
+    assert f"execution_id={execution_id}" in caplog.text
+    assert f"project={project_id}" in caplog.text
+    assert f"step={step['id']}" in caplog.text
 
 
 def test_expired_decide_lease_is_reclaimed(client):

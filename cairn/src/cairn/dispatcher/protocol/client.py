@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 import requests
 
 from cairn.server.models import ArtifactMetadata, Capability, Fact, Finding, ProjectDetail, ProjectSummary, Step
+
+
+LOG = logging.getLogger(__name__)
 
 
 class ProtocolError(RuntimeError):
@@ -85,7 +89,7 @@ class CairnClient:
     def _request_json(
         self, method: str, path: str, json: dict | None, headers: dict[str, str] | None,
         *, timeout: float | tuple[float, float] | None = None, send_guard=None,
-        allow_redirects: bool = False,
+        allow_redirects: bool = False, http_session: requests.Session | None = None,
     ) -> ApiResult:
         if send_guard:
             send_guard()
@@ -93,7 +97,8 @@ class CairnClient:
         if self.internal_token:
             request_headers["X-Cairn-Internal-Token"] = self.internal_token
         try:
-            response = self._http.request(
+            session = http_session if http_session is not None else self._http
+            response = session.request(
                 method, self.base_url + path, json=json, headers=request_headers,
                 timeout=timeout or self._default_timeout, allow_redirects=allow_redirects,
             )
@@ -134,11 +139,18 @@ class CairnClient:
     def heartbeat_step(
         self, project_id: str, step_id: str, worker: str, identity: ExecuteIdentity,
     ) -> ApiResult:
-        """Renew an execute lease."""
-        return self._typed(self._request_json(
-            "POST", f"/projects/{project_id}/steps/{step_id}/heartbeat", {"worker": worker},
-            identity.request_headers(),
-        ), Step)
+        """Renew an execute lease using an HTTP session owned by the heartbeat thread."""
+        with requests.Session() as heartbeat_http:
+            result = self._request_json(
+                "POST", f"/projects/{project_id}/steps/{step_id}/heartbeat", {"worker": worker},
+                identity.request_headers(), http_session=heartbeat_http,
+            )
+        if result.ok:
+            LOG.info(
+                "execute heartbeat succeeded project=%s step=%s execution_id=%s",
+                project_id, step_id, identity.execution_id,
+            )
+        return self._typed(result, Step)
 
     step_heartbeat = heartbeat_step
     heartbeat = heartbeat_step
@@ -158,11 +170,18 @@ class CairnClient:
         )
 
     def heartbeat_decide(self, project_id: str, identity: DecisionIdentity) -> ApiResult:
-        """Renew a decide lease."""
-        return self._request_json(
-            "POST", f"/projects/{project_id}/decide/heartbeat", {},
-            identity.request_headers(),
-        )
+        """Renew a decide lease using an HTTP session owned by the heartbeat thread."""
+        with requests.Session() as heartbeat_http:
+            result = self._request_json(
+                "POST", f"/projects/{project_id}/decide/heartbeat", {},
+                identity.request_headers(), http_session=heartbeat_http,
+            )
+        if result.ok:
+            LOG.info(
+                "decide heartbeat succeeded project=%s execution_id=%s",
+                project_id, identity.execution_id,
+            )
+        return result
 
     def get_decision_snapshot(
         self, project_id: str, identity: DecisionIdentity,

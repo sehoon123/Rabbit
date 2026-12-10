@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -18,6 +19,7 @@ from cairn.server.services import (
 )
 
 router = APIRouter()
+LOG = logging.getLogger(__name__)
 
 
 def _step(conn, project_id: str, step_id: str):
@@ -277,5 +279,9 @@ def expire_stale_executions():
                         "UPDATE steps SET worker=NULL WHERE project_id=? AND id=?",
                         (row["project_id"], row["step_id"]),
                     )
+                LOG.info(
+                    "expired stale execution lease execution_id=%s project=%s step=%s",
+                    row["id"], row["project_id"], row["step_id"],
+                )
                 expired_count += 1
     return {"expired": expired_count}
