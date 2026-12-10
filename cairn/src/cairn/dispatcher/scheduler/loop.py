@@ -38,6 +38,8 @@ class DispatcherLoop:
         self.executor = ThreadPoolExecutor(max_workers=self.config.runtime.max_workers)
         self.futures: dict[Future[str], RunningTask] = {}
         self.last_decided: dict[str, tuple] = {}
+        self._pending_decide_signatures: dict[str, tuple] = {}
+        self._decide_retry_at: dict[str, float] = {}
 
     def close(self) -> None:
         self.executor.shutdown(wait=True)
@@ -82,14 +84,33 @@ class DispatcherLoop:
 
     def _reap(self) -> None:
         for future in [future for future in self.futures if future.done()]:
+            task = self.futures[future]
             try:
-                future.result()
+                result = future.result()
             except Exception as exc:
                 LOG.warning(
                     "task failed worker=%s error=%s",
-                    self.futures[future].worker_name, exc,
+                    task.worker_name, exc,
                 )
+                result = "failed"
             self.futures.pop(future)
+            # Commit last_decided only when Decide actually succeeded
+            if task.task_type == "decide":
+                pid = task.project_id
+                sig = self._pending_decide_signatures.pop(pid, None)
+                if result == "success" and sig is not None:
+                    self.last_decided[pid] = sig
+                elif result != "success":
+                    # Failed Decide: clear and back off exponentially
+                    import time as _time
+                    prev = self._decide_retry_at.get(pid, 0)
+                    now = _time.monotonic()
+                    backoff = min(3 * (2 ** (prev if prev else 1)), 60)
+                    self._decide_retry_at[pid] = now + backoff
+                    LOG.warning(
+                        "decide failed project=%s result=%s backoff=%.0fs",
+                        pid, result, backoff,
+                    )
 
     def _counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -138,6 +159,13 @@ class DispatcherLoop:
             )
             needs_decide = not project.steps or (not open_steps and self.last_decided.get(summary.id) != signature)
             if needs_decide:
+                import time as _time
+                retry_at = getattr(self, '_decide_retry_at', {}).get(summary.id, 0)
+                if retry_at and _time.monotonic() < retry_at:
+                    continue  # Backing off after a failed Decide
+                if not hasattr(self, '_decide_retry_at'):
+                    self._decide_retry_at = {}
+                self._decide_retry_at.pop(summary.id, None)
                 worker = self._worker("decide")
                 if worker is None:
                     continue
@@ -158,7 +186,9 @@ class DispatcherLoop:
                 )
                 self.futures[future] = RunningTask(summary.id, "decide", worker.name, cancellation)
                 running_project_ids.add(summary.id)
-                self.last_decided[summary.id] = signature
+                if not hasattr(self, '_pending_decide_signatures'):
+                    self._pending_decide_signatures = {}
+                self._pending_decide_signatures[summary.id] = signature
                 capacity -= 1
                 continue
             for step in sorted(claimable, key=lambda item: (-item.priority, item.created_at)):

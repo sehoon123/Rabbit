@@ -23,6 +23,7 @@ def render_prompt(template: str, replacements: dict[str, str]) -> str:
 
 GRAPH_CONTEXT_BYTE_LIMIT = 1024 * 1024
 DECISION_CONTEXT_BYTE_LIMIT = 128 * 1024
+DECISION_CONTEXT_FACT_CAP = 80
 
 
 def detect_goal_mode(goal_description: str) -> str:
@@ -373,6 +374,8 @@ def build_decision_context(
     for _, fact in ranked_facts:
         if fact.id in referenced_fact_ids:
             continue
+        if len(selected) >= DECISION_CONTEXT_FACT_CAP:
+            break  # Fact count cap reached
         candidate_kind_counts = selected_kind_counts.copy()
         candidate_kind_counts[fact.kind] += 1
         candidate_summary = summary(len(selected) + 1, candidate_kind_counts)

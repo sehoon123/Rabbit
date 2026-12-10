@@ -31,6 +31,8 @@ SECRET_PATTERNS = [
 
 
 def scrub_secrets(text: str, goal_mode: str = "general") -> tuple[str, list[dict]]:
+    if not text or not isinstance(text, str):
+        return "", []
     """Replace clear secret values with masks and return the removed values."""
     if goal_mode == "ctf":
         return text, []
