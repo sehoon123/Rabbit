@@ -76,8 +76,16 @@ def _dispatch_workers() -> list[dict]:
                     "WHERE status IN ('claimed', 'running')"
                 ).fetchall()
             }
+            completed = {
+                row["worker"]: row["cnt"]
+                for row in conn.execute(
+                    "SELECT worker, COUNT(*) as cnt FROM executions "
+                    "WHERE status = 'succeeded' GROUP BY worker"
+                ).fetchall()
+            }
     except Exception:
         active = {}
+        completed = {}
         status_available = False
     return [
         {
@@ -96,6 +104,7 @@ def _dispatch_workers() -> list[dict]:
                 if worker.get("name") in active else None
             ),
             "last_heartbeat_seconds_ago": None,
+            "tasks_completed": completed.get(worker.get("name", ""), 0),
         }
         for worker in _configured_workers()
         if isinstance(worker, dict)
