@@ -10,7 +10,8 @@ from cairn.dispatcher.workers.registry import get_driver
 
 
 LOG = logging.getLogger(__name__)
-DECIDE_NO_PROGRESS_SECONDS = 600.0
+DECIDE_NO_PROGRESS_SECONDS = 900.0
+DECIDE_MAX_SECONDS = 1800.0
 
 
 def validate_mutations_against_graph(mutations: dict, project) -> None:
@@ -36,7 +37,7 @@ def _invoke(
         container,
         dict(worker.env),
         command.argv,
-        timeout_seconds=None if watch_dir is not None else timeout,
+        timeout_seconds=DECIDE_MAX_SECONDS if watch_dir is not None else timeout,
         heartbeat_callback=heartbeat_callback,
         no_progress_seconds=DECIDE_NO_PROGRESS_SECONDS if watch_dir is not None else None,
         watch_dir=watch_dir,
