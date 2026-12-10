@@ -18,7 +18,7 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 _SESSIONS: dict[str, dict] = {}
 _CAPTCHAS: dict[str, tuple[str, float]] = {}
 _CAPTCHA_TTL = 300
-_SESSION_TTL = 86400
+_SESSION_TTL = 6 * 86400  # 6 hours minimum
 
 
 def _utcnow() -> str:
