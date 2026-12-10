@@ -70,11 +70,18 @@ class DispatcherLoop:
         return selected[0] if selected else None
 
     def _dispatch(self) -> None:
+        projects = self.client.list_projects()
+        for summary in projects:
+            if summary.status != "active":
+                for task in self.futures.values():
+                    if task.project_id == summary.id:
+                        task.cancellation.cancel(f"project {summary.status}")
+
         capacity = self.config.runtime.max_workers - len(self.futures)
         if capacity <= 0:
             return
         running_project_ids = {task.project_id for task in self.futures.values()}
-        for summary in self.client.list_projects():
+        for summary in projects:
             if capacity <= 0:
                 break
             project_tasks = [task for task in self.futures.values() if task.project_id == summary.id]
@@ -103,11 +110,12 @@ class DispatcherLoop:
                     continue
                 identity = DecisionIdentity.from_headers(claim.headers)
                 self.client.get_decision_snapshot(summary.id, identity)  # verify the claim's frozen input exists
+                cancellation = TaskCancellation()
                 future = self.executor.submit(
                     run_decide_task, self.config, self.client, self.manager, project, serialize_graph(project),
-                    worker, TaskCancellation(),
+                    worker, cancellation,
                 )
-                self.futures[future] = RunningTask(summary.id, "decide", worker.name, TaskCancellation())
+                self.futures[future] = RunningTask(summary.id, "decide", worker.name, cancellation)
                 running_project_ids.add(summary.id)
                 self.last_decided[summary.id] = signature
                 capacity -= 1
@@ -122,12 +130,13 @@ class DispatcherLoop:
                 if not claim.ok:
                     continue
                 identity = ExecuteIdentity.from_headers(claim.headers)
+                cancellation = TaskCancellation()
                 future = self.executor.submit(
                     run_execute_task, self.config, self.client, self.manager, project,
-                    serialize_graph(project), step, worker, TaskCancellation(), identity=identity,
+                    serialize_graph(project), step, worker, cancellation, identity=identity,
                 )
                 task = RunningTask(
-                    summary.id, "execute", worker.name, TaskCancellation(), step_id=step.id,
+                    summary.id, "execute", worker.name, cancellation, step_id=step.id,
                 )
                 self.futures[future] = task
                 project_tasks.append(task)

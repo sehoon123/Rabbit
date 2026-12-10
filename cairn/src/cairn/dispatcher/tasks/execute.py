@@ -19,8 +19,12 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
     process = manager.build_exec_process(container, dict(worker.env), command.argv,
                                          timeout_seconds=config.tasks.execute.timeout)
     process.start()
+    if cancellation is not None:
+        cancellation.attach_process(process)
     result = process.communicate(timeout=config.tasks.execute.timeout + 15)
-    if result.returncode != 0 or result.timed_out:
+    if result.returncode != 0 or result.timed_out or result.cancelled or (
+        cancellation is not None and cancellation.is_cancelled
+    ):
         client.release_step(project.project.id, step.id, worker.name, identity, "release-" + uuid.uuid4().hex)
         return "failed"
     try:

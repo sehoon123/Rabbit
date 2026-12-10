@@ -19,10 +19,12 @@ def validate_mutations_against_graph(mutations: dict, project) -> None:
             raise ValueError("step update references unknown Step")
 
 
-def _invoke(manager, project_id, worker, command, timeout):
+def _invoke(manager, project_id, worker, command, timeout, cancellation=None):
     container = manager.ensure_running(project_id)
     process = manager.build_exec_process(container, dict(worker.env), command.argv, timeout_seconds=timeout)
     process.start()
+    if cancellation is not None:
+        cancellation.attach_process(process)
     return process.communicate(timeout=timeout + 15)
 
 
@@ -39,8 +41,11 @@ def run_decide_task(config, client, manager, project, graph, worker, cancellatio
     })
     driver = get_driver(worker.type, config.runtime.execution)
     command = driver.build_decide(worker, prompt, driver.prepare_session())
-    result = _invoke(manager, project.project.id, worker, command, config.tasks.decide.timeout)
-    if result.returncode != 0 or result.timed_out:
+    result = _invoke(manager, project.project.id, worker, command, config.tasks.decide.timeout, cancellation)
+    if result.returncode != 0 or result.timed_out or result.cancelled or (
+        cancellation is not None and cancellation.is_cancelled
+    ):
+        client.release_decide(project.project.id, worker.name)
         return "failed"
     try:
         kind, data = validate_decide_payload(
