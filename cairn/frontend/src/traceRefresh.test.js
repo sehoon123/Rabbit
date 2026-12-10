@@ -6,7 +6,7 @@ import { createSerialReadGate } from "./projectLifecycle.js";
 import { startBoundedTraceRefresh, startSerialRefresh } from "./traceRefresh.js";
 
 
-test("lifecycle polling waits for each response and stops only after cleanup settles", async () => {
+test("serial polling waits for each response and stops when the reader settles", async () => {
   const scheduled = [];
   let finishFirst;
   let calls = 0;
@@ -26,7 +26,7 @@ test("lifecycle polling waits for each response and stops only after cleanup set
   await firstRequest;
   for (let attempt = 2; attempt <= 10; attempt += 1) await scheduled.shift()();
   assert.equal(calls, 10);
-  assert.equal(scheduled.length, 0, "cleanup resolved: no more polling");
+  assert.equal(scheduled.length, 0, "reader settled: no more polling");
   stop();
 });
 
@@ -64,7 +64,7 @@ test("post-Stop refresh observes a trace that appears after project status settl
 });
 
 
-test("the stopped trace timer waits for the trace-list read from lifecycle settlement", async () => {
+test("the stopped trace timer waits for an in-flight trace-list read", async () => {
   const gate = createSerialReadGate();
   const scheduled = [];
   let finishFirst;

@@ -49,13 +49,13 @@ const LABEL_KEYS = Object.freeze({
   },
   traceStatus: {
     claimed: "trace.statusClaimed",
-    running: "lifecycle.running",
+    running: "trace.statusRunning",
     succeeded: "trace.statusSucceeded",
     failed: "outcome.failed",
     rejected: "outcome.rejected",
     cancelled: "trace.cancelled",
     expired: "trace.statusExpired",
-    uncertain: "lifecycle.uncertain",
+    uncertain: "trace.statusUncertain",
   },
   traceToolStatus: { completed: "stepStatus.completed", interrupted: "trace.toolInterrupted" },
 });

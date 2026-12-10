@@ -96,7 +96,7 @@ function assertMap(entry, map) {
 }
 
 const forwardedKeys = {
-  "App.jsx": new Set(['LIFECYCLE_BLOCKER_MESSAGE_KEYS[blocker] || "lifecycle.blocker.unknown"', "viewTitleKey", "statusKey", "labelKey"]),
+  "App.jsx": new Set(["viewTitleKey", "statusKey", "labelKey"]),
   "i18n/core.js": new Set(["message.messageKey"]),
   "projectLifecycle.js": new Set(["meta.messageKey"]),
   "utils.js": new Set(["key"]),
@@ -112,12 +112,12 @@ test("every literal translation or descriptor key and every closed dynamic map h
   const report = app.nodes.find((node) => node.type === "FunctionDeclaration" && node.id.name === "VulnerabilityNarrativeCard");
   const statusKey = binding({ nodes: [...walk(report.body)] }, "statusKey");
   assertMap(app, literalMap(app, statusKey.object));
-  for (const [path, name] of [["utils.js", "LABEL_KEYS"], ["projectLifecycle.js", "PROGRESS_META"], ["projectLifecycle.js", "LIFECYCLE_BLOCKER_MESSAGE_KEYS"], ["templatePresentation.js", "TEMPLATE_CATEGORIES"]]) {
+  for (const [path, name] of [["utils.js", "LABEL_KEYS"], ["templatePresentation.js", "TEMPLATE_CATEGORIES"]]) {
     const entry = sources.get(path);
     const map = literalMap(entry, binding(entry, name));
-    if (name === "TEMPLATE_CATEGORIES" || name === "PROGRESS_META") {
+    if (name === "TEMPLATE_CATEGORIES") {
       for (const { value } of map.properties) {
-        const property = value.properties.find((field) => propertyName(field) === (name === "TEMPLATE_CATEGORIES" ? "labelKey" : "messageKey"));
+        const property = value.properties.find((field) => propertyName(field) === "labelKey");
         assert.equal(property?.value?.type, "StringLiteral");
         assertBoth(property.value.value, at(entry, property));
       }

@@ -138,6 +138,13 @@ test("workspace hint keeps raw content and an exact receipt request across local
   });
 });
 
+function assertReceiptMessageInBothLocales(error) {
+  const descriptor = projectStatusErrorToast(error);
+  assert.equal(resolveLocalizedMessage(descriptor, createTranslator("en")), "The server response is incomplete. Retry with the original submission.");
+  assert.equal(resolveLocalizedMessage(descriptor, createTranslator("ko-KR")), "서버 응답이 완전하지 않습니다. 원래 제출 내용으로 다시 시도하세요.");
+}
+
+
 test("an unreadable committed response keeps the key for an unchanged retry", () => {
   const body = { title: "Rabbit", origin: "start", goal: "finish", hints: [] };
   const pending = prepareProjectSubmission(null, body, () => "submission-1");
@@ -166,266 +173,83 @@ test("an unchanged text action keeps its submission key after failure", () => {
 });
 
 
-test("project status controller retains the original command across poll, navigation, and auth", async () => {
+test("project status uses a query parameter and accepts the successful response without an epoch change", async () => {
   const controller = createProjectStatusController();
-  const pending = controller.create("user-a", "project-a", "stopped", 0, () => "status-1");
+  const pending = controller.create("user-a", "project-a", "stopped", () => "status-1");
   const requests = [];
-  let rejectFirst;
-  const firstSend = (request) => {
+  const response = { id: "project-a", status: "stopped", project_epoch: 4 };
+
+  const submitted = await controller.submit("user-a", pending, async (request) => {
     requests.push(request);
-    return new Promise((resolve, reject) => {
-      rejectFirst = reject;
-    });
-  };
-
-  const displayedByProject = new Map([
-    ["project-a", { id: "project-a", status: "active", project_epoch: 0 }],
-    ["project-b", { id: "project-b", status: "active", project_epoch: 4 }],
-  ]);
-  const visibleStatusControl = (actorId, projectId) => {
-    const retry = controller.getPending(actorId, projectId);
-    if (retry) return { kind: "retry", command: retry };
-    const displayed = displayedByProject.get(projectId);
-    return {
-      kind: "new",
-      targetStatus: displayed.status === "active" ? "stopped" : "active",
-      expectedEpoch: displayed.project_epoch,
-    };
-  };
-
-  const firstAttempt = controller.submit("user-a", pending, firstSend);
-  displayedByProject.set("project-a", { id: "project-a", status: "stopped", project_epoch: 1 });
-  assert.deepEqual(visibleStatusControl("user-a", "project-a"), {
-    kind: "retry",
-    command: pending,
+    return response;
   });
-  assert.equal(controller.isInFlight("user-a", "project-a"), true);
 
-  const otherActorAttempt = await controller.submit("user-b", pending, (request) => {
-    requests.push(request);
-    throw new Error("another actor must not send the command");
-  });
-  assert.deepEqual(otherActorAttempt, { started: false });
-  const overlapping = await controller.submit("user-a", pending, (request) => {
-    requests.push(request);
-    throw new Error("overlapping send must not run");
-  });
-  assert.deepEqual(overlapping, { started: false });
-  assert.equal(requests.length, 1);
-
-  let currentProjectId = "project-b";
-  assert.deepEqual(visibleStatusControl("user-a", currentProjectId), {
-    kind: "new",
-    targetStatus: "stopped",
-    expectedEpoch: 4,
-  });
-  currentProjectId = null;
-  assert.equal(controller.getPending("user-a", currentProjectId), undefined);
-  currentProjectId = "project-a";
-  assert.strictEqual(visibleStatusControl("user-a", currentProjectId).command, pending);
-  assert.equal(controller.getPending("user-b", "project-a"), undefined);
-  assert.strictEqual(controller.getPending("user-a", "project-a"), pending);
-
-  rejectFirst(new Error("response lost"));
-  await assert.rejects(firstAttempt, /response lost/);
-  assert.strictEqual(controller.getPending("user-a", "project-a"), pending);
-
-  const retried = await controller.submit("user-a", pending, async (request) => {
-    requests.push(request);
-    return { id: "project-a", status: "stopped", project_epoch: 1 };
-  });
-  assert.equal(retried.started, true);
-  assert.equal(requests.length, 2);
-  assert.deepEqual(requests[1], requests[0]);
-  assert.deepEqual(requests[1], {
-    path: "/projects/project-a/status",
-    options: {
-      method: "PUT",
-      body: { status: "stopped" },
-      headers: {
-        "Idempotency-Key": "status-1",
-        "X-Rabbit-Expected-Project-Epoch": "0",
-      },
-      receiptBacked: true,
-    },
-  });
+  assert.deepEqual(requests, [{
+    path: "/projects/project-a/status?status=stopped",
+    options: { method: "PUT" },
+  }]);
+  assert.equal(submitted.started, true);
+  assert.strictEqual(submitted.result, response);
   assert.equal(controller.getPending("user-a", "project-a"), undefined);
 });
 
 
-test("stopped status binds operator retry policy while active omits it", () => {
-  const stopped = prepareProjectStatusSubmission(
-    null,
-    "user-a",
-    "project-a",
-    "stopped",
-    4,
-    () => "stop-key",
-    "operator_retry_on_resume",
-  );
-  const active = prepareProjectStatusSubmission(
+test("project status response accepts a simple successful payload", () => {
+  const command = prepareProjectStatusSubmission(
     null,
     "user-a",
     "project-a",
     "active",
-    5,
-    () => "resume-key",
+    () => "status-1",
   );
-
-  assert.deepEqual(buildProjectStatusRequest(stopped).options.body, {
-    status: "stopped",
-    interruption_policy: "operator_retry_on_resume",
-  });
-  assert.deepEqual(buildProjectStatusRequest(active).options.body, { status: "active" });
-  assert.notEqual(stopped.signature, active.signature);
-  assert.equal(stopped.interruptionPolicy, "operator_retry_on_resume");
-  assert.equal(active.interruptionPolicy, null);
+  assert.equal(buildProjectStatusRequest(command).path, "/projects/project-a/status?status=active");
+  assert.equal(validateProjectStatusResponse(null, command), null);
+  assert.equal(validateProjectStatusResponse("ok", command), "ok");
 });
 
 
-test("project status auth errors retain commands while definitive route errors clear them", async () => {
-  for (const status of [401, 403]) {
+test("project status controller keeps uncertain commands and clears definitive failures", async () => {
+  for (const status of [401, 403, 500]) {
     const controller = createProjectStatusController();
-    const pending = controller.create("user-a", `auth-${status}`, "stopped", 2, () => `key-${status}`);
+    const pending = controller.create("user-a", `keep-${status}`, "stopped", () => `key-${status}`);
     const error = Object.assign(new Error(`HTTP ${status}`), { status });
-    await assert.rejects(
-      controller.submit("user-a", pending, async () => { throw error; }),
-      error,
-    );
-    assert.strictEqual(controller.getPending("user-a", `auth-${status}`), pending);
+    await assert.rejects(controller.submit("user-a", pending, async () => { throw error; }), error);
+    assert.strictEqual(controller.getPending("user-a", `keep-${status}`), pending);
   }
-
   for (const status of [404, 409, 422]) {
     const controller = createProjectStatusController();
-    const pending = controller.create("user-a", `route-${status}`, "stopped", 2, () => `key-${status}`);
+    const pending = controller.create("user-a", `clear-${status}`, "stopped", () => `key-${status}`);
     const error = Object.assign(new Error(`HTTP ${status}`), { status });
-    await assert.rejects(
-      controller.submit("user-a", pending, async () => { throw error; }),
-      error,
-    );
-    assert.equal(controller.getPending("user-a", `route-${status}`), undefined);
+    await assert.rejects(controller.submit("user-a", pending, async () => { throw error; }), error);
+    assert.equal(controller.getPending("user-a", `clear-${status}`), undefined);
   }
 });
 
 
-test("creating a status command refuses to replace the actor and project pending command", () => {
+test("project status controller refuses overlapping or replacement commands", async () => {
   const controller = createProjectStatusController();
-  const first = controller.create("user-a", "proj_001", "stopped", 4, () => "status-1");
-
-  assert.equal(controller.create("user-a", "proj_001", "active", 5, () => "status-2"), null);
-  assert.strictEqual(controller.getPending("user-a", "proj_001"), first);
-  assert.equal(controller.getPending("user-b", "proj_001"), undefined);
-});
-
-
-test("project refresh sequences retain X while a later Y notice arrives", () => {
-  const registry = createProjectStatusRefreshRegistry();
-  const initialX = registry.getProjectSequence("user-a", "project-x");
-  let xLoading = true;
-  let consumedX = initialX;
-
-  const xSequence = registry.publish("user-a", "project-x");
-  if (!xLoading) consumedX = registry.getProjectSequence("user-a", "project-x");
-  const ySequence = registry.publish("user-a", "project-y");
-  xLoading = false;
-  consumedX = registry.getProjectSequence("user-a", "project-x");
-
-  assert.ok(xSequence > initialX);
-  assert.ok(ySequence > xSequence);
-  assert.equal(consumedX, xSequence);
-  assert.equal(registry.getProjectSequence("user-a", "project-x"), xSequence);
-  assert.equal(registry.getProjectSequence("user-a", "project-y"), ySequence);
-  assert.equal(registry.getActorSequence("user-a"), ySequence);
-  assert.equal(registry.getActorSequence("user-b"), 0);
-});
-
-
-test("confirmed project deletion discards only that actor and project command", () => {
-  const controller = createProjectStatusController();
-  controller.create("user-a", "project-a", "stopped", 1, () => "a-1");
-  const otherProject = controller.create("user-a", "project-b", "stopped", 2, () => "a-2");
-  const otherActor = controller.create("user-b", "project-a", "stopped", 3, () => "b-1");
-
-  assert.equal(controller.discard("user-a", "project-a"), true);
-  assert.equal(controller.getPending("user-a", "project-a"), undefined);
-  assert.strictEqual(controller.getPending("user-a", "project-b"), otherProject);
-  assert.strictEqual(controller.getPending("user-b", "project-a"), otherActor);
-  assert.equal(controller.discard("user-a", "project-a"), false);
-});
-
-
-test("discard keeps in-flight identity cleanup from deleting a later command", async () => {
-  const controller = createProjectStatusController();
-  const first = controller.create("user-a", "project-a", "stopped", 1, () => "a-1");
-  let finishFirst;
-  const firstAttempt = controller.submit("user-a", first, () => new Promise((resolve) => {
-    finishFirst = resolve;
-  }));
-
-  assert.equal(controller.discard("user-a", "project-a"), true);
-  const replacement = controller.create("user-a", "project-a", "active", 2, () => "a-2");
-  assert.ok(replacement);
+  const first = controller.create("user-a", "project-a", "stopped", () => "status-1");
+  assert.equal(controller.create("user-a", "project-a", "active", () => "status-2"), null);
+  let finish;
+  const inFlight = controller.submit("user-a", first, () => new Promise((resolve) => { finish = resolve; }));
   assert.equal(controller.isInFlight("user-a", "project-a"), true);
-  finishFirst({ id: "project-a", status: "stopped", project_epoch: 2 });
-  await firstAttempt;
-
-  assert.strictEqual(controller.getPending("user-a", "project-a"), replacement);
+  assert.deepEqual(await controller.submit("user-a", first, async () => null), { started: false });
+  finish({ id: "project-a", status: "stopped" });
+  await inFlight;
   assert.equal(controller.isInFlight("user-a", "project-a"), false);
 });
 
 
-test("project status command signature changes with every canonical input", () => {
-  const first = prepareProjectStatusSubmission(null, "user-a", "proj_001", "stopped", 4, () => "status-1");
-  for (const [actorId, projectId, status, epoch, key] of [
-    ["user-a", "proj_001", "active", 4, "status-2"],
-    ["user-a", "proj_001", "stopped", 5, "status-3"],
-    ["user-a", "proj_002", "stopped", 4, "status-4"],
-    ["user-b", "proj_001", "stopped", 4, "status-5"],
-  ]) {
-    const changed = prepareProjectStatusSubmission(first, actorId, projectId, status, epoch, () => key);
-    assert.notEqual(changed.signature, first.signature);
-    assert.equal(changed.key, key);
-  }
-});
-
-
-function assertReceiptMessageInBothLocales(error) {
-  const descriptor = projectStatusErrorToast(error);
-  assert.equal(resolveLocalizedMessage(descriptor, createTranslator("en")), "The server response is incomplete. Retry with the original submission.");
-  assert.equal(resolveLocalizedMessage(descriptor, createTranslator("ko-KR")), "서버 응답이 완전하지 않습니다. 원래 제출 내용으로 다시 시도하세요.");
-}
-
-test("project status response validation requires the exact increment and matching data", () => {
-  const command = prepareProjectStatusSubmission(null, "user-a", "proj_001", "stopped", 7, () => "status-1");
-  assert.equal(
-    validateProjectStatusResponse(
-      { id: "proj_001", status: "stopped", project_epoch: 8 },
-      command,
-    ).project_epoch,
-    8,
-  );
-  for (const invalid of [
-    null,
-    { id: "other", status: "stopped", project_epoch: 8 },
-    { id: "proj_001", status: "active", project_epoch: 8 },
-    { id: "proj_001", status: "stopped" },
-    { id: "proj_001", status: "stopped", project_epoch: 7 },
-    { id: "proj_001", status: "stopped", project_epoch: 8.5 },
-    { id: "proj_001", status: "stopped", project_epoch: 9 },
-  ]) {
-    assert.throws(
-      () => validateProjectStatusResponse(invalid, command),
-      (error) => {
-        assert.ok(error instanceof Error);
-        assert.equal(error.message, "");
-        assert.equal(error.messageKey, "api.incompleteReceipt");
-        assert.equal(error.uncertain, true);
-        assert.equal(projectStatusErrorToast(error).uncertain, true);
-        assertReceiptMessageInBothLocales(error);
-        return true;
-      },
-    );
-  }
+test("project refresh sequences remain scoped by actor and project", () => {
+  const registry = createProjectStatusRefreshRegistry();
+  const x = registry.publish("user-a", "project-x");
+  const y = registry.publish("user-a", "project-y", { confirmed: true });
+  assert.ok(y > x);
+  assert.equal(registry.getProjectSequence("user-a", "project-x"), x);
+  assert.equal(registry.getProjectSequence("user-a", "project-y"), y);
+  assert.equal(registry.getActorSequence("user-a"), y);
+  assert.equal(registry.getActorConfirmationSequence("user-a"), y);
+  assert.equal(registry.getActorSequence("user-b"), 0);
 });
 
 

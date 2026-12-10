@@ -51,7 +51,7 @@ test("project state is not blocked by diagnostics and stopped initial loads retr
   assert.match(projectLoadSource, /if \(refreshOverview\) void loadOverview\(\);/);
   assert.match(
     workspaceSource,
-    /load\(\{ finishLoading: true, preserveLifecycle: false \}\);\s*loadExecutionTraces\(\);/,
+    /load\(\{ finishLoading: true \}\);\s*loadExecutionTraces\(\);/,
   );
   assert.match(
     workspaceSource,

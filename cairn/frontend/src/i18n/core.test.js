@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 
-import { LIFECYCLE_BLOCKER_MESSAGE_KEYS, lifecycleProgressMeta } from "../projectLifecycle.js";
 import {
   confidenceLabel,
   goalStatusLabel,
@@ -118,14 +117,11 @@ test("closed runtime labels and descriptor selections have keys in both dictiona
     [outcomeLabel, ["success", "failed", "rejected", "released"]],
     [notificationLevelLabel, ["info", "success", "warning", "danger"]],
   ];
-  const lifecycleStates = ["ready", "running", "attention_required", "stopped", "completed"];
   const sdk = { type: "pi", pi_execute_backend: "sdk" };
   const cli = { type: "pi", pi_execute_backend: "cli" };
   const keyOnly = (key) => key;
   const keys = [
     ...runtimeLabels.flatMap(([label, values]) => values.map((value) => label(keyOnly, value))),
-    ...lifecycleStates.map((progress_state) => lifecycleProgressMeta(keyOnly, { progress_state }).label),
-    ...Object.values(LIFECYCLE_BLOCKER_MESSAGE_KEYS),
     ...[sdk, cli].map((worker) => workerTestSuccessMessage(worker, "worker").messageKey),
     ...[[cli], [sdk], [sdk, cli]].map((workers) => batchWorkerTestSuccessMessage(workers, workers.length).messageKey),
   ];

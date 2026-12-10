@@ -79,59 +79,29 @@ export function prepareProjectStatusSubmission(
   actorId,
   projectId,
   targetStatus,
-  expectedEpoch,
   makeKey = () => crypto.randomUUID(),
-  interruptionPolicy = null,
 ) {
-  const signature = JSON.stringify({
-    actorId, projectId, targetStatus, expectedEpoch, interruptionPolicy,
-  });
+  const signature = JSON.stringify({ actorId, projectId, targetStatus });
   if (previous?.signature === signature) return previous;
   return {
     actorId,
     projectId,
     targetStatus,
-    expectedEpoch,
-    interruptionPolicy,
     signature,
     key: makeKey(),
   };
 }
 
 export function buildProjectStatusRequest(command) {
-  const body = { status: command.targetStatus };
-  if (command.interruptionPolicy !== null) {
-    body.interruption_policy = command.interruptionPolicy;
-  }
+  const status = encodeURIComponent(command.targetStatus);
   return {
-    path: `/projects/${command.projectId}/status`,
-    options: {
-      method: "PUT",
-      body,
-      headers: {
-        "Idempotency-Key": command.key,
-        "X-Rabbit-Expected-Project-Epoch": String(command.expectedEpoch),
-      },
-      receiptBacked: true,
-    },
+    path: `/projects/${command.projectId}/status?status=${status}`,
+    options: { method: "PUT" },
   };
 }
 
-export function validateProjectStatusResponse(project, command) {
-  const epoch = project?.project_epoch;
-  if (
-    project?.id !== command.projectId
-    || project?.status !== command.targetStatus
-    || !Number.isSafeInteger(epoch)
-    || epoch !== command.expectedEpoch + 1
-  ) {
-    const error = new Error();
-    error.messageKey = "api.incompleteReceipt";
-    error.messageParams = {};
-    error.uncertain = true;
-    throw error;
-  }
-  return project;
+export function validateProjectStatusResponse(response) {
+  return response;
 }
 
 export function isDefinitiveProjectStatusError(error) {
@@ -183,9 +153,7 @@ export function createProjectStatusController(onChange = () => {}) {
     actorId,
     projectId,
     targetStatus,
-    expectedEpoch,
     makeKey,
-    interruptionPolicy = null,
   ) => {
     const registryKey = projectStatusRegistryKey(actorId, projectId);
     if (pendingByActorProject.has(registryKey)) return null;
@@ -194,9 +162,7 @@ export function createProjectStatusController(onChange = () => {}) {
       actorId,
       projectId,
       targetStatus,
-      expectedEpoch,
       makeKey,
-      interruptionPolicy,
     );
     pendingByActorProject.set(registryKey, command);
     onChange();

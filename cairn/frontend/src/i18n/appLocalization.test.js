@@ -31,7 +31,7 @@ function sourceRange(start, end) {
 const auditSource = sourceRange("function AuditPage(", "function AuthPage(");
 const dashboardSource = sourceRange("function DashboardPage(", "function ProjectsPage(");
 const projectsSource = sourceRange("function ProjectsPage(", "function NewProjectModal(");
-const newProjectSource = sourceRange("function NewProjectModal(", "function ProjectLifecyclePanel(");
+const newProjectSource = sourceRange("function NewProjectModal(", "function ProjectWorkspace(");
 const workspaceSource = sourceRange("function ProjectWorkspace(", "export function GraphCanvas(");
 const traceLoadSource = sourceRange("  const loadExecutionTraces = useCallback(", "\n  useEffect(");
 const workspaceChromeSource = workspaceSource.replace(traceLoadSource, "");
@@ -86,31 +86,13 @@ test("new project and workspace shell use complete bilingual chrome keys", () =>
   assert.match(workspaceSource, /\bbuildProjectHintRequest\(\s*project\.id,\s*content,\s*submissionKey\s*\)/);
 });
 
-test("workspace resume confirmation keeps descriptors until render and preserves the reviewed epoch check", () => {
-  const resume = sourceRange("  const resumeProject = async () =>", "  const discardApprovalCommand = ");
-  const staticFields = Object.fromEntries([...resume.matchAll(/(title|confirmLabel):\s*\{\s*messageKey:\s*"([\w.]+)"/g)]
-    .map(([, field, messageKey]) => [field, { messageKey }]));
-  assert.deepEqual(Object.keys(staticFields).sort(), ["confirmLabel", "title"]);
-  assert.match(
-    resume,
-    /message:\s*\{\s*messageKey:\s*candidateCount\s*>\s*0\s*\?\s*"lifecycle\.resumeAutoRetryConfirmMessage"\s*:\s*"lifecycle\.resumeConfirmMessage"/,
-    "resume message must remain a deferred descriptor for both candidate states",
-  );
-  assert.match(resume, /messageParams:\s*\{\s*count:\s*candidateCount\s*\}/);
-  const descriptors = [
-    ...Object.values(staticFields),
-    { messageKey: "lifecycle.resumeConfirmMessage" },
-    { messageKey: "lifecycle.resumeAutoRetryConfirmMessage", messageParams: { count: 2 } },
-  ];
-  const ko = createTranslator("ko-KR");
-  const en = createTranslator("en");
-  for (const descriptor of descriptors) {
-    assert.notEqual(resolveLocalizedMessage(descriptor, ko), resolveLocalizedMessage(descriptor, en));
+test("workspace resume submits directly after confirmation", () => {
+  const resume = sourceRange("  const resumeProject = async () =>", "  const completeProject = async");
+  for (const key of ["projects.resumeConfirmTitle", "projects.resumeConfirmMessage", "projects.resume"]) {
+    assert.match(resume, new RegExp(key.replace(".", "\\.")));
   }
-  const confirm = resume.indexOf("await confirmAction");
-  const validate = resume.indexOf("resumeAuthorityRemainsCurrent(reviewedAuthority, currentAuthority)");
-  const submit = resume.indexOf('updateStatus("active", reviewedLifecycleEpoch)');
-  assert.ok(confirm >= 0 && validate > confirm && submit > validate);
+  assert.match(resume, /if \(ok\) await updateStatus\("active"\)/);
+  assert.doesNotMatch(resume, /authority|epoch/);
 });
 
 test("workspace success and fallback descriptors switch locale without translating raw server evidence", () => {
@@ -637,14 +619,11 @@ test("project async and confirmation descriptors resolve with the current locale
     messageParams: { title: "원문 제목" },
   };
   const reopenSuccess = { messageKey: "projects.reopened" };
-  const unsettledFailure = { messageKey: "lifecycle.unsettledActionBlocked" };
   let currentTranslator = createTranslator("ko-KR");
   assert.equal(resolveLocalizedMessage(loadFailure, currentTranslator), "프로젝트를 불러오지 못했습니다");
   assert.match(resolveLocalizedMessage(deleteConfirmation, currentTranslator), /원문 제목/);
   assert.equal(resolveLocalizedMessage(reopenSuccess, currentTranslator), "프로젝트를 다시 열었습니다");
-  const koreanUnsettledFailure = resolveLocalizedMessage(unsettledFailure, currentTranslator);
   currentTranslator = createTranslator("en");
-  assert.notEqual(resolveLocalizedMessage(unsettledFailure, currentTranslator), koreanUnsettledFailure);
   assert.equal(resolveLocalizedMessage(loadFailure, currentTranslator), "Failed to load projects");
   assert.equal(resolveLocalizedMessage(reopenSuccess, currentTranslator), "Project reopened");
   assert.equal(
@@ -670,7 +649,6 @@ test("ProjectsPage, ProjectCard, and ProjectCampaignPreview use literal dictiona
     .filter((key) => Object.hasOwn(DICTIONARIES.en, key) || Object.hasOwn(DICTIONARIES["ko-KR"], key));
   const actionKeys = [
     projectListActionBlockReason({}, "reopen", true),
-    projectListActionBlockReason({ status: "completed", execution_cleanup_pending: true }, "reopen", false),
     projectListActionBlockReason({ working_step_count: 1 }, "delete", false),
   ].map((reason) => reason.messageKey);
   const keys = [...new Set([...literalCallKeys, ...descriptorKeys, ...literalReferencedKeys, ...actionKeys])];
@@ -683,7 +661,6 @@ test("ProjectsPage, ProjectCard, and ProjectCampaignPreview use literal dictiona
     "projects.reopened",
     "projects.listRefreshPending",
     "projects.deleteWorkingStep",
-    "lifecycle.unsettledActionBlocked",
   ];
 
   assert.ok(keys.length > 0);
