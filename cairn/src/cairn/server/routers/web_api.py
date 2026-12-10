@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
+from cairn.dispatcher.config import DispatchConfig
 from cairn.server import db
 from cairn.server.routers.auth import current_user
 
@@ -14,7 +15,10 @@ router = APIRouter(prefix="/api", tags=["web-api"])
 
 
 def _dispatch_yaml_path() -> Path:
-    return Path.home() / "Library/Application Support/Rabbit/local/dispatch.yaml"
+    configured = os.environ.get("CAIRN_REPORT_COMPOSER_CONFIG_PATH")
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".config" / "rabbit" / "dispatch.yaml"
 
 
 def _read_dispatch_config() -> dict:
@@ -37,19 +41,25 @@ def _write_dispatch_config(config: dict) -> None:
         yaml.dump(config, f, default_flow_style=False, allow_unicode=True)
 
 
+def _configured_workers() -> list[dict]:
+    workers = _read_dispatch_config().get("workers", [])
+    return workers if isinstance(workers, list) else []
+
+
 def _dispatch_workers() -> list[dict]:
-    config = _read_dispatch_config()
     return [
         {
-            "name": w.get("name", "unknown"),
-            "type": w.get("type", "pi"),
-            "status": "idle",
-            "task_types": w.get("task_types", []),
-            "max_running": w.get("max_running", 1),
+            "name": worker.get("name", "unknown"),
+            "type": worker.get("type", "pi"),
+            "enabled": worker.get("enabled", True),
+            "status": "idle" if worker.get("enabled", True) else "disabled",
+            "task_types": worker.get("task_types", []),
+            "max_running": worker.get("max_running", 1),
             "current_task": None,
             "last_heartbeat_seconds_ago": None,
         }
-        for w in config.get("workers", [])
+        for worker in _configured_workers()
+        if isinstance(worker, dict)
     ]
 
 
@@ -76,7 +86,7 @@ def workers_config():
     return {
         "config": raw,
         "source": str(path),
-        "workers": _dispatch_workers(),
+        "workers": _configured_workers(),
         "server": config.get("server", ""),
         "runtime": config.get("runtime", {}),
     }
@@ -85,6 +95,7 @@ def workers_config():
 class WorkerEntry(BaseModel):
     name: str = ""
     type: str = "pi"
+    enabled: bool = True
     task_types: list[str] = []
     max_running: int = 1
     priority: int = 0
@@ -115,9 +126,13 @@ def update_workers_config(body: WorkersConfigUpdate):
         return {"accepted": False, "error": "Configuration directory not found"}
 
     if body.workers:
-        # UI sends worker objects — merge into existing config
+        # UI sends worker objects — merge into existing config.
         config = _read_dispatch_config()
-        config["workers"] = [w.model_dump() for w in body.workers]
+        config["workers"] = [worker.model_dump() for worker in body.workers]
+        try:
+            DispatchConfig.model_validate(config)
+        except ValidationError as exc:
+            raise HTTPException(422, f"Invalid dispatcher configuration: {exc}") from exc
         _write_dispatch_config(config)
     elif body.config:
         # Legacy: raw YAML string
@@ -125,14 +140,15 @@ def update_workers_config(body: WorkersConfigUpdate):
             import yaml
             parsed = yaml.safe_load(body.config)
             if not isinstance(parsed, dict):
-                return {"accepted": False, "error": "Invalid YAML: expected a mapping"}
-        except Exception as e:
-            return {"accepted": False, "error": f"Invalid YAML: {e}"}
-        path.write_text(body.config)
+                raise ValueError("expected a mapping")
+            DispatchConfig.model_validate(parsed)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(422, f"Invalid dispatcher configuration: {exc}") from exc
+        path.write_text(body.config, encoding="utf-8")
     else:
-        return {"accepted": False, "error": "No workers or config provided"}
+        raise HTTPException(422, "No workers or config provided")
 
-    return {"accepted": True}
+    return {"accepted": True, **workers_config()}
 
 
 @router.post("/workers/config/test")
@@ -334,8 +350,8 @@ def project_timeline(project_id: str):
             "actor": fact["producer_step_id"] or "system",
             "node_id": fact["id"],
         })
-    events.sort(key=lambda e: e.get("timestamp") or e.get("created_at") or "")
-    return events
+    events.sort(key=lambda event: event.get("timestamp") or event.get("created_at") or "")
+    return {"events": events}
 
 
 # ── Campaign ─────────────────────────────────────────────────────────
@@ -347,7 +363,7 @@ def project_campaign(project_id: str):
             "SELECT id, title, status FROM projects WHERE id=?", (project_id,)
         ).fetchone()
         if not project:
-            return {"goal_status": "unknown", "counts": {}, "blockers": [], "next_steps": []}
+            raise HTTPException(404, "Project not found")
         step_rows = conn.execute(
             "SELECT id, description, concluded_at, abandoned FROM steps WHERE project_id=?",
             (project_id,),
@@ -355,20 +371,28 @@ def project_campaign(project_id: str):
         fact_count = conn.execute(
             "SELECT COUNT(*) as c FROM facts WHERE project_id=?", (project_id,)
         ).fetchone()["c"]
-    open_steps = [s for s in step_rows if not s["concluded_at"] and not s["abandoned"]]
+        active_goal_count = conn.execute(
+            "SELECT COUNT(*) as c FROM goals WHERE project_id=? AND status='active'",
+            (project_id,),
+        ).fetchone()["c"]
+    open_steps = [step for step in step_rows if not step["concluded_at"] and not step["abandoned"]]
     return {
-        "goal_status": project["status"],
+        "goal_status": "active" if active_goal_count else "completed",
+        "project_status": project["status"],
+        "lead": project["title"],
+        "summary": f"{len(open_steps)} open steps and {fact_count} recorded facts.",
         "counts": {
             "open_steps": len(open_steps),
             "total_steps": len(step_rows),
             "total_facts": fact_count,
             "high_value_vulnerabilities": 0,
         },
+        "top_findings": [],
         "blockers": [],
-        "open_steps": [s["id"] for s in open_steps[:10]],
+        "open_steps": [step["id"] for step in open_steps[:10]],
         "next_steps": [
-            (s["description"] or s["id"])[:120]
-            for s in open_steps[:5]
+            (step["description"] or step["id"])[:120]
+            for step in open_steps[:5]
         ],
     }
 

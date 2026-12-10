@@ -66,7 +66,7 @@ class PiDriver(WorkerDriver):
         os.chmod(os.path.join(agent_dir, "models.json"), 0o600)
 
         argv = [
-            self.local_binary(worker) or "pi",
+            *self._local_command_argv(worker),
             "--provider", "cairn",
             "--model", env["PI_MODEL"],
             "--mode", "json",
@@ -81,9 +81,9 @@ class PiDriver(WorkerDriver):
             argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
         argv.extend(["-p", prompt])
 
-        # Credentials are already passed in the subprocess environment by the
-        # runtime. Keeping them out of argv prevents exposure through process listings.
-        return ["/usr/bin/env", f"PI_CODING_AGENT_DIR={agent_dir}", *argv]
+        # Credentials and PI_CODING_AGENT_DIR are passed in the subprocess
+        # environment by the local runtime, keeping them out of process listings.
+        return argv
 
     def _local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Local mode without custom provider: use pi's own host configuration."""
@@ -201,7 +201,9 @@ class PiDriver(WorkerDriver):
 
     @staticmethod
     def _agent_dir(worker: WorkerConfig) -> str:
-        return os.path.join("/tmp/cairn-pi", worker.name)
+        return worker.env.get("PI_CODING_AGENT_DIR") or os.path.join(
+            "/tmp/cairn-pi", worker.name
+        )
 
     @staticmethod
     def _session_dir(worker: WorkerConfig) -> str:

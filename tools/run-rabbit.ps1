@@ -565,7 +565,7 @@ function Start-Rabbit {
     Push-Location $Root
     try {
         # Every environment value acquired below is covered by this finally,
-        # including migration and early process-start failures.
+        # including early process-start failures.
         Read-ApiKeyIntoEnvironment
         $env:CAIRN_INTERNAL_TOKEN = New-RuntimeToken
         $env:CAIRN_DISPATCHER_INTERNAL_API = "1"
@@ -574,14 +574,10 @@ function Start-Rabbit {
         $env:CAIRN_DISPATCHER_INTERNAL_URL = $DispatcherUrl
         $env:CAIRN_DISPATCHER_INTERNAL_TOKEN = New-RuntimeToken
         $env:CAIRN_RUNTIME_ROOT = $RuntimeDir
+        $env:CAIRN_REPORT_COMPOSER_CONFIG_PATH = $DispatchPath
 
-        Write-Step "데이터베이스 준비"
-        $migrateExit = Invoke-WithoutEnvironmentValues -Names @("PI_API_KEY") -Action {
-            & $CairnExe migrate --db-path $DatabaseRelativePath | Out-Host
-            return $LASTEXITCODE
-        }
-        if ($migrateExit -ne 0) { throw "데이터베이스 준비에 실패했습니다." }
-
+        # `cairn serve` initializes a new database at --db-path. There is no
+        # separate migration command in the compact Rabbit CLI.
         Write-Step "Rabbit 시작"
         $server = $null
         $dispatcher = $null
@@ -652,7 +648,8 @@ function Start-Rabbit {
                 "PI_API_KEY",
                 "CAIRN_INTERNAL_TOKEN",
                 "CAIRN_DISPATCHER_INTERNAL_TOKEN",
-                "CAIRN_RUNTIME_ROOT"
+                "CAIRN_RUNTIME_ROOT",
+                "CAIRN_REPORT_COMPOSER_CONFIG_PATH"
             )) {
                 [Environment]::SetEnvironmentVariable($secretName, $null, "Process")
             }
@@ -663,7 +660,8 @@ function Start-Rabbit {
             "PI_API_KEY",
             "CAIRN_INTERNAL_TOKEN",
             "CAIRN_DISPATCHER_INTERNAL_TOKEN",
-            "CAIRN_RUNTIME_ROOT"
+            "CAIRN_RUNTIME_ROOT",
+            "CAIRN_REPORT_COMPOSER_CONFIG_PATH"
         )) {
             [Environment]::SetEnvironmentVariable($secretName, $null, "Process")
         }

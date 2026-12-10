@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import pytest
+import yaml
+
+from cairn.dispatcher.config import DispatchConfig, WorkerConfig
+from cairn.dispatcher.workers.adapters.pi import PiDriver
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    ["dispatch.yaml", "cairn/dispatch.local.example.yaml"],
+)
+def test_dispatch_examples_round_trip(relative_path: str, tmp_path: Path) -> None:
+    config = DispatchConfig.load(REPOSITORY_ROOT / relative_path)
+
+    serialized_path = tmp_path / "dispatch.yaml"
+    serialized_path.write_text(
+        yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )
+
+    assert DispatchConfig.load(serialized_path) == config
+
+
+def test_windows_launcher_pi_settings_are_consumed(tmp_path: Path) -> None:
+    command = [sys.executable, str(tmp_path / "pi-cli.js")]
+    agent_dir = tmp_path / "pi-agent"
+    worker = WorkerConfig.model_validate(
+        {
+            "name": "local-pi",
+            "type": "pi",
+            "task_types": ["decide", "execute"],
+            "max_running": 1,
+            "priority": 0,
+            "env": {
+                "PI_CLI_COMMAND_JSON": json.dumps(command),
+                "PI_CODING_AGENT_DIR": str(agent_dir),
+                "PI_MODEL": "model-id",
+                "PI_BASE_URL": "https://provider.example/v1",
+                "PI_PROVIDER_API": "openai-completions",
+                "PI_API_KEY": "test-key",
+            },
+        }
+    )
+
+    invocation = PiDriver(local=True).build_execute(worker, "prompt", None)
+
+    assert invocation.argv[:2] == command
+    assert "--provider" in invocation.argv
+    assert (agent_dir / "models.json").is_file()

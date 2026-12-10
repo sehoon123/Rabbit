@@ -28,7 +28,7 @@ Repository map:
 - dispatch.yaml: container Dispatcher template.
 - cairn/dispatch.local.example.yaml: host-process example.
 - cairn/dispatch.windows.example.yaml: Windows launcher configuration shape.
-- docker-compose.yaml: Server, Dispatcher, and optional egress proxy services.
+- docker-compose.yaml: Server, Dispatcher, and egress proxy service definitions.
 - cairn/frontend/: React UI.
 - cairn/tests/: Python tests.
 - .rabbit/context/: project scope templates.
@@ -39,6 +39,13 @@ CLI usage:
 - `cairn dispatch --config PATH --once` for one scheduling iteration
 
 A new database path is initialized by `cairn serve`. The CLI has no separate database setup command.
+
+Operational path:
+- Start local deployments with `cairn serve --db-path PATH`, then run `cairn dispatch --config PATH` in another terminal.
+- Stop local processes with Ctrl+C; stop Compose deployments with `docker compose down`.
+- Stop or resume an individual Project from the Web UI. Stopping cancels its running Dispatcher tasks and releases claimed Steps while preserving graph history.
+- Configure workers in the dispatch YAML or the Web UI Worker page, then restart the Dispatcher. Docker and the Windows launcher connect the UI to their active YAML; for a manual local Server set `CAIRN_REPORT_COMPOSER_CONFIG_PATH` to the Dispatcher YAML. For Compose use `docker compose restart pentest-dispatcher`.
+- View graph results, timeline, and campaign summary in Project detail; use the Vulnerability Reports and Audit pages for observations and execution records.
 
 Local development:
 - Python requires 3.12+.

@@ -18,7 +18,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./datas/cairn/:/root/.local/share/cairn/
-      - ./${CAIRN_DISPATCH_CONFIG:-dispatch.local.yaml}:/cairn/dispatch.yaml:ro
+      - ./${CAIRN_DISPATCH_CONFIG:-dispatch.local.yaml}:/cairn/dispatch.yaml
       - ./.rabbit:/cairn/.rabbit
     env_file:
       - .env

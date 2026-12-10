@@ -160,6 +160,23 @@ tasks:
 
 同一项目一次只运行一个 Decide；Execute 可在全局和项目并发上限内并行。
 
+## 日常操作
+
+- **启动**：本地运行时先执行 `cairn serve ...`，再在另一个终端执行
+  `cairn dispatch --config PATH`；Docker 部署执行 `docker compose up -d`。
+- **停止服务**：本地进程分别使用 `Ctrl+C`；Docker 部署执行
+  `docker compose down`。数据库、配置和已有结果不会因此删除。
+- **停止或恢复项目**：在项目列表或项目详情中使用“停止”与“恢复”。停止后
+  Dispatcher 会取消该项目正在运行的任务并释放 Step；恢复只会让后续调度重新开始，
+  不会删除已有 Fact、Step 或 Goal。
+- **配置 Worker**：编辑 Dispatcher 使用的 YAML 中的 `workers`，或使用 Web
+  界面的 Worker 页面。Docker 和 Windows 启动器已把界面连接到实际配置文件；
+  手动本地启动 Server 时，应先把 `CAIRN_REPORT_COMPOSER_CONFIG_PATH` 设为同一个
+  Dispatcher YAML 的路径。界面会保留 `server`、`runtime` 和 `tasks`。修改后重启
+  Dispatcher；Docker 部署可执行 `docker compose restart pentest-dispatcher`。
+- **查看结果**：打开 `http://127.0.0.1:8000/`，在项目详情查看事实图、时间线与
+  Campaign 摘要，在“漏洞报告”查看 Observation 列表，在“审计”查看执行记录。
+
 ## 开发与测试
 
 后端：
