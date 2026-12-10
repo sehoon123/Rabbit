@@ -16,9 +16,38 @@ MAX_FACT_DESCRIPTION = 500
 VALID_CAPABILITY_TYPES = {"credential", "token", "session", "host_access", "key", "exploit", "other"}
 
 
+def _text(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _mapped_capability_type(raw) -> str | None:
+    """Map an explicit type. A non-empty type that is not in the enum becomes other."""
+    text = _text(raw)
+    if text is None:
+        return None
+    normalized = text.lower().replace("-", "_").replace(" ", "_")
+    if normalized in VALID_CAPABILITY_TYPES:
+        return normalized
+    return "other"
+
+
+def _first_text(sources: list[dict], keys: tuple[str, ...]) -> str | None:
+    for source in sources:
+        for key in keys:
+            found = _text(source.get(key))
+            if found:
+                return found
+    return None
+
+
 def _infer_capability_type(finding_data: dict, description: str = "") -> str | None:
     """Infer a capability type from a supported result's finding or description."""
     data = finding_data.get("data", {})
+    if not isinstance(data, dict):
+        data = {}
     kind = str(finding_data.get("kind", "")).lower()
     vulnerability_class = str(data.get("vulnerability_class", "")).lower()
 
@@ -39,18 +68,68 @@ def _infer_capability_type(finding_data: dict, description: str = "") -> str | N
     return None
 
 
+def _structural_sources(finding_data: dict | None, capability_fields: dict | None) -> list[dict]:
+    sources: list[dict] = []
+    if isinstance(finding_data, dict):
+        data = finding_data.get("data")
+        if isinstance(data, dict):
+            sources.append(data)
+    if isinstance(capability_fields, dict):
+        sources.append(capability_fields)
+    return sources
+
+
+def _resolve_capability(
+    finding_data: dict | None,
+    description: str,
+    capability_fields: dict | None,
+    *,
+    test_result: str | None,
+) -> dict | None:
+    """Choose the capability to store for this Execute result.
+
+    ``finding.data.acquired`` wins, then an ``acquired`` object on the result
+    itself. Otherwise a supported result is enough when a type can be inferred
+    or a value or location is present. Callers default a missing value to the
+    Fact this Execute just published.
+    """
+    sources = _structural_sources(finding_data, capability_fields)
+    for source in sources:
+        acquired = source.get("acquired")
+        if isinstance(acquired, dict):
+            return acquired
+
+    if test_result != "supported":
+        return None
+
+    explicit_type = None
+    for source in sources:
+        mapped = _mapped_capability_type(source.get("type"))
+        if mapped is not None:
+            explicit_type = mapped
+            break
+    inferred = None if explicit_type is not None else _infer_capability_type(
+        finding_data if isinstance(finding_data, dict) else {},
+        description,
+    )
+    value = _first_text(sources, ("value_ref", "value"))
+    location = _first_text(sources, ("scope", "location", "endpoint"))
+    cap_type = explicit_type or inferred
+    if cap_type is None and value is None and location is None:
+        return None
+    return {"type": cap_type or "other", "value_ref": value, "scope": location}
+
+
 def _commit_capability(client, project, step, fact_id: str, acquired: dict) -> None:
-    cap_type = acquired.get("type", "other")
-    if not isinstance(cap_type, str) or cap_type not in VALID_CAPABILITY_TYPES:
-        cap_type = "other"
-    value_ref = acquired.get("value_ref") or fact_id
-    scope = acquired.get("scope")
+    cap_type = _mapped_capability_type(acquired.get("type")) or "other"
+    value_ref = _text(acquired.get("value_ref")) or _text(acquired.get("value")) or fact_id
+    scope = _text(acquired.get("scope")) or _text(acquired.get("location")) or _text(acquired.get("endpoint"))
 
     try:
         result = client.create_capability(
             project.project.id, cap_type, value_ref, scope, fact_id,
         )
-        if getattr(result, "status_code", None) == 422:
+        if getattr(result, "status_code", None) == 422 and value_ref != fact_id:
             result = client.create_capability(
                 project.project.id, cap_type, fact_id, scope, fact_id,
             )
@@ -182,7 +261,6 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 )
                 if not published.ok:
                     return "failed"
-                acquired = None
                 if isinstance(finding_data, dict):
                     if finding_data.get("title"):
                         client.create_finding(
@@ -194,24 +272,22 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                             finding_data.get("data", {}).get("endpoint")
                             or finding_data.get("data", {}).get("location"),
                         )
-                    acquired = finding_data.get("data", {}).get("acquired")
-                    if isinstance(acquired, dict):
+                try:
+                    acquired = _resolve_capability(
+                        finding_data if isinstance(finding_data, dict) else None,
+                        data["description"],
+                        data.get("capability_fields"),
+                        test_result=test_result,
+                    )
+                    if acquired is not None:
                         _commit_capability(
                             client, project, step, published.data.id, acquired,
                         )
-
-                if test_result == "supported" and acquired is None:
-                    cap_type = _infer_capability_type(
-                        finding_data if isinstance(finding_data, dict) else {},
-                        data["description"],
+                except Exception as exc:
+                    LOG.warning(
+                        "capability commit error project=%s step=%s error=%s",
+                        project.project.id, step.id, exc,
                     )
-                    if cap_type:
-                        finding_details = finding_data.get("data", {}) if isinstance(finding_data, dict) else {}
-                        _commit_capability(client, project, step, published.data.id, {
-                            "type": cap_type,
-                            "value_ref": published.data.id,
-                            "scope": finding_details.get("endpoint") or finding_details.get("location"),
-                        })
                 finished = client.finish_step(
                     project.project.id, step.id, published.data.id, identity, "finish-" + uuid.uuid4().hex,
                 )
