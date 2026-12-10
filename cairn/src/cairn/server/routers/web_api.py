@@ -291,12 +291,11 @@ def project_timeline(project_id: str):
     for goal in goals:
         events.append({
             "id": f"goal-{goal['id']}",
-            "kind": "goal",
-            "action": "created",
-            "target": goal["id"],
+            "event_type": "goal_created",
             "description": (goal["description"] or "")[:200],
+            "timestamp": goal["created_at"],
             "actor": "system",
-            "created_at": goal["created_at"],
+            "node_id": goal["id"],
         })
         if goal["status"] != "active":
             events.append({
@@ -311,32 +310,29 @@ def project_timeline(project_id: str):
     for step in steps:
         events.append({
             "id": f"step-{step['id']}",
-            "kind": "step",
-            "action": "created",
-            "target": step["id"],
+            "event_type": "step_created",
             "description": (step["description"] or "")[:200],
+            "timestamp": step["created_at"],
             "actor": step["worker"] or "system",
-            "created_at": step["created_at"],
+            "node_id": step["id"],
         })
         if step["concluded_at"]:
             events.append({
                 "id": f"step-{step['id']}-done",
-                "kind": "step",
-                "action": "concluded",
-                "target": step["id"],
+                "event_type": "step_concluded",
                 "description": f"Step {step['id']} concluded",
+                "timestamp": step["concluded_at"],
                 "actor": step["worker"] or "system",
-                "created_at": step["concluded_at"],
+                "node_id": step["id"],
             })
     for fact in facts:
         events.append({
             "id": f"fact-{fact['id']}",
-            "kind": "fact",
-            "action": "created",
-            "target": fact["id"],
+            "event_type": "fact_created",
             "description": (fact["description"] or "")[:200],
+            "timestamp": fact["created_at"],
             "actor": fact["producer_step_id"] or "system",
-            "created_at": fact["created_at"],
+            "node_id": fact["id"],
         })
     events.sort(key=lambda e: e["created_at"] or "")
     return events
@@ -369,8 +365,9 @@ def project_campaign(project_id: str):
             "high_value_vulnerabilities": 0,
         },
         "blockers": [],
+        "open_steps": [s["id"] for s in open_steps[:10]],
         "next_steps": [
-            {"id": s["id"], "description": (s["description"] or "")[:200]}
+            (s["description"] or s["id"])[:120]
             for s in open_steps[:5]
         ],
     }
