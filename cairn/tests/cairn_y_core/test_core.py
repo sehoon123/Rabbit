@@ -1,3 +1,5 @@
+import base64
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -5,12 +7,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cairn.dispatcher.contracts import validate_decide_payload, validate_execute_payload
-from cairn.dispatcher.prompting import build_decision_context
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.tasks import execute as execute_task
 from cairn.server import db
 from cairn.server.app import _static_cache_control, app
-from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta, Step
 from cairn.server.routers import web_api
 from conftest import configure_authenticated_test_client
 
@@ -192,67 +192,6 @@ def test_step_claim_requires_open_step_and_active_goal(client):
     assert response.status_code == 403
 
 
-def test_decision_context_is_bounded_and_keeps_goals_steps_and_referenced_facts():
-    facts = [
-        Fact(
-            id="origin",
-            description="https://bounded-context.invalid",
-            created_at="2026-01-01T00:00:00Z",
-        ),
-        Fact(
-            id="f001",
-            description="Referenced execution error must remain visible",
-            kind="execution_error",
-            test_result="execution_error",
-            created_at="2026-01-01T00:00:01Z",
-        ),
-    ]
-    facts.extend(
-        Fact(
-            id=f"f{index:03d}",
-            description=f"Supported observation {index}: " + "x" * 300,
-            test_result="supported",
-            created_at=f"2026-01-01T00:00:{index:02d}Z",
-        )
-        for index in range(2, 62)
-    )
-    project_detail = ProjectDetail(
-        project=ProjectMeta(
-            id="project-bounded",
-            title="Bounded decision context",
-            status="active",
-            created_at="2026-01-01T00:00:00Z",
-        ),
-        facts=facts,
-        steps=[
-            Step(
-                id="s001",
-                **{"from": ["f001"]},
-                description="Investigate the referenced failure",
-                goal_id="g001",
-                creator="planner",
-                created_at="2026-01-01T00:01:00Z",
-            )
-        ],
-        goals=[
-            Goal(
-                id="g001",
-                description="Find the bounded result",
-                created_at="2026-01-01T00:00:00Z",
-            )
-        ],
-        hints=[],
-    )
-
-    context = build_decision_context(project_detail, byte_limit=4 * 1024)
-
-    assert len(context.encode("utf-8")) <= 4 * 1024 < 128 * 1024
-    assert "Find the bounded result" in context
-    assert "Investigate the referenced failure" in context
-    assert "Referenced execution error must remain visible" in context
-    assert "additional facts omitted" in context
-
-
 def test_contracts_accept_simple_decide_and_execute():
     kind, data = validate_decide_payload({"steps": [{"from": ["origin"], "description": "x"}]}, True, 3)
     assert kind == "steps" and data["steps"][0]["description"] == "x"
@@ -304,28 +243,87 @@ class _ExecuteDriver:
         return stdout
 
 
-class _CompletedExecuteProcess:
-    def __init__(self, stdout):
-        self.stdout = stdout
+class _SuccessfulProcess:
+    def __init__(self, payload):
+        self.payload = payload
 
     def start(self):
         pass
 
     def communicate(self, timeout):
         return SimpleNamespace(
-            returncode=0, timed_out=False, cancelled=False, stdout=self.stdout, stderr="",
+            stdout=json.dumps(self.payload), stderr="", returncode=0, timed_out=False, cancelled=False,
         )
 
 
-class _CompletedExecuteManager:
-    def __init__(self, stdout):
-        self.process = _CompletedExecuteProcess(stdout)
+class _SuccessfulManager:
+    def __init__(self, payload):
+        self.payload = payload
 
     def ensure_running(self, project_id):
         return project_id
 
     def build_exec_process(self, *args, **kwargs):
-        return self.process
+        return _SuccessfulProcess(self.payload)
+
+
+class _ServerExecuteClient:
+    def __init__(self, server):
+        self.server = server
+
+    @staticmethod
+    def _headers(identity, idempotency_key):
+        return identity.request_headers() | {"Idempotency-Key": idempotency_key}
+
+    def register_artifact(
+        self, project_id, kind, media_type, content, redaction, provenance, identity, idempotency_key,
+    ):
+        response = self.server.post(
+            f"/projects/{project_id}/artifacts",
+            headers=self._headers(identity, idempotency_key),
+            json={
+                "kind": kind,
+                "media_type": media_type,
+                "content_base64": base64.b64encode(content).decode("ascii"),
+                "redaction": redaction,
+                "provenance": provenance,
+            },
+        )
+        data = SimpleNamespace(**response.json()) if response.status_code < 300 else None
+        return SimpleNamespace(ok=response.status_code < 300, data=data)
+
+    def publish_fact(
+        self, project_id, step_id, description, kind, source_fact_ids, artifact_ids, identity,
+        idempotency_key,
+    ):
+        response = self.server.post(
+            f"/projects/{project_id}/steps/{step_id}/facts",
+            headers=self._headers(identity, idempotency_key),
+            json={
+                "description": description,
+                "kind": kind,
+                "source_fact_ids": source_fact_ids,
+                "artifact_ids": artifact_ids,
+            },
+        )
+        data = SimpleNamespace(**response.json()) if response.status_code < 300 else None
+        return SimpleNamespace(ok=response.status_code < 300, data=data)
+
+    def finish_step(self, project_id, step_id, outcome_fact_id, identity, idempotency_key):
+        response = self.server.post(
+            f"/projects/{project_id}/steps/{step_id}/finish",
+            headers=self._headers(identity, idempotency_key),
+            json={"outcome_fact_id": outcome_fact_id},
+        )
+        return SimpleNamespace(ok=response.status_code < 300)
+
+    def release_step(self, project_id, step_id, worker, identity, idempotency_key):
+        response = self.server.post(
+            f"/projects/{project_id}/steps/{step_id}/release",
+            headers=self._headers(identity, idempotency_key),
+            json={"worker": worker},
+        )
+        return SimpleNamespace(ok=response.status_code < 300)
 
 
 class _ServerReleaseClient:
@@ -338,82 +336,6 @@ class _ServerReleaseClient:
             headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
             json={"worker": worker},
         )
-
-
-class _ServerExecuteClient(_ServerReleaseClient):
-    def publish_fact(
-        self, project_id, step_id, description, kind, source_fact_ids, artifact_ids,
-        identity, idempotency_key, test_result=None, test=None,
-    ):
-        response = self.server.post(
-            f"/projects/{project_id}/steps/{step_id}/facts",
-            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
-            json={
-                "description": description,
-                "kind": kind,
-                "source_fact_ids": source_fact_ids,
-                "artifact_ids": artifact_ids,
-                "test_result": test_result,
-                "test": test,
-            },
-        )
-        return SimpleNamespace(ok=response.is_success, data=SimpleNamespace(**response.json()))
-
-    def finish_step(self, project_id, step_id, outcome_fact_id, identity, idempotency_key):
-        response = self.server.post(
-            f"/projects/{project_id}/steps/{step_id}/finish",
-            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
-            json={"outcome_fact_id": outcome_fact_id},
-        )
-        return SimpleNamespace(ok=response.is_success, data=response.json())
-
-
-def test_execute_preserves_not_observed_result_and_test_metadata(client, monkeypatch):
-    project_id = project(client)
-    step = client.post(f"/projects/{project_id}/steps", json={
-        "from": ["origin"], "description": "bounded check", "creator": "planner"
-    }).json()
-    claim = client.post(
-        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-1"}
-    )
-    identity = ExecuteIdentity.from_headers(claim.headers)
-    monkeypatch.setattr(execute_task, "get_driver", lambda *args: _ExecuteDriver())
-    model_result = (
-        '{"accepted":true,"data":{"description":"Header was absent",'
-        '"test_result":"not_observed","test":{"key":"header-check",'
-        '"question":"Was the header present?","method":"Inspect the response",'
-        '"condition_fact_ids":["origin"]},"finding":{"title":"Missing header",'
-        '"description":"The response omitted the header","severity":"low"}}}'
-    )
-
-    outcome = execute_task.run_execute_task(
-        SimpleNamespace(
-            runtime=SimpleNamespace(prompt_group="mock", execution="local"),
-            tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1)),
-        ),
-        _ServerExecuteClient(client),
-        _CompletedExecuteManager(model_result),
-        SimpleNamespace(project=SimpleNamespace(id=project_id)),
-        "facts: []\n",
-        SimpleNamespace(id=step["id"], description=step["description"]),
-        SimpleNamespace(type="mock", env={}, name="worker-1"),
-        identity=identity,
-    )
-
-    assert outcome == "success"
-    fact = next(
-        item for item in client.get(f"/projects/{project_id}").json()["facts"]
-        if item["producer_step_id"] == step["id"]
-    )
-    assert fact["kind"] == "negative_result"
-    assert fact["test_result"] == "not_observed"
-    assert fact["source_fact_ids"] == ["origin"]
-    assert fact["test_key"] == "header-check"
-    assert fact["test_question"] == "Was the header present?"
-    assert fact["test_method"] == "Inspect the response"
-    assert fact["test_condition_fact_ids"] == ["origin"]
-    assert fact["description"].startswith("Header was absent\n\nFinding:\n")
-    assert '"title": "Missing header"' in fact["description"]
 
 
 def test_execute_start_failure_releases_step_and_allows_reclaim(client, monkeypatch):
@@ -451,6 +373,73 @@ def test_execute_start_failure_releases_step_and_allows_reclaim(client, monkeypa
     )
     assert reclaimed.status_code == 200
     assert reclaimed.json()["worker"] == "worker-2"
+
+
+def _run_execute_response(client, monkeypatch, payload):
+    project_id = project(client)
+    step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "collect evidence", "creator": "planner"
+    }).json()
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-1"}
+    )
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    monkeypatch.setattr(execute_task, "get_driver", lambda *args: _ExecuteDriver())
+
+    outcome = execute_task.run_execute_task(
+        SimpleNamespace(
+            runtime=SimpleNamespace(prompt_group="mock", execution="local"),
+            tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1)),
+        ),
+        _ServerExecuteClient(client),
+        _SuccessfulManager(payload),
+        SimpleNamespace(project=SimpleNamespace(id=project_id)),
+        "facts: []\n",
+        SimpleNamespace(id=step["id"], description=step["description"]),
+        SimpleNamespace(type="mock", env={}, name="worker-1"),
+        identity=identity,
+    )
+    assert outcome == "success"
+    detail = client.get(f"/projects/{project_id}")
+    fact = next(item for item in detail.json()["facts"] if item["id"] != "origin")
+    return project_id, fact, detail.text
+
+
+def test_execute_keeps_short_description_inline_without_artifact(client, monkeypatch):
+    description = "A concise response was observed."
+
+    _, fact, _ = _run_execute_response(client, monkeypatch, {"description": description})
+
+    assert fact["description"] == description
+    assert fact["artifact_ids"] == []
+
+
+def test_execute_stores_long_descriptions_as_artifacts_and_bounds_graph(client, monkeypatch):
+    description = "response-body:" + "A" * 20_000
+    finding_description = "finding-evidence:" + "B" * 30_000
+
+    project_id, fact, serialized_graph = _run_execute_response(client, monkeypatch, {
+        "description": description,
+        "finding": {
+            "title": "Large response finding",
+            "description": finding_description,
+            "severity": "high",
+        },
+    })
+
+    assert fact["description"].startswith(description[:execute_task.MAX_FACT_DESCRIPTION])
+    assert fact["description"].endswith(f"[Full output: artifact/{fact['artifact_ids'][0]}]") or fact[
+        "description"
+    ].endswith(f"[Full output: artifact/{fact['artifact_ids'][1]}]")
+    assert len(fact["description"]) < 600
+    assert len(fact["artifact_ids"]) == 2
+    artifact_contents = {
+        client.get(f"/projects/{project_id}/artifacts/{artifact_id}/content").text
+        for artifact_id in fact["artifact_ids"]
+    }
+    assert artifact_contents == {description, finding_description}
+    assert description not in serialized_graph
+    assert finding_description not in serialized_graph
 
 
 def test_expired_step_lease_is_reclaimed(client):

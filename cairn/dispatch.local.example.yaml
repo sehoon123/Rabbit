@@ -32,13 +32,15 @@ local:
   workspace_root: ".rabbit/workspaces"
   completed_action: keep       # keep | remove
 
+# Every role uses this one model. Change PI_MODEL here to switch all workers.
 # Per-worker env overrides common_env. PI_CLI_COMMAND_JSON is useful when the Pi
 # executable is not directly on PATH; it must be a JSON array of argv strings.
-# common_env:
-#   PI_CLI_COMMAND_JSON: '["/absolute/path/to/node", "/path/to/pi/dist/cli.js"]'
+common_env:
+  PI_MODEL: deepseek/deepseek-flash
+  # PI_CLI_COMMAND_JSON: '["/absolute/path/to/node", "/path/to/pi/dist/cli.js"]'
 
 workers:
-  - name: local-pi
+  - name: local-worker
     type: pi
     task_types: [decide, execute]
     max_running: 1

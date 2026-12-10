@@ -59,14 +59,9 @@ Rabbit은 자율 보안 연구 플랫폼이다. 하네스는 파이프라인일 
 - 설정: 실제로 사용되는 필드만 존재
 - 복구: 실패하면 다음 interval에서 재시도 (5초 후)
 
-### 5. 모델 역할 분담
+### 5. 단일 모델
 
-| 역할 | 모델 | 이유 |
-|---|---|---|
-| Decide (계획) | GLM 5.3 (thinking max) | 추론이 강함. 공격 체인 설계, 우선순위 판단 |
-| Execute (실행) | DeepSeek V4.1 Flash (thinking high) | 빠름. 실제 HTTP 요청, 도구 사용, 결과 분석 |
-
-계획 모델과 실행 모델을 분리해서 각 역할에 최적화한다.
+Decide와 Execute를 포함한 모든 워커는 동일한 DeepSeek Flash 모델을 사용한다. 역할별 모델 분리는 하지 않으며, 모델 교체가 필요하면 Dispatcher 설정의 공통 `PI_MODEL` 값 한 곳만 변경한다.
 
 ### 6. 실패는 모델이 처리한다
 
@@ -87,9 +82,8 @@ Rabbit은 자율 보안 연구 플랫폼이다. 하네스는 파이프라인일 
   소스: ~9,000줄 Python
 
 모델 (두뇌):
-  GLM 5.3: 무엇을 공격할지 결정
-  DeepSeek Flash: 어떻게 공격할지 실행
-  프롬프트: 엘리트 공격자 마인드셋
+  DeepSeek Flash: 계획과 실행에 동일하게 사용
+  프롬프트: 역할별 지시와 엘리트 공격자 마인드셋
 
 데이터:
   SQLite: projects, goals, steps, facts, executions

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import time
 import uuid
@@ -12,6 +11,26 @@ from cairn.dispatcher.workers.registry import get_driver
 
 
 LOG = logging.getLogger(__name__)
+MAX_FACT_DESCRIPTION = 500
+
+
+def _store_long_description(client, project_id: str, description: str, identity: ExecuteIdentity) -> tuple[str, str | None]:
+    if len(description) <= MAX_FACT_DESCRIPTION:
+        return description, None
+    artifact_result = client.register_artifact(
+        project_id,
+        "tool_output",
+        "text/markdown",
+        description.encode("utf-8"),
+        "none",
+        {"source": "model_response"},
+        identity,
+        "artifact-" + uuid.uuid4().hex,
+    )
+    if not artifact_result.ok:
+        return description, None
+    artifact_id = artifact_result.data.artifact_id
+    return description[:MAX_FACT_DESCRIPTION] + f"\n[Full output: artifact/{artifact_id}]", artifact_id
 
 
 def run_execute_task(config, client, manager, project, graph, step, worker, cancellation=None, *, identity: ExecuteIdentity) -> str:
@@ -45,30 +64,20 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 kind, data = validate_execute_payload(parse_json_output(driver.extract_response_text(result.stdout, result.stderr)))
                 if kind == "rejected":
                     return "rejected"
-                test_result = data.get("test_result")
-                fact_kind = "observation"
-                if test_result == "not_observed":
-                    fact_kind = "negative_result"
-                elif test_result == "execution_error":
-                    fact_kind = "execution_error"
-
-                test_data = data.get("test")
-                test = {
-                    "key": test_data.get("key"),
-                    "question": test_data.get("question"),
-                    "method": test_data.get("method"),
-                    "condition_fact_ids": test_data.get("condition_fact_ids", []),
-                } if isinstance(test_data, dict) else None
-                source_fact_ids = test["condition_fact_ids"] if test else []
-
-                description = data["description"]
+                description, description_artifact_id = _store_long_description(
+                    client, project.project.id, data["description"], identity,
+                )
+                artifact_ids = [description_artifact_id] if description_artifact_id else []
                 finding = data.get("finding")
-                if isinstance(finding, dict):
-                    description += "\n\nFinding:\n" + json.dumps(finding, ensure_ascii=False, sort_keys=True)
-
+                if finding is not None:
+                    finding["description"], finding_artifact_id = _store_long_description(
+                        client, project.project.id, finding["description"], identity,
+                    )
+                    if finding_artifact_id:
+                        artifact_ids.append(finding_artifact_id)
                 published = client.publish_fact(
-                    project.project.id, step.id, description, fact_kind, source_fact_ids, [], identity,
-                    "fact-" + uuid.uuid4().hex, test_result=test_result, test=test,
+                    project.project.id, step.id, description, "observation", [], artifact_ids, identity,
+                    "fact-" + uuid.uuid4().hex,
                 )
                 if not published.ok:
                     return "failed"
