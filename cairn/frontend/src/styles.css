@@ -2117,6 +2117,33 @@ input[aria-invalid="true"] {
   color: var(--text);
 }
 
+.workspace-title .decide-progress-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border: 1px solid rgba(124, 58, 237, 0.42);
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.14), var(--surface-strong));
+  color: #7c3aed;
+  font-size: var(--fs-sm);
+  font-weight: 650;
+  line-height: 1.2;
+  white-space: nowrap;
+  animation: decide-progress-pulse 3s ease-in-out infinite;
+}
+
+@keyframes decide-progress-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.7;
+  }
+}
+
 .project-results-panel {
   margin: 16px 20px 0;
   padding: 20px;
@@ -2564,6 +2591,11 @@ input[aria-invalid="true"] {
   margin: 2px 0 0;
   font-size: var(--fs-lg);
   font-weight: 620;
+}
+
+.live-session-btn {
+  width: 100%;
+  justify-content: center;
 }
 
 .detail-card p {

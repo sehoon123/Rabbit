@@ -2589,6 +2589,7 @@ function ProjectWorkspace({
   const [selected, setSelected] = useState(null);
   const [tab, setTab] = useState("details");
   const [modal, setModal] = useState(null);
+  const [sessionViewer, setSessionViewer] = useState(null);
   const [layout, setLayout] = useState("dagre_tb");
   const stopStatusPoll = useRef(null);
   const [workspaceReadGate] = useState(createSerialReadGate);
@@ -2712,6 +2713,7 @@ function ProjectWorkspace({
     setExecutionTraces([]);
     setExecutionTraceError(null);
     setSelected(null);
+    setSessionViewer(null);
     lastWorkspaceProject.current = null;
     previousTraceRefreshStatus.current = null;
     load({ finishLoading: true });
@@ -2915,6 +2917,16 @@ function ProjectWorkspace({
             {project.title}
           </button>
           <Badge tone={status.tone}>{status.label}</Badge>
+          {project.decide?.worker && (
+            <button
+              className="decide-progress-badge"
+              type="button"
+              onClick={() => setSessionViewer({ worker: project.decide.worker, stepId: null })}
+            >
+              <span aria-hidden="true">🧠</span>
+              {t("workspace.decideInProgress")}
+            </button>
+          )}
         </div>
         <div className="workspace-actions">
           <div className="status-pill">
@@ -3048,6 +3060,7 @@ function ProjectWorkspace({
           executionTraces={executionTraces}
           executionTraceError={executionTraceError}
           onRefresh={load}
+          onViewWorkerSession={(worker, stepId) => setSessionViewer({ worker, stepId })}
           runAction={runAction}
         />
       </section>
@@ -3120,6 +3133,13 @@ function ProjectWorkspace({
           submitLabel={t("workspace.saveName")}
           onClose={() => setModal(null)}
           onSubmit={submitTitle}
+        />
+      )}
+      {sessionViewer && (
+        <WorkerSessionModal
+          workerName={sessionViewer.worker}
+          stepId={sessionViewer.stepId}
+          onClose={() => setSessionViewer(null)}
         />
       )}
     </>
@@ -3297,11 +3317,16 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
           ex.data("label") !== n.data.label ||
           ex.data("description") !== n.data.description ||
           ex.data("status") !== n.data.status ||
+          ex.data("worker") !== n.data.worker ||
           ex.data("width") !== n.data.width ||
           ex.data("height") !== n.data.height
         ) {
           ex.data(n.data);
           changed = true;
+        }
+        if (ex.length > 0) {
+          if (n.data.worker) ex.addClass("node-active-worker");
+          else ex.removeClass("node-active-worker worker-pulse");
         }
       }
       for (const e of edges) {
@@ -3430,6 +3455,26 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
             height: 22,
             "border-width": 2,
             "border-color": "#d97706",
+          },
+        },
+        {
+          selector: "node.node-active-worker",
+          style: {
+            "border-color": "#3b82f6",
+            "border-width": 2,
+            "underlay-color": "#3b82f6",
+            "underlay-opacity": 0.34,
+            "underlay-padding": 3,
+            "transition-property": "underlay-padding, underlay-opacity",
+            "transition-duration": "1s",
+            "transition-timing-function": "ease-in-out",
+          },
+        },
+        {
+          selector: "node.node-active-worker.worker-pulse",
+          style: {
+            "underlay-opacity": 0,
+            "underlay-padding": 11,
           },
         },
         {
@@ -3723,6 +3768,9 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
       ],
     });
     cyRef.current = cy;
+    const workerPulseTimer = window.setInterval(() => {
+      cy.nodes(".node-active-worker").toggleClass("worker-pulse");
+    }, 1000);
     const fitGraph = () => fitFactGraph(cy);
     cy.on("layoutstop", fitGraph);
     window.addEventListener("rabbit:fit-graph", fitGraph);
@@ -3757,6 +3805,7 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
     return () => {
       resizeObserver?.disconnect();
       window.removeEventListener("rabbit:fit-graph", fitGraph);
+      window.clearInterval(workerPulseTimer);
       cy.destroy();
       cyRef.current = null;
     };
@@ -3970,7 +4019,7 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title }) {
   );
 }
 
-function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timeline, onRetryOverview, executionTraces, executionTraceError, onRefresh, runAction }) {
+function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timeline, onRetryOverview, executionTraces, executionTraceError, onRefresh, onViewWorkerSession, runAction }) {
   const { t, formatDateTime } = useI18n();
   const facts = detail.facts;
   const steps = detail.steps;
@@ -4095,6 +4144,16 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
             {step && (
               <div className="detail-card">
                 <span>{t("inspector.step")}</span>
+                {step.worker && (
+                  <button
+                    className="primary-button compact live-session-btn"
+                    type="button"
+                    onClick={() => onViewWorkerSession(step.worker, step.id)}
+                  >
+                    <span aria-hidden="true">🔴</span>
+                    {t("inspector.liveSession")}
+                  </button>
+                )}
                 <h3>{step.id}</h3>
                 <p>{step.description}</p>
                 <div className="detail-meta">
@@ -6821,7 +6880,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
   );
 }
 
-function WorkerSessionModal({ workerName, onClose }) {
+function WorkerSessionModal({ workerName, stepId, onClose }) {
   const [session, setSession] = useState(null);
   const [loadError, setLoadError] = useState("");
 
@@ -6862,7 +6921,9 @@ function WorkerSessionModal({ workerName, onClose }) {
       >
         <header>
           <div>
-            <h3 id="worker-session-title">{workerName} — Pi Session</h3>
+            <h3 id="worker-session-title">
+              {workerName} — Pi Session{stepId ? ` · ${stepId}` : ""}
+            </h3>
             {session?.session_file && (
               <small>{session.session_file} · {session.total_events} events</small>
             )}

@@ -34,6 +34,8 @@ test("open steps remain selectable compact placeholders, not overflowing text bo
     assert.equal(node.data.label, "?");
     assert.equal(node.data.description, data.steps[1].description);
     assert.equal(node.data.width, 24);
+    assert.equal(node.data.worker, fields.worker || null);
+    assert.equal(node.classes, fields.worker ? "node-active-worker" : "");
   }
 });
 

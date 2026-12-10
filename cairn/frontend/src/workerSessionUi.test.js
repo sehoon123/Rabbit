@@ -20,6 +20,24 @@ test("worker cards open the Pi session modal", () => {
   assert.match(workersPage, /workerName=\{selectedWorker\}/);
 });
 
+test("project graph and inspector open sessions for active workers", () => {
+  const workspace = sourceBetween("function ProjectWorkspace", "export function GraphCanvas");
+  const graph = sourceBetween("export function GraphCanvas", "function InspectorListItem");
+  const inspector = sourceBetween("function Inspector(", "function FactEvidenceLinks");
+
+  assert.match(workspace, /project\.decide\?\.worker/);
+  assert.match(workspace, /workspace\.decideInProgress/);
+  assert.match(workspace, /<WorkerSessionModal/);
+  assert.match(workspace, /workerName=\{sessionViewer\.worker\}/);
+  assert.match(inspector, /step\.worker &&/);
+  assert.match(inspector, /inspector\.liveSession/);
+  assert.match(inspector, /onViewWorkerSession\(step\.worker, step\.id\)/);
+  assert.match(graph, /node\.node-active-worker/);
+  assert.match(graph, /toggleClass\("worker-pulse"\)/);
+  assert.match(stylesSource, /\.decide-progress-badge\s*\{/);
+  assert.match(stylesSource, /\.live-session-btn\s*\{/);
+});
+
 test("worker session modal fetches immediately and every five seconds", () => {
   const modal = sourceBetween("function WorkerSessionModal", "function WorkerOverviewCard");
   assert.match(modal, /\/api\/workers\/\$\{encodeURIComponent\(workerName\)\}\/session/);

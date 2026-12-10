@@ -54,12 +54,15 @@ export function buildFactGraph(detail, t = defaultTranslate) {
   }
   for (const step of detail.steps || []) {
     if (!step.to) {
-      nodes.push({ data: {
-        id: step.id, stepId: step.id, label: step.priority > 0 ? `P${step.priority}` : "?",
-        description: step.description, sourceIds: step.from || [],
-        nodeType: step.outcome === "failed" ? "step_failed" : step.abandoned ? "step_abandoned" : step.worker ? "in_progress" : "unclaimed",
-        width: 24, height: 24,
-      } });
+      nodes.push({
+        classes: step.worker ? "node-active-worker" : "",
+        data: {
+          id: step.id, stepId: step.id, label: step.priority > 0 ? `P${step.priority}` : "?",
+          description: step.description, sourceIds: step.from || [], worker: step.worker || null,
+          nodeType: step.outcome === "failed" ? "step_failed" : step.abandoned ? "step_abandoned" : step.worker ? "in_progress" : "unclaimed",
+          width: 24, height: 24,
+        },
+      });
     }
     for (const source of step.from || []) {
       edges.push({ data: {
