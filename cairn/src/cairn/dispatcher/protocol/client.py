@@ -349,6 +349,9 @@ class CairnClient:
     def release_decide(self, project_id: str, worker: str) -> ApiResult:
         return self._request_json("POST", f"/projects/{project_id}/decide/release", {"worker": worker}, None)
 
+    def report_scheduler_state(self, state: dict) -> ApiResult:
+        return self._request_json("POST", "/scheduler/state", state, None)
+
     def expire_stale_executions(self) -> ApiResult:
         """Ask the server to expire stale execution leases and free steps."""
         return self._request_json("POST", "/executions/expire-stale", None, None)

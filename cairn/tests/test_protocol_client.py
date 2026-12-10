@@ -30,6 +30,25 @@ def test_client_applies_default_timeout_to_all_requests() -> None:
     ]
 
 
+def test_scheduler_state_report_uses_internal_authenticated_request() -> None:
+    client = CairnClient("http://cairn.example", internal_token="internal-secret")
+    response = Mock(status_code=200, headers={}, text="")
+    client._http.request = Mock(return_value=response)
+    state = {"reported_at": "2026-01-01T00:00:00Z", "decide_queue": []}
+
+    result = client.report_scheduler_state(state)
+
+    assert result.ok
+    client._http.request.assert_called_once_with(
+        "POST",
+        "http://cairn.example/scheduler/state",
+        json=state,
+        headers={"X-Cairn-Internal-Token": "internal-secret"},
+        timeout=(5, 60),
+        allow_redirects=False,
+    )
+
+
 def test_step_heartbeat_uses_an_isolated_http_session(monkeypatch, caplog) -> None:
     client = CairnClient("http://cairn.example", internal_token="internal-secret")
     client._http = Mock()

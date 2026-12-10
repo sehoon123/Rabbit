@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,6 +19,8 @@ from cairn.server.routers.projects import _execution_trace_document, _execution_
 
 router = APIRouter(prefix="/api", tags=["web-api"])
 report_router = APIRouter(tags=["web-api"])
+
+_scheduler_state: dict = {}
 
 _FINDING_KEYWORDS = (
     "password",
@@ -112,6 +115,36 @@ def _dispatch_workers() -> list[dict]:
         for worker in _configured_workers()
         if isinstance(worker, dict)
     ]
+
+
+# ── Scheduler state ─────────────────────────────────────────────────
+
+
+@report_router.post("/scheduler/state")
+def post_scheduler_state(state: dict):
+    _scheduler_state.clear()
+    _scheduler_state.update(state)
+    _scheduler_state["_received_at"] = time.time()
+    return {"ok": True}
+
+
+@router.get("/scheduler/state")
+def get_scheduler_state():
+    if not _scheduler_state:
+        return {
+            "reported_at": None,
+            "stale": True,
+            "decide_queue": [],
+            "decide_running": [],
+        }
+    age = max(0.0, time.time() - _scheduler_state.get("_received_at", 0))
+    result = {
+        key: value for key, value in _scheduler_state.items()
+        if key != "_received_at"
+    }
+    result["stale"] = age > 30
+    result["age_seconds"] = round(age, 1)
+    return result
 
 
 # ── Workers ─────────────────────────────────────────────────────────

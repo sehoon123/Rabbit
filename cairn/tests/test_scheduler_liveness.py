@@ -68,6 +68,7 @@ class SchedulerClient:
         self.project = project
         self.decide_claims = 0
         self.step_claims = 0
+        self.scheduler_states: list[dict] = []
 
     def list_projects(self):
         return [SimpleNamespace(id="project-1", status="active")]
@@ -88,6 +89,10 @@ class SchedulerClient:
     def claim_step(self, project_id: str, step_id: str, worker: str, key: str):
         self.step_claims += 1
         return ApiResult(200, headers=EXECUTE_HEADERS)
+
+    def report_scheduler_state(self, state: dict):
+        self.scheduler_states.append(state)
+        return ApiResult(200)
 
 
 def _project():
@@ -120,6 +125,9 @@ def _loop(project, *, task_type: str) -> DispatcherLoop:
     loop._pending_decide_signatures = {}
     loop._decide_retry_at = {}
     loop._decide_retry_count = {}
+    loop._decide_waiting = {}
+    loop._last_scheduler_state_signature = None
+    loop._last_scheduler_report_at = 0.0
     loop._last_signature = {}
     loop._signature_since = {}
     loop._last_starvation_at = {}
@@ -278,6 +286,76 @@ def test_needs_decide_does_not_dispatch_second_decide_while_one_is_in_flight() -
 
     assert loop.client.decide_claims == 0
     assert list(loop.futures) == [decide_future]
+
+
+def test_decide_waiting_tracks_missing_worker_and_clears_after_dispatch(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.steps[0].worker = "execute-worker"
+    loop = _loop(project, task_type="execute")
+
+    loop._dispatch()
+
+    assert loop._decide_waiting["project-1"]["reason"] == "no_worker"
+    assert loop.client.scheduler_states[-1]["decide_queue"][0]["project_id"] == "project-1"
+
+    loop.config.workers[0].task_types = ["decide"]
+    loop.config.workers[0].name = "decide-worker"
+    loop._dispatch()
+
+    assert "project-1" not in loop._decide_waiting
+    assert loop.client.decide_claims == 1
+    running_entry = loop.client.scheduler_states[-1]["decide_running"][0]
+    assert running_entry["project_id"] == "project-1"
+    assert running_entry["worker"] == "decide-worker"
+    assert running_entry["backlog"] == 0
+    assert "running_seconds" in running_entry
+
+
+def test_decide_waiting_reason_priority_preserves_first_wait_time(monkeypatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    project = _project()
+    project.steps[0].worker = "execute-worker"
+    loop = _loop(project, task_type="execute")
+    loop.config.runtime.max_workers = 2
+    loop.config.runtime.max_project_workers = 2
+
+    loop._dispatch()
+    assert loop._decide_waiting["project-1"] == {"since": 100.0, "reason": "no_worker"}
+
+    decide_future: Future[str] = Future()
+    loop.futures[decide_future] = RunningTask(
+        "project-1", "decide", "decide-worker", TaskCancellation(),
+    )
+    now[0] = 110.0
+    loop._dispatch()
+    assert loop._decide_waiting["project-1"] == {"since": 100.0, "reason": "in_flight"}
+
+    loop._decide_retry_at["project-1"] = 130.0
+    now[0] = 120.0
+    loop._dispatch()
+    assert loop._decide_waiting["project-1"] == {"since": 100.0, "reason": "backoff"}
+    assert loop.client.scheduler_states[-1]["decide_queue"][0]["wait_seconds"] == 20.0
+
+
+def test_inactive_project_clears_decide_waiting() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = SimpleNamespace(runtime=SimpleNamespace(max_workers=0))
+    loop.client = SimpleNamespace(
+        list_projects=lambda: [SimpleNamespace(id="project-1", status="stopped")],
+        report_scheduler_state=lambda state: ApiResult(200),
+    )
+    loop.manager = CleanupManager()
+    loop.futures = {}
+    loop.last_decided = {}
+    loop._decide_waiting = {
+        "project-1": {"since": 1.0, "reason": "no_worker"},
+    }
+
+    loop._dispatch()
+
+    assert "project-1" not in loop._decide_waiting
 
 
 def test_decision_context_separates_unclaimed_and_in_flight_steps() -> None:

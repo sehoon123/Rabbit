@@ -47,6 +47,7 @@ const vulnerabilityDrawerSource = sourceRange("function VulnerabilityDrawer(", "
 const proofPacketSource = sourceRange("function ProofPacket(", "function VulnerabilityNarrativeCard(");
 const narrativeSource = sourceRange("function VulnerabilityNarrativeCard(", "function InfoBox(");
 const evidenceSource = [vulnerabilityItemSource, vulnerabilityDrawerSource, proofPacketSource, narrativeSource].join("\n");
+const decideQueueSource = sourceRange("function decideWaitTone(", "function WorkersPage(");
 const workerSource = sourceRange("function WorkersPage(", "function TemplatesPage(");
 const workerEditorSource = sourceRange("function WorkerEditor(", "function workerEnvKeys(");
 const localizedRanges = [
@@ -349,6 +350,35 @@ test("Worker page, observability and editor use bilingual chrome and accessible 
   assert.notEqual(ko("worker.editorTitle"), en("worker.editorTitle"));
   assert.equal(ko("worker.backoffCount", { count: 4 }), "재시도 대기 4건");
   assert.equal(en("worker.backoffCount", { count: 4 }), "Backoff records: 4");
+});
+
+test("Decide queue panel polls scheduler state and renders localized running and waiting rows", () => {
+  assert.match(decideQueueSource, /apiRequest\("\/api\/scheduler\/state"\)/);
+  assert.match(decideQueueSource, /window\.setInterval\(load, 5000\)/);
+  assert.match(decideQueueSource, /schedulerState\?\.stale/);
+  assert.match(decideQueueSource, /running\.map\(\(item, index\) =>/);
+  assert.match(decideQueueSource, /queue\.map\(\(item\) =>/);
+  assert.match(decideQueueSource, /decideReasonLabel\(t, item\.reason\)/);
+  assert.match(decideQueueSource, /decideWaitTone\(item\.wait_seconds\)/);
+  assert.match(workerSource, /<DecideQueuePanel \/>/);
+  for (const key of [
+    "worker.decideQueue", "worker.decideQueueSummary", "worker.dispatcherReportStale",
+    "worker.decideRunning", "worker.decideWaitingSeconds", "worker.decideQueueEmpty",
+    "worker.decideReasonInFlight", "worker.decideReasonNoWorker", "worker.decideReasonBackoff",
+  ]) {
+    for (const [locale, dictionary] of Object.entries(DICTIONARIES)) {
+      assert.ok(Object.hasOwn(dictionary, key), `${locale}: ${key}`);
+    }
+  }
+  const queueRules = [...styleSource.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selectors]) => selectors.includes("decide-queue"))
+    .map(([, , declarations]) => declarations)
+    .join("\n");
+  assert.doesNotMatch(queueRules, /#[0-9a-f]{3,8}|rgba?\(/i, "Decide queue CSS must use design tokens");
+  const ko = createTranslator("ko-KR");
+  const en = createTranslator("en");
+  assert.equal(ko("worker.decideReasonBackoff"), "실패 후 백오프");
+  assert.equal(en("worker.decideReasonBackoff"), "Backoff after failure");
 });
 
 test("Worker actions use deferred notices and confirmations and keep request expressions intact", () => {

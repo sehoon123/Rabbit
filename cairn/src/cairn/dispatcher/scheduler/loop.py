@@ -4,6 +4,7 @@ import logging
 import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 from cairn.dispatcher.config import DispatchConfig, LocalConfig
@@ -44,6 +45,12 @@ class DispatcherLoop:
         self._pending_decide_signatures: dict[str, tuple] = {}
         self._decide_retry_at: dict[str, float] = {}
         self._decide_retry_count: dict[str, int] = {}
+        self._decide_waiting: dict[str, dict] = {}
+        self._decide_dispatched_state: dict[str, set] = {}
+        self._decide_dispatched_at: dict[str, float] = {}
+        self._decide_backlog: dict[str, int] = {}
+        self._last_scheduler_state_signature: tuple | None = None
+        self._last_scheduler_report_at = 0.0
         self._last_signature: dict[str, tuple] = {}
         self._signature_since: dict[str, float] = {}
         self._last_starvation_at: dict[str, float] = {}
@@ -108,6 +115,7 @@ class DispatcherLoop:
                 pid = task.project_id
                 pending_signatures = getattr(self, "_pending_decide_signatures", {})
                 sig = pending_signatures.pop(pid, None)
+                getattr(self, "_decide_dispatched_at", {}).pop(pid, None)
                 if result == "success":
                     if sig is not None:
                         self.last_decided[pid] = sig
@@ -180,13 +188,84 @@ class DispatcherLoop:
         return min(worker_idle, global_idle), total
 
     def _dispatch(self) -> None:
+        try:
+            self._dispatch_projects()
+        finally:
+            self._report_scheduler_state()
+
+    def _report_scheduler_state(self) -> None:
+        """Report Decide queue visibility without affecting scheduling."""
+        try:
+            now = time.monotonic()
+            waiting = getattr(self, "_decide_waiting", {})
+            backlog = getattr(self, "_decide_backlog", {})
+            dispatched_at = getattr(self, "_decide_dispatched_at", {})
+            queue_signature = tuple(sorted(
+                (project_id, entry["reason"])
+                for project_id, entry in waiting.items()
+            ))
+            running_signature = tuple(sorted(
+                (task.project_id, task.worker_name)
+                for task in self.futures.values()
+                if task.task_type == "decide"
+            ))
+            signature = (
+                queue_signature,
+                running_signature,
+                self.config.runtime.max_workers,
+                len(self.futures),
+            )
+            last_signature = getattr(self, "_last_scheduler_state_signature", None)
+            last_report_at = getattr(self, "_last_scheduler_report_at", 0.0)
+            if signature == last_signature and now - last_report_at < 5.0:
+                return
+
+            state = {
+                "reported_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "decide_queue": [
+                    {
+                        "project_id": project_id,
+                        "reason": entry["reason"],
+                        "wait_seconds": round(max(0.0, now - entry["since"]), 1),
+                        "backlog": backlog.get(project_id, 0),
+                    }
+                    for project_id, entry in sorted(waiting.items())
+                ],
+                "decide_running": [
+                    {
+                        "project_id": task.project_id,
+                        "worker": task.worker_name,
+                        "running_seconds": round(
+                            max(0.0, now - dispatched_at.get(task.project_id, now)), 1
+                        ),
+                        "backlog": backlog.get(task.project_id, 0),
+                    }
+                    for task in self.futures.values()
+                    if task.task_type == "decide"
+                ],
+                "worker_capacity": {
+                    "total": self.config.runtime.max_workers,
+                    "busy": len(self.futures),
+                },
+            }
+            result = self.client.report_scheduler_state(state)
+            if result is not None and not result.ok:
+                LOG.debug("scheduler state report failed status=%s", result.status_code)
+                return
+            self._last_scheduler_state_signature = signature
+            self._last_scheduler_report_at = now
+        except Exception:
+            LOG.debug("scheduler state report failed", exc_info=True)
+
+    def _dispatch_projects(self) -> None:
         projects = self.client.list_projects()
         for summary in projects:
             if summary.status != "active":
                 for attr in (
                     "last_decided", "_decide_retry_at", "_decide_retry_count",
-                    "_pending_decide_signatures", "_last_signature", "_signature_since",
-                    "_last_starvation_at",
+                    "_pending_decide_signatures", "_decide_waiting", "_last_signature",
+                    "_signature_since", "_last_starvation_at",
+                    "_decide_dispatched_state", "_decide_dispatched_at", "_decide_backlog",
                 ):
                     d = getattr(self, attr, None)
                     if d is not None:
@@ -216,19 +295,29 @@ class DispatcherLoop:
                             )
 
         capacity = self.config.runtime.max_workers - len(self.futures)
-        if capacity <= 0:
-            return
         running_project_ids = {task.project_id for task in self.futures.values()}
         for summary in projects:
-            if capacity <= 0:
-                break
+            if summary.status != "active":
+                continue
             project_tasks = [task for task in self.futures.values() if task.project_id == summary.id]
-            if summary.id not in running_project_ids and len(running_project_ids) >= self.config.runtime.max_running_projects:
-                continue
-            if summary.status != "active" or len(project_tasks) >= self.config.runtime.max_project_workers:
-                continue
+            scheduling_allowed = (
+                len(project_tasks) < self.config.runtime.max_project_workers
+                and (
+                    summary.id in running_project_ids
+                    or len(running_project_ids) < self.config.runtime.max_running_projects
+                )
+            )
             decide_in_flight = any(task.task_type == "decide" for task in project_tasks)
             project = self.client.get_project(summary.id)
+            dispatched_state = getattr(self, "_decide_dispatched_state", None)
+            if dispatched_state is None:
+                dispatched_state = self._decide_dispatched_state = {}
+            if summary.id in dispatched_state:
+                concluded_now = {step.id for step in project.steps if step.to is not None}
+                backlog_map = getattr(self, "_decide_backlog", None)
+                if backlog_map is None:
+                    backlog_map = self._decide_backlog = {}
+                backlog_map[summary.id] = len(concluded_now - dispatched_state[summary.id])
             capabilities = self.client.list_capabilities(summary.id)
             step_retry_counts = getattr(self, "_step_retry_count", {})
             step_retry_times = getattr(self, "_step_retry_at", {})
@@ -268,47 +357,85 @@ class DispatcherLoop:
                 or (not claimable and self.last_decided.get(summary.id) != signature)
                 or starving
             )
-            if needs_decide and not decide_in_flight:
-                retry_map = getattr(self, "_decide_retry_at", {})
-                retry_at = retry_map.get(summary.id, 0)
-                if retry_at and time.monotonic() < retry_at:
-                    continue  # Backing off after a failed Decide
-                worker = self._worker("decide")
-                if worker is None:
+            waiting = getattr(self, "_decide_waiting", None)
+            if waiting is None:
+                self._decide_waiting = waiting = {}
+            if not needs_decide:
+                waiting.pop(summary.id, None)
+            else:
+                retry_at = getattr(self, "_decide_retry_at", {}).get(summary.id, 0)
+                if retry_at and now < retry_at:
+                    entry = waiting.setdefault(summary.id, {"since": now, "reason": "backoff"})
+                    entry["reason"] = "backoff"
                     continue
-                execute_capacity = self._worker_capacity(
-                    "execute", reserved_worker_name=worker.name,
-                )
-                graph = build_decision_context(
-                    project,
-                    capabilities=capabilities,
-                    worker_capacity=execute_capacity,
-                )
-                claim = self.client.claim_decide(summary.id, worker.name, "initial" if not project.steps else "graph")
-                if not claim.ok:
+                if decide_in_flight:
+                    entry = waiting.setdefault(summary.id, {"since": now, "reason": "in_flight"})
+                    entry["reason"] = "in_flight"
+                else:
+                    worker = self._worker("decide")
+                    if worker is None or capacity <= 0 or not scheduling_allowed:
+                        entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_worker"})
+                        entry["reason"] = "no_worker"
+                        continue
+                    execute_capacity = self._worker_capacity(
+                        "execute", reserved_worker_name=worker.name,
+                    )
+                    graph = build_decision_context(
+                        project,
+                        capabilities=capabilities,
+                        worker_capacity=execute_capacity,
+                    )
+                    claim = self.client.claim_decide(
+                        summary.id, worker.name, "initial" if not project.steps else "graph",
+                    )
+                    if not claim.ok:
+                        entry = waiting.setdefault(
+                            summary.id, {"since": now, "reason": "in_flight"},
+                        )
+                        entry["reason"] = "in_flight"
+                        continue
+                    identity = DecisionIdentity.from_headers(claim.headers)
+                    self.client.get_decision_snapshot(
+                        summary.id, identity,
+                    )  # verify the claim's frozen input exists
+                    cancellation = TaskCancellation()
+                    LOG.info(
+                        "cost component=graph size=%d duration_ms=0",
+                        len(graph.encode("utf-8")),
+                    )
+                    future = self.executor.submit(
+                        run_decide_task, self.config, self.client, self.manager, project, graph,
+                        worker, cancellation, identity=identity,
+                    )
+                    self.futures[future] = RunningTask(
+                        summary.id, "decide", worker.name, cancellation,
+                    )
+                    running_project_ids.add(summary.id)
+                    waiting.pop(summary.id, None)
+                    if not hasattr(self, "_pending_decide_signatures"):
+                        self._pending_decide_signatures = {}
+                    self._pending_decide_signatures[summary.id] = signature
+                    if not hasattr(self, "_decide_dispatched_state"):
+                        self._decide_dispatched_state = {}
+                    if not hasattr(self, "_decide_dispatched_at"):
+                        self._decide_dispatched_at = {}
+                    if not hasattr(self, "_decide_backlog"):
+                        self._decide_backlog = {}
+                    self._decide_dispatched_state[summary.id] = {
+                        step.id for step in project.steps if step.to is not None
+                    }
+                    self._decide_dispatched_at[summary.id] = now
+                    self._decide_backlog[summary.id] = 0
+                    if starving:
+                        starvation_times[summary.id] = now
+                    capacity -= 1
                     continue
-                identity = DecisionIdentity.from_headers(claim.headers)
-                self.client.get_decision_snapshot(summary.id, identity)  # verify the claim's frozen input exists
-                cancellation = TaskCancellation()
-                LOG.info(
-                    "cost component=graph size=%d duration_ms=0",
-                    len(graph.encode("utf-8")),
-                )
-                future = self.executor.submit(
-                    run_decide_task, self.config, self.client, self.manager, project, graph,
-                    worker, cancellation, identity=identity,
-                )
-                self.futures[future] = RunningTask(summary.id, "decide", worker.name, cancellation)
-                running_project_ids.add(summary.id)
-                if not hasattr(self, '_pending_decide_signatures'):
-                    self._pending_decide_signatures = {}
-                self._pending_decide_signatures[summary.id] = signature
-                if starving:
-                    starvation_times[summary.id] = now
-                capacity -= 1
-                continue
             for step in sorted(claimable, key=lambda item: (-item.priority, item.created_at)):
-                if capacity <= 0 or len(project_tasks) >= self.config.runtime.max_project_workers:
+                if (
+                    capacity <= 0
+                    or not scheduling_allowed
+                    or len(project_tasks) >= self.config.runtime.max_project_workers
+                ):
                     break
                 if time.monotonic() < step_retry_times.get(step.id, 0.0):
                     continue

@@ -152,6 +152,7 @@ import {
   clampText,
   cn,
   confidenceLabel,
+  decideReasonLabel,
   factKindMeta,
   go,
   goalStatusLabel,
@@ -6286,6 +6287,93 @@ function InfoBox({ label, value }) {
   );
 }
 
+function decideWaitTone(waitSeconds) {
+  if (waitSeconds >= 300) return "danger";
+  if (waitSeconds >= 60) return "warning";
+  return "muted";
+}
+
+function DecideQueuePanel() {
+  const { t } = useI18n();
+  const [schedulerState, setSchedulerState] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      try {
+        const nextState = await apiRequest("/api/scheduler/state");
+        if (active) setSchedulerState(nextState);
+      } catch {
+        // Worker status remains usable while the dispatcher report is unavailable.
+      }
+    };
+    load();
+    const timer = window.setInterval(load, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const queue = schedulerState?.decide_queue || [];
+  const running = schedulerState?.decide_running || [];
+  return (
+    <section className="decide-queue-panel" aria-label={t("worker.decideQueue")}>
+      <header>
+        <div>
+          <h2>{t("worker.decideQueue")}</h2>
+          <p>{t("worker.decideQueueSummary", { running: running.length, waiting: queue.length })}</p>
+        </div>
+        <Brain size={20} />
+      </header>
+      {schedulerState?.stale && (
+        <div className="decide-queue-stale">
+          {schedulerState.age_seconds == null
+            ? t("worker.dispatcherReportUnavailable")
+            : t("worker.dispatcherReportStale", { seconds: schedulerState.age_seconds })}
+        </div>
+      )}
+      <div className="decide-queue-list">
+        {running.map((item, index) => (
+          <article className="decide-queue-item running" key={`${item.project_id}-${item.worker}-${index}`}>
+            <Brain size={17} />
+            <strong>{item.project_id}</strong>
+            <span>{t("worker.decideRunning", { worker: item.worker })}</span>
+            {item.running_seconds != null && (
+              <time>{t("worker.decideRunningSeconds", { seconds: item.running_seconds })}</time>
+            )}
+            {item.backlog > 0 && (
+              <span className="decide-queue-backlog">
+                {t("worker.decideBacklog", { count: item.backlog })}
+              </span>
+            )}
+          </article>
+        ))}
+        {queue.map((item) => (
+          <article
+            className={cn("decide-queue-item", "waiting", decideWaitTone(item.wait_seconds))}
+            key={item.project_id}
+          >
+            <Clock size={17} />
+            <strong>{item.project_id}</strong>
+            <span>{decideReasonLabel(t, item.reason)}</span>
+            <time>{t("worker.decideWaitingSeconds", { seconds: item.wait_seconds })}</time>
+            {item.backlog > 0 && (
+              <span className="decide-queue-backlog">
+                {t("worker.decideBacklog", { count: item.backlog })}
+              </span>
+            )}
+          </article>
+        ))}
+        {schedulerState && queue.length === 0 && running.length === 0 && (
+          <p className="decide-queue-empty">{t("worker.decideQueueEmpty")}</p>
+        )}
+        {!schedulerState && <p className="decide-queue-empty">{t("common.loading")}</p>}
+      </div>
+    </section>
+  );
+}
+
 function WorkersPage({ runAction, setToast, confirmAction }) {
   const { t, formatDateTime, formatRelative, formatTimeOfDay } = useI18n();
   const [workers, setWorkers] = useState([]);
@@ -6576,6 +6664,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
               </button>
             </div>
           </div>
+        <DecideQueuePanel />
         {loading ? (
           <EmptyState icon={Loader2} title={t("worker.loading")} />
         ) : visibleWorkers.length === 0 ? (

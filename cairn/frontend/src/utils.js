@@ -37,6 +37,11 @@ const LABEL_KEYS = Object.freeze({
   goal: { achieved: "goalStatus.achieved", in_progress: "goalStatus.in_progress", blocked: "goalStatus.blocked", completed: "goalStatus.completed", active: "goalStatus.active" },
   step: { pending: "stepStatus.pending", in_progress: "stepStatus.in_progress", completed: "stepStatus.completed", failed: "stepStatus.failed", abandoned: "stepStatus.abandoned", concluded: "stepStatus.concluded", unclaimed: "stepStatus.unclaimed" },
   worker: { idle: "workerStatus.idle", busy: "workerStatus.busy", offline: "workerStatus.offline", disabled: "workerStatus.disabled", unknown: "workerStatus.unknown" },
+  decideReason: {
+    in_flight: "worker.decideReasonInFlight",
+    no_worker: "worker.decideReasonNoWorker",
+    backoff: "worker.decideReasonBackoff",
+  },
   confidence: { confirmed: "confidence.confirmed", supported: "confidence.supported", tentative: "confidence.tentative", unverified: "confidence.unverified" },
   testResult: { supported: "testResult.supported", not_observed: "testResult.not_observed", inconclusive: "testResult.inconclusive", execution_error: "testResult.execution_error" },
   source: { vulnerability: "source.vulnerability", fact: "source.fact", hint: "source.hint" },
@@ -97,6 +102,7 @@ export const projectStatusLabel = (t, value, options) => runtimeLabel(t, "projec
 export const goalStatusLabel = (t, value, options) => runtimeLabel(t, "goal", value, options);
 export const stepStatusLabel = (t, value, options) => runtimeLabel(t, "step", value, options);
 export const workerStatusLabel = (t, value, options) => runtimeLabel(t, "worker", value, options);
+export const decideReasonLabel = (t, value, options) => runtimeLabel(t, "decideReason", value, options);
 export const confidenceLabel = (t, value, options) => runtimeLabel(t, "confidence", value, options);
 export const testResultLabel = (t, value, options) => runtimeLabel(t, "testResult", value, options);
 export const sourceLabel = (t, value, options) => runtimeLabel(t, "source", value, options);
