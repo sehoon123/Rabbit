@@ -9,7 +9,7 @@ from pathlib import Path
 from cairn.dispatcher.config import DispatchConfig, LocalConfig
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity, ExecuteIdentity
-from cairn.dispatcher.prompting import build_decision_context, serialize_graph
+from cairn.dispatcher.prompting import build_decision_context, build_execute_context
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.local_backend import LocalBackend
@@ -173,7 +173,7 @@ class DispatcherLoop:
                 cancellation = TaskCancellation()
                 future = self.executor.submit(
                     run_execute_task, self.config, self.client, self.manager, project,
-                    serialize_graph(project), step, worker, cancellation, identity=identity,
+                    build_execute_context(project, step), step, worker, cancellation, identity=identity,
                 )
                 task = RunningTask(
                     summary.id, "execute", worker.name, cancellation, step_id=step.id,

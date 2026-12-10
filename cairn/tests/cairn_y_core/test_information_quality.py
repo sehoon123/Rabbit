@@ -11,7 +11,9 @@ from fastapi.testclient import TestClient
 
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.prompting import (
+    EXECUTE_CONTEXT_BYTE_LIMIT,
     build_decision_context,
+    build_execute_context,
     format_fact_ids,
     format_open_steps,
     load_prompt,
@@ -24,7 +26,7 @@ from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.tasks import execute as execute_task
 from cairn.server import db
 from cairn.server.app import app
-from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta
+from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta, Step
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
 
@@ -246,6 +248,60 @@ def _dispatch_for_graph_log(project: ProjectDetail) -> None:
     loop.futures = {}
     loop.last_decided = {}
     loop._dispatch()
+
+
+def test_execute_context_is_bounded_and_keeps_step_relevant_facts():
+    def timed_fact(fact_id: str, description: str, second: int, **values) -> Fact:
+        return Fact(
+            id=fact_id,
+            description=description,
+            created_at=f"2026-01-01T00:00:{second:02d}Z",
+            **values,
+        )
+
+    facts = [
+        timed_fact("origin", "synthetic origin", 0),
+        timed_fact(
+            "f001",
+            "DIRECT prerequisite " + "d" * 1000,
+            1,
+            test_key="authentication-check",
+        ),
+        timed_fact(
+            "f002",
+            "SHARED check context " + "s" * 1000,
+            2,
+            test_key="authentication-check",
+        ),
+        timed_fact("f003", "UNRELATED old context " + "u" * 1000, 3),
+    ]
+    facts.extend(
+        timed_fact(
+            f"f{index:03d}",
+            f"Synthetic observation {index} " + "x" * 1000,
+            index,
+        )
+        for index in range(4, 50)
+    )
+    step = Step(
+        id="s001",
+        from_=["f001"],
+        description="Use the authentication observation",
+        goal_id="g001",
+        creator="planner",
+        created_at="2026-01-01T00:01:00Z",
+    )
+    project = _project(facts).model_copy(update={"steps": [step]})
+
+    context = build_execute_context(project, step)
+
+    assert len(context.encode("utf-8")) <= EXECUTE_CONTEXT_BYTE_LIMIT
+    assert "# Goal: Preserve evidence" in context
+    assert "# Current Step: s001" in context
+    assert "DIRECT prerequisite" in context
+    assert "SHARED check context" in context
+    assert "Synthetic observation 49" in context
+    assert "UNRELATED old context" not in context
 
 
 def test_graph_growth_cost_is_observable(caplog: pytest.LogCaptureFixture):

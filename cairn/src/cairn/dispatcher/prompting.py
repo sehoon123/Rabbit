@@ -97,6 +97,152 @@ def fact_relevance_score(fact, open_steps, goals) -> int:
     return score
 
 
+def extract_capabilities(facts) -> list[dict]:
+    """Extract acquired capabilities from facts for the ledger."""
+    capabilities = []
+    for fact in facts:
+        description = fact.description.lower()
+
+        if any(keyword in description for keyword in ["password", "credential", "username", "login"]):
+            if any(
+                keyword in description
+                for keyword in ["found", "extracted", "obtained", "dumped", "confirmed"]
+            ):
+                capabilities.append({
+                    "type": "credential",
+                    "source": fact.id,
+                    "description": fact.description[:150],
+                })
+        elif any(keyword in description for keyword in ["token", "jwt", "session", "cookie"]):
+            if any(
+                keyword in description
+                for keyword in ["forged", "obtained", "captured", "valid", "bypass"]
+            ):
+                capabilities.append({
+                    "type": "token",
+                    "source": fact.id,
+                    "description": fact.description[:150],
+                })
+        elif any(
+            keyword in description
+            for keyword in ["admin", "root", "privilege", "access", "authenticated"]
+        ):
+            if any(
+                keyword in description
+                for keyword in ["gained", "achieved", "bypassed", "success", "200"]
+            ):
+                capabilities.append({
+                    "type": "access",
+                    "source": fact.id,
+                    "description": fact.description[:150],
+                })
+        elif any(
+            keyword in description
+            for keyword in ["injection", "rce", "xxe", "ssrf", "xss", "deserialization"]
+        ):
+            if fact.test_result == "supported":
+                capabilities.append({
+                    "type": "exploit",
+                    "source": fact.id,
+                    "description": fact.description[:150],
+                })
+
+    return capabilities
+
+
+def capability_ledger_block(facts) -> str:
+    """Render the capability ledger as a fixed header block."""
+    capabilities = extract_capabilities(facts)
+    if not capabilities:
+        return ""
+
+    lines = ["# Acquired Capabilities (always available):"]
+    for capability in capabilities:
+        lines.append(
+            f"- [{capability['type']}] {capability['description']} "
+            f"(source: {capability['source']})"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+EXECUTE_CONTEXT_BYTE_LIMIT = 32 * 1024
+
+
+def build_execute_context(project, step, byte_limit: int = EXECUTE_CONTEXT_BYTE_LIMIT) -> str:
+    """Build a minimal, bounded context for a single Execute step.
+
+    The capability ledger is always included and is not counted against
+    the byte limit. Execute receives its goal, direct prerequisite facts,
+    facts from the same bounded checks, and a small recency window.
+    """
+    if byte_limit <= 0:
+        raise ValueError("execute context byte limit must be positive")
+
+    ledger = capability_ledger_block(project.facts)
+
+    lines = [f"# Project: {project.project.title}"]
+    origin = next((fact.description for fact in project.facts if fact.id == "origin"), "")
+    lines.append(f"Origin: {origin}")
+
+    if getattr(step, "goal_id", None):
+        goal = next((goal for goal in project.goals if goal.id == getattr(step, "goal_id", None)), None)
+        if goal:
+            lines.append(f"\n# Goal: {goal.description}")
+
+    lines.append(f"\n# Current Step: {getattr(step, "id", "unknown")}")
+    lines.append(f"Description: {getattr(step, "description", "")}")
+
+    from_ids = set(getattr(step, "from_", None) or [])
+    direct_facts = [fact for fact in project.facts if fact.id in from_ids]
+    related_facts = list(direct_facts)
+    related_fact_ids = {fact.id for fact in related_facts}
+
+    related_keys = {fact.test_key for fact in direct_facts if fact.test_key}
+    if related_keys:
+        for fact in project.facts:
+            if fact.test_key in related_keys and fact.id not in related_fact_ids:
+                related_facts.append(fact)
+                related_fact_ids.add(fact.id)
+
+    recent_facts = sorted(
+        project.facts,
+        key=lambda fact: fact.created_at or "",
+        reverse=True,
+    )[:5]
+    for fact in recent_facts:
+        if fact.id not in related_fact_ids:
+            related_facts.append(fact)
+            related_fact_ids.add(fact.id)
+
+    lines.append(f"\n# Relevant Facts ({len(related_facts)}):")
+    rendered_size = len("\n".join(lines).encode("utf-8"))
+    shown = 0
+    for fact in related_facts:
+        fact_line = f"- {fact.id} [{fact.kind}] {fact.description[:200]}"
+        fact_size = len(fact_line.encode("utf-8"))
+        if rendered_size + fact_size > byte_limit:
+            break
+        lines.append(fact_line)
+        rendered_size += fact_size
+        shown += 1
+
+    if shown < len(related_facts):
+        lines.append(f"({len(project.facts)} facts total, showing {shown})")
+
+    open_steps = [
+        s for s in project.steps
+        if not s.concluded_at and not s.abandoned and s.id != getattr(step, "id", "unknown")
+    ]
+    if open_steps:
+        lines.append(f"\n# Other Open Steps ({len(open_steps)}):")
+        for s in open_steps[:5]:
+            lines.append(f"- {s.id}: {s.description[:100]}")
+
+    context = "\n".join(lines)
+    return (ledger + "\n" + context) if ledger else context
+
+
 def build_decision_context(project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMIT) -> str:
     """Build a bounded, relevance-ranked context for the Decide prompt.
 
@@ -106,6 +252,8 @@ def build_decision_context(project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMI
     if byte_limit <= 0:
         raise ValueError("decision context byte limit must be positive")
 
+    ledger = capability_ledger_block(project.facts)
+    capabilities = extract_capabilities(project.facts)
     active_goals = [goal for goal in project.goals if goal.status == "active"]
     open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
     referenced_fact_ids = {
@@ -130,6 +278,16 @@ def build_decision_context(project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMI
         )
 
     if mode == "pentest":
+        access_capabilities = [
+            capability
+            for capability in capabilities
+            if capability["type"] in ("credential", "access")
+        ]
+        if access_capabilities:
+            header += "\n# Access by asset:\n"
+            for capability in access_capabilities:
+                header += f"- {capability['description'][:100]}\n"
+
         explored = {
             area
             for fact in project.facts
@@ -146,6 +304,10 @@ def build_decision_context(project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMI
         else:
             header += "\n# Coverage: All known areas examined.\n"
     elif mode == "ctf":
+        if capabilities:
+            header += "\n# Flag chain:\n"
+            for capability in capabilities:
+                header += f"- {capability['description'][:100]}\n"
         header += (
             "\n# Termination: Complete the goal when all flags mentioned in the goal are found. "
             "Do not create additional steps after the final flag is captured.\n"
@@ -216,7 +378,7 @@ def build_decision_context(project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMI
         + "".join(rendered_facts[fact.id] for fact in selected)
         + summary(len(selected), selected_kind_counts)
     )
-    return rendered
+    return ledger + ("\n" if ledger else "") + rendered
 
 
 def _decision_section(title: str, value: Any) -> str:
