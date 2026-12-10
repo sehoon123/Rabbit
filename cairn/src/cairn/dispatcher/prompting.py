@@ -348,7 +348,7 @@ def build_decision_context(
         finding_lines.append(line)
     findings_section = "\n".join(finding_lines) + "\n"
     prefix = (
-        header + project_section + goals_section + steps_section + findings_section
+        header + operator_context(project) + project_section + goals_section + steps_section + findings_section
         + "# Key Facts (by relevance, budget-limited)\n"
     )
 
