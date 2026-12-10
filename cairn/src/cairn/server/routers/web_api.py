@@ -50,15 +50,33 @@ def _configured_workers() -> list[dict]:
 
 
 def _dispatch_workers() -> list[dict]:
+    """Read worker definitions and overlay actual execution status."""
+    try:
+        with db.get_conn() as conn:
+            active = {
+                row["worker"]: row
+                for row in conn.execute(
+                    "SELECT worker, step_id, project_id, kind FROM executions "
+                    "WHERE status IN ('claimed', 'running')"
+                ).fetchall()
+            }
+    except Exception:
+        active = {}
     return [
         {
             "name": worker.get("name", "unknown"),
             "type": worker.get("type", "pi"),
             "enabled": worker.get("enabled", True),
-            "status": "idle" if worker.get("enabled", True) else "disabled",
+            "status": (
+                "busy" if worker.get("name") in active
+                else "idle" if worker.get("enabled", True) else "disabled"
+            ),
             "task_types": worker.get("task_types", []),
             "max_running": worker.get("max_running", 1),
-            "current_task": None,
+            "current_task": (
+                f"{active[worker['name']]['kind']} {active[worker['name']]['project_id']}/{active[worker['name']]['step_id']}"
+                if worker.get("name") in active else None
+            ),
             "last_heartbeat_seconds_ago": None,
         }
         for worker in _configured_workers()
