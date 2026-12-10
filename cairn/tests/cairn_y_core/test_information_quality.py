@@ -304,6 +304,103 @@ def test_execute_context_is_bounded_and_keeps_step_relevant_facts():
     assert "UNRELATED old context" not in context
 
 
+def test_execute_context_includes_condition_fact_ancestors_up_to_two_hops():
+    facts = [
+        _fact("origin", "synthetic origin"),
+        _fact("f001", "Grandparent exploit prerequisite"),
+        _fact(
+            "f002",
+            "Immediate exploit prerequisite",
+            test_condition_fact_ids=["f001"],
+        ),
+        _fact(
+            "f003",
+            "Direct step evidence",
+            test_condition_fact_ids=["f002"],
+        ),
+    ]
+    step = Step(
+        id="s001",
+        from_=["f003"],
+        description="Continue from the conditional evidence",
+        creator="planner",
+        created_at="2026-01-01T00:01:00Z",
+    )
+    project = _project(facts).model_copy(update={"steps": [step]})
+
+    context = build_execute_context(project, step)
+
+    assert "Direct step evidence" in context
+    assert "Immediate exploit prerequisite" in context
+    assert "Grandparent exploit prerequisite" in context
+
+
+def test_execute_context_uses_longer_description_limit_for_evidence_bearing_facts():
+    supported_description = "s" * 600
+    keyword_description = "credential " + "k" * 600
+    normal_description = "n" * 600
+    negative_description = "found " + "x" * 600
+    facts = [
+        _fact("origin", "synthetic origin"),
+        _fact("f001", supported_description, test_result="supported"),
+        _fact("f002", keyword_description),
+        _fact("f003", normal_description),
+        _fact(
+            "f004",
+            negative_description,
+            kind="negative_result",
+            test_result="not_observed",
+        ),
+    ]
+    step = Step(
+        id="s001",
+        from_=["f001", "f002", "f003", "f004"],
+        description="Use the retained evidence",
+        creator="planner",
+        created_at="2026-01-01T00:01:00Z",
+    )
+    project = _project(facts).model_copy(update={"steps": [step]})
+
+    context = build_execute_context(project, step)
+    rendered_descriptions = {
+        line.split(" ", 2)[1]: line.split("] ", 1)[1]
+        for line in context.splitlines()
+        if line.startswith("- f") and "] " in line
+    }
+
+    assert rendered_descriptions["f001"] == supported_description[:500]
+    assert rendered_descriptions["f002"] == keyword_description[:500]
+    assert rendered_descriptions["f003"] == normal_description[:200]
+    assert rendered_descriptions["f004"] == negative_description[:200]
+
+
+def test_execute_context_remains_bounded_with_many_evidence_bearing_facts():
+    facts = [_fact("origin", "synthetic origin")]
+    facts.extend(
+        _fact(
+            f"f{index:03d}",
+            f"Evidence {index} " + "e" * 600,
+            test_key="large-check",
+            test_result="supported",
+        )
+        for index in range(1, 101)
+    )
+    step = Step(
+        id="s001",
+        from_=["f001"],
+        description="Use the bounded evidence",
+        creator="planner",
+        created_at="2026-01-01T00:01:00Z",
+    )
+    project = _project(facts).model_copy(update={"steps": [step]})
+
+    context = build_execute_context(project, step)
+
+    assert len(context.encode("utf-8")) <= EXECUTE_CONTEXT_BYTE_LIMIT
+    assert "Evidence 1" in context
+    assert len([line for line in context.splitlines() if line.startswith("- f")]) < 100
+
+
 def test_graph_growth_cost_is_observable(caplog: pytest.LogCaptureFixture):
     ten_facts = [_fact("origin", "synthetic origin")] + [
         _fact(f"f{index:03d}", f"Synthetic observation {index}") for index in range(1, 10)

@@ -167,6 +167,38 @@ def capability_ledger_block(facts) -> str:
 
 
 EXECUTE_CONTEXT_BYTE_LIMIT = 32 * 1024
+MAX_NORMAL_DESCRIPTION = 200
+MAX_EVIDENCE_DESCRIPTION = 500
+
+
+def is_evidence_bearing(fact) -> bool:
+    """Return whether a fact carries directly usable evidence for the next step."""
+    if fact.test_result == "supported":
+        return True
+    if fact.kind == "negative_result":
+        return False
+
+    description = (fact.description or "").lower()
+    return any(
+        keyword in description
+        for keyword in [
+            "credential",
+            "password",
+            "token",
+            "session",
+            "key",
+            "admin",
+            "access",
+            "authenticated",
+            "injection",
+            "exploit",
+            "rce",
+            "xxe",
+            "ssrf",
+            "found",
+            "extracted",
+        ]
+    )
 
 
 def build_execute_context(project, step, byte_limit: int = EXECUTE_CONTEXT_BYTE_LIMIT) -> str:
@@ -198,6 +230,30 @@ def build_execute_context(project, step, byte_limit: int = EXECUTE_CONTEXT_BYTE_
     related_facts = list(direct_facts)
     related_fact_ids = {fact.id for fact in related_facts}
 
+    condition_ids = {
+        condition_id
+        for fact in direct_facts
+        for condition_id in (fact.test_condition_fact_ids or [])
+    }
+    first_hop_facts = [
+        fact
+        for fact in project.facts
+        if fact.id in condition_ids and fact.id not in related_fact_ids
+    ]
+    for fact in first_hop_facts:
+        related_facts.append(fact)
+        related_fact_ids.add(fact.id)
+
+    second_hop_ids = {
+        condition_id
+        for fact in first_hop_facts
+        for condition_id in (fact.test_condition_fact_ids or [])
+    }
+    for fact in project.facts:
+        if fact.id in second_hop_ids and fact.id not in related_fact_ids:
+            related_facts.append(fact)
+            related_fact_ids.add(fact.id)
+
     related_keys = {fact.test_key for fact in direct_facts if fact.test_key}
     if related_keys:
         for fact in project.facts:
@@ -217,27 +273,37 @@ def build_execute_context(project, step, byte_limit: int = EXECUTE_CONTEXT_BYTE_
 
     lines.append(f"\n# Relevant Facts ({len(related_facts)}):")
     rendered_size = len("\n".join(lines).encode("utf-8"))
+
+    def append_within_budget(line: str) -> bool:
+        nonlocal rendered_size
+        line_size = len(line.encode("utf-8")) + 1
+        if rendered_size + line_size > byte_limit:
+            return False
+        lines.append(line)
+        rendered_size += line_size
+        return True
+
     shown = 0
     for fact in related_facts:
-        fact_line = f"- {fact.id} [{fact.kind}] {fact.description[:200]}"
-        fact_size = len(fact_line.encode("utf-8"))
-        if rendered_size + fact_size > byte_limit:
+        description_limit = (
+            MAX_EVIDENCE_DESCRIPTION if is_evidence_bearing(fact) else MAX_NORMAL_DESCRIPTION
+        )
+        fact_line = f"- {fact.id} [{fact.kind}] {fact.description[:description_limit]}"
+        if not append_within_budget(fact_line):
             break
-        lines.append(fact_line)
-        rendered_size += fact_size
         shown += 1
 
     if shown < len(related_facts):
-        lines.append(f"({len(project.facts)} facts total, showing {shown})")
+        append_within_budget(f"({len(project.facts)} facts total, showing {shown})")
 
     open_steps = [
         s for s in project.steps
         if not s.concluded_at and not s.abandoned and s.id != getattr(step, "id", "unknown")
     ]
-    if open_steps:
-        lines.append(f"\n# Other Open Steps ({len(open_steps)}):")
+    if open_steps and append_within_budget(f"\n# Other Open Steps ({len(open_steps)}):"):
         for s in open_steps[:5]:
-            lines.append(f"- {s.id}: {s.description[:100]}")
+            if not append_within_budget(f"- {s.id}: {s.description[:100]}"):
+                break
 
     context = "\n".join(lines)
     return (ledger + "\n" + context) if ledger else context
