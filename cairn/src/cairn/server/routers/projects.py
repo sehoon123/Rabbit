@@ -5,6 +5,7 @@ import uuid
 
 import rfc8785
 from fastapi import APIRouter, HTTPException, Response
+from pydantic import BaseModel
 
 from cairn.server import db
 from cairn.server.models import CreateProjectRequest, DecideClaimRequest, ProjectDetail, ProjectMeta, ProjectSummary, WorkerRequest
@@ -188,3 +189,122 @@ def release_decide(project_id: str, body: WorkerRequest):
             (utcnow(), project_id),
         )
         return project_meta(get_project(conn, project_id))
+
+
+# ── Additional project endpoints (frontend support) ──────────────────
+
+@router.get("/projects/{project_id}/export")
+def export_project_data(project_id: str):
+    """Export project data as JSON."""
+    from cairn.server import db as _db
+    with _db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT id, title, status, created_at FROM projects WHERE id=?", (project_id,)
+        ).fetchone()
+        if not project:
+            raise HTTPException(404, "Project not found")
+        steps = conn.execute(
+            "SELECT id, description, worker, concluded_at, created_at FROM steps WHERE project_id=?",
+            (project_id,),
+        ).fetchall()
+        facts = conn.execute(
+            "SELECT id, description, producer_step_id, created_at FROM facts WHERE project_id=?",
+            (project_id,),
+        ).fetchall()
+        goals = conn.execute(
+            "SELECT id, description, status, created_at FROM goals WHERE project_id=?",
+            (project_id,),
+        ).fetchall()
+    return {
+        "project": dict(project),
+        "goals": [dict(g) for g in goals],
+        "steps": [dict(s) for s in steps],
+        "facts": [dict(f) for f in facts],
+    }
+
+
+class ReopenBody(BaseModel):
+    reason: str = ""
+
+
+@router.post("/projects/{project_id}/reopen")
+def reopen_project(project_id: str, body: ReopenBody):
+    """Reopen a completed project."""
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT id, status FROM projects WHERE id=?", (project_id,)
+        ).fetchone()
+        if not project:
+            raise HTTPException(404, "Project not found")
+        if project["status"] != "completed":
+            raise HTTPException(409, "Project is not completed")
+        conn.execute("UPDATE projects SET status='active' WHERE id=?", (project_id,))
+    return {"accepted": True}
+
+
+@router.get("/projects/{project_id}/execution-traces")
+def list_project_execution_traces(project_id: str):
+    """List execution traces for the project."""
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, step_id, kind, status, worker, created_at, started_at, finished_at "
+            "FROM executions WHERE project_id=? ORDER BY created_at DESC LIMIT 100",
+            (project_id,),
+        ).fetchall()
+    return [
+        {
+            "id": r["id"], "execution_id": r["id"], "step_id": r["step_id"],
+            "kind": r["kind"], "status": r["status"], "worker": r["worker"],
+            "created_at": r["created_at"], "started_at": r["started_at"],
+            "finished_at": r["finished_at"],
+        }
+        for r in rows
+    ]
+
+
+@router.get("/projects/{project_id}/executions/{execution_id}/trace")
+def get_project_execution_trace(project_id: str, execution_id: str):
+    """Get a single execution trace."""
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, step_id, kind, status, worker, created_at, started_at, finished_at "
+            "FROM executions WHERE project_id=? AND id=?",
+            (project_id, execution_id),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "Execution not found")
+    return {
+        "id": row["id"], "execution_id": row["id"], "step_id": row["step_id"],
+        "kind": row["kind"], "status": row["status"], "worker": row["worker"],
+        "created_at": row["created_at"], "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+    }
+
+
+class TitleBody(BaseModel):
+    title: str
+
+
+@router.put("/projects/{project_id}/title")
+def update_project_title(project_id: str, body: TitleBody):
+    """Update a project title."""
+    with db.get_conn() as conn:
+        conn.execute("UPDATE projects SET title=? WHERE id=?", (body.title, project_id))
+    return {"accepted": True}
+
+
+class CompleteBody(BaseModel):
+    description: str = ""
+
+
+@router.post("/projects/{project_id}/complete")
+def complete_project(project_id: str, body: CompleteBody):
+    """Mark a project as completed."""
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT id, status FROM projects WHERE id=?", (project_id,)
+        ).fetchone()
+        if not project:
+            raise HTTPException(404, "Project not found")
+        conn.execute("UPDATE projects SET status='completed' WHERE id=?", (project_id,))
+    return {"accepted": True}
