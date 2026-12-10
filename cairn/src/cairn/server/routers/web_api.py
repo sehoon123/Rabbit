@@ -334,7 +334,7 @@ def project_timeline(project_id: str):
             "actor": fact["producer_step_id"] or "system",
             "node_id": fact["id"],
         })
-    events.sort(key=lambda e: e["created_at"] or "")
+    events.sort(key=lambda e: e.get("timestamp") or e.get("created_at") or "")
     return events
 
 
