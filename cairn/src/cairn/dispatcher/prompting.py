@@ -23,7 +23,7 @@ def render_prompt(template: str, replacements: dict[str, str]) -> str:
 
 GRAPH_CONTEXT_BYTE_LIMIT = 1024 * 1024
 DECISION_CONTEXT_BYTE_LIMIT = 128 * 1024
-DECISION_CONTEXT_FACT_CAP = 80
+DECISION_CONTEXT_FACT_CAP = 200
 
 
 def detect_goal_mode(goal_description: str) -> str:

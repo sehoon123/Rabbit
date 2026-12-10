@@ -18,4 +18,5 @@
 
 - 결정: 관련성 랭킹된 bounded 컨텍스트 (사이클이 늘어도 일정)
 - 실행: 원시 출력을 artifact로 저장, Fact는 포인터만
+- Execute 1800s: pentest scans routinely take 10-20 minutes. The timeout is a backstop against hangs, not a performance target. The lease is renewed by heartbeat during execution.
 - 결과: 구조적 의미 보존 (kind, test_result, finding)

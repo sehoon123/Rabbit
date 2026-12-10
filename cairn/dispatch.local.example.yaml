@@ -22,10 +22,10 @@ runtime:
 
 tasks:
   decide:
-    timeout: 120
+    timeout: 900
     max_steps: 3
   execute:
-    timeout: 600
+    timeout: 1800
 
 local:
   # Each project gets an isolated directory under workspace_root.
