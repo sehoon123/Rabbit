@@ -34,6 +34,11 @@ Return with a durable structured Finding discovered during the search:
 ```json
 {"accepted": true, "data": {"description": "...", "finding": {"kind": "security_vulnerability", "title": "SQL Injection in /api/login", "severity": "high", "description": "...", "data": {"endpoint": "https://example.test/api/login", "vulnerability_class": "sql_injection", "input_point": "username"}}}}
 ```
+If this step acquired a credential, token, session, key, or access, include it in the Finding data as:
+```json
+"acquired": {"type": "credential", "scope": "database", "value_ref": "<fact or artifact id>"}
+```
+Use one of `credential`, `token`, `session`, `host_access`, `key`, `exploit`, or `other` for `type` (`host_access` represents acquired access). `value_ref` must be a Fact ID or artifact ID that points to the acquired data. Never put a plaintext credential, token, session value, or key in `value_ref`.
 
 # Rules
 - The Step description defines the objective and success criterion. You choose the method to achieve it. Do not re-verify prerequisites that prior Facts already confirmed — build on them.

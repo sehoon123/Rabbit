@@ -7,7 +7,7 @@ from typing import Any
 
 import requests
 
-from cairn.server.models import ArtifactMetadata, Fact, Finding, ProjectDetail, ProjectSummary, Step
+from cairn.server.models import ArtifactMetadata, Capability, Fact, Finding, ProjectDetail, ProjectSummary, Step
 
 
 class ProtocolError(RuntimeError):
@@ -216,6 +216,28 @@ class CairnClient:
             None,
         )
         return self._typed(result, Finding)
+
+    def create_capability(
+        self, project_id: str, type: str, value_ref: str, scope: str | None = None,
+        source_fact_id: str | None = None,
+    ) -> ApiResult:
+        result = self._request_json(
+            "POST", f"/projects/{project_id}/capabilities",
+            {
+                "type": type, "value_ref": value_ref, "scope": scope,
+                "source_fact_id": source_fact_id,
+            },
+            None,
+        )
+        return self._typed(result, Capability)
+
+    def list_capabilities(self, project_id: str) -> list[Capability]:
+        result = self._request_json(
+            "GET", f"/projects/{project_id}/capabilities", None, None,
+        )
+        if not result.ok:
+            raise ProtocolError(result.status_code)
+        return [Capability.model_validate(item) for item in result.data]
 
     def finish_step(
         self, project_id: str, step_id: str, outcome_fact_id: str,

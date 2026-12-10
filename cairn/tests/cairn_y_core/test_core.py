@@ -366,6 +366,21 @@ class _ServerExecuteClient:
         data = SimpleNamespace(**response.json()) if response.status_code < 300 else None
         return SimpleNamespace(ok=response.status_code < 300, data=data)
 
+    def create_capability(
+        self, project_id, type, value_ref, scope=None, source_fact_id=None,
+    ):
+        response = self.server.post(
+            f"/projects/{project_id}/capabilities",
+            json={
+                "type": type,
+                "value_ref": value_ref,
+                "scope": scope,
+                "source_fact_id": source_fact_id,
+            },
+        )
+        data = SimpleNamespace(**response.json()) if response.status_code < 300 else None
+        return SimpleNamespace(ok=response.status_code < 300, data=data)
+
     def finish_step(self, project_id, step_id, outcome_fact_id, identity, idempotency_key):
         response = self.server.post(
             f"/projects/{project_id}/steps/{step_id}/finish",
@@ -511,6 +526,75 @@ def test_execute_creates_structured_finding(client, monkeypatch):
     assert findings[0]["severity"] == "critical"
     assert findings[0]["title"] == "Exposed administration endpoint"
     assert findings[0]["location"] == "https://example.test/admin"
+
+
+def test_supported_execute_result_commits_acquired_capability(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "A reusable database credential was acquired.",
+        "test_result": "supported",
+        "test": {
+            "key": "database-access",
+            "question": "Was reusable database access acquired?",
+            "condition_fact_ids": ["origin"],
+        },
+        "finding": {
+            "title": "Database credential acquired",
+            "description": "The credential is recorded by Fact pointer only.",
+            "data": {
+                "acquired": {
+                    "type": "credential",
+                    "scope": "database",
+                    "value_ref": "origin",
+                }
+            },
+        },
+    })
+
+    capabilities = client.get(f"/projects/{project_id}/capabilities").json()
+    assert len(capabilities) == 1
+    assert capabilities[0]["type"] == "credential"
+    assert capabilities[0]["scope"] == "database"
+    assert capabilities[0]["value_ref"] == "origin"
+    assert capabilities[0]["source_fact_id"] == fact["id"]
+
+
+def test_capability_api_deduplicates_by_type_scope_and_value_ref(client):
+    project_id = project(client)
+    body = {
+        "type": "session",
+        "scope": None,
+        "value_ref": "origin",
+        "source_fact_id": "origin",
+    }
+
+    first = client.post(f"/projects/{project_id}/capabilities", json=body)
+    second = client.post(f"/projects/{project_id}/capabilities", json=body)
+    capabilities = client.get(f"/projects/{project_id}/capabilities")
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert second.json()["id"] == first.json()["id"]
+    assert capabilities.status_code == 200
+    assert capabilities.json() == [second.json()]
+
+
+def test_capability_api_rejects_plaintext_value_ref(client):
+    project_id = project(client)
+
+    response = client.post(
+        f"/projects/{project_id}/capabilities",
+        json={
+            "type": "credential",
+            "scope": "database",
+            "value_ref": "plaintext-secret",
+        },
+    )
+
+    assert response.status_code == 422
+    with db.get_conn() as conn:
+        assert conn.execute(
+            "SELECT value_ref FROM capabilities WHERE project_id=?", (project_id,)
+        ).fetchall() == []
 
 
 def test_execute_stores_long_descriptions_as_artifacts_and_bounds_graph(client, monkeypatch):

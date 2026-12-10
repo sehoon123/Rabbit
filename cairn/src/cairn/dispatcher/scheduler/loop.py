@@ -127,6 +127,7 @@ class DispatcherLoop:
             if any(task.task_type == "decide" for task in project_tasks):
                 continue
             project = self.client.get_project(summary.id)
+            capabilities = self.client.list_capabilities(summary.id)
             open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
             claimable = [step for step in open_steps if step.worker is None]
             signature = (
@@ -146,7 +147,7 @@ class DispatcherLoop:
                 identity = DecisionIdentity.from_headers(claim.headers)
                 self.client.get_decision_snapshot(summary.id, identity)  # verify the claim's frozen input exists
                 cancellation = TaskCancellation()
-                graph = build_decision_context(project)
+                graph = build_decision_context(project, capabilities=capabilities)
                 LOG.info(
                     "cost component=graph size=%d duration_ms=0",
                     len(graph.encode("utf-8")),
@@ -173,7 +174,8 @@ class DispatcherLoop:
                 cancellation = TaskCancellation()
                 future = self.executor.submit(
                     run_execute_task, self.config, self.client, self.manager, project,
-                    build_execute_context(project, step), step, worker, cancellation, identity=identity,
+                    build_execute_context(project, step, capabilities=capabilities), step, worker,
+                    cancellation, identity=identity,
                 )
                 task = RunningTask(
                     summary.id, "execute", worker.name, cancellation, step_id=step.id,

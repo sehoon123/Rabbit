@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 FactKind = Literal["observation", "inference", "negative_result", "execution_error"]
 TestResult = Literal["supported", "not_observed", "inconclusive", "execution_error"]
+CapabilityType = Literal["credential", "token", "session", "host_access", "key", "exploit", "other"]
+CapabilityStatus = Literal["active", "revoked", "expired"]
 
 
 def fact_kind_for_test_result(test_result: TestResult | None) -> FactKind:
@@ -88,6 +90,17 @@ class Finding(BaseModel):
     location: str | None = None
     evidence_artifact_id: str | None = None
     created_at: str
+
+
+class Capability(BaseModel):
+    id: str
+    project_id: str
+    type: CapabilityType
+    value_ref: str
+    scope: str | None = None
+    source_fact_id: str | None = None
+    acquired_at: str
+    status: CapabilityStatus = "active"
 
 
 class Hint(BaseModel):
@@ -218,6 +231,29 @@ class CreateFindingRequest(BaseModel):
     description: str
     location: str | None = None
     evidence_artifact_id: str | None = None
+
+
+class CreateCapabilityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: CapabilityType
+    value_ref: str
+    scope: str | None = None
+    source_fact_id: str | None = None
+
+    @field_validator("value_ref", "source_fact_id")
+    @classmethod
+    def non_empty_reference(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip() if value is not None else None
+
+    @field_validator("scope")
+    @classmethod
+    def normalize_scope(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
 
 
 class RegisterArtifactRequest(BaseModel):

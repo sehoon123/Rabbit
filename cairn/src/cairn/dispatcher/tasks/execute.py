@@ -110,6 +110,19 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         finding_data.get("data", {}).get("endpoint")
                         or finding_data.get("data", {}).get("location"),
                     )
+                    acquired = finding_data.get("data", {}).get("acquired")
+                    if test_result == "supported" and acquired is not None:
+                        if not isinstance(acquired, dict):
+                            raise ValueError("finding.data.acquired must be an object")
+                        capability = client.create_capability(
+                            project.project.id,
+                            acquired["type"],
+                            acquired["value_ref"],
+                            acquired.get("scope"),
+                            published.data.id,
+                        )
+                        if not capability.ok:
+                            return "failed"
                 finished = client.finish_step(
                     project.project.id, step.id, published.data.id, identity, "finish-" + uuid.uuid4().hex,
                 )

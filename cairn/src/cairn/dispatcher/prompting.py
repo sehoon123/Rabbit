@@ -97,71 +97,20 @@ def fact_relevance_score(fact, open_steps, goals) -> int:
     return score
 
 
-def extract_capabilities(facts) -> list[dict]:
-    """Extract acquired capabilities from facts for the ledger."""
-    capabilities = []
-    for fact in facts:
-        description = fact.description.lower()
-
-        if any(keyword in description for keyword in ["password", "credential", "username", "login"]):
-            if any(
-                keyword in description
-                for keyword in ["found", "extracted", "obtained", "dumped", "confirmed"]
-            ):
-                capabilities.append({
-                    "type": "credential",
-                    "source": fact.id,
-                    "description": fact.description[:150],
-                })
-        elif any(keyword in description for keyword in ["token", "jwt", "session", "cookie"]):
-            if any(
-                keyword in description
-                for keyword in ["forged", "obtained", "captured", "valid", "bypass"]
-            ):
-                capabilities.append({
-                    "type": "token",
-                    "source": fact.id,
-                    "description": fact.description[:150],
-                })
-        elif any(
-            keyword in description
-            for keyword in ["admin", "root", "privilege", "access", "authenticated"]
-        ):
-            if any(
-                keyword in description
-                for keyword in ["gained", "achieved", "bypassed", "success", "200"]
-            ):
-                capabilities.append({
-                    "type": "access",
-                    "source": fact.id,
-                    "description": fact.description[:150],
-                })
-        elif any(
-            keyword in description
-            for keyword in ["injection", "rce", "xxe", "ssrf", "xss", "deserialization"]
-        ):
-            if fact.test_result == "supported":
-                capabilities.append({
-                    "type": "exploit",
-                    "source": fact.id,
-                    "description": fact.description[:150],
-                })
-
-    return capabilities
+def _capability_line(capability) -> str:
+    line = f"- [{capability.type}] source: {capability.value_ref}"
+    if capability.scope:
+        line += f" (scope: {capability.scope})"
+    return line
 
 
-def capability_ledger_block(facts) -> str:
-    """Render the capability ledger as a fixed header block."""
-    capabilities = extract_capabilities(facts)
+def capability_ledger_block(capabilities) -> str:
+    """Render server-provided capability pointers without reading Fact plaintext."""
     if not capabilities:
         return ""
 
     lines = ["# Acquired Capabilities (always available):"]
-    for capability in capabilities:
-        lines.append(
-            f"- [{capability['type']}] {capability['description']} "
-            f"(source: {capability['source']})"
-        )
+    lines.extend(_capability_line(capability) for capability in capabilities)
     lines.append("")
     return "\n".join(lines)
 
@@ -201,7 +150,9 @@ def is_evidence_bearing(fact) -> bool:
     )
 
 
-def build_execute_context(project, step, byte_limit: int = EXECUTE_CONTEXT_BYTE_LIMIT) -> str:
+def build_execute_context(
+    project, step, byte_limit: int = EXECUTE_CONTEXT_BYTE_LIMIT, *, capabilities=(),
+) -> str:
     """Build a minimal, bounded context for a single Execute step.
 
     The capability ledger is always included and is not counted against
@@ -211,7 +162,7 @@ def build_execute_context(project, step, byte_limit: int = EXECUTE_CONTEXT_BYTE_
     if byte_limit <= 0:
         raise ValueError("execute context byte limit must be positive")
 
-    ledger = capability_ledger_block(project.facts)
+    ledger = capability_ledger_block(capabilities)
 
     lines = [f"# Project: {project.project.title}"]
     origin = next((fact.description for fact in project.facts if fact.id == "origin"), "")
@@ -309,7 +260,9 @@ def build_execute_context(project, step, byte_limit: int = EXECUTE_CONTEXT_BYTE_
     return (ledger + "\n" + context) if ledger else context
 
 
-def build_decision_context(project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMIT) -> str:
+def build_decision_context(
+    project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMIT, *, capabilities=(),
+) -> str:
     """Build a bounded, relevance-ranked context for the Decide prompt.
 
     Active goals, open steps, and facts referenced by those steps are retained.
@@ -318,8 +271,7 @@ def build_decision_context(project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMI
     if byte_limit <= 0:
         raise ValueError("decision context byte limit must be positive")
 
-    ledger = capability_ledger_block(project.facts)
-    capabilities = extract_capabilities(project.facts)
+    ledger = capability_ledger_block(capabilities)
     active_goals = [goal for goal in project.goals if goal.status == "active"]
     open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
     referenced_fact_ids = {
@@ -347,12 +299,12 @@ def build_decision_context(project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMI
         access_capabilities = [
             capability
             for capability in capabilities
-            if capability["type"] in ("credential", "access")
+            if capability.type in ("credential", "host_access")
         ]
         if access_capabilities:
             header += "\n# Access by asset:\n"
             for capability in access_capabilities:
-                header += f"- {capability['description'][:100]}\n"
+                header += _capability_line(capability) + "\n"
 
         explored = {
             area
@@ -373,7 +325,7 @@ def build_decision_context(project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMI
         if capabilities:
             header += "\n# Flag chain:\n"
             for capability in capabilities:
-                header += f"- {capability['description'][:100]}\n"
+                header += _capability_line(capability) + "\n"
         header += (
             "\n# Termination: Complete the goal when all flags mentioned in the goal are found. "
             "Do not create additional steps after the final flag is captured.\n"

@@ -205,6 +205,10 @@ class _DecideClient:
         assert project_id == self.project.project.id
         return self.project
 
+    def list_capabilities(self, project_id: str):
+        assert project_id == self.project.project.id
+        return []
+
     def claim_decide(self, project_id: str, worker: str, trigger: str):
         return ApiResult(
             200,

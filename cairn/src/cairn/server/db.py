@@ -25,6 +25,20 @@ CREATE TABLE IF NOT EXISTS findings (
 );
 """
 
+CAPABILITIES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS capabilities (
+    id TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    type TEXT NOT NULL CHECK(type IN ('credential','token','session','host_access','key','exploit','other')),
+    value_ref TEXT NOT NULL,
+    scope TEXT,
+    source_fact_id TEXT,
+    acquired_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked','expired')),
+    PRIMARY KEY (id, project_id)
+);
+"""
+
 SCHEMA = f"""
 CREATE TABLE projects (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
@@ -71,6 +85,7 @@ CREATE TABLE fact_sources (
   FOREIGN KEY(fact_id, project_id) REFERENCES facts(id, project_id) ON DELETE CASCADE
 );
 {FINDINGS_SCHEMA}
+{CAPABILITIES_SCHEMA}
 CREATE TABLE hints (
   id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   content TEXT NOT NULL, creator TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -129,6 +144,7 @@ def migrate(path: Path) -> None:
             conn.executescript(SCHEMA)
         else:
             conn.executescript(FINDINGS_SCHEMA)
+            conn.executescript(CAPABILITIES_SCHEMA)
 
 
 @contextmanager
