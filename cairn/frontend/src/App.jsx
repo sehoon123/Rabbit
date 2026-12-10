@@ -159,6 +159,7 @@ import {
   sourceLabel,
   stepStatusLabel,
   testResultMeta,
+  testResultLabel,
   traceKindLabel,
   traceLoadErrorDescriptor,
   tracePhaseLabel,
@@ -3873,6 +3874,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                 <div className="detail-meta">
                   <span>{t("inspector.kind")}: {selectedFactKind.label}</span>
                   {selectedTestResult && <span>{t("inspector.testResult")}: {selectedTestResult.label}</span>}
+                  {fact.test_result && <span>{t("inspector.testResult")}: {testResultLabel(t, fact.test_result)}</span>}
                   <div>
                     <span>{t("inspector.sourceEvidence")}:</span>
                     <FactEvidenceLinks factIds={fact.source_fact_ids} onSelect={setSelected} emptyLabel={t("inspector.none")} />

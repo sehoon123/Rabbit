@@ -1,0 +1,402 @@
+from __future__ import annotations
+
+from concurrent.futures import Future
+import logging
+from pathlib import Path
+import re
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cairn.dispatcher.config import WorkerConfig
+from cairn.dispatcher.prompting import (
+    format_fact_ids,
+    format_open_steps,
+    load_prompt,
+    render_prompt,
+    serialize_graph,
+)
+from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity
+from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.scheduler.loop import DispatcherLoop
+from cairn.dispatcher.tasks import execute as execute_task
+from cairn.server import db
+from cairn.server.app import app
+from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta
+from cairn.server.services import utcnow
+from conftest import configure_authenticated_test_client
+
+
+COST_LINE = re.compile(r"cost component=([a-z_]+) size=(\d+) duration_ms=(\d+)")
+
+
+@pytest.fixture
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(tmp_path / "information-quality.db")
+    with TestClient(app, headers=configure_authenticated_test_client(monkeypatch)) as value:
+        yield value
+
+
+def _create_project(client: TestClient) -> str:
+    response = client.post(
+        "/projects",
+        json={"title": "quality", "origin": "synthetic origin", "goal": "verify information quality"},
+    )
+    assert response.status_code == 201
+    return response.json()["project"]["id"]
+
+
+def _project(facts: list[Fact], project_id: str = "project-quality") -> ProjectDetail:
+    return ProjectDetail(
+        project=ProjectMeta(
+            id=project_id,
+            title="Information quality",
+            status="active",
+            created_at="2026-01-01T00:00:00Z",
+        ),
+        facts=facts,
+        steps=[],
+        goals=[
+            Goal(
+                id="g001",
+                description="Preserve evidence",
+                created_at="2026-01-01T00:00:00Z",
+            )
+        ],
+        hints=[],
+    )
+
+
+def _fact(fact_id: str, description: str, **values) -> Fact:
+    return Fact(id=fact_id, description=description, created_at="2026-01-01T00:00:00Z", **values)
+
+
+def _decide_prompt(project: ProjectDetail, graph: str) -> str:
+    return render_prompt(
+        load_prompt("default", "decide.md"),
+        {
+            "decision_context_ref": graph,
+            "graph_yaml": graph,
+            "fact_count": str(len(project.facts)),
+            "fact_ids": format_fact_ids([fact.id for fact in project.facts]),
+            "active_goal_ids": format_fact_ids(
+                [goal.id for goal in project.goals if goal.status == "active"]
+            ),
+            "open_steps": format_open_steps([]),
+            "max_steps": "3",
+        },
+    )
+
+
+def _cost_entries(records: list[logging.LogRecord]) -> list[tuple[str, int, int]]:
+    entries = []
+    for record in records:
+        message = record.getMessage()
+        if not message.startswith("cost "):
+            continue
+        match = COST_LINE.fullmatch(message)
+        assert match is not None, f"unparseable cost log: {message}"
+        entries.append((match.group(1), int(match.group(2)), int(match.group(3))))
+    return entries
+
+
+def test_conditional_observation_preserves_condition_in_graph_and_decide_prompt():
+    description = "Endpoint returned 403 when accessed without authentication"
+    project = _project(
+        [
+            _fact("origin", "https://synthetic.invalid"),
+            _fact(
+                "f001",
+                description,
+                test_question="Does the endpoint require authentication?",
+                test_method="Access the endpoint without credentials",
+                test_condition_fact_ids=["origin"],
+            ),
+        ]
+    )
+
+    graph = serialize_graph(project)
+    prompt = _decide_prompt(project, graph)
+
+    assert description in graph
+    assert "without authentication" in graph
+    assert description in prompt
+    assert "without authentication" in prompt
+
+
+def test_conflicting_observations_remain_separate_in_graph_and_decide_context():
+    project = _project(
+        [
+            _fact("origin", "synthetic service"),
+            _fact("f001", "Service A is fast"),
+            _fact("f002", "Service A is slow"),
+        ]
+    )
+
+    graph = serialize_graph(project)
+    prompt = _decide_prompt(project, graph)
+
+    assert [fact.description for fact in project.facts[1:]] == [
+        "Service A is fast",
+        "Service A is slow",
+    ]
+    assert graph.count("Service A is fast") == 1
+    assert graph.count("Service A is slow") == 1
+    assert "Service A is fast" in prompt
+    assert "Service A is slow" in prompt
+
+
+def test_partial_verification_stays_inconclusive_in_api(client: TestClient):
+    project_id = _create_project(client)
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO facts(id,project_id,description,kind,test_result,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            ("f001", project_id, "Only part of the hypothesis was verified", "observation", "inconclusive", utcnow()),
+        )
+
+    response = client.get(f"/projects/{project_id}")
+    assert response.status_code == 200
+    fact = next(item for item in response.json()["facts"] if item["id"] == "f001")
+    assert fact["test_result"] == "inconclusive"
+    assert fact["test_result"] not in {"supported", "not_observed"}
+
+
+def test_execution_error_is_not_a_negative_result():
+    execution_error = _fact(
+        "f001",
+        "The test failed to run because the synthetic runner exited before collecting output",
+        kind="execution_error",
+        test_result="execution_error",
+    )
+    negative_result = _fact(
+        "f002",
+        "The test ran and found nothing matching the synthetic check",
+        kind="negative_result",
+        test_result="not_observed",
+    )
+
+    assert execution_error.kind == "execution_error"
+    assert execution_error.kind != "negative_result"
+    assert "failed to run" in execution_error.description
+    assert "ran and found nothing" in negative_result.description
+    assert execution_error.description != negative_result.description
+
+
+class _RecordingExecutor:
+    def submit(self, *args, **kwargs):
+        future: Future[str] = Future()
+        return future
+
+
+class _DecideClient:
+    def __init__(self, project: ProjectDetail):
+        self.project = project
+
+    def list_projects(self):
+        return [SimpleNamespace(id=self.project.project.id, status="active")]
+
+    def get_project(self, project_id: str):
+        assert project_id == self.project.project.id
+        return self.project
+
+    def claim_decide(self, project_id: str, worker: str, trigger: str):
+        return ApiResult(
+            200,
+            headers={
+                "X-Rabbit-Execution-Id": "decision-1",
+                "X-Rabbit-Project-Epoch": "1",
+                "X-Rabbit-Generation": "1",
+                "X-Rabbit-Lease-Expires-At": "2099-01-01T00:00:00Z",
+                "X-Rabbit-Knowledge-Revision": "1",
+                "X-Rabbit-Planning-Revision": "1",
+                "X-Rabbit-Event-Seq": "1",
+                "X-Rabbit-Snapshot-SHA256": "synthetic",
+            },
+        )
+
+    def get_decision_snapshot(self, project_id: str, identity):
+        return {"project_id": project_id, "execution_id": identity.execution_id}
+
+
+def _dispatch_for_graph_log(project: ProjectDetail) -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = SimpleNamespace(
+        runtime=SimpleNamespace(
+            max_workers=1,
+            max_running_projects=1,
+            max_project_workers=1,
+        ),
+        workers=[
+            WorkerConfig(
+                name="mock-decider",
+                type="mock",
+                task_types=["decide"],
+                max_running=1,
+                priority=0,
+            )
+        ],
+    )
+    loop.client = _DecideClient(project)
+    loop.manager = object()
+    loop.executor = _RecordingExecutor()
+    loop.futures = {}
+    loop.last_decided = {}
+    loop._dispatch()
+
+
+def test_graph_growth_cost_is_observable(caplog: pytest.LogCaptureFixture):
+    ten_facts = [_fact("origin", "synthetic origin")] + [
+        _fact(f"f{index:03d}", f"Synthetic observation {index}") for index in range(1, 10)
+    ]
+    twenty_facts = ten_facts + [
+        _fact(f"f{index:03d}", f"Synthetic observation {index}") for index in range(10, 20)
+    ]
+    project_with_ten = _project(ten_facts, "project-ten")
+    project_with_twenty = _project(twenty_facts, "project-twenty")
+    ten_size = len(serialize_graph(project_with_ten).encode("utf-8"))
+    twenty_size = len(serialize_graph(project_with_twenty).encode("utf-8"))
+
+    caplog.set_level(logging.INFO, logger="cairn.dispatcher.scheduler.loop")
+    _dispatch_for_graph_log(project_with_ten)
+    _dispatch_for_graph_log(project_with_twenty)
+
+    graph_entries = [entry for entry in _cost_entries(caplog.records) if entry[0] == "graph"]
+    assert twenty_size > ten_size
+    assert graph_entries == [("graph", ten_size, 0), ("graph", twenty_size, 0)]
+
+
+def test_cancellation_is_displayed_as_cancelled_and_releases_step(client: TestClient):
+    project_id = _create_project(client)
+    created = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "Run a mock task", "creator": "planner"},
+    )
+    step_id = created.json()["id"]
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step_id}/claim",
+        json={"worker": "mock-worker"},
+    )
+    identity_headers = {
+        key: value for key, value in claim.headers.items() if key.lower().startswith("x-rabbit-")
+    }
+    started = client.post(
+        f"/projects/{project_id}/steps/{step_id}/heartbeat",
+        headers=identity_headers,
+        json={"worker": "mock-worker"},
+    )
+    assert started.status_code == 200
+
+    cancelled = client.post(
+        f"/projects/{project_id}/steps/{step_id}/release",
+        headers=identity_headers,
+        json={"worker": "mock-worker"},
+    )
+
+    assert cancelled.status_code == 200
+    assert cancelled.json()["worker"] is None
+    assert cancelled.json()["last_heartbeat_at"] is None
+    traces = client.get(f"/projects/{project_id}/execution-traces").json()
+    execution = next(item for item in traces if item["step_id"] == step_id)
+    assert execution["status"] == "cancelled"
+    assert execution["status"] not in {"succeeded", "failed"}
+
+
+def test_summary_serialization_preserves_long_description_and_condition_fields():
+    description = (
+        "Synthetic preface "
+        + "x" * 2048
+        + " CONDITION: only when the request is sent without authentication using an anonymous session"
+    )
+    project = _project(
+        [
+            _fact("origin", "synthetic origin"),
+            _fact(
+                "f001",
+                description,
+                test_question="Does anonymous access return a forbidden response?",
+                test_method="Send an unauthenticated request with no session cookie",
+                test_condition_fact_ids=["origin"],
+            ),
+        ]
+    )
+
+    graph = serialize_graph(project)
+
+    assert "CONDITION" in graph
+    assert "without authentication" in graph
+    assert "anonymous" in graph and "session" in graph
+    assert "test_question: Does anonymous access return a forbidden response?" in graph
+    assert "test_method: Send an unauthenticated request with no session cookie" in graph
+    assert "test_condition_fact_ids:" in graph
+    assert "- origin" in graph
+
+
+class _CompletedProcess:
+    def start(self) -> None:
+        pass
+
+    def communicate(self, timeout: float | None) -> ProcessResult:
+        return ProcessResult(returncode=0, stdout='{"accepted": false}', stderr="")
+
+
+class _ExecuteManager:
+    def __init__(self):
+        self.process = _CompletedProcess()
+
+    def ensure_running(self, project_id: str) -> str:
+        return project_id
+
+    def build_exec_process(self, *args, **kwargs):
+        return self.process
+
+
+class _ExecuteDriver:
+    def __init__(self):
+        self.prompt = ""
+
+    def prepare_session(self):
+        return None
+
+    def build_execute(self, worker, prompt: str, session):
+        self.prompt = prompt
+        return SimpleNamespace(argv=["mock-worker"])
+
+    def extract_response_text(self, stdout: str, stderr: str) -> str:
+        return stdout
+
+
+def test_execute_cost_logging_is_single_line_and_parseable(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    driver = _ExecuteDriver()
+    monkeypatch.setattr(execute_task, "get_driver", lambda *args: driver)
+    config = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="mock", execution="local"),
+        tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1)),
+    )
+    identity = ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z")
+    caplog.set_level(logging.INFO, logger="cairn.dispatcher.tasks.execute")
+
+    outcome = execute_task.run_execute_task(
+        config,
+        SimpleNamespace(),
+        _ExecuteManager(),
+        SimpleNamespace(project=SimpleNamespace(id="project-1")),
+        "facts: []\n",
+        SimpleNamespace(id="step-1", description="Synthetic execution"),
+        SimpleNamespace(type="mock", env={}, name="mock-worker"),
+        identity=identity,
+    )
+
+    entries = _cost_entries(caplog.records)
+    assert outcome == "rejected"
+    assert [component for component, _, _ in entries] == [
+        "prompt",
+        "model",
+        "result_processing",
+    ]
+    assert entries[0][1] == len(driver.prompt.encode("utf-8"))
+    assert all(size >= 0 and duration >= 0 for _, size, duration in entries)

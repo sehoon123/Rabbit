@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,6 +16,9 @@ from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.tasks.decide import run_decide_task
 from cairn.dispatcher.tasks.execute import run_execute_task
+
+
+LOG = logging.getLogger(__name__)
 
 
 class DispatcherLoop:
@@ -111,8 +115,13 @@ class DispatcherLoop:
                 identity = DecisionIdentity.from_headers(claim.headers)
                 self.client.get_decision_snapshot(summary.id, identity)  # verify the claim's frozen input exists
                 cancellation = TaskCancellation()
+                graph = serialize_graph(project)
+                LOG.info(
+                    "cost component=graph size=%d duration_ms=0",
+                    len(graph.encode("utf-8")),
+                )
                 future = self.executor.submit(
-                    run_decide_task, self.config, self.client, self.manager, project, serialize_graph(project),
+                    run_decide_task, self.config, self.client, self.manager, project, graph,
                     worker, cancellation,
                 )
                 self.futures[future] = RunningTask(summary.id, "decide", worker.name, cancellation)
