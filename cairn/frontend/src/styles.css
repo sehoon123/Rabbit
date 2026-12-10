@@ -2018,6 +2018,84 @@ input[aria-invalid="true"] {
   color: var(--text);
 }
 
+.project-results-panel {
+  margin: 16px 20px 0;
+  padding: 18px 20px;
+  border: 1px solid color-mix(in srgb, var(--green) 38%, var(--line));
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, var(--accent-soft), var(--surface-strong) 62%);
+  box-shadow: var(--elev-2);
+}
+
+.project-results-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.project-results-header h2 {
+  margin: 6px 0 0;
+  font-size: var(--fs-xl);
+}
+
+.project-results-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--green);
+  font-size: var(--fs-sm);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.project-results-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(260px, 1fr);
+  gap: 24px;
+  margin-top: 16px;
+}
+
+.project-results-goals,
+.key-findings {
+  min-width: 0;
+}
+
+.project-results-goals article + article {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.project-results-goals h3,
+.key-findings h3 {
+  margin: 0 0 8px;
+  font-size: var(--fs-md);
+}
+
+.project-results-goals p,
+.key-findings p,
+.key-findings li {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.key-findings {
+  padding-left: 24px;
+  border-left: 1px solid var(--line);
+}
+
+.key-findings ul {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 18px;
+}
+
 .workspace-layout {
   height: calc(100vh - 130px);
   display: grid;
@@ -5049,6 +5127,17 @@ pre.collapsed {
 }
 
 @media (max-width: 1180px) {
+  .project-results-content {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .key-findings {
+    padding-left: 0;
+    padding-top: 16px;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+
   .workspace-layout {
     height: auto;
     min-height: calc(100vh - 130px);

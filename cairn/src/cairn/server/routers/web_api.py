@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ValidationError
 
 from cairn.dispatcher.config import DispatchConfig
@@ -13,6 +14,18 @@ from cairn.server.routers.auth import current_user
 from cairn.server.routers.projects import _execution_trace_document, _execution_trace_list_item
 
 router = APIRouter(prefix="/api", tags=["web-api"])
+report_router = APIRouter(tags=["web-api"])
+
+_FINDING_KEYWORDS = (
+    "password",
+    "credential",
+    "injection",
+    "vulnerability",
+    "admin",
+    "rce",
+    "xss",
+    "ssrf",
+)
 
 
 def _dispatch_yaml_path() -> Path:
@@ -400,7 +413,47 @@ def project_timeline(project_id: str):
     return {"events": events}
 
 
-# ── Campaign ─────────────────────────────────────────────────────────
+# ── Campaign and results ─────────────────────────────────────────────
+
+def _project_results(project_id: str) -> tuple[dict, list[dict]]:
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT id, title, status FROM projects WHERE id=?", (project_id,)
+        ).fetchone()
+        if not project:
+            raise HTTPException(404, "Project not found")
+        goals = conn.execute(
+            "SELECT id, description, status, completion_description, completed_at "
+            "FROM goals WHERE project_id=? ORDER BY created_at",
+            (project_id,),
+        ).fetchall()
+        facts = conn.execute(
+            "SELECT id, description, created_at FROM facts WHERE project_id=? ORDER BY created_at",
+            (project_id,),
+        ).fetchall()
+        total_steps = conn.execute(
+            "SELECT COUNT(*) AS c FROM steps WHERE project_id=?", (project_id,)
+        ).fetchone()["c"]
+
+    fact_records = [dict(fact) for fact in facts]
+    key_findings = [
+        {
+            "id": fact["id"],
+            "description": fact["description"][:500],
+            "created_at": fact["created_at"],
+        }
+        for fact in fact_records
+        if any(keyword in fact["description"].lower() for keyword in _FINDING_KEYWORDS)
+    ]
+    result = {
+        "project": dict(project),
+        "goals": [dict(goal) for goal in goals],
+        "key_findings": key_findings,
+        "total_steps": total_steps,
+        "total_facts": len(fact_records),
+    }
+    return result, fact_records
+
 
 @router.get("/projects/{project_id}/campaign")
 def project_campaign(project_id: str):
@@ -421,9 +474,25 @@ def project_campaign(project_id: str):
             "SELECT COUNT(*) as c FROM goals WHERE project_id=? AND status='active'",
             (project_id,),
         ).fetchone()["c"]
+        completed_goal = conn.execute(
+            "SELECT id, completion_description FROM goals "
+            "WHERE project_id=? AND status='completed' "
+            "ORDER BY completed_at DESC, created_at DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        supporting_fact_ids = []
+        if completed_goal:
+            supporting_fact_ids = [
+                row["fact_id"]
+                for row in conn.execute(
+                    "SELECT fact_id FROM goal_sources WHERE project_id=? AND goal_id=? ORDER BY fact_id",
+                    (project_id, completed_goal["id"]),
+                ).fetchall()
+            ]
     open_steps = [step for step in step_rows if not step["concluded_at"] and not step["abandoned"]]
-    return {
-        "goal_status": "active" if active_goal_count else "completed",
+    goal_status = "active" if active_goal_count else "completed"
+    result = {
+        "goal_status": goal_status,
         "project_status": project["status"],
         "lead": project["title"],
         "summary": f"{len(open_steps)} open steps and {fact_count} recorded facts.",
@@ -441,6 +510,44 @@ def project_campaign(project_id: str):
             for step in open_steps[:5]
         ],
     }
+    if goal_status == "completed" and completed_goal:
+        result.update({
+            "completion_description": completed_goal["completion_description"],
+            "supporting_fact_ids": supporting_fact_ids,
+        })
+    return result
+
+
+@router.get("/projects/{project_id}/results")
+def project_results(project_id: str):
+    """Return a human-readable summary of the project's findings."""
+    result, _facts = _project_results(project_id)
+    return result
+
+
+@report_router.get("/projects/{project_id}/report")
+def project_report(project_id: str):
+    """Generate a Markdown report of the project's findings."""
+    result, facts = _project_results(project_id)
+    lines = [f"# {result['project']['title']}", ""]
+    for goal in result["goals"]:
+        lines.extend([
+            f"## Goal: {goal['description']}",
+            f"Status: {goal['status']}",
+        ])
+        if goal["completion_description"]:
+            lines.extend(["", "### Result", goal["completion_description"]])
+        lines.append("")
+    lines.append("## Key Findings")
+    if result["key_findings"]:
+        for finding in result["key_findings"]:
+            lines.append(f"- {finding['description'][:200]}")
+    else:
+        lines.append("- None recorded")
+    lines.extend(["", "## All Facts"])
+    for fact in facts:
+        lines.append(f"- [{fact['id']}] {fact['description'][:150]}")
+    return PlainTextResponse("\n".join(lines), media_type="text/markdown")
 
 
 # ── Password change ──────────────────────────────────────────────────

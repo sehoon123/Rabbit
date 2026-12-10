@@ -33,6 +33,7 @@ app = FastAPI(
 protected = [Depends(require_auth)]
 app.include_router(auth.router)
 app.include_router(web_api.router)
+app.include_router(web_api.report_router, dependencies=protected)
 for included in (projects.router, goals.router, steps.router, facts.router, hints.router, artifacts.router):
     app.include_router(included, dependencies=protected)
 

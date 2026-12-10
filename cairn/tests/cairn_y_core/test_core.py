@@ -45,6 +45,53 @@ def test_product_accuracy_endpoints_do_not_report_uncollected_values_as_zero(cli
     assert campaign.json()["counts"]["high_value_vulnerabilities"] is None
 
 
+def test_completed_project_results_campaign_and_markdown_report(client):
+    project_id = project(client)
+    completion = "Administrative access was confirmed with the recovered credential."
+    completed = client.post(
+        f"/projects/{project_id}/goals/g001/complete",
+        json={"from": ["origin"], "description": completion, "worker": "tester"},
+    )
+    assert completed.status_code == 200
+
+    campaign = client.get(f"/api/projects/{project_id}/campaign")
+    assert campaign.status_code == 200
+    assert campaign.json()["goal_status"] == "completed"
+    assert campaign.json()["completion_description"] == completion
+    assert campaign.json()["supporting_fact_ids"] == ["origin"]
+
+    results = client.get(f"/api/projects/{project_id}/results")
+    assert results.status_code == 200
+    payload = results.json()
+    assert payload["project"] == {"id": project_id, "title": "p", "status": "completed"}
+    assert payload["goals"][0]["completion_description"] == completion
+    assert payload["key_findings"] == []
+    assert payload["total_steps"] == 0
+    assert payload["total_facts"] == 1
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE facts SET description=? WHERE project_id=? AND id='origin'",
+            ("Admin credential exposed password access", project_id),
+        )
+    results = client.get(f"/api/projects/{project_id}/results").json()
+    assert results["key_findings"][0]["description"] == "Admin credential exposed password access"
+
+    report = client.get(f"/projects/{project_id}/report")
+    assert report.status_code == 200
+    assert report.headers["content-type"].startswith("text/markdown")
+    assert "# p" in report.text
+    assert "## Goal: g" in report.text
+    assert f"### Result\n{completion}" in report.text
+    assert "## Key Findings\n- Admin credential exposed password access" in report.text
+    assert "## All Facts\n- [origin] Admin credential exposed password access" in report.text
+
+
+def test_results_endpoints_reject_unknown_projects(client):
+    assert client.get("/api/projects/missing/results").status_code == 404
+    assert client.get("/projects/missing/report").status_code == 404
+
+
 def test_worker_db_failure_reports_unknown_status(monkeypatch):
     monkeypatch.setattr(
         web_api,

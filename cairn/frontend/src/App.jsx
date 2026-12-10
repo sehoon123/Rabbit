@@ -2419,6 +2419,7 @@ function ProjectWorkspace({
   );
   const detail = detailRequestState.value;
   const [campaign, setCampaign] = useState(null);
+  const [results, setResults] = useState(null);
   const [timeline, setTimeline] = useState(null);
   const [executionTraces, setExecutionTraces] = useState([]);
   const [executionTraceError, setExecutionTraceError] = useState(null);
@@ -2453,16 +2454,18 @@ function ProjectWorkspace({
       && authController.isCurrent(snapshot);
     return overviewReadGate.run(async () => {
       if (!isCurrentView()) return;
-      const [nextTimeline, synthesis] = await Promise.all([
+      const [nextTimeline, synthesis, projectResults] = await Promise.all([
         requestProjectRead(`/api/projects/${projectId}/timeline`).then(
           (response) => ({ events: Array.isArray(response?.events) ? response.events : [] }),
           (error) => ({ error: errorMessageDescriptor(error, { messageKey: "inspector.timelineLoadFailed" }) }),
         ),
         requestProjectRead(`/api/projects/${projectId}/campaign`).catch(() => null),
+        requestProjectRead(`/api/projects/${projectId}/results`).catch(() => null),
       ]);
       if (!isCurrentView() || overviewRequestGeneration.current !== generation) return;
       setTimeline(nextTimeline);
       setCampaign(synthesis);
+      setResults(projectResults);
     });
   }, [actorId, authController, overviewReadGate, projectId]);
 
@@ -2542,6 +2545,7 @@ function ProjectWorkspace({
     setLoading(true);
     setDetailRequestState(INITIAL_PROJECT_DETAIL_REQUEST_STATE);
     setCampaign(null);
+    setResults(null);
     setTimeline(null);
     setExecutionTraces([]);
     setExecutionTraceError(null);
@@ -2599,6 +2603,10 @@ function ProjectWorkspace({
   const project = detail?.project;
   const facts = detail?.facts || [];
   const steps = detail?.steps || [];
+  const completedGoals = (results?.goals || detail?.goals || []).filter(
+    (goal) => goal.status === "completed",
+  );
+  const keyFindings = results?.key_findings || [];
   const selectedFactIds = selected?.type === "fact" ? [selected.id] : facts.length ? ["origin"] : [];
   const selectedStep = selected?.type === "step" ? steps.find((step) => step.id === selected.id) : null;
 
@@ -2703,6 +2711,10 @@ function ProjectWorkspace({
     await runAction(null, () => downloadFromApi(`/projects/${project.id}/export?format=${format}`, `${project.id}.${format}`));
   };
 
+  const exportResultsReport = async () => {
+    await runAction(null, () => downloadFromApi(`/projects/${project.id}/report`, `${project.id}-report.md`));
+  };
+
   if (loading) {
     return <EmptyState icon={Loader2} title={t("workspace.loading")} />;
   }
@@ -2805,6 +2817,45 @@ function ProjectWorkspace({
           </button>
         </div>
       </section>
+      {project.status === "completed" && (
+        <section className="project-results-panel">
+          <header className="project-results-header">
+            <div>
+              <span className="project-results-status">
+                <CheckCircle2 size={16} />
+                {t("results.goalCompleted")}
+              </span>
+              <h2>{t("results.title")}</h2>
+            </div>
+            <button className="primary-outline compact" type="button" onClick={exportResultsReport}>
+              <Download size={16} />
+              {t("results.exportReport")}
+            </button>
+          </header>
+          <div className="project-results-content">
+            <div className="project-results-goals">
+              {completedGoals.map((goal) => (
+                <article key={goal.id}>
+                  <h3>{goal.description}</h3>
+                  {goal.completion_description && <p>{goal.completion_description}</p>}
+                </article>
+              ))}
+            </div>
+            <div className="key-findings">
+              <h3>{t("results.keyFindings")}</h3>
+              {keyFindings.length > 0 ? (
+                <ul>
+                  {keyFindings.map((finding) => (
+                    <li key={finding.id}>{finding.description}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p>{t("results.noFindings")}</p>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
       <section className="workspace-layout">
         <div className="graph-panel">
           <div className="graph-controls">

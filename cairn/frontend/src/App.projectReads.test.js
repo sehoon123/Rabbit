@@ -60,6 +60,18 @@ test("card and menu buttons distinguish a stale list and a running Step", async 
   }
 });
 
+test("completed workspaces load and export the project results", () => {
+  const workspace = source("function ProjectWorkspace(", "export function GraphCanvas(");
+  assert.match(workspace, /requestProjectRead\(`\/api\/projects\/\$\{projectId\}\/results`\)/);
+  assert.match(workspace, /project\.status === "completed"/);
+  assert.match(workspace, /className="project-results-panel"/);
+  assert.match(workspace, /finding\.description/);
+  assert.match(workspace, /downloadFromApi\(`\/projects\/\$\{project\.id\}\/report`/);
+  for (const key of ["results.title", "results.keyFindings", "results.exportReport", "results.goalCompleted", "results.noFindings"]) {
+    assert.ok(workspace.includes(`t("${key}")`), key);
+  }
+});
+
 test("a failed stopped timeline accepts the server's events envelope on retry", async () => {
   const gate = lifecycle.createSerialReadGate();
   let timeline, requests = 0, releaseRetry;
@@ -67,8 +79,9 @@ test("a failed stopped timeline accepts the server's events envelope on retry", 
     authController: { capture: () => ({ actorId: "a" }), isCurrent: () => true },
     workspaceViewGeneration: { current: 1 }, overviewRequestGeneration: { current: 0 }, currentProjectId: { current: "p" },
     overviewReadGate: gate, errorMessageDescriptor, setTimeline: (value) => { timeline = value; }, setCampaign: empty,
+    setResults: empty,
     requestProjectRead: async (path) => {
-      if (path.endsWith("/campaign")) return {};
+      if (path.endsWith("/campaign") || path.endsWith("/results")) return {};
       assert.equal(path, "/api/projects/p/timeline");
       if (++requests === 1) throw new Error("temporary timeline failure");
       return new Promise((resolve) => { releaseRetry = resolve; });
