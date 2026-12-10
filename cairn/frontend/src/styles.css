@@ -1666,6 +1666,105 @@ input[aria-invalid="true"] {
   width: min(820px, 94vw);
 }
 
+.worker-session-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 1000;
+  display: flex;
+  width: min(800px, 90vw);
+  max-height: 80vh;
+  flex-direction: column;
+  overflow: hidden;
+  transform: translate(-50%, -50%);
+  background: var(--surface-strong);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.worker-session-modal > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.worker-session-modal h3 {
+  margin: 0;
+  font-size: var(--fs-lg);
+}
+
+.worker-session-modal header small {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+
+.session-events {
+  display: flex;
+  min-height: 160px;
+  padding: 16px;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.session-event .event-session,
+.worker-session-state {
+  padding: 8px 12px;
+  color: var(--muted);
+  font-size: var(--fs-sm);
+}
+
+.worker-session-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  gap: 8px;
+}
+
+.worker-session-state.error {
+  color: var(--red);
+}
+
+.session-event .event-text {
+  padding: 8px 12px;
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.session-event .event-text.assistant {
+  background: var(--blue-soft);
+}
+
+.session-event .event-text.user {
+  background: var(--surface);
+}
+
+.session-event .event-tool {
+  color: var(--yellow);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+.session-event .event-result pre {
+  max-height: 200px;
+  margin: 0;
+  padding: 8px;
+  overflow: auto;
+  background: var(--surface);
+  border-radius: 4px;
+  font-size: var(--fs-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .modal-header {
   position: sticky;
   top: 0;
@@ -7127,6 +7226,7 @@ strong {
 .worker-node-card {
   display: grid;
   min-height: 312px;
+  cursor: pointer;
   gap: 10px;
   padding: 18px;
   background: #fff;

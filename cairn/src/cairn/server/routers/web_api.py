@@ -113,9 +113,77 @@ def _dispatch_workers() -> list[dict]:
 
 # ── Workers ─────────────────────────────────────────────────────────
 
+PI_SESSION_ROOT = Path("/tmp/cairn-pi")
+
+
 @router.get("/workers")
 def list_workers():
     return _dispatch_workers()
+
+
+@router.get("/workers/{worker_name}/session")
+def worker_session(worker_name: str):
+    """Return the latest Pi session events for a worker."""
+    if worker_name in {".", ".."} or Path(worker_name).name != worker_name:
+        return {"events": [], "error": "no session directory"}
+    session_dir = PI_SESSION_ROOT / worker_name / "sessions"
+    if not session_dir.is_dir():
+        return {"events": [], "error": "no session directory"}
+
+    files = sorted(session_dir.glob("*.jsonl"), key=lambda file: file.stat().st_mtime)
+    if not files:
+        return {"events": [], "error": "no sessions"}
+
+    latest = files[-1]
+    events: list[dict] = []
+    try:
+        with latest.open(encoding="utf-8") as session_file:
+            lines = session_file.readlines()
+        for line in lines:
+            data = json.loads(line)
+            event_type = data.get("type", "?")
+            if event_type == "session":
+                events.append({"type": "session", "cwd": data.get("cwd", "")})
+            elif event_type == "message":
+                message = data.get("message", {})
+                role = message.get("role", "?")
+                content = message.get("content", [])
+                for item in content:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "text" and item.get("text"):
+                        output_type = "toolResult" if role == "toolResult" else "text"
+                        events.append({
+                            "type": output_type,
+                            "role": role,
+                            "text": item["text"][:500],
+                        })
+                    elif item.get("type") == "toolUse":
+                        events.append({
+                            "type": "toolUse",
+                            "role": role,
+                            "name": item.get("name", "?"),
+                            "input": str(item.get("input", {}))[:200],
+                        })
+                    elif item.get("type") == "toolResult":
+                        text = "".join(
+                            nested.get("text", "")
+                            for nested in item.get("content", [])
+                            if isinstance(nested, dict)
+                        )
+                        events.append({
+                            "type": "toolResult",
+                            "role": role,
+                            "text": text[:500],
+                        })
+    except Exception as exc:
+        return {"events": [], "error": str(exc)}
+
+    return {
+        "events": events[-30:],
+        "session_file": latest.name,
+        "total_events": len(events),
+    }
 
 
 @router.get("/workers/observability")

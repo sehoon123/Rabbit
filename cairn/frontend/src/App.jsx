@@ -6233,6 +6233,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
   const [statusFilter, setStatusFilter] = useState("all");
   const [searchTerm, setSearchTerm] = useState("");
   const [viewMode, setViewMode] = useState("grid");
+  const [selectedWorker, setSelectedWorker] = useState(null);
 
   const load = useCallback(async ({ background = false } = {}) => {
     if (background) setRefreshing(true);
@@ -6690,7 +6691,11 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                     ? t("worker.manage")
                     : worker.enabled === false ? t("worker.enable") : t("worker.disable");
                   return (
-                    <article className="worker-node-card" key={worker.name}>
+                    <article
+                      className="worker-node-card"
+                      key={worker.name}
+                      onClick={() => setSelectedWorker(worker.name)}
+                    >
                       <div className="worker-node-card-head">
                         <div className="worker-node-title">
                           <span className={cn("worker-node-dot", card.statusMeta.tone)} />
@@ -6746,7 +6751,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                           <span key={taskType}>{taskType}</span>
                         ))}
                       </div>
-                      <div className="worker-node-actions">
+                      <div className="worker-node-actions" onClick={(event) => event.stopPropagation()}>
                         <button
                           className={cn("worker-node-toggle", worker.enabled === false || !card.isManaged ? "start" : "stop")}
                           type="button"
@@ -6806,7 +6811,104 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
           onDelete={null}
         />
       )}
+      {selectedWorker && (
+        <WorkerSessionModal
+          workerName={selectedWorker}
+          onClose={() => setSelectedWorker(null)}
+        />
+      )}
     </>
+  );
+}
+
+function WorkerSessionModal({ workerName, onClose }) {
+  const [session, setSession] = useState(null);
+  const [loadError, setLoadError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+
+    const loadSession = async () => {
+      try {
+        const data = await apiRequest(`/api/workers/${encodeURIComponent(workerName)}/session`);
+        if (active) {
+          setSession(data);
+          setLoadError("");
+        }
+      } catch (error) {
+        if (active) setLoadError(error.message || "Unable to load session");
+      }
+    };
+
+    loadSession();
+    const timer = window.setInterval(loadSession, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [workerName]);
+
+  const events = session?.events || [];
+  const error = loadError || session?.error;
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <section
+        className="worker-session-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="worker-session-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header>
+          <div>
+            <h3 id="worker-session-title">{workerName} — Pi Session</h3>
+            {session?.session_file && (
+              <small>{session.session_file} · {session.total_events} events</small>
+            )}
+          </div>
+          <button className="ghost-button compact" type="button" onClick={onClose}>
+            <X size={16} />
+            Close
+          </button>
+        </header>
+        <div className="session-events">
+          {!session && !loadError ? (
+            <div className="worker-session-state">
+              <Loader2 className="spin" size={18} />
+              Loading session…
+            </div>
+          ) : error ? (
+            <div className="worker-session-state error">{error}</div>
+          ) : events.length === 0 ? (
+            <div className="worker-session-state">No session events.</div>
+          ) : (
+            events.map((event, index) => (
+              <div key={index} className={cn("session-event", event.type)}>
+                {event.type === "session" && (
+                  <div className="event-session">Session started in {event.cwd || "unknown directory"}</div>
+                )}
+                {event.type === "text" && (
+                  <div className={cn("event-text", event.role)}>
+                    <strong>{event.role}:</strong> {event.text}
+                  </div>
+                )}
+                {event.type === "toolUse" && (
+                  <div className="event-tool">
+                    <span aria-hidden="true">🔧</span> <strong>{event.name}</strong> {event.input}
+                  </div>
+                )}
+                {event.type === "toolResult" && (
+                  <div className="event-result">
+                    <pre>{event.text}</pre>
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+    </div>
   );
 }
 
