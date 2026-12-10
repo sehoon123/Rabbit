@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import secrets
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -14,32 +13,44 @@ from cairn.server.routers.auth import current_user
 router = APIRouter(prefix="/api", tags=["web-api"])
 
 
+def _dispatch_yaml_path() -> Path:
+    return Path.home() / "Library/Application Support/Rabbit/local/dispatch.yaml"
+
+
+def _read_dispatch_config() -> dict:
+    path = _dispatch_yaml_path()
+    if not path.is_file():
+        return {}
+    try:
+        import yaml
+        with open(path) as f:
+            return yaml.safe_load(f) or {}
+    except Exception:
+        return {}
+
+
+def _write_dispatch_config(config: dict) -> None:
+    path = _dispatch_yaml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    import yaml
+    with open(path, "w") as f:
+        yaml.dump(config, f, default_flow_style=False, allow_unicode=True)
+
+
 def _dispatch_workers() -> list[dict]:
-    for path in (
-        Path(os.environ.get("CAIRN_DISPATCH_CONFIG", "")),
-        Path.home() / "Library/Application Support/Rabbit/local/dispatch.yaml",
-    ):
-        if not path.is_file():
-            continue
-        try:
-            import yaml
-            with open(path) as f:
-                config = yaml.safe_load(f)
-            return [
-                {
-                    "name": w.get("name", "unknown"),
-                    "type": w.get("type", "pi"),
-                    "status": "idle",
-                    "task_types": w.get("task_types", []),
-                    "max_running": w.get("max_running", 1),
-                    "current_task": None,
-                    "last_heartbeat_seconds_ago": None,
-                }
-                for w in config.get("workers", [])
-            ]
-        except Exception:
-            continue
-    return []
+    config = _read_dispatch_config()
+    return [
+        {
+            "name": w.get("name", "unknown"),
+            "type": w.get("type", "pi"),
+            "status": "idle",
+            "task_types": w.get("task_types", []),
+            "max_running": w.get("max_running", 1),
+            "current_task": None,
+            "last_heartbeat_seconds_ago": None,
+        }
+        for w in config.get("workers", [])
+    ]
 
 
 # ── Workers ─────────────────────────────────────────────────────────
@@ -58,29 +69,96 @@ def workers_observability():
 
 @router.get("/workers/config")
 def workers_config():
-    return {"config": "", "source": "dispatch.yaml"}
+    """Return the raw YAML config and parsed workers for the UI."""
+    config = _read_dispatch_config()
+    path = _dispatch_yaml_path()
+    raw = path.read_text() if path.is_file() else ""
+    return {
+        "config": raw,
+        "source": str(path),
+        "workers": _dispatch_workers(),
+        "server": config.get("server", ""),
+        "runtime": config.get("runtime", {}),
+    }
 
 
-class WorkersConfigBody(BaseModel):
+class WorkerEntry(BaseModel):
+    name: str = ""
+    type: str = "pi"
+    task_types: list[str] = []
+    max_running: int = 1
+    priority: int = 0
+    env: dict[str, str] = {}
+
+
+class WorkersConfigUpdate(BaseModel):
+    """Accepts the format the UI sends: a list of worker objects."""
+    workers: list[WorkerEntry] = []
+    config: str = ""  # legacy: raw YAML string
+
+
+class WorkersConfigTestBody(BaseModel):
+    worker: dict = {}
     config: str = ""
 
 
 @router.put("/workers/config")
-def update_workers_config(body: WorkersConfigBody):
-    path = Path.home() / "Library/Application Support/Rabbit/local/dispatch.yaml"
-    if path.parent.is_dir():
+def update_workers_config(body: WorkersConfigUpdate):
+    """Update worker definitions in dispatch.yaml.
+
+    Accepts either a workers list (from the UI) or a raw config string.
+    When given a workers list, merges it into the existing config so
+    non-worker settings (server, runtime, tasks) are preserved.
+    """
+    path = _dispatch_yaml_path()
+    if not path.parent.is_dir():
+        return {"accepted": False, "error": "Configuration directory not found"}
+
+    if body.workers:
+        # UI sends worker objects — merge into existing config
+        config = _read_dispatch_config()
+        config["workers"] = [w.model_dump() for w in body.workers]
+        _write_dispatch_config(config)
+    elif body.config:
+        # Legacy: raw YAML string
+        try:
+            import yaml
+            parsed = yaml.safe_load(body.config)
+            if not isinstance(parsed, dict):
+                return {"accepted": False, "error": "Invalid YAML: expected a mapping"}
+        except Exception as e:
+            return {"accepted": False, "error": f"Invalid YAML: {e}"}
         path.write_text(body.config)
+    else:
+        return {"accepted": False, "error": "No workers or config provided"}
+
     return {"accepted": True}
 
 
 @router.post("/workers/config/test")
-def test_workers_config(body: WorkersConfigBody):
-    try:
-        import yaml
-        yaml.safe_load(body.config)
+def test_workers_config(body: WorkersConfigTestBody):
+    """Validate a worker configuration without saving."""
+    if body.config:
+        try:
+            import yaml
+            parsed = yaml.safe_load(body.config)
+            if not isinstance(parsed, dict):
+                return {"accepted": False, "valid": False, "error": "Expected a mapping"}
+            workers = parsed.get("workers", [])
+            if not isinstance(workers, list):
+                return {"accepted": False, "valid": False, "error": "workers must be a list"}
+            return {"accepted": True, "valid": True}
+        except Exception as e:
+            return {"accepted": False, "valid": False, "error": str(e)}
+
+    if body.worker:
+        required = {"name", "type", "task_types"}
+        missing = required - set(body.worker.keys())
+        if missing:
+            return {"accepted": False, "valid": False, "error": f"Missing fields: {missing}"}
         return {"accepted": True, "valid": True}
-    except Exception as e:
-        return {"accepted": False, "valid": False, "error": str(e)}
+
+    return {"accepted": False, "valid": False, "error": "No config or worker provided"}
 
 
 # ── Vulnerabilities ──────────────────────────────────────────────────
@@ -186,40 +264,6 @@ def list_report_templates():
     return []
 
 
-# ── Campaign ─────────────────────────────────────────────────────────
-
-@router.get("/projects/{project_id}/campaign")
-def project_campaign(project_id: str):
-    with db.get_conn() as conn:
-        project = conn.execute(
-            "SELECT id, title, status FROM projects WHERE id=?", (project_id,)
-        ).fetchone()
-        if not project:
-            return {"goal_status": "unknown", "counts": {}, "blockers": [], "next_steps": []}
-        step_rows = conn.execute(
-            "SELECT id, description, concluded_at, abandoned FROM steps WHERE project_id=?",
-            (project_id,),
-        ).fetchall()
-        fact_count = conn.execute(
-            "SELECT COUNT(*) as c FROM facts WHERE project_id=?", (project_id,)
-        ).fetchone()["c"]
-    open_steps = [s for s in step_rows if not s["concluded_at"] and not s["abandoned"]]
-    return {
-        "goal_status": project["status"],
-        "counts": {
-            "open_steps": len(open_steps),
-            "total_steps": len(step_rows),
-            "total_facts": fact_count,
-            "high_value_vulnerabilities": 0,
-        },
-        "blockers": [],
-        "next_steps": [
-            {"id": s["id"], "description": (s["description"] or "")[:200]}
-            for s in open_steps[:5]
-        ],
-    }
-
-
 # ── Timeline (project detail) ───────────────────────────────────────
 
 @router.get("/projects/{project_id}/timeline")
@@ -298,6 +342,40 @@ def project_timeline(project_id: str):
     return events
 
 
+# ── Campaign ─────────────────────────────────────────────────────────
+
+@router.get("/projects/{project_id}/campaign")
+def project_campaign(project_id: str):
+    with db.get_conn() as conn:
+        project = conn.execute(
+            "SELECT id, title, status FROM projects WHERE id=?", (project_id,)
+        ).fetchone()
+        if not project:
+            return {"goal_status": "unknown", "counts": {}, "blockers": [], "next_steps": []}
+        step_rows = conn.execute(
+            "SELECT id, description, concluded_at, abandoned FROM steps WHERE project_id=?",
+            (project_id,),
+        ).fetchall()
+        fact_count = conn.execute(
+            "SELECT COUNT(*) as c FROM facts WHERE project_id=?", (project_id,)
+        ).fetchone()["c"]
+    open_steps = [s for s in step_rows if not s["concluded_at"] and not s["abandoned"]]
+    return {
+        "goal_status": project["status"],
+        "counts": {
+            "open_steps": len(open_steps),
+            "total_steps": len(step_rows),
+            "total_facts": fact_count,
+            "high_value_vulnerabilities": 0,
+        },
+        "blockers": [],
+        "next_steps": [
+            {"id": s["id"], "description": (s["description"] or "")[:200]}
+            for s in open_steps[:5]
+        ],
+    }
+
+
 # ── Password change ──────────────────────────────────────────────────
 
 class PasswordBody(BaseModel):
@@ -311,8 +389,8 @@ def change_password(body: PasswordBody, request: Request):
     if not user:
         raise HTTPException(401, "Not authenticated")
     from cairn.server.routers.auth import _hash_password, _ensure_users_table
-    _ensure_users_table()
     import secrets as _secrets
+    _ensure_users_table()
     salt = _secrets.token_hex(16)
     new_hash = _hash_password(body.new_password, salt)
     with db.get_conn() as conn:
