@@ -40,6 +40,29 @@ class RecordingExecutor:
         return future
 
 
+class CleanupManager:
+    def __init__(self, *, completed: bool = False, stopped: bool = False) -> None:
+        self.completed = completed
+        self.stopped = stopped
+        self.calls: list[tuple[str, str]] = []
+
+    def needs_completed_cleanup(self, project_id: str) -> bool:
+        self.calls.append(("needs_completed", project_id))
+        return self.completed
+
+    def cleanup_completed(self, project_id: str) -> bool:
+        self.calls.append(("cleanup_completed", project_id))
+        return True
+
+    def needs_stopped_cleanup(self, project_id: str) -> bool:
+        self.calls.append(("needs_stopped", project_id))
+        return self.stopped
+
+    def cleanup_stopped(self, project_id: str) -> bool:
+        self.calls.append(("cleanup_stopped", project_id))
+        return True
+
+
 class SchedulerClient:
     def __init__(self, project) -> None:
         self.project = project
@@ -151,6 +174,7 @@ def test_inactive_project_clears_starvation_tracking() -> None:
     loop.client = SimpleNamespace(
         list_projects=lambda: [SimpleNamespace(id="project-1", status="stopped")]
     )
+    loop.manager = CleanupManager()
     loop.futures = {}
     loop.last_decided = {"project-1": ("signature",)}
     loop._last_signature = {"project-1": ("signature",)}
@@ -162,6 +186,24 @@ def test_inactive_project_clears_starvation_tracking() -> None:
     assert "project-1" not in loop._last_signature
     assert "project-1" not in loop._signature_since
     assert "project-1" not in loop._last_starvation_at
+
+
+def test_completed_project_runs_configured_backend_cleanup() -> None:
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = SimpleNamespace(runtime=SimpleNamespace(max_workers=0))
+    loop.client = SimpleNamespace(
+        list_projects=lambda: [SimpleNamespace(id="project-1", status="completed")]
+    )
+    loop.manager = CleanupManager(completed=True)
+    loop.futures = {}
+    loop.last_decided = {}
+
+    loop._dispatch()
+
+    assert loop.manager.calls == [
+        ("needs_completed", "project-1"),
+        ("cleanup_completed", "project-1"),
+    ]
 
 
 def test_failed_step_reclaim_uses_exponential_backoff_with_cap(monkeypatch) -> None:

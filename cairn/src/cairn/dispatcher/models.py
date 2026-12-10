@@ -14,12 +14,10 @@ class RunningTask:
     cancellation: TaskCancellation
     started_at: float = 0.0
     step_id: str | None = None
-    intent_id: str | None = None  # backward compat
     fact_count: int | None = None
     hint_count: int | None = None
     goal_count: int | None = None
     open_step_count: int | None = None
-    open_intent_count: int | None = None  # backward compat
 
     def __post_init__(self) -> None:
         if not self.started_at:

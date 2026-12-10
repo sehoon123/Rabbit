@@ -89,6 +89,8 @@ def fact_relevance_score(fact, open_steps, goals) -> int:
     for step in open_steps:
         if fact.id in (step.from_ or []):
             score += 100
+    if any(fact.id in (goal.from_ or []) for goal in goals):
+        score += 2
     if fact.test_result == "supported":
         score += 50
     if fact.kind == "execution_error":
@@ -246,7 +248,10 @@ def build_execute_context(
             MAX_EVIDENCE_DESCRIPTION if is_evidence_bearing(fact) else MAX_NORMAL_DESCRIPTION
         )
         description = _context_fact_description(fact.description, mode)
-        fact_line = f"- {fact.id} [{fact.kind}] {description[:description_limit]}"
+        if len(description) > description_limit:
+            marker = "... [truncated]"
+            description = description[:description_limit - len(marker)] + marker
+        fact_line = f"- {fact.id} [{fact.kind}] {description}"
         if not append_within_budget(fact_line):
             break
         shown += 1
@@ -268,7 +273,11 @@ def build_execute_context(
 
 
 def build_decision_context(
-    project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMIT, *, capabilities=(),
+    project,
+    byte_limit: int = DECISION_CONTEXT_BYTE_LIMIT,
+    *,
+    capabilities=(),
+    worker_capacity: tuple[int, int] | None = None,
 ) -> str:
     """Build a bounded, relevance-ranked context for the Decide prompt.
 
@@ -290,6 +299,9 @@ def build_decision_context(
     goal_description = "\n".join(goal.description for goal in active_goals)
     mode = detect_goal_mode(goal_description)
     header = ""
+    if worker_capacity is not None:
+        idle_workers, total_workers = worker_capacity
+        header += f"# Worker capacity: {idle_workers} of {total_workers} execute workers idle\n"
     if mode == "ctf":
         header += (
             "# Mode: CTF\n"

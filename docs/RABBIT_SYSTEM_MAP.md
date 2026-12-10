@@ -116,7 +116,7 @@ Pi 的具体行为：
 - 每个 Worker 有独立的 Pi 配置/会话目录：`/tmp/cairn-pi/{worker_name}`。
 - 自定义 provider 名为 `cairn`，实际模型、Base URL、Key 和 provider API 来自 Worker.env。
 - CLI 使用 `--no-skills`、`--no-context-files` 等参数。宿主机 Codex skills、全局 rules 和项目 AGENTS.md 不会因此自动进入 Rabbit 的 Pi 模型上下文。
-- 每次普通任务使用准备出的会话；Execute 超时或输出解析失败时，有条件在同一会话进入 execute_conclude 收尾阶段。
+- 每次普通任务使用准备出的独立会话。
 
 因此，多个 Worker 的协作主要通过 Server 上的共享事实图实现，不依赖它们拥有同一个模型对话。
 

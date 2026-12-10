@@ -2181,8 +2181,8 @@ function ProjectCard({
       </div>
       <div className="project-stats">
         <MiniStat label={t("projects.facts")} value={project.fact_count} />
-        <MiniStat label={t("projects.steps")} value={project.step_count ?? project.intent_count} />
-        <MiniStat label={t("projects.working")} value={project.working_step_count ?? project.working_intent_count} />
+        <MiniStat label={t("projects.steps")} value={project.step_count} />
+        <MiniStat label={t("projects.working")} value={project.working_step_count} />
       </div>
       <div className="project-meta-row">
         <div>
@@ -5920,7 +5920,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
               <div className="drawer-info-grid">
                 <InfoBox label={t("vulnerabilities.project")} value={`${vuln.project_name} (${vuln.project_id})`} />
                 <InfoBox label={t("vulnerability.confirmedFact")} value={vuln.fact_id} />
-                <InfoBox label={t("vulnerability.sourceStep")} value={vuln.source_step_id || vuln.source_intent_id || "-"} />
+                <InfoBox label={t("vulnerability.sourceStep")} value={vuln.source_step_id || "-"} />
                 <InfoBox label={t("inspector.worker")} value={vuln.source_worker || "-"} />
               </div>
             </section>

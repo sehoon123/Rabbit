@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 import json
+import logging
 import os
 import re
 from importlib import resources
@@ -11,6 +12,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+
+LOG = logging.getLogger(__name__)
 
 TaskType = Literal["decide", "execute"]
 WorkerType = Literal["pi", "mock"]
@@ -30,15 +33,24 @@ WORKER_ENV_KEYS: dict[WorkerType, tuple[str, ...]] = {
 
 DEFAULT_PROMPT_REQUIRED_TOKENS: dict[str, tuple[str, ...]] = {
     "decide.md": ("{decision_context_ref}", "{max_steps}"),
-    "execute.md": ("{graph_yaml}", "{step_id}", "{step_description}"),
+    "execute.md": ("{graph_yaml}",),
 }
 
 PROMPT_REQUIRED_TOKENS_BY_GROUP: dict[str, dict[str, tuple[str, ...]]] = {
     "mock": {
-        "decide.md": ("{fact_ids}", "{open_steps}", "{max_steps}"),
+        "decide.md": ("{decision_context_ref}", "{fact_ids}", "{open_steps}", "{max_steps}"),
         "execute.md": ("{step_id}",),
     }
 }
+
+PROMPT_SUPPLIED_TOKENS: dict[str, frozenset[str]] = {
+    "decide.md": frozenset({
+        "decision_context_ref", "graph_yaml", "fact_count", "fact_ids",
+        "active_goal_ids", "open_steps", "max_steps",
+    }),
+    "execute.md": frozenset({"graph_yaml", "step_id", "step_description"}),
+}
+PROMPT_TOKEN_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
 
 MOCK_ALLOWED_OUTCOMES: dict[str, frozenset[str]] = {
     "decide": frozenset({"complete", "steps", "noop", "rejected", "invalid_json", "invalid_payload", "command_fail"}),
@@ -102,7 +114,7 @@ class TasksConfig(BaseModel):
         bootstrap = value.get("bootstrap") if isinstance(value.get("bootstrap"), dict) else {}
         decide = {
             "timeout": reason.get("timeout", bootstrap.get("timeout")),
-            "max_steps": reason.get("max_steps", reason.get("max_intents", 3)),
+            "max_steps": reason.get("max_steps", 3),
         }
         execute_source = explore or bootstrap
         execute = {"timeout": execute_source.get("timeout")}
@@ -322,14 +334,30 @@ def validate_prompt_resources(prompt_group: str) -> None:
     if not group_dir.is_dir():
         raise ValueError(f"missing prompt group: {prompt_group}")
     required_tokens = PROMPT_REQUIRED_TOKENS_BY_GROUP.get(prompt_group, DEFAULT_PROMPT_REQUIRED_TOKENS)
+    prompt_contents: dict[str, str] = {}
     for name, tokens in required_tokens.items():
         try:
             content = group_dir.joinpath(name).read_text(encoding="utf-8")
-        except FileNotFoundError:
-            continue  # New-style prompts may not exist in mock group
+        except FileNotFoundError as exc:
+            raise ValueError(f"prompt group {prompt_group} missing required resource: {name}") from exc
+        prompt_contents[name] = content
         missing = [token for token in tokens if token not in content]
         if missing:
             raise ValueError(f"prompt group {prompt_group} resource {name} missing placeholders: {', '.join(missing)}")
+
+    for resource in group_dir.iterdir():
+        if resource.name.endswith(".md") and resource.name not in prompt_contents:
+            prompt_contents[resource.name] = resource.read_text(encoding="utf-8")
+    for name, content in prompt_contents.items():
+        supplied = PROMPT_SUPPLIED_TOKENS.get(name, frozenset())
+        unsupported = sorted(set(PROMPT_TOKEN_RE.findall(content)) - supplied)
+        if unsupported:
+            LOG.warning(
+                "prompt group %s resource %s has placeholders not supplied by its renderer: %s",
+                prompt_group,
+                name,
+                ", ".join(f"{{{token}}}" for token in unsupported),
+            )
 
 
 def resolve_mock_behavior(worker_name: str, env: dict[str, str]) -> dict[str, dict[str, Any]]:

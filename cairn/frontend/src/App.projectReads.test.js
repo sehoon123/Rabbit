@@ -53,7 +53,7 @@ test("card and menu buttons distinguish a stale list and a running Step", async 
       assert.ok(button(html, label).includes(`title="${reason}"`));
     }
   }
-  for (const counts of [{ working_step_count: 1 }, { working_intent_count: 1 }]) {
+  for (const counts of [{ working_step_count: 1 }]) {
     const html = card({ ...completed, status: "active", ...counts });
     for (const label of ["Delete", "Delete project"]) {
       assert.match(button(html, label), /\bdisabled\b/);

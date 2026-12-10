@@ -1,0 +1,53 @@
+from __future__ import annotations
+
+import json
+import logging
+
+import pytest
+
+from cairn.dispatcher import config as config_module
+from cairn.dispatcher.prompting import load_prompt, render_prompt
+
+
+def test_validate_prompt_resources_rejects_missing_decide(monkeypatch, tmp_path) -> None:
+    group = tmp_path / "missing-decide"
+    group.mkdir()
+    (group / "execute.md").write_text("{graph_yaml}", encoding="utf-8")
+    monkeypatch.setattr(config_module.resources, "files", lambda package: tmp_path)
+
+    with pytest.raises(ValueError, match="missing required resource: decide.md"):
+        config_module.validate_prompt_resources("missing-decide")
+
+
+def test_validate_prompt_resources_warns_for_tokens_renderer_does_not_supply(
+    monkeypatch, tmp_path, caplog,
+) -> None:
+    group = tmp_path / "unknown-token"
+    group.mkdir()
+    (group / "decide.md").write_text(
+        "{decision_context_ref} {max_steps} {nobody_supplies}", encoding="utf-8"
+    )
+    (group / "execute.md").write_text("{graph_yaml}", encoding="utf-8")
+    monkeypatch.setattr(config_module.resources, "files", lambda package: tmp_path)
+
+    with caplog.at_level(logging.WARNING, logger="cairn.dispatcher.config"):
+        config_module.validate_prompt_resources("unknown-token")
+
+    assert "{nobody_supplies}" in caplog.text
+
+
+def test_mock_decide_context_token_renders_as_valid_json() -> None:
+    graph = '# Worker capacity: 1 of 2 execute workers idle\n# Project: quoted "value"'
+    rendered = render_prompt(
+        load_prompt("mock", "decide.md"),
+        {
+            "decision_context_ref": json.dumps(graph),
+            "fact_count": "1",
+            "fact_ids": '["origin"]',
+            "active_goal_ids": '["g001"]',
+            "open_steps": "[]",
+            "max_steps": "3",
+        },
+    )
+
+    assert json.loads(rendered)["decision_context_ref"] == graph

@@ -51,8 +51,7 @@ def list_projects():
             ).fetchone()
             meta = project_meta(row).model_dump()
             result.append(ProjectSummary(
-                **meta, fact_count=counts[0], intent_count=counts[1], working_intent_count=counts[2],
-                unclaimed_intent_count=counts[3], step_count=counts[1], working_step_count=counts[2],
+                **meta, fact_count=counts[0], step_count=counts[1], working_step_count=counts[2],
                 unclaimed_step_count=counts[3], goal_count=counts[4], finding_count=counts[5],
                 hint_count=counts[6],
                 knowledge_revision=row["knowledge_revision"], planning_revision=row["planning_revision"],

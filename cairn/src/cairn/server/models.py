@@ -138,9 +138,6 @@ class ProjectMeta(BaseModel):
 
 class ProjectSummary(ProjectMeta):
     fact_count: int
-    intent_count: int
-    working_intent_count: int
-    unclaimed_intent_count: int
     step_count: int
     working_step_count: int
     unclaimed_step_count: int
@@ -164,10 +161,6 @@ class ProjectDetail(BaseModel):
     goals: list[Goal]
     findings: list[Finding] = Field(default_factory=list)
     hints: list[Hint]
-
-    @property
-    def intents(self) -> list[Step]:
-        return self.steps
 
 
 class CreateProjectRequest(BaseModel):

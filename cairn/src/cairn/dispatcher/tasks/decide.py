@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 
 from cairn.dispatcher.contracts import parse_json_output, validate_decide_payload
@@ -52,7 +53,7 @@ def run_decide_task(
     try:
         open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
         prompt = render_prompt(load_prompt(config.runtime.prompt_group, "decide.md"), {
-            "decision_context_ref": graph,
+            "decision_context_ref": json.dumps(graph) if config.runtime.prompt_group == "mock" else graph,
             "graph_yaml": graph,
             "fact_count": str(len(project.facts)),
             "fact_ids": format_fact_ids([fact.id for fact in project.facts]),

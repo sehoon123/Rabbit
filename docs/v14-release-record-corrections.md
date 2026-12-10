@@ -14,7 +14,7 @@ Three commit bodies misstate the source ID. The migration literals are authorita
 
 ## P16b evaluation denominator
 
-Commit `3e0def7` describes 120 unchanged repeats. In the deterministic mock evaluation, each arm had **120 comparable proposals, of which 60 were unchanged**. Selected-v4 admitted all 60 unchanged proposals; selected-v5 admitted none. Using all comparable proposals as the denominator, the admission rates for unchanged repeats were 60/120 and 0/120, respectively. See the [evaluation table](v16-shadow-evaluation.md#metric-table--deterministic-mock-not-model-driven) and the [metric calculation](../cairn/tests/cairn_y_core/shadow_evaluation_metrics.py#L68-L91).
+Commit `3e0def7` describes 120 unchanged repeats. In the deterministic mock evaluation, each arm had **120 comparable proposals, of which 60 were unchanged**. Selected-v4 admitted all 60 unchanged proposals; selected-v5 admitted none. Using all comparable proposals as the denominator, the admission rates for unchanged repeats were 60/120 and 0/120, respectively. The retired shadow-evaluation artifacts that contained the original table and calculation are no longer part of this repository.
 
 ## P14b backend gate
 

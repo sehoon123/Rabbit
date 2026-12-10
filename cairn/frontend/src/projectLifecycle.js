@@ -69,7 +69,7 @@ export function createSerialReadGate() {
 }
 
 function projectHasWorkingStep(project) {
-  const count = project?.working_step_count ?? project?.working_intent_count;
+  const count = project?.working_step_count;
   return Number.isSafeInteger(count) && count > 0;
 }
 
@@ -85,7 +85,7 @@ export function projectSummaryProgressState(project) {
   if (project?.status === "completed") return "completed";
   if (project?.status === "stopped") return "stopped";
   if (project?.status !== "active") return null;
-  const unclaimedCount = project.unclaimed_step_count ?? project.unclaimed_intent_count ?? 0;
+  const unclaimedCount = project.unclaimed_step_count ?? 0;
   if (
     (project.decide !== null && project.decide !== undefined)
     || projectHasWorkingStep(project)

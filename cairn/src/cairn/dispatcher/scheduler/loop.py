@@ -153,6 +153,32 @@ class DispatcherLoop:
         selected = choose_worker(candidates, counts)
         return selected[0] if selected else None
 
+    def _worker_capacity(
+        self, task_type: str, *, reserved_worker_name: str | None = None,
+    ) -> tuple[int, int]:
+        counts = self._counts()
+        reserved_slots = 0
+        if reserved_worker_name is not None:
+            counts[reserved_worker_name] = counts.get(reserved_worker_name, 0) + 1
+            reserved_slots = 1
+        workers = [
+            worker for worker in self.config.workers
+            if worker.enabled and task_type in worker.task_types
+        ]
+        total = min(
+            self.config.runtime.max_workers,
+            sum(worker.max_running for worker in workers),
+        )
+        worker_idle = sum(
+            max(0, worker.max_running - counts.get(worker.name, 0))
+            for worker in workers
+        )
+        global_idle = max(
+            0,
+            self.config.runtime.max_workers - len(self.futures) - reserved_slots,
+        )
+        return min(worker_idle, global_idle), total
+
     def _dispatch(self) -> None:
         projects = self.client.list_projects()
         for summary in projects:
@@ -165,9 +191,29 @@ class DispatcherLoop:
                     d = getattr(self, attr, None)
                     if d is not None:
                         d.pop(summary.id, None)
-                for task in self.futures.values():
-                    if task.project_id == summary.id:
-                        task.cancellation.cancel(f"project {summary.status}")
+                project_tasks = [
+                    task for task in self.futures.values() if task.project_id == summary.id
+                ]
+                for task in project_tasks:
+                    task.cancellation.cancel(f"project {summary.status}")
+                if not project_tasks:
+                    needs_cleanup = (
+                        self.manager.needs_completed_cleanup(summary.id)
+                        if summary.status == "completed"
+                        else self.manager.needs_stopped_cleanup(summary.id)
+                    )
+                    if needs_cleanup:
+                        cleanup = (
+                            self.manager.cleanup_completed
+                            if summary.status == "completed"
+                            else self.manager.cleanup_stopped
+                        )
+                        if not cleanup(summary.id):
+                            LOG.warning(
+                                "project cleanup incomplete project=%s status=%s",
+                                summary.id,
+                                summary.status,
+                            )
 
         capacity = self.config.runtime.max_workers - len(self.futures)
         if capacity <= 0:
@@ -230,7 +276,14 @@ class DispatcherLoop:
                 worker = self._worker("decide")
                 if worker is None:
                     continue
-                graph = build_decision_context(project, capabilities=capabilities)
+                execute_capacity = self._worker_capacity(
+                    "execute", reserved_worker_name=worker.name,
+                )
+                graph = build_decision_context(
+                    project,
+                    capabilities=capabilities,
+                    worker_capacity=execute_capacity,
+                )
                 claim = self.client.claim_decide(summary.id, worker.name, "initial" if not project.steps else "graph")
                 if not claim.ok:
                     continue

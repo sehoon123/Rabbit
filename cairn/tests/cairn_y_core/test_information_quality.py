@@ -187,6 +187,26 @@ def test_fact_relevance_uses_only_structural_signals():
     open_step = SimpleNamespace(from_=[referenced.id])
     assert fact_relevance_score(referenced, [open_step], []) == 100
 
+    goal_source = _fact("goal-source", "Goal provenance")
+    goal = SimpleNamespace(from_=[goal_source.id])
+    assert fact_relevance_score(goal_source, [], [goal]) == 2
+
+
+def test_decision_context_includes_execute_worker_capacity():
+    context = build_decision_context(_project([_fact("origin", "synthetic origin")]), worker_capacity=(2, 4))
+
+    assert "# Worker capacity: 2 of 4 execute workers idle" in context
+
+
+def test_execute_prompts_have_no_removed_conclude_phase_or_duplicate_step_sections():
+    for group in ("default", "elite"):
+        template = load_prompt(group, "execute.md")
+        rendered = render_prompt(template, {"graph_yaml": "# Current Step: s001\nDescription: work"})
+
+        assert "conclude-phase" not in rendered
+        assert rendered.count("# Current Step: s001") == 1
+        assert "## Current Step Description" not in rendered
+
 
 def test_bounded_decision_context_prioritizes_supported_fact():
     supported_description = "Supported observation " + "s" * 300
@@ -502,11 +522,12 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
         if line.startswith("- f") and "] " in line
     }
 
-    assert rendered_descriptions["f001"] == supported_description[:500]
-    assert rendered_descriptions["f002"] == keyword_description[:500]
-    assert rendered_descriptions["f003"] == normal_description[:200]
-    assert rendered_descriptions["f004"] == negative_description[:200]
-    assert rendered_descriptions["f005"] == another_unstructured_description[:200]
+    marker = "... [truncated]"
+    assert rendered_descriptions["f001"] == supported_description[:500 - len(marker)] + marker
+    assert rendered_descriptions["f002"] == keyword_description[:500 - len(marker)] + marker
+    assert rendered_descriptions["f003"] == normal_description[:200 - len(marker)] + marker
+    assert rendered_descriptions["f004"] == negative_description[:200 - len(marker)] + marker
+    assert rendered_descriptions["f005"] == another_unstructured_description[:200 - len(marker)] + marker
 
 
 def test_execute_context_remains_bounded_with_many_evidence_bearing_facts():
@@ -545,8 +566,8 @@ def test_graph_growth_cost_is_observable(caplog: pytest.LogCaptureFixture):
     ]
     project_with_ten = _project(ten_facts, "project-ten")
     project_with_twenty = _project(twenty_facts, "project-twenty")
-    ten_size = len(build_decision_context(project_with_ten).encode("utf-8"))
-    twenty_size = len(build_decision_context(project_with_twenty).encode("utf-8"))
+    ten_size = len(build_decision_context(project_with_ten, worker_capacity=(0, 0)).encode("utf-8"))
+    twenty_size = len(build_decision_context(project_with_twenty, worker_capacity=(0, 0)).encode("utf-8"))
 
     caplog.set_level(logging.INFO, logger="cairn.dispatcher.scheduler.loop")
     _dispatch_for_graph_log(project_with_ten)
