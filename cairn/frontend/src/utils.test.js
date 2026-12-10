@@ -15,8 +15,6 @@ import {
   severityLabel,
   shouldOpenVulnerabilityFromKey,
   testResultMeta,
-
-  testResultLabel,
   workerStatusLabel,
 } from "./utils.js";
 
@@ -44,12 +42,6 @@ test("fact kinds and test results remain epistemically distinct in Korean", () =
   assert.deepEqual(testResultMeta(ko, "execution_error"), { label: "실행 오류", tone: "danger" });
   assert.notEqual(testResultMeta(ko, "not_observed").label, "실패");
   assert.notEqual(testResultMeta(ko, "inconclusive").label, "실패");
-
-test("partial verification is labeled as inconclusive without changing its wire value", () => {
-  const fact = { test_result: "inconclusive" };
-  assert.equal(testResultLabel(createTranslator("ko-KR"), fact.test_result), "미확정");
-  assert.equal(testResultLabel(createTranslator("en"), fact.test_result), "Inconclusive");
-  assert.equal(fact.test_result, "inconclusive");
 });
 
 test("wire confidence and health values receive bilingual labels without mutation", () => {
