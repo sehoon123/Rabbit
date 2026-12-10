@@ -48,6 +48,7 @@ class DispatcherLoop:
         try:
             while True:
                 self._reap()
+                self._sweep_expired_leases()
                 try:
                     self._dispatch()
                 except Exception:
@@ -58,6 +59,26 @@ class DispatcherLoop:
                 time.sleep(self.config.runtime.interval)
         finally:
             self.close()
+
+    def _sweep_expired_leases(self) -> None:
+        """Expire stale executions whose lease has passed, freeing their steps.
+
+        Runs every dispatch interval. Without this, a dead Pi process leaves
+        its claim active indefinitely because the server only checks lease
+        expiry when a NEW claim attempt arrives — and if all steps are
+        claimed, no new claim attempt ever happens.
+        """
+        try:
+            expired = self.client.expire_stale_executions()
+            if expired and expired.ok:
+                count = expired.data.get("expired", 0)
+                if count:
+                    import logging
+                    logging.getLogger(__name__).info(
+                        "expired %d stale execution lease(s)", count
+                    )
+        except Exception:
+            pass  # Server may be temporarily unreachable; next interval retries
 
     def _reap(self) -> None:
         for future in [future for future in self.futures if future.done()]:

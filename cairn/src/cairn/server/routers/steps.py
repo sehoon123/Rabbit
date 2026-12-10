@@ -245,3 +245,37 @@ def conclude_step(project_id: str, step_id: str, body: dict, request: Request, r
         request,
     )
     return finish_step(project_id, step_id, FinishStepRequest(outcome_fact_id=fact.id), request, response)
+
+
+@router.post("/executions/expire-stale")
+def expire_stale_executions():
+    """Expire executions whose lease has passed and free their steps.
+
+    Called by the dispatcher every interval. Without this, a dead worker
+    process leaves its claim active indefinitely because lease expiry is
+    only checked when a NEW claim attempt arrives.
+    """
+    from cairn.server.services import lease_expired, utcnow
+    now = utcnow()
+    expired_count = 0
+    with db.get_conn() as conn:
+        stale = conn.execute(
+            "SELECT id, project_id, step_id FROM executions "
+            "WHERE status IN ('claimed', 'running')"
+        ).fetchall()
+        for row in stale:
+            full = conn.execute(
+                "SELECT lease_expires_at FROM executions WHERE id=?", (row["id"],)
+            ).fetchone()
+            if full and lease_expired(full["lease_expires_at"], now):
+                conn.execute(
+                    "UPDATE executions SET status='expired', finished_at=? WHERE id=?",
+                    (now, row["id"]),
+                )
+                if row["step_id"]:
+                    conn.execute(
+                        "UPDATE steps SET worker=NULL WHERE project_id=? AND id=?",
+                        (row["project_id"], row["step_id"]),
+                    )
+                expired_count += 1
+    return {"expired": expired_count}
