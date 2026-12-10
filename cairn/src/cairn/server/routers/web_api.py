@@ -76,8 +76,10 @@ def list_workers():
 @router.get("/workers/observability")
 def workers_observability():
     workers = _dispatch_workers()
-    online = len(workers)
-    return {"summary": {"total": online, "online": online, "busy": 0, "idle": online, "offline": 0}}
+    busy = sum(1 for w in workers if w["status"] == "busy")
+    idle = sum(1 for w in workers if w["status"] == "idle")
+    online = busy + idle
+    return {"summary": {"total": len(workers), "online": online, "busy": busy, "idle": idle, "offline": len(workers) - online}}
 
 
 @router.get("/workers/config")
