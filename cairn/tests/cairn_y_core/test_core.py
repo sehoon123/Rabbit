@@ -555,6 +555,24 @@ def test_execute_creates_structured_finding(client, monkeypatch):
     assert findings[0]["location"] == "https://example.test/admin"
 
 
+def test_execute_scrubs_secrets_from_finding_description(client, monkeypatch):
+    project_id, _, _ = _run_execute_response(client, monkeypatch, {
+        "description": "A credential disclosure was observed.",
+        "finding": {
+            "title": "Exposed credential",
+            "description": "Extracted password: hunter2 for user carlos",
+            "severity": "high",
+        },
+    })
+
+    findings = client.get(f"/projects/{project_id}/findings").json()
+    assert len(findings) == 1
+    assert findings[0]["description"] == (
+        "Extracted password: [secret:credential] for user carlos"
+    )
+    assert "hunter2" not in findings[0]["description"]
+
+
 def test_supported_execute_result_commits_acquired_capability(client, monkeypatch):
     project_id, fact, _ = _run_execute_response(client, monkeypatch, {
         "description": "A reusable database credential was acquired.",
@@ -599,6 +617,24 @@ def test_supported_execute_result_without_finding_infers_capability_from_descrip
     capabilities = client.get(f"/projects/{project_id}/capabilities").json()
     assert len(capabilities) == 1
     assert capabilities[0]["type"] == "credential"
+    assert capabilities[0]["value_ref"] == fact["id"]
+    assert capabilities[0]["source_fact_id"] == fact["id"]
+
+
+def test_supported_execute_result_with_unknown_type_commits_other_capability(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "The expected behavior was confirmed.",
+        "test_result": "supported",
+        "test": {
+            "key": "behavior-check",
+            "question": "Was the expected behavior confirmed?",
+            "condition_fact_ids": ["origin"],
+        },
+    })
+
+    capabilities = client.get(f"/projects/{project_id}/capabilities").json()
+    assert len(capabilities) == 1
+    assert capabilities[0]["type"] == "other"
     assert capabilities[0]["value_ref"] == fact["id"]
     assert capabilities[0]["source_fact_id"] == fact["id"]
 

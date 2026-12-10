@@ -170,8 +170,11 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
 
                 finding_data = data.get("finding")
                 if finding_data is not None:
+                    scrubbed_finding_description, _ = scrub_secrets(
+                        finding_data["description"], goal_mode,
+                    )
                     finding_data["description"], finding_artifact_id = _store_long_description(
-                        client, project.project.id, finding_data["description"], identity,
+                        client, project.project.id, scrubbed_finding_description, identity,
                     )
                     if finding_artifact_id:
                         artifact_ids.append(finding_artifact_id)
@@ -205,13 +208,12 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         finding_data if isinstance(finding_data, dict) else {},
                         data["description"],
                     )
-                    if cap_type:
-                        finding_details = finding_data.get("data", {}) if isinstance(finding_data, dict) else {}
-                        _commit_capability(client, project, step, published.data.id, {
-                            "type": cap_type,
-                            "value_ref": published.data.id,
-                            "scope": finding_details.get("endpoint") or finding_details.get("location"),
-                        })
+                    finding_details = finding_data.get("data", {}) if isinstance(finding_data, dict) else {}
+                    _commit_capability(client, project, step, published.data.id, {
+                        "type": cap_type or "other",
+                        "value_ref": published.data.id,
+                        "scope": finding_details.get("endpoint") or finding_details.get("location"),
+                    })
                 finished = client.finish_step(
                     project.project.id, step.id, published.data.id, identity, "finish-" + uuid.uuid4().hex,
                 )
