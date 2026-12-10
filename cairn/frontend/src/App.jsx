@@ -37,6 +37,7 @@ import {
   EyeOff,
   FileText,
   Folder,
+  Globe,
   History,
   Home,
   KeyRound,
@@ -57,6 +58,7 @@ import {
   Save,
   Search,
   Settings,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -66,6 +68,7 @@ import {
   Trash2,
   User,
   X,
+  Zap,
 } from "lucide-react";
 import { apiRequest, downloadFromApi } from "./api";
 import { errorMessageDescriptor, getBrowserStorage, resolveLocalizedMessage } from "./i18n/core.js";
@@ -91,6 +94,7 @@ import {
   projectStatusErrorToast,
 } from "./projectSubmission";
 import { buildFactGraph, fitFactGraph } from "./graphModel";
+import { findingText, findingType } from "./resultsPresentation.js";
 import {
   INITIAL_PROJECT_DETAIL_REQUEST_STATE,
   beginProjectDetailRequest,
@@ -2401,6 +2405,151 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
   );
 }
 
+function ProjectResultsPanel({ project, results, facts, steps, completedGoals, keyFindings, onExport, onViewFact }) {
+  const { t } = useI18n();
+  const [expandedGoals, setExpandedGoals] = useState(() => new Set());
+  const [expandedFindings, setExpandedFindings] = useState(() => new Set());
+
+  const toggleExpanded = (setter, id) => {
+    setter((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const findingMeta = (description) => {
+    switch (findingType(description)) {
+      case "injection":
+        return { Icon: Zap, tone: "danger", label: t("results.findingType.injection") };
+      case "credential":
+        return { Icon: KeyRound, tone: "credential", label: t("results.findingType.credential") };
+      case "xxe":
+        return { Icon: Globe, tone: "xxe", label: t("results.findingType.xxe") };
+      case "privilege":
+        return { Icon: Shield, tone: "privilege", label: t("results.findingType.privilege") };
+      case "recon":
+        return { Icon: Search, tone: "neutral", label: t("results.findingType.recon") };
+      default:
+        return { Icon: FileText, tone: "neutral", label: t("results.findingType.observation") };
+    }
+  };
+
+  const totalSteps = results?.total_steps ?? steps.length;
+  const totalFacts = results?.total_facts ?? facts.length;
+
+  return (
+    <section className="project-results-panel">
+      <header className="project-results-header">
+        <div className="project-results-heading">
+          <span className="project-results-status">
+            <CheckCircle2 size={16} />
+            {t("results.goalCompleted")}
+          </span>
+          <h2>{project.title || t("results.title")}</h2>
+          <div className="results-metrics" aria-label={t("results.metrics")}>
+            <span><strong>{totalSteps}</strong><small>{t("results.steps")}</small></span>
+            <span><strong>{totalFacts}</strong><small>{t("results.facts")}</small></span>
+            <span><strong>{keyFindings.length}</strong><small>{t("results.findings")}</small></span>
+          </div>
+        </div>
+        <button className="primary-outline compact" type="button" onClick={onExport}>
+          <Download size={16} />
+          {t("results.exportReport")}
+        </button>
+      </header>
+
+      <div className="project-results-content">
+        <section className="project-results-goals">
+          <h3 className="results-section-title"><FileText size={17} />{t("results.summary")}</h3>
+          {completedGoals.map((goal, index) => {
+            const goalKey = goal.id || index;
+            const expanded = expandedGoals.has(goalKey);
+            const descriptionId = `result-summary-${index}`;
+            return (
+              <article className="results-summary-card" key={goalKey}>
+                <h4>{goal.description}</h4>
+                {goal.completion_description && (
+                  <>
+                    <p id={descriptionId} className={cn("results-summary-text", !expanded && "collapsed")}>
+                      {goal.completion_description}
+                    </p>
+                    {goal.completion_description.length > 200 && (
+                      <button
+                        className="results-text-toggle"
+                        type="button"
+                        aria-expanded={expanded}
+                        aria-controls={descriptionId}
+                        onClick={() => toggleExpanded(setExpandedGoals, goalKey)}
+                      >
+                        {expanded ? t("results.collapse") : t("results.expand")}
+                        <ChevronDown className={cn(expanded && "expanded")} size={14} />
+                      </button>
+                    )}
+                  </>
+                )}
+              </article>
+            );
+          })}
+        </section>
+
+        <section className="key-findings">
+          <h3 className="results-section-title"><Search size={17} />{t("results.findings")} <span>({keyFindings.length})</span></h3>
+          {keyFindings.length > 0 ? (
+            <div className="finding-list">
+              {keyFindings.map((finding, index) => {
+                const findingKey = finding.id || index;
+                const expanded = expandedFindings.has(findingKey);
+                const meta = findingMeta(finding.description);
+                const text = findingText(finding.description);
+                const bodyId = `finding-body-${index}`;
+                return (
+                  <article className="finding-card" key={findingKey}>
+                    <header>
+                      <span className={cn("finding-badge", meta.tone)}>
+                        <meta.Icon size={14} />
+                        {meta.label}
+                      </span>
+                      <span className="finding-id">{finding.id}</span>
+                    </header>
+                    <p className="finding-title">{text.title}</p>
+                    {text.body && (
+                      <p id={bodyId} className={cn("finding-body", !expanded && "collapsed")}>
+                        {expanded ? text.body : text.preview}
+                      </p>
+                    )}
+                    <div className="finding-actions">
+                      {text.canExpand && (
+                        <button
+                          className="results-text-toggle"
+                          type="button"
+                          aria-expanded={expanded}
+                          aria-controls={bodyId}
+                          onClick={() => toggleExpanded(setExpandedFindings, findingKey)}
+                        >
+                          {expanded ? t("results.less") : t("results.more")}
+                          <ChevronDown className={cn(expanded && "expanded")} size={14} />
+                        </button>
+                      )}
+                      <button className="finding-fact-link" type="button" onClick={() => onViewFact(finding.id)}>
+                        {t("results.viewFact")}
+                        <ChevronRight size={14} />
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="results-empty">{t("results.noFindings")}</p>
+          )}
+        </section>
+      </div>
+    </section>
+  );
+}
+
 function ProjectWorkspace({
   projectId,
   actorId,
@@ -2818,43 +2967,19 @@ function ProjectWorkspace({
         </div>
       </section>
       {project.status === "completed" && (
-        <section className="project-results-panel">
-          <header className="project-results-header">
-            <div>
-              <span className="project-results-status">
-                <CheckCircle2 size={16} />
-                {t("results.goalCompleted")}
-              </span>
-              <h2>{t("results.title")}</h2>
-            </div>
-            <button className="primary-outline compact" type="button" onClick={exportResultsReport}>
-              <Download size={16} />
-              {t("results.exportReport")}
-            </button>
-          </header>
-          <div className="project-results-content">
-            <div className="project-results-goals">
-              {completedGoals.map((goal) => (
-                <article key={goal.id}>
-                  <h3>{goal.description}</h3>
-                  {goal.completion_description && <p>{goal.completion_description}</p>}
-                </article>
-              ))}
-            </div>
-            <div className="key-findings">
-              <h3>{t("results.keyFindings")}</h3>
-              {keyFindings.length > 0 ? (
-                <ul>
-                  {keyFindings.map((finding) => (
-                    <li key={finding.id}>{finding.description}</li>
-                  ))}
-                </ul>
-              ) : (
-                <p>{t("results.noFindings")}</p>
-              )}
-            </div>
-          </div>
-        </section>
+        <ProjectResultsPanel
+          project={project}
+          results={results}
+          facts={facts}
+          steps={steps}
+          completedGoals={completedGoals}
+          keyFindings={keyFindings}
+          onExport={exportResultsReport}
+          onViewFact={(factId) => {
+            setSelected({ type: "fact", id: factId });
+            setTab("details");
+          }}
+        />
       )}
       <section className="workspace-layout">
         <div className="graph-panel">

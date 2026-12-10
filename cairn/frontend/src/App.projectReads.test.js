@@ -8,6 +8,7 @@ import * as icons from "lucide-react";
 
 import { createTranslator, errorMessageDescriptor, resolveLocalizedMessage } from "./i18n/core.js";
 import * as lifecycle from "./projectLifecycle.js";
+import { findingText, findingType } from "./resultsPresentation.js";
 import * as utils from "./utils.js";
 
 const app = readFileSync(new URL("./App.jsx", import.meta.url), "utf8");
@@ -23,7 +24,9 @@ async function componentRenderer(name, next) {
   const jsx = source(`function ${name}(`, `function ${next}(`);
   const namedIcons = Object.fromEntries([...jsx.matchAll(/(?:<|\{)([A-Z]\w*)/g)]
     .map(([, name]) => [name, icons[name]]).filter(([, icon]) => icon));
-  const bindings = { ...namedIcons, ...lifecycle, ...utils, React, useMemo: React.useMemo, resolveLocalizedMessage,
+  const bindings = { ...namedIcons, Zap: icons.Zap, KeyRound: icons.KeyRound, Globe: icons.Globe,
+    Shield: icons.Shield, Search: icons.Search, FileText: icons.FileText, ...lifecycle, ...utils, React,
+    useMemo: React.useMemo, useState: React.useState, findingText, findingType, resolveLocalizedMessage,
     useI18n: () => ({ t, formatDateTime: () => "" }), Badge: empty, MiniStat: empty, ProjectCampaignPreview: empty,
     EmptyState: ({ title, action }) => React.createElement("div", null, title, action) };
   const { code } = await transformWithEsbuild(jsx, `${name}.jsx`);
@@ -60,16 +63,58 @@ test("card and menu buttons distinguish a stale list and a running Step", async 
   }
 });
 
-test("completed workspaces load and export the project results", () => {
+test("completed workspaces load, export, and link results to Fact details", () => {
   const workspace = source("function ProjectWorkspace(", "export function GraphCanvas(");
   assert.match(workspace, /requestProjectRead\(`\/api\/projects\/\$\{projectId\}\/results`\)/);
   assert.match(workspace, /project\.status === "completed"/);
-  assert.match(workspace, /className="project-results-panel"/);
-  assert.match(workspace, /finding\.description/);
+  assert.match(workspace, /<ProjectResultsPanel/);
   assert.match(workspace, /downloadFromApi\(`\/projects\/\$\{project\.id\}\/report`/);
-  for (const key of ["results.title", "results.keyFindings", "results.exportReport", "results.goalCompleted", "results.noFindings"]) {
-    assert.ok(workspace.includes(`t("${key}")`), key);
+  assert.match(workspace, /setSelected\(\{ type: "fact", id: factId \}\)/);
+  assert.match(workspace, /setTab\("details"\)/);
+});
+
+test("ProjectResultsPanel renders report metrics, collapsed summaries, and typed finding cards", async () => {
+  const render = await componentRenderer("ProjectResultsPanel", "ProjectWorkspace");
+  const longSummary = `Summary ${"detail ".repeat(35)}`;
+  const descriptions = [
+    "SQL injection confirmed ",
+    "Credential password exposed ",
+    "XXE reaches a local file ",
+    "Admin authorization bypass ",
+    "Service fingerprint collected ",
+    "Response behavior observed ",
+  ].map((prefix) => prefix + "evidence ".repeat(35));
+  const html = render({
+    project: { title: "sqli-admin-password" },
+    results: { total_steps: 13, total_facts: 14 },
+    facts: [],
+    steps: [],
+    completedGoals: [{ id: "goal-1", description: "Extract the database", completion_description: longSummary }],
+    keyFindings: descriptions.map((description, index) => ({ id: `fact-${index}`, description })),
+    onExport: empty,
+    onViewFact: empty,
+  });
+
+  assert.match(html, /sqli-admin-password/);
+  assert.match(html, /<strong>13<\/strong><small>Steps<\/small>/);
+  assert.match(html, /<strong>14<\/strong><small>Facts<\/small>/);
+  assert.match(html, /<strong>6<\/strong><small>Key findings<\/small>/);
+  assert.match(html, /results-summary-text collapsed/);
+  assert.match(html, />View details</);
+  assert.equal((html.match(/class="finding-card"/g) || []).length, 6);
+  for (const [label, icon] of [
+    ["Injection", "zap"],
+    ["Credential", "key-round"],
+    ["XXE/SSRF", "globe"],
+    ["Privilege", "shield"],
+    ["Reconnaissance", "search"],
+    ["Observation", "file-text"],
+  ]) {
+    assert.match(html, new RegExp(`lucide-${icon}`));
+    assert.ok(html.includes(label));
   }
+  assert.equal((html.match(/>View Fact</g) || []).length, 6);
+  assert.match(html, />Show more</);
 });
 
 test("a failed stopped timeline accepts the server's events envelope on retry", async () => {
