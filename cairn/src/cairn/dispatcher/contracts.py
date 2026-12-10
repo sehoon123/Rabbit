@@ -246,4 +246,14 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
             "data": structured_data,
         }
 
+    # Capability fields may sit beside the Fact, with no Finding. Keep them
+    # so Execute can record the capability; unknown keys stay optional.
+    capability_fields = {
+        key: data[key]
+        for key in ("acquired", "type", "value", "value_ref", "location", "endpoint", "scope")
+        if key in data
+    }
+    if capability_fields:
+        result["capability_fields"] = capability_fields
+
     return "fact", result

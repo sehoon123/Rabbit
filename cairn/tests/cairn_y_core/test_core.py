@@ -662,6 +662,53 @@ def test_capability_create_failure_does_not_fail_execute_step(client, monkeypatc
     assert "capability commit failed" in caplog.text
 
 
+def test_supported_result_without_finding_uses_structural_fields(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "Access was confirmed for the application.",
+        "test_result": "supported",
+        "test": {
+            "key": "session-check",
+            "question": "Was the session reusable?",
+            "condition_fact_ids": ["origin"],
+        },
+        "type": "session",
+        "location": "application",
+    })
+
+    capabilities = client.get(f"/projects/{project_id}/capabilities").json()
+    assert len(capabilities) == 1
+    assert capabilities[0]["type"] == "session"
+    assert capabilities[0]["scope"] == "application"
+    assert capabilities[0]["value_ref"] == fact["id"]
+    assert capabilities[0]["source_fact_id"] == fact["id"]
+
+
+def test_unmapped_structural_type_is_stored_as_other(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "The check was confirmed.",
+        "test_result": "supported",
+        "test": {
+            "key": "access-check",
+            "question": "Was access confirmed?",
+            "condition_fact_ids": ["origin"],
+        },
+        "finding": {
+            "title": "Confirmed access",
+            "description": "The result is recorded by Fact pointer only.",
+            "data": {
+                "type": "bespoke-access",
+                "endpoint": "https://example.test/admin",
+            },
+        },
+    })
+
+    capabilities = client.get(f"/projects/{project_id}/capabilities").json()
+    assert len(capabilities) == 1
+    assert capabilities[0]["type"] == "other"
+    assert capabilities[0]["scope"] == "https://example.test/admin"
+    assert capabilities[0]["value_ref"] == fact["id"]
+
+
 def test_capability_api_deduplicates_by_type_scope_and_value_ref(client):
     project_id = project(client)
     body = {
