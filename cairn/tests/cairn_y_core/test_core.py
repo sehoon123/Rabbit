@@ -237,6 +237,33 @@ class _ExecuteDriver:
     def build_execute(self, worker, prompt, session):
         return SimpleNamespace(argv=["mock-worker"])
 
+    def extract_response_text(self, stdout, stderr):
+        return stdout
+
+
+class _CompletedExecuteProcess:
+    def __init__(self, stdout):
+        self.stdout = stdout
+
+    def start(self):
+        pass
+
+    def communicate(self, timeout):
+        return SimpleNamespace(
+            returncode=0, timed_out=False, cancelled=False, stdout=self.stdout, stderr="",
+        )
+
+
+class _CompletedExecuteManager:
+    def __init__(self, stdout):
+        self.process = _CompletedExecuteProcess(stdout)
+
+    def ensure_running(self, project_id):
+        return project_id
+
+    def build_exec_process(self, *args, **kwargs):
+        return self.process
+
 
 class _ServerReleaseClient:
     def __init__(self, server):
@@ -248,6 +275,82 @@ class _ServerReleaseClient:
             headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
             json={"worker": worker},
         )
+
+
+class _ServerExecuteClient(_ServerReleaseClient):
+    def publish_fact(
+        self, project_id, step_id, description, kind, source_fact_ids, artifact_ids,
+        identity, idempotency_key, test_result=None, test=None,
+    ):
+        response = self.server.post(
+            f"/projects/{project_id}/steps/{step_id}/facts",
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
+            json={
+                "description": description,
+                "kind": kind,
+                "source_fact_ids": source_fact_ids,
+                "artifact_ids": artifact_ids,
+                "test_result": test_result,
+                "test": test,
+            },
+        )
+        return SimpleNamespace(ok=response.is_success, data=SimpleNamespace(**response.json()))
+
+    def finish_step(self, project_id, step_id, outcome_fact_id, identity, idempotency_key):
+        response = self.server.post(
+            f"/projects/{project_id}/steps/{step_id}/finish",
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
+            json={"outcome_fact_id": outcome_fact_id},
+        )
+        return SimpleNamespace(ok=response.is_success, data=response.json())
+
+
+def test_execute_preserves_not_observed_result_and_test_metadata(client, monkeypatch):
+    project_id = project(client)
+    step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "bounded check", "creator": "planner"
+    }).json()
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-1"}
+    )
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    monkeypatch.setattr(execute_task, "get_driver", lambda *args: _ExecuteDriver())
+    model_result = (
+        '{"accepted":true,"data":{"description":"Header was absent",'
+        '"test_result":"not_observed","test":{"key":"header-check",'
+        '"question":"Was the header present?","method":"Inspect the response",'
+        '"condition_fact_ids":["origin"]},"finding":{"title":"Missing header",'
+        '"description":"The response omitted the header","severity":"low"}}}'
+    )
+
+    outcome = execute_task.run_execute_task(
+        SimpleNamespace(
+            runtime=SimpleNamespace(prompt_group="mock", execution="local"),
+            tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1)),
+        ),
+        _ServerExecuteClient(client),
+        _CompletedExecuteManager(model_result),
+        SimpleNamespace(project=SimpleNamespace(id=project_id)),
+        "facts: []\n",
+        SimpleNamespace(id=step["id"], description=step["description"]),
+        SimpleNamespace(type="mock", env={}, name="worker-1"),
+        identity=identity,
+    )
+
+    assert outcome == "success"
+    fact = next(
+        item for item in client.get(f"/projects/{project_id}").json()["facts"]
+        if item["producer_step_id"] == step["id"]
+    )
+    assert fact["kind"] == "negative_result"
+    assert fact["test_result"] == "not_observed"
+    assert fact["source_fact_ids"] == ["origin"]
+    assert fact["test_key"] == "header-check"
+    assert fact["test_question"] == "Was the header present?"
+    assert fact["test_method"] == "Inspect the response"
+    assert fact["test_condition_fact_ids"] == ["origin"]
+    assert fact["description"].startswith("Header was absent\n\nFinding:\n")
+    assert '"title": "Missing header"' in fact["description"]
 
 
 def test_execute_start_failure_releases_step_and_allows_reclaim(client, monkeypatch):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
@@ -44,9 +45,30 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 kind, data = validate_execute_payload(parse_json_output(driver.extract_response_text(result.stdout, result.stderr)))
                 if kind == "rejected":
                     return "rejected"
+                test_result = data.get("test_result")
+                fact_kind = "observation"
+                if test_result == "not_observed":
+                    fact_kind = "negative_result"
+                elif test_result == "execution_error":
+                    fact_kind = "execution_error"
+
+                test_data = data.get("test")
+                test = {
+                    "key": test_data.get("key"),
+                    "question": test_data.get("question"),
+                    "method": test_data.get("method"),
+                    "condition_fact_ids": test_data.get("condition_fact_ids", []),
+                } if isinstance(test_data, dict) else None
+                source_fact_ids = test["condition_fact_ids"] if test else []
+
+                description = data["description"]
+                finding = data.get("finding")
+                if isinstance(finding, dict):
+                    description += "\n\nFinding:\n" + json.dumps(finding, ensure_ascii=False, sort_keys=True)
+
                 published = client.publish_fact(
-                    project.project.id, step.id, data["description"], "observation", [], [], identity,
-                    "fact-" + uuid.uuid4().hex,
+                    project.project.id, step.id, description, fact_kind, source_fact_ids, [], identity,
+                    "fact-" + uuid.uuid4().hex, test_result=test_result, test=test,
                 )
                 if not published.ok:
                     return "failed"
