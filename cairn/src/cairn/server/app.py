@@ -16,7 +16,10 @@ from cairn.server.routers import artifacts, auth, facts, goals, hints, projects,
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    db.configure(db.DEFAULT_DB)
+    # The CLI serve command configures the database path before starting
+    # uvicorn. Do not override it here — doing so would silently switch the
+    # server to the default Cairn database instead of the operator-specified
+    # Rabbit database.
     yield
 
 
