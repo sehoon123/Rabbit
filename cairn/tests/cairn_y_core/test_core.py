@@ -8,7 +8,8 @@ from cairn.dispatcher.contracts import validate_decide_payload, validate_execute
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.tasks import execute as execute_task
 from cairn.server import db
-from cairn.server.app import app
+from cairn.server.app import _static_cache_control, app
+from cairn.server.routers import web_api
 from conftest import configure_authenticated_test_client
 
 
@@ -24,6 +25,58 @@ def project(client):
     response = client.post("/projects", json={"title": "p", "origin": "o", "goal": "g"})
     assert response.status_code == 201
     return response.json()["project"]["id"]
+
+
+def test_product_accuracy_endpoints_do_not_report_uncollected_values_as_zero(client):
+    project_id = project(client)
+
+    batch = client.post(
+        "/api/vulnerabilities/batch/status",
+        json={"ids": ["fact-1"], "status": "confirmed"},
+    )
+    assert batch.status_code == 200
+    assert batch.json() == {
+        "accepted": False,
+        "error": "Review status persistence is not supported",
+    }
+
+    campaign = client.get(f"/api/projects/{project_id}/campaign")
+    assert campaign.status_code == 200
+    assert campaign.json()["counts"]["high_value_vulnerabilities"] is None
+
+
+def test_worker_db_failure_reports_unknown_status(monkeypatch):
+    monkeypatch.setattr(
+        web_api,
+        "_configured_workers",
+        lambda: [{"name": "worker-1", "type": "pi", "enabled": True}],
+    )
+
+    def unavailable_connection():
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(web_api.db, "get_conn", unavailable_connection)
+
+    workers = web_api.list_workers()
+    assert workers[0]["status"] == "unknown"
+    assert web_api.workers_observability() == {
+        "summary": {
+            "total": 1,
+            "online": None,
+            "busy": None,
+            "idle": None,
+            "offline": None,
+        }
+    }
+
+
+def test_static_cache_control_is_immutable_only_for_hashed_js_and_css():
+    immutable = "public, max-age=31536000, immutable"
+    assert _static_cache_control("/static/app.0123abcd.js") == immutable
+    assert _static_cache_control("/static/app.0123abcd.css") == immutable
+    assert _static_cache_control("/static/app.js") == "no-cache"
+    assert _static_cache_control("/static/index.html") == "no-cache"
+    assert _static_cache_control("/static/logo.0123abcd.png") == "no-cache"
 
 
 def test_project_goal_hint_and_fact_graph_crud(client):

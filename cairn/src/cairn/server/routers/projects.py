@@ -274,9 +274,9 @@ def _execution_trace_document(row) -> dict:
         "redaction": "credentials_removed",
         "complete": False,
         "summary": {
-            "parse_errors": 0,
+            "parse_errors": None,
             "phase_count": 1,
-            "tool_count": 0,
+            "tool_count": None,
             "truncated": False,
         },
         "phases": [
@@ -288,7 +288,7 @@ def _execution_trace_document(row) -> dict:
                 "cancel_reason": None,
                 "stream_truncated": False,
                 "event_lines": 0,
-                "parse_errors": 0,
+                "parse_errors": None,
                 "tools": [],
             }
         ],

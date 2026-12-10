@@ -299,8 +299,8 @@ def test_stopping_project_cancels_execution_and_releases_step(live_server) -> No
         document = trace.json()
         assert document["execution_kind"] == execution["execution_kind"]
         assert document["trace_created_at"] == execution["trace_created_at"]
-        assert document["summary"]["tool_count"] == 0
-        assert document["summary"]["parse_errors"] == 0
+        assert document["summary"]["tool_count"] is None
+        assert document["summary"]["parse_errors"] is None
         assert isinstance(document["phases"], list)
         assert all(isinstance(phase["tools"], list) for phase in document["phases"])
     finally:

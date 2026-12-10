@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
+import re
 
 from fastapi import Depends, FastAPI
 from fastapi.responses import FileResponse
@@ -35,6 +36,16 @@ app.include_router(web_api.router)
 for included in (projects.router, goals.router, steps.router, facts.router, hints.router, artifacts.router):
     app.include_router(included, dependencies=protected)
 
+
+_HASHED_ASSET_PATTERN = re.compile(r"\.[a-f0-9]{8,}\.(?:js|css)$")
+
+
+def _static_cache_control(path: str | Path) -> str:
+    if _HASHED_ASSET_PATTERN.search(str(path)):
+        return "public, max-age=31536000, immutable"
+    return "no-cache"
+
+
 static = Path(__file__).parent / "static"
 if static.exists():
     @app.get("/", include_in_schema=False)
@@ -47,7 +58,8 @@ if static.exists():
     class CachedStaticFiles(StaticFiles):
         def file_response(self, *args, **kwargs):
             response = super().file_response(*args, **kwargs)
-            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            path = kwargs.get("full_path", args[0] if args else "")
+            response.headers["Cache-Control"] = _static_cache_control(path)
             return response
 
     app.mount("/static", CachedStaticFiles(directory=static), name="static")

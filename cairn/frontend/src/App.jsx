@@ -1336,28 +1336,36 @@ function DashboardPage({ runAction, setToast }) {
   const workerCounts = useMemo(() => {
     if (workerObservability?.summary) {
       return {
-        total: workerObservability.summary.total || 0,
-        online: workerObservability.summary.online || 0,
-        running: workerObservability.summary.busy || 0,
-        idle: workerObservability.summary.idle || 0,
-        offline: workerObservability.summary.offline || 0,
+        total: workerObservability.summary.total ?? 0,
+        online: workerObservability.summary.online,
+        running: workerObservability.summary.busy,
+        idle: workerObservability.summary.idle,
+        offline: workerObservability.summary.offline,
       };
     }
-    return workers.reduce(
+    const counts = workers.reduce(
       (acc, worker) => {
         acc.total += 1;
+        if (worker.status === "unknown") acc.statusAvailable = false;
         if (worker.status === "busy") acc.running += 1;
         if (worker.status === "idle") acc.idle += 1;
         if (worker.status === "idle" || worker.status === "busy") acc.online += 1;
-        else acc.offline += 1;
+        else if (worker.status === "offline") acc.offline += 1;
         return acc;
       },
-      { total: 0, online: 0, running: 0, idle: 0, offline: 0 },
+      { total: 0, online: 0, running: 0, idle: 0, offline: 0, statusAvailable: true },
     );
+    if (!counts.statusAvailable) {
+      counts.online = null;
+      counts.running = null;
+      counts.idle = null;
+      counts.offline = null;
+    }
+    return counts;
   }, [workerObservability, workers]);
 
   const workerHighlights = useMemo(() => {
-    const rank = { busy: 0, idle: 1, offline: 2, disabled: 3 };
+    const rank = { busy: 0, idle: 1, offline: 2, disabled: 3, unknown: 4 };
     return [...workers]
       .sort((left, right) => {
         const rankDelta = (rank[left.status] ?? 99) - (rank[right.status] ?? 99);
@@ -1426,7 +1434,7 @@ function DashboardPage({ runAction, setToast }) {
               />
               <MetricCard
                 label={t("dashboard.onlineWorkers")}
-                value={workerCounts.online}
+                value={workerCounts.online ?? t("common.notCollected")}
                 tone="violet"
                 icon={Monitor}
                 description={t("dashboard.onlineWorkersHelp")}
@@ -1486,10 +1494,10 @@ function DashboardPage({ runAction, setToast }) {
                   <span>{t("dashboard.workerCount", { count: workerCounts.total })}</span>
                 </header>
                 <div className="dashboard-inline-stats">
-                  <MiniStat label={t("dashboard.online")} value={workerCounts.online} />
-                  <MiniStat label={t("workerStatus.busy")} value={workerCounts.running} />
-                  <MiniStat label={t("workerStatus.idle")} value={workerCounts.idle} />
-                  <MiniStat label={t("workerStatus.offline")} value={workerCounts.offline} />
+                  <MiniStat label={t("dashboard.online")} value={workerCounts.online ?? t("common.notCollected")} />
+                  <MiniStat label={t("workerStatus.busy")} value={workerCounts.running ?? t("common.notCollected")} />
+                  <MiniStat label={t("workerStatus.idle")} value={workerCounts.idle ?? t("common.notCollected")} />
+                  <MiniStat label={t("workerStatus.offline")} value={workerCounts.offline ?? t("common.notCollected")} />
                 </div>
                 {workerHighlights.length === 0 ? (
                   <p className="analysis-empty">{t("dashboard.noWorkerData")}</p>
@@ -3713,8 +3721,8 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title }) {
                           <Badge tone={document.complete ? "success" : "warning"}>
                             {document.complete ? t("trace.complete") : t("trace.partial")}
                           </Badge>
-                          <span>{t("trace.toolCount")}: {document.summary.tool_count}</span>
-                          <span>{t("trace.parseErrorCount")}: {document.summary.parse_errors}</span>
+                          <span>{t("trace.toolCount")}: {document.summary.tool_count ?? t("common.notCollected")}</span>
+                          <span>{t("trace.parseErrorCount")}: {document.summary.parse_errors ?? t("common.notCollected")}</span>
                           <span>{t("trace.redaction")}: {document.redaction}</span>
                         </div>
                         {document.phases.map((phase, phaseIndex) => (
@@ -4156,7 +4164,7 @@ function ProjectCampaignPanel({ campaign }) {
       <p className="project-campaign-lead">{campaign.lead}</p>
       <p className="project-campaign-summary">{campaign.summary}</p>
       <div className="detail-grid project-campaign-stats">
-        <MiniStat label={t("campaign.highValueVulnerabilities")} value={campaign.counts.high_value_vulnerabilities} />
+        <MiniStat label={t("campaign.highValueVulnerabilities")} value={campaign.counts.high_value_vulnerabilities ?? t("common.notCollected")} />
         <MiniStat label={t("campaign.openSteps")} value={campaign.counts.open_steps} />
         <MiniStat label={t("campaign.blockers")} value={campaign.blockers.length} />
         <MiniStat label={t("campaign.nextSteps")} value={campaign.next_steps.length} />
@@ -4559,12 +4567,17 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
       return;
     }
     const messageKey = status === "ignored" ? "vulnerabilities.bulkIgnored" : "vulnerabilities.bulkConfirmed";
-    await runAction({ messageKey }, () =>
+    const result = await runAction(null, () =>
       apiRequest("/api/vulnerabilities/batch/status", {
         method: "POST",
         body: { ids: selectedIds, status },
       }),
     );
+    if (!result?.accepted) {
+      setToast({ type: "warning", messageKey: "vulnerabilities.reviewUnsupported" });
+      return;
+    }
+    setToast({ type: "success", messageKey });
     setSelectedIds([]);
     await load();
   };
@@ -6114,14 +6127,21 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
     });
   }, [configuredNames, statusByName, t, visibleWorkers]);
   const workerCounts = useMemo(() => {
-    const counts = { total: workerCards.length, online: 0, idle: 0, running: 0, offline: 0, disabled: 0, tasks: 0 };
+    const counts = { total: workerCards.length, online: 0, idle: 0, running: 0, offline: 0, disabled: 0, tasks: 0, statusAvailable: true };
     for (const card of workerCards) {
+      if (card.statusKey === "unknown") counts.statusAvailable = false;
       if (card.statusKey === "busy") counts.running += 1;
       if (card.statusKey === "idle") counts.idle += 1;
       if (card.statusKey === "idle" || card.statusKey === "busy") counts.online += 1;
       if (card.statusKey === "offline") counts.offline += 1;
       if (card.statusKey === "disabled") counts.disabled += 1;
       counts.tasks += card.live.tasks_completed || 0;
+    }
+    if (!counts.statusAvailable) {
+      counts.online = null;
+      counts.idle = null;
+      counts.running = null;
+      counts.offline = null;
     }
     return counts;
   }, [workerCards]);
@@ -6137,7 +6157,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
   );
   const filteredWorkers = useMemo(() => {
     const keyword = searchTerm.trim().toLowerCase();
-    const rank = { busy: 0, idle: 1, offline: 2, disabled: 3 };
+    const rank = { busy: 0, idle: 1, offline: 2, disabled: 3, unknown: 4 };
     return workerCards
       .filter((card) => {
         if (statusFilter === "online" && !["idle", "busy"].includes(card.statusKey)) return false;
@@ -6319,9 +6339,9 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
         ) : (
           <>
             <div className="workers-overview-grid">
-              <WorkerOverviewCard tone="success" label={t("dashboard.onlineWorkers")} value={workerCounts.online} subtitle={t("dashboard.onlineWorkersHelp")} />
-              <WorkerOverviewCard tone="muted" label={t("worker.offlineWorkers")} value={workerCounts.offline} subtitle={t("worker.waitingRecovery")} />
-              <WorkerOverviewCard tone="info" label={t("worker.runningTasks")} value={workerCounts.running} subtitle={t("worker.runningTasksHelp")} />
+              <WorkerOverviewCard tone="success" label={t("dashboard.onlineWorkers")} value={workerCounts.online ?? t("common.notCollected")} subtitle={t("dashboard.onlineWorkersHelp")} />
+              <WorkerOverviewCard tone="muted" label={t("worker.offlineWorkers")} value={workerCounts.offline ?? t("common.notCollected")} subtitle={t("worker.waitingRecovery")} />
+              <WorkerOverviewCard tone="info" label={t("worker.runningTasks")} value={workerCounts.running ?? t("common.notCollected")} subtitle={t("worker.runningTasksHelp")} />
               <WorkerOverviewCard tone="violet" label={t("worker.totalTasks")} value={workerCounts.tasks} subtitle={t("worker.completedTasksHelp")} />
             </div>
             {observability && (
@@ -6332,10 +6352,10 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                     <span>{t("worker.liveLimits")}</span>
                   </header>
                   <div className="workers-observability-stats">
-                    <MiniStat label={t("worker.maxConcurrency")} value={observability.summary?.max_workers || 0} />
-                    <MiniStat label={t("worker.runningTasks")} value={observability.summary?.running_tasks || 0} />
-                    <MiniStat label={t("worker.runningProjects")} value={observability.summary?.running_projects || 0} />
-                    <MiniStat label={t("worker.projectConcurrencyLimit")} value={observability.summary?.max_project_workers || 0} />
+                    <MiniStat label={t("worker.maxConcurrency")} value={observability.summary?.max_workers} />
+                    <MiniStat label={t("worker.runningTasks")} value={observability.summary?.running_tasks} />
+                    <MiniStat label={t("worker.runningProjects")} value={observability.summary?.running_projects} />
+                    <MiniStat label={t("worker.projectConcurrencyLimit")} value={observability.summary?.max_project_workers} />
                   </div>
                 </section>
                 <section className="workers-observability-card">
@@ -6344,10 +6364,10 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                     <span>{t("worker.taskHistory")}</span>
                   </header>
                   <div className="workers-outcome-grid">
-                    <MiniStat label={outcomeLabel(t, "success")} value={observability.outcomes?.success || 0} />
-                    <MiniStat label={outcomeLabel(t, "failed")} value={observability.outcomes?.failed || 0} />
-                    <MiniStat label={outcomeLabel(t, "rejected")} value={observability.outcomes?.rejected || 0} />
-                    <MiniStat label={outcomeLabel(t, "released")} value={observability.outcomes?.released || 0} />
+                    <MiniStat label={outcomeLabel(t, "success")} value={observability.outcomes?.success} />
+                    <MiniStat label={outcomeLabel(t, "failed")} value={observability.outcomes?.failed} />
+                    <MiniStat label={outcomeLabel(t, "rejected")} value={observability.outcomes?.rejected} />
+                    <MiniStat label={outcomeLabel(t, "released")} value={observability.outcomes?.released} />
                   </div>
                 </section>
                 <section className="workers-observability-card">
@@ -6425,7 +6445,7 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
                     onClick={() => setStatusFilter(tab.key)}
                   >
                     <span>{tab.label}</span>
-                    <strong>{tab.count}</strong>
+                    <strong>{tab.count ?? t("common.notCollected")}</strong>
                   </button>
                 ))}
               </div>

@@ -79,7 +79,8 @@ test("trace list and document errors are deferred and raw trace evidence stays o
   assert.match(history, /\bresolveLocalizedMessage\(errors\[trace\.execution_id\], t\)/);
   assert.doesNotMatch(history, /\bt\(\s*(?:"[^"]*"\s*,[^)]*?\b)?(?:trace|document|phase|tool)\./);
   for (const [field, fallback] of [["trace.execution_id", ""], ["trace.worker", ""], ["document.redaction", ""],
-    ["document.summary.tool_count", ""], ["document.summary.parse_errors", ""],
+    ["document.summary.tool_count", '\\s*\\?\\?\\s*t\\("common\\.notCollected"\\)'],
+    ["document.summary.parse_errors", '\\s*\\?\\?\\s*t\\("common\\.notCollected"\\)'],
     ["phase.returncode", '\\s*\\?\\?\\s*"—"'], ["phase.cancel_reason", ""], ["tool.name", ""], ["tool.call_id", ""]]) {
     assert.match(history, new RegExp(`\\{\\s*${field.replaceAll(".", "\\.")}${fallback}\\s*\\}`), field);
   }

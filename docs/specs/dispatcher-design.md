@@ -1,5 +1,7 @@
 # Rabbit Dispatcher 设计
 
+> **历史说明：** This document predates the Cairn-core simplification. See README.md for current behavior.
+
 ## 定位
 
 Rabbit Dispatcher 是项目执行控制面。它不负责保存协议真相，真相仍在 Rabbit Server；Dispatcher 负责把项目状态转成可执行任务，把任务交给 Worker，并把 Worker 的结构化输出写回 Server。
@@ -78,7 +80,7 @@ Dispatcher 解决的问题：
 1. Dispatcher 先 claim 目标 Step。
 2. claim 成功后启动 Worker。
 3. Worker 输出结论描述和可选 Finding。
-4. Dispatcher 通过 conclude 把结论写成 Fact 并结束该 Step。
+4. Dispatcher 校验并写回结构化执行结果。
 5. 如果失败或超时，Dispatcher 释放 Step 或等待 Server 超时回收。
 
 ## 调度循环
@@ -155,11 +157,8 @@ Worker 必须输出 Dispatcher 可解析的 JSON。Dispatcher 只接受明确结
 
 - `decide.timeout`
 - `execute.timeout`
-- `execute.conclude_timeout`
 
-`execute` 有两阶段模式：主阶段失败或超时后，Dispatcher 让同一 session 进入 conclude 阶段，尽量把已确认信息整理成 Fact。
-
-`decide` 不做二阶段收尾。它失败就放弃本轮，避免写入不可靠的全局判断。
+任务失败或超时后由当前调度与 Server 协议处理，不再启动单独的二阶段收尾任务。
 
 ## 配置模型
 
@@ -182,7 +181,6 @@ tasks:
     max_steps: 3
   execute:
     timeout: 300
-    conclude_timeout: 90
 
 workers:
   - name: "glm-5.3-1"
@@ -201,7 +199,7 @@ Dispatcher 应记录这些事件：
 - 容器创建、启动、停止和删除。
 - Worker 健康检查结果。
 - 任务派发、完成、失败和超时。
-- claim、release、conclude、complete 写回结果。
+- claim、release、complete 等协议写回结果。
 - 项目状态变化导致的取消和清理。
 
 稳定轮询和正常 heartbeat 不需要刷屏，避免日志被噪声淹没。

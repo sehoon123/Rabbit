@@ -53,6 +53,7 @@ def _configured_workers() -> list[dict]:
 
 def _dispatch_workers() -> list[dict]:
     """Read worker definitions and overlay actual execution status."""
+    status_available = True
     try:
         with db.get_conn() as conn:
             active = {
@@ -64,13 +65,15 @@ def _dispatch_workers() -> list[dict]:
             }
     except Exception:
         active = {}
+        status_available = False
     return [
         {
             "name": worker.get("name", "unknown"),
             "type": worker.get("type", "pi"),
             "enabled": worker.get("enabled", True),
             "status": (
-                "busy" if worker.get("name") in active
+                "unknown" if not status_available
+                else "busy" if worker.get("name") in active
                 else "idle" if worker.get("enabled", True) else "disabled"
             ),
             "task_types": worker.get("task_types", []),
@@ -96,10 +99,29 @@ def list_workers():
 @router.get("/workers/observability")
 def workers_observability():
     workers = _dispatch_workers()
-    busy = sum(1 for w in workers if w["status"] == "busy")
-    idle = sum(1 for w in workers if w["status"] == "idle")
+    status_available = all(worker["status"] != "unknown" for worker in workers)
+    if not status_available:
+        return {
+            "summary": {
+                "total": len(workers),
+                "online": None,
+                "busy": None,
+                "idle": None,
+                "offline": None,
+            }
+        }
+    busy = sum(1 for worker in workers if worker["status"] == "busy")
+    idle = sum(1 for worker in workers if worker["status"] == "idle")
     online = busy + idle
-    return {"summary": {"total": len(workers), "online": online, "busy": busy, "idle": idle, "offline": len(workers) - online}}
+    return {
+        "summary": {
+            "total": len(workers),
+            "online": online,
+            "busy": busy,
+            "idle": idle,
+            "offline": len(workers) - online,
+        }
+    }
 
 
 @router.get("/workers/config")
@@ -240,7 +262,7 @@ class VulnBatchBody(BaseModel):
 
 @router.post("/vulnerabilities/batch/status")
 def vuln_batch_status(body: VulnBatchBody):
-    return {"accepted": True, "updated": len(body.ids)}
+    return {"accepted": False, "error": "Review status persistence is not supported"}
 
 
 @router.get("/vulnerabilities/export-records")
@@ -409,7 +431,7 @@ def project_campaign(project_id: str):
             "open_steps": len(open_steps),
             "total_steps": len(step_rows),
             "total_facts": fact_count,
-            "high_value_vulnerabilities": 0,
+            "high_value_vulnerabilities": None,
         },
         "top_findings": [],
         "blockers": [],

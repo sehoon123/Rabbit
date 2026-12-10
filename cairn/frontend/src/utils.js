@@ -19,6 +19,7 @@ export const STATUS_META = Object.freeze({
   busy: { tone: "success" },
   offline: { tone: "danger" },
   disabled: { tone: "muted" },
+  unknown: { tone: "warning" },
 });
 
 const GOAL_STATUS_TONES = Object.freeze({
@@ -35,7 +36,7 @@ const LABEL_KEYS = Object.freeze({
   project: { active: "projectStatus.active", stopped: "projectStatus.stopped", completed: "projectStatus.completed" },
   goal: { achieved: "goalStatus.achieved", in_progress: "goalStatus.in_progress", blocked: "goalStatus.blocked", completed: "goalStatus.completed", active: "goalStatus.active" },
   step: { pending: "stepStatus.pending", in_progress: "stepStatus.in_progress", completed: "stepStatus.completed", failed: "stepStatus.failed", abandoned: "stepStatus.abandoned", concluded: "stepStatus.concluded", unclaimed: "stepStatus.unclaimed" },
-  worker: { idle: "workerStatus.idle", busy: "workerStatus.busy", offline: "workerStatus.offline", disabled: "workerStatus.disabled" },
+  worker: { idle: "workerStatus.idle", busy: "workerStatus.busy", offline: "workerStatus.offline", disabled: "workerStatus.disabled", unknown: "workerStatus.unknown" },
   confidence: { confirmed: "confidence.confirmed", supported: "confidence.supported", tentative: "confidence.tentative", unverified: "confidence.unverified" },
   testResult: { supported: "testResult.supported", not_observed: "testResult.not_observed", inconclusive: "testResult.inconclusive", execution_error: "testResult.execution_error" },
   source: { vulnerability: "source.vulnerability", fact: "source.fact", hint: "source.hint" },

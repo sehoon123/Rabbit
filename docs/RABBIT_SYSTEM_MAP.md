@@ -1,5 +1,7 @@
 # Rabbit 系统说明与代码导航
 
+> **历史说明：** This document predates the Cairn-core simplification. See README.md for current behavior. 文中已删除组件的描述仅供历史参考。
+
 核对日期：2026-09-30（§3 镜像构建说明于 2026-10-10 按当前 Dockerfile 修正）。对象：`/Users/rabbit/Desktop/Rabbit`，服务入口 `http://127.0.0.1:8000/`。
 
 本文依据当前源码、运行容器、只读数据库统计和 Dispatcher 状态编写。文档中的运行统计是本次观察快照，不是固定业务配置。本次未启动新的测试项目、未重新执行完整测试套件、未进行逐行安全审计，也未修改业务代码。本文不包含 API Key、会话 Token 或目标详细数据。

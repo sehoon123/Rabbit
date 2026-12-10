@@ -110,7 +110,7 @@ test("closed runtime labels and descriptor selections have keys in both dictiona
     [projectStatusLabel, ["active", "stopped", "completed"]],
     [goalStatusLabel, ["achieved", "in_progress", "blocked", "completed", "active"]],
     [stepStatusLabel, ["pending", "in_progress", "completed", "failed", "abandoned", "concluded", "unclaimed"]],
-    [workerStatusLabel, ["idle", "busy", "offline", "disabled"]],
+    [workerStatusLabel, ["idle", "busy", "offline", "disabled", "unknown"]],
     [confidenceLabel, ["confirmed", "supported", "tentative", "unverified"]],
     [sourceLabel, ["vulnerability", "fact", "hint"]],
     [healthLabel, ["error", "warning", "normal", "ok"]],
