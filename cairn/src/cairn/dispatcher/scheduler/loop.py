@@ -181,8 +181,7 @@ class DispatcherLoop:
                 continue
             if summary.status != "active" or len(project_tasks) >= self.config.runtime.max_project_workers:
                 continue
-            if any(task.task_type == "decide" for task in project_tasks):
-                continue
+            decide_in_flight = any(task.task_type == "decide" for task in project_tasks)
             project = self.client.get_project(summary.id)
             capabilities = self.client.list_capabilities(summary.id)
             step_retry_counts = getattr(self, "_step_retry_count", {})
@@ -220,10 +219,10 @@ class DispatcherLoop:
             ) >= STARVATION_COOLDOWN_SECS
             needs_decide = (
                 not project.steps
-                or (not open_steps and self.last_decided.get(summary.id) != signature)
+                or (not claimable and self.last_decided.get(summary.id) != signature)
                 or starving
             )
-            if needs_decide:
+            if needs_decide and not decide_in_flight:
                 retry_map = getattr(self, "_decide_retry_at", {})
                 retry_at = retry_map.get(summary.id, 0)
                 if retry_at and time.monotonic() < retry_at:

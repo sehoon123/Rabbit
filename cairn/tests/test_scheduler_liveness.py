@@ -4,10 +4,12 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 
 from cairn.dispatcher.models import RunningTask
+from cairn.dispatcher.prompting import build_decision_context
 from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.scheduler import loop as loop_module
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
+from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta, Step
 
 
 DECISION_HEADERS = {
@@ -185,3 +187,100 @@ def test_failed_step_reclaim_uses_exponential_backoff_with_cap(monkeypatch) -> N
     now[0] = 160.0
     loop._dispatch()
     assert loop.client.step_claims == 1
+
+
+def test_signature_change_dispatches_decide_only_when_no_step_is_claimable(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+
+    claimed_project = _project()
+    claimed_project.steps[0].worker = "execute-worker"
+    claimed_loop = _loop(claimed_project, task_type="decide")
+    claimed_loop._dispatch()
+
+    assert claimed_loop.client.decide_claims == 1
+
+    unclaimed_loop = _loop(_project(), task_type="decide")
+    unclaimed_loop._dispatch()
+
+    assert unclaimed_loop.client.decide_claims == 0
+
+
+def test_claimable_step_dispatches_while_decide_is_in_flight(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_execute_context", lambda *args, **kwargs: "graph")
+    loop = _loop(_project(), task_type="execute")
+    loop.config.runtime.max_workers = 2
+    loop.config.runtime.max_project_workers = 2
+    decide_future: Future[str] = Future()
+    loop.futures[decide_future] = RunningTask(
+        "project-1", "decide", "decide-worker", TaskCancellation(),
+    )
+
+    loop._dispatch()
+
+    assert loop.client.step_claims == 1
+    assert len(loop.futures) == 2
+
+
+def test_needs_decide_does_not_dispatch_second_decide_while_one_is_in_flight() -> None:
+    project = _project()
+    project.steps[0].worker = "execute-worker"
+    loop = _loop(project, task_type="decide")
+    loop.config.runtime.max_workers = 2
+    loop.config.runtime.max_project_workers = 2
+    decide_future: Future[str] = Future()
+    loop.futures[decide_future] = RunningTask(
+        "project-1", "decide", "decide-worker", TaskCancellation(),
+    )
+
+    loop._dispatch()
+
+    assert loop.client.decide_claims == 0
+    assert list(loop.futures) == [decide_future]
+
+
+def test_decision_context_separates_unclaimed_and_in_flight_steps() -> None:
+    unclaimed_step = Step(
+        id="s001",
+        from_=["origin"],
+        description="waiting marker alpha",
+        creator="planner",
+        created_at="2026-01-01T00:00:00Z",
+    )
+    project = ProjectDetail(
+        project=ProjectMeta(
+            id="project-1",
+            title="Pipeline",
+            status="active",
+            created_at="2026-01-01T00:00:00Z",
+        ),
+        facts=[Fact(id="origin", description="initial fact")],
+        steps=[unclaimed_step],
+        goals=[Goal(
+            id="g001",
+            description="Run the pipeline",
+            created_at="2026-01-01T00:00:00Z",
+        )],
+        hints=[],
+    )
+
+    unclaimed_context = build_decision_context(project)
+    assert "# Open Steps (unclaimed — available for workers)" in unclaimed_context
+    assert "# Steps in flight" not in unclaimed_context
+
+    project.steps.append(Step(
+        id="s002",
+        from_=["origin"],
+        description="running marker beta",
+        creator="planner",
+        worker="execute-worker",
+        created_at="2026-01-01T00:01:00Z",
+    ))
+    mixed_context = build_decision_context(project)
+    unclaimed_header = mixed_context.index("# Open Steps (unclaimed — available for workers)")
+    in_flight_header = mixed_context.index(
+        "# Steps in flight (claimed by a worker — running now, outcome pending)"
+    )
+    findings_header = mixed_context.index("# Findings")
+
+    assert unclaimed_header < mixed_context.index("waiting marker alpha") < in_flight_header
+    assert in_flight_header < mixed_context.index("running marker beta") < findings_header

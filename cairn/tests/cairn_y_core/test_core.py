@@ -201,6 +201,47 @@ def test_execution_claim_running_publish_finish(client):
     assert finished.status_code == 200 and finished.json()["to"] == fact.json()["id"]
 
 
+def test_abandoning_concluded_step_is_noop(client):
+    project_id = project(client)
+    step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "completed work", "creator": "planner"
+    }).json()
+    concluded_at = "2026-01-01T00:00:00Z"
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE steps SET concluded_at=? WHERE project_id=? AND id=?",
+            (concluded_at, project_id, step["id"]),
+        )
+
+    response = client.patch(
+        f"/projects/{project_id}/steps/{step['id']}", json={"abandoned": True}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["abandoned"] is False
+    assert response.json()["concluded_at"] == concluded_at
+
+
+def test_claimed_unconcluded_step_can_still_be_abandoned(client):
+    project_id = project(client)
+    step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "running work", "creator": "planner"
+    }).json()
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "pi"}
+    )
+    assert claim.status_code == 200
+
+    response = client.patch(
+        f"/projects/{project_id}/steps/{step['id']}", json={"abandoned": True}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["worker"] == "pi"
+    assert response.json()["concluded_at"] is None
+    assert response.json()["abandoned"] is True
+
+
 def test_late_finish_does_not_resurrect_abandoned_step(client):
     project_id = project(client)
     made = client.post(f"/projects/{project_id}/steps", json={

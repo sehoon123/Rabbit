@@ -326,10 +326,20 @@ def build_decision_context(
         "Active Goals",
         [goal.model_dump(by_alias=True, mode="json", exclude_none=True) for goal in active_goals],
     )
-    steps_section = _decision_section(
-        "Open Steps (claimable)",
-        [step.model_dump(by_alias=True, mode="json", exclude_none=True) for step in open_steps],
-    )
+    unclaimed = [step for step in open_steps if not step.worker]
+    claimed = [step for step in open_steps if step.worker]
+    step_sections = []
+    if unclaimed:
+        step_sections.append(_decision_section(
+            "Open Steps (unclaimed — available for workers)",
+            [step.model_dump(by_alias=True, mode="json", exclude_none=True) for step in unclaimed],
+        ))
+    if claimed:
+        step_sections.append(_decision_section(
+            "Steps in flight (claimed by a worker — running now, outcome pending)",
+            [step.model_dump(by_alias=True, mode="json", exclude_none=True) for step in claimed],
+        ))
+    steps_section = "\n".join(step_sections)
     finding_lines = ["# Findings"]
     for finding in project.findings:
         line = f"- {finding.title}"
