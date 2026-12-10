@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -115,6 +117,101 @@ def _dispatch_workers() -> list[dict]:
 
 PI_SESSION_ROOT = Path("/tmp/cairn-pi")
 
+PROGRESS_RE = re.compile(
+    r"^\[(?P<mark>[.*+!])\]\s+(?P<done>\d+)/(?P<total>\d+)\s+(?P<rate>[\d.]+)/s"
+)
+_SLEEP_RE = re.compile(r"\bsleep\s+(\d+(?:\.\d+)?)")
+
+
+def summarize_output(text: str, max_tail_lines: int = 6, max_chars: int = 600) -> dict:
+    """Keep the newest log lines and separately extract the newest progress sample."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    progress = None
+    for line in reversed(lines):
+        match = PROGRESS_RE.match(line)
+        if match:
+            done = int(match["done"])
+            total = int(match["total"])
+            rate = float(match["rate"])
+            progress = {
+                "line": line,
+                "done": done,
+                "total": total,
+                "rate_per_s": rate,
+                "percent": round(100.0 * done / max(1, total), 1),
+                "eta_seconds": int((total - done) / max(0.1, rate)),
+            }
+            break
+    tail = "\n".join(lines[-max_tail_lines:])[-max_chars:]
+    return {
+        "tail": tail,
+        "total_chars": len(text),
+        "line_count": len(lines),
+        "truncated": len(text) > len(tail),
+        "progress": progress,
+        "is_error": "Command exited with code" in text,
+    }
+
+
+def classify_error(text: str, is_error: bool) -> str:
+    if "Command timed out after" in text:
+        return "blind_window"
+    if not is_error and "Command exited with code" not in text:
+        return "none"
+    if "No such file or directory" in text or "cannot access" in text:
+        return "noise"
+    if "Traceback" in text or "command not found" in text:
+        return "bug"
+    if "NETERR" in text or "Connection" in text:
+        return "infra"
+    return "nonzero_exit"
+
+
+def _iso_datetime(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _age_seconds(value: object, now: datetime) -> int | None:
+    parsed = _iso_datetime(value)
+    if parsed is None:
+        return None
+    return max(0, int((now - parsed).total_seconds()))
+
+
+def _tool_arguments(item: dict) -> dict | str:
+    value = item.get("arguments", item.get("input", {}))
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+            return decoded if isinstance(decoded, (dict, str)) else str(decoded)
+        except json.JSONDecodeError:
+            return value
+    return value if isinstance(value, dict) else str(value)
+
+
+def _command_summary(arguments: dict | str) -> str:
+    if isinstance(arguments, dict):
+        value = arguments.get("command") or arguments.get("path")
+        if value is None and arguments:
+            value = next(iter(arguments.values()))
+    else:
+        value = arguments
+    return " ".join(str(value or "").split())[:200]
+
+
+def _event_base(line_number: int, content_index: int, data: dict, message: dict | None = None) -> dict:
+    message = message or {}
+    return {
+        "id": f"{line_number}:{content_index}",
+        "timestamp": data.get("timestamp") or message.get("timestamp"),
+        "durationMs": message.get("durationMs", data.get("durationMs")),
+    }
+
 
 @router.get("/workers")
 def list_workers():
@@ -122,8 +219,8 @@ def list_workers():
 
 
 @router.get("/workers/{worker_name}/session")
-def worker_session(worker_name: str):
-    """Return the latest Pi session events for a worker."""
+def worker_session(worker_name: str, limit: int = 60):
+    """Return classified events and current state from the latest Pi session."""
     if worker_name in {".", ".."} or Path(worker_name).name != worker_name:
         return {"events": [], "error": "no session directory"}
     session_dir = PI_SESSION_ROOT / worker_name / "sessions"
@@ -136,54 +233,269 @@ def worker_session(worker_name: str):
 
     latest = files[-1]
     events: list[dict] = []
+    pending_calls: dict[str, dict] = {}
+    latest_progress: dict | None = None
+    latest_thinking: dict | None = None
+    latest_assistant_text: dict | None = None
+    last_message_role: str | None = None
+    started_at = None
+    cwd = ""
+    model = None
+    thinking_level = None
+    message_count = 0
+    tool_call_count = 0
+    tool_error_count = 0
+    thinking_count = 0
+    parse_warning = None
+    last_record_timestamp = None
+
     try:
         with latest.open(encoding="utf-8") as session_file:
             lines = session_file.readlines()
-        for line in lines:
-            data = json.loads(line)
-            event_type = data.get("type", "?")
+        for line_number, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError as exc:
+                # A producer can be observed between writing the final record and newline.
+                if line_number == len(lines):
+                    parse_warning = "latest record is incomplete"
+                    continue
+                parse_warning = f"record {line_number} could not be read: {exc.msg}"
+                continue
+
+            record_timestamp = data.get("timestamp")
+            if record_timestamp:
+                last_record_timestamp = record_timestamp
+            event_type = data.get("type")
             if event_type == "session":
-                events.append({"type": "session", "cwd": data.get("cwd", "")})
-            elif event_type == "message":
-                message = data.get("message", {})
-                role = message.get("role", "?")
-                content = message.get("content", [])
-                for item in content:
-                    if not isinstance(item, dict):
-                        continue
-                    if item.get("type") == "text" and item.get("text"):
-                        output_type = "toolResult" if role == "toolResult" else "text"
-                        events.append({
-                            "type": output_type,
-                            "role": role,
-                            "text": item["text"][:500],
-                        })
-                    elif item.get("type") == "toolUse":
-                        events.append({
-                            "type": "toolUse",
-                            "role": role,
-                            "name": item.get("name", "?"),
-                            "input": str(item.get("input", {}))[:200],
-                        })
-                    elif item.get("type") == "toolResult":
-                        text = "".join(
-                            nested.get("text", "")
-                            for nested in item.get("content", [])
-                            if isinstance(nested, dict)
-                        )
-                        events.append({
-                            "type": "toolResult",
-                            "role": role,
-                            "text": text[:500],
-                        })
-    except Exception as exc:
+                started_at = record_timestamp
+                cwd = data.get("cwd", "")
+                events.append({
+                    **_event_base(line_number, 0, data),
+                    "kind": "session_start",
+                    "cwd": cwd,
+                })
+                continue
+            if event_type == "model_change":
+                model = data.get("modelId")
+                continue
+            if event_type == "thinking_level_change":
+                thinking_level = data.get("thinkingLevel")
+                continue
+            if event_type != "message":
+                continue
+
+            message_count += 1
+            message = data.get("message", {})
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role", "unknown")
+            last_message_role = role
+            content = message.get("content", [])
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            if not isinstance(content, list):
+                continue
+
+            for content_index, item in enumerate(content):
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get("type")
+                base = _event_base(line_number, content_index, data, message)
+
+                if item_type == "thinking" and item.get("thinking"):
+                    full_text = str(item["thinking"])
+                    event = {
+                        **base,
+                        "kind": "thinking",
+                        "role": role,
+                        "text": full_text[:400],
+                        "total_chars": len(full_text),
+                        "truncated": len(full_text) > 400,
+                    }
+                    events.append(event)
+                    latest_thinking = event
+                    thinking_count += 1
+                    continue
+
+                if item_type in {"toolCall", "toolUse"}:
+                    arguments = _tool_arguments(item)
+                    command = _command_summary(arguments)
+                    call_id = item.get("id") or f"{line_number}:{content_index}"
+                    event = {
+                        **base,
+                        "kind": "tool_call",
+                        "role": role,
+                        "toolName": item.get("name", "unknown"),
+                        "toolCallId": call_id,
+                        "arguments": arguments,
+                        "command": command,
+                    }
+                    events.append(event)
+                    pending_calls[call_id] = event
+                    tool_call_count += 1
+                    continue
+
+                if item_type == "toolResult":
+                    nested = item.get("content", [])
+                    text = "".join(
+                        str(part.get("text", ""))
+                        for part in nested
+                        if isinstance(part, dict)
+                    )
+                    result_message = {
+                        **message,
+                        "toolName": item.get("toolName", message.get("toolName")),
+                        "toolCallId": item.get("toolCallId", message.get("toolCallId")),
+                        "isError": item.get("isError", message.get("isError", False)),
+                        "durationMs": item.get("durationMs", message.get("durationMs")),
+                    }
+                    base = _event_base(line_number, content_index, data, result_message)
+                elif item_type == "text" and role == "toolResult":
+                    text = str(item.get("text", ""))
+                    result_message = message
+                else:
+                    text = ""
+                    result_message = message
+
+                if (item_type == "toolResult" or role == "toolResult") and text:
+                    summary = summarize_output(text)
+                    error_class = classify_error(text, bool(result_message.get("isError")))
+                    call_id = result_message.get("toolCallId")
+                    event = {
+                        **base,
+                        "kind": "error" if error_class != "none" else "tool_result",
+                        "role": role,
+                        "toolName": result_message.get("toolName"),
+                        "toolCallId": call_id,
+                        "isError": bool(result_message.get("isError")),
+                        "durationMs": result_message.get("durationMs", base.get("durationMs")),
+                        "error_class": error_class,
+                        **summary,
+                    }
+                    events.append(event)
+                    if error_class != "none":
+                        tool_error_count += 1
+                    if call_id:
+                        pending_calls.pop(str(call_id), None)
+                    if summary["progress"]:
+                        latest_progress = {
+                            **summary["progress"],
+                            "observed_at": base.get("timestamp"),
+                            "source_tool_call_id": call_id,
+                        }
+                    continue
+
+                if item_type == "text" and item.get("text"):
+                    full_text = str(item["text"])
+                    is_json = False
+                    try:
+                        json.loads(full_text)
+                        is_json = True
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                    if role == "user" and len(full_text) > 1000:
+                        kind = "task_prompt"
+                        text = full_text
+                    elif role == "assistant" and (len(full_text) >= 1500 or is_json):
+                        kind = "final_answer"
+                        text = full_text
+                    else:
+                        kind = "assistant_text"
+                        text = full_text[:800]
+                    event = {
+                        **base,
+                        "kind": kind,
+                        "role": role,
+                        "text": text,
+                        "total_chars": len(full_text),
+                        "truncated": len(text) < len(full_text),
+                    }
+                    events.append(event)
+                    if role == "assistant":
+                        latest_assistant_text = event
+
+    except OSError as exc:
         return {"events": [], "error": str(exc)}
 
-    return {
-        "events": events[-30:],
+    now = datetime.now(timezone.utc)
+    file_mtime = datetime.fromtimestamp(latest.stat().st_mtime, timezone.utc)
+    file_mtime_age = max(0, int((now - file_mtime).total_seconds()))
+    pending_call = max(
+        pending_calls.values(),
+        key=lambda event: event["id"].split(":")[0].zfill(12) + event["id"].split(":")[-1].zfill(6),
+        default=None,
+    )
+    if pending_call:
+        phase = "tool_running"
+        phase_since = pending_call.get("timestamp")
+    elif last_message_role in {"toolResult", "user"}:
+        phase = "thinking"
+        phase_since = last_record_timestamp
+    else:
+        phase = "idle"
+        phase_since = (latest_assistant_text or {}).get("timestamp") or last_record_timestamp
+
+    current_action = None
+    if pending_call:
+        sleep_match = _SLEEP_RE.search(pending_call.get("command", ""))
+        expected_seconds = min(float(sleep_match.group(1)) + 2, 46) if sleep_match else None
+        current_action = {
+            "kind": "tool",
+            "tool": pending_call.get("toolName"),
+            "toolCallId": pending_call.get("toolCallId"),
+            "command": pending_call.get("command"),
+            "summary": pending_call.get("command"),
+            "started_at": pending_call.get("timestamp"),
+            "expected_seconds": expected_seconds,
+        }
+    elif phase == "thinking":
+        current_action = {
+            "kind": "generation",
+            "summary": (latest_thinking or {}).get("text", "Generating the next response"),
+            "started_at": phase_since,
+        }
+
+    last_event_at = last_record_timestamp
+    elapsed_seconds = None
+    start_dt = _iso_datetime(started_at)
+    if start_dt is not None:
+        elapsed_seconds = max(0, int((now - start_dt).total_seconds()))
+
+    limit = min(max(limit, 1), 200)
+    result = {
+        "worker": worker_name,
         "session_file": latest.name,
+        "session_id": latest.stem,
+        "session_started_at": started_at,
+        "cwd": cwd,
+        "model": model,
+        "thinking_level": thinking_level,
+        "elapsed_seconds": elapsed_seconds,
+        "phase": phase,
+        "phase_since": phase_since,
+        "phase_age_seconds": _age_seconds(phase_since, now),
+        "stalled": phase in {"tool_running", "thinking"} and file_mtime_age > 120,
+        "last_event_at": last_event_at,
+        "last_event_age_seconds": _age_seconds(last_event_at, now),
+        "file_mtime_age_seconds": file_mtime_age,
+        "current_action": current_action,
+        "progress": latest_progress,
+        "events": events[-limit:],
         "total_events": len(events),
+        "counters": {
+            "messages": message_count,
+            "tool_calls": tool_call_count,
+            "tool_errors": tool_error_count,
+            "thinking_blocks": thinking_count,
+        },
+        "server_now": now.isoformat().replace("+00:00", "Z"),
     }
+    if parse_warning:
+        result["warning"] = parse_warning
+    return result
 
 
 @router.get("/workers/observability")

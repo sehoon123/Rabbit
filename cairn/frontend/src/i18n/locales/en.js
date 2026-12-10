@@ -295,7 +295,7 @@ export const en = Object.freeze({
   "inspector.noOutputFact": "Not yet completed",
   "inspector.creator": "Creator",
   "inspector.worker": "Worker",
-  "inspector.liveSession": "Live — View Worker Session",
+  "inspector.liveSession": "View Worker Session",
   "inspector.claimStep": "Assign manually",
   "inspector.releaseStep": "Release assignment",
   "inspector.stepClaimed": "Step assigned manually",

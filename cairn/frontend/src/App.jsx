@@ -22,6 +22,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Bot,
+  Brain,
   CalendarDays,
   Check,
   CheckCheck,
@@ -29,6 +30,7 @@ import {
   ChevronLeft,
   ChevronDown,
   Copy,
+  CornerDownRight,
   ChevronRight,
   Circle,
   Clock,
@@ -65,6 +67,7 @@ import {
   Square,
   Sun,
   Tag,
+  Terminal,
   Trash2,
   User,
   X,
@@ -95,6 +98,13 @@ import {
 } from "./projectSubmission";
 import { buildFactGraph, fitFactGraph } from "./graphModel";
 import { findingText, findingType } from "./resultsPresentation.js";
+import {
+  buildWorkerSessionRows,
+  formatSessionClock,
+  formatSessionDuration,
+  progressDelta,
+  sessionPhaseView,
+} from "./workerSessionUi.js";
 import {
   INITIAL_PROJECT_DETAIL_REQUEST_STATE,
   beginProjectDetailRequest,
@@ -6883,32 +6893,126 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
 function WorkerSessionModal({ workerName, stepId, onClose }) {
   const [session, setSession] = useState(null);
   const [loadError, setLoadError] = useState("");
+  const [paused, setPaused] = useState(false);
+  const [checkedAt, setCheckedAt] = useState(null);
+  const [snapshotAt, setSnapshotAt] = useState(Date.now());
+  const [now, setNow] = useState(Date.now());
+  const [following, setFollowing] = useState(true);
+  const [newEventCount, setNewEventCount] = useState(0);
+  const [progressChange, setProgressChange] = useState(null);
+  const listRef = useRef(null);
+  const followingRef = useRef(true);
+  const eventIdsRef = useRef(new Set());
+  const progressRef = useRef(null);
 
   useEffect(() => {
+    followingRef.current = following;
+  }, [following]);
+
+  useEffect(() => {
+    const tick = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(tick);
+  }, []);
+
+  useEffect(() => {
+    if (paused) return undefined;
     let active = true;
+    let timer = null;
 
     const loadSession = async () => {
       try {
         const data = await apiRequest(`/api/workers/${encodeURIComponent(workerName)}/session`);
-        if (active) {
-          setSession(data);
-          setLoadError("");
+        if (!active) return;
+        const incomingIds = new Set((data.events || []).map((event) => event.id));
+        const additions = [...incomingIds].filter((id) => !eventIdsRef.current.has(id)).length;
+        if (eventIdsRef.current.size && !followingRef.current && additions) {
+          setNewEventCount((count) => count + additions);
         }
+        eventIdsRef.current = incomingIds;
+        if (data.progress?.observed_at !== progressRef.current?.observed_at) {
+          setProgressChange(progressDelta(progressRef.current, data.progress));
+          progressRef.current = data.progress;
+        }
+        setSession(data);
+        setLoadError("");
+        setCheckedAt(Date.now());
+        setSnapshotAt(Date.now());
       } catch (error) {
-        if (active) setLoadError(error.message || "Unable to load session");
+        if (active) setLoadError(error.message || "Unable to refresh session");
+      } finally {
+        if (active) timer = window.setTimeout(loadSession, 5000);
       }
     };
 
     loadSession();
-    const timer = window.setInterval(loadSession, 5000);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      if (timer) window.clearTimeout(timer);
     };
-  }, [workerName]);
+  }, [paused, workerName]);
 
   const events = session?.events || [];
-  const error = loadError || session?.error;
+  const rows = useMemo(() => buildWorkerSessionRows(events), [events]);
+  const lastEventId = events.at(-1)?.id;
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || !followingRef.current) return;
+    list.scrollTop = list.scrollHeight;
+    setNewEventCount(0);
+  }, [lastEventId]);
+
+  const phaseAge = (session?.phase_age_seconds || 0) + Math.floor((now - snapshotAt) / 1000);
+  const elapsed = session?.elapsed_seconds == null
+    ? null
+    : session.elapsed_seconds + Math.floor((now - snapshotAt) / 1000);
+  const phase = sessionPhaseView(session, phaseAge);
+  const progress = session?.progress;
+  const action = session?.current_action;
+  const initialError = !session && (loadError || session?.error);
+  const refreshError = session && (loadError || session?.error);
+
+  const handleScroll = () => {
+    const list = listRef.current;
+    if (!list) return;
+    const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight <= 40;
+    setFollowing(nearBottom);
+    followingRef.current = nearBottom;
+    if (nearBottom) setNewEventCount(0);
+  };
+
+  const jumpToLatest = () => {
+    const list = listRef.current;
+    setFollowing(true);
+    followingRef.current = true;
+    setNewEventCount(0);
+    if (list) list.scrollTop = list.scrollHeight;
+  };
+
+  const renderResult = (result) => {
+    if (!result) return <span className="ws-tool-pending">Awaiting result</span>;
+    const duration = result.durationMs == null ? null : `${(result.durationMs / 1000).toFixed(1)}s`;
+    const errorLabels = {
+      blind_window: "killed at tool cap · no output (blind window)",
+      noise: "auxiliary command failed (noise)",
+      infra: "connection or target infrastructure error",
+      bug: "actionable command error",
+      nonzero_exit: "command exited non-zero",
+    };
+    return (
+      <div className={cn("ws-result-summary", result.error_class && `error-${result.error_class}`)}>
+        <span>{duration || "result"}</span>
+        {result.error_class && result.error_class !== "none" && (
+          <strong>{errorLabels[result.error_class] || result.error_class}</strong>
+        )}
+        {result.progress && (
+          <span>{result.progress.done.toLocaleString()} / {result.progress.total.toLocaleString()} · {result.progress.rate_per_s.toLocaleString()}/s</span>
+        )}
+        {result.tail && <pre>{result.tail}</pre>}
+        {result.truncated && <small>··· {Math.max(0, result.total_chars - result.tail.length).toLocaleString()} chars above ···</small>}
+      </div>
+    );
+  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -6919,53 +7023,119 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
         aria-labelledby="worker-session-title"
         onClick={(event) => event.stopPropagation()}
       >
-        <header>
+        <header className="ws-header">
           <div>
-            <h3 id="worker-session-title">
-              {workerName} — Pi Session{stepId ? ` · ${stepId}` : ""}
-            </h3>
-            {session?.session_file && (
-              <small>{session.session_file} · {session.total_events} events</small>
-            )}
+            <h3 id="worker-session-title">{workerName} · Latest worker session</h3>
+            <small title={session?.session_file || ""}>
+              {session?.model || "Pi worker"}
+              {session?.thinking_level ? ` · thinking: ${session.thinking_level}` : ""}
+              {elapsed !== null ? ` · ${formatSessionDuration(elapsed)} elapsed` : ""}
+              {stepId ? ` · opened from ${stepId}` : ""}
+            </small>
           </div>
           <button className="ghost-button compact" type="button" onClick={onClose}>
-            <X size={16} />
-            Close
+            <X size={16} /> Close
           </button>
         </header>
-        <div className="session-events">
-          {!session && !loadError ? (
-            <div className="worker-session-state">
-              <Loader2 className="spin" size={18} />
-              Loading session…
+
+        {session && (
+          <section className={cn("ws-current-action", phase.tone)} aria-label="Current worker action">
+            <div className="ws-current-line">
+              <span className="ws-phase-dot" aria-hidden="true" />
+              <strong>{phase.label}</strong>
+              {action?.tool && <b>{action.tool}</b>}
+              <code>{action?.summary || (session.phase === "idle" ? "Session is idle" : "Generating the next response")}</code>
+              <span className="ws-action-age"><Clock size={13} /> {formatSessionDuration(phaseAge)}</span>
             </div>
-          ) : error ? (
-            <div className="worker-session-state error">{error}</div>
-          ) : events.length === 0 ? (
-            <div className="worker-session-state">No session events.</div>
-          ) : (
-            events.map((event, index) => (
-              <div key={index} className={cn("session-event", event.type)}>
-                {event.type === "session" && (
-                  <div className="event-session">Session started in {event.cwd || "unknown directory"}</div>
-                )}
-                {event.type === "text" && (
-                  <div className={cn("event-text", event.role)}>
-                    <strong>{event.role}:</strong> {event.text}
-                  </div>
-                )}
-                {event.type === "toolUse" && (
-                  <div className="event-tool">
-                    <span aria-hidden="true">🔧</span> <strong>{event.name}</strong> {event.input}
-                  </div>
-                )}
-                {event.type === "toolResult" && (
-                  <div className="event-result">
-                    <pre>{event.text}</pre>
-                  </div>
-                )}
+            {progress && (
+              <div className="ws-progress" aria-label={`${progress.percent}% complete`}>
+                <div className="ws-progress-track"><span style={{ width: `${Math.min(100, Math.max(0, progress.percent))}%` }} /></div>
+                <div className="ws-progress-stats">
+                  <strong>{progress.percent.toFixed(1)}%</strong>
+                  <span>{progress.done.toLocaleString()} / {progress.total.toLocaleString()}</span>
+                  <span>{progress.rate_per_s.toLocaleString()}/s</span>
+                  <span>ETA {formatSessionDuration(progress.eta_seconds)}</span>
+                  {progressChange?.status === "advancing" && <span className="advancing">▲ +{progressChange.delta.toLocaleString()}</span>}
+                  {progressChange?.status === "unchanged" && <span className="unchanged">▬ no change</span>}
+                  {progressChange?.status === "reset" && <span className="reset">↻ counter reset</span>}
+                </div>
               </div>
-            ))
+            )}
+          </section>
+        )}
+
+        <div className="ws-toolbar">
+          <div role="status">
+            {refreshError ? `Refresh failed · data as of ${formatSessionClock(new Date(checkedAt).toISOString())}` : null}
+            {!refreshError && session?.warning ? session.warning : null}
+          </div>
+          <button className="ws-pause" type="button" onClick={() => setPaused((value) => !value)}>
+            {paused ? <Play size={13} /> : <Pause size={13} />}
+            {paused ? "Resume updates" : "Pause updates"}
+          </button>
+        </div>
+
+        <div className="session-events" ref={listRef} onScroll={handleScroll}>
+          {!session && !initialError ? (
+            <div className="worker-session-state"><Loader2 className="spin" size={18} /> Loading session…</div>
+          ) : initialError ? (
+            <div className="worker-session-state error">{initialError}</div>
+          ) : rows.length === 0 ? (
+            <div className="worker-session-state">No session events.</div>
+          ) : rows.map((row) => {
+            const timestamp = row.latestTimestamp || row.timestamp;
+            if (row.kind === "tool_pair") {
+              return (
+                <article key={row.id} className="session-event ws-tool-pair">
+                  <time dateTime={timestamp || undefined}>{formatSessionClock(timestamp)}</time>
+                  <span className="ws-kind-icon" title="Tool call"><Terminal size={14} /></span>
+                  <div className="ws-event-body">
+                    <div className="ws-tool-command">
+                      <strong>{row.call.toolName}</strong><code>{row.command || "(no arguments)"}</code>
+                      {row.count > 1 && <span>×{row.count} · latest {formatSessionClock(row.latestTimestamp)}</span>}
+                    </div>
+                    <div className="ws-result-line"><CornerDownRight size={13} />{renderResult(row.result)}</div>
+                  </div>
+                </article>
+              );
+            }
+            if (row.kind === "task_prompt") {
+              return (
+                <article key={row.id} className="session-event task-prompt">
+                  <time dateTime={timestamp || undefined}>{formatSessionClock(timestamp)}</time>
+                  <span className="ws-kind-icon"><FileText size={14} /></span>
+                  <details className="ws-event-body">
+                    <summary>task prompt · {(row.total_chars / 1000).toFixed(1)} KB</summary>
+                    <div className="ws-prose">{row.text}</div>
+                  </details>
+                </article>
+              );
+            }
+            if (row.kind === "tool_result" || row.kind === "error") {
+              return (
+                <article key={row.id} className={cn("session-event", row.kind)}>
+                  <time dateTime={timestamp || undefined}>{formatSessionClock(timestamp)}</time>
+                  <span className="ws-kind-icon">{row.kind === "error" ? <AlertTriangle size={14} /> : <CornerDownRight size={14} />}</span>
+                  <div className="ws-event-body">{renderResult(row)}</div>
+                </article>
+              );
+            }
+            const isThinking = row.kind === "thinking";
+            return (
+              <article key={row.id} className={cn("session-event", row.kind)}>
+                <time dateTime={timestamp || undefined}>{formatSessionClock(timestamp)}</time>
+                <span className="ws-kind-icon">{isThinking ? <Brain size={14} /> : <Bot size={14} />}</span>
+                <div className="ws-event-body ws-prose">
+                  {row.kind === "session_start" ? `Session started in ${row.cwd || "unknown directory"}` : row.text}
+                  {row.truncated && <small>… {row.total_chars.toLocaleString()} chars total</small>}
+                </div>
+              </article>
+            );
+          })}
+          {!following && (
+            <button className="ws-jump-latest" type="button" onClick={jumpToLatest}>
+              {newEventCount || ""} new events ↓
+            </button>
           )}
         </div>
       </section>

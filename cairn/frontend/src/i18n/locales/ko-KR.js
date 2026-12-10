@@ -294,7 +294,7 @@ export const koKR = Object.freeze({
   "inspector.noOutputFact": "미완료",
   "inspector.creator": "생성자",
   "inspector.worker": "Worker",
-  "inspector.liveSession": "실시간 — Worker 세션 보기",
+  "inspector.liveSession": "Worker 세션 보기",
   "inspector.claimStep": "수동 할당",
   "inspector.releaseStep": "할당 해제",
   "inspector.stepClaimed": "Step을 수동 할당했습니다",
