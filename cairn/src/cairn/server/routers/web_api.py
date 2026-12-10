@@ -15,9 +15,12 @@ router = APIRouter(prefix="/api", tags=["web-api"])
 
 
 def _dispatch_yaml_path() -> Path:
-    configured = os.environ.get("CAIRN_REPORT_COMPOSER_CONFIG_PATH")
+    configured = os.environ.get("CAIRN_DISPATCH_CONFIG")
     if configured:
         return Path(configured).expanduser()
+    mac_path = Path.home() / "Library" / "Application Support" / "Rabbit" / "local" / "dispatch.yaml"
+    if mac_path.is_file():
+        return mac_path
     return Path.home() / ".config" / "rabbit" / "dispatch.yaml"
 
 

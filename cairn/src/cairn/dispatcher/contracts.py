@@ -187,11 +187,8 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
     if not isinstance(data, dict):
         raise ValueError("accepted must be true or false")
 
-    extra = set(data) - {"description", "finding", "test_result", "test"}
-    if extra:
-        raise ValueError(
-            f"unexpected execute data keys: {', '.join(sorted(extra))}"
-        )
+    # Accept any keys the model returns; only description is required.
+    # The model may include test metadata, findings, or other context.
 
     description = data.get("description")
     if not isinstance(description, str) or not description.strip():
