@@ -39,6 +39,15 @@ static = Path(__file__).parent / "static"
 if static.exists():
     @app.get("/", include_in_schema=False)
     def index():
-        return FileResponse(static / "index.html")
+        return FileResponse(
+            static / "index.html",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
-    app.mount("/static", StaticFiles(directory=static), name="static")
+    class CachedStaticFiles(StaticFiles):
+        def file_response(self, *args, **kwargs):
+            response = super().file_response(*args, **kwargs)
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            return response
+
+    app.mount("/static", CachedStaticFiles(directory=static), name="static")
