@@ -7,7 +7,6 @@ from typing import Any
 
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.workers.base import DriverResult, WorkerDriver
-from cairn.dispatcher.workers.health import HealthResult, http_ping, proxies_from_env
 
 
 class PiDriver(WorkerDriver):
@@ -36,41 +35,6 @@ class PiDriver(WorkerDriver):
                 pass
         return [self.local_binary(worker) or "pi"]
 
-    def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
-        env = worker.env
-        base = env["PI_BASE_URL"].rstrip("/")
-        model = env["PI_MODEL"]
-        api = env["PI_PROVIDER_API"]
-        proxies = proxies_from_env(env)
-        headers = {"Authorization": f"Bearer {env['PI_API_KEY']}", "content-type": "application/json"}
-        if "anthropic" in api:
-            return http_ping(
-                f"{base}/v1/messages",
-                headers={**headers, "anthropic-version": "2023-06-01"},
-                json_body={"model": model, "max_tokens": 10, "messages": [{"role": "user", "content": "ping"}]},
-                timeout=timeout,
-                proxies=proxies,
-            )
-        if "responses" in api:
-            return http_ping(
-                f"{base}/responses",
-                headers=headers,
-                json_body={"model": model, "input": [{"role": "user", "content": "ping"}], "stream": False},
-                timeout=timeout,
-                proxies=proxies,
-            )
-        return http_ping(
-            f"{base}/chat/completions",
-            headers=headers,
-            json_body={"model": model, "max_tokens": 10, "messages": [{"role": "user", "content": "ping"}]},
-            timeout=timeout,
-            proxies=proxies,
-        )
-
-    def describe_health(self, worker: WorkerConfig) -> str:
-        env = worker.env
-        return f"POST {env['PI_BASE_URL']} (api={env['PI_PROVIDER_API']}, model={env['PI_MODEL']})"
-
     def _has_custom_provider(self, worker: WorkerConfig) -> bool:
         env = worker.env
         return all(k in env for k in ("PI_MODEL", "PI_BASE_URL", "PI_API_KEY", "PI_PROVIDER_API"))
@@ -88,13 +52,6 @@ class PiDriver(WorkerDriver):
         if self.local:
             return DriverResult(argv=self._local_argv(worker, prompt, session, tools="read"), session=session)
         return DriverResult(argv=self._container_argv(worker, prompt, session, tools="read"), session=session)
-
-    def build_conclude(self, worker: WorkerConfig, prompt: str, session: str) -> list[str]:
-        if self.local and self._has_custom_provider(worker):
-            return self._custom_local_argv(worker, prompt, session, tools="read")
-        if self.local:
-            return self._local_argv(worker, prompt, session, tools="read")
-        return self._container_argv(worker, prompt, session, tools="read")
 
     def _custom_local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Local mode with custom provider: write models.json, run pi with --provider cairn."""

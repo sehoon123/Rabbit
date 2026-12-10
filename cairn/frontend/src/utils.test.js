@@ -47,7 +47,7 @@ test("only schema-known trace enums are labeled and future values stay raw", asy
   const en = createTranslator("en");
   const sets = [
     [traceKindLabel, ["decide", "execute"]],
-    [tracePhaseLabel, ["decide", "execute", "execute_conclude", "execute_conclude_format"]],
+    [tracePhaseLabel, ["decide", "execute"]],
     [traceStatusLabel, ["claimed", "running", "succeeded", "failed", "rejected", "cancelled", "expired", "uncertain"]],
     [traceToolStatusLabel, ["completed", "interrupted"]],
   ];
@@ -63,8 +63,8 @@ test("only schema-known trace enums are labeled and future values stay raw", asy
   }
   assert.equal(traceKindLabel(ko, "decide"), "Decide");
   assert.equal(traceKindLabel(en, "execute"), "Execute");
-  assert.equal(tracePhaseLabel(ko, "execute_conclude"), "Execute: 완료 처리");
-  assert.equal(tracePhaseLabel(en, "execute_conclude"), "Execute: conclusion");
+  assert.equal(tracePhaseLabel(ko, "execute"), "Execute");
+  assert.equal(tracePhaseLabel(en, "execute"), "Execute");
   assert.equal(traceStatusLabel(ko, "succeeded"), "성공");
   assert.equal(traceStatusLabel(en, "succeeded"), "Succeeded");
   assert.equal(traceToolStatusLabel(ko, "interrupted"), "중단됨");

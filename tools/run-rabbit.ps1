@@ -464,12 +464,10 @@ server: $ServerUrl
 
 runtime:
   execution: local
-  worker_healthcheck: startup_only
   max_workers: 1
   max_running_projects: 1
   max_project_workers: 1
   interval: 3
-  healthcheck_timeout: 15
   prompt_group: default
 
 tasks:
@@ -478,11 +476,9 @@ tasks:
     max_steps: 3
   execute:
     timeout: 900
-    conclude_timeout: 180
 
 local:
   workspace_root: .rabbit/workspaces
-  private_root: .rabbit/private
   completed_action: keep
 
 workers:

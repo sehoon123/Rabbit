@@ -24,16 +24,3 @@ class RunningTask:
     def __post_init__(self) -> None:
         if not self.started_at:
             self.started_at = time.time()
-
-
-@dataclass(slots=True)
-class DecideCheckpoint:
-    fact_count: int
-    hint_count: int
-    goal_count: int
-    open_step_count: int
-    graph_signature: tuple[object, ...] | None = None
-
-
-# Backward compat
-ReasonCheckpoint = DecideCheckpoint

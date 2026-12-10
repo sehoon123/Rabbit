@@ -61,9 +61,6 @@ class Step(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
-Intent = Step
-
-
 class Hint(BaseModel):
     id: str
     content: str
@@ -83,9 +80,6 @@ class ProjectDecide(BaseModel):
     trigger: str
     started_at: str
     last_heartbeat_at: str
-
-
-ProjectReason = ProjectDecide
 
 
 class ProjectMeta(BaseModel):
@@ -130,9 +124,6 @@ class ProjectDetail(BaseModel):
     @property
     def intents(self) -> list[Step]:
         return self.steps
-
-
-LiveProjectDetail = ProjectDetail
 
 
 class CreateProjectRequest(BaseModel):

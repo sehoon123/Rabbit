@@ -5,8 +5,6 @@ runtime:
   max_running_projects: 1
   max_project_workers: 4
   interval: 3
-  healthcheck_timeout: 60
-  worker_healthcheck: startup_only
   execution: container
   prompt_group: default
 tasks:
@@ -14,11 +12,7 @@ tasks:
     timeout: 300
     max_steps: 3
   execute:
-    # 每步 600s 执行预算（探索 540s + 收尾预留 60s），是执行层收敛的关键配置
     timeout: 600
-    conclude_timeout: 90
-    conclude_reserve_seconds: 60
-    format_retries: 1
 container:
   image: rabbit-pentest-worker:pi-0.84.4-jdk
   network_mode: host

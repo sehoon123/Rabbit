@@ -249,8 +249,6 @@ export const koKR = Object.freeze({
   "trace.result": "실행 결과",
   "trace.kindDecide": "Decide",
   "trace.kindExecute": "Execute",
-  "trace.phaseConclude": "Execute: 완료 처리",
-  "trace.phaseConcludeFormat": "Execute: 완료 결과 형식화",
   "trace.statusClaimed": "할당됨",
   "trace.statusSucceeded": "성공",
   "trace.statusExpired": "만료됨",

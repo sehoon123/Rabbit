@@ -250,8 +250,6 @@ export const en = Object.freeze({
   "trace.result": "Execution result",
   "trace.kindDecide": "Decide",
   "trace.kindExecute": "Execute",
-  "trace.phaseConclude": "Execute: conclusion",
-  "trace.phaseConcludeFormat": "Execute: format conclusion",
   "trace.statusClaimed": "Claimed",
   "trace.statusSucceeded": "Succeeded",
   "trace.statusExpired": "Expired",

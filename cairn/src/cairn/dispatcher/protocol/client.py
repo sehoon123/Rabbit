@@ -232,8 +232,6 @@ class CairnClient:
              "goal_id": goal_id, "priority": priority}, None,
         ), Step)
 
-    create_intent = create_step
-
     def update_step(self, project_id: str, step_id: str, **changes) -> ApiResult:
         return self._typed(self._request_json(
             "PATCH", f"/projects/{project_id}/steps/{step_id}", changes, None,

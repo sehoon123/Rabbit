@@ -6,7 +6,6 @@ import uuid
 from dataclasses import dataclass
 
 from cairn.dispatcher.config import WorkerConfig
-from cairn.dispatcher.workers.health import HealthResult
 
 
 @dataclass(slots=True)
@@ -17,9 +16,6 @@ class DriverResult:
 
 class WorkerDriver(abc.ABC):
     type_name: str
-
-    def supports_conclude(self) -> bool:
-        return True
 
     def local_binary(self, worker: WorkerConfig | None = None) -> str | None:
         """Executable this driver invokes in local mode, checked on PATH at startup.
@@ -32,24 +28,12 @@ class WorkerDriver(abc.ABC):
         return None
 
     @abc.abstractmethod
-    def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
-        """Verify this worker's LLM config is usable, in-process (no container, no curl)."""
-        raise NotImplementedError
-
-    def describe_health(self, worker: WorkerConfig) -> str:
-        return "in-process API ping"
-
-    @abc.abstractmethod
     def build_execute(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
         raise NotImplementedError
 
     def build_decide(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
         """Build a graph-only run. Drivers should remove world-mutating tools."""
         return self.build_execute(worker, prompt, session)
-
-    @abc.abstractmethod
-    def build_conclude(self, worker: WorkerConfig, prompt: str, session: str) -> list[str]:
-        raise NotImplementedError
 
     def extract_session(self, session: str | None, stdout: str, stderr: str) -> str | None:
         return session

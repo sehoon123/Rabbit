@@ -15,7 +15,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 TaskType = Literal["decide", "execute"]
 WorkerType = Literal["pi", "mock"]
 CompletedAction = Literal["remove", "stop"]
-WorkerHealthcheckMode = Literal["startup_and_task", "startup_only", "disabled"]
 ExecutionMode = Literal["container", "local"]
 LocalCompletedAction = Literal["keep", "remove"]
 
@@ -32,29 +31,21 @@ WORKER_ENV_KEYS: dict[WorkerType, tuple[str, ...]] = {
 DEFAULT_PROMPT_REQUIRED_TOKENS: dict[str, tuple[str, ...]] = {
     "decide.md": ("{decision_context_ref}", "{max_steps}"),
     "execute.md": ("{graph_yaml}", "{step_id}", "{step_description}"),
-    "execute_conclude.md": ("{graph_yaml}", "{step_id}", "{step_description}"),
 }
 
 PROMPT_REQUIRED_TOKENS_BY_GROUP: dict[str, dict[str, tuple[str, ...]]] = {
     "mock": {
         "decide.md": ("{fact_ids}", "{open_steps}", "{max_steps}"),
         "execute.md": ("{step_id}",),
-        "execute_conclude.md": ("{step_id}",),
     }
 }
 
 MOCK_ALLOWED_OUTCOMES: dict[str, frozenset[str]] = {
-    "healthcheck": frozenset({"ok", "fail"}),
     "decide": frozenset({"complete", "steps", "noop", "rejected", "invalid_json", "invalid_payload", "command_fail"}),
     "execute": frozenset({"fact", "fact_with_finding", "rejected", "invalid_json", "invalid_payload", "command_fail"}),
-    "execute_conclude": frozenset({"fact", "rejected", "invalid_json", "invalid_payload", "command_fail"}),
 }
 
 MOCK_DEFAULT_BEHAVIOR: dict[str, dict[str, Any]] = {
-    "healthcheck": {
-        "delay": [0.05, 0.15],
-        "outcomes": {"ok": "1.0", "fail": "0.0"},
-    },
     "decide": {
         "delay": [0.05, 0.3],
         "outcomes": {
@@ -78,16 +69,6 @@ MOCK_DEFAULT_BEHAVIOR: dict[str, dict[str, Any]] = {
             "command_fail": "0.0",
         },
     },
-    "execute_conclude": {
-        "delay": [0.05, 0.3],
-        "outcomes": {
-            "fact": "1.0",
-            "rejected": "0.0",
-            "invalid_json": "0.0",
-            "invalid_payload": "0.0",
-            "command_fail": "0.0",
-        },
-    },
 }
 
 MOCK_ALLOWED_ENV_KEYS = frozenset(
@@ -101,11 +82,7 @@ class DecideTaskConfig(BaseModel):
 
 
 class ExecuteTaskConfig(BaseModel):
-    recovery_attempts: int = Field(ge=1, le=10, default=3)
-    conclude_reserve_seconds: int = Field(ge=0, le=120, default=0)
     timeout: int = Field(gt=0)
-    conclude_timeout: int = Field(gt=0)
-    format_retries: int = Field(ge=0, le=1, default=1)
 
 
 class TasksConfig(BaseModel):
@@ -128,10 +105,7 @@ class TasksConfig(BaseModel):
             "max_steps": reason.get("max_steps", reason.get("max_intents", 3)),
         }
         execute_source = explore or bootstrap
-        execute = {
-            "timeout": execute_source.get("timeout"),
-            "conclude_timeout": execute_source.get("conclude_timeout", execute_source.get("timeout")),
-        }
+        execute = {"timeout": execute_source.get("timeout")}
         return {"decide": decide, "execute": execute}
 
 
@@ -160,8 +134,6 @@ class RuntimeConfig(BaseModel):
     max_running_projects: int = Field(gt=0)
     max_project_workers: int = Field(gt=0)
     interval: int = Field(gt=0)
-    healthcheck_timeout: int = Field(gt=0)
-    worker_healthcheck: WorkerHealthcheckMode = "startup_only"
     execution: ExecutionMode = "container"
     prompt_group: str = Field(min_length=1)
 

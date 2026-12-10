@@ -46,8 +46,6 @@ const LABEL_KEYS = Object.freeze({
   tracePhase: {
     decide: "trace.kindDecide",
     execute: "trace.kindExecute",
-    execute_conclude: "trace.phaseConclude",
-    execute_conclude_format: "trace.phaseConcludeFormat",
   },
   traceStatus: {
     claimed: "trace.statusClaimed",

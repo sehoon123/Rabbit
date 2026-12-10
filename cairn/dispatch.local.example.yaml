@@ -1,33 +1,24 @@
-# Local execution example. CLI workers reuse the host's configured claude, codex, or pi
-# credentials. An optional Pi SDK Execute worker instead reads its API key from an
-# environment placeholder and keeps the key out of this file.
+# Local execution example. The Pi worker reuses the host Pi CLI configuration.
 #
-# Usage:
-#   cp dispatch.local.example.yaml dispatch.yaml
-#   uv run --project cairn cairn serve                       # in one shell
-#   uv run --project cairn cairn dispatch --config dispatch.yaml
+# Usage from the repository root:
+#   cp cairn/dispatch.local.example.yaml dispatch.local.yaml
+#   cairn serve                         # in one shell
+#   cairn dispatch --config dispatch.local.yaml
 #
-# Notes:
-# - Do NOT run the dispatcher via docker-compose in local mode: it must run on the host
-#   where the CLIs are installed, logged in, and on PATH. The server may still run anywhere.
-# - Local CLI mode runs agents with the host user's authority and no sandbox. Only use it
-#   in environments you are authorized to operate in.
-# - Durable services must keep the DB, this config, runtime/recovery state, workspaces,
-#   private roots, and logs in persistent paths outside /tmp.
-# - Inject secrets from a controlled environment or credential store. Never put them in
-#   config files, plists, or logs.
+# Local workers run with the host user's authority and no sandbox. Use this mode
+# only in environments you are authorized to operate in. Keep databases,
+# configuration, runtime state, workspaces, and logs in persistent paths outside
+# /tmp. Inject secrets through a controlled environment or credential store.
 
 server: "http://127.0.0.1:8000"
 
 runtime:
-  execution: local            # run workers as host processes instead of per-project containers
-  worker_healthcheck: disabled  # no base_url to probe; startup instead checks the CLIs are on PATH
-  max_workers: 3              # all workers share this host — size to the machine
-  max_running_projects: 2
-  max_project_workers: 2
+  execution: local
+  max_workers: 1
+  max_running_projects: 1
+  max_project_workers: 1
   interval: 3
-  healthcheck_timeout: 15
-  prompt_group: "default"
+  prompt_group: default
 
 tasks:
   decide:
@@ -35,70 +26,21 @@ tasks:
     max_steps: 3
   execute:
     timeout: 600
-    conclude_timeout: 120
 
-# Optional. If omitted: workspace_root defaults to the dispatcher's current directory,
-# private_root defaults to <workspace_root>/.cairn-private, completed_action defaults to keep,
-# and macOS local execution uses dispatcher_reap so exited CLI attempts retry automatically.
-# Each project gets an isolated <workspace_root>/<project_id>/; transient prompts and snapshots
-# are staged under private_root and removed after each attempt.
 local:
-  # workspace_root: "/data/cairn-runs"
-  # private_root: "/data/cairn-private"
+  # Each project gets an isolated directory under workspace_root.
+  workspace_root: ".rabbit/workspaces"
   completed_action: keep       # keep | remove
 
-# Extra environment variables for every local worker process.
+# Per-worker env overrides common_env. PI_CLI_COMMAND_JSON is useful when the Pi
+# executable is not directly on PATH; it must be a JSON array of argv strings.
 # common_env:
-#   # Preferred shell-free command prefix, especially on Windows. This JSON array
-#   # preserves spaces and metacharacters without invoking cmd.exe or a POSIX shell.
-#   PI_CLI_COMMAND_JSON: '["C:\\Program Files\\nodejs\\node.exe", "C:\\path\\to\\pi\\dist\\cli.js"]'
-#   # Legacy single-executable override. Use only when the value is a real executable.
-#   PI_CLI: "/absolute/path/to/pi"
-#   https_proxy: "http://127.0.0.1:7897"
-#   http_proxy: "http://127.0.0.1:7897"
-#   all_proxy: "http://127.0.0.1:7897"
+#   PI_CLI_COMMAND_JSON: '["/absolute/path/to/node", "/path/to/pi/dist/cli.js"]'
 
-# CLI workers need no keys here. Per-worker `env:` overrides common_env.
 workers:
-  - name: "local-claude"
-    type: "claudecode"
+  - name: local-pi
+    type: pi
     task_types: [decide, execute]
     max_running: 1
     priority: 0
-
-  # - name: "local-codex"
-  #   type: "codex"
-  #   task_types: [execute]
-  #   max_running: 1
-  #   priority: 1
-
-  # - name: "local-pi"
-  #   type: "pi"
-  #   task_types: [decide]
-  #   max_running: 1
-  #   priority: 2
-
-  # Execute-only Pi SDK adapter. Run `npm ci --ignore-scripts --no-audit
-  # --no-fund` in cairn/pi-sdk first. Its only local observation capture resource is the
-  # fixed private task-input; it can also read the frozen graph and verified Project
-  # Artifacts, but has no direct URL-fetch tool. Direct authorized web exploration must
-  # use the existing Pi CLI Execute path. Decide requires a separate Pi CLI worker,
-  # such as local-pi above. This explicit profile uses Commandcode's fixed route.
-  # Keep every field here in this worker env; only PI_API_KEY may be a placeholder.
-  # - name: "local-pi-sdk"
-  #   type: "pi"
-  #   pi_execute_backend: sdk
-  #   task_types: [execute]
-  #   max_running: 1
-  #   priority: 3
-  #   env:
-  #     PI_SDK_CUSTOM_PROVIDER: "commandcode-v1"
-  #     PI_PROVIDER: "rabbit-commandcode" # isolated from Pi's built-in provider namespace
-  #     PI_MODEL: "deepseek/deepseek-v4.1-flash"
-  #     PI_API_KEY: "${COMMANDCODE_API_KEY}"
-  #     PI_BASE_URL: "https://api.commandcode.ai/provider/v1"
-  #     PI_PROVIDER_API: "openai-completions"
-  #     PI_PROVIDER_AUTH_HEADER: "true"
-  #     PI_PROVIDER_HEADERS_JSON: '{"x-cmd-zdr":"1"}'
-  #     PI_MODEL_CONTEXT_WINDOW: "1000000"
-  #     PI_MODEL_MAX_TOKENS: "128000"
+    env: {}
