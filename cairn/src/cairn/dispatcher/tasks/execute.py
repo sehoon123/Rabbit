@@ -199,6 +199,8 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                             finding_data.get("verification"),
                             finding_data.get("verification_detail"),
                         )
+                        if not created_finding.ok:
+                            LOG.warning("finding create failed step=%s status=%s", step.id, created_finding.status_code)
                     acquired = finding_data.get("data", {}).get("acquired")
                     if isinstance(acquired, dict):
                         _commit_capability(

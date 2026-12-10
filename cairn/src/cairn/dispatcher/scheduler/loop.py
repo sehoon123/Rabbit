@@ -40,6 +40,7 @@ class DispatcherLoop:
         self.last_decided: dict[str, tuple] = {}
         self._pending_decide_signatures: dict[str, tuple] = {}
         self._decide_retry_at: dict[str, float] = {}
+        self._decide_retry_count: dict[str, int] = {}
 
     def close(self) -> None:
         self.executor.shutdown(wait=True)
@@ -98,15 +99,16 @@ class DispatcherLoop:
             if task.task_type == "decide":
                 pid = task.project_id
                 sig = self._pending_decide_signatures.pop(pid, None)
-                if result == "success" and sig is not None:
-                    self.last_decided[pid] = sig
-                elif result != "success":
-                    # Failed Decide: clear and back off exponentially
-                    import time as _time
-                    prev = self._decide_retry_at.get(pid, 0)
-                    now = _time.monotonic()
-                    backoff = min(3 * (2 ** (prev if prev else 1)), 60)
-                    self._decide_retry_at[pid] = now + backoff
+                if result == "success":
+                    if sig is not None:
+                        self.last_decided[pid] = sig
+                    self._decide_retry_count.pop(pid, None)
+                    self._decide_retry_at.pop(pid, None)
+                else:
+                    count = self._decide_retry_count.get(pid, 0) + 1
+                    self._decide_retry_count[pid] = count
+                    backoff = min(3 * (2 ** count), 60)
+                    self._decide_retry_at[pid] = time.monotonic() + backoff
                     LOG.warning(
                         "decide failed project=%s result=%s backoff=%.0fs",
                         pid, result, backoff,
@@ -129,6 +131,10 @@ class DispatcherLoop:
         projects = self.client.list_projects()
         for summary in projects:
             if summary.status != "active":
+                for attr in ("last_decided", "_decide_retry_at", "_decide_retry_count", "_pending_decide_signatures"):
+                    d = getattr(self, attr, None)
+                    if d is not None:
+                        d.pop(summary.id, None)
                 for task in self.futures.values():
                     if task.project_id == summary.id:
                         task.cancellation.cancel(f"project {summary.status}")
@@ -159,23 +165,20 @@ class DispatcherLoop:
             )
             needs_decide = not project.steps or (not open_steps and self.last_decided.get(summary.id) != signature)
             if needs_decide:
-                import time as _time
-                retry_at = getattr(self, '_decide_retry_at', {}).get(summary.id, 0)
-                if retry_at and _time.monotonic() < retry_at:
+                retry_map = getattr(self, "_decide_retry_at", {})
+                retry_at = retry_map.get(summary.id, 0)
+                if retry_at and time.monotonic() < retry_at:
                     continue  # Backing off after a failed Decide
-                if not hasattr(self, '_decide_retry_at'):
-                    self._decide_retry_at = {}
-                self._decide_retry_at.pop(summary.id, None)
                 worker = self._worker("decide")
                 if worker is None:
                     continue
+                graph = build_decision_context(project, capabilities=capabilities)
                 claim = self.client.claim_decide(summary.id, worker.name, "initial" if not project.steps else "graph")
                 if not claim.ok:
                     continue
                 identity = DecisionIdentity.from_headers(claim.headers)
                 self.client.get_decision_snapshot(summary.id, identity)  # verify the claim's frozen input exists
                 cancellation = TaskCancellation()
-                graph = build_decision_context(project, capabilities=capabilities)
                 LOG.info(
                     "cost component=graph size=%d duration_ms=0",
                     len(graph.encode("utf-8")),
@@ -197,6 +200,7 @@ class DispatcherLoop:
                 worker = self._worker("execute")
                 if worker is None:
                     break
+                execute_context = build_execute_context(project, step, capabilities=capabilities)
                 claim = self.client.claim_step(summary.id, step.id, worker.name, f"claim-{summary.id}-{step.id}")
                 if not claim.ok:
                     continue
@@ -204,7 +208,7 @@ class DispatcherLoop:
                 cancellation = TaskCancellation()
                 future = self.executor.submit(
                     run_execute_task, self.config, self.client, self.manager, project,
-                    build_execute_context(project, step, capabilities=capabilities), step, worker,
+                    execute_context, step, worker,
                     cancellation, identity=identity,
                 )
                 task = RunningTask(
