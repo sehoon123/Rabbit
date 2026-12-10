@@ -2447,7 +2447,7 @@ function ProjectWorkspace({
       if (!isCurrentView()) return;
       const [nextTimeline, synthesis] = await Promise.all([
         requestProjectRead(`/api/projects/${projectId}/timeline`).then(
-          (events) => ({ events }),
+          (response) => ({ events: Array.isArray(response?.events) ? response.events : [] }),
           (error) => ({ error: errorMessageDescriptor(error, { messageKey: "inspector.timelineLoadFailed" }) }),
         ),
         requestProjectRead(`/api/projects/${projectId}/campaign`).catch(() => null),

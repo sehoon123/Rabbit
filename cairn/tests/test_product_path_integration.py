@@ -70,7 +70,7 @@ def live_server(tmp_path: Path):
     )
     env = os.environ.copy()
     env.pop("CAIRN_INTERNAL_TOKEN", None)
-    env["CAIRN_REPORT_COMPOSER_CONFIG_PATH"] = str(dispatch_path)
+    env["CAIRN_DISPATCH_CONFIG"] = str(dispatch_path)
     process = subprocess.Popen(
         [
             sys.executable,
@@ -138,9 +138,30 @@ def test_ui_product_path_over_real_http(live_server) -> None:
     assert detail.status_code == 200
     assert detail.json()["project"]["title"] == "Smoke project"
 
+    child_goal = requests.post(
+        f"{server_url}/projects/{project_id}/goals",
+        json={"description": "Record a completed goal", "parent_goal_id": "g001"},
+        timeout=2,
+    )
+    assert child_goal.status_code == 201
+    child_goal_id = child_goal.json()["id"]
+    completed_goal = requests.post(
+        f"{server_url}/projects/{project_id}/goals/{child_goal_id}/complete",
+        json={"from": ["origin"], "description": "Recorded", "worker": "test"},
+        timeout=2,
+    )
+    assert completed_goal.status_code == 200
+
     timeline = requests.get(f"{server_url}/api/projects/{project_id}/timeline", timeout=2)
     assert timeline.status_code == 200
-    assert timeline.json()["events"]
+    events = timeline.json()["events"]
+    assert events
+    expected_event_fields = {"event_type", "description", "timestamp", "actor", "node_id"}
+    assert all(expected_event_fields <= event.keys() for event in events)
+    assert all(not ({"kind", "action", "target", "created_at"} & event.keys()) for event in events)
+    goal_completion = next(event for event in events if event["id"] == f"goal-{child_goal_id}-status")
+    assert goal_completion["event_type"] == "goal_completed"
+    assert goal_completion["node_id"] == child_goal_id
 
     campaign = requests.get(f"{server_url}/api/projects/{project_id}/campaign", timeout=2)
     assert campaign.status_code == 200
@@ -260,11 +281,28 @@ def test_stopping_project_cancels_execution_and_releases_step(live_server) -> No
         assert detail["project"]["status"] == "stopped"
 
         traces = requests.get(
-            f"{server_url}/api/projects/{project_id}/execution-traces", timeout=2
+            f"{server_url}/projects/{project_id}/execution-traces", timeout=2
         )
         assert traces.status_code == 200
         execution = next(item for item in traces.json() if item["step_id"] == step_id)
         assert execution["status"] == "cancelled"
+        assert execution["execution_kind"] == "execute"
+        assert execution["trace_created_at"]
+        assert "kind" not in execution
+        assert "created_at" not in execution
+
+        trace = requests.get(
+            f"{server_url}/projects/{project_id}/executions/{execution['execution_id']}/trace",
+            timeout=2,
+        )
+        assert trace.status_code == 200
+        document = trace.json()
+        assert document["execution_kind"] == execution["execution_kind"]
+        assert document["trace_created_at"] == execution["trace_created_at"]
+        assert document["summary"]["tool_count"] == 0
+        assert document["summary"]["parse_errors"] == 0
+        assert isinstance(document["phases"], list)
+        assert all(isinstance(phase["tools"], list) for phase in document["phases"])
     finally:
         for task in loop.futures.values():
             task.cancellation.cancel("test cleanup")

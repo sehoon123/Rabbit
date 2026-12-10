@@ -10,6 +10,7 @@ from pydantic import BaseModel, ValidationError
 from cairn.dispatcher.config import DispatchConfig
 from cairn.server import db
 from cairn.server.routers.auth import current_user
+from cairn.server.routers.projects import _execution_trace_document, _execution_trace_list_item
 
 router = APIRouter(prefix="/api", tags=["web-api"])
 
@@ -323,7 +324,7 @@ def project_timeline(project_id: str):
             (project_id,),
         ).fetchall()
         goals = conn.execute(
-            "SELECT id, description, status, created_at FROM goals WHERE project_id=? ORDER BY created_at",
+            "SELECT id, description, status, created_at, completed_at FROM goals WHERE project_id=? ORDER BY created_at",
             (project_id,),
         ).fetchall()
     events: list[dict] = []
@@ -339,12 +340,11 @@ def project_timeline(project_id: str):
         if goal["status"] != "active":
             events.append({
                 "id": f"goal-{goal['id']}-status",
-                "kind": "goal",
-                "action": goal["status"],
-                "target": goal["id"],
+                "event_type": f"goal_{goal['status']}",
                 "description": f"Goal {goal['id']} is {goal['status']}",
+                "timestamp": goal["completed_at"] or goal["created_at"],
                 "actor": "system",
-                "created_at": goal["created_at"],
+                "node_id": goal["id"],
             })
     for step in steps:
         events.append({
@@ -373,7 +373,7 @@ def project_timeline(project_id: str):
             "actor": fact["producer_step_id"] or "system",
             "node_id": fact["id"],
         })
-    events.sort(key=lambda event: event.get("timestamp") or event.get("created_at") or "")
+    events.sort(key=lambda event: event["timestamp"] or "")
     return {"events": events}
 
 
@@ -513,20 +513,7 @@ def list_execution_traces(project_id: str):
             "FROM executions WHERE project_id=? ORDER BY created_at DESC LIMIT 100",
             (project_id,),
         ).fetchall()
-    return [
-        {
-            "id": row["id"],
-            "execution_id": row["id"],
-            "step_id": row["step_id"],
-            "kind": row["kind"],
-            "status": row["status"],
-            "worker": row["worker"],
-            "created_at": row["created_at"],
-            "started_at": row["started_at"],
-            "finished_at": row["finished_at"],
-        }
-        for row in rows
-    ]
+    return [_execution_trace_list_item(row) for row in rows]
 
 
 @router.get("/projects/{project_id}/executions/{execution_id}/trace")
@@ -540,17 +527,7 @@ def get_execution_trace(project_id: str, execution_id: str):
         ).fetchone()
     if not row:
         raise HTTPException(404, "Execution not found")
-    return {
-        "id": row["id"],
-        "execution_id": row["id"],
-        "step_id": row["step_id"],
-        "kind": row["kind"],
-        "status": row["status"],
-        "worker": row["worker"],
-        "created_at": row["created_at"],
-        "started_at": row["started_at"],
-        "finished_at": row["finished_at"],
-    }
+    return _execution_trace_document(row)
 
 
 class ConcludeBody(BaseModel):

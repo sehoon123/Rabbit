@@ -60,7 +60,7 @@ test("card and menu buttons distinguish a stale list and a running Step", async 
   }
 });
 
-test("a failed stopped timeline offers a gated overview retry, not an empty history", async () => {
+test("a failed stopped timeline accepts the server's events envelope on retry", async () => {
   const gate = lifecycle.createSerialReadGate();
   let timeline, requests = 0, releaseRetry;
   const bindings = { useCallback: (callback) => callback, actorId: "a", projectId: "p",
@@ -89,9 +89,11 @@ test("a failed stopped timeline offers a gated overview retry, not an empty hist
   assert.match(inspector(), /Loading/);
   await Promise.resolve();
   assert.equal(requests, 2);
-  releaseRetry([]);
+  const serverTimeline = { events: [] };
+  releaseRetry(serverTimeline);
   await Promise.all([first, second]);
   assert.equal(requests, 2, "repeated clicks did not queue more GETs");
+  assert.deepEqual(timeline, serverTimeline);
   assert.match(inspector(), /No saved timeline entries/);
   assert.doesNotMatch(inspector(), /temporary timeline failure/);
   assert.match(app, /onRetryOverview=\{retryOverview\}/);

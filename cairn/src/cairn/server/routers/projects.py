@@ -253,6 +253,48 @@ def reopen_project(project_id: str, body: ReopenBody):
     return {"accepted": True}
 
 
+def _execution_trace_list_item(row) -> dict:
+    return {
+        "execution_id": row["id"],
+        "execution_kind": row["kind"],
+        "step_id": row["step_id"],
+        "status": row["status"],
+        "worker": row["worker"],
+        "trace_created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+    }
+
+
+def _execution_trace_document(row) -> dict:
+    return {
+        **_execution_trace_list_item(row),
+        "version": 1,
+        "diagnostic_only": True,
+        "redaction": "credentials_removed",
+        "complete": False,
+        "summary": {
+            "parse_errors": 0,
+            "phase_count": 1,
+            "tool_count": 0,
+            "truncated": False,
+        },
+        "phases": [
+            {
+                "phase": row["kind"],
+                "returncode": None,
+                "timed_out": False,
+                "cancelled": row["status"] == "cancelled",
+                "cancel_reason": None,
+                "stream_truncated": False,
+                "event_lines": 0,
+                "parse_errors": 0,
+                "tools": [],
+            }
+        ],
+    }
+
+
 @router.get("/projects/{project_id}/execution-traces")
 def list_project_execution_traces(project_id: str):
     """List execution traces for the project."""
@@ -262,15 +304,7 @@ def list_project_execution_traces(project_id: str):
             "FROM executions WHERE project_id=? ORDER BY created_at DESC LIMIT 100",
             (project_id,),
         ).fetchall()
-    return [
-        {
-            "id": r["id"], "execution_id": r["id"], "step_id": r["step_id"],
-            "kind": r["kind"], "status": r["status"], "worker": r["worker"],
-            "created_at": r["created_at"], "started_at": r["started_at"],
-            "finished_at": r["finished_at"],
-        }
-        for r in rows
-    ]
+    return [_execution_trace_list_item(row) for row in rows]
 
 
 @router.get("/projects/{project_id}/executions/{execution_id}/trace")
@@ -284,12 +318,7 @@ def get_project_execution_trace(project_id: str, execution_id: str):
         ).fetchone()
     if not row:
         raise HTTPException(404, "Execution not found")
-    return {
-        "id": row["id"], "execution_id": row["id"], "step_id": row["step_id"],
-        "kind": row["kind"], "status": row["status"], "worker": row["worker"],
-        "created_at": row["created_at"], "started_at": row["started_at"],
-        "finished_at": row["finished_at"],
-    }
+    return _execution_trace_document(row)
 
 
 class TitleBody(BaseModel):
