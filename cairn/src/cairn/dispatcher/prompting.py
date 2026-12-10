@@ -7,6 +7,8 @@ from typing import Any
 
 import yaml
 
+from cairn.server.services import scrub_secrets
+
 
 def load_prompt(group: str, name: str) -> str:
     return resources.files("cairn.dispatcher.prompts").joinpath(group).joinpath(name).read_text(encoding="utf-8")
@@ -57,6 +59,10 @@ def detect_goal_mode(goal_description: str) -> str:
     if any(indicator in lower for indicator in pentest_indicators):
         return "pentest"
     return "general"
+
+
+def _context_fact_description(description: str, goal_mode: str = "general") -> str:
+    return scrub_secrets(description, goal_mode)[0]
 
 
 def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:
@@ -163,10 +169,16 @@ def build_execute_context(
         raise ValueError("execute context byte limit must be positive")
 
     ledger = capability_ledger_block(capabilities)
+    active_goal_description = "\n".join(
+        goal.description
+        for goal in project.goals
+        if getattr(goal, "status", "active") == "active"
+    )
+    mode = detect_goal_mode(active_goal_description)
 
     lines = [f"# Project: {project.project.title}"]
     origin = next((fact.description for fact in project.facts if fact.id == "origin"), "")
-    lines.append(f"Origin: {origin}")
+    lines.append(f"Origin: {_context_fact_description(origin, mode)}")
 
     if getattr(step, "goal_id", None):
         goal = next((goal for goal in project.goals if goal.id == getattr(step, "goal_id", None)), None)
@@ -239,7 +251,8 @@ def build_execute_context(
         description_limit = (
             MAX_EVIDENCE_DESCRIPTION if is_evidence_bearing(fact) else MAX_NORMAL_DESCRIPTION
         )
-        fact_line = f"- {fact.id} [{fact.kind}] {fact.description[:description_limit]}"
+        description = _context_fact_description(fact.description, mode)
+        fact_line = f"- {fact.id} [{fact.kind}] {description[:description_limit]}"
         if not append_within_budget(fact_line):
             break
         shown += 1
@@ -334,7 +347,11 @@ def build_decision_context(
     origin = next((fact.description for fact in project.facts if fact.id == "origin"), "")
     project_section = _decision_section(
         "Project",
-        {"id": project.project.id, "title": project.project.title, "origin": origin},
+        {
+            "id": project.project.id,
+            "title": project.project.title,
+            "origin": _context_fact_description(origin, mode),
+        },
     )
     goals_section = _decision_section(
         "Active Goals",
@@ -351,14 +368,15 @@ def build_decision_context(
         key=lambda item: (fact_relevance_score(item[1], open_steps, active_goals), item[0]),
         reverse=True,
     )
-    rendered_facts = {
-        fact.id: yaml.safe_dump(
-            [fact.model_dump(mode="json", exclude_none=True)],
+    rendered_facts = {}
+    for fact in project.facts:
+        fact_data = fact.model_dump(mode="json", exclude_none=True)
+        fact_data["description"] = _context_fact_description(fact.description, mode)
+        rendered_facts[fact.id] = yaml.safe_dump(
+            [fact_data],
             allow_unicode=True,
             sort_keys=False,
         )
-        for fact in project.facts
-    }
     fact_sizes = {fact_id: len(text.encode("utf-8")) for fact_id, text in rendered_facts.items()}
     total_kind_counts = Counter(fact.kind for fact in project.facts)
     selected = [fact for _, fact in ranked_facts if fact.id in referenced_fact_ids]

@@ -258,10 +258,12 @@ class CreateCapabilityRequest(BaseModel):
 
 class RegisterArtifactRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    kind: Literal["tool_output", "http_request", "http_response", "screenshot", "diagnostic"]
+    kind: Literal[
+        "tool_output", "http_request", "http_response", "screenshot", "diagnostic", "secret",
+    ]
     media_type: str
     content_base64: str
-    redaction: Literal["none", "credentials_removed"]
+    redaction: Literal["none", "credentials_removed", "redact"]
     provenance: dict | None = None
 
 

@@ -1,12 +1,59 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
 from cairn.server.models import Fact, Finding, Goal, Hint, ProjectDecide, ProjectDetail, ProjectMeta, Step
+
+
+SECRET_PATTERNS = [
+    (re.compile(r"(password\s*[=:]\s*)([^\s,;\)]{4,})", re.IGNORECASE), "credential"),
+    (re.compile(r"(token\s*[=:]\s*)([^\s,;\)]{8,})", re.IGNORECASE), "token"),
+    (re.compile(r"(Bearer\s+)([A-Za-z0-9\-._~+/]+=*)", re.IGNORECASE), "token"),
+    (
+        re.compile(
+            r"((?:api[_-]?key|secret[_-]?key|access[_-]?key)\s*[=:]\s*)"
+            r"([A-Za-z0-9\-_]{16,})",
+            re.IGNORECASE,
+        ),
+        "key",
+    ),
+    (re.compile(r"(eyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*)"), "token"),
+    (
+        re.compile(r"(session(?:id|_id)?\s*[=:]\s*)([a-f0-9]{16,})", re.IGNORECASE),
+        "session",
+    ),
+]
+
+
+def scrub_secrets(text: str, goal_mode: str = "general") -> tuple[str, list[dict]]:
+    """Replace clear secret values with masks and return the removed values."""
+    if goal_mode == "ctf":
+        return text, []
+
+    secrets = []
+    scrubbed = text
+    for pattern, secret_type in SECRET_PATTERNS:
+        for match in reversed(list(pattern.finditer(scrubbed))):
+            value_group = 2 if match.lastindex and match.lastindex >= 2 else 1
+            value = match.group(value_group)
+            if not value or len(value) < 4 or value.startswith("[secret:"):
+                continue
+            start = match.start(value_group)
+            end = match.end(value_group)
+            secrets.append({
+                "type": secret_type,
+                "value": value,
+                "start": start,
+                "end": end,
+            })
+            scrubbed = scrubbed[:start] + f"[secret:{secret_type}]" + scrubbed[end:]
+
+    return scrubbed, secrets
 
 
 def utcnow() -> str:

@@ -491,6 +491,28 @@ def test_execute_keeps_short_description_inline_without_artifact(client, monkeyp
     assert fact["artifact_ids"] == []
 
 
+def test_execute_scrubs_fact_secret_and_stores_value_as_artifact(client, monkeypatch):
+    project_id, fact, project_detail = _run_execute_response(
+        client,
+        monkeypatch,
+        {"description": "Extracted password: hunter2 for user carlos"},
+    )
+
+    assert "hunter2" not in project_detail
+    assert "Extracted password: [secret:credential] for user carlos" in fact["description"]
+    assert len(fact["artifact_ids"]) == 1
+    artifact_id = fact["artifact_ids"][0]
+    assert f"[secret:credential -> artifact/{artifact_id}]" in fact["description"]
+
+    metadata = client.get(f"/projects/{project_id}/artifacts/{artifact_id}")
+    assert metadata.status_code == 200
+    assert metadata.json()["kind"] == "secret"
+    assert metadata.json()["redaction"] == "redact"
+    content = client.get(f"/projects/{project_id}/artifacts/{artifact_id}/content")
+    assert content.status_code == 200
+    assert content.content == b"hunter2"
+
+
 def test_execute_preserves_test_result_kind_and_metadata(client, monkeypatch):
     project_id, fact, _ = _run_execute_response(client, monkeypatch, {
         "description": "The expected header was not observed.",

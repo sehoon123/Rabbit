@@ -5,9 +5,10 @@ import time
 import uuid
 
 from cairn.dispatcher.contracts import parse_json_output, validate_execute_payload
-from cairn.dispatcher.prompting import load_prompt, render_prompt
+from cairn.dispatcher.prompting import detect_goal_mode, load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.workers.registry import get_driver
+from cairn.server.services import scrub_secrets
 
 
 LOG = logging.getLogger(__name__)
@@ -133,10 +134,40 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     }
                 source_fact_ids = test.get("condition_fact_ids", []) if test else []
 
+                goal_description = "\n".join(
+                    goal.description
+                    for goal in getattr(project, "goals", [])
+                    if getattr(goal, "status", "active") == "active"
+                )
+                goal_mode = detect_goal_mode(goal_description)
+                scrubbed_description, found_secrets = scrub_secrets(
+                    data["description"], goal_mode,
+                )
                 description, description_artifact_id = _store_long_description(
-                    client, project.project.id, data["description"], identity,
+                    client, project.project.id, scrubbed_description, identity,
                 )
                 artifact_ids = [description_artifact_id] if description_artifact_id else []
+                for secret in found_secrets:
+                    artifact_result = client.register_artifact(
+                        project.project.id,
+                        "secret",
+                        "text/plain",
+                        secret["value"].encode("utf-8"),
+                        "redact",
+                        {
+                            "source": "fact_description",
+                            "secret_type": secret["type"],
+                        },
+                        identity,
+                        "secret-" + uuid.uuid4().hex,
+                    )
+                    if artifact_result.ok:
+                        artifact_id = artifact_result.data.artifact_id
+                        artifact_ids.append(artifact_id)
+                        description += (
+                            f"\n[secret:{secret['type']} -> artifact/{artifact_id}]"
+                        )
+
                 finding_data = data.get("finding")
                 if finding_data is not None:
                     finding_data["description"], finding_artifact_id = _store_long_description(
