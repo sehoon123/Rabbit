@@ -2409,6 +2409,7 @@ function ProjectResultsPanel({ project, results, facts, steps, completedGoals, k
   const { t } = useI18n();
   const [expandedGoals, setExpandedGoals] = useState(() => new Set());
   const [expandedFindings, setExpandedFindings] = useState(() => new Set());
+  const [panelOpen, setPanelOpen] = useState(true);
 
   const toggleExpanded = (setter, id) => {
     setter((current) => {
@@ -2440,26 +2441,37 @@ function ProjectResultsPanel({ project, results, facts, steps, completedGoals, k
   const totalFacts = results?.total_facts ?? facts.length;
 
   return (
-    <section className="project-results-panel">
+    <section className={cn("project-results-panel", !panelOpen && "panel-collapsed")}>
       <header className="project-results-header">
-        <div className="project-results-heading">
-          <span className="project-results-status">
-            <CheckCircle2 size={16} />
-            {t("results.goalCompleted")}
-          </span>
-          <h2>{project.title || t("results.title")}</h2>
-          <div className="results-metrics" aria-label={t("results.metrics")}>
-            <span><strong>{totalSteps}</strong><small>{t("results.steps")}</small></span>
-            <span><strong>{totalFacts}</strong><small>{t("results.facts")}</small></span>
-            <span><strong>{keyFindings.length}</strong><small>{t("results.findings")}</small></span>
+        <button
+          className="project-results-toggle"
+          type="button"
+          aria-expanded={panelOpen}
+          onClick={() => setPanelOpen(!panelOpen)}
+        >
+          <div className="project-results-heading">
+            <span className="project-results-status">
+              <CheckCircle2 size={16} />
+              {t("results.goalCompleted")}
+            </span>
+            <h2>{project.title || t("results.title")}</h2>
+            <div className="results-metrics" aria-label={t("results.metrics")}>
+              <span><strong>{totalSteps}</strong><small>{t("results.steps")}</small></span>
+              <span><strong>{totalFacts}</strong><small>{t("results.facts")}</small></span>
+              <span><strong>{keyFindings.length}</strong><small>{t("results.findings")}</small></span>
+            </div>
           </div>
-        </div>
-        <button className="primary-outline compact" type="button" onClick={onExport}>
-          <Download size={16} />
-          {t("results.exportReport")}
+          <ChevronDown className={cn("panel-chevron", panelOpen && "expanded")} size={20} />
         </button>
+        {panelOpen && (
+          <button className="primary-outline compact" type="button" onClick={onExport}>
+            <Download size={16} />
+            {t("results.exportReport")}
+          </button>
+        )}
       </header>
 
+      {panelOpen && (
       <div className="project-results-content">
         <section className="project-results-goals">
           <h3 className="results-section-title"><FileText size={17} />{t("results.summary")}</h3>
@@ -2546,6 +2558,7 @@ function ProjectResultsPanel({ project, results, facts, steps, completedGoals, k
           )}
         </section>
       </div>
+      )}
     </section>
   );
 }
