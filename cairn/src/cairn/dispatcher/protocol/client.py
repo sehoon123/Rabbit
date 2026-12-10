@@ -217,6 +217,16 @@ class CairnClient:
         )
         return self._typed(result, Finding)
 
+    def update_finding_verification(
+        self, project_id: str, finding_id: str, status: str, detail: str,
+    ) -> ApiResult:
+        result = self._request_json(
+            "POST", f"/projects/{project_id}/findings/{finding_id}/verification",
+            {"status": status, "detail": detail},
+            None,
+        )
+        return self._typed(result, Finding)
+
     def create_capability(
         self, project_id: str, type: str, value_ref: str, scope: str | None = None,
         source_fact_id: str | None = None,

@@ -361,7 +361,21 @@ def build_decision_context(
         "Open Steps (claimable)",
         [step.model_dump(by_alias=True, mode="json", exclude_none=True) for step in open_steps],
     )
-    prefix = header + project_section + goals_section + steps_section + "# Key Facts (by relevance, budget-limited)\n"
+    finding_lines = ["# Findings"]
+    for finding in project.findings:
+        verification = finding.verification
+        if verification == "verified":
+            marker = "✓"
+        elif verification == "failed":
+            marker = "✗"
+        else:
+            marker = "?"
+        finding_lines.append(f"- {marker} {finding.title}")
+    findings_section = "\n".join(finding_lines) + "\n"
+    prefix = (
+        header + project_section + goals_section + steps_section + findings_section
+        + "# Key Facts (by relevance, budget-limited)\n"
+    )
 
     ranked_facts = sorted(
         enumerate(project.facts),

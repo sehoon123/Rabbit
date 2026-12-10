@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS findings (
     description TEXT NOT NULL,
     location TEXT,
     evidence_artifact_id TEXT,
+    verification TEXT,
+    verification_detail TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (id, project_id)
 );
@@ -144,6 +146,13 @@ def migrate(path: Path) -> None:
             conn.executescript(SCHEMA)
         else:
             conn.executescript(FINDINGS_SCHEMA)
+            finding_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(findings)").fetchall()
+            }
+            if "verification" not in finding_columns:
+                conn.execute("ALTER TABLE findings ADD COLUMN verification TEXT")
+            if "verification_detail" not in finding_columns:
+                conn.execute("ALTER TABLE findings ADD COLUMN verification_detail TEXT")
             conn.executescript(CAPABILITIES_SCHEMA)
 
 

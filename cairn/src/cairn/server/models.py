@@ -89,6 +89,8 @@ class Finding(BaseModel):
     description: str
     location: str | None = None
     evidence_artifact_id: str | None = None
+    verification: str | None = None
+    verification_detail: str | None = None
     created_at: str
 
 
@@ -231,6 +233,11 @@ class CreateFindingRequest(BaseModel):
     description: str
     location: str | None = None
     evidence_artifact_id: str | None = None
+
+
+class VerificationBody(BaseModel):
+    status: Literal["verified", "failed", "unverifiable"]
+    detail: str
 
 
 class CreateCapabilityRequest(BaseModel):

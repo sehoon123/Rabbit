@@ -175,6 +175,14 @@ def test_finding_create_list_and_vulnerabilities_use_structured_records(client):
     assert vulnerabilities[0]["severity"] == "high"
     assert vulnerabilities[0]["data"]["location"] == "https://example.test/admin"
 
+    verified = client.post(
+        f"/projects/{project_id}/findings/{finding['id']}/verification",
+        json={"status": "verified", "detail": "deterministic evidence matched"},
+    )
+    assert verified.status_code == 200
+    assert verified.json()["verification"] == "verified"
+    assert verified.json()["verification_detail"] == "deterministic evidence matched"
+
 
 def test_execution_claim_running_publish_finish(client):
     project_id = project(client)
@@ -366,6 +374,16 @@ class _ServerExecuteClient:
         data = SimpleNamespace(**response.json()) if response.status_code < 300 else None
         return SimpleNamespace(ok=response.status_code < 300, data=data)
 
+    def update_finding_verification(
+        self, project_id, finding_id, status, detail,
+    ):
+        response = self.server.post(
+            f"/projects/{project_id}/findings/{finding_id}/verification",
+            json={"status": status, "detail": detail},
+        )
+        data = SimpleNamespace(**response.json()) if response.status_code < 300 else None
+        return SimpleNamespace(ok=response.status_code < 300, data=data)
+
     def create_capability(
         self, project_id, type, value_ref, scope=None, source_fact_id=None,
     ):
@@ -553,6 +571,27 @@ def test_execute_creates_structured_finding(client, monkeypatch):
     assert findings[0]["severity"] == "critical"
     assert findings[0]["title"] == "Exposed administration endpoint"
     assert findings[0]["location"] == "https://example.test/admin"
+    assert findings[0]["verification"] == "unverifiable"
+    assert findings[0]["verification_detail"] == "no deterministic check available"
+
+
+def test_verification_failure_does_not_block_execute(client, monkeypatch):
+    def fail_verification(*_args):
+        raise RuntimeError("oracle unavailable")
+
+    monkeypatch.setattr(execute_task, "verify_http_finding", fail_verification)
+    project_id, _, _ = _run_execute_response(client, monkeypatch, {
+        "description": "An error response was observed.",
+        "finding": {
+            "title": "Possible SQL injection",
+            "description": "The endpoint may be injectable.",
+            "data": {"vulnerability_class": "sql_injection"},
+        },
+    })
+
+    finding = client.get(f"/projects/{project_id}/findings").json()[0]
+    assert finding["verification"] is None
+    assert finding["verification_detail"] is None
 
 
 def test_execute_scrubs_secrets_from_finding_description(client, monkeypatch):
