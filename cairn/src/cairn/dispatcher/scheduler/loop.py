@@ -48,7 +48,11 @@ class DispatcherLoop:
         try:
             while True:
                 self._reap()
-                self._dispatch()
+                try:
+                    self._dispatch()
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception("dispatch cycle failed; retrying next interval")
                 if once:
                     return
                 time.sleep(self.config.runtime.interval)
@@ -57,7 +61,10 @@ class DispatcherLoop:
 
     def _reap(self) -> None:
         for future in [future for future in self.futures if future.done()]:
-            future.result()
+            try:
+                future.result()
+            except Exception:
+                pass  # Task errors are already logged by the task itself
             self.futures.pop(future)
 
     def _counts(self) -> dict[str, int]:
