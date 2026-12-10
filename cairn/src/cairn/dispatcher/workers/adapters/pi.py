@@ -40,17 +40,35 @@ class PiDriver(WorkerDriver):
         return all(k in env for k in ("PI_MODEL", "PI_BASE_URL", "PI_API_KEY", "PI_PROVIDER_API"))
 
     def build_execute(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
+        watch_dir = self._session_dir(worker) if self.local else None
         if self.local and self._has_custom_provider(worker):
-            return DriverResult(argv=self._custom_local_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"), session=session)
+            return DriverResult(
+                argv=self._custom_local_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"),
+                session=session,
+                watch_dir=watch_dir,
+            )
         if self.local:
-            return DriverResult(argv=self._local_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"), session=session)
+            return DriverResult(
+                argv=self._local_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"),
+                session=session,
+                watch_dir=watch_dir,
+            )
         return DriverResult(argv=self._container_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"), session=session)
 
     def build_decide(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
+        watch_dir = self._session_dir(worker) if self.local else None
         if self.local and self._has_custom_provider(worker):
-            return DriverResult(argv=self._custom_local_argv(worker, prompt, session, tools="read"), session=session)
+            return DriverResult(
+                argv=self._custom_local_argv(worker, prompt, session, tools="read"),
+                session=session,
+                watch_dir=watch_dir,
+            )
         if self.local:
-            return DriverResult(argv=self._local_argv(worker, prompt, session, tools="read"), session=session)
+            return DriverResult(
+                argv=self._local_argv(worker, prompt, session, tools="read"),
+                session=session,
+                watch_dir=watch_dir,
+            )
         return DriverResult(argv=self._container_argv(worker, prompt, session, tools="read"), session=session)
 
     def _custom_local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:

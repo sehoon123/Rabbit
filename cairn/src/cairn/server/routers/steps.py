@@ -218,6 +218,15 @@ def finish_step(project_id: str, step_id: str, body: FinishStepRequest, request:
         if fact is None or fact["producer_execution_id"] != execution_id:
             raise HTTPException(409, "Outcome Fact is not owned by this execution")
         now = utcnow()
+        current_step = _step(conn, project_id, step_id)
+        if current_step["abandoned"]:
+            conn.execute("UPDATE executions SET status='succeeded',finished_at=? WHERE id=?", (now, execution_id))
+            revisions = dict(conn.execute(
+                "SELECT knowledge_revision,planning_revision,event_seq FROM projects WHERE id=?", (project_id,)
+            ).fetchone())
+            updated_execution = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
+            response.headers.update(execution_headers(updated_execution, revisions=revisions))
+            return step_model(conn, current_step)
         conn.execute(
             "UPDATE steps SET to_fact_id=?,concluded_at=?,last_heartbeat_at=? WHERE project_id=? AND id=?",
             (body.outcome_fact_id, now, now, project_id, step_id),

@@ -20,6 +20,9 @@ from cairn.dispatcher.tasks.execute import run_execute_task
 
 LOG = logging.getLogger(__name__)
 
+STARVATION_NO_PROGRESS_SECS = 300
+STARVATION_COOLDOWN_SECS = 300
+
 
 class DispatcherLoop:
     """Small parallel Decide/Execute dispatcher with no recovery journal."""
@@ -41,6 +44,11 @@ class DispatcherLoop:
         self._pending_decide_signatures: dict[str, tuple] = {}
         self._decide_retry_at: dict[str, float] = {}
         self._decide_retry_count: dict[str, int] = {}
+        self._last_signature: dict[str, tuple] = {}
+        self._signature_since: dict[str, float] = {}
+        self._last_starvation_at: dict[str, float] = {}
+        self._step_retry_count: dict[str, int] = {}
+        self._step_retry_at: dict[str, float] = {}
 
     def close(self) -> None:
         self.executor.shutdown(wait=True)
@@ -98,7 +106,8 @@ class DispatcherLoop:
             # Commit last_decided only when Decide actually succeeded
             if task.task_type == "decide":
                 pid = task.project_id
-                sig = self._pending_decide_signatures.pop(pid, None)
+                pending_signatures = getattr(self, "_pending_decide_signatures", {})
+                sig = pending_signatures.pop(pid, None)
                 if result == "success":
                     if sig is not None:
                         self.last_decided[pid] = sig
@@ -112,6 +121,23 @@ class DispatcherLoop:
                     LOG.warning(
                         "decide failed project=%s result=%s backoff=%.0fs",
                         pid, result, backoff,
+                    )
+            elif task.step_id is not None:
+                retry_counts = getattr(self, "_step_retry_count", None)
+                retry_times = getattr(self, "_step_retry_at", None)
+                if retry_counts is None or retry_times is None:
+                    continue
+                if result == "success":
+                    retry_counts.pop(task.step_id, None)
+                    retry_times.pop(task.step_id, None)
+                else:
+                    count = retry_counts.get(task.step_id, 0) + 1
+                    retry_counts[task.step_id] = count
+                    backoff = min(3 * (2 ** count), 60)
+                    retry_times[task.step_id] = time.monotonic() + backoff
+                    LOG.warning(
+                        "execute failed step=%s result=%s backoff=%.0fs",
+                        task.step_id, result, backoff,
                     )
 
     def _counts(self) -> dict[str, int]:
@@ -131,7 +157,11 @@ class DispatcherLoop:
         projects = self.client.list_projects()
         for summary in projects:
             if summary.status != "active":
-                for attr in ("last_decided", "_decide_retry_at", "_decide_retry_count", "_pending_decide_signatures"):
+                for attr in (
+                    "last_decided", "_decide_retry_at", "_decide_retry_count",
+                    "_pending_decide_signatures", "_last_signature", "_signature_since",
+                    "_last_starvation_at",
+                ):
                     d = getattr(self, attr, None)
                     if d is not None:
                         d.pop(summary.id, None)
@@ -155,6 +185,12 @@ class DispatcherLoop:
                 continue
             project = self.client.get_project(summary.id)
             capabilities = self.client.list_capabilities(summary.id)
+            step_retry_counts = getattr(self, "_step_retry_count", {})
+            step_retry_times = getattr(self, "_step_retry_at", {})
+            for step in project.steps:
+                if step.to is not None or step.abandoned:
+                    step_retry_counts.pop(step.id, None)
+                    step_retry_times.pop(step.id, None)
             open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
             claimable = [step for step in open_steps if step.worker is None]
             signature = (
@@ -163,7 +199,30 @@ class DispatcherLoop:
                 tuple((goal.id, goal.status) for goal in project.goals),
                 tuple((hint.id, hint.content) for hint in project.hints),
             )
-            needs_decide = not project.steps or (not open_steps and self.last_decided.get(summary.id) != signature)
+            now = time.monotonic()
+            last_signatures = getattr(self, "_last_signature", None)
+            signature_times = getattr(self, "_signature_since", None)
+            starvation_times = getattr(self, "_last_starvation_at", None)
+            if last_signatures is None:
+                self._last_signature = last_signatures = {}
+            if signature_times is None:
+                self._signature_since = signature_times = {}
+            if starvation_times is None:
+                self._last_starvation_at = starvation_times = {}
+            if last_signatures.get(summary.id) != signature:
+                last_signatures[summary.id] = signature
+                signature_times[summary.id] = now
+            no_progress = bool(open_steps) and (
+                now - signature_times.get(summary.id, now)
+            ) >= STARVATION_NO_PROGRESS_SECS
+            starving = no_progress and (
+                now - starvation_times.get(summary.id, 0.0)
+            ) >= STARVATION_COOLDOWN_SECS
+            needs_decide = (
+                not project.steps
+                or (not open_steps and self.last_decided.get(summary.id) != signature)
+                or starving
+            )
             if needs_decide:
                 retry_map = getattr(self, "_decide_retry_at", {})
                 retry_at = retry_map.get(summary.id, 0)
@@ -192,11 +251,15 @@ class DispatcherLoop:
                 if not hasattr(self, '_pending_decide_signatures'):
                     self._pending_decide_signatures = {}
                 self._pending_decide_signatures[summary.id] = signature
+                if starving:
+                    starvation_times[summary.id] = now
                 capacity -= 1
                 continue
             for step in sorted(claimable, key=lambda item: (-item.priority, item.created_at)):
                 if capacity <= 0 or len(project_tasks) >= self.config.runtime.max_project_workers:
                     break
+                if time.monotonic() < step_retry_times.get(step.id, 0.0):
+                    continue
                 worker = self._worker("execute")
                 if worker is None:
                     break

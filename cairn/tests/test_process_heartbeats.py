@@ -46,6 +46,75 @@ class _SilentExecApi:
         return {"Running": False, "ExitCode": 0}
 
 
+def test_local_process_watchdog_allows_jsonl_progress(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(local_process_module, "WATCHDOG_POLL_INTERVAL_SECONDS", 0.005)
+    watch_dir = tmp_path / "sessions"
+    watch_dir.mkdir()
+    script = (
+        "import pathlib,time\n"
+        f"p=pathlib.Path({str(watch_dir / 'session.jsonl')!r})\n"
+        "for _ in range(6):\n"
+        "    with p.open('a') as stream:\n"
+        "        stream.write('event\\n')\n"
+        "    time.sleep(0.03)\n"
+    )
+    process = LocalProcess(
+        [sys.executable, "-c", script],
+        cwd=str(tmp_path),
+        env=os.environ.copy(),
+        no_progress_seconds=0.1,
+        watch_dir=str(watch_dir),
+    )
+
+    process.start()
+    result = process.communicate(timeout=None)
+
+    assert result.returncode == 0
+    assert not result.timed_out
+
+
+def test_local_process_watchdog_allows_stream_progress(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(local_process_module, "WATCHDOG_POLL_INTERVAL_SECONDS", 0.005)
+    script = (
+        "import time\n"
+        "for _ in range(6):\n"
+        "    print('event', flush=True)\n"
+        "    time.sleep(0.03)\n"
+    )
+    process = LocalProcess(
+        [sys.executable, "-c", script],
+        cwd=str(tmp_path),
+        env=os.environ.copy(),
+        no_progress_seconds=0.1,
+    )
+
+    process.start()
+    result = process.communicate(timeout=None)
+
+    assert result.returncode == 0
+    assert not result.timed_out
+    assert result.stdout.count("event") == 6
+
+
+def test_local_process_watchdog_terminates_after_no_progress(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(local_process_module, "WATCHDOG_POLL_INTERVAL_SECONDS", 0.005)
+    watch_dir = tmp_path / "sessions"
+    watch_dir.mkdir()
+    process = LocalProcess(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        cwd=str(tmp_path),
+        env=os.environ.copy(),
+        no_progress_seconds=0.03,
+        watch_dir=str(watch_dir),
+    )
+
+    process.start()
+    result = process.communicate(timeout=None)
+
+    assert result.timed_out
+    assert result.returncode != 0
+
+
 def test_managed_process_heartbeats_during_silent_output_and_stops_after_communicate(
     monkeypatch,
 ) -> None:

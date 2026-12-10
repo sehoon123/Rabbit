@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import codecs
 import logging
 import os
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from contextlib import suppress
+from pathlib import Path
 
 from cairn.dispatcher.runtime.process import ProcessResult
 
@@ -16,6 +19,7 @@ READ_CHUNK_SIZE = 65536
 STREAM_JOIN_TIMEOUT_SECONDS = 5.0
 FORCE_KILL_REAP_TIMEOUT_SECONDS = 2.0
 HEARTBEAT_INTERVAL_SECONDS = 60.0
+WATCHDOG_POLL_INTERVAL_SECONDS = 5.0
 
 
 class LocalProcess:
@@ -35,11 +39,17 @@ class LocalProcess:
         timeout_seconds: int | None = None,
         term_grace_seconds: int = 5,
         heartbeat_callback: Callable[[], object] | None = None,
+        no_progress_seconds: float | None = None,
+        watch_dir: str | None = None,
     ):
         self.command = command
         self.env = env
         self._cwd = cwd
         self._timeout_seconds = timeout_seconds
+        self._no_progress_seconds = no_progress_seconds
+        self._watch_dir = Path(watch_dir) if watch_dir is not None else None
+        self._watch_snapshot: tuple[tuple[str, int, int], ...] = ()
+        self._last_activity_ts = time.monotonic()
         self._term_grace = max(1.0, float(term_grace_seconds))
         self._process: subprocess.Popen[str] | None = None
         self._stdout_chunks: list[str] = []
@@ -54,6 +64,8 @@ class LocalProcess:
         self._heartbeat_thread: threading.Thread | None = None
 
     def start(self) -> None:
+        self._last_activity_ts = time.monotonic()
+        self._watch_snapshot = self._watch_dir_snapshot()
         self._process = subprocess.Popen(
             self.command,
             cwd=self._cwd,
@@ -80,12 +92,34 @@ class LocalProcess:
 
     def communicate(self, timeout: float | None) -> ProcessResult:
         assert self._process is not None
-        wait_for = float(self._timeout_seconds) if self._timeout_seconds is not None else timeout
-        try:
-            self._process.wait(timeout=wait_for)
-        except subprocess.TimeoutExpired:
-            self._timed_out = True
-            self._terminate()
+        if self._no_progress_seconds is not None and self._timeout_seconds is None:
+            deadline = None
+        else:
+            wait_for = float(self._timeout_seconds) if self._timeout_seconds is not None else timeout
+            deadline = time.monotonic() + wait_for if wait_for is not None else None
+
+        while True:
+            poll_seconds = WATCHDOG_POLL_INTERVAL_SECONDS
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._timed_out = True
+                    self._terminate()
+                    break
+                poll_seconds = min(poll_seconds, remaining)
+            try:
+                self._process.wait(timeout=poll_seconds)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+
+            if self._no_progress_seconds is not None:
+                self._check_watch_dir()
+                if time.monotonic() - self._last_activity_ts > self._no_progress_seconds:
+                    self._timed_out = True
+                    self._terminate()
+                    break
+
         with suppress(subprocess.TimeoutExpired):
             self._process.wait(timeout=FORCE_KILL_REAP_TIMEOUT_SECONDS)
         if self._stdout_thread is not None:
@@ -146,11 +180,42 @@ class LocalProcess:
             with suppress(ProcessLookupError, PermissionError, ValueError):
                 process.send_signal(sig)
 
-    @staticmethod
-    def _drain(pipe, sink: list[str]) -> None:
+    def _check_watch_dir(self) -> None:
+        snapshot = self._watch_dir_snapshot()
+        if snapshot != self._watch_snapshot:
+            self._watch_snapshot = snapshot
+            self._last_activity_ts = time.monotonic()
+
+    def _watch_dir_snapshot(self) -> tuple[tuple[str, int, int], ...]:
+        if self._watch_dir is None:
+            return ()
+        entries: list[tuple[str, int, int]] = []
         try:
-            for chunk in iter(lambda: pipe.read(READ_CHUNK_SIZE), ""):
-                sink.append(chunk)
+            paths = self._watch_dir.glob("*.jsonl")
+            for path in paths:
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                entries.append((str(path), stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            return ()
+        return tuple(sorted(entries))
+
+    def _drain(self, pipe, sink: list[str]) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        try:
+            while True:
+                data = os.read(pipe.fileno(), READ_CHUNK_SIZE)
+                if not data:
+                    break
+                self._last_activity_ts = time.monotonic()
+                chunk = decoder.decode(data)
+                if chunk:
+                    sink.append(chunk)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                sink.append(tail)
         except (ValueError, OSError):
             pass
         finally:

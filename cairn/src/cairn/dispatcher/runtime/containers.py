@@ -205,6 +205,8 @@ class ContainerManager:
         timeout_seconds: int | None = None,
         kill_after_seconds: int = 5,
         heartbeat_callback: Callable[[], object] | None = None,
+        no_progress_seconds: float | None = None,
+        watch_dir: str | None = None,
     ) -> ManagedProcess:
         container = self._require_container(container_name)
         argv: list[str] = []

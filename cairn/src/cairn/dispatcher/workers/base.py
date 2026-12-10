@@ -12,6 +12,7 @@ from cairn.dispatcher.config import WorkerConfig
 class DriverResult:
     argv: list[str]
     session: str | None = None
+    watch_dir: str | None = None
 
 
 class WorkerDriver(abc.ABC):

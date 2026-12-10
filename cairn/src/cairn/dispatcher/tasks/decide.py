@@ -9,6 +9,7 @@ from cairn.dispatcher.workers.registry import get_driver
 
 
 LOG = logging.getLogger(__name__)
+DECIDE_NO_PROGRESS_SECONDS = 600.0
 
 
 def validate_mutations_against_graph(mutations: dict, project) -> None:
@@ -29,17 +30,20 @@ def _invoke(
     manager, project_id, worker, command, timeout, heartbeat_callback, cancellation=None,
 ):
     container = manager.ensure_running(project_id)
+    watch_dir = getattr(command, "watch_dir", None)
     process = manager.build_exec_process(
         container,
         dict(worker.env),
         command.argv,
-        timeout_seconds=timeout,
+        timeout_seconds=None if watch_dir is not None else timeout,
         heartbeat_callback=heartbeat_callback,
+        no_progress_seconds=DECIDE_NO_PROGRESS_SECONDS if watch_dir is not None else None,
+        watch_dir=watch_dir,
     )
     process.start()
     if cancellation is not None:
         cancellation.attach_process(process)
-    return process.communicate(timeout=timeout + 15)
+    return process.communicate(timeout=None if watch_dir is not None else timeout + 15)
 
 
 def run_decide_task(

@@ -130,4 +130,5 @@ def test_windows_launcher_pi_settings_are_consumed(tmp_path: Path) -> None:
 
     assert invocation.argv[:2] == command
     assert "--provider" in invocation.argv
+    assert invocation.watch_dir == str(agent_dir / "sessions")
     assert (agent_dir / "models.json").is_file()

@@ -14,6 +14,7 @@ from cairn.server.services import scrub_secrets
 LOG = logging.getLogger(__name__)
 MAX_FACT_DESCRIPTION = 500
 VALID_CAPABILITY_TYPES = {"credential", "token", "session", "host_access", "key", "exploit", "other"}
+EXECUTE_NO_PROGRESS_SECONDS = 180.0
 
 
 def _infer_capability_type(finding_data: dict, description: str = "") -> str | None:
@@ -107,18 +108,23 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     project.project.id, step.id, response.status_code,
                 )
 
+        watch_dir = getattr(command, "watch_dir", None)
         process = manager.build_exec_process(
             container,
             dict(worker.env),
             command.argv,
-            timeout_seconds=config.tasks.execute.timeout,
+            timeout_seconds=None if watch_dir is not None else config.tasks.execute.timeout,
             heartbeat_callback=heartbeat,
+            no_progress_seconds=EXECUTE_NO_PROGRESS_SECONDS if watch_dir is not None else None,
+            watch_dir=watch_dir,
         )
         model_started = time.perf_counter()
         process.start()
         if cancellation is not None:
             cancellation.attach_process(process)
-        result = process.communicate(timeout=config.tasks.execute.timeout + 15)
+        result = process.communicate(
+            timeout=None if watch_dir is not None else config.tasks.execute.timeout + 15
+        )
         model_duration_ms = int((time.perf_counter() - model_started) * 1000)
         result_size = len((result.stdout + result.stderr).encode("utf-8"))
         LOG.info("cost component=model size=%d duration_ms=%d", result_size, model_duration_ms)

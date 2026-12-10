@@ -201,6 +201,39 @@ def test_execution_claim_running_publish_finish(client):
     assert finished.status_code == 200 and finished.json()["to"] == fact.json()["id"]
 
 
+def test_late_finish_does_not_resurrect_abandoned_step(client):
+    project_id = project(client)
+    made = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "work", "creator": "planner"
+    })
+    step_id = made.json()["id"]
+    claim = client.post(f"/projects/{project_id}/steps/{step_id}/claim", json={"worker": "pi"})
+    headers = {key: value for key, value in claim.headers.items() if key.lower().startswith("x-rabbit-")}
+    fact = client.post(f"/projects/{project_id}/steps/{step_id}/facts", headers=headers, json={
+        "description": "late result", "kind": "observation", "source_fact_ids": ["origin"], "artifact_ids": []
+    })
+    abandoned = client.patch(
+        f"/projects/{project_id}/steps/{step_id}", json={"abandoned": True}
+    )
+    assert abandoned.status_code == 200
+
+    finished = client.post(
+        f"/projects/{project_id}/steps/{step_id}/finish",
+        headers=headers,
+        json={"outcome_fact_id": fact.json()["id"]},
+    )
+
+    assert finished.status_code == 200
+    assert finished.json()["abandoned"] is True
+    assert finished.json()["to"] is None
+    assert finished.json()["concluded_at"] is None
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status FROM executions WHERE id=?", (headers["x-rabbit-execution-id"],)
+        ).fetchone()
+    assert execution["status"] == "succeeded"
+
+
 def test_publish_not_observed_fact_uses_negative_result_kind(client):
     project_id = project(client)
     step = client.post(f"/projects/{project_id}/steps", json={

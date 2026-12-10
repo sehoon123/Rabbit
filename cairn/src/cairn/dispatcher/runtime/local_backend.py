@@ -58,6 +58,8 @@ class LocalBackend:
         timeout_seconds: int | None = None,
         kill_after_seconds: int = 5,
         heartbeat_callback: Callable[[], object] | None = None,
+        no_progress_seconds: float | None = None,
+        watch_dir: str | None = None,
     ) -> LocalProcess:
         merged_env = {**os.environ, **(env or {})}
         return LocalProcess(
@@ -67,6 +69,8 @@ class LocalBackend:
             timeout_seconds=timeout_seconds,
             term_grace_seconds=kill_after_seconds,
             heartbeat_callback=heartbeat_callback,
+            no_progress_seconds=no_progress_seconds,
+            watch_dir=watch_dir,
         )
 
     def write_text_file(self, container_name: str, path: str, content: str) -> None:
