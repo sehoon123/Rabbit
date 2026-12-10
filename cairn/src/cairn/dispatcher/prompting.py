@@ -7,6 +7,7 @@ from typing import Any
 
 import yaml
 
+from cairn.dispatcher.coverage import build_coverage_ledger
 from cairn.server.services import scrub_secrets
 
 
@@ -23,20 +24,6 @@ def render_prompt(template: str, replacements: dict[str, str]) -> str:
 
 GRAPH_CONTEXT_BYTE_LIMIT = 1024 * 1024
 DECISION_CONTEXT_BYTE_LIMIT = 128 * 1024
-PENTEST_COVERAGE_AREAS = {
-    "authentication",
-    "authorization",
-    "injection",
-    "xss",
-    "ssrf",
-    "xxe",
-    "file_upload",
-    "business_logic",
-    "session_management",
-    "api",
-    "admin_panel",
-    "infrastructure",
-}
 
 
 def detect_goal_mode(goal_description: str) -> str:
@@ -319,21 +306,9 @@ def build_decision_context(
             for capability in access_capabilities:
                 header += _capability_line(capability) + "\n"
 
-        explored = {
-            area
-            for fact in project.facts
-            for area in PENTEST_COVERAGE_AREAS
-            if area in fact.description.lower()
-        }
-        unexplored = PENTEST_COVERAGE_AREAS - explored
-        if unexplored:
-            header += (
-                f"\n# Unexplored areas ({len(unexplored)}): "
-                f"{', '.join(sorted(unexplored))}\n"
-                "Prioritize steps that examine these unexplored areas before concluding.\n"
-            )
-        else:
-            header += "\n# Coverage: All known areas examined.\n"
+        coverage = build_coverage_ledger(project.facts, project.findings, "pentest")
+        if coverage:
+            header += "\n" + coverage + "\n"
     elif mode == "ctf":
         if capabilities:
             header += "\n# Flag chain:\n"
