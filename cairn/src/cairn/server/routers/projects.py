@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from cairn.server import db
 from cairn.server.models import CreateProjectRequest, DecideClaimRequest, ProjectDetail, ProjectMeta, ProjectSummary, WorkerRequest
-from cairn.server.services import build_project, get_project, lease_time, project_meta, utcnow
+from cairn.server.services import build_project, get_project, lease_expired, lease_time, project_meta, utcnow
 
 router = APIRouter()
 
@@ -113,9 +113,20 @@ def _claim_decision(project_id: str, body: DecideClaimRequest, response: Respons
         if project["status"] != "active":
             raise HTTPException(403, f"Project is {project['status']}")
         active = conn.execute(
-            "SELECT 1 FROM executions WHERE project_id=? AND kind='decide' AND status IN ('claimed','running')",
+            "SELECT * FROM executions WHERE project_id=? AND kind='decide' AND status IN ('claimed','running')",
             (project_id,),
         ).fetchone()
+        if active and lease_expired(active["lease_expires_at"], now):
+            conn.execute(
+                "UPDATE executions SET status='expired',finished_at=? WHERE id=?", (now, active["id"])
+            )
+            conn.execute(
+                "UPDATE projects SET decide_worker=NULL,decide_trigger=NULL,decide_started_at=NULL,"
+                "decide_last_heartbeat_at=NULL WHERE id=?",
+                (project_id,),
+            )
+            project = get_project(conn, project_id)
+            active = None
         if active:
             raise HTTPException(409, "Decision already claimed")
         generation = project["decide_generation"] + 1

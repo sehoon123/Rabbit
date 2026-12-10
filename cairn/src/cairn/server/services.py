@@ -17,6 +17,14 @@ def lease_time(seconds: int = 300) -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def lease_expired(lease_expires_at: str | None, now: str) -> bool:
+    if not lease_expires_at:
+        return False
+    expires_at = datetime.fromisoformat(lease_expires_at.replace("Z", "+00:00"))
+    current_time = datetime.fromisoformat(now.replace("Z", "+00:00"))
+    return expires_at <= current_time
+
+
 def get_project(conn: sqlite3.Connection, project_id: str) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
     if row is None:

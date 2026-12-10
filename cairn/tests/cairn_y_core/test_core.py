@@ -1,9 +1,12 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from cairn.dispatcher.contracts import validate_decide_payload, validate_execute_payload
+from cairn.dispatcher.protocol.client import ExecuteIdentity
+from cairn.dispatcher.tasks import execute as execute_task
 from cairn.server import db
 from cairn.server.app import app
 from conftest import configure_authenticated_test_client
@@ -112,3 +115,133 @@ def test_parallel_claims_are_independent(client):
     claims = [client.post(f"/projects/{project_id}/steps/{step_id}/claim", json={"worker": f"w{i}"})
               for i, step_id in enumerate(ids)]
     assert all(response.status_code == 200 for response in claims)
+
+
+class _FailingStartProcess:
+    def start(self):
+        raise RuntimeError("process failed to start")
+
+
+class _FailingStartManager:
+    def ensure_running(self, project_id):
+        return project_id
+
+    def build_exec_process(self, *args, **kwargs):
+        return _FailingStartProcess()
+
+
+class _ExecuteDriver:
+    def prepare_session(self):
+        return None
+
+    def build_execute(self, worker, prompt, session):
+        return SimpleNamespace(argv=["mock-worker"])
+
+
+class _ServerReleaseClient:
+    def __init__(self, server):
+        self.server = server
+
+    def release_step(self, project_id, step_id, worker, identity, idempotency_key):
+        return self.server.post(
+            f"/projects/{project_id}/steps/{step_id}/release",
+            headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
+            json={"worker": worker},
+        )
+
+
+def test_execute_start_failure_releases_step_and_allows_reclaim(client, monkeypatch):
+    project_id = project(client)
+    step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "work", "creator": "planner"
+    }).json()
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-1"}
+    )
+    assert claim.status_code == 200
+    identity = ExecuteIdentity.from_headers(claim.headers)
+    monkeypatch.setattr(execute_task, "get_driver", lambda *args: _ExecuteDriver())
+
+    outcome = execute_task.run_execute_task(
+        SimpleNamespace(
+            runtime=SimpleNamespace(prompt_group="mock", execution="local"),
+            tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1)),
+        ),
+        _ServerReleaseClient(client),
+        _FailingStartManager(),
+        SimpleNamespace(project=SimpleNamespace(id=project_id)),
+        "facts: []\n",
+        SimpleNamespace(id=step["id"], description=step["description"]),
+        SimpleNamespace(type="mock", env={}, name="worker-1"),
+        identity=identity,
+    )
+
+    assert outcome == "failed"
+    released_step = next(item for item in client.get(f"/projects/{project_id}").json()["steps"]
+                         if item["id"] == step["id"])
+    assert released_step["worker"] is None
+    reclaimed = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-2"}
+    )
+    assert reclaimed.status_code == 200
+    assert reclaimed.json()["worker"] == "worker-2"
+
+
+def test_expired_step_lease_is_reclaimed(client):
+    project_id = project(client)
+    step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "work", "creator": "planner"
+    }).json()
+    first = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-1"}
+    )
+    first_execution_id = first.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+            (first_execution_id,),
+        )
+
+    reclaimed = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-2"}
+    )
+
+    assert reclaimed.status_code == 200
+    assert reclaimed.json()["worker"] == "worker-2"
+    assert reclaimed.headers["X-Rabbit-Execution-Id"] != first_execution_id
+    with db.get_conn() as conn:
+        old_execution = conn.execute(
+            "SELECT status,finished_at FROM executions WHERE id=?", (first_execution_id,)
+        ).fetchone()
+    assert old_execution["status"] == "expired"
+    assert old_execution["finished_at"] is not None
+
+
+def test_expired_decide_lease_is_reclaimed(client):
+    project_id = project(client)
+    first = client.post(
+        f"/projects/{project_id}/decisions/claim",
+        json={"worker": "planner-1", "trigger": "event"},
+    )
+    assert first.status_code == 200
+    first_execution_id = first.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+            (first_execution_id,),
+        )
+
+    reclaimed = client.post(
+        f"/projects/{project_id}/decisions/claim",
+        json={"worker": "planner-2", "trigger": "event"},
+    )
+
+    assert reclaimed.status_code == 200
+    assert reclaimed.headers["X-Rabbit-Execution-Id"] != first_execution_id
+    assert reclaimed.json()["decide"]["worker"] == "planner-2"
+    with db.get_conn() as conn:
+        old_execution = conn.execute(
+            "SELECT status,finished_at FROM executions WHERE id=?", (first_execution_id,)
+        ).fetchone()
+    assert old_execution["status"] == "expired"
+    assert old_execution["finished_at"] is not None

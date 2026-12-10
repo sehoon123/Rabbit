@@ -13,7 +13,7 @@ from cairn.server.models import (
 )
 from cairn.server.routers.projects import execution_headers
 from cairn.server.services import (
-    active_project, build_project, get_project, lease_time, next_id,
+    active_project, build_project, get_project, lease_expired, lease_time, next_id,
     require_fact_ids, step_model, utcnow,
 )
 
@@ -82,8 +82,6 @@ def claim_step(project_id: str, step_id: str, body: WorkerRequest, response: Res
         row = _step(conn, project_id, step_id)
         if row["concluded_at"] or row["abandoned"]:
             raise HTTPException(409, "Step is not open")
-        if row["worker"] and row["worker"] != body.worker:
-            raise HTTPException(409, "Step is already claimed")
         if row["goal_id"]:
             goal = conn.execute(
                 "SELECT status FROM goals WHERE project_id=? AND id=?", (project_id, row["goal_id"])
@@ -94,6 +92,18 @@ def claim_step(project_id: str, step_id: str, body: WorkerRequest, response: Res
             "SELECT * FROM executions WHERE project_id=? AND step_id=? AND status IN ('claimed','running')",
             (project_id, step_id),
         ).fetchone()
+        if active and lease_expired(active["lease_expires_at"], now):
+            conn.execute(
+                "UPDATE executions SET status='expired',finished_at=? WHERE id=?", (now, active["id"])
+            )
+            conn.execute(
+                "UPDATE steps SET worker=NULL,last_heartbeat_at=NULL WHERE project_id=? AND id=?",
+                (project_id, step_id),
+            )
+            row = _step(conn, project_id, step_id)
+            active = None
+        if row["worker"] and row["worker"] != body.worker:
+            raise HTTPException(409, "Step is already claimed")
         if active:
             if active["worker"] != body.worker:
                 raise HTTPException(409, "Step is already claimed")

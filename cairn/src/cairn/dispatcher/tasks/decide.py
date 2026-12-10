@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import logging
+
 from cairn.dispatcher.contracts import parse_json_output, validate_decide_payload
 from cairn.dispatcher.prompting import format_fact_ids, format_open_steps, load_prompt, render_prompt
 from cairn.dispatcher.workers.registry import get_driver
+
+
+LOG = logging.getLogger(__name__)
 
 
 def validate_mutations_against_graph(mutations: dict, project) -> None:
@@ -29,46 +34,54 @@ def _invoke(manager, project_id, worker, command, timeout, cancellation=None):
 
 
 def run_decide_task(config, client, manager, project, graph, worker, cancellation=None) -> str:
-    open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
-    prompt = render_prompt(load_prompt(config.runtime.prompt_group, "decide.md"), {
-        "decision_context_ref": graph,
-        "graph_yaml": graph,
-        "fact_count": str(len(project.facts)),
-        "fact_ids": format_fact_ids([fact.id for fact in project.facts]),
-        "active_goal_ids": format_fact_ids([goal.id for goal in project.goals if goal.status == "active"]),
-        "open_steps": format_open_steps([step.model_dump(mode="json", by_alias=True) for step in open_steps]),
-        "max_steps": str(config.tasks.decide.max_steps),
-    })
-    driver = get_driver(worker.type, config.runtime.execution)
-    command = driver.build_decide(worker, prompt, driver.prepare_session())
-    result = _invoke(manager, project.project.id, worker, command, config.tasks.decide.timeout, cancellation)
-    if result.returncode != 0 or result.timed_out or result.cancelled or (
-        cancellation is not None and cancellation.is_cancelled
-    ):
-        client.release_decide(project.project.id, worker.name)
-        return "failed"
     try:
-        kind, data = validate_decide_payload(
-            parse_json_output(driver.extract_response_text(result.stdout, result.stderr)),
-            open_steps_empty=not open_steps, max_steps=config.tasks.decide.max_steps,
-        )
-        if kind == "rejected":
-            return "rejected"
-        if kind == "complete":
-            response = client.complete_goal(project.project.id, data["goal_id"], data["from"], data["description"], worker.name)
-            return "success" if response.ok else "failed"
-        mutations = data if kind == "mutations" else ({kind: data[kind]} if data and kind in data else {})
-        validate_mutations_against_graph(mutations, project)
-        for item in mutations.get("steps", []):
-            if not client.create_step(project.project.id, item["from"], item["description"], worker.name,
-                                      goal_id=item.get("goal_id"), priority=item.get("priority", 0)).ok:
-                return "failed"
-        for item in mutations.get("step_updates", []):
-            changes = {"abandoned": True} if item.get("action") == "abandon" else {"priority": item["priority"]}
-            if not client.update_step(project.project.id, item["id"], **changes).ok:
-                return "failed"
-        return "success"
-    except (ValueError, KeyError, TypeError):
+        open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
+        prompt = render_prompt(load_prompt(config.runtime.prompt_group, "decide.md"), {
+            "decision_context_ref": graph,
+            "graph_yaml": graph,
+            "fact_count": str(len(project.facts)),
+            "fact_ids": format_fact_ids([fact.id for fact in project.facts]),
+            "active_goal_ids": format_fact_ids([goal.id for goal in project.goals if goal.status == "active"]),
+            "open_steps": format_open_steps([step.model_dump(mode="json", by_alias=True) for step in open_steps]),
+            "max_steps": str(config.tasks.decide.max_steps),
+        })
+        driver = get_driver(worker.type, config.runtime.execution)
+        command = driver.build_decide(worker, prompt, driver.prepare_session())
+        result = _invoke(manager, project.project.id, worker, command, config.tasks.decide.timeout, cancellation)
+        if result.returncode != 0 or result.timed_out or result.cancelled or (
+            cancellation is not None and cancellation.is_cancelled
+        ):
+            return "failed"
+        try:
+            kind, data = validate_decide_payload(
+                parse_json_output(driver.extract_response_text(result.stdout, result.stderr)),
+                open_steps_empty=not open_steps, max_steps=config.tasks.decide.max_steps,
+            )
+            if kind == "rejected":
+                return "rejected"
+            if kind == "complete":
+                response = client.complete_goal(
+                    project.project.id, data["goal_id"], data["from"], data["description"], worker.name,
+                )
+                return "success" if response.ok else "failed"
+            mutations = data if kind == "mutations" else ({kind: data[kind]} if data and kind in data else {})
+            validate_mutations_against_graph(mutations, project)
+            for item in mutations.get("steps", []):
+                if not client.create_step(project.project.id, item["from"], item["description"], worker.name,
+                                          goal_id=item.get("goal_id"), priority=item.get("priority", 0)).ok:
+                    return "failed"
+            for item in mutations.get("step_updates", []):
+                changes = {"abandoned": True} if item.get("action") == "abandon" else {"priority": item["priority"]}
+                if not client.update_step(project.project.id, item["id"], **changes).ok:
+                    return "failed"
+            return "success"
+        except (ValueError, KeyError, TypeError):
+            return "failed"
+    except Exception:
+        LOG.exception("decide task failed project=%s", project.project.id)
         return "failed"
     finally:
-        client.release_decide(project.project.id, worker.name)
+        try:
+            client.release_decide(project.project.id, worker.name)
+        except Exception:
+            LOG.exception("decide claim release failed project=%s", project.project.id)
