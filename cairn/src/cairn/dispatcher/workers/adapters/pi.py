@@ -220,7 +220,7 @@ class PiDriver(WorkerDriver):
     @staticmethod
     def _agent_dir(worker: WorkerConfig) -> str:
         return worker.env.get("PI_CODING_AGENT_DIR") or os.path.join(
-            "/tmp/cairn-pi", worker.name
+            "/tmp/rabbit-pi", worker.name
         )
 
     @staticmethod

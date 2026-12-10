@@ -115,7 +115,7 @@ def _dispatch_workers() -> list[dict]:
 
 # ── Workers ─────────────────────────────────────────────────────────
 
-PI_SESSION_ROOT = Path("/tmp/cairn-pi")
+PI_SESSION_ROOT = Path("/tmp/rabbit-pi")
 
 PROGRESS_RE = re.compile(
     r"^\[(?P<mark>[.*+!])\]\s+(?P<done>\d+)/(?P<total>\d+)\s+(?P<rate>[\d.]+)/s"
