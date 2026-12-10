@@ -7,7 +7,7 @@ from typing import Any
 
 import requests
 
-from cairn.server.models import ArtifactMetadata, Fact, ProjectDetail, ProjectSummary, Step
+from cairn.server.models import ArtifactMetadata, Fact, Finding, ProjectDetail, ProjectSummary, Step
 
 
 class ProtocolError(RuntimeError):
@@ -202,6 +202,20 @@ class CairnClient:
             identity.request_headers() | {"Idempotency-Key": idempotency_key}, **kwargs,
         )
         return self._typed(result, Fact)
+
+    def create_finding(
+        self, project_id: str, step_id: str | None, fact_id: str | None, kind: str,
+        severity: str, title: str, description: str, location: str | None,
+    ) -> ApiResult:
+        result = self._request_json(
+            "POST", f"/projects/{project_id}/findings",
+            {
+                "step_id": step_id, "fact_id": fact_id, "kind": kind, "severity": severity,
+                "title": title, "description": description, "location": location,
+            },
+            None,
+        )
+        return self._typed(result, Finding)
 
     def finish_step(
         self, project_id: str, step_id: str, outcome_fact_id: str,

@@ -64,23 +64,52 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 kind, data = validate_execute_payload(parse_json_output(driver.extract_response_text(result.stdout, result.stderr)))
                 if kind == "rejected":
                     return "rejected"
+                fact_kind = "observation"
+                if data.get("test_result") == "not_observed":
+                    fact_kind = "negative_result"
+                elif data.get("test_result") == "execution_error":
+                    fact_kind = "execution_error"
+
+                test_result = data.get("test_result")
+                test_data = data.get("test") if isinstance(data.get("test"), dict) else None
+                test = None
+                if test_data:
+                    test = {
+                        "key": test_data.get("key"),
+                        "question": test_data.get("question"),
+                        "method": test_data.get("method"),
+                        "condition_fact_ids": test_data.get("condition_fact_ids", []),
+                    }
+                source_fact_ids = test.get("condition_fact_ids", []) if test else []
+
                 description, description_artifact_id = _store_long_description(
                     client, project.project.id, data["description"], identity,
                 )
                 artifact_ids = [description_artifact_id] if description_artifact_id else []
-                finding = data.get("finding")
-                if finding is not None:
-                    finding["description"], finding_artifact_id = _store_long_description(
-                        client, project.project.id, finding["description"], identity,
+                finding_data = data.get("finding")
+                if finding_data is not None:
+                    finding_data["description"], finding_artifact_id = _store_long_description(
+                        client, project.project.id, finding_data["description"], identity,
                     )
                     if finding_artifact_id:
                         artifact_ids.append(finding_artifact_id)
                 published = client.publish_fact(
-                    project.project.id, step.id, description, "observation", [], artifact_ids, identity,
-                    "fact-" + uuid.uuid4().hex,
+                    project.project.id, step.id, description, fact_kind,
+                    source_fact_ids, artifact_ids, identity, "fact-" + uuid.uuid4().hex,
+                    test_result=test_result, test=test,
                 )
                 if not published.ok:
                     return "failed"
+                if isinstance(finding_data, dict) and finding_data.get("title"):
+                    client.create_finding(
+                        project.project.id, step.id, published.data.id,
+                        finding_data.get("kind", "security_vulnerability"),
+                        finding_data.get("severity", "info"),
+                        finding_data["title"],
+                        finding_data.get("description", ""),
+                        finding_data.get("data", {}).get("endpoint")
+                        or finding_data.get("data", {}).get("location"),
+                    )
                 finished = client.finish_step(
                     project.project.id, step.id, published.data.id, identity, "finish-" + uuid.uuid4().hex,
                 )

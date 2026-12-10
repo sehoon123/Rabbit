@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
-from cairn.server.models import Fact, Goal, Hint, ProjectDecide, ProjectDetail, ProjectMeta, Step
+from cairn.server.models import Fact, Finding, Goal, Hint, ProjectDecide, ProjectDetail, ProjectMeta, Step
 
 
 def utcnow() -> str:
@@ -87,6 +87,10 @@ def fact_model(conn: sqlite3.Connection, row: sqlite3.Row) -> Fact:
     )
 
 
+def finding_model(row: sqlite3.Row) -> Finding:
+    return Finding(**dict(row))
+
+
 def step_model(conn: sqlite3.Connection, row: sqlite3.Row) -> Step:
     sources = conn.execute(
         "SELECT fact_id FROM step_sources WHERE project_id=? AND step_id=? ORDER BY rowid",
@@ -126,6 +130,9 @@ def build_project(conn: sqlite3.Connection, project_id: str) -> ProjectDetail:
     goals = conn.execute(
         "SELECT * FROM goals WHERE project_id=? ORDER BY priority DESC,created_at,id", (project_id,)
     ).fetchall()
+    findings = conn.execute(
+        "SELECT * FROM findings WHERE project_id=? ORDER BY created_at,id", (project_id,)
+    ).fetchall()
     hints = conn.execute(
         "SELECT id,content,creator,created_at FROM hints WHERE project_id=? ORDER BY created_at,id",
         (project_id,),
@@ -133,7 +140,8 @@ def build_project(conn: sqlite3.Connection, project_id: str) -> ProjectDetail:
     return ProjectDetail(
         project=project_meta(project), facts=[fact_model(conn, row) for row in facts],
         steps=[step_model(conn, row) for row in steps], goals=[goal_model(conn, row) for row in goals],
-        hints=[Hint(**dict(row)) for row in hints], findings=[],
+        hints=[Hint(**dict(row)) for row in hints],
+        findings=[finding_model(row) for row in findings],
     )
 
 

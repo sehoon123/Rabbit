@@ -243,26 +243,27 @@ def test_workers_config(body: WorkersConfigTestBody):
 def list_vulnerabilities():
     with db.get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, project_id, description, created_at FROM facts "
-            "WHERE kind = 'observation' ORDER BY created_at DESC LIMIT 200"
+            "SELECT findings.*, projects.title AS project_name FROM findings "
+            "JOIN projects ON projects.id=findings.project_id "
+            "ORDER BY findings.created_at DESC, findings.id DESC LIMIT 200"
         ).fetchall()
-        project_names = {
-            row["id"]: row["title"]
-            for row in conn.execute("SELECT id, title FROM projects").fetchall()
-        }
     return [
         {
             "id": row["id"],
-            "fact_id": row["id"],
+            "fact_id": row["fact_id"],
             "project_id": row["project_id"],
-            "project_name": project_names.get(row["project_id"], row["project_id"]),
-            "kind": "observation",
-            "title": (row["description"] or "Finding")[:120],
-            "description": row["description"] or "",
-            "severity": "info",
+            "project_name": row["project_name"],
+            "kind": row["kind"],
+            "title": row["title"],
+            "description": row["description"],
+            "severity": row["severity"],
             "discovered_at": row["created_at"],
             "review_status": "pending",
-            "data": {},
+            "data": {
+                "step_id": row["step_id"],
+                "location": row["location"],
+                "evidence_artifact_id": row["evidence_artifact_id"],
+            },
         }
         for row in rows
     ]

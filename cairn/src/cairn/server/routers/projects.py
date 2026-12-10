@@ -45,14 +45,16 @@ def list_projects():
                 "(SELECT count(*) FROM steps WHERE project_id=? AND concluded_at IS NULL AND worker IS NOT NULL),"
                 "(SELECT count(*) FROM steps WHERE project_id=? AND concluded_at IS NULL AND worker IS NULL AND abandoned=0),"
                 "(SELECT count(*) FROM goals WHERE project_id=?),"
+                "(SELECT count(*) FROM findings WHERE project_id=?),"
                 "(SELECT count(*) FROM hints WHERE project_id=?)",
-                (row["id"],) * 6,
+                (row["id"],) * 7,
             ).fetchone()
             meta = project_meta(row).model_dump()
             result.append(ProjectSummary(
                 **meta, fact_count=counts[0], intent_count=counts[1], working_intent_count=counts[2],
                 unclaimed_intent_count=counts[3], step_count=counts[1], working_step_count=counts[2],
-                unclaimed_step_count=counts[3], goal_count=counts[4], hint_count=counts[5],
+                unclaimed_step_count=counts[3], goal_count=counts[4], finding_count=counts[5],
+                hint_count=counts[6],
                 knowledge_revision=row["knowledge_revision"], planning_revision=row["planning_revision"],
                 event_seq=row["event_seq"], decide_generation=row["decide_generation"],
             ))

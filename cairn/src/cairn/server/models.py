@@ -76,6 +76,20 @@ class Step(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class Finding(BaseModel):
+    id: str
+    project_id: str
+    step_id: str | None = None
+    fact_id: str | None = None
+    kind: str = "security_vulnerability"
+    severity: str = "info"
+    title: str
+    description: str
+    location: str | None = None
+    evidence_artifact_id: str | None = None
+    created_at: str
+
+
 class Hint(BaseModel):
     id: str
     content: str
@@ -133,7 +147,7 @@ class ProjectDetail(BaseModel):
     facts: list[Fact]
     steps: list[Step]
     goals: list[Goal]
-    findings: list[dict] = Field(default_factory=list)
+    findings: list[Finding] = Field(default_factory=list)
     hints: list[Hint]
 
     @property
@@ -193,6 +207,17 @@ class CompleteGoalRequest(BaseModel):
 class CreateHintRequest(BaseModel):
     content: str
     creator: str
+
+
+class CreateFindingRequest(BaseModel):
+    step_id: str | None = None
+    fact_id: str | None = None
+    kind: str = "security_vulnerability"
+    severity: str = "info"
+    title: str
+    description: str
+    location: str | None = None
+    evidence_artifact_id: str | None = None
 
 
 class RegisterArtifactRequest(BaseModel):

@@ -139,6 +139,43 @@ def test_project_goal_hint_and_fact_graph_crud(client):
     assert len(detail["goals"]) == 2 and detail["hints"][0]["content"] == "look"
 
 
+def test_finding_create_list_and_vulnerabilities_use_structured_records(client):
+    project_id = project(client)
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE facts SET description='Critical RCE vulnerability' "
+            "WHERE project_id=? AND id='origin'",
+            (project_id,),
+        )
+
+    assert client.get("/api/vulnerabilities").json() == []
+
+    created = client.post(f"/projects/{project_id}/findings", json={
+        "fact_id": "origin",
+        "kind": "security_vulnerability",
+        "severity": "high",
+        "title": "Exposed administration endpoint",
+        "description": "Administrative access was reachable without authentication.",
+        "location": "https://example.test/admin",
+    })
+
+    assert created.status_code == 201
+    finding = created.json()
+    assert finding["project_id"] == project_id
+    assert finding["fact_id"] == "origin"
+    assert client.get(f"/projects/{project_id}/findings").json() == [finding]
+    assert client.get(f"/projects/{project_id}").json()["findings"] == [finding]
+    summary = next(item for item in client.get("/projects").json() if item["id"] == project_id)
+    assert summary["finding_count"] == 1
+
+    vulnerabilities = client.get("/api/vulnerabilities").json()
+    assert len(vulnerabilities) == 1
+    assert vulnerabilities[0]["id"] == finding["id"]
+    assert vulnerabilities[0]["title"] == finding["title"]
+    assert vulnerabilities[0]["severity"] == "high"
+    assert vulnerabilities[0]["data"]["location"] == "https://example.test/admin"
+
+
 def test_execution_claim_running_publish_finish(client):
     project_id = project(client)
     made = client.post(f"/projects/{project_id}/steps", json={
@@ -294,7 +331,7 @@ class _ServerExecuteClient:
 
     def publish_fact(
         self, project_id, step_id, description, kind, source_fact_ids, artifact_ids, identity,
-        idempotency_key,
+        idempotency_key, test_result=None, test=None,
     ):
         response = self.server.post(
             f"/projects/{project_id}/steps/{step_id}/facts",
@@ -304,6 +341,26 @@ class _ServerExecuteClient:
                 "kind": kind,
                 "source_fact_ids": source_fact_ids,
                 "artifact_ids": artifact_ids,
+                "test_result": test_result,
+                "test": test,
+            },
+        )
+        data = SimpleNamespace(**response.json()) if response.status_code < 300 else None
+        return SimpleNamespace(ok=response.status_code < 300, data=data)
+
+    def create_finding(
+        self, project_id, step_id, fact_id, kind, severity, title, description, location,
+    ):
+        response = self.server.post(
+            f"/projects/{project_id}/findings",
+            json={
+                "step_id": step_id,
+                "fact_id": fact_id,
+                "kind": kind,
+                "severity": severity,
+                "title": title,
+                "description": description,
+                "location": location,
             },
         )
         data = SimpleNamespace(**response.json()) if response.status_code < 300 else None
@@ -412,6 +469,48 @@ def test_execute_keeps_short_description_inline_without_artifact(client, monkeyp
 
     assert fact["description"] == description
     assert fact["artifact_ids"] == []
+
+
+def test_execute_preserves_test_result_kind_and_metadata(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "The expected header was not observed.",
+        "test_result": "not_observed",
+        "test": {
+            "key": "header-check",
+            "question": "Was the expected header present?",
+            "method": "Inspect the response headers.",
+            "condition_fact_ids": ["origin"],
+        },
+    })
+
+    assert fact["kind"] == "negative_result"
+    assert fact["test_result"] == "not_observed"
+    assert fact["source_fact_ids"] == ["origin"]
+    assert fact["test_key"] == "header-check"
+    assert fact["test_question"] == "Was the expected header present?"
+    assert fact["test_method"] == "Inspect the response headers."
+    assert fact["test_condition_fact_ids"] == ["origin"]
+    assert client.get(f"/projects/{project_id}").status_code == 200
+
+
+def test_execute_creates_structured_finding(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "An unauthenticated administration endpoint was observed.",
+        "finding": {
+            "title": "Exposed administration endpoint",
+            "description": "The endpoint was reachable without authentication.",
+            "severity": "critical",
+            "data": {"endpoint": "https://example.test/admin"},
+        },
+    })
+
+    findings = client.get(f"/projects/{project_id}/findings").json()
+    assert len(findings) == 1
+    assert findings[0]["fact_id"] == fact["id"]
+    assert findings[0]["kind"] == "security_vulnerability"
+    assert findings[0]["severity"] == "critical"
+    assert findings[0]["title"] == "Exposed administration endpoint"
+    assert findings[0]["location"] == "https://example.test/admin"
 
 
 def test_execute_stores_long_descriptions_as_artifacts_and_bounds_graph(client, monkeypatch):

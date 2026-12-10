@@ -240,7 +240,9 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
             "title": _non_empty_string(finding["title"], "finding.title"),
             "description": _non_empty_string(finding["description"], "finding.description"),
             "severity": severity,
-            "kind": _non_empty_string(finding.get("kind", "finding"), "finding.kind"),
+            "kind": _non_empty_string(
+                finding.get("kind", "security_vulnerability"), "finding.kind"
+            ),
             "data": structured_data,
         }
 

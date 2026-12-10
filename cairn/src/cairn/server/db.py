@@ -8,7 +8,24 @@ from typing import Generator
 DEFAULT_DB = Path.home() / ".local" / "share" / "cairn" / "cairn.db"
 _db_path: Path | None = None
 
-SCHEMA = """
+FINDINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS findings (
+    id TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    step_id TEXT,
+    fact_id TEXT,
+    kind TEXT NOT NULL DEFAULT 'security_vulnerability',
+    severity TEXT NOT NULL DEFAULT 'info',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    location TEXT,
+    evidence_artifact_id TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (id, project_id)
+);
+"""
+
+SCHEMA = f"""
 CREATE TABLE projects (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
   bootstrap_enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
@@ -53,6 +70,7 @@ CREATE TABLE fact_sources (
   PRIMARY KEY(project_id, fact_id, source_fact_id),
   FOREIGN KEY(fact_id, project_id) REFERENCES facts(id, project_id) ON DELETE CASCADE
 );
+{FINDINGS_SCHEMA}
 CREATE TABLE hints (
   id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   content TEXT NOT NULL, creator TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -109,6 +127,8 @@ def migrate(path: Path) -> None:
         ).fetchone()
         if existing is None:
             conn.executescript(SCHEMA)
+        else:
+            conn.executescript(FINDINGS_SCHEMA)
 
 
 @contextmanager
