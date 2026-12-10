@@ -14,6 +14,7 @@ from cairn.dispatcher.prompting import (
     EXECUTE_CONTEXT_BYTE_LIMIT,
     build_decision_context,
     build_execute_context,
+    fact_relevance_score,
     format_fact_ids,
     format_open_steps,
     load_prompt,
@@ -149,6 +150,84 @@ def test_conflicting_observations_remain_separate_in_graph_and_decide_context():
     assert graph.count("Service A is slow") == 1
     assert "Service A is fast" in prompt
     assert "Service A is slow" in prompt
+
+
+def test_capability_facts_receive_relevance_bonuses():
+    assert fact_relevance_score(
+        _fact("credential", "Reusable username was acquired", test_result="supported"),
+        [],
+        [],
+    ) == 130
+    assert fact_relevance_score(
+        _fact("token", "Bearer JWT was acquired", test_result="supported"),
+        [],
+        [],
+    ) == 120
+    assert fact_relevance_score(
+        _fact("exploit", "The SSRF bypass succeeded", test_result="supported"),
+        [],
+        [],
+    ) == 110
+    assert fact_relevance_score(
+        _fact("unsupported", "A credential might exist"),
+        [],
+        [],
+    ) == 0
+
+    verified = SimpleNamespace(
+        id="verified",
+        description="Verified ordinary finding",
+        test_result=None,
+        kind="observation",
+        verification="verified",
+    )
+    assert fact_relevance_score(verified, [], []) == 40
+
+
+def test_bounded_decision_context_prioritizes_supported_credential_fact():
+    credential_description = "Reusable username capability " + "c" * 300
+    facts = [
+        _fact("credential", credential_description, test_result="supported"),
+        *[
+            _fact(
+                f"ordinary-{index}",
+                f"Ordinary supported observation {index} " + "o" * 300,
+                test_result="supported",
+            )
+            for index in range(12)
+        ],
+    ]
+    project = _project(facts)
+    full_context = build_decision_context(project)
+
+    bounded_context = build_decision_context(
+        project,
+        byte_limit=len(full_context.encode("utf-8")) // 2,
+    )
+
+    assert credential_description in bounded_context
+    assert "Ordinary supported observation 0" not in bounded_context
+    assert "additional facts omitted" in bounded_context
+
+
+def test_default_prompts_put_static_prefix_before_dynamic_context():
+    execute_template = load_prompt("default", "execute.md")
+    assert (
+        execute_template.index("# Task")
+        < execute_template.index("# Rules")
+        < execute_template.index("# Output Requirements")
+        < execute_template.index("# Context")
+        < execute_template.index("{graph_yaml}")
+    )
+
+    decide_template = load_prompt("default", "decide.md")
+    assert (
+        decide_template.index("# Decide")
+        < decide_template.index("## Rules")
+        < decide_template.index("## Output")
+        < decide_template.index("## Graph context")
+        < decide_template.index("{decision_context_ref}")
+    )
 
 
 def test_partial_verification_stays_inconclusive_in_api(client: TestClient):
@@ -344,6 +423,7 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
     keyword_description = "credential " + "k" * 600
     normal_description = "n" * 600
     negative_description = "found " + "x" * 600
+    capability_description = "bypass " + "b" * 600
     facts = [
         _fact("origin", "synthetic origin"),
         _fact("f001", supported_description, test_result="supported"),
@@ -355,10 +435,11 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
             kind="negative_result",
             test_result="not_observed",
         ),
+        _fact("f005", capability_description),
     ]
     step = Step(
         id="s001",
-        from_=["f001", "f002", "f003", "f004"],
+        from_=["f001", "f002", "f003", "f004", "f005"],
         description="Use the retained evidence",
         creator="planner",
         created_at="2026-01-01T00:01:00Z",
@@ -376,6 +457,7 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
     assert rendered_descriptions["f002"] == keyword_description[:500]
     assert rendered_descriptions["f003"] == normal_description[:200]
     assert rendered_descriptions["f004"] == negative_description[:200]
+    assert rendered_descriptions["f005"] == capability_description[:500]
 
 
 def test_execute_context_remains_bounded_with_many_evidence_bearing_facts():
