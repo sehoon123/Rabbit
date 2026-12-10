@@ -137,6 +137,30 @@ class RuntimeConfig(BaseModel):
     execution: ExecutionMode = "container"
     prompt_group: str = Field(min_length=1)
 
+    @field_validator("max_workers")
+    @classmethod
+    def _env_max_workers(cls, value: int) -> int:
+        env = os.environ.get("CAIRN_MAX_WORKERS")
+        if env and env.isdigit():
+            return max(1, int(env))
+        return value
+
+    @field_validator("max_project_workers")
+    @classmethod
+    def _env_max_project_workers(cls, value: int) -> int:
+        env = os.environ.get("CAIRN_MAX_PROJECT_WORKERS")
+        if env and env.isdigit():
+            return max(1, int(env))
+        return value
+
+    @field_validator("max_running_projects")
+    @classmethod
+    def _env_max_running_projects(cls, value: int) -> int:
+        env = os.environ.get("CAIRN_MAX_RUNNING_PROJECTS")
+        if env and env.isdigit():
+            return max(1, int(env))
+        return value
+
 
 class WorkerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")

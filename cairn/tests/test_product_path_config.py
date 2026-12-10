@@ -7,7 +7,7 @@ import sys
 import pytest
 import yaml
 
-from cairn.dispatcher.config import DispatchConfig, WorkerConfig
+from cairn.dispatcher.config import DispatchConfig, RuntimeConfig, WorkerConfig
 from cairn.dispatcher.workers.adapters.pi import PiDriver
 from cairn.server.routers import web_api
 
@@ -55,6 +55,54 @@ def test_dispatch_examples_round_trip(relative_path: str, tmp_path: Path) -> Non
     )
 
     assert DispatchConfig.load(serialized_path) == config
+
+
+@pytest.mark.parametrize(
+    ("env_name", "field_name"),
+    [
+        ("CAIRN_MAX_WORKERS", "max_workers"),
+        ("CAIRN_MAX_PROJECT_WORKERS", "max_project_workers"),
+        ("CAIRN_MAX_RUNNING_PROJECTS", "max_running_projects"),
+    ],
+)
+def test_runtime_concurrency_env_overrides(
+    monkeypatch, env_name: str, field_name: str
+) -> None:
+    monkeypatch.setenv(env_name, "5")
+
+    config = RuntimeConfig.model_validate(
+        {
+            "max_workers": 2,
+            "max_project_workers": 2,
+            "max_running_projects": 2,
+            "interval": 3,
+            "execution": "local",
+            "prompt_group": "default",
+        }
+    )
+
+    assert getattr(config, field_name) == 5
+
+
+def test_runtime_concurrency_uses_config_without_env(monkeypatch) -> None:
+    monkeypatch.delenv("CAIRN_MAX_WORKERS", raising=False)
+    monkeypatch.delenv("CAIRN_MAX_PROJECT_WORKERS", raising=False)
+    monkeypatch.delenv("CAIRN_MAX_RUNNING_PROJECTS", raising=False)
+
+    config = RuntimeConfig.model_validate(
+        {
+            "max_workers": 2,
+            "max_project_workers": 3,
+            "max_running_projects": 4,
+            "interval": 3,
+            "execution": "local",
+            "prompt_group": "default",
+        }
+    )
+
+    assert config.max_workers == 2
+    assert config.max_project_workers == 3
+    assert config.max_running_projects == 4
 
 
 def test_windows_launcher_pi_settings_are_consumed(tmp_path: Path) -> None:
