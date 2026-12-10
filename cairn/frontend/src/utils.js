@@ -103,7 +103,6 @@ export const healthLabel = (t, value, options) => runtimeLabel(t, "health", valu
 export const outcomeLabel = (t, value, options) => runtimeLabel(t, "outcome", value, options);
 export const notificationLevelLabel = (t, value, options) => runtimeLabel(t, "notification", value, options);
 export const factKindLabel = (t, value, options) => runtimeLabel(t, "factKind", value, options);
-export const testResultLabel = (t, value, options) => runtimeLabel(t, "testResult", value, options);
 export const traceKindLabel = (t, value, options) => runtimeLabel(t, "traceKind", value, options);
 export const tracePhaseLabel = (t, value, options) => runtimeLabel(t, "tracePhase", value, options);
 export const traceStatusLabel = (t, value, options) => runtimeLabel(t, "traceStatus", value, options);
