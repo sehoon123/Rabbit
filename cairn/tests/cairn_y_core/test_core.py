@@ -54,6 +54,27 @@ def test_execution_claim_running_publish_finish(client):
     assert finished.status_code == 200 and finished.json()["to"] == fact.json()["id"]
 
 
+def test_publish_not_observed_fact_uses_negative_result_kind(client):
+    project_id = project(client)
+    step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "bounded check", "creator": "planner"
+    }).json()
+    claim = client.post(f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "pi"})
+    headers = {key: value for key, value in claim.headers.items() if key.lower().startswith("x-rabbit-")}
+
+    response = client.post(f"/projects/{project_id}/steps/{step['id']}/facts", headers=headers, json={
+        "description": "The expected response was not observed in the bounded check.",
+        "kind": "observation",
+        "source_fact_ids": ["origin"],
+        "artifact_ids": [],
+        "test_result": "not_observed",
+    })
+
+    assert response.status_code == 201
+    assert response.json()["test_result"] == "not_observed"
+    assert response.json()["kind"] == "negative_result"
+
+
 def test_step_claim_requires_open_step_and_active_goal(client):
     project_id = project(client)
     goal_id = client.get(f"/projects/{project_id}").json()["goals"][0]["id"]
@@ -70,6 +91,15 @@ def test_contracts_accept_simple_decide_and_execute():
     kind, data = validate_decide_payload({"steps": [{"from": ["origin"], "description": "x"}]}, True, 3)
     assert kind == "steps" and data["steps"][0]["description"] == "x"
     assert validate_execute_payload({"description": "observed"}) == ("fact", {"description": "observed"})
+    assert validate_execute_payload({
+        "description": "not observed in scope",
+        "test_result": "not_observed",
+        "test": {"key": "bounded-check", "question": "Was it present?", "condition_fact_ids": ["origin"]},
+    }) == ("fact", {
+        "description": "not observed in scope",
+        "test_result": "not_observed",
+        "test": {"key": "bounded-check", "question": "Was it present?", "condition_fact_ids": ["origin"]},
+    })
 
 
 def test_parallel_claims_are_independent(client):

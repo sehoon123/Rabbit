@@ -2,9 +2,18 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 FactKind = Literal["observation", "inference", "negative_result", "execution_error"]
+TestResult = Literal["supported", "not_observed", "inconclusive", "execution_error"]
+
+
+def fact_kind_for_test_result(test_result: TestResult | None) -> FactKind:
+    if test_result == "not_observed":
+        return "negative_result"
+    if test_result == "execution_error":
+        return "execution_error"
+    return "observation"
 
 
 class Fact(BaseModel):
@@ -17,11 +26,17 @@ class Fact(BaseModel):
     created_at: str | None = None
     source_fact_ids: list[str] = Field(default_factory=list)
     artifact_ids: list[str] = Field(default_factory=list)
-    test_result: Literal["supported", "not_observed", "inconclusive", "execution_error"] | None = None
+    test_result: TestResult | None = None
     test_key: str | None = None
     test_question: str | None = None
     test_method: str | None = None
     test_condition_fact_ids: list[str] | None = None
+
+    @model_validator(mode="after")
+    def validate_test_result_kind(self) -> "Fact":
+        if self.test_result is not None and self.kind != fact_kind_for_test_result(self.test_result):
+            raise ValueError("Fact kind does not match test_result")
+        return self
 
 
 class Goal(BaseModel):
@@ -202,12 +217,22 @@ class ArtifactMetadata(BaseModel):
     created_at: str
 
 
+class FactTestIdentity(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    key: str
+    question: str
+    method: str | None = None
+    condition_fact_ids: list[str]
+
+
 class PublishFactRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     description: str
     kind: FactKind
     source_fact_ids: list[str]
     artifact_ids: list[str]
+    test_result: TestResult | None = None
+    test: FactTestIdentity | None = None
 
 
 class FinishStepRequest(BaseModel):

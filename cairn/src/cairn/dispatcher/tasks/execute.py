@@ -32,8 +32,9 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         if kind == "rejected":
             return "rejected"
         published = client.publish_fact(
-            project.project.id, step.id, data["description"], "observation", [], [], identity,
+            project.project.id, step.id, data["description"], "observation", list(step.from_), [], identity,
             "fact-" + uuid.uuid4().hex,
+            test_result=data.get("test_result"), test=data.get("test"),
         )
         if not published.ok:
             return "failed"

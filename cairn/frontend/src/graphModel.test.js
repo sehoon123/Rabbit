@@ -4,7 +4,10 @@ import { buildFactGraph, fitFactGraph } from "./graphModel.js";
 import { createTranslator } from "./i18n/core.js";
 
 const fixture = () => ({
-  facts: [{ id: "origin", description: "起点" }, { id: "f001", description: "s001 初始信息收集完成：目标与应用版本已经确认" }],
+  facts: [
+    { id: "origin", description: "起点", kind: "observation" },
+    { id: "f001", description: "s001 初始信息收集完成：目标与应用版本已经确认", kind: "negative_result", test_result: "not_observed" },
+  ],
   goals: [{ id: "g001", description: "验证目标并记录完整结果", status: "completed", from: ["f001"] }],
   steps: [
     { id: "s001", description: "对目标进行信息收集", from: ["origin"], to: "f001", goal_id: "g001" },
@@ -40,6 +43,12 @@ test("CJK labels use explicit short lines and keep goal completion status", () =
   assert.ok(fact.data.label.includes("\n"));
   assert.ok(fact.data.label.split("\n").every(line => Array.from(line).length <= 20));
   assert.equal(elements.find(el => el.data.id === "g001").data.status, "completed");
+});
+
+test("fact nodes preserve kind and test-result semantics for distinct rendering", () => {
+  const fact = buildFactGraph(fixture()).find(el => el.data.id === "f001");
+  assert.equal(fact.data.kind, "negative_result");
+  assert.equal(fact.data.testResult, "not_observed");
 });
 
 test("graph labels use the injected runtime translator", () => {

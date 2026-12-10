@@ -180,12 +180,19 @@ class CairnClient:
     def publish_fact(
         self, project_id: str, step_id: str, description: str, kind: str,
         source_fact_ids: list[str], artifact_ids: list[str], identity: ExecuteIdentity,
-        idempotency_key: str, **kwargs,
+        idempotency_key: str, test_result: str | None = None, test: dict | None = None,
+        **kwargs,
     ) -> ApiResult:
+        body = {
+            "description": description, "kind": kind, "source_fact_ids": source_fact_ids,
+            "artifact_ids": artifact_ids,
+        }
+        if test_result is not None:
+            body["test_result"] = test_result
+        if test is not None:
+            body["test"] = test
         result = self._request_json(
-            "POST", f"/projects/{project_id}/steps/{step_id}/facts",
-            {"description": description, "kind": kind, "source_fact_ids": source_fact_ids,
-             "artifact_ids": artifact_ids},
+            "POST", f"/projects/{project_id}/steps/{step_id}/facts", body,
             identity.request_headers() | {"Idempotency-Key": idempotency_key}, **kwargs,
         )
         return self._typed(result, Fact)

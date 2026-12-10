@@ -125,7 +125,8 @@ test("project trace, inspector, and campaign chrome use complete bilingual keys"
     .map(([, key]) => key));
   for (const key of [
     "trace.listLoadFailed", "trace.documentLoadFailed", "trace.warning", "trace.exitCode", "trace.toolCount",
-    "inspector.details", "inspector.sections", "inspector.claimStep", "inspector.stepReleased", "projects.campaignHeading",
+    "inspector.details", "inspector.sections", "inspector.claimStep", "inspector.stepReleased", "inspector.sourceEvidence",
+    "scope.goalCompletion", "scope.reviewScope", "scope.unverified", "projects.campaignHeading",
     "projects.campaignUnavailableHelp", "campaign.signals",
   ]) assert.ok(keys.has(key), `missing L3 chrome key: ${key}`);
   for (const key of keys) {
@@ -139,6 +140,12 @@ test("project trace, inspector, and campaign chrome use complete bilingual keys"
   assert.match(inspectorSource, /\bstepStatusLabel\(t, "unclaimed"\)/);
   assert.match(inspectorSource, /\blocalizedSeverityLabel\(t, finding\.severity\)/);
   assert.match(campaignPanelSource, /\bconfidenceLabel\(t, finding\.confidence\)/);
+  assert.match(inspectorSource, /\bfactKindMeta\(t, fact\.kind\)/);
+  assert.match(inspectorSource, /\btestResultMeta\(t, fact\.test_result\)/);
+  assert.match(inspectorSource, /<FactEvidenceLinks factIds=\{fact\.source_fact_ids\}/);
+  assert.match(inspectorSource, /const checkedSteps = steps\.filter\(\(step\) => step\.to \|\| step\.concluded_at\)/);
+  assert.match(inspectorSource, /const notCheckedGoals = goals\.filter/);
+  assert.match(inspectorSource, /const inconclusiveFacts = facts\.filter/);
 });
 
 test("campaign and inspector keep stored evidence out of translation", () => {

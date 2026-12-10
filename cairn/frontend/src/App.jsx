@@ -138,6 +138,7 @@ import {
   clampText,
   cn,
   confidenceLabel,
+  factKindMeta,
   go,
   goalStatusLabel,
   goalStatusMeta,
@@ -157,6 +158,7 @@ import {
   shouldOpenVulnerabilityFromKey,
   sourceLabel,
   stepStatusLabel,
+  testResultMeta,
   traceKindLabel,
   traceLoadErrorDescriptor,
   tracePhaseLabel,
@@ -3200,6 +3202,22 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
           },
         },
         {
+          selector: 'node[nodeType="fact"][kind="inference"]',
+          style: { "background-color": "#7c3aed", "border-color": "#5b21b6", "border-width": 2 },
+        },
+        {
+          selector: 'node[nodeType="fact"][kind="negative_result"]',
+          style: { "background-color": "#64748b", "border-color": "#475569", "border-width": 2 },
+        },
+        {
+          selector: 'node[nodeType="fact"][kind="execution_error"]',
+          style: { "background-color": "#dc2626", "border-color": "#991b1b", "border-width": 2 },
+        },
+        {
+          selector: 'node[nodeType="fact"][testResult="inconclusive"]',
+          style: { "border-color": "#f59e0b", "border-width": 3 },
+        },
+        {
           selector: 'node[nodeType="in_progress"]',
           style: {
             label: "?",
@@ -3768,6 +3786,8 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
   const stepTraces = step
     ? executionTraces.filter((trace) => trace.step_id === step.id)
     : [];
+  const selectedFactKind = fact ? factKindMeta(t, fact.kind) : null;
+  const selectedTestResult = fact?.test_result ? testResultMeta(t, fact.test_result) : null;
   const tabs = [
     ["details", t("inspector.details"), null],
     ["hints", t("inspector.hints"), detail.hints.length],
@@ -3823,6 +3843,13 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                     <MiniStat label={t("inspector.finding")} value={(detail.findings || []).length} />
                   </div>
                 </div>
+                <ProjectReviewScope
+                  detail={detail}
+                  onSelect={(next) => {
+                    setSelected(next);
+                    setTab("details");
+                  }}
+                />
                 <ProjectCampaignPanel campaign={campaign} />
                 <ExecutionTraceHistory
                   projectId={detail.project.id}
@@ -3835,8 +3862,22 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
             {fact && (
               <div className="detail-card">
                 <span>{t("inspector.fact")}</span>
-                <h3>{fact.id}</h3>
+                <div className="fact-heading">
+                  <h3>{fact.id}</h3>
+                  <div className="fact-labels">
+                    <Badge tone={selectedFactKind.tone}>{selectedFactKind.label}</Badge>
+                    {selectedTestResult && <Badge tone={selectedTestResult.tone}>{selectedTestResult.label}</Badge>}
+                  </div>
+                </div>
                 <p>{fact.description}</p>
+                <div className="detail-meta">
+                  <span>{t("inspector.kind")}: {selectedFactKind.label}</span>
+                  {selectedTestResult && <span>{t("inspector.testResult")}: {selectedTestResult.label}</span>}
+                  <div>
+                    <span>{t("inspector.sourceEvidence")}:</span>
+                    <FactEvidenceLinks factIds={fact.source_fact_ids} onSelect={setSelected} emptyLabel={t("inspector.none")} />
+                  </div>
+                </div>
                 {fact.producer_execution_id && (
                   <div className="detail-meta">
                     <span>{t("inspector.producerExecutionId")}: {fact.producer_execution_id}</span>
@@ -3894,7 +3935,10 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                 <div className="detail-meta">
                   <span>{t("inspector.status")}: {goalStatusLabel(t, goal.status)}</span>
                   <span>{t("inspector.parentGoal")}: {goal.parent_goal_id || t("inspector.rootGoal")}</span>
-                  <span>{t("graph.completionEvidence")}: {(goal.from || []).join(", ") || t("inspector.none")}</span>
+                  <div>
+                    <span>{t("graph.completionEvidence")}:</span>
+                    <FactEvidenceLinks factIds={goal.from} onSelect={setSelected} emptyLabel={t("inspector.none")} />
+                  </div>
                 </div>
               </div>
             )}
@@ -3907,7 +3951,14 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                   <span>ID: {finding.id}</span>
                   <span>{t("inspector.kind")}: {finding.kind}</span>
                   <span>{t("inspector.severity")}: {finding.severity === "info" ? t("inspector.severityInfo") : localizedSeverityLabel(t, finding.severity)}</span>
-                  <span>{t("inspector.linkedFact")}: {finding.fact_id || t("inspector.none")}</span>
+                  <div>
+                    <span>{t("inspector.linkedFact")}:</span>
+                    {finding.fact_id ? (
+                      <button className="evidence-link" type="button" onClick={() => setSelected({ type: "fact", id: finding.fact_id })}>
+                        {finding.fact_id}
+                      </button>
+                    ) : t("inspector.none")}
+                  </div>
                 </div>
               </div>
             )}
@@ -3986,6 +4037,86 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
         )}
       </div>
     </aside>
+  );
+}
+
+function FactEvidenceLinks({ factIds = [], onSelect, emptyLabel }) {
+  if (!factIds.length) return <span className="evidence-empty">{emptyLabel}</span>;
+  return (
+    <span className="evidence-links">
+      {factIds.map((factId) => (
+        <button
+          className="evidence-link"
+          type="button"
+          key={factId}
+          onClick={() => onSelect({ type: "fact", id: factId })}
+        >
+          {factId}
+        </button>
+      ))}
+    </span>
+  );
+}
+
+function ProjectReviewScope({ detail, onSelect }) {
+  const { t } = useI18n();
+  const goals = detail.goals || [];
+  const facts = detail.facts || [];
+  const steps = detail.steps || [];
+  const completedGoals = goals.filter((goal) => goal.status === "completed");
+  const checkedSteps = steps.filter((step) => step.to || step.concluded_at);
+  const notCheckedGoals = goals.filter((goal) => !steps.some((step) => step.goal_id === goal.id));
+  const inconclusiveFacts = facts.filter((fact) => fact.test_result === "inconclusive");
+  const unverifiedGoals = goals.filter((goal) => goal.status !== "completed");
+
+  const scopeItems = (items, type, description) => items.length ? (
+    <ul className="scope-list">
+      {items.map((item) => (
+        <li key={item.id}>
+          <button type="button" className="evidence-link scope-link" onClick={() => onSelect({ type, id: item.id })}>
+            {item.id}
+          </button>
+          <span>{description(item)}</span>
+        </li>
+      ))}
+    </ul>
+  ) : <p className="scope-empty">{t("scope.none")}</p>;
+
+  return (
+    <div className="detail-card review-scope-card">
+      <section className="scope-section goal-completion-section">
+        <h3>{t("scope.goalCompletion")}</h3>
+        <p>{t("scope.goalCompletionHelp")}</p>
+        {completedGoals.length ? completedGoals.map((goal) => (
+          <div className="goal-completion-row" key={goal.id}>
+            <button type="button" className="evidence-link scope-link" onClick={() => onSelect({ type: "goal", id: goal.id })}>
+              {goal.id}
+            </button>
+            <span>{goal.completion_description || goal.description}</span>
+            <FactEvidenceLinks factIds={goal.from} onSelect={onSelect} emptyLabel={t("inspector.none")} />
+          </div>
+        )) : <p className="scope-empty">{t("scope.none")}</p>}
+      </section>
+      <section className="scope-section">
+        <h3>{t("scope.reviewScope")}</h3>
+        <div className="scope-group">
+          <h4>{t("scope.checked")}</h4>
+          {scopeItems(checkedSteps, "step", (item) => item.description)}
+        </div>
+        <div className="scope-group">
+          <h4>{t("scope.notChecked")}</h4>
+          {scopeItems(notCheckedGoals, "goal", (item) => `${item.description} · ${t("scope.noStepsCreated")}`)}
+        </div>
+        <div className="scope-group">
+          <h4>{t("scope.inconclusive")}</h4>
+          {scopeItems(inconclusiveFacts, "fact", (item) => item.description)}
+        </div>
+      </section>
+      <section className="scope-section unverified-section">
+        <h3>{t("scope.unverified")}</h3>
+        {scopeItems(unverifiedGoals, "goal", (item) => item.description)}
+      </section>
+    </div>
   );
 }
 

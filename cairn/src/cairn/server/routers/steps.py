@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import json
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from cairn.server import db
 from cairn.server.executions import get_execution
-from cairn.server.models import CreateStepRequest, Fact, FinishStepRequest, PublishFactRequest, Step, UpdateStepRequest, WorkerRequest
+from cairn.server.models import (
+    CreateStepRequest, Fact, FinishStepRequest, PublishFactRequest, Step,
+    UpdateStepRequest, WorkerRequest, fact_kind_for_test_result,
+)
 from cairn.server.routers.projects import execution_headers
 from cairn.server.services import (
     active_project, build_project, get_project, lease_time, next_id,
@@ -162,10 +166,21 @@ def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, reques
             ).fetchone()
             if artifact is None or artifact["execution_id"] != execution_id:
                 raise HTTPException(409, "Artifact is not owned by this execution")
+        if body.test:
+            require_fact_ids(conn, project_id, body.test.condition_fact_ids)
         fact_id = next_id(conn, project_id, "fact", "f")
+        kind = fact_kind_for_test_result(body.test_result) if body.test_result else body.kind
         conn.execute(
-            "INSERT INTO facts(id,project_id,description,producer_step_id,producer_execution_id,kind,created_at) VALUES(?,?,?,?,?,?,?)",
-            (fact_id, project_id, body.description, step_id, execution_id, body.kind, utcnow()),
+            "INSERT INTO facts("
+            "id,project_id,description,producer_step_id,producer_execution_id,kind,created_at,"
+            "test_result,test_key,test_question,test_method,test_condition_fact_ids"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                fact_id, project_id, body.description, step_id, execution_id, kind, utcnow(),
+                body.test_result, body.test.key if body.test else None,
+                body.test.question if body.test else None, body.test.method if body.test else None,
+                json.dumps(body.test.condition_fact_ids, ensure_ascii=False) if body.test else None,
+            ),
         )
         conn.executemany(
             "INSERT INTO fact_sources(project_id,fact_id,source_fact_id) VALUES(?,?,?)",

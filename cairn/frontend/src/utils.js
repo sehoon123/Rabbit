@@ -41,6 +41,18 @@ const LABEL_KEYS = Object.freeze({
   health: { error: "health.error", warning: "health.warning", normal: "health.normal", ok: "health.ok" },
   outcome: { success: "outcome.success", failed: "outcome.failed", rejected: "outcome.rejected", released: "outcome.released" },
   notification: { info: "notification.info", success: "notification.success", warning: "notification.warning", danger: "notification.danger" },
+  factKind: {
+    observation: "factKind.observation",
+    inference: "factKind.inference",
+    negative_result: "factKind.negative_result",
+    execution_error: "factKind.execution_error",
+  },
+  testResult: {
+    supported: "testResult.supported",
+    not_observed: "testResult.not_observed",
+    inconclusive: "testResult.inconclusive",
+    execution_error: "testResult.execution_error",
+  },
   // Trace enums come from the executions table and the server's trace artifact validation.
   traceKind: { decide: "trace.kindDecide", execute: "trace.kindExecute" },
   tracePhase: {
@@ -88,6 +100,8 @@ export const sourceLabel = (t, value, options) => runtimeLabel(t, "source", valu
 export const healthLabel = (t, value, options) => runtimeLabel(t, "health", value, options);
 export const outcomeLabel = (t, value, options) => runtimeLabel(t, "outcome", value, options);
 export const notificationLevelLabel = (t, value, options) => runtimeLabel(t, "notification", value, options);
+export const factKindLabel = (t, value, options) => runtimeLabel(t, "factKind", value, options);
+export const testResultLabel = (t, value, options) => runtimeLabel(t, "testResult", value, options);
 export const traceKindLabel = (t, value, options) => runtimeLabel(t, "traceKind", value, options);
 export const tracePhaseLabel = (t, value, options) => runtimeLabel(t, "tracePhase", value, options);
 export const traceStatusLabel = (t, value, options) => runtimeLabel(t, "traceStatus", value, options);
@@ -109,6 +123,34 @@ export function goalStatusMeta(t, value) {
   return {
     label: goalStatusLabel(t, value),
     tone: hasOwn(GOAL_STATUS_TONES, value) ? GOAL_STATUS_TONES[value] : "muted",
+  };
+}
+
+const FACT_KIND_TONES = Object.freeze({
+  observation: "info",
+  inference: "warning",
+  negative_result: "muted",
+  execution_error: "danger",
+});
+
+const TEST_RESULT_TONES = Object.freeze({
+  supported: "success",
+  not_observed: "muted",
+  inconclusive: "warning",
+  execution_error: "danger",
+});
+
+export function factKindMeta(t, value) {
+  return {
+    label: factKindLabel(t, value),
+    tone: hasOwn(FACT_KIND_TONES, value) ? FACT_KIND_TONES[value] : "muted",
+  };
+}
+
+export function testResultMeta(t, value) {
+  return {
+    label: testResultLabel(t, value),
+    tone: hasOwn(TEST_RESULT_TONES, value) ? TEST_RESULT_TONES[value] : "muted",
   };
 }
 

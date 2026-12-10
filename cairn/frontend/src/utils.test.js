@@ -6,6 +6,7 @@ import {
   TASK_TYPES,
   commonAriaLabels,
   confidenceLabel,
+  factKindMeta,
   goalStatusMeta,
   groupNotificationsByDate,
   healthLabel,
@@ -13,6 +14,7 @@ import {
   projectStatusLabel,
   severityLabel,
   shouldOpenVulnerabilityFromKey,
+  testResultMeta,
   workerStatusLabel,
 } from "./utils.js";
 
@@ -26,6 +28,20 @@ test("runtime labels switch locale while stable enum values stay unchanged", () 
   assert.equal(workerStatusLabel(en, "offline"), "Offline");
   assert.deepEqual(TASK_TYPES, originalTaskTypes);
   assert.deepEqual(TASK_TYPES, ["decide", "execute"]);
+});
+
+test("fact kinds and test results remain epistemically distinct in Korean", () => {
+  const ko = createTranslator("ko-KR");
+  assert.deepEqual(factKindMeta(ko, "observation"), { label: "관측", tone: "info" });
+  assert.deepEqual(factKindMeta(ko, "inference"), { label: "해석", tone: "warning" });
+  assert.deepEqual(factKindMeta(ko, "negative_result"), { label: "음성결과", tone: "muted" });
+  assert.deepEqual(factKindMeta(ko, "execution_error"), { label: "실행오류", tone: "danger" });
+  assert.deepEqual(testResultMeta(ko, "supported"), { label: "지지됨", tone: "success" });
+  assert.deepEqual(testResultMeta(ko, "not_observed"), { label: "관측되지 않음", tone: "muted" });
+  assert.deepEqual(testResultMeta(ko, "inconclusive"), { label: "미확정", tone: "warning" });
+  assert.deepEqual(testResultMeta(ko, "execution_error"), { label: "실행 오류", tone: "danger" });
+  assert.notEqual(testResultMeta(ko, "not_observed").label, "실패");
+  assert.notEqual(testResultMeta(ko, "inconclusive").label, "실패");
 });
 
 test("wire confidence and health values receive bilingual labels without mutation", () => {

@@ -30,7 +30,7 @@ function factNode(item, nodeType, t) {
   const lines = wrapLabel(summary, textWidth, fontSize);
   return { data: {
     id: item.id, label: lines.join("\n"), description: item.description,
-    nodeType, status: item.status,
+    nodeType, status: item.status, kind: item.kind, testResult: item.test_result,
     width: nodeType === "origin" ? 64 : 136,
     height: Math.max(38, Math.ceil(lines.length * fontSize * 1.4 + 20)),
     sourceIds: item.from || [],
