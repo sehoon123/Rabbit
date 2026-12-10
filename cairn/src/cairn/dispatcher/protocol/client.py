@@ -131,13 +131,17 @@ class CairnClient:
             {"Idempotency-Key": idempotency_key},
         ), Step)
 
-    def step_heartbeat(self, project_id: str, step_id: str, worker: str, identity: ExecuteIdentity) -> ApiResult:
+    def heartbeat_step(
+        self, project_id: str, step_id: str, worker: str, identity: ExecuteIdentity,
+    ) -> ApiResult:
+        """Renew an execute lease."""
         return self._typed(self._request_json(
             "POST", f"/projects/{project_id}/steps/{step_id}/heartbeat", {"worker": worker},
             identity.request_headers(),
         ), Step)
 
-    heartbeat = step_heartbeat
+    step_heartbeat = heartbeat_step
+    heartbeat = heartbeat_step
 
     def release_step(self, project_id: str, step_id: str, worker: str, identity: ExecuteIdentity, idempotency_key: str) -> ApiResult:
         return self._typed(self._request_json(
@@ -151,6 +155,13 @@ class CairnClient:
         return self._request_json(
             "POST", f"/projects/{project_id}/decisions/claim", {"worker": worker, "trigger": trigger},
             {"Idempotency-Key": f"decide-{project_id}-{worker}"},
+        )
+
+    def heartbeat_decide(self, project_id: str, identity: DecisionIdentity) -> ApiResult:
+        """Renew a decide lease."""
+        return self._request_json(
+            "POST", f"/projects/{project_id}/decide/heartbeat", {},
+            identity.request_headers(),
         )
 
     def get_decision_snapshot(

@@ -96,8 +96,24 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         driver = get_driver(worker.type, config.runtime.execution)
         command = driver.build_execute(worker, prompt, driver.prepare_session())
         container = manager.ensure_running(project.project.id)
-        process = manager.build_exec_process(container, dict(worker.env), command.argv,
-                                             timeout_seconds=config.tasks.execute.timeout)
+
+        def heartbeat() -> None:
+            response = client.heartbeat_step(
+                project.project.id, step.id, worker.name, identity,
+            )
+            if not response.ok:
+                LOG.warning(
+                    "execute heartbeat failed project=%s step=%s status=%s",
+                    project.project.id, step.id, response.status_code,
+                )
+
+        process = manager.build_exec_process(
+            container,
+            dict(worker.env),
+            command.argv,
+            timeout_seconds=config.tasks.execute.timeout,
+            heartbeat_callback=heartbeat,
+        )
         model_started = time.perf_counter()
         process.start()
         if cancellation is not None:

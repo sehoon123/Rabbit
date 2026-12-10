@@ -185,7 +185,7 @@ class DispatcherLoop:
                 )
                 future = self.executor.submit(
                     run_decide_task, self.config, self.client, self.manager, project, graph,
-                    worker, cancellation,
+                    worker, cancellation, identity=identity,
                 )
                 self.futures[future] = RunningTask(summary.id, "decide", worker.name, cancellation)
                 running_project_ids.add(summary.id)

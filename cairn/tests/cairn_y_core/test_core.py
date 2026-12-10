@@ -774,6 +774,70 @@ def test_execute_stores_long_descriptions_as_artifacts_and_bounds_graph(client, 
     assert finding_description not in serialized_graph
 
 
+def test_step_heartbeat_renews_execution_lease(client):
+    project_id = project(client)
+    step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["origin"], "description": "work", "creator": "planner"
+    }).json()
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-1"}
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    headers = {
+        key: value for key, value in claim.headers.items() if key.lower().startswith("x-rabbit-")
+    }
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+            (execution_id,),
+        )
+
+    heartbeat = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/heartbeat",
+        headers=headers,
+        json={"worker": "worker-1"},
+    )
+
+    assert heartbeat.status_code == 200
+    assert heartbeat.headers["X-Rabbit-Lease-Expires-At"] > "2000-01-01T00:00:00Z"
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status,lease_expires_at FROM executions WHERE id=?", (execution_id,)
+        ).fetchone()
+    assert execution["status"] == "running"
+    assert execution["lease_expires_at"] > "2000-01-01T00:00:00Z"
+
+
+def test_decide_heartbeat_renews_execution_lease(client):
+    project_id = project(client)
+    claim = client.post(
+        f"/projects/{project_id}/decisions/claim",
+        json={"worker": "planner-1", "trigger": "event"},
+    )
+    execution_id = claim.headers["X-Rabbit-Execution-Id"]
+    headers = {
+        key: value for key, value in claim.headers.items() if key.lower().startswith("x-rabbit-")
+    }
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE executions SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+            (execution_id,),
+        )
+
+    heartbeat = client.post(
+        f"/projects/{project_id}/decide/heartbeat", headers=headers, json={}
+    )
+
+    assert heartbeat.status_code == 200
+    assert heartbeat.headers["X-Rabbit-Lease-Expires-At"] > "2000-01-01T00:00:00Z"
+    with db.get_conn() as conn:
+        execution = conn.execute(
+            "SELECT status,lease_expires_at FROM executions WHERE id=?", (execution_id,)
+        ).fetchone()
+    assert execution["status"] == "running"
+    assert execution["lease_expires_at"] > "2000-01-01T00:00:00Z"
+
+
 def test_expired_step_lease_is_reclaimed(client):
     project_id = project(client)
     step = client.post(f"/projects/{project_id}/steps", json={

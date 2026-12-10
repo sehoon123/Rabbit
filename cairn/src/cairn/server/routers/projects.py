@@ -4,7 +4,7 @@ import hashlib
 import uuid
 
 import rfc8785
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from cairn.server import db
@@ -178,12 +178,41 @@ def claim_decide(project_id: str, body: DecideClaimRequest, response: Response):
 
 
 @router.post("/projects/{project_id}/decide/heartbeat", response_model=ProjectMeta)
-def heartbeat_decide(project_id: str, body: WorkerRequest):
+def heartbeat_decide(project_id: str, request: Request, response: Response):
+    execution_id = request.headers.get("X-Rabbit-Execution-Id")
+    generation = request.headers.get("X-Rabbit-Generation")
+    if not execution_id or not generation or not generation.isdigit():
+        raise HTTPException(409, "Execution identity required")
     with db.get_conn() as conn:
-        row = get_project(conn, project_id)
-        if row["decide_worker"] != body.worker:
-            raise HTTPException(409, "Decision is owned by another worker")
-        conn.execute("UPDATE projects SET decide_last_heartbeat_at=? WHERE id=?", (utcnow(), project_id))
+        project = get_project(conn, project_id)
+        execution = conn.execute(
+            "SELECT * FROM executions WHERE id=? AND project_id=? AND kind='decide'",
+            (execution_id, project_id),
+        ).fetchone()
+        if (
+            execution is None
+            or execution["generation"] != int(generation)
+            or execution["status"] not in {"claimed", "running"}
+            or project["decide_worker"] != execution["worker"]
+        ):
+            raise HTTPException(409, "Decision identity is stale")
+        now = utcnow()
+        conn.execute(
+            "UPDATE executions SET status='running',started_at=COALESCE(started_at,?),"
+            "lease_expires_at=? WHERE id=?",
+            (now, lease_time(), execution_id),
+        )
+        conn.execute(
+            "UPDATE projects SET decide_last_heartbeat_at=? WHERE id=?", (now, project_id)
+        )
+        updated = conn.execute(
+            "SELECT * FROM executions WHERE id=?", (execution_id,)
+        ).fetchone()
+        revisions = dict(conn.execute(
+            "SELECT knowledge_revision,planning_revision,event_seq FROM projects WHERE id=?",
+            (project_id,),
+        ).fetchone())
+        response.headers.update(execution_headers(updated, revisions=revisions))
         return project_meta(get_project(conn, project_id))
 
 

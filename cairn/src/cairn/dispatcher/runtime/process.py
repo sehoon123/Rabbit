@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 import logging
@@ -12,6 +13,7 @@ from docker.models.containers import Container
 
 LOG = logging.getLogger(__name__)
 EXEC_KILL_JOIN_TIMEOUT_SECONDS = 5.0
+HEARTBEAT_INTERVAL_SECONDS = 60.0
 
 
 @dataclass(slots=True)
@@ -42,7 +44,13 @@ class ExecProcess(Protocol):
 
 
 class ManagedProcess:
-    def __init__(self, container: Container, command: list[str], env: dict[str, str]):
+    def __init__(
+        self,
+        container: Container,
+        command: list[str],
+        env: dict[str, str],
+        heartbeat_callback: Callable[[], object] | None = None,
+    ):
         self.command = command
         self.env = env
         self._container = container
@@ -56,6 +64,9 @@ class ManagedProcess:
         self._cancel_reason: str | None = None
         self._read_error: str | None = None
         self._done = threading.Event()
+        self._heartbeat_callback = heartbeat_callback
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
 
     def start(self) -> None:
         exec_info = self._api.exec_create(
@@ -70,6 +81,10 @@ class ManagedProcess:
         self._exec_id = exec_info["Id"]
         self._reader = threading.Thread(target=self._read_stream, daemon=True)
         self._reader.start()
+        if self._heartbeat_callback is not None:
+            self._heartbeat_stop.clear()
+            self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+            self._heartbeat_thread.start()
 
     def communicate(self, timeout: float | None) -> ProcessResult:
         assert self._reader is not None
@@ -83,6 +98,7 @@ class ManagedProcess:
                 self._returncode = 137
             self._done.set()
         self._done.wait(timeout=0)
+        self._stop_heartbeat()
         if self._read_error and not self._stderr:
             self._stderr.append(self._read_error)
         return ProcessResult(
@@ -95,6 +111,7 @@ class ManagedProcess:
         )
 
     def kill(self) -> None:
+        self._stop_heartbeat()
         if self._exec_id is None:
             return
         try:
@@ -114,6 +131,17 @@ class ManagedProcess:
         if self._cancel_reason is None:
             self._cancel_reason = reason
         self.kill()
+
+    def _heartbeat_loop(self) -> None:
+        while not self._heartbeat_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+            try:
+                assert self._heartbeat_callback is not None
+                self._heartbeat_callback()
+            except Exception:
+                LOG.warning("worker process heartbeat failed", exc_info=True)
+
+    def _stop_heartbeat(self) -> None:
+        self._heartbeat_stop.set()
 
     def _read_stream(self) -> None:
         assert self._exec_id is not None

@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import threading
+from collections.abc import Callable
 from contextlib import suppress
 
 from cairn.dispatcher.runtime.process import ProcessResult
@@ -14,6 +15,7 @@ LOG = logging.getLogger(__name__)
 READ_CHUNK_SIZE = 65536
 STREAM_JOIN_TIMEOUT_SECONDS = 5.0
 FORCE_KILL_REAP_TIMEOUT_SECONDS = 2.0
+HEARTBEAT_INTERVAL_SECONDS = 60.0
 
 
 class LocalProcess:
@@ -32,6 +34,7 @@ class LocalProcess:
         env: dict[str, str],
         timeout_seconds: int | None = None,
         term_grace_seconds: int = 5,
+        heartbeat_callback: Callable[[], object] | None = None,
     ):
         self.command = command
         self.env = env
@@ -46,6 +49,9 @@ class LocalProcess:
         self._timed_out = False
         self._cancel_reason: str | None = None
         self._kill_lock = threading.Lock()
+        self._heartbeat_callback = heartbeat_callback
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
 
     def start(self) -> None:
         self._process = subprocess.Popen(
@@ -67,6 +73,10 @@ class LocalProcess:
         )
         self._stdout_thread.start()
         self._stderr_thread.start()
+        if self._heartbeat_callback is not None:
+            self._heartbeat_stop.clear()
+            self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+            self._heartbeat_thread.start()
 
     def communicate(self, timeout: float | None) -> ProcessResult:
         assert self._process is not None
@@ -82,6 +92,7 @@ class LocalProcess:
             self._stdout_thread.join(timeout=STREAM_JOIN_TIMEOUT_SECONDS)
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=STREAM_JOIN_TIMEOUT_SECONDS)
+        self._stop_heartbeat()
         returncode = self._process.returncode
         if returncode is None:
             returncode = 137 if self._timed_out else 1
@@ -103,6 +114,7 @@ class LocalProcess:
         self._terminate()
 
     def _terminate(self) -> None:
+        self._stop_heartbeat()
         with self._kill_lock:
             process = self._process
             if process is None or process.poll() is not None:
@@ -114,6 +126,17 @@ class LocalProcess:
             except subprocess.TimeoutExpired:
                 pass
             self._signal_group(process, signal.SIGKILL)
+
+    def _heartbeat_loop(self) -> None:
+        while not self._heartbeat_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+            try:
+                assert self._heartbeat_callback is not None
+                self._heartbeat_callback()
+            except Exception:
+                LOG.warning("worker process heartbeat failed", exc_info=True)
+
+    def _stop_heartbeat(self) -> None:
+        self._heartbeat_stop.set()
 
     @staticmethod
     def _signal_group(process: subprocess.Popen[str], sig: int) -> None:

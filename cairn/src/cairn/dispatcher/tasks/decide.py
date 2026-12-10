@@ -4,6 +4,7 @@ import logging
 
 from cairn.dispatcher.contracts import parse_json_output, validate_decide_payload
 from cairn.dispatcher.prompting import format_fact_ids, format_open_steps, load_prompt, render_prompt
+from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.dispatcher.workers.registry import get_driver
 
 
@@ -24,16 +25,26 @@ def validate_mutations_against_graph(mutations: dict, project) -> None:
             raise ValueError("step update references unknown Step")
 
 
-def _invoke(manager, project_id, worker, command, timeout, cancellation=None):
+def _invoke(
+    manager, project_id, worker, command, timeout, heartbeat_callback, cancellation=None,
+):
     container = manager.ensure_running(project_id)
-    process = manager.build_exec_process(container, dict(worker.env), command.argv, timeout_seconds=timeout)
+    process = manager.build_exec_process(
+        container,
+        dict(worker.env),
+        command.argv,
+        timeout_seconds=timeout,
+        heartbeat_callback=heartbeat_callback,
+    )
     process.start()
     if cancellation is not None:
         cancellation.attach_process(process)
     return process.communicate(timeout=timeout + 15)
 
 
-def run_decide_task(config, client, manager, project, graph, worker, cancellation=None) -> str:
+def run_decide_task(
+    config, client, manager, project, graph, worker, cancellation=None, *, identity: DecisionIdentity,
+) -> str:
     try:
         open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
         prompt = render_prompt(load_prompt(config.runtime.prompt_group, "decide.md"), {
@@ -47,7 +58,24 @@ def run_decide_task(config, client, manager, project, graph, worker, cancellatio
         })
         driver = get_driver(worker.type, config.runtime.execution)
         command = driver.build_decide(worker, prompt, driver.prepare_session())
-        result = _invoke(manager, project.project.id, worker, command, config.tasks.decide.timeout, cancellation)
+
+        def heartbeat() -> None:
+            response = client.heartbeat_decide(project.project.id, identity)
+            if not response.ok:
+                LOG.warning(
+                    "decide heartbeat failed project=%s status=%s",
+                    project.project.id, response.status_code,
+                )
+
+        result = _invoke(
+            manager,
+            project.project.id,
+            worker,
+            command,
+            config.tasks.decide.timeout,
+            heartbeat,
+            cancellation,
+        )
         if result.returncode != 0 or result.timed_out or result.cancelled or (
             cancellation is not None and cancellation.is_cancelled
         ):
