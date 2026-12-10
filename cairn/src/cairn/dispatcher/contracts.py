@@ -227,7 +227,10 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
     if finding is not None:
         if not isinstance(finding, dict):
             raise ValueError("finding must be an object")
-        extra = set(finding) - {"title", "description", "severity", "kind", "data"}
+        extra = set(finding) - {
+            "title", "description", "severity", "kind", "data",
+            "verification", "verification_detail",
+        }
         if extra or "title" not in finding or "description" not in finding:
             raise ValueError("finding must contain title and description")
         severity = finding.get("severity", "info")
@@ -236,7 +239,7 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
         structured_data = finding.get("data", {})
         if not isinstance(structured_data, dict):
             raise ValueError("finding.data must be an object")
-        result["finding"] = {
+        validated_finding = {
             "title": _non_empty_string(finding["title"], "finding.title"),
             "description": _non_empty_string(finding["description"], "finding.description"),
             "severity": severity,
@@ -245,5 +248,11 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
             ),
             "data": structured_data,
         }
+        for field in ("verification", "verification_detail"):
+            if finding.get(field) is not None:
+                validated_finding[field] = _non_empty_string(
+                    finding[field], f"finding.{field}"
+                )
+        result["finding"] = validated_finding
 
     return "fact", result

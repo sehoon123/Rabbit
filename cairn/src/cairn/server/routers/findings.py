@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 
 from cairn.server import db
-from cairn.server.models import CreateFindingRequest, Finding, VerificationBody
+from cairn.server.models import CreateFindingRequest, Finding
 from cairn.server.services import active_project, finding_model, get_project, next_id, utcnow
 
 router = APIRouter(tags=["findings"])
@@ -31,30 +31,14 @@ def create_finding(project_id: str, body: CreateFindingRequest):
         conn.execute(
             "INSERT INTO findings("
             "id,project_id,step_id,fact_id,kind,severity,title,description,location,"
-            "evidence_artifact_id,created_at"
-            ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "evidence_artifact_id,verification,verification_detail,created_at"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 finding_id, project_id, body.step_id, body.fact_id, body.kind, body.severity,
-                body.title, body.description, body.location, body.evidence_artifact_id, utcnow(),
+                body.title, body.description, body.location, body.evidence_artifact_id,
+                body.verification, body.verification_detail, utcnow(),
             ),
         )
-        row = conn.execute(
-            "SELECT * FROM findings WHERE project_id=? AND id=?", (project_id, finding_id)
-        ).fetchone()
-        return finding_model(row)
-
-
-@router.post("/projects/{project_id}/findings/{finding_id}/verification", response_model=Finding)
-def update_finding_verification(project_id: str, finding_id: str, body: VerificationBody):
-    with db.get_conn() as conn:
-        get_project(conn, project_id)
-        updated = conn.execute(
-            "UPDATE findings SET verification=?, verification_detail=? "
-            "WHERE project_id=? AND id=?",
-            (body.status, body.detail, project_id, finding_id),
-        )
-        if updated.rowcount == 0:
-            raise HTTPException(404, "Finding not found")
         row = conn.execute(
             "SELECT * FROM findings WHERE project_id=? AND id=?", (project_id, finding_id)
         ).fetchone()

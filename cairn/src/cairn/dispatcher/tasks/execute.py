@@ -7,7 +7,6 @@ import uuid
 from cairn.dispatcher.contracts import parse_json_output, validate_execute_payload
 from cairn.dispatcher.prompting import detect_goal_mode, load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import ExecuteIdentity
-from cairn.dispatcher.verifier import verify_http_finding
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.server.services import scrub_secrets
 
@@ -197,19 +196,9 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                             finding_data.get("description", ""),
                             finding_data.get("data", {}).get("endpoint")
                             or finding_data.get("data", {}).get("location"),
+                            finding_data.get("verification"),
+                            finding_data.get("verification_detail"),
                         )
-                        if created_finding.ok:
-                            try:
-                                verification = verify_http_finding(finding_data, description)
-                                client.update_finding_verification(
-                                    project.project.id, created_finding.data.id,
-                                    verification["status"], verification["detail"],
-                                )
-                            except Exception as exc:
-                                LOG.warning(
-                                    "verification failed (non-blocking) step=%s error=%s",
-                                    step.id, exc,
-                                )
                     acquired = finding_data.get("data", {}).get("acquired")
                     if isinstance(acquired, dict):
                         _commit_capability(

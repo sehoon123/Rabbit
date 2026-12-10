@@ -152,47 +152,37 @@ def test_conflicting_observations_remain_separate_in_graph_and_decide_context():
     assert "Service A is slow" in prompt
 
 
-def test_capability_facts_receive_relevance_bonuses():
-    assert fact_relevance_score(
-        _fact("credential", "Reusable username was acquired", test_result="supported"),
-        [],
-        [],
-    ) == 130
-    assert fact_relevance_score(
-        _fact("token", "Bearer JWT was acquired", test_result="supported"),
-        [],
-        [],
-    ) == 120
-    assert fact_relevance_score(
-        _fact("exploit", "The SSRF bypass succeeded", test_result="supported"),
-        [],
-        [],
-    ) == 110
-    assert fact_relevance_score(
-        _fact("unsupported", "A credential might exist"),
-        [],
-        [],
-    ) == 0
+def test_fact_relevance_uses_only_structural_signals():
+    for description in (
+        "Reusable username was acquired",
+        "Bearer JWT was acquired",
+        "The SSRF bypass succeeded",
+        "Ordinary supported observation",
+    ):
+        assert fact_relevance_score(
+            _fact("supported", description, test_result="supported"),
+            [],
+            [],
+        ) == 50
 
-    verified = SimpleNamespace(
-        id="verified",
-        description="Verified ordinary finding",
-        test_result=None,
-        kind="observation",
-        verification="verified",
-    )
-    assert fact_relevance_score(verified, [], []) == 40
+    assert fact_relevance_score(
+        _fact("error", "Runner failed", kind="execution_error", test_result="execution_error"),
+        [],
+        [],
+    ) == -30
+    referenced = _fact("referenced", "Referenced by an open step")
+    open_step = SimpleNamespace(from_=[referenced.id])
+    assert fact_relevance_score(referenced, [open_step], []) == 100
 
 
-def test_bounded_decision_context_prioritizes_supported_credential_fact():
-    credential_description = "Reusable username capability " + "c" * 300
+def test_bounded_decision_context_prioritizes_supported_fact():
+    supported_description = "Supported observation " + "s" * 300
     facts = [
-        _fact("credential", credential_description, test_result="supported"),
+        _fact("supported", supported_description, test_result="supported"),
         *[
             _fact(
                 f"ordinary-{index}",
-                f"Ordinary supported observation {index} " + "o" * 300,
-                test_result="supported",
+                f"Ordinary observation {index} " + "o" * 300,
             )
             for index in range(12)
         ],
@@ -205,8 +195,8 @@ def test_bounded_decision_context_prioritizes_supported_credential_fact():
         byte_limit=len(full_context.encode("utf-8")) // 2,
     )
 
-    assert credential_description in bounded_context
-    assert "Ordinary supported observation 0" not in bounded_context
+    assert supported_description in bounded_context
+    assert "Ordinary observation 0" not in bounded_context
     assert "additional facts omitted" in bounded_context
 
 
@@ -423,7 +413,7 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
     keyword_description = "credential " + "k" * 600
     normal_description = "n" * 600
     negative_description = "found " + "x" * 600
-    capability_description = "bypass " + "b" * 600
+    another_unstructured_description = "ordinary " + "o" * 600
     facts = [
         _fact("origin", "synthetic origin"),
         _fact("f001", supported_description, test_result="supported"),
@@ -435,7 +425,7 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
             kind="negative_result",
             test_result="not_observed",
         ),
-        _fact("f005", capability_description),
+        _fact("f005", another_unstructured_description),
     ]
     step = Step(
         id="s001",
@@ -457,7 +447,7 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
     assert rendered_descriptions["f002"] == keyword_description[:500]
     assert rendered_descriptions["f003"] == normal_description[:200]
     assert rendered_descriptions["f004"] == negative_description[:200]
-    assert rendered_descriptions["f005"] == capability_description[:500]
+    assert rendered_descriptions["f005"] == another_unstructured_description[:200]
 
 
 def test_execute_context_remains_bounded_with_many_evidence_bearing_facts():

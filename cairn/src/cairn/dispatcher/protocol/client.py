@@ -206,23 +206,15 @@ class CairnClient:
     def create_finding(
         self, project_id: str, step_id: str | None, fact_id: str | None, kind: str,
         severity: str, title: str, description: str, location: str | None,
+        verification: str | None = None, verification_detail: str | None = None,
     ) -> ApiResult:
         result = self._request_json(
             "POST", f"/projects/{project_id}/findings",
             {
                 "step_id": step_id, "fact_id": fact_id, "kind": kind, "severity": severity,
                 "title": title, "description": description, "location": location,
+                "verification": verification, "verification_detail": verification_detail,
             },
-            None,
-        )
-        return self._typed(result, Finding)
-
-    def update_finding_verification(
-        self, project_id: str, finding_id: str, status: str, detail: str,
-    ) -> ApiResult:
-        result = self._request_json(
-            "POST", f"/projects/{project_id}/findings/{finding_id}/verification",
-            {"status": status, "detail": detail},
             None,
         )
         return self._typed(result, Finding)

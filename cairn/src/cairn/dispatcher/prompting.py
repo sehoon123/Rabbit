@@ -7,7 +7,6 @@ from typing import Any
 
 import yaml
 
-from cairn.dispatcher.coverage import build_coverage_ledger
 from cairn.server.services import scrub_secrets
 
 
@@ -75,27 +74,6 @@ def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:
     return rendered
 
 
-CREDENTIAL_FACT_KEYWORDS = ("password", "credential", "username", "carlos", "wiener")
-TOKEN_FACT_KEYWORDS = ("token", "jwt", "session", "bearer")
-EXPLOIT_FACT_KEYWORDS = ("injection", "rce", "xxe", "ssrf", "bypass")
-
-
-def _description_contains(description: str, keywords: tuple[str, ...]) -> bool:
-    return any(keyword in description for keyword in keywords)
-
-
-def _is_capability_related(fact) -> bool:
-    description = (fact.description or "").lower()
-    return any(
-        _description_contains(description, keywords)
-        for keywords in (
-            CREDENTIAL_FACT_KEYWORDS,
-            TOKEN_FACT_KEYWORDS,
-            EXPLOIT_FACT_KEYWORDS,
-        )
-    )
-
-
 def fact_relevance_score(fact, open_steps, goals) -> int:
     """Score a fact using the explicit signals available in the project graph."""
     score = 0
@@ -104,21 +82,8 @@ def fact_relevance_score(fact, open_steps, goals) -> int:
             score += 100
     if fact.test_result == "supported":
         score += 50
-    if fact.test_result == "not_observed":
-        score -= 10
     if fact.kind == "execution_error":
         score -= 30
-
-    description = (fact.description or "").lower()
-    if fact.test_result == "supported":
-        if _description_contains(description, CREDENTIAL_FACT_KEYWORDS):
-            score += 80
-        if _description_contains(description, TOKEN_FACT_KEYWORDS):
-            score += 70
-        if _description_contains(description, EXPLOIT_FACT_KEYWORDS):
-            score += 60
-    if getattr(fact, "verification", None) == "verified":
-        score += 40
     return score
 
 
@@ -268,9 +233,7 @@ def build_execute_context(
     shown = 0
     for fact in related_facts:
         description_limit = (
-            MAX_EVIDENCE_DESCRIPTION
-            if is_evidence_bearing(fact) or (fact.id in from_ids and _is_capability_related(fact))
-            else MAX_NORMAL_DESCRIPTION
+            MAX_EVIDENCE_DESCRIPTION if is_evidence_bearing(fact) else MAX_NORMAL_DESCRIPTION
         )
         description = _context_fact_description(fact.description, mode)
         fact_line = f"- {fact.id} [{fact.kind}] {description[:description_limit]}"
@@ -339,10 +302,6 @@ def build_decision_context(
             header += "\n# Access by asset:\n"
             for capability in access_capabilities:
                 header += _capability_line(capability) + "\n"
-
-        coverage = build_coverage_ledger(project.facts, project.findings, "pentest")
-        if coverage:
-            header += "\n" + coverage + "\n"
     elif mode == "ctf":
         if capabilities:
             header += "\n# Flag chain:\n"
@@ -372,14 +331,10 @@ def build_decision_context(
     )
     finding_lines = ["# Findings"]
     for finding in project.findings:
-        verification = finding.verification
-        if verification == "verified":
-            marker = "✓"
-        elif verification == "failed":
-            marker = "✗"
-        else:
-            marker = "?"
-        finding_lines.append(f"- {marker} {finding.title}")
+        line = f"- {finding.title}"
+        if finding.verification:
+            line += f" — {finding.verification}"
+        finding_lines.append(line)
     findings_section = "\n".join(finding_lines) + "\n"
     prefix = (
         header + project_section + goals_section + steps_section + findings_section
