@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from cairn.dispatcher.config import DispatchConfig
 from cairn.server import db
-from cairn.server.routers.auth import current_user
+from cairn.server.routers.auth import _ensure_users_table, _hash_password, current_user
 from cairn.server.routers.projects import _execution_trace_document, _execution_trace_list_item
 
 router = APIRouter(prefix="/api", tags=["web-api"])
@@ -952,12 +953,16 @@ def change_password(body: PasswordBody, request: Request):
     user = current_user(request)
     if not user:
         raise HTTPException(401, "Not authenticated")
-    from cairn.server.routers.auth import _hash_password, _ensure_users_table
-    import secrets as _secrets
     _ensure_users_table()
-    salt = _secrets.token_hex(16)
-    new_hash = _hash_password(body.new_password, salt)
     with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT password_hash,password_salt FROM web_users WHERE id=?",
+            (user["id"],),
+        ).fetchone()
+        if row is None or _hash_password(body.current_password, row["password_salt"]) != row["password_hash"]:
+            raise HTTPException(400, "Current password is incorrect")
+        salt = secrets.token_hex(16)
+        new_hash = _hash_password(body.new_password, salt)
         conn.execute(
             "UPDATE web_users SET password_hash=?, password_salt=? WHERE id=?",
             (new_hash, salt, user["id"]),

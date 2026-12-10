@@ -132,7 +132,7 @@ def me(request: Request):
     user = current_user(request)
     if not user:
         raise HTTPException(401, "Not authenticated")
-    return {"accepted": True, "user": user}
+    return user
 
 
 @router.post("/logout")

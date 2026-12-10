@@ -765,6 +765,7 @@ export const en = Object.freeze({
   "settings.workerRejectedRetryHelp": "Wait before assigning another task to the same Worker after a temporary rejection.",
   "settings.authTitle": "Authentication and sessions",
   "settings.authHelp": "Controls failed-login lockout, session lifetime, and the browser authentication window.",
+  "settings.authReadOnly": "Authentication and session policies are managed by the server and are read-only here.",
   "settings.security": "Security",
   "settings.failedLoginLimit": "Failed-login lockout threshold",
   "settings.failedLoginLimitHelp": "Maximum failed attempts allowed for one account during the window.",

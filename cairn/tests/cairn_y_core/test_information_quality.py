@@ -27,7 +27,7 @@ from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.tasks import execute as execute_task
 from cairn.server import db
 from cairn.server.app import app
-from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta, Step
+from cairn.server.models import Fact, Goal, Hint, ProjectDetail, ProjectMeta, Step
 from cairn.server.services import utcnow
 from conftest import configure_authenticated_test_client
 
@@ -92,6 +92,19 @@ def _decide_prompt(project: ProjectDetail, graph: str) -> str:
             "max_steps": "3",
         },
     )
+
+
+def test_render_prompt_does_not_substitute_tokens_inside_injected_data():
+    rendered = render_prompt(
+        "Context: {decision_context_ref}\nLimit: {max_steps}",
+        {
+            "decision_context_ref": "Operator hint: preserve {max_steps} literally",
+            "max_steps": "3",
+        },
+    )
+
+    assert "Operator hint: preserve {max_steps} literally" in rendered
+    assert "Limit: 3" in rendered
 
 
 def _cost_entries(records: list[logging.LogRecord]) -> list[tuple[str, int, int]]:
@@ -321,6 +334,52 @@ def _dispatch_for_graph_log(project: ProjectDetail) -> None:
     loop.futures = {}
     loop.last_decided = {}
     loop._dispatch()
+
+
+def test_execute_context_includes_operator_hints():
+    step = Step(
+        id="s001",
+        from_=[],
+        description="Honor the operator constraint",
+        creator="planner",
+        created_at="2026-01-01T00:00:00Z",
+    )
+    project = _project([_fact("origin", "https://synthetic.invalid")]).model_copy(update={
+        "steps": [step],
+        "hints": [
+            Hint(
+                id="h001",
+                content="Do not touch the excluded host",
+                creator="operator",
+                created_at="2026-01-01T00:00:00Z",
+            )
+        ],
+    })
+
+    context = build_execute_context(project, step)
+
+    assert "# Project hints" in context
+    assert "Do not touch the excluded host" in context
+
+
+def test_decision_context_exposes_open_step_failure_history():
+    failed_step = Step(
+        id="s001",
+        from_=[],
+        description="Retry with a different transport",
+        creator="planner",
+        created_at="2026-01-01T00:00:00Z",
+        failure_count=2,
+        failure_reason="no_progress_kill",
+    )
+    project = _project([_fact("origin", "https://synthetic.invalid")]).model_copy(
+        update={"steps": [failed_step]}
+    )
+
+    context = build_decision_context(project)
+
+    assert "failure_count: 2" in context
+    assert "failure_reason: no_progress_kill" in context
 
 
 def test_execute_context_is_bounded_and_keeps_step_relevant_facts():

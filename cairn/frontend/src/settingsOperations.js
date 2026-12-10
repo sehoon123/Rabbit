@@ -16,7 +16,7 @@ export function buildPasswordUpdateRequest(form) {
   return {
     path: "/api/auth/password",
     options: {
-      method: "PUT",
+      method: "POST",
       body: {
         current_password: form.current_password,
         new_password: form.new_password,

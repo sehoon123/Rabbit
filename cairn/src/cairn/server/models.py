@@ -196,6 +196,10 @@ class WorkerRequest(BaseModel):
     worker: str
 
 
+class ReleaseStepRequest(WorkerRequest):
+    failure_reason: str | None = Field(default=None, max_length=256)
+
+
 class DecideClaimRequest(WorkerRequest):
     trigger: str = "event"
 

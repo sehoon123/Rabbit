@@ -155,9 +155,20 @@ class CairnClient:
     step_heartbeat = heartbeat_step
     heartbeat = heartbeat_step
 
-    def release_step(self, project_id: str, step_id: str, worker: str, identity: ExecuteIdentity, idempotency_key: str) -> ApiResult:
+    def release_step(
+        self,
+        project_id: str,
+        step_id: str,
+        worker: str,
+        identity: ExecuteIdentity,
+        idempotency_key: str,
+        failure_reason: str | None = None,
+    ) -> ApiResult:
+        body = {"worker": worker}
+        if failure_reason is not None:
+            body["failure_reason"] = failure_reason
         return self._typed(self._request_json(
-            "POST", f"/projects/{project_id}/steps/{step_id}/release", {"worker": worker},
+            "POST", f"/projects/{project_id}/steps/{step_id}/release", body,
             identity.request_headers() | {"Idempotency-Key": idempotency_key},
         ), Step)
 

@@ -1,1 +1,0 @@
-{"phase":"decide","contract":"evidence-review-v1","max_steps":{max_steps},"sheet":{review_json},"fact_count":{fact_count},"fact_ids":{fact_ids},"active_goal_ids":{active_goal_ids},"open_steps":{open_steps}}

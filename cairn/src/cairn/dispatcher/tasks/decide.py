@@ -106,6 +106,19 @@ def run_decide_task(
                 changes = {"abandoned": True} if item.get("action") == "abandon" else {"priority": item["priority"]}
                 if not client.update_step(project.project.id, item["id"], **changes).ok:
                     return "failed"
+            for item in mutations.get("sub_goals", []):
+                if item.get("action") == "delete":
+                    response = client.delete_goal(project.project.id, item["id"])
+                else:
+                    response = client.create_goal(
+                        project.project.id,
+                        item["description"],
+                        worker.name,
+                        parent_goal_id=item.get("parent_goal_id"),
+                        priority=item.get("priority", 0),
+                    )
+                if not response.ok:
+                    return "failed"
             return "success"
         except (ValueError, KeyError, TypeError):
             return "failed"

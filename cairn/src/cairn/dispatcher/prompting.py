@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from importlib import resources
 from typing import Any
@@ -15,10 +16,17 @@ def load_prompt(group: str, name: str) -> str:
 
 
 def render_prompt(template: str, replacements: dict[str, str]) -> str:
-    text = template
+    """Render template tokens without interpreting token-like text in injected values."""
+    token_pattern = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
+
+    def to_marker(match: re.Match[str]) -> str:
+        key = match.group(1)
+        return f"\x00{key}\x00" if key in replacements else match.group(0)
+
+    marked = token_pattern.sub(to_marker, template)
     for key, value in replacements.items():
-        text = text.replace("{" + key + "}", value)
-    return text
+        marked = marked.replace(f"\x00{key}\x00", value)
+    return marked
 
 
 GRAPH_CONTEXT_BYTE_LIMIT = 1024 * 1024
@@ -154,6 +162,7 @@ def build_execute_context(
         raise ValueError("execute context byte limit must be positive")
 
     ledger = capability_ledger_block(capabilities)
+    hints = operator_context(project)
     active_goal_description = "\n".join(
         goal.description
         for goal in project.goals
@@ -220,7 +229,7 @@ def build_execute_context(
             related_fact_ids.add(fact.id)
 
     lines.append(f"\n# Relevant Facts ({len(related_facts)}):")
-    rendered_size = len("\n".join(lines).encode("utf-8"))
+    rendered_size = len((hints + "\n".join(lines)).encode("utf-8"))
 
     def append_within_budget(line: str) -> bool:
         nonlocal rendered_size
@@ -254,7 +263,7 @@ def build_execute_context(
             if not append_within_budget(f"- {s.id}: {s.description[:100]}"):
                 break
 
-    context = "\n".join(lines)
+    context = hints + "\n".join(lines)
     return (ledger + "\n" + context) if ledger else context
 
 
@@ -450,14 +459,6 @@ def format_fact_ids(fact_ids: list[str]) -> str:
 
 def format_open_steps(steps: list[dict[str, Any]]) -> str:
     return format_json_block(steps)
-
-
-def format_open_intents(intents: list[dict[str, Any]]) -> str:
-    return format_json_block(intents)
-
-
-def format_hints(hints: list[dict[str, Any]]) -> str:
-    return format_json_block(hints)
 
 
 def format_json_block(value: Any) -> str:

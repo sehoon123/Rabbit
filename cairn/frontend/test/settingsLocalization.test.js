@@ -148,7 +148,7 @@ test("Korean and English presentation produce identical persisted settings and p
   assert.deepEqual(requests.en.password, {
     path: "/api/auth/password",
     options: {
-      method: "PUT",
+      method: "POST",
       body: {
         current_password: passwordForm.current_password,
         new_password: passwordForm.new_password,
@@ -189,8 +189,9 @@ test("settings renders server health evidence raw and applies Seoul only at disp
 test("bounded modals keep native labels and wrap long localized or raw text at narrow widths", () => {
   assert.equal(passwordSource.match(/<input/g)?.length, 3);
   assert.equal(passwordSource.match(/<label>/g)?.length, 3);
-  assert.equal(settingsSource.match(/<input/g)?.length, 11);
-  assert.equal(settingsSource.match(/<label>/g)?.length, 12);
+  assert.equal(settingsSource.match(/<input/g)?.length, 8);
+  assert.equal(settingsSource.match(/<label>/g)?.length, 9);
+  assert.match(settingsSource, /t\("settings\.authReadOnly"\)/);
   assert.equal(passwordSource.match(/aria-label=/g)?.length, 2);
   assert.match(passwordSource, /backdropClassName="password-modal-backdrop"/);
   assert.match(settingsSource, /backdropClassName="settings-modal-backdrop"/);

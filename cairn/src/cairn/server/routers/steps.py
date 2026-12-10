@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from cairn.server import db
 from cairn.server.executions import get_execution
 from cairn.server.models import (
-    CreateStepRequest, Fact, FinishStepRequest, PublishFactRequest, Step,
+    CreateStepRequest, Fact, FinishStepRequest, PublishFactRequest, ReleaseStepRequest, Step,
     UpdateStepRequest, WorkerRequest, fact_kind_for_test_result,
 )
 from cairn.server.routers.projects import execution_headers
@@ -153,16 +153,28 @@ def heartbeat_step(project_id: str, step_id: str, body: WorkerRequest, request: 
 
 
 @router.post("/projects/{project_id}/steps/{step_id}/release", response_model=Step)
-def release_step(project_id: str, step_id: str, body: WorkerRequest, request: Request):
+def release_step(project_id: str, step_id: str, body: ReleaseStepRequest, request: Request):
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
         row = get_execution(conn, project_id, step_id, execution_id)
         if row["generation"] != generation or row["worker"] != body.worker:
             raise HTTPException(409, "Execution identity is stale")
-        conn.execute("UPDATE executions SET status='cancelled',finished_at=? WHERE id=?", (utcnow(), execution_id))
+        status = "failed" if body.failure_reason else "cancelled"
         conn.execute(
-            "UPDATE steps SET worker=NULL,last_heartbeat_at=NULL WHERE project_id=? AND id=?", (project_id, step_id)
+            "UPDATE executions SET status=?,finished_at=? WHERE id=?",
+            (status, utcnow(), execution_id),
         )
+        if body.failure_reason:
+            conn.execute(
+                "UPDATE steps SET failure_count=COALESCE(failure_count,0)+1,failure_reason=?,"
+                "worker=NULL,last_heartbeat_at=NULL WHERE project_id=? AND id=?",
+                (body.failure_reason, project_id, step_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE steps SET worker=NULL,last_heartbeat_at=NULL WHERE project_id=? AND id=?",
+                (project_id, step_id),
+            )
         return step_model(conn, _step(conn, project_id, step_id))
 
 

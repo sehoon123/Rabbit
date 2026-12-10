@@ -762,6 +762,7 @@ export const koKR = Object.freeze({
   "settings.workerRejectedRetryHelp": "같은 Worker가 작업을 일시적으로 거절한 뒤 다시 할당하기까지의 대기 시간입니다.",
   "settings.authTitle": "인증 및 Session",
   "settings.authHelp": "로그인 실패 잠금, Session 수명 및 브라우저 인증 기간을 제어합니다.",
+  "settings.authReadOnly": "인증 및 Session 정책은 서버에서 관리되며 여기서는 읽기 전용입니다.",
   "settings.security": "보안",
   "settings.failedLoginLimit": "실패 잠금 기준",
   "settings.failedLoginLimitHelp": "같은 계정이 제한 기간 안에 허용되는 최대 실패 횟수입니다.",

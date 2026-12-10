@@ -88,10 +88,10 @@ def _store_long_description(client, project_id: str, description: str, identity:
 
 def run_execute_task(config, client, manager, project, graph, step, worker, cancellation=None, *, identity: ExecuteIdentity) -> str:
     finished_successfully = False
+    failure_reason: str | None = "process_error"
     try:
         prompt = render_prompt(load_prompt(config.runtime.prompt_group, "execute.md"), {
             "graph_yaml": graph, "step_id": step.id, "step_description": step.description,
-            "step_evidence_path": "No separate evidence file; use the graph Facts above.",
         })
         LOG.info("cost component=prompt size=%d duration_ms=0", len(prompt.encode("utf-8")))
         driver = get_driver(worker.type, config.runtime.execution)
@@ -133,10 +133,17 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
             if result.returncode != 0 or result.timed_out or result.cancelled or (
                 cancellation is not None and cancellation.is_cancelled
             ):
+                if result.cancelled or (cancellation is not None and cancellation.is_cancelled):
+                    failure_reason = None
+                elif result.timed_out:
+                    failure_reason = "no_progress_kill" if watch_dir is not None else "timeout"
+                else:
+                    failure_reason = "process_error"
                 return "failed"
             try:
                 kind, data = validate_execute_payload(parse_json_output(driver.extract_response_text(result.stdout, result.stderr)))
                 if kind == "rejected":
+                    failure_reason = None
                     return "rejected"
                 fact_kind = "observation"
                 if data.get("test_result") == "not_observed":
@@ -206,6 +213,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     test_result=test_result, test=test,
                 )
                 if not published.ok:
+                    failure_reason = "publish_fact_failed"
                     return "failed"
                 acquired = None
                 if isinstance(finding_data, dict):
@@ -244,10 +252,13 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     project.project.id, step.id, published.data.id, identity, "finish-" + uuid.uuid4().hex,
                 )
                 if not finished.ok:
+                    failure_reason = "finish_step_failed"
                     return "failed"
                 finished_successfully = True
+                failure_reason = None
                 return "success"
             except (ValueError, KeyError, TypeError) as exc:
+                failure_reason = "invalid_output"
                 LOG.warning(
                     "execute result parsing failed project=%s step=%s error=%s:%s stdout_len=%d",
                     project.project.id, step.id, type(exc).__name__, str(exc)[:200],
@@ -267,7 +278,12 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         if not finished_successfully:
             try:
                 client.release_step(
-                    project.project.id, step.id, worker.name, identity, "release-" + uuid.uuid4().hex,
+                    project.project.id,
+                    step.id,
+                    worker.name,
+                    identity,
+                    "release-" + uuid.uuid4().hex,
+                    failure_reason,
                 )
             except Exception:
                 LOG.exception("execute claim release failed project=%s step=%s", project.project.id, step.id)

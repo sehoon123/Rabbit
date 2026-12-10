@@ -39,6 +39,7 @@ New work:
 
 Existing work is sufficient:
 {"accepted": true, "data": {}}
+(When no open Steps exist, you must propose at least one Step — an empty response is only valid while open Steps are running or pending.)
 
 Graph maintenance may combine these arrays:
 {"accepted": true, "data": {"step_updates": [{"id": "s002", "priority": 2}, {"id": "s003", "action": "abandon"}], "sub_goals": [{"action": "create", "description": "Verify prerequisite", "parent_goal_id": "g001", "priority": 1}]}}

@@ -476,11 +476,13 @@ class _ServerExecuteClient:
         )
         return SimpleNamespace(ok=response.status_code < 300)
 
-    def release_step(self, project_id, step_id, worker, identity, idempotency_key):
+    def release_step(
+        self, project_id, step_id, worker, identity, idempotency_key, failure_reason=None,
+    ):
         response = self.server.post(
             f"/projects/{project_id}/steps/{step_id}/release",
             headers=self._headers(identity, idempotency_key),
-            json={"worker": worker},
+            json={"worker": worker, "failure_reason": failure_reason},
         )
         return SimpleNamespace(ok=response.status_code < 300)
 
@@ -489,11 +491,13 @@ class _ServerReleaseClient:
     def __init__(self, server):
         self.server = server
 
-    def release_step(self, project_id, step_id, worker, identity, idempotency_key):
+    def release_step(
+        self, project_id, step_id, worker, identity, idempotency_key, failure_reason=None,
+    ):
         return self.server.post(
             f"/projects/{project_id}/steps/{step_id}/release",
             headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
-            json={"worker": worker},
+            json={"worker": worker, "failure_reason": failure_reason},
         )
 
 
@@ -527,6 +531,8 @@ def test_execute_start_failure_releases_step_and_allows_reclaim(client, monkeypa
     released_step = next(item for item in client.get(f"/projects/{project_id}").json()["steps"]
                          if item["id"] == step["id"])
     assert released_step["worker"] is None
+    assert released_step["failure_count"] == 1
+    assert released_step["failure_reason"] == "process_error"
     reclaimed = client.post(
         f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-2"}
     )

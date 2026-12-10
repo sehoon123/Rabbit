@@ -7955,37 +7955,8 @@ function SettingsModal({ onClose, runAction }) {
               </div>
               <Badge tone="success">{t("settings.security")}</Badge>
             </div>
-            <div className="three-col">
-              <label>
-                <span>{t("settings.failedLoginLimit")}</span>
-                <input
-                  type="number"
-                  min="1"
-                  value={settings.max_failed_login_attempts}
-                  onChange={(event) => setNumber("max_failed_login_attempts", event.target.value)}
-                />
-                <small className="field-hint">{t("settings.failedLoginLimitHelp")}</small>
-              </label>
-              <label>
-                <span>{t("settings.rateLimitWindow")}</span>
-                <input
-                  type="number"
-                  min="1"
-                  value={settings.rate_limit_window_minutes}
-                  onChange={(event) => setNumber("rate_limit_window_minutes", event.target.value)}
-                />
-                <small className="field-hint">{t("settings.rateLimitWindowHelp")}</small>
-              </label>
-              <label>
-                <span>{t("settings.sessionDuration")}</span>
-                <input
-                  type="number"
-                  min="1"
-                  value={settings.session_duration_hours}
-                  onChange={(event) => setNumber("session_duration_hours", event.target.value)}
-                />
-                <small className="field-hint">{t("settings.sessionDurationHelp")}</small>
-              </label>
+            <div className="soft-box" role="status">
+              {t("settings.authReadOnly")}
             </div>
           </section>
 
