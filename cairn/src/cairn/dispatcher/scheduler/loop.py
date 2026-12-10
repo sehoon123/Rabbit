@@ -9,7 +9,7 @@ from pathlib import Path
 from cairn.dispatcher.config import DispatchConfig, LocalConfig
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity, ExecuteIdentity
-from cairn.dispatcher.prompting import serialize_graph
+from cairn.dispatcher.prompting import build_decision_context, serialize_graph
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.local_backend import LocalBackend
@@ -125,7 +125,7 @@ class DispatcherLoop:
                 identity = DecisionIdentity.from_headers(claim.headers)
                 self.client.get_decision_snapshot(summary.id, identity)  # verify the claim's frozen input exists
                 cancellation = TaskCancellation()
-                graph = serialize_graph(project)
+                graph = build_decision_context(project)
                 LOG.info(
                     "cost component=graph size=%d duration_ms=0",
                     len(graph.encode("utf-8")),

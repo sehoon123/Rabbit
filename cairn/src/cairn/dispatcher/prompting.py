@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
-import yaml
+from collections import Counter
 from importlib import resources
 from typing import Any
+
+import yaml
 
 
 def load_prompt(group: str, name: str) -> str:
@@ -18,6 +20,7 @@ def render_prompt(template: str, replacements: dict[str, str]) -> str:
 
 
 GRAPH_CONTEXT_BYTE_LIMIT = 1024 * 1024
+DECISION_CONTEXT_BYTE_LIMIT = 128 * 1024
 
 
 def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:
@@ -41,6 +44,123 @@ def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:
         ordered[largest].pop()
         rendered = yaml.safe_dump(ordered, allow_unicode=True, sort_keys=False)
     return rendered
+
+
+def fact_relevance_score(fact, open_steps, goals) -> int:
+    """Score a fact using the explicit signals available in the project graph."""
+    score = 0
+    for step in open_steps:
+        if fact.id in (step.from_ or []):
+            score += 100
+    if fact.test_result == "supported":
+        score += 50
+    if fact.test_result == "not_observed":
+        score -= 10
+    if fact.kind == "execution_error":
+        score -= 30
+    return score
+
+
+def build_decision_context(project, byte_limit: int = DECISION_CONTEXT_BYTE_LIMIT) -> str:
+    """Build a bounded, relevance-ranked context for the Decide prompt.
+
+    Active goals, open steps, and facts referenced by those steps are retained.
+    Remaining facts are packed by relevance, with newer facts winning score ties.
+    """
+    if byte_limit <= 0:
+        raise ValueError("decision context byte limit must be positive")
+
+    active_goals = [goal for goal in project.goals if goal.status == "active"]
+    open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
+    referenced_fact_ids = {
+        fact_id
+        for step in open_steps
+        for fact_id in (step.from_ or [])
+    }
+
+    origin = next((fact.description for fact in project.facts if fact.id == "origin"), "")
+    project_section = _decision_section(
+        "Project",
+        {"id": project.project.id, "title": project.project.title, "origin": origin},
+    )
+    goals_section = _decision_section(
+        "Active Goals",
+        [goal.model_dump(by_alias=True, mode="json", exclude_none=True) for goal in active_goals],
+    )
+    steps_section = _decision_section(
+        "Open Steps (claimable)",
+        [step.model_dump(by_alias=True, mode="json", exclude_none=True) for step in open_steps],
+    )
+    prefix = project_section + goals_section + steps_section + "# Key Facts (by relevance, budget-limited)\n"
+
+    ranked_facts = sorted(
+        enumerate(project.facts),
+        key=lambda item: (fact_relevance_score(item[1], open_steps, active_goals), item[0]),
+        reverse=True,
+    )
+    rendered_facts = {
+        fact.id: yaml.safe_dump(
+            [fact.model_dump(mode="json", exclude_none=True)],
+            allow_unicode=True,
+            sort_keys=False,
+        )
+        for fact in project.facts
+    }
+    fact_sizes = {fact_id: len(text.encode("utf-8")) for fact_id, text in rendered_facts.items()}
+    total_kind_counts = Counter(fact.kind for fact in project.facts)
+    selected = [fact for _, fact in ranked_facts if fact.id in referenced_fact_ids]
+    selected_kind_counts = Counter(fact.kind for fact in selected)
+    selected_facts_size = sum(fact_sizes[fact.id] for fact in selected)
+    prefix_size = len(prefix.encode("utf-8"))
+
+    def summary(selected_count: int, kind_counts: Counter) -> str:
+        omitted_kind_counts = total_kind_counts - kind_counts
+        return _decision_summary(len(project.facts), selected_count, omitted_kind_counts)
+
+    required_summary = summary(len(selected), selected_kind_counts)
+    if prefix_size + selected_facts_size + len(required_summary.encode("utf-8")) > byte_limit:
+        raise ValueError("decision context byte limit is too small for goals, steps, and referenced facts")
+
+    for _, fact in ranked_facts:
+        if fact.id in referenced_fact_ids:
+            continue
+        candidate_kind_counts = selected_kind_counts.copy()
+        candidate_kind_counts[fact.kind] += 1
+        candidate_summary = summary(len(selected) + 1, candidate_kind_counts)
+        candidate_size = (
+            prefix_size
+            + selected_facts_size
+            + fact_sizes[fact.id]
+            + len(candidate_summary.encode("utf-8"))
+        )
+        if candidate_size <= byte_limit:
+            selected.append(fact)
+            selected_kind_counts = candidate_kind_counts
+            selected_facts_size += fact_sizes[fact.id]
+
+    rendered = (
+        prefix
+        + "".join(rendered_facts[fact.id] for fact in selected)
+        + summary(len(selected), selected_kind_counts)
+    )
+    return rendered
+
+
+def _decision_section(title: str, value: Any) -> str:
+    return f"# {title}\n" + yaml.safe_dump(value, allow_unicode=True, sort_keys=False)
+
+
+def _decision_summary(total_count: int, selected_count: int, omitted_counts: Counter) -> str:
+    details = ", ".join(
+        f"{count} {kind}" for kind, count in sorted(omitted_counts.items()) if count
+    )
+    omitted_detail = f" ({details})" if details else ""
+    omitted_count = total_count - selected_count
+    return (
+        "# Summary\n"
+        f"{total_count} facts total, showing top {selected_count}. "
+        f"{omitted_count} additional facts omitted{omitted_detail}.\n"
+    )
 
 
 def operator_context(project) -> str:

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.prompting import (
+    build_decision_context,
     format_fact_ids,
     format_open_steps,
     load_prompt,
@@ -256,8 +257,8 @@ def test_graph_growth_cost_is_observable(caplog: pytest.LogCaptureFixture):
     ]
     project_with_ten = _project(ten_facts, "project-ten")
     project_with_twenty = _project(twenty_facts, "project-twenty")
-    ten_size = len(serialize_graph(project_with_ten).encode("utf-8"))
-    twenty_size = len(serialize_graph(project_with_twenty).encode("utf-8"))
+    ten_size = len(build_decision_context(project_with_ten).encode("utf-8"))
+    twenty_size = len(build_decision_context(project_with_twenty).encode("utf-8"))
 
     caplog.set_level(logging.INFO, logger="cairn.dispatcher.scheduler.loop")
     _dispatch_for_graph_log(project_with_ten)

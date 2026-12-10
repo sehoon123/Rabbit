@@ -5,10 +5,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cairn.dispatcher.contracts import validate_decide_payload, validate_execute_payload
+from cairn.dispatcher.prompting import build_decision_context
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.tasks import execute as execute_task
 from cairn.server import db
 from cairn.server.app import _static_cache_control, app
+from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta, Step
 from cairn.server.routers import web_api
 from conftest import configure_authenticated_test_client
 
@@ -188,6 +190,67 @@ def test_step_claim_requires_open_step_and_active_goal(client):
         "from": ["origin"], "description": "late", "creator": "planner", "goal_id": goal_id
     })
     assert response.status_code == 403
+
+
+def test_decision_context_is_bounded_and_keeps_goals_steps_and_referenced_facts():
+    facts = [
+        Fact(
+            id="origin",
+            description="https://bounded-context.invalid",
+            created_at="2026-01-01T00:00:00Z",
+        ),
+        Fact(
+            id="f001",
+            description="Referenced execution error must remain visible",
+            kind="execution_error",
+            test_result="execution_error",
+            created_at="2026-01-01T00:00:01Z",
+        ),
+    ]
+    facts.extend(
+        Fact(
+            id=f"f{index:03d}",
+            description=f"Supported observation {index}: " + "x" * 300,
+            test_result="supported",
+            created_at=f"2026-01-01T00:00:{index:02d}Z",
+        )
+        for index in range(2, 62)
+    )
+    project_detail = ProjectDetail(
+        project=ProjectMeta(
+            id="project-bounded",
+            title="Bounded decision context",
+            status="active",
+            created_at="2026-01-01T00:00:00Z",
+        ),
+        facts=facts,
+        steps=[
+            Step(
+                id="s001",
+                **{"from": ["f001"]},
+                description="Investigate the referenced failure",
+                goal_id="g001",
+                creator="planner",
+                created_at="2026-01-01T00:01:00Z",
+            )
+        ],
+        goals=[
+            Goal(
+                id="g001",
+                description="Find the bounded result",
+                created_at="2026-01-01T00:00:00Z",
+            )
+        ],
+        hints=[],
+    )
+
+    context = build_decision_context(project_detail, byte_limit=4 * 1024)
+
+    assert len(context.encode("utf-8")) <= 4 * 1024 < 128 * 1024
+    assert "Find the bounded result" in context
+    assert "Investigate the referenced failure" in context
+    assert "Referenced execution error must remain visible" in context
+    assert "additional facts omitted" in context
 
 
 def test_contracts_accept_simple_decide_and_execute():
