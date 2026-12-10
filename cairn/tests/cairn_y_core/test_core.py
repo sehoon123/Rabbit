@@ -379,7 +379,12 @@ class _ServerExecuteClient:
             },
         )
         data = SimpleNamespace(**response.json()) if response.status_code < 300 else None
-        return SimpleNamespace(ok=response.status_code < 300, data=data)
+        return SimpleNamespace(
+            ok=response.status_code < 300,
+            status_code=response.status_code,
+            text=response.text,
+            data=data,
+        )
 
     def finish_step(self, project_id, step_id, outcome_fact_id, identity, idempotency_key):
         response = self.server.post(
@@ -556,6 +561,83 @@ def test_supported_execute_result_commits_acquired_capability(client, monkeypatc
     assert capabilities[0]["scope"] == "database"
     assert capabilities[0]["value_ref"] == "origin"
     assert capabilities[0]["source_fact_id"] == fact["id"]
+
+
+def test_supported_execute_result_without_finding_infers_capability_from_description(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "A reusable database credential was acquired.",
+        "test_result": "supported",
+        "test": {
+            "key": "database-access",
+            "question": "Was reusable database access acquired?",
+            "condition_fact_ids": ["origin"],
+        },
+    })
+
+    capabilities = client.get(f"/projects/{project_id}/capabilities").json()
+    assert len(capabilities) == 1
+    assert capabilities[0]["type"] == "credential"
+    assert capabilities[0]["value_ref"] == fact["id"]
+    assert capabilities[0]["source_fact_id"] == fact["id"]
+
+
+def test_acquired_capability_defaults_value_ref_to_published_fact(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "A reusable session was acquired.",
+        "finding": {
+            "title": "Session acquired",
+            "description": "The session is recorded by Fact pointer only.",
+            "data": {"acquired": {"type": "session", "scope": "application"}},
+        },
+    })
+
+    capabilities = client.get(f"/projects/{project_id}/capabilities").json()
+    assert len(capabilities) == 1
+    assert capabilities[0]["type"] == "session"
+    assert capabilities[0]["value_ref"] == fact["id"]
+
+
+def test_unknown_capability_type_retries_invalid_reference_with_published_fact(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "A reusable capability was acquired.",
+        "finding": {
+            "title": "Capability acquired",
+            "description": "The capability is recorded by Fact pointer only.",
+            "data": {
+                "acquired": {
+                    "type": "model-invented-type",
+                    "value_ref": "missing-fact",
+                },
+            },
+        },
+    })
+
+    capabilities = client.get(f"/projects/{project_id}/capabilities").json()
+    assert len(capabilities) == 1
+    assert capabilities[0]["type"] == "other"
+    assert capabilities[0]["value_ref"] == fact["id"]
+
+
+def test_capability_create_failure_does_not_fail_execute_step(client, monkeypatch, caplog):
+    monkeypatch.setattr(
+        _ServerExecuteClient,
+        "create_capability",
+        lambda *args, **kwargs: SimpleNamespace(
+            ok=False, status_code=500, text="capability service unavailable",
+        ),
+    )
+
+    project_id, _, _ = _run_execute_response(client, monkeypatch, {
+        "description": "A reusable credential was acquired.",
+        "finding": {
+            "title": "Credential acquired",
+            "description": "The credential is recorded by Fact pointer only.",
+            "data": {"acquired": {"type": "credential"}},
+        },
+    })
+
+    assert client.get(f"/projects/{project_id}/capabilities").json() == []
+    assert "capability commit failed" in caplog.text
 
 
 def test_capability_api_deduplicates_by_type_scope_and_value_ref(client):

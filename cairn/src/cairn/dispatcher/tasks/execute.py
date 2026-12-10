@@ -12,6 +12,57 @@ from cairn.dispatcher.workers.registry import get_driver
 
 LOG = logging.getLogger(__name__)
 MAX_FACT_DESCRIPTION = 500
+VALID_CAPABILITY_TYPES = {"credential", "token", "session", "host_access", "key", "exploit", "other"}
+
+
+def _infer_capability_type(finding_data: dict, description: str = "") -> str | None:
+    """Infer a capability type from a supported result's finding or description."""
+    data = finding_data.get("data", {})
+    kind = str(finding_data.get("kind", "")).lower()
+    vulnerability_class = str(data.get("vulnerability_class", "")).lower()
+
+    if vulnerability_class in {
+        "sql_injection", "rce", "xxe", "ssrf", "deserialization", "command_injection",
+    }:
+        return "exploit"
+    if vulnerability_class in {"auth_bypass", "privilege_escalation"}:
+        return "host_access"
+
+    searchable = f"{data} {description}".lower()
+    if "credential" in kind or "credential" in searchable or "password" in searchable:
+        return "credential"
+    if "token" in kind or "token" in searchable or "jwt" in searchable:
+        return "token"
+    if finding_data.get("severity") in {"critical", "high"}:
+        return "exploit"
+    return None
+
+
+def _commit_capability(client, project, step, fact_id: str, acquired: dict) -> None:
+    cap_type = acquired.get("type", "other")
+    if not isinstance(cap_type, str) or cap_type not in VALID_CAPABILITY_TYPES:
+        cap_type = "other"
+    value_ref = acquired.get("value_ref") or fact_id
+    scope = acquired.get("scope")
+
+    try:
+        result = client.create_capability(
+            project.project.id, cap_type, value_ref, scope, fact_id,
+        )
+        if getattr(result, "status_code", None) == 422:
+            result = client.create_capability(
+                project.project.id, cap_type, fact_id, scope, fact_id,
+            )
+        if not result.ok:
+            LOG.warning(
+                "capability commit failed project=%s step=%s error=%s",
+                project.project.id, step.id, str(getattr(result, "text", ""))[:100],
+            )
+    except Exception as exc:
+        LOG.warning(
+            "capability commit error project=%s step=%s error=%s",
+            project.project.id, step.id, exc,
+        )
 
 
 def _store_long_description(client, project_id: str, description: str, identity: ExecuteIdentity) -> tuple[str, str | None]:
@@ -100,29 +151,36 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 )
                 if not published.ok:
                     return "failed"
-                if isinstance(finding_data, dict) and finding_data.get("title"):
-                    client.create_finding(
-                        project.project.id, step.id, published.data.id,
-                        finding_data.get("kind", "security_vulnerability"),
-                        finding_data.get("severity", "info"),
-                        finding_data["title"],
-                        finding_data.get("description", ""),
-                        finding_data.get("data", {}).get("endpoint")
-                        or finding_data.get("data", {}).get("location"),
-                    )
-                    acquired = finding_data.get("data", {}).get("acquired")
-                    if test_result == "supported" and acquired is not None:
-                        if not isinstance(acquired, dict):
-                            raise ValueError("finding.data.acquired must be an object")
-                        capability = client.create_capability(
-                            project.project.id,
-                            acquired["type"],
-                            acquired["value_ref"],
-                            acquired.get("scope"),
-                            published.data.id,
+                acquired = None
+                if isinstance(finding_data, dict):
+                    if finding_data.get("title"):
+                        client.create_finding(
+                            project.project.id, step.id, published.data.id,
+                            finding_data.get("kind", "security_vulnerability"),
+                            finding_data.get("severity", "info"),
+                            finding_data["title"],
+                            finding_data.get("description", ""),
+                            finding_data.get("data", {}).get("endpoint")
+                            or finding_data.get("data", {}).get("location"),
                         )
-                        if not capability.ok:
-                            return "failed"
+                    acquired = finding_data.get("data", {}).get("acquired")
+                    if isinstance(acquired, dict):
+                        _commit_capability(
+                            client, project, step, published.data.id, acquired,
+                        )
+
+                if test_result == "supported" and acquired is None:
+                    cap_type = _infer_capability_type(
+                        finding_data if isinstance(finding_data, dict) else {},
+                        data["description"],
+                    )
+                    if cap_type:
+                        finding_details = finding_data.get("data", {}) if isinstance(finding_data, dict) else {}
+                        _commit_capability(client, project, step, published.data.id, {
+                            "type": cap_type,
+                            "value_ref": published.data.id,
+                            "scope": finding_details.get("endpoint") or finding_details.get("location"),
+                        })
                 finished = client.finish_step(
                     project.project.id, step.id, published.data.id, identity, "finish-" + uuid.uuid4().hex,
                 )
