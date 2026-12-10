@@ -19,6 +19,12 @@ def test_validate_prompt_resources_rejects_missing_decide(monkeypatch, tmp_path)
         config_module.validate_prompt_resources("missing-decide")
 
 
+def test_v2_prompt_group_validates_with_default_required_tokens() -> None:
+    assert "v2" not in config_module.PROMPT_REQUIRED_TOKENS_BY_GROUP
+
+    config_module.validate_prompt_resources("v2")
+
+
 def test_validate_prompt_resources_warns_for_tokens_renderer_does_not_supply(
     monkeypatch, tmp_path, caplog,
 ) -> None:

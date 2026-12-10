@@ -199,7 +199,7 @@ def test_decision_context_includes_execute_worker_capacity():
 
 
 def test_execute_prompts_have_no_removed_conclude_phase_or_duplicate_step_sections():
-    for group in ("default", "elite"):
+    for group in ("default", "elite", "v2"):
         template = load_prompt(group, "execute.md")
         rendered = render_prompt(template, {"graph_yaml": "# Current Step: s001\nDescription: work"})
 
