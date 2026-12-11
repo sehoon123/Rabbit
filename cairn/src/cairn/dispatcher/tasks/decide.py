@@ -20,7 +20,8 @@ DECIDE_MAX_SECONDS = 1800.0
 # before validation runs), so an id field can carry arbitrary text; anything
 # unexpected is replaced rather than echoed.
 _LOG_TOKEN = re.compile(
-    r"(?:[gsf]\d{1,9}|proj_\d{1,9}|(?:steps|step_updates|sub_goals)\[\d{1,3}\]|-)"
+    r"(?:[gsf][0-9]{1,9}|proj_[0-9]{1,9}|(?:steps|step_updates|sub_goals)\[[0-9]{1,3}\]|-)",
+    re.ASCII,
 )
 
 
@@ -133,8 +134,19 @@ def run_decide_task(
         ):
             return "failed"
         try:
+            # Pi reports provider failures as RuntimeError carrying the provider's
+            # own error text. Catch it here so the bounded path handles it instead
+            # of the outer handler, whose traceback would print that text.
+            try:
+                answer = driver.extract_response_text(result.stdout, result.stderr)
+            except RuntimeError as exc:
+                LOG.warning(
+                    "decide output rejected project=%s reason=%s",
+                    project.project.id, type(exc).__name__,
+                )
+                return "failed"
             kind, data = validate_decide_payload(
-                parse_json_output(driver.extract_response_text(result.stdout, result.stderr)),
+                parse_json_output(answer),
                 open_steps_empty=not open_steps, max_steps=config.tasks.decide.max_steps,
             )
             if kind == "rejected":

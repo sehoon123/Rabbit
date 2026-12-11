@@ -133,7 +133,9 @@ class _DecideMutationClient:
         return SimpleNamespace(ok=True)
 
 
-def _run_decide_answer(monkeypatch, answer: str, client: _DecideMutationClient) -> str:
+def _run_decide_answer(
+    monkeypatch, answer: str, client: _DecideMutationClient, driver=None,
+) -> str:
     config = SimpleNamespace(
         runtime=SimpleNamespace(prompt_group="mock", execution="local"),
         tasks=SimpleNamespace(decide=SimpleNamespace(timeout=1, max_steps=3)),
@@ -142,7 +144,8 @@ def _run_decide_answer(monkeypatch, answer: str, client: _DecideMutationClient) 
     identity = DecisionIdentity(
         "decision-1", 1, 1, "2099-01-01T00:00:00Z", 1, 1, 1, "snapshot"
     )
-    monkeypatch.setattr(decide_task, "get_driver", lambda *args: _DecideDriver())
+    monkeypatch.setattr(decide_task, "get_driver",
+                        lambda *args: driver if driver is not None else _DecideDriver())
     return decide_task.run_decide_task(
         config,
         client,
@@ -320,8 +323,10 @@ def test_mutation_diagnostic_bounds_model_supplied_ids():
     for legitimate in ("g001", "s014", "f001", "proj_012", "steps[0]",
                        "step_updates[12]", "sub_goals[3]", "-"):
         assert echo(legitimate) == legitimate
+    # \d is Unicode-aware, so Arabic-Indic and fullwidth digits match it.
     for hostile in ("password=hunter2", "https://user:pw@host/x",
-                    "../../etc/passwd", "line\nbreak", "a" * 300, ""):
+                    "../../etc/passwd", "line\nbreak", "a" * 300, "",
+                    "g\u0661\u0662\u0663", "g\uff11\uff12\uff13", "steps[\u0661]"):
         assert echo(hostile) == "<unexpected>"
 
 
@@ -346,3 +351,27 @@ def test_decide_does_not_log_exception_text(monkeypatch, caplog):
     rejected = [r for r in caplog.records if r.message.startswith("decide output rejected")]
     assert len(rejected) == 1
     assert rejected[0].getMessage() == "decide output rejected project=project-1 reason=ValueError"
+
+
+def test_provider_error_text_never_reaches_the_log(monkeypatch, caplog):
+    """Pi raises RuntimeError carrying the provider's own error text.
+
+    That text is not ours, so it must not reach the log through the outer
+    handler's traceback. Only the type name may be recorded.
+    """
+    from cairn.dispatcher.tasks import decide as decide_task
+
+    class _RaisingDriver(_DecideDriver):
+        def extract_response_text(self, stdout, stderr):
+            raise RuntimeError("Pi assistant error: " + SENTINEL_STDERR_SECRET)
+
+    with caplog.at_level(logging.WARNING, logger=decide_task.__name__):
+        outcome = _run_decide_answer(
+            monkeypatch, "", _DecideMutationClient(), driver=_RaisingDriver(),
+        )
+
+    assert outcome == "failed"
+    assert SENTINEL_STDERR_SECRET not in caplog.text
+    rejected = [r for r in caplog.records if r.message.startswith("decide output rejected")]
+    assert len(rejected) == 1
+    assert rejected[0].getMessage() == "decide output rejected project=project-1 reason=RuntimeError"
