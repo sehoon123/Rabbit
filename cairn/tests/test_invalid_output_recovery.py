@@ -156,6 +156,29 @@ def test_execute_prompt_has_one_complete_acquired_envelope(prompt_group: str) ->
     assert "`acquired` belongs inside `finding.data`, never beside `data`" in prompt
 
 
+@pytest.mark.parametrize("prompt_group", ["default", "v2", "elite"])
+def test_execute_prompt_requires_a_terminated_single_line_envelope(prompt_group: str) -> None:
+    """Every group must forbid raw newlines and require the closing brace last.
+
+    A real answer stopped one brace short and another embedded raw newlines;
+    both were discarded until completion was added. The prompt is the cheapest
+    place to stop that happening, so guard it per group.
+    """
+    prompt = (
+        CAIRN_ROOT
+        / "src"
+        / "cairn"
+        / "dispatcher"
+        / "prompts"
+        / prompt_group
+        / "execute.md"
+    ).read_text(encoding="utf-8")
+
+    assert "single-line" in prompt.lower()
+    assert "never emit literal newlines" in prompt
+    assert "closing `}` must be the last byte" in prompt
+
+
 class _OutputProcess:
     def __init__(self, output: str | ProcessResult) -> None:
         self.output = output
