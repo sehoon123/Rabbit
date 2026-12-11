@@ -58,6 +58,7 @@ class LocalProcess:
         self._stderr_chunks: list[str] = []
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._stdin_thread: threading.Thread | None = None
         self._timed_out = False
         self._cancel_reason: str | None = None
         self._kill_lock = threading.Lock()
@@ -89,15 +90,8 @@ class LocalProcess:
         self._stdout_thread.start()
         self._stderr_thread.start()
         if self._stdin_data is not None:
-            assert self._process.stdin is not None
-            try:
-                self._process.stdin.write(self._stdin_data)
-                self._process.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError):
-                pass
-            finally:
-                with suppress(Exception):
-                    self._process.stdin.close()
+            self._stdin_thread = threading.Thread(target=self._write_stdin, daemon=True)
+            self._stdin_thread.start()
         if self._heartbeat_callback is not None:
             self._heartbeat_stop.clear()
             self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
@@ -173,6 +167,20 @@ class LocalProcess:
             except subprocess.TimeoutExpired:
                 pass
             self._signal_group(process, signal.SIGKILL)
+
+    def _write_stdin(self) -> None:
+        process = self._process
+        pipe = process.stdin if process is not None else None
+        if pipe is None:
+            return
+        try:
+            pipe.write(self._stdin_data or "")
+            pipe.flush()
+        except Exception:
+            pass
+        finally:
+            with suppress(Exception):
+                pipe.close()
 
     def _heartbeat_loop(self) -> None:
         while not self._heartbeat_stop.wait(HEARTBEAT_INTERVAL_SECONDS):

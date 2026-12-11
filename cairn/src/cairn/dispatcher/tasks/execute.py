@@ -27,6 +27,18 @@ class _FormatRepairCancelled(Exception):
     pass
 
 
+class _FormatRepairUnavailable(Exception):
+    pass
+
+
+def _contains_key(value, key: str) -> bool:
+    if isinstance(value, dict):
+        return key in value or any(_contains_key(item, key) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_key(item, key) for item in value)
+    return False
+
+
 def _infer_capability_type(finding_data: dict, description: str = "") -> str | None:
     """Infer a capability type from a supported result's finding or description."""
     data = finding_data.get("data", {})
@@ -132,7 +144,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 worker, repair_prompt, getattr(command, "session", None),
             )
             if repair_command is None:
-                raise ValueError("worker driver does not support format repair")
+                raise _FormatRepairUnavailable
             repair_timeout = min(120, config.tasks.execute.timeout)
             repair_process_kwargs = {
                 "timeout_seconds": repair_timeout,
@@ -174,7 +186,16 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
             repaired_answer = driver.extract_response_text(
                 repair_result.stdout, repair_result.stderr,
             )
-            return validate_execute_repair_payload(parse_json_output(repaired_answer))
+            repaired = validate_execute_repair_payload(parse_json_output(repaired_answer))
+            repaired_data = repaired[1]
+            for required_key in ("finding", "acquired"):
+                if f'"{required_key}"' in answer and not _contains_key(
+                    repaired_data, required_key,
+                ):
+                    raise ValueError(
+                        f"format repair dropped {required_key} from the invalid answer"
+                    )
+            return repaired
 
         watch_dir = getattr(command, "watch_dir", None)
         process = manager.build_exec_process(
@@ -209,35 +230,16 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     failure_reason = "process_error"
                 return "failed"
             try:
-                extract_with_reason = getattr(
-                    driver, "extract_response_text_with_stop_reason", None,
-                )
-                if callable(extract_with_reason):
-                    answer, stop_reason = extract_with_reason(result.stdout, result.stderr)
-                else:
-                    answer = driver.extract_response_text(result.stdout, result.stderr)
-                    stop_reason = None
+                answer = driver.extract_response_text(result.stdout, result.stderr)
 
                 initial_exc: Exception | None = None
-                if stop_reason == "length":
-                    initial_exc = ValueError("response was truncated at the model token limit")
-                elif stop_reason in {"toolUse", "aborted"}:
-                    raise ValueError(
-                        f"response is not a completed answer (stopReason={stop_reason})"
-                    )
-                else:
-                    try:
-                        kind, data = validate_execute_payload(parse_json_output(answer))
-                    except (ValueError, KeyError, TypeError) as exc:
-                        initial_exc = exc
+                try:
+                    kind, data = validate_execute_payload(parse_json_output(answer))
+                except (ValueError, KeyError, TypeError) as exc:
+                    initial_exc = exc
 
                 if initial_exc is not None:
                     diagnostic = serialization_diagnostic(answer)
-                    if stop_reason == "length":
-                        diagnostic = (
-                            "Validation diagnostic: response truncated by token limit. "
-                            + diagnostic.removeprefix("Validation diagnostic: ")
-                        )
                     LOG.warning(
                         "execute output validation diagnostic project=%s step=%s diagnostic=%s",
                         project.project.id, step.id, diagnostic,
@@ -251,6 +253,13 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     except _FormatRepairCancelled:
                         failure_reason = None
                         return "failed"
+                    except _FormatRepairUnavailable as repair_exc:
+                        LOG.warning(
+                            "execute format repair is unavailable for this execution mode "
+                            "project=%s step=%s",
+                            project.project.id, step.id,
+                        )
+                        raise initial_exc from repair_exc
                     except Exception as repair_exc:
                         LOG.warning(
                             "execute format repair failed project=%s step=%s error=%s:%s",

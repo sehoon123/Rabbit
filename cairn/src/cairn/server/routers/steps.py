@@ -156,17 +156,20 @@ def heartbeat_step(project_id: str, step_id: str, body: WorkerRequest, request: 
 def release_step(project_id: str, step_id: str, body: ReleaseStepRequest, request: Request):
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = get_execution(conn, project_id, step_id, execution_id)
+        now = utcnow()
         if (
             row["generation"] != generation
             or row["worker"] != body.worker
             or row["status"] not in {"claimed", "running"}
+            or lease_expired(row["lease_expires_at"], now)
         ):
             raise HTTPException(409, "Execution identity is stale")
         status = "failed" if body.failure_reason else "cancelled"
         conn.execute(
             "UPDATE executions SET status=?,finished_at=? WHERE id=?",
-            (status, utcnow(), execution_id),
+            (status, now, execution_id),
         )
         if body.failure_reason:
             conn.execute(

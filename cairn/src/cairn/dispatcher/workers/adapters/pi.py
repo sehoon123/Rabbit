@@ -71,23 +71,25 @@ class PiDriver(WorkerDriver):
             )
         return DriverResult(argv=self._container_argv(worker, prompt, session, tools="read"), session=session)
 
-    def build_format_repair(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
-        watch_dir = self._session_dir(worker) if self.local else None
-        if self.local and self._has_custom_provider(worker):
+    def build_format_repair(
+        self, worker: WorkerConfig, prompt: str, session: str | None,
+    ) -> DriverResult | None:
+        if not self.local:
+            return None
+        watch_dir = self._session_dir(worker)
+        if self._has_custom_provider(worker):
             return DriverResult(
                 argv=self._custom_local_argv(worker, None, session, tools=""),
                 session=session,
                 watch_dir=watch_dir,
                 stdin=prompt,
             )
-        if self.local:
-            return DriverResult(
-                argv=self._local_argv(worker, None, session, tools=""),
-                session=session,
-                watch_dir=watch_dir,
-                stdin=prompt,
-            )
-        return DriverResult(argv=self._container_argv(worker, prompt, session, tools=""), session=session)
+        return DriverResult(
+            argv=self._local_argv(worker, None, session, tools=""),
+            session=session,
+            watch_dir=watch_dir,
+            stdin=prompt,
+        )
 
     def _custom_local_argv(self, worker: WorkerConfig, prompt: str | None, session: str | None, *, tools: str) -> list[str]:
         """Local mode with custom provider: write models.json, run pi with --provider cairn."""
@@ -165,14 +167,6 @@ class PiDriver(WorkerDriver):
         return None
 
     def extract_response_text(self, stdout: str, stderr: str) -> str:
-        response, stop_reason = self.extract_response_text_with_stop_reason(stdout, stderr)
-        if stop_reason in {"length", "toolUse", "aborted"}:
-            raise ValueError(f"Pi response is not a completed answer (stopReason={stop_reason})")
-        return response
-
-    def extract_response_text_with_stop_reason(
-        self, stdout: str, stderr: str,
-    ) -> tuple[str, str | None]:
         assistant_message: dict[str, Any] | None = None
         for event in self._iter_events(stdout):
             event_type = event.get("type")
@@ -213,7 +207,9 @@ class PiDriver(WorkerDriver):
         response = "\n".join(parts).strip()
         if not response:
             raise ValueError(f"Pi returned no assistant text (stopReason={stop_reason or 'unknown'})")
-        return response, stop_reason if isinstance(stop_reason, str) else None
+        if stop_reason in {"length", "toolUse", "aborted"}:
+            raise ValueError(f"Pi response is not a completed answer (stopReason={stop_reason})")
+        return response
 
     def _wrap_with_models(self, worker: WorkerConfig, pi_argv: list[str], *, tools: str) -> list[str]:
         script = (

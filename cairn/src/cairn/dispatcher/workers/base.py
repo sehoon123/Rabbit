@@ -49,12 +49,6 @@ class WorkerDriver(abc.ABC):
     def extract_response_text(self, stdout: str, stderr: str) -> str:
         return stdout
 
-    def extract_response_text_with_stop_reason(
-        self, stdout: str, stderr: str,
-    ) -> tuple[str, str | None]:
-        """Return response text and a stop reason, preserving legacy extraction by default."""
-        return self.extract_response_text(stdout, stderr), None
-
 
 class SeedSessionDriver(WorkerDriver):
     def prepare_session(self) -> str | None:

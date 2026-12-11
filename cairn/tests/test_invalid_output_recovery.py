@@ -187,6 +187,12 @@ class _RecoveryClient:
     def finish_step(self, *args, **kwargs):
         return SimpleNamespace(ok=True)
 
+    def create_finding(self, *args, **kwargs):
+        return SimpleNamespace(ok=True)
+
+    def create_capability(self, *args, **kwargs):
+        return SimpleNamespace(ok=True, status_code=201)
+
 
 def _execute_config(*, format_retries: int, recovery_attempts: int):
     return SimpleNamespace(
@@ -306,7 +312,17 @@ def test_repair_prompt_includes_validator_error_for_extra_key(monkeypatch) -> No
         }
     )
     repaired_answer = json.dumps(
-        {"accepted": True, "data": {"description": "synthetic"}}
+        {
+            "accepted": True,
+            "data": {
+                "description": "synthetic",
+                "finding": {
+                    "title": "finding",
+                    "description": "detail",
+                    "data": {"acquired": {"type": "credential"}},
+                },
+            },
+        }
     )
     manager = _OutputManager(invalid_answer, repaired_answer)
     driver = _RepairDriver()
@@ -329,12 +345,61 @@ def test_repair_prompt_includes_validator_error_for_extra_key(monkeypatch) -> No
     assert "finding has unsupported keys: acquired" in (driver.repair_prompt or "")
 
 
+@pytest.mark.parametrize(
+    ("repaired_data", "dropped_key"),
+    [
+        ({"description": "synthetic"}, "finding"),
+        ({
+            "description": "synthetic",
+            "finding": {"title": "finding", "description": "detail", "data": {}},
+        }, "acquired"),
+    ],
+)
+def test_repair_rejects_dropped_finding_evidence(
+    monkeypatch, caplog, repaired_data, dropped_key,
+) -> None:
+    invalid_answer = json.dumps(
+        {
+            "accepted": True,
+            "data": {
+                "description": "synthetic",
+                "finding": {
+                    "title": "finding",
+                    "description": "detail",
+                    "acquired": {"type": "credential"},
+                },
+            },
+        }
+    )
+    repaired_answer = json.dumps({"accepted": True, "data": repaired_data})
+    manager = _OutputManager(invalid_answer, repaired_answer)
+    driver = _RepairDriver()
+    client = _RecoveryClient()
+    monkeypatch.setattr(execute_task, "get_driver", lambda *args: driver)
+    project, graph, step, worker = _execute_args()
+
+    outcome = execute_task.run_execute_task(
+        _execute_config(format_retries=1, recovery_attempts=3),
+        client,
+        manager,
+        project,
+        graph,
+        step,
+        worker,
+        identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
+    )
+
+    assert outcome == "failed"
+    assert client.releases == [("invalid_output", 3)]
+    assert f"format repair dropped {dropped_key}" in caplog.text
+
+
 class _LengthRepairDriver(_RepairDriver):
-    def extract_response_text_with_stop_reason(self, stdout: str, stderr: str):
-        return stdout, "length"
+    def extract_response_text(self, stdout: str, stderr: str) -> str:
+        raise ValueError("Pi response is not a completed answer (stopReason=length)")
 
 
-def test_pi_exposes_partial_text_for_length_stop() -> None:
+def test_pi_rejects_length_stop() -> None:
     stdout = json.dumps(
         {
             "type": "message_end",
@@ -347,18 +412,13 @@ def test_pi_exposes_partial_text_for_length_stop() -> None:
     )
     driver = PiDriver(local=True)
 
-    text, stop_reason = driver.extract_response_text_with_stop_reason(stdout, "")
-
-    assert text == '{"accepted":true'
-    assert stop_reason == "length"
     with pytest.raises(ValueError, match="stopReason=length"):
         driver.extract_response_text(stdout, "")
 
 
-def test_length_truncation_repairs_partial_text(monkeypatch) -> None:
+def test_length_truncation_fails_without_format_repair(monkeypatch) -> None:
     partial_answer = '{"accepted": true, "data": {"description": "partial"}'
-    repaired_answer = '{"accepted": true, "data": {"description": "partial"}}'
-    manager = _OutputManager(partial_answer, repaired_answer)
+    manager = _OutputManager(partial_answer)
     driver = _LengthRepairDriver()
     client = _RecoveryClient()
     monkeypatch.setattr(execute_task, "get_driver", lambda *args: driver)
@@ -375,9 +435,10 @@ def test_length_truncation_repairs_partial_text(monkeypatch) -> None:
         identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
     )
 
-    assert outcome == "success"
-    assert partial_answer in (driver.repair_prompt or "")
-    assert "truncated by token limit" in (driver.repair_prompt or "")
+    assert outcome == "failed"
+    assert manager.timeouts == [300]
+    assert driver.repair_prompt is None
+    assert client.releases == [("invalid_output", 3)]
 
 
 def test_cancelled_format_repair_does_not_count_as_invalid_output(monkeypatch) -> None:
@@ -417,7 +478,7 @@ class _UnsupportedRepairDriver(WorkerDriver):
         return DriverResult(argv=["execute"])
 
 
-def test_driver_without_explicit_repair_capability_skips_repair(monkeypatch) -> None:
+def test_driver_without_explicit_repair_capability_skips_repair(monkeypatch, caplog) -> None:
     manager = _OutputManager('{"accepted": true')
     client = _RecoveryClient()
     monkeypatch.setattr(
@@ -439,6 +500,7 @@ def test_driver_without_explicit_repair_capability_skips_repair(monkeypatch) -> 
     assert outcome == "failed"
     assert manager.timeouts == [300]
     assert client.releases == [("invalid_output", 3)]
+    assert "format repair is unavailable for this execution mode" in caplog.text
 
 
 def test_format_retries_rejects_more_than_one_attempt() -> None:

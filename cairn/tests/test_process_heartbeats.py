@@ -26,6 +26,25 @@ def test_local_process_writes_optional_stdin_and_closes_pipe(tmp_path) -> None:
     assert result.stdout.strip() == "repair prompt from stdin"
 
 
+def test_local_process_large_stdin_does_not_block_start(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(local_process_module, "WATCHDOG_POLL_INTERVAL_SECONDS", 0.01)
+    process = LocalProcess(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        cwd=str(tmp_path),
+        env=os.environ.copy(),
+        stdin_data="x" * (8 * 1024 * 1024),
+    )
+
+    started_at = time.monotonic()
+    process.start()
+    start_duration = time.monotonic() - started_at
+    result = process.communicate(timeout=0.05)
+
+    assert start_duration < 0.5
+    assert result.timed_out
+    assert result.returncode != 0
+
+
 def test_local_process_heartbeats_during_silent_output_and_stops_after_communicate(
     monkeypatch, tmp_path,
 ) -> None:
