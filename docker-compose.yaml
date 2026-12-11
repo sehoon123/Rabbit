@@ -66,6 +66,9 @@ services:
     restart: unless-stopped
     command: ["uv", "run", "cairn", "dispatch", "--config", "dispatch.yaml"]
   pentest-egress-proxy:
+    # This release does not ship the cairn.egress_proxy module and the dispatcher
+    # runs with CAIRN_WORKER_EGRESS_PROXY_URL empty, so the proxy is opt-in only.
+    profiles: ["egress"]
     image: rabbit-pentest-app:latest
     pull_policy: never
     container_name: rabbit-pentest-egress-proxy

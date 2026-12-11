@@ -1,0 +1,56 @@
+# Rabbit-owned worker layer on top of the tools-rich Exegol image.
+#
+# Build from the Rabbit repository root so the Pi timeout extension can be
+# copied from the Cairn package:
+#
+#   docker build -f container-exegol/Dockerfile.rabbit -t rabbit-worker-exegol:latest .
+#
+# This file does not modify the hornet image or any Cairn project sources.
+FROM hornet-exegol:latest
+
+# Exegol's entrypoint wrapper is replaced by the Rabbit dispatcher with
+# ["sleep", "infinity"].
+ENTRYPOINT []
+
+# Side-by-side Node 22 for Pi. Exegol ships Node 18, which Pi does not support.
+RUN cd /opt && \
+    curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz -o node22.tar.xz && \
+    tar -xJf node22.tar.xz && \
+    mv node-v22.14.0-linux-x64 node22 && \
+    rm node22.tar.xz && \
+    PATH=/opt/node22/bin:$PATH /opt/node22/bin/npm install -g --prefix /opt/node22 @earendil-works/pi-coding-agent@0.84.4 && \
+    PATH=/opt/node22/bin:$PATH /opt/node22/bin/pi --version
+
+# Make the Exegol tool tree visible to non-interactive `sh -lc` invocations.
+# The dispatcher always launches Pi through `/bin/sh -lc`, so a login shell
+# must resolve both `pi` and the security tools.
+RUN printf '%s\n' \
+    'export PATH=/opt/rabbit/bin:/opt/node22/bin:/root/.local/bin:/root/.cargo/bin:/opt/tools/bin:/opt/tools/sbin:/opt/tools/john/run:/opt/tools/fzf/bin:/root/.dotnet/tools:$PATH' \
+    > /etc/profile.d/00-rabbit-worker.sh
+
+ENV PATH=/opt/rabbit/bin:/opt/node22/bin:/root/.local/bin:/root/.cargo/bin:/opt/tools/bin:/opt/tools/sbin:/opt/tools/john/run:/opt/tools/fzf/bin:/root/.dotnet/tools:$PATH
+
+# Tool index appended to every Pi system prompt. Pi 0.84.4 supports
+# `--append-system-prompt <file>`, and the wrapper below applies it to every
+# invocation made by the Rabbit worker adapter.
+COPY container-exegol/APPEND_SYSTEM.md /opt/rabbit/APPEND_SYSTEM.md
+COPY container-exegol/tools_aliases.txt /opt/rabbit/tools_aliases.txt
+COPY container-exegol/make-tool-wrappers.py /opt/rabbit/make-tool-wrappers.py
+COPY container-exegol/AGENTS.md /root/workspace/AGENTS.md
+COPY cairn/src/cairn/dispatcher/workers/adapters/pi_tool_timeout.mjs /opt/cairn/pi_tool_timeout.mjs
+
+RUN python3 /opt/rabbit/make-tool-wrappers.py && \
+    printf '\nTool invocation aliases: /opt/rabbit/tools_aliases.txt (grep for a tool name).\n' >> /opt/rabbit/APPEND_SYSTEM.md && \
+    printf 'Note: the list above is a reference. Some tools may not be installed; verify with `command -v <tool>` before relying on one.\n' >> /opt/rabbit/APPEND_SYSTEM.md && \
+    mkdir -p /opt/rabbit/bin /opt/cairn /root/workspace && \
+    printf '%s\n' \
+    '#!/bin/sh' \
+    'exec /opt/node22/bin/pi --append-system-prompt /opt/rabbit/APPEND_SYSTEM.md "$@"' \
+    > /opt/rabbit/bin/pi && \
+    chmod +x /opt/rabbit/bin/pi && \
+    printf '%s\n' '#!/bin/sh' 'exec /opt/tools/Certipy/venv/bin/certipy "$@"' > /opt/rabbit/bin/certipy && \
+    chmod +x /opt/rabbit/bin/certipy && \
+    ln -sf certipy /opt/rabbit/bin/certipy-ad && \
+    PATH=/opt/node22/bin:$PATH /opt/rabbit/bin/pi --version
+
+WORKDIR /root/workspace
