@@ -72,6 +72,10 @@ def update_step(project_id: str, step_id: str, body: UpdateStepRequest):
             return step_model(conn, row)
         if fields.get("abandoned") == 1 and row["concluded_at"]:
             return step_model(conn, row)
+        if fields.get("failure_count") == 0:
+            # Resetting the counter revives automatic dispatch, so drop the stale
+            # reason with it; otherwise the step reads as failed at count zero.
+            fields["failure_reason"] = None
         assignments = ",".join(f"{name}=?" for name in fields)
         values = [int(value) if name == "abandoned" else value for name, value in fields.items()]
         conn.execute(f"UPDATE steps SET {assignments} WHERE project_id=? AND id=?", (*values, project_id, step_id))

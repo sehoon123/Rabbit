@@ -183,6 +183,9 @@ class UpdateStepRequest(BaseModel):
     priority: int | None = None
     goal_id: str | None = None
     abandoned: bool | None = None
+    # Operator revival: setting this back to 0 restores automatic dispatch for a
+    # step the schedule dropped at the retry cap. No configuration, no new state.
+    failure_count: int | None = Field(default=None, ge=0)
 
 
 class WorkerRequest(BaseModel):
