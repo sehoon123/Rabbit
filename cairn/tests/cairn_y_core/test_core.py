@@ -478,11 +478,16 @@ class _ServerExecuteClient:
 
     def release_step(
         self, project_id, step_id, worker, identity, idempotency_key, failure_reason=None,
+        abandon_at_failure_count=None,
     ):
         response = self.server.post(
             f"/projects/{project_id}/steps/{step_id}/release",
             headers=self._headers(identity, idempotency_key),
-            json={"worker": worker, "failure_reason": failure_reason},
+            json={
+                "worker": worker,
+                "failure_reason": failure_reason,
+                "abandon_at_failure_count": abandon_at_failure_count,
+            },
         )
         return SimpleNamespace(ok=response.status_code < 300)
 
@@ -493,11 +498,16 @@ class _ServerReleaseClient:
 
     def release_step(
         self, project_id, step_id, worker, identity, idempotency_key, failure_reason=None,
+        abandon_at_failure_count=None,
     ):
         return self.server.post(
             f"/projects/{project_id}/steps/{step_id}/release",
             headers=identity.request_headers() | {"Idempotency-Key": idempotency_key},
-            json={"worker": worker, "failure_reason": failure_reason},
+            json={
+                "worker": worker,
+                "failure_reason": failure_reason,
+                "abandon_at_failure_count": abandon_at_failure_count,
+            },
         )
 
 

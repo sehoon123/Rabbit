@@ -41,6 +41,7 @@ class LocalProcess:
         heartbeat_callback: Callable[[], object] | None = None,
         no_progress_seconds: float | None = None,
         watch_dir: str | None = None,
+        stdin_data: str | None = None,
     ):
         self.command = command
         self.env = env
@@ -48,6 +49,7 @@ class LocalProcess:
         self._timeout_seconds = timeout_seconds
         self._no_progress_seconds = no_progress_seconds
         self._watch_dir = Path(watch_dir) if watch_dir is not None else None
+        self._stdin_data = stdin_data
         self._watch_snapshot: tuple[tuple[str, int, int], ...] = ()
         self._last_activity_ts = time.monotonic()
         self._term_grace = max(1.0, float(term_grace_seconds))
@@ -70,6 +72,7 @@ class LocalProcess:
             self.command,
             cwd=self._cwd,
             env=self.env,
+            stdin=subprocess.PIPE if self._stdin_data is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -85,6 +88,16 @@ class LocalProcess:
         )
         self._stdout_thread.start()
         self._stderr_thread.start()
+        if self._stdin_data is not None:
+            assert self._process.stdin is not None
+            try:
+                self._process.stdin.write(self._stdin_data)
+                self._process.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                with suppress(Exception):
+                    self._process.stdin.close()
         if self._heartbeat_callback is not None:
             self._heartbeat_stop.clear()
             self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)

@@ -175,6 +175,20 @@ def validate_decide_payload(
 
 # ── Execute payload validation ─────────────────────────────────────────
 
+EXECUTE_REPAIR_ENVELOPE = '{"accepted":true,"data":{"description":"<non-empty string>",...}}'
+
+
+def validate_execute_repair_payload(
+    payload: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """Validate a formatting-only retry without permitting a changed decision."""
+    if set(payload) != {"accepted", "data"}:
+        raise ValueError("format repair must return only the accepted/data envelope")
+    if payload.get("accepted") is not True:
+        raise ValueError("format repair must preserve the original accepted decision")
+    return validate_execute_payload(payload)
+
+
 def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     accepted, data = _unwrap_wrapped_payload(payload)
     if accepted is False:

@@ -11,6 +11,21 @@ from cairn.dispatcher.runtime.local_process import LocalProcess
 from cairn.dispatcher.runtime.process import ManagedProcess
 
 
+def test_local_process_writes_optional_stdin_and_closes_pipe(tmp_path) -> None:
+    process = LocalProcess(
+        [sys.executable, "-c", "import sys; print(sys.stdin.read())"],
+        cwd=str(tmp_path),
+        env=os.environ.copy(),
+        stdin_data="repair prompt from stdin",
+    )
+
+    process.start()
+    result = process.communicate(timeout=1)
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == "repair prompt from stdin"
+
+
 def test_local_process_heartbeats_during_silent_output_and_stops_after_communicate(
     monkeypatch, tmp_path,
 ) -> None:

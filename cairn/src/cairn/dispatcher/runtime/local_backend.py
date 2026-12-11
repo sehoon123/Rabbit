@@ -60,6 +60,7 @@ class LocalBackend:
         heartbeat_callback: Callable[[], object] | None = None,
         no_progress_seconds: float | None = None,
         watch_dir: str | None = None,
+        stdin_data: str | None = None,
     ) -> LocalProcess:
         merged_env = {**os.environ, **(env or {})}
         return LocalProcess(
@@ -71,6 +72,7 @@ class LocalBackend:
             heartbeat_callback=heartbeat_callback,
             no_progress_seconds=no_progress_seconds,
             watch_dir=watch_dir,
+            stdin_data=stdin_data,
         )
 
     def write_text_file(self, container_name: str, path: str, content: str) -> None:

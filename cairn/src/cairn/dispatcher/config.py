@@ -95,7 +95,7 @@ class DecideTaskConfig(BaseModel):
 
 class ExecuteTaskConfig(BaseModel):
     timeout: int = Field(gt=0)
-    format_retries: int = Field(default=1, ge=0)
+    format_retries: int = Field(default=1, ge=0, le=1)
     recovery_attempts: int = Field(default=3, ge=0)
 
     @model_validator(mode="before")
@@ -106,9 +106,13 @@ class ExecuteTaskConfig(BaseModel):
         allowed = {"timeout", "format_retries", "recovery_attempts"}
         unknown = sorted(set(value) - allowed)
         if unknown:
-            LOG.warning(
-                "ignoring unsupported execute task config keys: %s",
+            LOG.error(
+                "ignoring unsupported execute task config keys: %s; effective settings "
+                "use timeout=%s, format_retries=%s, recovery_attempts=%s",
                 ", ".join(unknown),
+                value.get("timeout", "<required>"),
+                value.get("format_retries", 1),
+                value.get("recovery_attempts", 3),
             )
         cleaned = dict(value)
         # These keys belong to the removed conclude phase and are accepted only

@@ -75,19 +75,21 @@ class PiDriver(WorkerDriver):
         watch_dir = self._session_dir(worker) if self.local else None
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
-                argv=self._custom_local_argv(worker, prompt, session, tools=""),
+                argv=self._custom_local_argv(worker, None, session, tools=""),
                 session=session,
                 watch_dir=watch_dir,
+                stdin=prompt,
             )
         if self.local:
             return DriverResult(
-                argv=self._local_argv(worker, prompt, session, tools=""),
+                argv=self._local_argv(worker, None, session, tools=""),
                 session=session,
                 watch_dir=watch_dir,
+                stdin=prompt,
             )
         return DriverResult(argv=self._container_argv(worker, prompt, session, tools=""), session=session)
 
-    def _custom_local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
+    def _custom_local_argv(self, worker: WorkerConfig, prompt: str | None, session: str | None, *, tools: str) -> list[str]:
         """Local mode with custom provider: write models.json, run pi with --provider cairn."""
         env = worker.env
         agent_dir = self._agent_dir(worker)
@@ -113,13 +115,13 @@ class PiDriver(WorkerDriver):
             argv.extend(["--session", session])
         if "bash" in tools.split(","):
             argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
-        argv.extend(["-p", prompt])
+        argv.extend(["-p", prompt] if prompt is not None else ["-p"])
 
         # Credentials and PI_CODING_AGENT_DIR are passed in the subprocess
         # environment by the local runtime, keeping them out of process listings.
         return argv
 
-    def _local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
+    def _local_argv(self, worker: WorkerConfig, prompt: str | None, session: str | None, *, tools: str) -> list[str]:
         """Local mode without custom provider: use pi's own host configuration."""
         session_dir = self._session_dir(worker)
         self._ensure_private_directory(session_dir)
@@ -134,7 +136,7 @@ class PiDriver(WorkerDriver):
             pi_argv.extend(["--session", session])
         if "bash" in tools.split(","):
             pi_argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
-        pi_argv.extend(["-p", prompt])
+        pi_argv.extend(["-p", prompt] if prompt is not None else ["-p"])
         return [*self._local_command_argv(worker), *pi_argv]
 
     def _container_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
@@ -163,6 +165,14 @@ class PiDriver(WorkerDriver):
         return None
 
     def extract_response_text(self, stdout: str, stderr: str) -> str:
+        response, stop_reason = self.extract_response_text_with_stop_reason(stdout, stderr)
+        if stop_reason in {"length", "toolUse", "aborted"}:
+            raise ValueError(f"Pi response is not a completed answer (stopReason={stop_reason})")
+        return response
+
+    def extract_response_text_with_stop_reason(
+        self, stdout: str, stderr: str,
+    ) -> tuple[str, str | None]:
         assistant_message: dict[str, Any] | None = None
         for event in self._iter_events(stdout):
             event_type = event.get("type")
@@ -188,9 +198,6 @@ class PiDriver(WorkerDriver):
             detail = str(error_message or "unknown provider error").strip()
             raise RuntimeError(f"Pi assistant error: {detail}")
 
-        if stop_reason in {"length", "toolUse", "aborted"}:
-            raise ValueError(f"Pi response is not a completed answer (stopReason={stop_reason})")
-
         content = assistant_message.get("content")
         if not isinstance(content, list):
             raise ValueError(f"Pi returned invalid assistant content (stopReason={stop_reason or 'unknown'})")
@@ -206,7 +213,7 @@ class PiDriver(WorkerDriver):
         response = "\n".join(parts).strip()
         if not response:
             raise ValueError(f"Pi returned no assistant text (stopReason={stop_reason or 'unknown'})")
-        return response
+        return response, stop_reason if isinstance(stop_reason, str) else None
 
     def _wrap_with_models(self, worker: WorkerConfig, pi_argv: list[str], *, tools: str) -> list[str]:
         script = (

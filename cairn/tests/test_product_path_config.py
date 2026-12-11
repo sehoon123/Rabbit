@@ -126,9 +126,14 @@ def test_windows_launcher_pi_settings_are_consumed(tmp_path: Path) -> None:
         }
     )
 
-    invocation = PiDriver(local=True).build_execute(worker, "prompt", None)
+    driver = PiDriver(local=True)
+    invocation = driver.build_execute(worker, "prompt", None)
+    repair = driver.build_format_repair(worker, "rejected answer with secret", None)
 
     assert invocation.argv[:2] == command
     assert "--provider" in invocation.argv
     assert invocation.watch_dir == str(agent_dir / "sessions")
     assert (agent_dir / "models.json").is_file()
+    assert repair.stdin == "rejected answer with secret"
+    assert "rejected answer with secret" not in repair.argv
+    assert repair.argv[-1] == "-p"

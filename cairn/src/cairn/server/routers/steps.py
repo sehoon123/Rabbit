@@ -157,7 +157,11 @@ def release_step(project_id: str, step_id: str, body: ReleaseStepRequest, reques
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
         row = get_execution(conn, project_id, step_id, execution_id)
-        if row["generation"] != generation or row["worker"] != body.worker:
+        if (
+            row["generation"] != generation
+            or row["worker"] != body.worker
+            or row["status"] not in {"claimed", "running"}
+        ):
             raise HTTPException(409, "Execution identity is stale")
         status = "failed" if body.failure_reason else "cancelled"
         conn.execute(
@@ -167,8 +171,16 @@ def release_step(project_id: str, step_id: str, body: ReleaseStepRequest, reques
         if body.failure_reason:
             conn.execute(
                 "UPDATE steps SET failure_count=COALESCE(failure_count,0)+1,failure_reason=?,"
+                "abandoned=CASE WHEN ? IS NOT NULL "
+                "AND COALESCE(failure_count,0)+1>=? THEN 1 ELSE abandoned END,"
                 "worker=NULL,last_heartbeat_at=NULL WHERE project_id=? AND id=?",
-                (body.failure_reason, project_id, step_id),
+                (
+                    body.failure_reason,
+                    body.abandon_at_failure_count,
+                    body.abandon_at_failure_count,
+                    project_id,
+                    step_id,
+                ),
             )
         else:
             conn.execute(
