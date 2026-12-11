@@ -6,6 +6,7 @@ import logging
 from cairn.dispatcher.contracts import parse_json_output, validate_decide_payload
 from cairn.dispatcher.prompting import format_fact_ids, format_open_steps, load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import DecisionIdentity
+from cairn.dispatcher.tasks.process_diagnostics import log_nonzero_process_result
 from cairn.dispatcher.workers.registry import get_driver
 
 
@@ -81,6 +82,12 @@ def run_decide_task(
             config.tasks.decide.timeout,
             heartbeat,
             cancellation,
+        )
+        log_nonzero_process_result(
+            LOG,
+            task="decide",
+            project_id=project.project.id,
+            result=result,
         )
         if result.returncode != 0 or result.timed_out or result.cancelled or (
             cancellation is not None and cancellation.is_cancelled

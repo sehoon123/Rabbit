@@ -8,6 +8,7 @@ from cairn.dispatcher.contracts import parse_json_output, validate_execute_paylo
 from cairn.dispatcher.output_parser import required_closing_delimiters, serialization_diagnostic
 from cairn.dispatcher.prompting import detect_goal_mode, load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import ExecuteIdentity
+from cairn.dispatcher.tasks.process_diagnostics import log_nonzero_process_result
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.server.services import scrub_secrets
 
@@ -68,7 +69,28 @@ def _commit_capability(client, project, step, fact_id: str, acquired: dict) -> N
         )
 
 
-def _store_long_description(client, project_id: str, description: str, identity: ExecuteIdentity) -> tuple[str, str | None]:
+def _materialize_artifact(
+    manager, container: str, project_id: str, artifact_id: str, content: str,
+) -> None:
+    relative_path = f"artifact/{artifact_id}"
+    try:
+        path = manager.workspace_file_path(container, relative_path)
+        manager.write_text_file(container, path, content)
+    except Exception as exc:
+        LOG.warning(
+            "artifact workspace materialization failed project=%s artifact=%s error=%s:%s",
+            project_id, artifact_id, type(exc).__name__, str(exc)[:200],
+        )
+
+
+def _store_long_description(
+    client,
+    manager,
+    container: str,
+    project_id: str,
+    description: str,
+    identity: ExecuteIdentity,
+) -> tuple[str, str | None]:
     if len(description) <= MAX_FACT_DESCRIPTION:
         return description, None
     artifact_result = client.register_artifact(
@@ -84,6 +106,7 @@ def _store_long_description(client, project_id: str, description: str, identity:
     if not artifact_result.ok:
         return description, None
     artifact_id = artifact_result.data.artifact_id
+    _materialize_artifact(manager, container, project_id, artifact_id, description)
     return description[:MAX_FACT_DESCRIPTION] + f"\n[Full output: artifact/{artifact_id}]", artifact_id
 
 
@@ -129,6 +152,13 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         model_duration_ms = int((time.perf_counter() - model_started) * 1000)
         result_size = len((result.stdout + result.stderr).encode("utf-8"))
         LOG.info("cost component=model size=%d duration_ms=%d", result_size, model_duration_ms)
+        log_nonzero_process_result(
+            LOG,
+            task="execute",
+            project_id=project.project.id,
+            step_id=step.id,
+            result=result,
+        )
         processing_started = time.perf_counter()
         try:
             if result.returncode != 0 or result.timed_out or result.cancelled or (
@@ -217,7 +247,8 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     data["description"], goal_mode,
                 )
                 description, description_artifact_id = _store_long_description(
-                    client, project.project.id, scrubbed_description, identity,
+                    client, manager, container, project.project.id,
+                    scrubbed_description, identity,
                 )
                 artifact_ids = [description_artifact_id] if description_artifact_id else []
                 for secret in found_secrets:
@@ -236,6 +267,9 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     )
                     if artifact_result.ok:
                         artifact_id = artifact_result.data.artifact_id
+                        _materialize_artifact(
+                            manager, container, project.project.id, artifact_id, secret["value"],
+                        )
                         artifact_ids.append(artifact_id)
                         description += (
                             f"\n[secret:{secret['type']} -> artifact/{artifact_id}]"
@@ -247,7 +281,8 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         finding_data["description"], goal_mode,
                     )
                     finding_data["description"], finding_artifact_id = _store_long_description(
-                        client, project.project.id, scrubbed_finding_description, identity,
+                        client, manager, container, project.project.id,
+                        scrubbed_finding_description, identity,
                     )
                     if finding_artifact_id:
                         artifact_ids.append(finding_artifact_id)

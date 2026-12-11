@@ -256,8 +256,11 @@ def _execute_args():
     )
 
 
-def _run_execute(monkeypatch, answer: str, client) -> tuple[str, _OutputManager]:
-    manager = _OutputManager(answer)
+def _run_execute(
+    monkeypatch, answer: str, client, manager: _OutputManager | None = None,
+) -> tuple[str, _OutputManager]:
+    if manager is None:
+        manager = _OutputManager(answer)
     monkeypatch.setattr(execute_task, "get_driver", lambda *args: _ExecuteDriver())
     project, graph, step, worker = _execute_args()
     outcome = execute_task.run_execute_task(
@@ -271,6 +274,135 @@ def _run_execute(monkeypatch, answer: str, client) -> tuple[str, _OutputManager]
         identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
     )
     return outcome, manager
+
+
+def test_nonzero_execute_process_logs_bounded_diagnostics(
+    monkeypatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    stderr = "excluded-prefix" + "x" * 600 + "\nThis operation was aborted"
+    result = ProcessResult(
+        returncode=143,
+        stdout="",
+        stderr=stderr,
+        timed_out=False,
+        cancelled=False,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=execute_task.__name__):
+        outcome, _ = _run_execute(
+            monkeypatch,
+            "",
+            _RecoveryClient(),
+            _OutputManager(result),
+        )
+
+    diagnostics = [
+        record for record in caplog.records
+        if record.message.startswith("worker subprocess failed")
+    ]
+    assert outcome == "failed"
+    assert len(diagnostics) == 1
+    message = diagnostics[0].getMessage()
+    assert "task=execute project=project-1 step=step-1 returncode=143" in message
+    assert "timed_out=False cancelled=False" in message
+    assert "This operation was aborted" in message
+    assert "excluded-prefix" not in message
+    assert "\\nThis operation was aborted" in message
+
+
+class _ArtifactClient(_RecoveryClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.artifacts: dict[str, str] = {}
+        self.published_description: str | None = None
+        self.published_artifact_ids: list[str] = []
+
+    def register_artifact(self, project_id, kind, media_type, content, *args):
+        artifact_id = f"artifact-{len(self.artifacts) + 1}"
+        self.artifacts[artifact_id] = content.decode("utf-8")
+        return SimpleNamespace(ok=True, data=SimpleNamespace(artifact_id=artifact_id))
+
+    def publish_fact(
+        self, project_id, step_id, description, kind, source_ids, artifact_ids,
+        *args, **kwargs,
+    ):
+        self.published_description = description
+        self.published_artifact_ids = artifact_ids
+        return super().publish_fact()
+
+
+class _WorkspaceOutputManager(_OutputManager):
+    def __init__(self, output: str, workspace: Path, *, fail_writes: bool = False) -> None:
+        super().__init__(output)
+        self.workspace = workspace
+        self.fail_writes = fail_writes
+
+    def ensure_running(self, project_id: str) -> str:
+        return str(self.workspace)
+
+    def workspace_file_path(self, container_name: str, relative_path: str) -> str:
+        return str(self.workspace / relative_path)
+
+    def write_text_file(self, container_name: str, path: str, content: str) -> None:
+        if self.fail_writes:
+            raise OSError("synthetic write failure")
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+
+def test_long_description_artifact_is_materialized_at_referenced_path(
+    monkeypatch, tmp_path,
+) -> None:
+    description = "full-output:" + "A" * (execute_task.MAX_FACT_DESCRIPTION + 100)
+    answer = json.dumps({"accepted": True, "data": {"description": description}})
+    client = _ArtifactClient()
+    manager = _WorkspaceOutputManager(answer, tmp_path)
+
+    outcome, _ = _run_execute(monkeypatch, answer, client, manager)
+
+    assert outcome == "success"
+    artifact_id = client.published_artifact_ids[0]
+    assert client.published_description is not None
+    assert client.published_description.endswith(f"[Full output: artifact/{artifact_id}]")
+    assert (tmp_path / "artifact" / artifact_id).read_text(encoding="utf-8") == description
+    assert client.artifacts[artifact_id] == description
+
+
+def test_secret_artifact_is_materialized_at_referenced_path(monkeypatch, tmp_path) -> None:
+    secret = "hunter2"
+    description = f"Extracted password: {secret} for user carlos"
+    answer = json.dumps({"accepted": True, "data": {"description": description}})
+    client = _ArtifactClient()
+    manager = _WorkspaceOutputManager(answer, tmp_path)
+
+    outcome, _ = _run_execute(monkeypatch, answer, client, manager)
+
+    assert outcome == "success"
+    artifact_id = client.published_artifact_ids[0]
+    assert client.published_description is not None
+    assert f"[secret:credential -> artifact/{artifact_id}]" in client.published_description
+    assert (tmp_path / "artifact" / artifact_id).read_text(encoding="utf-8") == secret
+    assert client.artifacts[artifact_id] == secret
+
+
+def test_artifact_materialization_failure_does_not_prevent_fact_publish(
+    monkeypatch, tmp_path, caplog,
+) -> None:
+    description = "full-output:" + "A" * (execute_task.MAX_FACT_DESCRIPTION + 100)
+    answer = json.dumps({"accepted": True, "data": {"description": description}})
+    client = _ArtifactClient()
+    manager = _WorkspaceOutputManager(answer, tmp_path, fail_writes=True)
+
+    with caplog.at_level("WARNING", logger=execute_task.__name__):
+        outcome, _ = _run_execute(monkeypatch, answer, client, manager)
+
+    assert outcome == "success"
+    artifact_id = client.published_artifact_ids[0]
+    assert client.published_description is not None
+    assert client.published_description.endswith(f"[Full output: artifact/{artifact_id}]")
+    assert "artifact workspace materialization failed" in caplog.text
+    assert not (tmp_path / "artifact" / artifact_id).exists()
 
 
 def test_execute_completes_missing_delimiter_without_another_process(monkeypatch) -> None:

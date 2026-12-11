@@ -73,6 +73,9 @@ class LocalBackend:
             watch_dir=watch_dir,
         )
 
+    def workspace_file_path(self, container_name: str, relative_path: str) -> str:
+        return str((Path(container_name) / relative_path).resolve())
+
     def write_text_file(self, container_name: str, path: str, content: str) -> None:
         target = Path(path)
         if not target.is_absolute():
