@@ -41,18 +41,31 @@ def _mutation_failed(response, project_id: str, operation: str, **context) -> bo
     return True
 
 
+class GraphValidationError(ValueError):
+    """A decide answer referenced something the graph does not contain.
+
+    Carries a fixed code instead of free text, because every other message that
+    can reach this handler is untrusted: the pi driver embeds worker stderr in a
+    ValueError, and the payload contract echoes unexpected model-authored keys.
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 def validate_mutations_against_graph(mutations: dict, project) -> None:
     facts = {fact.id for fact in project.facts}
     goals = {goal.id: goal for goal in project.goals}
     steps = {step.id: step for step in project.steps}
     for item in mutations.get("steps", []):
         if not set(item["from"]) <= facts:
-            raise ValueError("step references unknown Facts")
+            raise GraphValidationError("step_references_unknown_facts")
         if item.get("goal_id") and (item["goal_id"] not in goals or goals[item["goal_id"]].status != "active"):
-            raise ValueError("step references inactive Goal")
+            raise GraphValidationError("step_references_inactive_goal")
     for item in mutations.get("step_updates", []):
         if item["id"] not in steps:
-            raise ValueError("step update references unknown Step")
+            raise GraphValidationError("step_update_references_unknown_step")
 
 
 def _invoke(
@@ -177,10 +190,20 @@ def run_decide_task(
                 ):
                     return "failed"
             return "success"
-        except (ValueError, KeyError, TypeError) as exc:
+        except GraphValidationError as exc:
             LOG.warning(
-                "decide mutation failed project=%s op=validate_graph error=%s:%s",
-                project.project.id, type(exc).__name__, str(exc)[:200],
+                "decide mutation failed project=%s op=validate_graph reason=%s",
+                project.project.id, exc.code,
+            )
+            return "failed"
+        except (ValueError, KeyError, TypeError) as exc:
+            # Deliberately no str(exc): the driver embeds worker stderr in a
+            # ValueError and the payload contract echoes unexpected model keys,
+            # so the message text is not safe to log. The type is enough to tell
+            # a parse failure from a schema rejection.
+            LOG.warning(
+                "decide output rejected project=%s reason=%s",
+                project.project.id, type(exc).__name__,
             )
             return "failed"
     except Exception:

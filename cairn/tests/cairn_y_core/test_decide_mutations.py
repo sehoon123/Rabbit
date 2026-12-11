@@ -197,7 +197,7 @@ def test_decide_graph_validation_failure_logs_bounded_reason(
     assert len(diagnostics) == 1
     assert diagnostics[0].getMessage() == (
         "decide mutation failed project=project-1 op=validate_graph "
-        "error=ValueError:step references unknown Facts"
+        "reason=step_references_unknown_facts"
     )
     assert SENTINEL_STDERR_SECRET not in caplog.text
     assert client.released == [("project-1", "planner-1")]
@@ -323,3 +323,26 @@ def test_mutation_diagnostic_bounds_model_supplied_ids():
     for hostile in ("password=hunter2", "https://user:pw@host/x",
                     "../../etc/passwd", "line\nbreak", "a" * 300, ""):
         assert echo(hostile) == "<unexpected>"
+
+
+def test_decide_does_not_log_exception_text(monkeypatch, caplog):
+    """A ValueError carrying worker stderr or model keys must not reach the log.
+
+    The pi driver embeds stderr in `Pi returned no assistant message: <stderr>`
+    and the payload contract echoes unexpected model-authored keys, so the
+    message text is untrusted. Only the type name may be logged.
+    """
+    from cairn.dispatcher.tasks import decide as decide_task
+
+    poisoned = "Pi returned no assistant message: " + SENTINEL_STDERR_SECRET
+    monkeypatch.setattr(decide_task, "parse_json_output",
+                        lambda _answer: (_ for _ in ()).throw(ValueError(poisoned)))
+    with caplog.at_level(logging.WARNING, logger=decide_task.__name__):
+        outcome = _run_decide_answer(monkeypatch, '{"accepted": true, "data": {}}',
+                                     _DecideMutationClient())
+
+    assert outcome == "failed"
+    assert SENTINEL_STDERR_SECRET not in caplog.text
+    rejected = [r for r in caplog.records if r.message.startswith("decide output rejected")]
+    assert len(rejected) == 1
+    assert rejected[0].getMessage() == "decide output rejected project=project-1 reason=ValueError"
