@@ -20,6 +20,32 @@ docker pull nwodtuhs/exegol:free
 docker build -t rabbit-worker-exegol:latest .
 ```
 
+## Rabbit-integrated build (`Dockerfile.rabbit`)
+
+Use this variant when Rabbit must inject the full tool index without changing
+dispatcher sources. It starts from the tools-rich `hornet-exegol:latest` image
+(which is not modified) and adds only Rabbit-owned layers:
+
+```bash
+# from the Rabbit repository root
+docker build -f container-exegol/Dockerfile.rabbit -t rabbit-worker-exegol:latest .
+```
+
+It provides:
+
+- Pi 0.84.4 under `/opt/node22`
+- `/opt/rabbit/bin/pi` wrapper that adds `--append-system-prompt /opt/rabbit/APPEND_SYSTEM.md`
+- `/etc/profile.d/00-rabbit-worker.sh` so `/bin/sh -lc` resolves `/opt/tools/bin`, `/root/.local/bin`, and `/opt/rabbit/bin`
+- `/opt/rabbit/bin` wrappers materialized from simple Exegol aliases by `make-tool-wrappers.py`
+- Pi timeout extension at `/opt/cairn/pi_tool_timeout.mjs`
+
+Then point Rabbit at it:
+
+```yaml
+container:
+  image: rabbit-worker-exegol:latest
+```
+
 ## Configure Rabbit
 
 Point `dispatch.yaml` at the exegol image:
