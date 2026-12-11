@@ -15,28 +15,30 @@ SENTINEL_STDERR_SECRET = "https://admin:hunter2@example.invalid/?token=sentinel-
 
 
 class _DecideProcess:
+    def __init__(self, answer: str | None = None) -> None:
+        self.answer = answer or (
+            '{"accepted":true,"data":{"sub_goals":['
+            '{"action":"create","description":"Verify prerequisite",'
+            '"parent_goal_id":"g001","priority":2},'
+            '{"action":"delete","id":"g002"}]}}'
+        )
+
     def start(self) -> None:
         pass
 
     def communicate(self, timeout: float | None) -> ProcessResult:
-        return ProcessResult(
-            returncode=0,
-            stdout=(
-                '{"accepted":true,"data":{"sub_goals":['
-                '{"action":"create","description":"Verify prerequisite",'
-                '"parent_goal_id":"g001","priority":2},'
-                '{"action":"delete","id":"g002"}]}}'
-            ),
-            stderr="",
-        )
+        return ProcessResult(returncode=0, stdout=self.answer, stderr="")
 
 
 class _DecideManager:
+    def __init__(self, answer: str | None = None) -> None:
+        self.answer = answer
+
     def ensure_running(self, project_id: str) -> str:
         return project_id
 
     def build_exec_process(self, *args, **kwargs) -> _DecideProcess:
-        return _DecideProcess()
+        return _DecideProcess(self.answer)
 
 
 class _FailedDecideProcess:
@@ -67,27 +69,8 @@ class _DecideDriver:
         return stdout
 
 
-class _DecideMutationClient:
-    def __init__(self) -> None:
-        self.created: list[tuple] = []
-        self.deleted: list[tuple] = []
-        self.released: list[tuple] = []
-
-    def create_goal(self, *args, **kwargs):
-        self.created.append((args, kwargs))
-        return SimpleNamespace(ok=True)
-
-    def delete_goal(self, *args):
-        self.deleted.append(args)
-        return SimpleNamespace(ok=True)
-
-    def release_decide(self, *args):
-        self.released.append(args)
-        return SimpleNamespace(ok=True)
-
-
-def test_decide_applies_create_and_delete_sub_goal_mutations(monkeypatch):
-    project = ProjectDetail(
+def _project_detail() -> ProjectDetail:
+    return ProjectDetail(
         project=ProjectMeta(
             id="project-1",
             title="Synthetic",
@@ -115,28 +98,75 @@ def test_decide_applies_create_and_delete_sub_goal_mutations(monkeypatch):
         ],
         hints=[],
     )
-    client = _DecideMutationClient()
-    worker = SimpleNamespace(type="mock", env={}, name="planner-1")
+
+
+class _DecideMutationClient:
+    def __init__(self, failed_operation: str | None = None) -> None:
+        self.failed_operation = failed_operation
+        self.created: list[tuple] = []
+        self.deleted: list[tuple] = []
+        self.released: list[tuple] = []
+
+    def _result(self, operation: str):
+        failed = operation == self.failed_operation
+        return SimpleNamespace(ok=not failed, status_code=409 if failed else 201)
+
+    def complete_goal(self, *args):
+        return self._result("complete_goal")
+
+    def create_step(self, *args, **kwargs):
+        return self._result("create_step")
+
+    def update_step(self, *args, **kwargs):
+        return self._result("update_step")
+
+    def create_goal(self, *args, **kwargs):
+        self.created.append((args, kwargs))
+        return self._result("create_goal")
+
+    def delete_goal(self, *args):
+        self.deleted.append(args)
+        return self._result("delete_goal")
+
+    def release_decide(self, *args):
+        self.released.append(args)
+        return SimpleNamespace(ok=True)
+
+
+def _run_decide_answer(monkeypatch, answer: str, client: _DecideMutationClient) -> str:
     config = SimpleNamespace(
         runtime=SimpleNamespace(prompt_group="mock", execution="local"),
         tasks=SimpleNamespace(decide=SimpleNamespace(timeout=1, max_steps=3)),
     )
+    worker = SimpleNamespace(type="mock", env={}, name="planner-1")
     identity = DecisionIdentity(
         "decision-1", 1, 1, "2099-01-01T00:00:00Z", 1, 1, 1, "snapshot"
     )
     monkeypatch.setattr(decide_task, "get_driver", lambda *args: _DecideDriver())
-
-    outcome = decide_task.run_decide_task(
+    return decide_task.run_decide_task(
         config,
         client,
-        _DecideManager(),
-        project,
+        _DecideManager(answer),
+        _project_detail(),
         "graph",
         worker,
         identity=identity,
     )
 
+
+def test_decide_applies_create_and_delete_sub_goal_mutations(
+    monkeypatch, caplog: pytest.LogCaptureFixture,
+):
+    client = _DecideMutationClient()
+
+    with caplog.at_level(logging.WARNING, logger=decide_task.__name__):
+        outcome = _run_decide_answer(monkeypatch, _DecideProcess().answer, client)
+
     assert outcome == "success"
+    assert not [
+        record for record in caplog.records
+        if record.message.startswith("decide mutation failed")
+    ]
     assert client.created == [
         (
             ("project-1", "Verify prerequisite", "planner-1"),
@@ -144,6 +174,91 @@ def test_decide_applies_create_and_delete_sub_goal_mutations(monkeypatch):
         )
     ]
     assert client.deleted == [("project-1", "g002")]
+    assert client.released == [("project-1", "planner-1")]
+
+
+def test_decide_graph_validation_failure_logs_bounded_reason(
+    monkeypatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    answer = (
+        '{"accepted":true,"data":{"steps":['
+        '{"from":["unknown-fact"],"description":"' + SENTINEL_STDERR_SECRET + '"}]}}'
+    )
+    client = _DecideMutationClient()
+
+    with caplog.at_level(logging.WARNING, logger=decide_task.__name__):
+        outcome = _run_decide_answer(monkeypatch, answer, client)
+
+    diagnostics = [
+        record for record in caplog.records
+        if record.message.startswith("decide mutation failed")
+    ]
+    assert outcome == "failed"
+    assert len(diagnostics) == 1
+    assert diagnostics[0].getMessage() == (
+        "decide mutation failed project=project-1 op=validate_graph "
+        "error=ValueError:step references unknown Facts"
+    )
+    assert SENTINEL_STDERR_SECRET not in caplog.text
+    assert client.released == [("project-1", "planner-1")]
+
+
+@pytest.mark.parametrize(
+    ("operation", "answer", "expected_context"),
+    [
+        (
+            "complete_goal",
+            '{"accepted":true,"data":{"complete":{"goal_id":"g001","from":["origin"],'
+            '"description":"credential-sentinel-secret"}}}',
+            "goal_id=g001",
+        ),
+        (
+            "create_step",
+            '{"accepted":true,"data":{"steps":[{"from":["origin"],'
+            '"description":"credential-sentinel-secret","goal_id":"g001"}]}}',
+            "index=steps[0] goal_id=g001",
+        ),
+        (
+            "update_step",
+            '{"accepted":true,"data":{"step_updates":[{"id":"s001","priority":2}]}}',
+            "index=step_updates[0] step_id=s001",
+        ),
+        (
+            "create_goal",
+            '{"accepted":true,"data":{"sub_goals":[{"action":"create",'
+            '"description":"credential-sentinel-secret","parent_goal_id":"g001"}]}}',
+            "index=sub_goals[0] parent_goal_id=g001",
+        ),
+        (
+            "delete_goal",
+            '{"accepted":true,"data":{"sub_goals":[{"action":"delete","id":"g002"}]}}',
+            "index=sub_goals[0] goal_id=g002",
+        ),
+    ],
+)
+def test_decide_api_failure_logs_operation_anchor_and_status(
+    monkeypatch,
+    caplog: pytest.LogCaptureFixture,
+    operation: str,
+    answer: str,
+    expected_context: str,
+) -> None:
+    client = _DecideMutationClient(failed_operation=operation)
+
+    with caplog.at_level(logging.WARNING, logger=decide_task.__name__):
+        outcome = _run_decide_answer(monkeypatch, answer, client)
+
+    diagnostics = [
+        record for record in caplog.records
+        if record.message.startswith("decide mutation failed")
+    ]
+    assert outcome == "failed"
+    assert len(diagnostics) == 1
+    assert diagnostics[0].getMessage() == (
+        f"decide mutation failed project=project-1 op={operation} "
+        f"{expected_context} status=409"
+    )
+    assert "sentinel-secret" not in caplog.text
     assert client.released == [("project-1", "planner-1")]
 
 

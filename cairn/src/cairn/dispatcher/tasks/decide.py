@@ -15,6 +15,18 @@ DECIDE_NO_PROGRESS_SECONDS = 900.0
 DECIDE_MAX_SECONDS = 1800.0
 
 
+def _mutation_failed(response, project_id: str, operation: str, **context) -> bool:
+    if response.ok:
+        return False
+    LOG.warning(
+        "decide mutation failed project=%s op=%s %s status=%s",
+        project_id, operation, " ".join(
+            f"{key}={str(value)[:200]}" for key, value in context.items()
+        ), getattr(response, "status_code", None),
+    )
+    return True
+
+
 def validate_mutations_against_graph(mutations: dict, project) -> None:
     facts = {fact.id for fact in project.facts}
     goals = {goal.id: goal for goal in project.goals}
@@ -104,21 +116,40 @@ def run_decide_task(
                 response = client.complete_goal(
                     project.project.id, data["goal_id"], data["from"], data["description"], worker.name,
                 )
-                return "success" if response.ok else "failed"
+                failed = _mutation_failed(
+                    response, project.project.id, "complete_goal", goal_id=data["goal_id"],
+                )
+                return "failed" if failed else "success"
             mutations = data if kind == "mutations" else ({kind: data[kind]} if data and kind in data else {})
             validate_mutations_against_graph(mutations, project)
-            for item in mutations.get("steps", []):
-                if not client.create_step(project.project.id, item["from"], item["description"], worker.name,
-                                          goal_id=item.get("goal_id"), priority=item.get("priority", 0)).ok:
+            for index, item in enumerate(mutations.get("steps", [])):
+                response = client.create_step(
+                    project.project.id, item["from"], item["description"], worker.name,
+                    goal_id=item.get("goal_id"), priority=item.get("priority", 0),
+                )
+                if _mutation_failed(
+                    response, project.project.id, "create_step",
+                    index=f"steps[{index}]", goal_id=item.get("goal_id") or "-",
+                ):
                     return "failed"
-            for item in mutations.get("step_updates", []):
+            for index, item in enumerate(mutations.get("step_updates", [])):
                 changes = {"abandoned": True} if item.get("action") == "abandon" else {"priority": item["priority"]}
-                if not client.update_step(project.project.id, item["id"], **changes).ok:
+                response = client.update_step(project.project.id, item["id"], **changes)
+                if _mutation_failed(
+                    response, project.project.id, "update_step",
+                    index=f"step_updates[{index}]", step_id=item["id"],
+                ):
                     return "failed"
-            for item in mutations.get("sub_goals", []):
+            for index, item in enumerate(mutations.get("sub_goals", [])):
                 if item.get("action") == "delete":
+                    operation = "delete_goal"
+                    anchor_name = "goal_id"
+                    anchor_id = item["id"]
                     response = client.delete_goal(project.project.id, item["id"])
                 else:
+                    operation = "create_goal"
+                    anchor_name = "parent_goal_id"
+                    anchor_id = item.get("parent_goal_id") or "-"
                     response = client.create_goal(
                         project.project.id,
                         item["description"],
@@ -126,10 +157,17 @@ def run_decide_task(
                         parent_goal_id=item.get("parent_goal_id"),
                         priority=item.get("priority", 0),
                     )
-                if not response.ok:
+                if _mutation_failed(
+                    response, project.project.id, operation,
+                    index=f"sub_goals[{index}]", **{anchor_name: anchor_id},
+                ):
                     return "failed"
             return "success"
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError) as exc:
+            LOG.warning(
+                "decide mutation failed project=%s op=validate_graph error=%s:%s",
+                project.project.id, type(exc).__name__, str(exc)[:200],
+            )
             return "failed"
     except Exception:
         LOG.exception("decide task failed project=%s", project.project.id)
