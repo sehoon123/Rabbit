@@ -132,9 +132,12 @@ class LocalBackend:
                     f"local file path must stay inside the workspace: {path}"
                 ) from exc
 
+            # 0600: in CTF mode scrub_secrets returns the text unchanged, so a
+            # long description can carry a recovered credential. Keep the copy
+            # readable only by the owning user.
             file_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
             file_fd = os.open(
-                relative.name, file_flags, 0o644, dir_fd=directory_fd,
+                relative.name, file_flags, 0o600, dir_fd=directory_fd,
             )
             with os.fdopen(file_fd, "wb") as artifact_file:
                 artifact_file.write(content.encode("utf-8"))

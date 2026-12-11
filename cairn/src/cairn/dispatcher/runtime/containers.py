@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import logging
 from collections.abc import Callable
+from pathlib import PurePosixPath
 import tarfile
 import threading
 import uuid
