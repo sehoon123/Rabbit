@@ -13,7 +13,6 @@ class DriverResult:
     argv: list[str]
     session: str | None = None
     watch_dir: str | None = None
-    stdin: str | None = None
 
 
 class WorkerDriver(abc.ABC):
@@ -36,12 +35,6 @@ class WorkerDriver(abc.ABC):
     def build_decide(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
         """Build a graph-only run. Drivers should remove world-mutating tools."""
         return self.build_execute(worker, prompt, session)
-
-    def build_format_repair(
-        self, worker: WorkerConfig, prompt: str, session: str | None,
-    ) -> DriverResult | None:
-        """Build a format-only run, or return None when the driver cannot do so safely."""
-        return None
 
     def extract_session(self, session: str | None, stdout: str, stderr: str) -> str | None:
         return session

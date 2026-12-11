@@ -80,8 +80,9 @@ def update_step(project_id: str, step_id: str, body: UpdateStepRequest):
 
 @router.post("/projects/{project_id}/steps/{step_id}/claim", response_model=Step)
 def claim_step(project_id: str, step_id: str, body: WorkerRequest, response: Response):
-    now = utcnow()
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        now = utcnow()
         active_project(conn, project_id)
         row = _step(conn, project_id, step_id)
         if row["concluded_at"] or row["abandoned"]:
@@ -124,10 +125,13 @@ def claim_step(project_id: str, step_id: str, body: WorkerRequest, response: Res
                 (execution_id, project_id, step_id, body.worker, generation, now, lease_time()),
             )
             execution_row = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
-        conn.execute(
-            "UPDATE steps SET worker=?,last_heartbeat_at=? WHERE project_id=? AND id=?",
+        claimed = conn.execute(
+            "UPDATE steps SET worker=?,last_heartbeat_at=? "
+            "WHERE project_id=? AND id=? AND abandoned=0 AND concluded_at IS NULL",
             (body.worker, now, project_id, step_id),
         )
+        if claimed.rowcount != 1:
+            raise HTTPException(409, "Step is not open")
         response.headers.update(execution_headers(execution_row))
         return step_model(conn, _step(conn, project_id, step_id))
 

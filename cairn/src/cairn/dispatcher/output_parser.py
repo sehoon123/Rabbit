@@ -62,17 +62,12 @@ def extract_json_object(text: str) -> dict[str, Any]:
     return parsed
 
 
-def serialization_diagnostic(text: str) -> str:
-    """Describe syntax only, without echoing evidence, tokens, or string values.
-
-    This is a repair prompt hint, never a parser or an automatic completion rule.
-    The repaired response must still pass extract_json_object and its schema.
-    """
+def _serialization_state(text: str) -> tuple[list[str], bool, bool]:
     segment = text.strip()
     if segment.startswith('```'):
         segment = re.sub(r'^```(?:json)?\s*', '', segment, flags=re.IGNORECASE)
         segment = re.sub(r'\s*```$', '', segment)
-    stack = []
+    stack: list[str] = []
     quoted = escaped = False
     mismatch = False
     for char in segment:
@@ -91,6 +86,20 @@ def serialization_diagnostic(text: str) -> str:
             if not stack or stack.pop() != ('{' if char == '}' else '['):
                 mismatch = True
                 break
+    return stack, quoted, mismatch
+
+
+def required_closing_delimiters(text: str) -> str | None:
+    """Return only the closing suffix forced by otherwise balanced JSON delimiters."""
+    stack, quoted, mismatch = _serialization_state(text)
+    if quoted or mismatch or not stack:
+        return None
+    return ''.join('}' if opener == '{' else ']' for opener in reversed(stack))
+
+
+def serialization_diagnostic(text: str) -> str:
+    """Describe syntax only, without echoing evidence, tokens, or string values."""
+    stack, quoted, mismatch = _serialization_state(text)
     if quoted:
         return 'Validation diagnostic: unterminated string; do not guess missing evidence.'
     if stack and not mismatch:

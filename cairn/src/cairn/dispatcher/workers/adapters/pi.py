@@ -71,27 +71,7 @@ class PiDriver(WorkerDriver):
             )
         return DriverResult(argv=self._container_argv(worker, prompt, session, tools="read"), session=session)
 
-    def build_format_repair(
-        self, worker: WorkerConfig, prompt: str, session: str | None,
-    ) -> DriverResult | None:
-        if not self.local:
-            return None
-        watch_dir = self._session_dir(worker)
-        if self._has_custom_provider(worker):
-            return DriverResult(
-                argv=self._custom_local_argv(worker, None, session, tools=""),
-                session=session,
-                watch_dir=watch_dir,
-                stdin=prompt,
-            )
-        return DriverResult(
-            argv=self._local_argv(worker, None, session, tools=""),
-            session=session,
-            watch_dir=watch_dir,
-            stdin=prompt,
-        )
-
-    def _custom_local_argv(self, worker: WorkerConfig, prompt: str | None, session: str | None, *, tools: str) -> list[str]:
+    def _custom_local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Local mode with custom provider: write models.json, run pi with --provider cairn."""
         env = worker.env
         agent_dir = self._agent_dir(worker)
@@ -117,13 +97,13 @@ class PiDriver(WorkerDriver):
             argv.extend(["--session", session])
         if "bash" in tools.split(","):
             argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
-        argv.extend(["-p", prompt] if prompt is not None else ["-p"])
+        argv.extend(["-p", prompt])
 
         # Credentials and PI_CODING_AGENT_DIR are passed in the subprocess
         # environment by the local runtime, keeping them out of process listings.
         return argv
 
-    def _local_argv(self, worker: WorkerConfig, prompt: str | None, session: str | None, *, tools: str) -> list[str]:
+    def _local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Local mode without custom provider: use pi's own host configuration."""
         session_dir = self._session_dir(worker)
         self._ensure_private_directory(session_dir)
@@ -138,7 +118,7 @@ class PiDriver(WorkerDriver):
             pi_argv.extend(["--session", session])
         if "bash" in tools.split(","):
             pi_argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
-        pi_argv.extend(["-p", prompt] if prompt is not None else ["-p"])
+        pi_argv.extend(["-p", prompt])
         return [*self._local_command_argv(worker), *pi_argv]
 
     def _container_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:

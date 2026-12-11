@@ -9,12 +9,15 @@ import pytest
 
 from cairn.dispatcher.config import DispatchConfig, ExecuteTaskConfig
 from cairn.dispatcher.contracts import validate_execute_payload
-from cairn.dispatcher.output_parser import extract_json_object, serialization_diagnostic
+from cairn.dispatcher.output_parser import (
+    extract_json_object,
+    required_closing_delimiters,
+    serialization_diagnostic,
+)
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.runtime.process import ProcessResult
-from cairn.dispatcher.workers.adapters.pi import PiDriver
-from cairn.dispatcher.workers.base import DriverResult, WorkerDriver
 from cairn.dispatcher.tasks import execute as execute_task
+from cairn.dispatcher.workers.adapters.pi import PiDriver
 
 
 CAIRN_ROOT = Path(__file__).resolve().parents[1]
@@ -50,25 +53,26 @@ def test_test_identity_extra_key_error_names_offending_key() -> None:
         )
 
 
-def test_missing_outer_envelope_delimiter_reports_column_and_diagnostic() -> None:
+def test_delimiter_completion_preserves_nested_acquired_redacted_korean_shape() -> None:
     complete = json.dumps(
         {
             "accepted": True,
             "data": {
-                "description": "Synthetic observation using fake credentials only.",
+                "description": "합성 환경에서 관찰한 결과입니다.",
                 "finding": {
-                    "title": "Synthetic finding",
-                    "description": "No target data is present.",
+                    "title": "Redacted synthetic finding",
+                    "description": "실제 대상 자격 증명은 포함하지 않습니다.",
                     "data": {
                         "acquired": {
                             "type": "credential",
                             "scope": "example.invalid",
-                            "value_ref": "fact_fake_001",
+                            "value_ref": "fact_redacted_001",
                         }
                     },
                 },
             },
-        }
+        },
+        ensure_ascii=False,
     )
     missing_outer_delimiter = complete[:-1]
 
@@ -77,10 +81,31 @@ def test_missing_outer_envelope_delimiter_reports_column_and_diagnostic() -> Non
         match=rf"invalid JSON response at line 1, column {len(missing_outer_delimiter) + 1}$",
     ):
         extract_json_object(missing_outer_delimiter)
-
     assert "1 object/array closing delimiters are missing" in serialization_diagnostic(
         missing_outer_delimiter
     )
+
+    suffix = required_closing_delimiters(missing_outer_delimiter)
+    assert suffix == "}"
+    kind, data = validate_execute_payload(
+        extract_json_object(missing_outer_delimiter + suffix)
+    )
+    assert kind == "fact"
+    assert data["finding"]["data"]["acquired"] == {
+        "type": "credential",
+        "scope": "example.invalid",
+        "value_ref": "fact_redacted_001",
+    }
+
+
+def test_delimiter_completion_rejects_mid_string_and_mismatched_delimiter() -> None:
+    cut_mid_string = '{"accepted":true,"data":{"description":"합성 결과'
+    mismatched = '{"accepted":true,"data":[}'
+
+    assert required_closing_delimiters(cut_mid_string) is None
+    assert "unterminated string" in serialization_diagnostic(cut_mid_string)
+    assert required_closing_delimiters(mismatched) is None
+    assert "invalid syntax or schema" in serialization_diagnostic(mismatched)
 
 
 def test_local_dispatch_example_loads_execute_recovery_settings() -> None:
@@ -131,32 +156,21 @@ class _OutputManager:
     def __init__(self, *outputs: str | ProcessResult) -> None:
         self.outputs = list(outputs)
         self.timeouts: list[int | None] = []
-        self.stdin_data: list[str | None] = []
 
     def ensure_running(self, project_id: str) -> str:
         return project_id
 
     def build_exec_process(self, *args, **kwargs):
         self.timeouts.append(kwargs["timeout_seconds"])
-        self.stdin_data.append(kwargs.get("stdin_data"))
         return _OutputProcess(self.outputs.pop(0))
 
 
-class _RepairDriver:
-    def __init__(self) -> None:
-        self.repair_prompt: str | None = None
-        self.repair_session: str | None = None
-
+class _ExecuteDriver:
     def prepare_session(self) -> str:
         return "same-session"
 
     def build_execute(self, worker, prompt, session):
         return SimpleNamespace(argv=["execute"], session=session)
-
-    def build_format_repair(self, worker, prompt, session):
-        self.repair_prompt = prompt
-        self.repair_session = session
-        return SimpleNamespace(argv=["repair", "-p"], session=session, stdin=prompt)
 
     def extract_response_text(self, stdout: str, stderr: str) -> str:
         return stdout
@@ -216,18 +230,12 @@ def _execute_args():
     )
 
 
-def test_execute_runs_one_bounded_format_repair(monkeypatch, caplog) -> None:
-    caplog.set_level("INFO", logger="cairn.dispatcher.tasks.execute")
-    invalid_answer = '{"accepted": true, "data": {"description": "synthetic"}'
-    repaired_answer = '{"accepted": true, "data": {"description": "synthetic"}}'
-    manager = _OutputManager(invalid_answer, repaired_answer)
-    driver = _RepairDriver()
-    client = _RecoveryClient()
-    monkeypatch.setattr(execute_task, "get_driver", lambda *args: driver)
+def _run_execute(monkeypatch, answer: str, client, *, format_retries: int = 1) -> tuple[str, _OutputManager]:
+    manager = _OutputManager(answer)
+    monkeypatch.setattr(execute_task, "get_driver", lambda *args: _ExecuteDriver())
     project, graph, step, worker = _execute_args()
-
     outcome = execute_task.run_execute_task(
-        _execute_config(format_retries=1, recovery_attempts=3),
+        _execute_config(format_retries=format_retries, recovery_attempts=3),
         client,
         manager,
         project,
@@ -236,167 +244,57 @@ def test_execute_runs_one_bounded_format_repair(monkeypatch, caplog) -> None:
         worker,
         identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
     )
+    return outcome, manager
+
+
+def test_execute_completes_missing_delimiter_without_another_process(monkeypatch) -> None:
+    client = _RecoveryClient()
+    outcome, manager = _run_execute(
+        monkeypatch,
+        '{"accepted":true,"data":{"description":"synthetic"}',
+        client,
+    )
 
     assert outcome == "success"
-    assert manager.timeouts == [300, 120]
-    assert driver.repair_session == "same-session"
-    assert invalid_answer in (driver.repair_prompt or "")
-    assert "closing delimiters are missing" in (driver.repair_prompt or "")
-    assert "invalid JSON response" in (driver.repair_prompt or "")
-    assert 'Required envelope: {"accepted":true,"data":' in (driver.repair_prompt or "")
-    assert "preserve the original accepted decision" in (driver.repair_prompt or "")
-    assert manager.stdin_data == [None, driver.repair_prompt]
-    assert driver.repair_prompt not in ["execute", "repair", "-p"]
-    assert "cost component=format_repair" in caplog.text
+    assert manager.timeouts == [300]
+    assert manager.outputs == []
     assert client.releases == []
 
 
-def test_invalid_output_at_recovery_limit_abandons_step(monkeypatch) -> None:
-    manager = _OutputManager('{"accepted": true')
-    driver = _RepairDriver()
-    client = _RecoveryClient(failure_count=3)
-    monkeypatch.setattr(execute_task, "get_driver", lambda *args: driver)
-    project, graph, step, worker = _execute_args()
-
-    outcome = execute_task.run_execute_task(
-        _execute_config(format_retries=0, recovery_attempts=3),
-        client,
-        manager,
-        project,
-        graph,
-        step,
-        worker,
-        identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
-    )
-
-    assert outcome == "failed"
-    assert client.releases == [("invalid_output", 3)]
-
-
-def test_repaired_rejection_falls_through_to_invalid_output(monkeypatch) -> None:
-    invalid_answer = '{"accepted": true, "data": {"description": "synthetic"}'
-    repaired_answer = '{"accepted": false, "reason": "policy_refusal"}'
-    manager = _OutputManager(invalid_answer, repaired_answer)
-    driver = _RepairDriver()
+def test_completed_text_that_fails_schema_is_not_accepted(monkeypatch) -> None:
     client = _RecoveryClient(failure_count=1)
-    monkeypatch.setattr(execute_task, "get_driver", lambda *args: driver)
-    project, graph, step, worker = _execute_args()
-
-    outcome = execute_task.run_execute_task(
-        _execute_config(format_retries=1, recovery_attempts=3),
+    outcome, _ = _run_execute(
+        monkeypatch,
+        '{"accepted":true,"data":{"finding":{"title":"synthetic"}}',
         client,
-        manager,
-        project,
-        graph,
-        step,
-        worker,
-        identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
     )
 
     assert outcome == "failed"
     assert client.releases == [("invalid_output", 3)]
 
 
-def test_repair_prompt_includes_validator_error_for_extra_key(monkeypatch) -> None:
-    invalid_answer = json.dumps(
-        {
-            "accepted": True,
-            "data": {
-                "description": "synthetic",
-                "finding": {
-                    "title": "finding",
-                    "description": "detail",
-                    "acquired": {"type": "credential"},
-                },
-            },
-        }
-    )
-    repaired_answer = json.dumps(
-        {
-            "accepted": True,
-            "data": {
-                "description": "synthetic",
-                "finding": {
-                    "title": "finding",
-                    "description": "detail",
-                    "data": {"acquired": {"type": "credential"}},
-                },
-            },
-        }
-    )
-    manager = _OutputManager(invalid_answer, repaired_answer)
-    driver = _RepairDriver()
-    client = _RecoveryClient()
-    monkeypatch.setattr(execute_task, "get_driver", lambda *args: driver)
-    project, graph, step, worker = _execute_args()
-
-    outcome = execute_task.run_execute_task(
-        _execute_config(format_retries=1, recovery_attempts=3),
+def test_format_retries_zero_disables_delimiter_completion(monkeypatch) -> None:
+    client = _RecoveryClient(failure_count=1)
+    outcome, manager = _run_execute(
+        monkeypatch,
+        '{"accepted":true,"data":{"description":"synthetic"}',
         client,
-        manager,
-        project,
-        graph,
-        step,
-        worker,
-        identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
+        format_retries=0,
     )
 
-    assert outcome == "success"
-    assert "finding has unsupported keys: acquired" in (driver.repair_prompt or "")
+    assert outcome == "failed"
+    assert manager.timeouts == [300]
+    assert client.releases == [("invalid_output", 3)]
 
 
-@pytest.mark.parametrize(
-    ("repaired_data", "dropped_key"),
-    [
-        ({"description": "synthetic"}, "finding"),
-        ({
-            "description": "synthetic",
-            "finding": {"title": "finding", "description": "detail", "data": {}},
-        }, "acquired"),
-    ],
-)
-def test_repair_rejects_dropped_finding_evidence(
-    monkeypatch, caplog, repaired_data, dropped_key,
-) -> None:
-    invalid_answer = json.dumps(
-        {
-            "accepted": True,
-            "data": {
-                "description": "synthetic",
-                "finding": {
-                    "title": "finding",
-                    "description": "detail",
-                    "acquired": {"type": "credential"},
-                },
-            },
-        }
-    )
-    repaired_answer = json.dumps({"accepted": True, "data": repaired_data})
-    manager = _OutputManager(invalid_answer, repaired_answer)
-    driver = _RepairDriver()
-    client = _RecoveryClient()
-    monkeypatch.setattr(execute_task, "get_driver", lambda *args: driver)
-    project, graph, step, worker = _execute_args()
-
-    outcome = execute_task.run_execute_task(
-        _execute_config(format_retries=1, recovery_attempts=3),
-        client,
-        manager,
-        project,
-        graph,
-        step,
-        worker,
-        identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
+def test_invalid_output_at_recovery_limit_abandons_step(monkeypatch) -> None:
+    client = _RecoveryClient(failure_count=3)
+    outcome, _ = _run_execute(
+        monkeypatch, '{"accepted":true', client, format_retries=0,
     )
 
     assert outcome == "failed"
     assert client.releases == [("invalid_output", 3)]
-    assert f"format repair dropped {dropped_key}" in caplog.text
-
-
-class _LengthRepairDriver(_RepairDriver):
-    def extract_response_text(self, stdout: str, stderr: str) -> str:
-        raise ValueError("Pi response is not a completed answer (stopReason=length)")
 
 
 def test_pi_rejects_length_stop() -> None:
@@ -410,97 +308,26 @@ def test_pi_rejects_length_stop() -> None:
             },
         }
     )
-    driver = PiDriver(local=True)
 
     with pytest.raises(ValueError, match="stopReason=length"):
-        driver.extract_response_text(stdout, "")
+        PiDriver(local=True).extract_response_text(stdout, "")
 
 
-def test_length_truncation_fails_without_format_repair(monkeypatch) -> None:
-    partial_answer = '{"accepted": true, "data": {"description": "partial"}'
-    manager = _OutputManager(partial_answer)
-    driver = _LengthRepairDriver()
-    client = _RecoveryClient()
-    monkeypatch.setattr(execute_task, "get_driver", lambda *args: driver)
-    project, graph, step, worker = _execute_args()
+class _MalformedPersistenceClient(_RecoveryClient):
+    def publish_fact(self, *args, **kwargs):
+        raise ValueError("malformed API response")
 
-    outcome = execute_task.run_execute_task(
-        _execute_config(format_retries=1, recovery_attempts=3),
+
+def test_persistence_value_error_does_not_consume_invalid_output_budget(monkeypatch) -> None:
+    client = _MalformedPersistenceClient(failure_count=3)
+    outcome, _ = _run_execute(
+        monkeypatch,
+        '{"accepted":true,"data":{"description":"valid worker answer"}}',
         client,
-        manager,
-        project,
-        graph,
-        step,
-        worker,
-        identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
     )
 
     assert outcome == "failed"
-    assert manager.timeouts == [300]
-    assert driver.repair_prompt is None
-    assert client.releases == [("invalid_output", 3)]
-
-
-def test_cancelled_format_repair_does_not_count_as_invalid_output(monkeypatch) -> None:
-    invalid_answer = '{"accepted": true'
-    cancelled_repair = ProcessResult(
-        returncode=-15,
-        stdout="",
-        stderr="",
-        cancelled=True,
-        cancel_reason="project stopped",
-    )
-    manager = _OutputManager(invalid_answer, cancelled_repair)
-    driver = _RepairDriver()
-    client = _RecoveryClient()
-    monkeypatch.setattr(execute_task, "get_driver", lambda *args: driver)
-    project, graph, step, worker = _execute_args()
-
-    outcome = execute_task.run_execute_task(
-        _execute_config(format_retries=1, recovery_attempts=3),
-        client,
-        manager,
-        project,
-        graph,
-        step,
-        worker,
-        identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
-    )
-
-    assert outcome == "failed"
-    assert client.releases == [(None, None)]
-
-
-class _UnsupportedRepairDriver(WorkerDriver):
-    type_name = "unsupported-repair"
-
-    def build_execute(self, worker, prompt, session) -> DriverResult:
-        return DriverResult(argv=["execute"])
-
-
-def test_driver_without_explicit_repair_capability_skips_repair(monkeypatch, caplog) -> None:
-    manager = _OutputManager('{"accepted": true')
-    client = _RecoveryClient()
-    monkeypatch.setattr(
-        execute_task, "get_driver", lambda *args: _UnsupportedRepairDriver(),
-    )
-    project, graph, step, worker = _execute_args()
-
-    outcome = execute_task.run_execute_task(
-        _execute_config(format_retries=1, recovery_attempts=3),
-        client,
-        manager,
-        project,
-        graph,
-        step,
-        worker,
-        identity=ExecuteIdentity("execution-1", 1, 1, "2099-01-01T00:00:00Z"),
-    )
-
-    assert outcome == "failed"
-    assert manager.timeouts == [300]
-    assert client.releases == [("invalid_output", 3)]
-    assert "format repair is unavailable for this execution mode" in caplog.text
+    assert client.releases == [("result_persist_failed", None)]
 
 
 def test_format_retries_rejects_more_than_one_attempt() -> None:

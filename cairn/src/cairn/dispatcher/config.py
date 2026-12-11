@@ -95,7 +95,12 @@ class DecideTaskConfig(BaseModel):
 
 class ExecuteTaskConfig(BaseModel):
     timeout: int = Field(gt=0)
-    format_retries: int = Field(default=1, ge=0, le=1)
+    format_retries: int = Field(
+        default=1,
+        ge=0,
+        le=1,
+        description="Enable one deterministic missing-delimiter completion attempt (0 disables it)",
+    )
     recovery_attempts: int = Field(default=3, ge=0)
 
     @model_validator(mode="before")

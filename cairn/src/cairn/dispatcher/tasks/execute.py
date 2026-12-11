@@ -4,13 +4,8 @@ import logging
 import time
 import uuid
 
-from cairn.dispatcher.contracts import (
-    EXECUTE_REPAIR_ENVELOPE,
-    parse_json_output,
-    validate_execute_payload,
-    validate_execute_repair_payload,
-)
-from cairn.dispatcher.output_parser import serialization_diagnostic
+from cairn.dispatcher.contracts import parse_json_output, validate_execute_payload
+from cairn.dispatcher.output_parser import required_closing_delimiters, serialization_diagnostic
 from cairn.dispatcher.prompting import detect_goal_mode, load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.workers.registry import get_driver
@@ -21,22 +16,6 @@ LOG = logging.getLogger(__name__)
 MAX_FACT_DESCRIPTION = 500
 VALID_CAPABILITY_TYPES = {"credential", "token", "session", "host_access", "key", "exploit", "other"}
 EXECUTE_NO_PROGRESS_SECONDS = 180.0
-
-
-class _FormatRepairCancelled(Exception):
-    pass
-
-
-class _FormatRepairUnavailable(Exception):
-    pass
-
-
-def _contains_key(value, key: str) -> bool:
-    if isinstance(value, dict):
-        return key in value or any(_contains_key(item, key) for item in value.values())
-    if isinstance(value, list):
-        return any(_contains_key(item, key) for item in value)
-    return False
 
 
 def _infer_capability_type(finding_data: dict, description: str = "") -> str | None:
@@ -130,73 +109,6 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     project.project.id, step.id, response.status_code,
                 )
 
-        def repair_invalid_output(answer: str, diagnostic: str, validation_error: Exception):
-            repair_prompt = (
-                "Repair formatting only; preserve the original accepted decision, meaning, and evidence. "
-                "Return one raw JSON object with no commentary or fences.\n"
-                f"Required envelope: {EXECUTE_REPAIR_ENVELOPE}\n"
-                f"Validation error: {type(validation_error).__name__}: {str(validation_error)[:500]}\n"
-                f"{diagnostic}\n"
-                "Invalid answer:\n"
-                f"{answer}"
-            )
-            repair_command = driver.build_format_repair(
-                worker, repair_prompt, getattr(command, "session", None),
-            )
-            if repair_command is None:
-                raise _FormatRepairUnavailable
-            repair_timeout = min(120, config.tasks.execute.timeout)
-            repair_process_kwargs = {
-                "timeout_seconds": repair_timeout,
-                "heartbeat_callback": heartbeat,
-            }
-            repair_stdin = getattr(repair_command, "stdin", None)
-            if repair_stdin is not None:
-                repair_process_kwargs["stdin_data"] = repair_stdin
-            repair_process = manager.build_exec_process(
-                container,
-                dict(worker.env),
-                repair_command.argv,
-                **repair_process_kwargs,
-            )
-            repair_started = time.perf_counter()
-            repair_result = None
-            try:
-                repair_process.start()
-                if cancellation is not None:
-                    cancellation.attach_process(repair_process)
-                repair_result = repair_process.communicate(timeout=repair_timeout + 15)
-            finally:
-                repair_duration_ms = int((time.perf_counter() - repair_started) * 1000)
-                repair_size = 0
-                if repair_result is not None:
-                    repair_size = len(
-                        (repair_result.stdout + repair_result.stderr).encode("utf-8")
-                    )
-                LOG.info(
-                    "cost component=format_repair size=%d duration_ms=%d",
-                    repair_size, repair_duration_ms,
-                )
-            if repair_result.cancelled or (
-                cancellation is not None and cancellation.is_cancelled
-            ):
-                raise _FormatRepairCancelled
-            if repair_result.returncode != 0 or repair_result.timed_out:
-                raise ValueError("format repair invocation failed")
-            repaired_answer = driver.extract_response_text(
-                repair_result.stdout, repair_result.stderr,
-            )
-            repaired = validate_execute_repair_payload(parse_json_output(repaired_answer))
-            repaired_data = repaired[1]
-            for required_key in ("finding", "acquired"):
-                if f'"{required_key}"' in answer and not _contains_key(
-                    repaired_data, required_key,
-                ):
-                    raise ValueError(
-                        f"format repair dropped {required_key} from the invalid answer"
-                    )
-            return repaired
-
         watch_dir = getattr(command, "watch_dir", None)
         process = manager.build_exec_process(
             container,
@@ -229,6 +141,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 else:
                     failure_reason = "process_error"
                 return "failed"
+            envelope_valid = False
             try:
                 answer = driver.extract_response_text(result.stdout, result.stderr)
 
@@ -246,27 +159,29 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     )
                     if getattr(config.tasks.execute, "format_retries", 0) <= 0:
                         raise initial_exc
+                    suffix = required_closing_delimiters(answer)
+                    if (
+                        "object/array closing delimiters are missing" not in diagnostic
+                        or suffix is None
+                    ):
+                        raise initial_exc
                     try:
-                        kind, data = repair_invalid_output(
-                            answer, diagnostic, initial_exc,
+                        kind, data = validate_execute_payload(
+                            parse_json_output(answer + suffix)
                         )
-                    except _FormatRepairCancelled:
-                        failure_reason = None
-                        return "failed"
-                    except _FormatRepairUnavailable as repair_exc:
+                    except (ValueError, KeyError, TypeError) as completion_exc:
                         LOG.warning(
-                            "execute format repair is unavailable for this execution mode "
-                            "project=%s step=%s",
-                            project.project.id, step.id,
+                            "execute delimiter completion failed project=%s step=%s "
+                            "error=%s:%s",
+                            project.project.id, step.id, type(completion_exc).__name__,
+                            str(completion_exc)[:200],
                         )
-                        raise initial_exc from repair_exc
-                    except Exception as repair_exc:
-                        LOG.warning(
-                            "execute format repair failed project=%s step=%s error=%s:%s",
-                            project.project.id, step.id, type(repair_exc).__name__,
-                            str(repair_exc)[:200],
-                        )
-                        raise initial_exc from repair_exc
+                        raise initial_exc from completion_exc
+                    LOG.info(
+                        "execute delimiter completion appended project=%s step=%s count=%d",
+                        project.project.id, step.id, len(suffix),
+                    )
+                envelope_valid = True
                 if kind == "rejected":
                     failure_reason = None
                     return "rejected"
@@ -382,13 +297,20 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 finished_successfully = True
                 failure_reason = None
                 return "success"
-            except (ValueError, KeyError, TypeError) as exc:
-                failure_reason = "invalid_output"
-                LOG.warning(
-                    "execute result parsing failed project=%s step=%s error=%s:%s stdout_len=%d",
-                    project.project.id, step.id, type(exc).__name__, str(exc)[:200],
-                    len(result.stdout) if result and result.stdout else 0,
-                )
+            except Exception as exc:
+                if envelope_valid:
+                    failure_reason = "result_persist_failed"
+                    LOG.warning(
+                        "execute result persistence failed project=%s step=%s error=%s:%s",
+                        project.project.id, step.id, type(exc).__name__, str(exc)[:200],
+                    )
+                else:
+                    failure_reason = "invalid_output"
+                    LOG.warning(
+                        "execute result parsing failed project=%s step=%s error=%s:%s stdout_len=%d",
+                        project.project.id, step.id, type(exc).__name__, str(exc)[:200],
+                        len(result.stdout) if result and result.stdout else 0,
+                    )
                 return "failed"
         finally:
             processing_duration_ms = int((time.perf_counter() - processing_started) * 1000)
