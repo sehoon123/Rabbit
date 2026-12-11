@@ -161,6 +161,12 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     if (
                         "object/array closing delimiters are missing" not in diagnostic
                         or suffix is None
+                        # One missing closer means the whole payload is already
+                        # closed and only the envelope terminator is absent, so
+                        # nothing below it can be incomplete. Two or more means
+                        # a structure was cut mid-way (for example inside an
+                        # array), where completion would silently understate it.
+                        or len(suffix) != 1
                     ):
                         raise initial_exc
                     try:
