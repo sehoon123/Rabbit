@@ -157,8 +157,6 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         "execute output validation diagnostic project=%s step=%s diagnostic=%s",
                         project.project.id, step.id, diagnostic,
                     )
-                    if getattr(config.tasks.execute, "format_retries", 0) <= 0:
-                        raise initial_exc
                     suffix = required_closing_delimiters(answer)
                     if (
                         "object/array closing delimiters are missing" not in diagnostic
@@ -324,30 +322,13 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
     finally:
         if not finished_successfully:
             try:
-                recovery_attempts = getattr(
-                    config.tasks.execute, "recovery_attempts", None,
-                )
-                abandon_at_failure_count = (
-                    recovery_attempts if failure_reason == "invalid_output" else None
-                )
-                released = client.release_step(
+                client.release_step(
                     project.project.id,
                     step.id,
                     worker.name,
                     identity,
                     "release-" + uuid.uuid4().hex,
                     failure_reason,
-                    abandon_at_failure_count,
                 )
-                released_step = getattr(released, "data", None)
-                if getattr(released_step, "abandoned", False):
-                    LOG.warning(
-                        "abandoned step after invalid output recovery limit "
-                        "project=%s step=%s failure_count=%s recovery_attempts=%s",
-                        project.project.id,
-                        step.id,
-                        getattr(released_step, "failure_count", None),
-                        recovery_attempts,
-                    )
             except Exception:
                 LOG.exception("execute claim release failed project=%s step=%s", project.project.id, step.id)

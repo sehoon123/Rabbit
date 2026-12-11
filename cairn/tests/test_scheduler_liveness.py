@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+import logging
 from types import SimpleNamespace
 
 from cairn.dispatcher.models import RunningTask
@@ -101,7 +102,7 @@ def _project():
         facts=[SimpleNamespace(id="f001", description="initial fact")],
         steps=[SimpleNamespace(
             id="s001", to=None, abandoned=False, worker=None, priority=1,
-            created_at="2026-01-01T00:00:00Z",
+            created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
         )],
         goals=[SimpleNamespace(id="g001", status="active")],
         hints=[],
@@ -116,6 +117,7 @@ def _loop(project, *, task_type: str) -> DispatcherLoop:
             name=f"{task_type}-worker", enabled=True, task_types=[task_type],
             max_running=1, priority=0,
         )],
+        tasks=SimpleNamespace(execute=SimpleNamespace(recovery_attempts=3)),
     )
     loop.client = SchedulerClient(project)
     loop.manager = object()
@@ -133,7 +135,33 @@ def _loop(project, *, task_type: str) -> DispatcherLoop:
     loop._last_starvation_at = {}
     loop._step_retry_count = {}
     loop._step_retry_at = {}
+    loop._retry_cap_warned_steps = set()
     return loop
+
+
+def test_execute_retry_cap_skips_automatic_dispatch_without_closing_step(caplog) -> None:
+    project = _project()
+    step = project.steps[0]
+    step.failure_count = 3
+    step.failure_reason = "invalid_output"
+    loop = _loop(project, task_type="execute")
+
+    with caplog.at_level(logging.WARNING, logger="cairn.dispatcher.scheduler.loop"):
+        loop._dispatch()
+        loop._dispatch()
+
+    assert loop.client.step_claims == 0
+    assert step.to is None
+    assert step.abandoned is False
+    assert step.worker is None
+    messages = [
+        record.message for record in caplog.records
+        if "automatic execute retry cap reached" in record.message
+    ]
+    assert messages == [
+        "automatic execute retry cap reached project=project-1 step=s001 "
+        "failure_count=3 reason=invalid_output"
+    ]
 
 
 def test_starvation_dispatches_decide_after_unchanged_signature_and_obeys_cooldown(

@@ -56,6 +56,7 @@ class DispatcherLoop:
         self._last_starvation_at: dict[str, float] = {}
         self._step_retry_count: dict[str, int] = {}
         self._step_retry_at: dict[str, float] = {}
+        self._retry_cap_warned_steps: set[tuple[str, str]] = set()
 
     def close(self) -> None:
         self.executor.shutdown(wait=True)
@@ -431,7 +432,23 @@ class DispatcherLoop:
                         starvation_times[summary.id] = now
                     capacity -= 1
                     continue
+            warned_steps = getattr(self, "_retry_cap_warned_steps", set())
+            self._retry_cap_warned_steps = warned_steps
+            recovery_attempts = self.config.tasks.execute.recovery_attempts
             for step in sorted(claimable, key=lambda item: (-item.priority, item.created_at)):
+                failure_count = getattr(step, "failure_count", None) or 0
+                step_key = (summary.id, step.id)
+                if failure_count >= recovery_attempts:
+                    if step_key not in warned_steps:
+                        LOG.warning(
+                            "automatic execute retry cap reached project=%s step=%s "
+                            "failure_count=%d reason=%s",
+                            summary.id, step.id, failure_count,
+                            getattr(step, "failure_reason", None),
+                        )
+                        warned_steps.add(step_key)
+                    continue
+                warned_steps.discard(step_key)
                 if (
                     capacity <= 0
                     or not scheduling_allowed

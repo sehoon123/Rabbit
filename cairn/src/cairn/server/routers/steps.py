@@ -136,18 +136,26 @@ def claim_step(project_id: str, step_id: str, body: WorkerRequest, response: Res
         return step_model(conn, _step(conn, project_id, step_id))
 
 
+def _refresh_execution_lease(conn, execution_id: str, now: str):
+    updated = conn.execute(
+        "UPDATE executions SET status='running',started_at=COALESCE(started_at,?),lease_expires_at=? "
+        "WHERE id=? AND status IN ('claimed','running')",
+        (now, lease_time(), execution_id),
+    )
+    if updated.rowcount != 1:
+        raise HTTPException(409, "Execution identity is stale")
+
+
 @router.post("/projects/{project_id}/steps/{step_id}/heartbeat", response_model=Step)
 def heartbeat_step(project_id: str, step_id: str, body: WorkerRequest, request: Request, response: Response):
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = get_execution(conn, project_id, step_id, execution_id)
         if row["generation"] != generation or row["worker"] != body.worker or row["status"] not in {"claimed", "running"}:
             raise HTTPException(409, "Execution identity is stale")
         now = utcnow()
-        conn.execute(
-            "UPDATE executions SET status='running',started_at=COALESCE(started_at,?),lease_expires_at=? WHERE id=?",
-            (now, lease_time(), execution_id),
-        )
+        _refresh_execution_lease(conn, execution_id, now)
         conn.execute(
             "UPDATE steps SET last_heartbeat_at=? WHERE project_id=? AND id=?", (now, project_id, step_id)
         )
@@ -178,16 +186,8 @@ def release_step(project_id: str, step_id: str, body: ReleaseStepRequest, reques
         if body.failure_reason:
             conn.execute(
                 "UPDATE steps SET failure_count=COALESCE(failure_count,0)+1,failure_reason=?,"
-                "abandoned=CASE WHEN ? IS NOT NULL "
-                "AND COALESCE(failure_count,0)+1>=? THEN 1 ELSE abandoned END,"
                 "worker=NULL,last_heartbeat_at=NULL WHERE project_id=? AND id=?",
-                (
-                    body.failure_reason,
-                    body.abandon_at_failure_count,
-                    body.abandon_at_failure_count,
-                    project_id,
-                    step_id,
-                ),
+                (body.failure_reason, project_id, step_id),
             )
         else:
             conn.execute(
@@ -201,6 +201,7 @@ def release_step(project_id: str, step_id: str, body: ReleaseStepRequest, reques
 def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, request: Request):
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = get_execution(conn, project_id, step_id, execution_id)
         if row["generation"] != generation or row["status"] not in {"claimed", "running"}:
             raise HTTPException(409, "Execution identity is stale")
@@ -242,6 +243,7 @@ def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, reques
 def finish_step(project_id: str, step_id: str, body: FinishStepRequest, request: Request, response: Response):
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = get_execution(conn, project_id, step_id, execution_id)
         if row["generation"] != generation or row["status"] not in {"claimed", "running"}:
             raise HTTPException(409, "Execution identity is stale")

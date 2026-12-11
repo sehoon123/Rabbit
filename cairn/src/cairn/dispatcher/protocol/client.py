@@ -163,13 +163,10 @@ class CairnClient:
         identity: ExecuteIdentity,
         idempotency_key: str,
         failure_reason: str | None = None,
-        abandon_at_failure_count: int | None = None,
     ) -> ApiResult:
         body = {"worker": worker}
         if failure_reason is not None:
             body["failure_reason"] = failure_reason
-        if abandon_at_failure_count is not None:
-            body["abandon_at_failure_count"] = abandon_at_failure_count
         return self._typed(self._request_json(
             "POST", f"/projects/{project_id}/steps/{step_id}/release", body,
             identity.request_headers() | {"Idempotency-Key": idempotency_key},

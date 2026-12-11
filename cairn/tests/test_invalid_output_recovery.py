@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -23,15 +24,31 @@ from cairn.dispatcher.workers.adapters.pi import PiDriver
 CAIRN_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_finding_extra_key_error_names_offending_key() -> None:
-    with pytest.raises(ValueError, match=r"unsupported keys: acquired"):
+def test_finding_sibling_acquired_is_normalized_into_data() -> None:
+    kind, data = validate_execute_payload(
+        {
+            "description": "Synthetic observation.",
+            "finding": {
+                "title": "Synthetic finding",
+                "description": "Synthetic description.",
+                "acquired": {"type": "credential"},
+            },
+        }
+    )
+
+    assert kind == "fact"
+    assert data["finding"]["data"]["acquired"] == {"type": "credential"}
+
+
+def test_finding_unknown_key_error_names_offending_key() -> None:
+    with pytest.raises(ValueError, match=r"unsupported keys: unexpected"):
         validate_execute_payload(
             {
                 "description": "Synthetic observation.",
                 "finding": {
                     "title": "Synthetic finding",
                     "description": "Synthetic description.",
-                    "acquired": {"type": "credential"},
+                    "unexpected": True,
                 },
             }
         )
@@ -111,7 +128,7 @@ def test_delimiter_completion_rejects_mid_string_and_mismatched_delimiter() -> N
 def test_local_dispatch_example_loads_execute_recovery_settings() -> None:
     config = DispatchConfig.load(CAIRN_ROOT / "dispatch.local.example.yaml")
 
-    assert config.tasks.execute.format_retries == 1
+    assert not hasattr(config.tasks.execute, "format_retries")
     assert config.tasks.execute.recovery_attempts == 3
 
 
@@ -179,21 +196,11 @@ class _ExecuteDriver:
 class _RecoveryClient:
     def __init__(self, failure_count: int = 0) -> None:
         self.failure_count = failure_count
-        self.releases: list[tuple[str | None, int | None]] = []
+        self.releases: list[str | None] = []
 
     def release_step(self, *args):
-        failure_reason, abandon_at_failure_count = args[-2:]
-        self.releases.append((failure_reason, abandon_at_failure_count))
-        return SimpleNamespace(
-            ok=True,
-            data=SimpleNamespace(
-                failure_count=self.failure_count,
-                abandoned=(
-                    abandon_at_failure_count is not None
-                    and self.failure_count >= abandon_at_failure_count
-                ),
-            ),
-        )
+        self.releases.append(args[-1])
+        return SimpleNamespace(ok=True)
 
     def publish_fact(self, *args, **kwargs):
         return SimpleNamespace(ok=True, data=SimpleNamespace(id="fact-1"))
@@ -208,15 +215,11 @@ class _RecoveryClient:
         return SimpleNamespace(ok=True, status_code=201)
 
 
-def _execute_config(*, format_retries: int, recovery_attempts: int):
+def _execute_config(*, recovery_attempts: int):
     return SimpleNamespace(
         runtime=SimpleNamespace(prompt_group="mock", execution="local"),
         tasks=SimpleNamespace(
-            execute=SimpleNamespace(
-                timeout=300,
-                format_retries=format_retries,
-                recovery_attempts=recovery_attempts,
-            )
+            execute=SimpleNamespace(timeout=300, recovery_attempts=recovery_attempts)
         ),
     )
 
@@ -230,12 +233,12 @@ def _execute_args():
     )
 
 
-def _run_execute(monkeypatch, answer: str, client, *, format_retries: int = 1) -> tuple[str, _OutputManager]:
+def _run_execute(monkeypatch, answer: str, client) -> tuple[str, _OutputManager]:
     manager = _OutputManager(answer)
     monkeypatch.setattr(execute_task, "get_driver", lambda *args: _ExecuteDriver())
     project, graph, step, worker = _execute_args()
     outcome = execute_task.run_execute_task(
-        _execute_config(format_retries=format_retries, recovery_attempts=3),
+        _execute_config(recovery_attempts=3),
         client,
         manager,
         project,
@@ -270,31 +273,15 @@ def test_completed_text_that_fails_schema_is_not_accepted(monkeypatch) -> None:
     )
 
     assert outcome == "failed"
-    assert client.releases == [("invalid_output", 3)]
+    assert client.releases == ["invalid_output"]
 
 
-def test_format_retries_zero_disables_delimiter_completion(monkeypatch) -> None:
-    client = _RecoveryClient(failure_count=1)
-    outcome, manager = _run_execute(
-        monkeypatch,
-        '{"accepted":true,"data":{"description":"synthetic"}',
-        client,
-        format_retries=0,
-    )
-
-    assert outcome == "failed"
-    assert manager.timeouts == [300]
-    assert client.releases == [("invalid_output", 3)]
-
-
-def test_invalid_output_at_recovery_limit_abandons_step(monkeypatch) -> None:
+def test_invalid_output_release_has_no_abandonment_parameter(monkeypatch) -> None:
     client = _RecoveryClient(failure_count=3)
-    outcome, _ = _run_execute(
-        monkeypatch, '{"accepted":true', client, format_retries=0,
-    )
+    outcome, _ = _run_execute(monkeypatch, '{"accepted":true', client)
 
     assert outcome == "failed"
-    assert client.releases == [("invalid_output", 3)]
+    assert client.releases == ["invalid_output"]
 
 
 def test_pi_rejects_length_stop() -> None:
@@ -327,14 +314,19 @@ def test_persistence_value_error_does_not_consume_invalid_output_budget(monkeypa
     )
 
     assert outcome == "failed"
-    assert client.releases == [("result_persist_failed", None)]
+    assert client.releases == ["result_persist_failed"]
 
 
-def test_format_retries_rejects_more_than_one_attempt() -> None:
-    with pytest.raises(ValueError, match="less than or equal to 1"):
-        ExecuteTaskConfig.model_validate(
-            {"timeout": 300, "format_retries": 2, "recovery_attempts": 3}
+def test_format_retries_is_ignored_with_deprecation_warning(caplog) -> None:
+    with caplog.at_level("WARNING", logger="cairn.dispatcher.config"):
+        config = ExecuteTaskConfig.model_validate(
+            {"timeout": 300, "format_retries": 0, "recovery_attempts": 3}
         )
+
+    assert not hasattr(config, "format_retries")
+    assert config.recovery_attempts == 3
+    assert "deprecated execute task config keys: format_retries" in caplog.text
+    assert all(record.levelno < logging.ERROR for record in caplog.records)
 
 
 def test_unknown_execute_config_key_logs_error_with_effective_default(caplog) -> None:

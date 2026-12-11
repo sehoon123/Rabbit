@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
@@ -46,7 +47,6 @@ def test_stale_release_cannot_abandon_a_newer_claim(tmp_path, monkeypatch) -> No
             json={
                 "worker": "A",
                 "failure_reason": "invalid_output",
-                "abandon_at_failure_count": 2,
             },
             headers=identity_a | {"Idempotency-Key": "release-A"},
         )
@@ -65,7 +65,6 @@ def test_stale_release_cannot_abandon_a_newer_claim(tmp_path, monkeypatch) -> No
             json={
                 "worker": "A",
                 "failure_reason": "invalid_output",
-                "abandon_at_failure_count": 2,
             },
             headers=identity_a | {"Idempotency-Key": "stale-release-A"},
         )
@@ -91,6 +90,94 @@ def test_stale_release_cannot_abandon_a_newer_claim(tmp_path, monkeypatch) -> No
         assert finished.json()["to"] == fact.json()["id"]
         assert finished.json()["concluded_at"] is not None
         assert finished.json()["abandoned"] is False
+
+
+def test_heartbeat_cannot_revive_execution_released_after_identity_read(tmp_path, monkeypatch) -> None:
+    with _client(tmp_path, monkeypatch) as client:
+        project_id = client.post(
+            "/projects", json={"title": "p", "origin": "o", "goal": "g"},
+        ).json()["project"]["id"]
+        step_id = client.post(
+            f"/projects/{project_id}/steps",
+            json={"from": ["origin"], "description": "work", "creator": "planner"},
+        ).json()["id"]
+        claim = client.post(
+            f"/projects/{project_id}/steps/{step_id}/claim", json={"worker": "A"},
+        )
+        execution_id = claim.headers["x-rabbit-execution-id"]
+        with db.get_conn() as conn:
+            original_lease = conn.execute(
+                "SELECT lease_expires_at FROM executions WHERE id=?", (execution_id,),
+            ).fetchone()[0]
+
+        identity_read = threading.Event()
+        release_committed = threading.Event()
+        first_execution_read = True
+        read_lock = threading.Lock()
+        original_get_execution = steps_router.get_execution
+        original_get_conn = db.get_conn
+        connection_count = 0
+        connection_lock = threading.Lock()
+
+        class UnlockedHeartbeatConnection:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, parameters=()):
+                if sql == "BEGIN IMMEDIATE":
+                    return self._conn.execute("SELECT 1")
+                return self._conn.execute(sql, parameters)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        @contextmanager
+        def interleaving_connections():
+            nonlocal connection_count
+            with original_get_conn() as conn:
+                with connection_lock:
+                    connection_count += 1
+                    is_heartbeat = connection_count == 1
+                yield UnlockedHeartbeatConnection(conn) if is_heartbeat else conn
+
+        def paused_get_execution(conn, *args):
+            nonlocal first_execution_read
+            row = original_get_execution(conn, *args)
+            with read_lock:
+                pause = first_execution_read
+                first_execution_read = False
+            if pause:
+                identity_read.set()
+                assert release_committed.wait(timeout=5)
+            return row
+
+        monkeypatch.setattr(db, "get_conn", interleaving_connections)
+        monkeypatch.setattr(steps_router, "get_execution", paused_get_execution)
+        heartbeats = []
+        heartbeat_thread = threading.Thread(target=lambda: heartbeats.append(client.post(
+            f"/projects/{project_id}/steps/{step_id}/heartbeat",
+            json={"worker": "A"},
+            headers=_identity(claim) | {"Idempotency-Key": "heartbeat-A"},
+        )))
+        heartbeat_thread.start()
+        assert identity_read.wait(timeout=5)
+
+        released = client.post(
+            f"/projects/{project_id}/steps/{step_id}/release",
+            json={"worker": "A", "failure_reason": "invalid_output"},
+            headers=_identity(claim) | {"Idempotency-Key": "release-A"},
+        )
+        assert released.status_code == 200
+        release_committed.set()
+        heartbeat_thread.join(timeout=5)
+
+        assert not heartbeat_thread.is_alive()
+        assert heartbeats[0].status_code == 409
+        with original_get_conn() as conn:
+            execution = conn.execute(
+                "SELECT status,lease_expires_at FROM executions WHERE id=?", (execution_id,),
+            ).fetchone()
+        assert dict(execution) == {"status": "failed", "lease_expires_at": original_lease}
 
 
 def test_release_guard_and_writes_block_a_concurrent_claim(tmp_path, monkeypatch) -> None:
@@ -125,7 +212,6 @@ def test_release_guard_and_writes_block_a_concurrent_claim(tmp_path, monkeypatch
                 json={
                     "worker": "A",
                     "failure_reason": "invalid_output",
-                    "abandon_at_failure_count": 3,
                 },
                 headers=_identity(claim_a) | {"Idempotency-Key": "release-A"},
             )),
@@ -164,7 +250,7 @@ def test_release_guard_and_writes_block_a_concurrent_claim(tmp_path, monkeypatch
         assert dict(execution_b) == {"status": "claimed", "worker": "B"}
 
 
-def test_claim_waits_for_abandoning_release_and_then_returns_conflict(tmp_path, monkeypatch) -> None:
+def test_claim_waits_for_release_and_then_succeeds(tmp_path, monkeypatch) -> None:
     with _client(tmp_path, monkeypatch) as client:
         project_id = client.post(
             "/projects", json={"title": "p", "origin": "o", "goal": "g"},
@@ -196,7 +282,6 @@ def test_claim_waits_for_abandoning_release_and_then_returns_conflict(tmp_path, 
             json={
                 "worker": "A",
                 "failure_reason": "invalid_output",
-                "abandon_at_failure_count": 1,
             },
             headers=_identity(claim_a) | {"Idempotency-Key": "release-A"},
         )))
@@ -216,8 +301,8 @@ def test_claim_waits_for_abandoning_release_and_then_returns_conflict(tmp_path, 
         assert not release_thread.is_alive()
         assert not claim_thread.is_alive()
         assert releases[0].status_code == 200
-        assert releases[0].json()["abandoned"] is True
-        assert claims[0].status_code == 409
+        assert releases[0].json()["abandoned"] is False
+        assert claims[0].status_code == 200
         with db.get_conn() as conn:
             step = conn.execute(
                 "SELECT abandoned,worker FROM steps WHERE project_id=? AND id=?",
@@ -228,8 +313,8 @@ def test_claim_waits_for_abandoning_release_and_then_returns_conflict(tmp_path, 
                 "AND status IN ('claimed','running')",
                 (project_id, step_id),
             ).fetchone()[0]
-        assert dict(step) == {"abandoned": 1, "worker": None}
-        assert live_executions == 0
+        assert dict(step) == {"abandoned": 0, "worker": "B"}
+        assert live_executions == 1
 
 
 def test_same_worker_overlapping_release_gets_new_live_execution(tmp_path, monkeypatch) -> None:
@@ -265,7 +350,6 @@ def test_same_worker_overlapping_release_gets_new_live_execution(tmp_path, monke
             json={
                 "worker": "A",
                 "failure_reason": "invalid_output",
-                "abandon_at_failure_count": 3,
             },
             headers=_identity(claim_a) | {"Idempotency-Key": "release-A"},
         )))
@@ -328,7 +412,6 @@ def test_release_refuses_an_expired_execution_lease(tmp_path, monkeypatch) -> No
             json={
                 "worker": "A",
                 "failure_reason": "invalid_output",
-                "abandon_at_failure_count": 1,
             },
             headers=_identity(claim) | {"Idempotency-Key": "release-expired-A"},
         )
@@ -346,7 +429,7 @@ def test_release_refuses_an_expired_execution_lease(tmp_path, monkeypatch) -> No
         assert dict(step) == {"worker": "A", "failure_count": None, "abandoned": 0}
 
 
-def test_release_abandons_at_failure_limit_in_same_response(tmp_path, monkeypatch) -> None:
+def test_mixed_failures_leave_step_open_and_claimable(tmp_path, monkeypatch) -> None:
     with _client(tmp_path, monkeypatch) as client:
         project_id = client.post(
             "/projects", json={"title": "p", "origin": "o", "goal": "g"},
@@ -355,21 +438,28 @@ def test_release_abandons_at_failure_limit_in_same_response(tmp_path, monkeypatc
             f"/projects/{project_id}/steps",
             json={"from": ["origin"], "description": "work", "creator": "planner"},
         ).json()["id"]
-        claim = client.post(
-            f"/projects/{project_id}/steps/{step_id}/claim", json={"worker": "A"},
-        )
 
-        released = client.post(
-            f"/projects/{project_id}/steps/{step_id}/release",
-            json={
-                "worker": "A",
-                "failure_reason": "invalid_output",
-                "abandon_at_failure_count": 1,
-            },
-            headers=_identity(claim) | {"Idempotency-Key": "release-A"},
-        )
+        for index, reason in enumerate(
+            ("result_persist_failed", "timeout", "invalid_output"), start=1,
+        ):
+            claim = client.post(
+                f"/projects/{project_id}/steps/{step_id}/claim",
+                json={"worker": f"worker-{index}"},
+            )
+            assert claim.status_code == 200
+            released = client.post(
+                f"/projects/{project_id}/steps/{step_id}/release",
+                json={"worker": f"worker-{index}", "failure_reason": reason},
+                headers=_identity(claim) | {"Idempotency-Key": f"release-{index}"},
+            )
+            assert released.status_code == 200
+            assert released.json()["failure_count"] == index
+            assert released.json()["abandoned"] is False
 
-        assert released.status_code == 200
-        assert released.json()["failure_count"] == 1
-        assert released.json()["abandoned"] is True
-        assert released.json()["worker"] is None
+        explicit_claim = client.post(
+            f"/projects/{project_id}/steps/{step_id}/claim",
+            json={"worker": "operator"},
+        )
+        assert explicit_claim.status_code == 200
+        assert explicit_claim.json()["abandoned"] is False
+        assert explicit_claim.json()["worker"] == "operator"

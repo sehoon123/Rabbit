@@ -191,7 +191,6 @@ class WorkerRequest(BaseModel):
 
 class ReleaseStepRequest(WorkerRequest):
     failure_reason: str | None = Field(default=None, max_length=256)
-    abandon_at_failure_count: int | None = Field(default=None, ge=0)
 
 
 class DecideClaimRequest(WorkerRequest):

@@ -183,6 +183,7 @@ def heartbeat_decide(project_id: str, request: Request, response: Response):
     if not execution_id or not generation or not generation.isdigit():
         raise HTTPException(409, "Execution identity required")
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         project = get_project(conn, project_id)
         execution = conn.execute(
             "SELECT * FROM executions WHERE id=? AND project_id=? AND kind='decide'",
@@ -196,11 +197,13 @@ def heartbeat_decide(project_id: str, request: Request, response: Response):
         ):
             raise HTTPException(409, "Decision identity is stale")
         now = utcnow()
-        conn.execute(
+        updated_execution = conn.execute(
             "UPDATE executions SET status='running',started_at=COALESCE(started_at,?),"
-            "lease_expires_at=? WHERE id=?",
+            "lease_expires_at=? WHERE id=? AND status IN ('claimed','running')",
             (now, lease_time(), execution_id),
         )
+        if updated_execution.rowcount != 1:
+            raise HTTPException(409, "Decision identity is stale")
         conn.execute(
             "UPDATE projects SET decide_last_heartbeat_at=? WHERE id=?", (now, project_id)
         )

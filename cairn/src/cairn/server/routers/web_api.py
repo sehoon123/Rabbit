@@ -1099,8 +1099,9 @@ def conclude_step_api(project_id: str, step_id: str, body: ConcludeBody, request
     from cairn.server.routers.steps import _identity, get_execution, step_model, _step, lease_time, utcnow
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = get_execution(conn, project_id, step_id, execution_id)
-        if row["generation"] != generation:
+        if row["generation"] != generation or row["status"] not in {"claimed", "running"}:
             raise HTTPException(409, "Execution identity is stale")
         now = utcnow()
         # Publish the fact
@@ -1115,10 +1116,13 @@ def conclude_step_api(project_id: str, step_id: str, body: ConcludeBody, request
             "UPDATE steps SET to_fact_id=?, concluded_at=? WHERE project_id=? AND id=?",
             (fact_id, now, project_id, step_id),
         )
-        conn.execute(
-            "UPDATE executions SET status='succeeded', finished_at=? WHERE id=?",
+        updated = conn.execute(
+            "UPDATE executions SET status='succeeded', finished_at=? "
+            "WHERE id=? AND status IN ('claimed','running')",
             (now, execution_id),
         )
+        if updated.rowcount != 1:
+            raise HTTPException(409, "Execution identity is stale")
         return step_model(conn, _step(conn, project_id, step_id))
 
 

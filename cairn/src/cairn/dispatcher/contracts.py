@@ -239,6 +239,9 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
     if finding is not None:
         if not isinstance(finding, dict):
             raise ValueError("finding must be an object")
+        finding = dict(finding)
+        has_sibling_acquired = "acquired" in finding
+        sibling_acquired = finding.pop("acquired", None)
         allowed_finding_keys = {
             "title", "description", "severity", "kind", "data",
             "verification", "verification_detail",
@@ -261,6 +264,9 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
         structured_data = finding.get("data", {})
         if not isinstance(structured_data, dict):
             raise ValueError("finding.data must be an object")
+        structured_data = dict(structured_data)
+        if has_sibling_acquired and "acquired" not in structured_data:
+            structured_data["acquired"] = sibling_acquired
         validated_finding = {
             "title": _non_empty_string(finding["title"], "finding.title"),
             "description": _non_empty_string(finding["description"], "finding.description"),
