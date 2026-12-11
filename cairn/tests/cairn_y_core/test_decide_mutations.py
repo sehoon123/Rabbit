@@ -305,3 +305,21 @@ def test_nonzero_decide_process_logs_bounded_diagnostics(
     assert f"stderr_len={len('subprocess failed: ' + SENTINEL_STDERR_SECRET)}" in message
     assert SENTINEL_STDERR_SECRET not in message
     assert client.released == [("project-1", "planner-1")]
+
+
+def test_mutation_diagnostic_bounds_model_supplied_ids():
+    """A model-authored value must not reach the log through an id field.
+
+    sub_goals have no graph validator and complete_goal returns before
+    validation runs, so those ids are raw model output. Only the shapes this
+    module emits may be echoed.
+    """
+    from cairn.dispatcher.tasks import decide as decide_task
+
+    echo = decide_task._log_token
+    for legitimate in ("g001", "s014", "f001", "proj_012", "steps[0]",
+                       "step_updates[12]", "sub_goals[3]", "-"):
+        assert echo(legitimate) == legitimate
+    for hostile in ("password=hunter2", "https://user:pw@host/x",
+                    "../../etc/passwd", "line\nbreak", "a" * 300, ""):
+        assert echo(hostile) == "<unexpected>"

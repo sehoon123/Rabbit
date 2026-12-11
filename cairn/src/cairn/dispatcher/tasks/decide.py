@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 
 from cairn.dispatcher.contracts import parse_json_output, validate_decide_payload
 from cairn.dispatcher.prompting import format_fact_ids, format_open_steps, load_prompt, render_prompt
@@ -14,6 +15,19 @@ LOG = logging.getLogger(__name__)
 DECIDE_NO_PROGRESS_SECONDS = 900.0
 DECIDE_MAX_SECONDS = 1800.0
 
+# Only the shapes this module itself emits reach the log. Model-authored ids are
+# NOT all graph-validated (sub_goals have no validator and complete_goal returns
+# before validation runs), so an id field can carry arbitrary text; anything
+# unexpected is replaced rather than echoed.
+_LOG_TOKEN = re.compile(
+    r"(?:[gsf]\d{1,9}|proj_\d{1,9}|(?:steps|step_updates|sub_goals)\[\d{1,3}\]|-)"
+)
+
+
+def _log_token(value: object) -> str:
+    text = str(value)
+    return text if _LOG_TOKEN.fullmatch(text) else "<unexpected>"
+
 
 def _mutation_failed(response, project_id: str, operation: str, **context) -> bool:
     if response.ok:
@@ -21,7 +35,7 @@ def _mutation_failed(response, project_id: str, operation: str, **context) -> bo
     LOG.warning(
         "decide mutation failed project=%s op=%s %s status=%s",
         project_id, operation, " ".join(
-            f"{key}={str(value)[:200]}" for key, value in context.items()
+            f"{key}={_log_token(value)}" for key, value in context.items()
         ), getattr(response, "status_code", None),
     )
     return True
