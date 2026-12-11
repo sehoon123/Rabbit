@@ -265,8 +265,15 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
         if not isinstance(structured_data, dict):
             raise ValueError("finding.data must be an object")
         structured_data = dict(structured_data)
-        if has_sibling_acquired and "acquired" not in structured_data:
-            structured_data["acquired"] = sibling_acquired
+        if has_sibling_acquired:
+            if "acquired" not in structured_data:
+                structured_data["acquired"] = sibling_acquired
+            elif structured_data["acquired"] != sibling_acquired:
+                # A misplaced key is recoverable; two disagreeing records are not.
+                raise ValueError(
+                    "finding.acquired and finding.data.acquired disagree; "
+                    "keep exactly one"
+                )
         validated_finding = {
             "title": _non_empty_string(finding["title"], "finding.title"),
             "description": _non_empty_string(finding["description"], "finding.description"),
