@@ -47,15 +47,11 @@ If the Step was a check, also include `test_result` and `test` inside `data`:
 - `inconclusive`: the check did not answer the question; name the missing evidence.
 - `execution_error`: a broken execution premise prevented a valid result; name it (such as session expiry, tool failure, or environment). Never report an execution error as a valid negative result.
 
-Return with a durable structured Finding discovered during the search:
+Return with a durable structured Finding discovered during the search. If this step acquired a credential, token, session, key, or access, `acquired` belongs inside `finding.data`, never beside `data`; use this complete envelope:
 ```json
-{"accepted": true, "data": {"description": "...", "finding": {"kind": "security_vulnerability", "title": "SQL Injection in /api/login", "severity": "high", "description": "...", "data": {"endpoint": "https://example.test/api/login", "vulnerability_class": "sql_injection", "input_point": "username"}}}}
+{"accepted": true, "data": {"description": "...", "finding": {"kind": "security_vulnerability", "title": "SQL Injection in /api/login", "severity": "high", "description": "...", "data": {"endpoint": "https://example.test/api/login", "vulnerability_class": "sql_injection", "input_point": "username", "acquired": {"type": "credential", "scope": "database", "value_ref": "<fact or artifact id>"}}}}}
 ```
-If this step acquired a credential, token, session, key, or access, include it in the Finding data as:
-```json
-"acquired": {"type": "credential", "scope": "database", "value_ref": "<fact or artifact id>"}
-```
-Use one of `credential`, `token`, `session`, `host_access`, `key`, `exploit`, or `other` for `type` (`host_access` represents acquired access). `value_ref` must be a Fact ID or artifact ID that points to the acquired data. Never put a plaintext credential, token, session value, or key in `value_ref`.
+Use one of `credential`, `token`, `session`, `host_access`, `key`, `exploit`, or `other` for `type` (`host_access` represents acquired access). `value_ref` must be a Fact ID or artifact ID that points to the acquired data. Never put a plaintext credential, token, session value, or key in `value_ref`. Before answering, verify that the complete outer envelope closes.
 
 # Context
 ## Graph

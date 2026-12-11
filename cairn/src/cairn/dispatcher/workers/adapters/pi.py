@@ -71,6 +71,22 @@ class PiDriver(WorkerDriver):
             )
         return DriverResult(argv=self._container_argv(worker, prompt, session, tools="read"), session=session)
 
+    def build_format_repair(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
+        watch_dir = self._session_dir(worker) if self.local else None
+        if self.local and self._has_custom_provider(worker):
+            return DriverResult(
+                argv=self._custom_local_argv(worker, prompt, session, tools=""),
+                session=session,
+                watch_dir=watch_dir,
+            )
+        if self.local:
+            return DriverResult(
+                argv=self._local_argv(worker, prompt, session, tools=""),
+                session=session,
+                watch_dir=watch_dir,
+            )
+        return DriverResult(argv=self._container_argv(worker, prompt, session, tools=""), session=session)
+
     def _custom_local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Local mode with custom provider: write models.json, run pi with --provider cairn."""
         env = worker.env

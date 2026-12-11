@@ -67,15 +67,11 @@ If the Step was a check, also include `test_result` and `test` inside `data`:
   - `execution_error`: a broken execution premise (session expiry, tool failure, environment). Never report this as a valid negative result.
 - A uniform error wall — one status code, one body, one length on every probed path — is routing evidence, not absence of service. If your strongest observation is a wall of one error class over a candidate list, `test_result` is `inconclusive` with the wall named, never `not_observed`. Phrase `test.question` as the open capability question ("what service is reachable on this port?"), not a closed list of paths you happened to try.
 
-Return with a durable structured Finding discovered during the search:
+Return with a durable structured Finding discovered during the search. If this step acquired a credential, token, session, key, or access, `acquired` belongs inside `finding.data`, never beside `data`; use this complete envelope:
 ```json
-{"accepted": true, "data": {"description": "...", "finding": {"kind": "security_vulnerability", "title": "SQL Injection in /api/login", "severity": "high", "description": "...", "data": {"endpoint": "https://example.test/api/login", "vulnerability_class": "sql_injection", "input_point": "username"}}}}
+{"accepted": true, "data": {"description": "...", "finding": {"kind": "security_vulnerability", "title": "SQL Injection in /api/login", "severity": "high", "description": "...", "data": {"endpoint": "https://example.test/api/login", "vulnerability_class": "sql_injection", "input_point": "username", "acquired": {"type": "credential", "scope": "database", "value_ref": "<fact or artifact id>"}}}}}
 ```
-If this step acquired a credential, token, session, key, or access, include it in the Finding data as:
-```json
-"acquired": {"type": "credential", "scope": "database", "value_ref": "<fact or artifact id>"}
-```
-Use one of `credential`, `token`, `session`, `host_access`, `key`, `exploit`, or `other` for `type` (`host_access` represents acquired access). `value_ref` must be a Fact ID or artifact ID that points to the acquired data. Never put a plaintext credential, token, session value, or key in `value_ref`.
+Use one of `credential`, `token`, `session`, `host_access`, `key`, `exploit`, or `other` for `type` (`host_access` represents acquired access). `value_ref` must be a Fact ID or artifact ID that points to the acquired data. Never put a plaintext credential, token, session value, or key in `value_ref`. Before answering, verify that the complete outer envelope closes.
 
 # Context
 ## Graph

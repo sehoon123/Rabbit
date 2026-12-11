@@ -16,6 +16,8 @@ tasks:
     max_steps: 3
   execute:
     timeout: 900
+    format_retries: 1
+    recovery_attempts: 3
 
 local:
   workspace_root: .rabbit/workspaces

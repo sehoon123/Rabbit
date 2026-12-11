@@ -5,6 +5,7 @@ import time
 import uuid
 
 from cairn.dispatcher.contracts import parse_json_output, validate_execute_payload
+from cairn.dispatcher.output_parser import serialization_diagnostic
 from cairn.dispatcher.prompting import detect_goal_mode, load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.workers.registry import get_driver
@@ -108,6 +109,56 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     project.project.id, step.id, response.status_code,
                 )
 
+        def repair_invalid_output(answer: str, diagnostic: str):
+            repair_prompt = (
+                "Repair the invalid JSON answer below. Preserve its meaning and evidence, "
+                "but return only one raw JSON object that passes the required envelope and schema. "
+                "Do not add commentary or Markdown fences.\n"
+                f"{diagnostic}\n"
+                "Invalid answer:\n"
+                f"{answer}"
+            )
+            repair_command = driver.build_format_repair(
+                worker, repair_prompt, getattr(command, "session", None),
+            )
+            repair_timeout = min(120, config.tasks.execute.timeout)
+            repair_process = manager.build_exec_process(
+                container,
+                dict(worker.env),
+                repair_command.argv,
+                timeout_seconds=repair_timeout,
+                heartbeat_callback=heartbeat,
+            )
+            repair_started = time.perf_counter()
+            repair_result = None
+            try:
+                repair_process.start()
+                if cancellation is not None:
+                    cancellation.attach_process(repair_process)
+                repair_result = repair_process.communicate(timeout=repair_timeout + 15)
+            finally:
+                repair_duration_ms = int((time.perf_counter() - repair_started) * 1000)
+                repair_size = 0
+                if repair_result is not None:
+                    repair_size = len(
+                        (repair_result.stdout + repair_result.stderr).encode("utf-8")
+                    )
+                LOG.info(
+                    "cost component=format_repair size=%d duration_ms=%d",
+                    repair_size, repair_duration_ms,
+                )
+            if (
+                repair_result.returncode != 0
+                or repair_result.timed_out
+                or repair_result.cancelled
+                or (cancellation is not None and cancellation.is_cancelled)
+            ):
+                raise ValueError("format repair invocation failed")
+            repaired_answer = driver.extract_response_text(
+                repair_result.stdout, repair_result.stderr,
+            )
+            return validate_execute_payload(parse_json_output(repaired_answer))
+
         watch_dir = getattr(command, "watch_dir", None)
         process = manager.build_exec_process(
             container,
@@ -141,7 +192,26 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     failure_reason = "process_error"
                 return "failed"
             try:
-                kind, data = validate_execute_payload(parse_json_output(driver.extract_response_text(result.stdout, result.stderr)))
+                answer = driver.extract_response_text(result.stdout, result.stderr)
+                try:
+                    kind, data = validate_execute_payload(parse_json_output(answer))
+                except (ValueError, KeyError, TypeError) as initial_exc:
+                    diagnostic = serialization_diagnostic(answer)
+                    LOG.warning(
+                        "execute output validation diagnostic project=%s step=%s diagnostic=%s",
+                        project.project.id, step.id, diagnostic,
+                    )
+                    if getattr(config.tasks.execute, "format_retries", 0) <= 0:
+                        raise
+                    try:
+                        kind, data = repair_invalid_output(answer, diagnostic)
+                    except Exception as repair_exc:
+                        LOG.warning(
+                            "execute format repair failed project=%s step=%s error=%s:%s",
+                            project.project.id, step.id, type(repair_exc).__name__,
+                            str(repair_exc)[:200],
+                        )
+                        raise initial_exc from repair_exc
                 if kind == "rejected":
                     failure_reason = None
                     return "rejected"
@@ -277,7 +347,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
     finally:
         if not finished_successfully:
             try:
-                client.release_step(
+                released = client.release_step(
                     project.project.id,
                     step.id,
                     worker.name,
@@ -285,5 +355,35 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     "release-" + uuid.uuid4().hex,
                     failure_reason,
                 )
+                recovery_attempts = getattr(
+                    config.tasks.execute, "recovery_attempts", None,
+                )
+                if (
+                    failure_reason == "invalid_output"
+                    and recovery_attempts is not None
+                    and getattr(released, "ok", False)
+                ):
+                    released_step = getattr(released, "data", None)
+                    failure_count = getattr(released_step, "failure_count", None)
+                    if failure_count is None:
+                        failure_count = (getattr(step, "failure_count", None) or 0) + 1
+                    if failure_count >= recovery_attempts:
+                        abandoned = client.update_step(
+                            project.project.id, step.id, abandoned=True,
+                        )
+                        if getattr(abandoned, "ok", False):
+                            LOG.warning(
+                                "abandoned step after invalid output recovery limit "
+                                "project=%s step=%s failure_count=%d recovery_attempts=%d",
+                                project.project.id, step.id, failure_count,
+                                recovery_attempts,
+                            )
+                        else:
+                            LOG.error(
+                                "failed to abandon step after invalid output recovery limit "
+                                "project=%s step=%s failure_count=%d recovery_attempts=%d",
+                                project.project.id, step.id, failure_count,
+                                recovery_attempts,
+                            )
             except Exception:
                 LOG.exception("execute claim release failed project=%s step=%s", project.project.id, step.id)

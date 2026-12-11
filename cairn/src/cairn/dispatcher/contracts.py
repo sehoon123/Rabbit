@@ -207,8 +207,20 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
         test_identity = data["test"]
         if not isinstance(test_identity, dict):
             raise ValueError("test must be an object")
-        if set(test_identity) not in ({"key", "question", "condition_fact_ids"}, {"key", "question", "method", "condition_fact_ids"}):
-            raise ValueError("test identity is invalid")
+        allowed_test_keys = {"key", "question", "method", "condition_fact_ids"}
+        extra_test_keys = set(test_identity) - allowed_test_keys
+        if extra_test_keys:
+            raise ValueError(
+                "test identity has unsupported keys: "
+                f"{', '.join(sorted(extra_test_keys))} "
+                f"(allowed: {', '.join(sorted(allowed_test_keys))})"
+            )
+        missing_test_keys = {"key", "question", "condition_fact_ids"} - set(test_identity)
+        if missing_test_keys:
+            raise ValueError(
+                "test identity is missing required keys: "
+                f"{', '.join(sorted(missing_test_keys))}"
+            )
         condition_fact_ids = test_identity["condition_fact_ids"]
         if not isinstance(condition_fact_ids, list) or any(not isinstance(item, str) or not item.strip() for item in condition_fact_ids):
             raise ValueError("test.condition_fact_ids must be an array of Fact IDs")
@@ -227,12 +239,22 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
     if finding is not None:
         if not isinstance(finding, dict):
             raise ValueError("finding must be an object")
-        extra = set(finding) - {
+        allowed_finding_keys = {
             "title", "description", "severity", "kind", "data",
             "verification", "verification_detail",
         }
-        if extra or "title" not in finding or "description" not in finding:
-            raise ValueError("finding must contain title and description")
+        extra = set(finding) - allowed_finding_keys
+        if extra:
+            raise ValueError(
+                "finding has unsupported keys: "
+                f"{', '.join(sorted(extra))} "
+                f"(allowed: {', '.join(sorted(allowed_finding_keys))})"
+            )
+        missing = {"title", "description"} - set(finding)
+        if missing:
+            raise ValueError(
+                f"finding is missing required keys: {', '.join(sorted(missing))}"
+            )
         severity = finding.get("severity", "info")
         if severity not in {"critical", "high", "medium", "low", "info"}:
             raise ValueError("finding.severity is invalid")

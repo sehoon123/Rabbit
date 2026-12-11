@@ -95,6 +95,27 @@ class DecideTaskConfig(BaseModel):
 
 class ExecuteTaskConfig(BaseModel):
     timeout: int = Field(gt=0)
+    format_retries: int = Field(default=1, ge=0)
+    recovery_attempts: int = Field(default=3, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_unknown_keys(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        allowed = {"timeout", "format_retries", "recovery_attempts"}
+        unknown = sorted(set(value) - allowed)
+        if unknown:
+            LOG.warning(
+                "ignoring unsupported execute task config keys: %s",
+                ", ".join(unknown),
+            )
+        cleaned = dict(value)
+        # These keys belong to the removed conclude phase and are accepted only
+        # so old operator configs can be loaded after the warning above.
+        cleaned.pop("conclude_timeout", None)
+        cleaned.pop("conclude_reserve_seconds", None)
+        return {key: item for key, item in cleaned.items() if key in allowed}
 
 
 class TasksConfig(BaseModel):

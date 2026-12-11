@@ -26,6 +26,8 @@ tasks:
     max_steps: 3
   execute:
     timeout: 1800
+    format_retries: 1
+    recovery_attempts: 3
 
 local:
   # Each project gets an isolated directory under workspace_root.
