@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 
@@ -17,6 +18,7 @@ LOG = logging.getLogger(__name__)
 MAX_FACT_DESCRIPTION = 500
 VALID_CAPABILITY_TYPES = {"credential", "token", "session", "host_access", "key", "exploit", "other"}
 EXECUTE_NO_PROGRESS_SECONDS = 180.0
+_ARTIFACT_ID = re.compile(r"^art_[0-9a-f]{32}$")
 
 
 def _infer_capability_type(finding_data: dict, description: str = "") -> str | None:
@@ -71,16 +73,26 @@ def _commit_capability(client, project, step, fact_id: str, acquired: dict) -> N
 
 def _materialize_artifact(
     manager, container: str, project_id: str, artifact_id: str, content: str,
-) -> None:
-    relative_path = f"artifact/{artifact_id}"
+) -> bool:
     try:
+        if _ARTIFACT_ID.fullmatch(artifact_id) is None:
+            raise ValueError("artifact id does not match the server format")
+        relative_path = f"artifact/{artifact_id}"
         path = manager.workspace_file_path(container, relative_path)
+        if path is None:
+            LOG.info(
+                "artifact workspace materialization unsupported project=%s artifact=%s",
+                project_id, artifact_id,
+            )
+            return False
         manager.write_text_file(container, path, content)
+        return True
     except Exception as exc:
         LOG.warning(
             "artifact workspace materialization failed project=%s artifact=%s error=%s:%s",
             project_id, artifact_id, type(exc).__name__, str(exc)[:200],
         )
+        return False
 
 
 def _store_long_description(
@@ -106,8 +118,13 @@ def _store_long_description(
     if not artifact_result.ok:
         return description, None
     artifact_id = artifact_result.data.artifact_id
-    _materialize_artifact(manager, container, project_id, artifact_id, description)
-    return description[:MAX_FACT_DESCRIPTION] + f"\n[Full output: artifact/{artifact_id}]", artifact_id
+    materialized = _materialize_artifact(
+        manager, container, project_id, artifact_id, description,
+    )
+    reference = (
+        f"artifact/{artifact_id}" if materialized else f"artifact id {artifact_id}"
+    )
+    return description[:MAX_FACT_DESCRIPTION] + f"\n[Full output: {reference}]", artifact_id
 
 
 def run_execute_task(config, client, manager, project, graph, step, worker, cancellation=None, *, identity: ExecuteIdentity) -> str:
@@ -267,12 +284,9 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     )
                     if artifact_result.ok:
                         artifact_id = artifact_result.data.artifact_id
-                        _materialize_artifact(
-                            manager, container, project.project.id, artifact_id, secret["value"],
-                        )
                         artifact_ids.append(artifact_id)
                         description += (
-                            f"\n[secret:{secret['type']} -> artifact/{artifact_id}]"
+                            f"\n[secret:{secret['type']} stored as {artifact_id}]"
                         )
 
                 finding_data = data.get("finding")

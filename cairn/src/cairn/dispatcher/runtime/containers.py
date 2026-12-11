@@ -3,7 +3,6 @@ from __future__ import annotations
 import io
 import logging
 from collections.abc import Callable
-from pathlib import PurePosixPath
 import tarfile
 import threading
 import uuid
@@ -222,10 +221,10 @@ class ContainerManager:
         argv.extend(command)
         return ManagedProcess(container, argv, env, heartbeat_callback=heartbeat_callback)
 
-    def workspace_file_path(self, container_name: str, relative_path: str) -> str:
-        container = self._require_container(container_name)
-        working_dir = container.attrs.get("Config", {}).get("WorkingDir") or "/"
-        return str(PurePosixPath(working_dir) / relative_path)
+    def workspace_file_path(
+        self, container_name: str, relative_path: str,
+    ) -> None:
+        return None
 
     def write_text_file(self, container_name: str, path: str, content: str) -> None:
         archive_path, archive = self._text_file_archive(path, content)

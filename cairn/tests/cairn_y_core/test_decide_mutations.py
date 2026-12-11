@@ -11,6 +11,9 @@ from cairn.dispatcher.tasks import decide as decide_task
 from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta, Step
 
 
+SENTINEL_STDERR_SECRET = "https://admin:hunter2@example.invalid/?token=sentinel-secret"
+
+
 class _DecideProcess:
     def start(self) -> None:
         pass
@@ -44,7 +47,7 @@ class _FailedDecideProcess:
         return ProcessResult(
             returncode=129,
             stdout="",
-            stderr="excluded-prefix" + "x" * 600 + "\nThis operation was aborted",
+            stderr="subprocess failed: " + SENTINEL_STDERR_SECRET,
         )
 
 
@@ -184,7 +187,6 @@ def test_nonzero_decide_process_logs_bounded_diagnostics(
     message = diagnostics[0].getMessage()
     assert "task=decide project=project-1 step=- returncode=129" in message
     assert "timed_out=False cancelled=False" in message
-    assert "This operation was aborted" in message
-    assert "excluded-prefix" not in message
-    assert "\\nThis operation was aborted" in message
+    assert f"stderr_len={len('subprocess failed: ' + SENTINEL_STDERR_SECRET)}" in message
+    assert SENTINEL_STDERR_SECRET not in message
     assert client.released == [("project-1", "planner-1")]

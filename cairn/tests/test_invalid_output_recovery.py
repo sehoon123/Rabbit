@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cairn.dispatcher.config import DispatchConfig, ExecuteTaskConfig
+from cairn.dispatcher.config import DispatchConfig, ExecuteTaskConfig, LocalConfig
 from cairn.dispatcher.contracts import validate_execute_payload
 from cairn.dispatcher.output_parser import (
     extract_json_object,
@@ -16,6 +16,8 @@ from cairn.dispatcher.output_parser import (
     serialization_diagnostic,
 )
 from cairn.dispatcher.protocol.client import ExecuteIdentity
+from cairn.dispatcher.runtime.containers import ContainerManager
+from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.process import ProcessResult
 from cairn.dispatcher.tasks import execute as execute_task
 from cairn.dispatcher.workers.adapters.pi import PiDriver
@@ -279,7 +281,8 @@ def _run_execute(
 def test_nonzero_execute_process_logs_bounded_diagnostics(
     monkeypatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    stderr = "excluded-prefix" + "x" * 600 + "\nThis operation was aborted"
+    sentinel_secret = "https://admin:hunter2@example.invalid/?token=sentinel-secret"
+    stderr = "subprocess failed: " + sentinel_secret
     result = ProcessResult(
         returncode=143,
         stdout="",
@@ -305,9 +308,8 @@ def test_nonzero_execute_process_logs_bounded_diagnostics(
     message = diagnostics[0].getMessage()
     assert "task=execute project=project-1 step=step-1 returncode=143" in message
     assert "timed_out=False cancelled=False" in message
-    assert "This operation was aborted" in message
-    assert "excluded-prefix" not in message
-    assert "\\nThis operation was aborted" in message
+    assert f"stderr_len={len(stderr)}" in message
+    assert sentinel_secret not in message
 
 
 class _ArtifactClient(_RecoveryClient):
@@ -318,7 +320,7 @@ class _ArtifactClient(_RecoveryClient):
         self.published_artifact_ids: list[str] = []
 
     def register_artifact(self, project_id, kind, media_type, content, *args):
-        artifact_id = f"artifact-{len(self.artifacts) + 1}"
+        artifact_id = f"art_{len(self.artifacts) + 1:032x}"
         self.artifacts[artifact_id] = content.decode("utf-8")
         return SimpleNamespace(ok=True, data=SimpleNamespace(artifact_id=artifact_id))
 
@@ -369,7 +371,7 @@ def test_long_description_artifact_is_materialized_at_referenced_path(
     assert client.artifacts[artifact_id] == description
 
 
-def test_secret_artifact_is_materialized_at_referenced_path(monkeypatch, tmp_path) -> None:
+def test_secret_artifact_remains_database_only(monkeypatch, tmp_path) -> None:
     secret = "hunter2"
     description = f"Extracted password: {secret} for user carlos"
     answer = json.dumps({"accepted": True, "data": {"description": description}})
@@ -381,8 +383,8 @@ def test_secret_artifact_is_materialized_at_referenced_path(monkeypatch, tmp_pat
     assert outcome == "success"
     artifact_id = client.published_artifact_ids[0]
     assert client.published_description is not None
-    assert f"[secret:credential -> artifact/{artifact_id}]" in client.published_description
-    assert (tmp_path / "artifact" / artifact_id).read_text(encoding="utf-8") == secret
+    assert f"[secret:credential stored as {artifact_id}]" in client.published_description
+    assert not (tmp_path / "artifact" / artifact_id).exists()
     assert client.artifacts[artifact_id] == secret
 
 
@@ -400,9 +402,72 @@ def test_artifact_materialization_failure_does_not_prevent_fact_publish(
     assert outcome == "success"
     artifact_id = client.published_artifact_ids[0]
     assert client.published_description is not None
-    assert client.published_description.endswith(f"[Full output: artifact/{artifact_id}]")
+    assert client.published_description.endswith(f"[Full output: artifact id {artifact_id}]")
+    assert f"artifact/{artifact_id}" not in client.published_description
     assert "artifact workspace materialization failed" in caplog.text
     assert not (tmp_path / "artifact" / artifact_id).exists()
+
+
+def test_artifact_materialization_rejects_parent_traversal_id(tmp_path, caplog) -> None:
+    manager = _WorkspaceOutputManager("", tmp_path)
+    malformed_id = "../art_" + "0" * 32
+
+    with caplog.at_level(logging.WARNING, logger=execute_task.__name__):
+        materialized = execute_task._materialize_artifact(
+            manager, str(tmp_path), "project-1", malformed_id, "must not escape",
+        )
+
+    assert not materialized
+    assert list(tmp_path.iterdir()) == []
+    assert "artifact id does not match the server format" in caplog.text
+
+
+def test_local_artifact_materialization_refuses_symlinked_directory(
+    tmp_path, caplog,
+) -> None:
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path / "workspaces")))
+    workspace = Path(backend.ensure_running("project-1"))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (workspace / "artifact").symlink_to(outside, target_is_directory=True)
+    artifact_id = "art_" + "1" * 32
+
+    with caplog.at_level(logging.WARNING, logger=execute_task.__name__):
+        materialized = execute_task._materialize_artifact(
+            backend, str(workspace), "project-1", artifact_id, "must not escape",
+        )
+
+    assert not materialized
+    assert not (outside / artifact_id).exists()
+    assert "artifact workspace materialization failed" in caplog.text
+
+
+def test_container_artifact_materialization_is_explicitly_unsupported(caplog) -> None:
+    manager = ContainerManager.__new__(ContainerManager)
+    artifact_id = "art_" + "2" * 32
+
+    with caplog.at_level(logging.INFO, logger=execute_task.__name__):
+        materialized = execute_task._materialize_artifact(
+            manager, "container-1", "project-1", artifact_id, "not copied",
+        )
+
+    assert not materialized
+    assert "artifact workspace materialization unsupported" in caplog.text
+    assert all(record.levelno < logging.WARNING for record in caplog.records)
+
+
+def test_local_artifact_materialization_preserves_registered_utf8_bytes(tmp_path) -> None:
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path)))
+    workspace = Path(backend.ensure_running("project-1"))
+    artifact_id = "art_" + "3" * 32
+    content = "first line\nsecond line\nUnicode: 한글\n"
+
+    materialized = execute_task._materialize_artifact(
+        backend, str(workspace), "project-1", artifact_id, content,
+    )
+
+    assert materialized
+    assert (workspace / "artifact" / artifact_id).read_bytes() == content.encode("utf-8")
 
 
 def test_execute_completes_missing_delimiter_without_another_process(monkeypatch) -> None:

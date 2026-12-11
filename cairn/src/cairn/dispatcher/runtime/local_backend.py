@@ -74,14 +74,72 @@ class LocalBackend:
         )
 
     def workspace_file_path(self, container_name: str, relative_path: str) -> str:
-        return str((Path(container_name) / relative_path).resolve())
+        workspace = Path(container_name).resolve(strict=True)
+        relative = Path(relative_path)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"local file path must stay inside the workspace: {relative_path}")
+        return str(workspace / relative)
 
     def write_text_file(self, container_name: str, path: str, content: str) -> None:
+        workspace = Path(container_name).resolve(strict=True)
         target = Path(path)
         if not target.is_absolute():
             raise ValueError(f"local file path must be absolute: {path}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        try:
+            relative = target.relative_to(workspace)
+        except ValueError as exc:
+            raise ValueError(f"local file path must stay inside the workspace: {path}") from exc
+        if not relative.parts or ".." in relative.parts:
+            raise ValueError(f"local file path must stay inside the workspace: {path}")
+
+        if os.name != "posix":
+            parent = workspace
+            for part in relative.parts[:-1]:
+                parent /= part
+                if parent.is_symlink():
+                    raise ValueError(f"local file path must not traverse a symlink: {path}")
+                parent.mkdir(mode=0o755, exist_ok=True)
+            if target.is_symlink():
+                raise ValueError(f"local file path must not be a symlink: {path}")
+            resolved_target = target.resolve(strict=False)
+            try:
+                resolved_target.relative_to(workspace)
+            except ValueError as exc:
+                raise ValueError(
+                    f"local file path must stay inside the workspace: {path}"
+                ) from exc
+            with target.open("wb") as artifact_file:
+                artifact_file.write(content.encode("utf-8"))
+            return
+
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory_fd = os.open(workspace, directory_flags)
+        try:
+            for part in relative.parts[:-1]:
+                try:
+                    os.mkdir(part, mode=0o755, dir_fd=directory_fd)
+                except FileExistsError:
+                    pass
+                child_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+                os.close(directory_fd)
+                directory_fd = child_fd
+
+            resolved_parent = target.parent.resolve(strict=True)
+            try:
+                resolved_parent.relative_to(workspace)
+            except ValueError as exc:
+                raise ValueError(
+                    f"local file path must stay inside the workspace: {path}"
+                ) from exc
+
+            file_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+            file_fd = os.open(
+                relative.name, file_flags, 0o644, dir_fd=directory_fd,
+            )
+            with os.fdopen(file_fd, "wb") as artifact_file:
+                artifact_file.write(content.encode("utf-8"))
+        finally:
+            os.close(directory_fd)
 
     def needs_completed_cleanup(self, project_id: str) -> bool:
         return self._config.completed_action == "remove" and self._project_dir(project_id).exists()

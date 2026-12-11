@@ -5,9 +5,6 @@ import logging
 from cairn.dispatcher.runtime.process import ProcessResult
 
 
-STDERR_TAIL_CHARS = 500
-
-
 def log_nonzero_process_result(
     logger: logging.Logger,
     *,
@@ -20,12 +17,12 @@ def log_nonzero_process_result(
         return
     logger.warning(
         "worker subprocess failed task=%s project=%s step=%s returncode=%d "
-        "timed_out=%s cancelled=%s stderr_tail=%r",
+        "timed_out=%s cancelled=%s stderr_len=%d",
         task,
         project_id,
         step_id or "-",
         result.returncode,
         result.timed_out,
         result.cancelled,
-        result.stderr[-STDERR_TAIL_CHARS:],
+        len(result.stderr),
     )

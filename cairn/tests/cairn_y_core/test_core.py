@@ -590,7 +590,7 @@ def test_execute_scrubs_fact_secret_and_stores_value_as_artifact(client, monkeyp
     assert "Extracted password: [secret:credential] for user carlos" in fact["description"]
     assert len(fact["artifact_ids"]) == 1
     artifact_id = fact["artifact_ids"][0]
-    assert f"[secret:credential -> artifact/{artifact_id}]" in fact["description"]
+    assert f"[secret:credential stored as {artifact_id}]" in fact["description"]
 
     metadata = client.get(f"/projects/{project_id}/artifacts/{artifact_id}")
     assert metadata.status_code == 200
@@ -845,9 +845,11 @@ def test_execute_stores_long_descriptions_as_artifacts_and_bounds_graph(client, 
     })
 
     assert fact["description"].startswith(description[:execute_task.MAX_FACT_DESCRIPTION])
-    assert fact["description"].endswith(f"[Full output: artifact/{fact['artifact_ids'][0]}]") or fact[
-        "description"
-    ].endswith(f"[Full output: artifact/{fact['artifact_ids'][1]}]")
+    assert fact["description"].endswith(
+        f"[Full output: artifact id {fact['artifact_ids'][0]}]"
+    ) or fact["description"].endswith(
+        f"[Full output: artifact id {fact['artifact_ids'][1]}]"
+    )
     assert len(fact["description"]) < 600
     assert len(fact["artifact_ids"]) == 2
     artifact_contents = {
