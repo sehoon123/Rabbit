@@ -456,6 +456,7 @@ export const en = Object.freeze({
   "severity.high": "High",
   "severity.medium": "Medium",
   "severity.low": "Low",
+  "severity.info": "Info",
   "projectStatus.active": "Active",
   "projectStatus.stopped": "Stopped",
   "projectStatus.completed": "Completed",

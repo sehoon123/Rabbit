@@ -22,8 +22,56 @@ CREATE TABLE IF NOT EXISTS findings (
     evidence_artifact_id TEXT,
     verification TEXT,
     verification_detail TEXT,
+    review_status TEXT NOT NULL DEFAULT 'confirmed',
     created_at TEXT NOT NULL,
     PRIMARY KEY (id, project_id)
+);
+"""
+
+REPORTING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS vulnerability_reports (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    finding_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    model TEXT,
+    report_json TEXT NOT NULL,
+    evidence_fingerprint TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, finding_id),
+    FOREIGN KEY (finding_id, project_id) REFERENCES findings(id, project_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS vulnerability_evidence (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    finding_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    content BLOB NOT NULL,
+    byte_length INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (finding_id, project_id) REFERENCES findings(id, project_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS report_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    content BLOB NOT NULL,
+    byte_length INTEGER NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS export_records (
+    id TEXT PRIMARY KEY,
+    project_id TEXT,
+    project_name TEXT,
+    scope TEXT NOT NULL,
+    format TEXT NOT NULL,
+    severity TEXT,
+    status TEXT,
+    vulnerability_ids TEXT,
+    vulnerability_count INTEGER NOT NULL DEFAULT 0,
+    filename TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 """
 
@@ -89,6 +137,7 @@ CREATE TABLE fact_sources (
 );
 {FINDINGS_SCHEMA}
 {CAPABILITIES_SCHEMA}
+{REPORTING_SCHEMA}
 CREATE TABLE hints (
   id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   content TEXT NOT NULL, creator TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -134,6 +183,9 @@ CREATE INDEX IF NOT EXISTS idx_capabilities_project_status ON capabilities(proje
 CREATE INDEX IF NOT EXISTS idx_hints_project ON hints(project_id);
 CREATE INDEX IF NOT EXISTS idx_executions_project_kind_status ON executions(project_id, kind, status);
 CREATE INDEX IF NOT EXISTS idx_artifacts_project ON artifacts(project_id);
+CREATE INDEX IF NOT EXISTS idx_vuln_evidence_finding ON vulnerability_evidence(project_id, finding_id);
+CREATE INDEX IF NOT EXISTS idx_export_records_created ON export_records(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_report_templates_active ON report_templates(is_active, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_step_execution ON executions(project_id, step_id)
   WHERE step_id IS NOT NULL AND status IN ('claimed','running');
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_decide_execution ON executions(project_id)
@@ -180,7 +232,12 @@ def migrate(path: Path) -> None:
                     conn.execute("ALTER TABLE findings ADD COLUMN verification TEXT")
                 if "verification_detail" not in finding_columns:
                     conn.execute("ALTER TABLE findings ADD COLUMN verification_detail TEXT")
+                if "review_status" not in finding_columns:
+                    conn.execute(
+                        "ALTER TABLE findings ADD COLUMN review_status TEXT NOT NULL DEFAULT 'confirmed'"
+                    )
                 conn.executescript(CAPABILITIES_SCHEMA)
+                conn.executescript(REPORTING_SCHEMA)
                 # Ensure existing databases can safely build the partial unique index
                 # on active decide executions if an older server left duplicates behind.
                 conn.execute(

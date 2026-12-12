@@ -455,6 +455,7 @@ export const koKR = Object.freeze({
   "severity.high": "높음",
   "severity.medium": "보통",
   "severity.low": "낮음",
+  "severity.info": "정보",
   "projectStatus.active": "활성",
   "projectStatus.stopped": "중지됨",
   "projectStatus.completed": "완료됨",

@@ -282,14 +282,18 @@ class CairnClient:
         self, project_id: str, step_id: str | None, fact_id: str | None, kind: str,
         severity: str, title: str, description: str, location: str | None,
         verification: str | None = None, verification_detail: str | None = None,
+        evidence_artifact_id: str | None = None,
     ) -> ApiResult:
+        payload = {
+            "step_id": step_id, "fact_id": fact_id, "kind": kind, "severity": severity,
+            "title": title, "description": description, "location": location,
+            "verification": verification, "verification_detail": verification_detail,
+        }
+        if evidence_artifact_id is not None:
+            payload["evidence_artifact_id"] = evidence_artifact_id
         result = self._request_json(
             "POST", f"/projects/{project_id}/findings",
-            {
-                "step_id": step_id, "fact_id": fact_id, "kind": kind, "severity": severity,
-                "title": title, "description": description, "location": location,
-                "verification": verification, "verification_detail": verification_detail,
-            },
+            payload,
             None,
         )
         return self._typed(result, Finding)

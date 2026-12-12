@@ -11,11 +11,10 @@ from cairn.dispatcher.output_parser import (
     required_closing_delimiters,
     serialization_diagnostic,
 )
-from cairn.dispatcher.prompting import detect_goal_mode, load_prompt, render_prompt
+from cairn.dispatcher.prompting import load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.tasks.process_diagnostics import log_nonzero_process_result
 from cairn.dispatcher.workers.registry import get_driver
-from cairn.server.services import scrub_secrets, secret_scrubbing_enabled
 
 
 LOG = logging.getLogger(__name__)
@@ -584,46 +583,11 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     }
                 source_fact_ids = test.get("condition_fact_ids", []) if test else []
 
-                goal_description = "\n".join(
-                    goal.description
-                    for goal in getattr(project, "goals", [])
-                    if getattr(goal, "status", "active") == "active"
-                )
-                goal_mode = detect_goal_mode(
-                    goal_description,
-                    explicit_mode=getattr(getattr(project, "project", None), "mode", None),
-                )
-                if secret_scrubbing_enabled():
-                    scrubbed_description, found_secrets = scrub_secrets(
-                        data["description"], goal_mode,
-                    )
-                else:
-                    scrubbed_description, found_secrets = data["description"], []
                 description, description_artifact_id = _store_long_description(
                     client, manager, container, project.project.id,
-                    scrubbed_description, identity,
+                    data["description"], identity,
                 )
                 artifact_ids = [description_artifact_id] if description_artifact_id else []
-                for secret in found_secrets:
-                    artifact_result = client.register_artifact(
-                        project.project.id,
-                        "secret",
-                        "text/plain",
-                        secret["value"].encode("utf-8"),
-                        "redact",
-                        {
-                            "source": "fact_description",
-                            "secret_type": secret["type"],
-                        },
-                        identity,
-                        "secret-" + uuid.uuid4().hex,
-                    )
-                    if artifact_result.ok:
-                        artifact_id = artifact_result.data.artifact_id
-                        artifact_ids.append(artifact_id)
-                        description += (
-                            f"\n[secret:{secret['type']} stored as {artifact_id}]"
-                        )
 
                 findings_list: list[dict] = []
                 if isinstance(data.get("findings"), list):
@@ -631,17 +595,13 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 elif isinstance(data.get("finding"), dict):
                     findings_list = [data["finding"]]
 
+                finding_artifact_ids: list[str | None] = []
                 for finding_data in findings_list:
-                    if secret_scrubbing_enabled():
-                        scrubbed_finding_description, _ = scrub_secrets(
-                            finding_data["description"], goal_mode,
-                        )
-                    else:
-                        scrubbed_finding_description = finding_data["description"]
                     finding_data["description"], finding_artifact_id = _store_long_description(
                         client, manager, container, project.project.id,
-                        scrubbed_finding_description, identity,
+                        finding_data["description"], identity,
                     )
+                    finding_artifact_ids.append(finding_artifact_id)
                     if finding_artifact_id:
                         artifact_ids.append(finding_artifact_id)
 
@@ -665,14 +625,22 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 elif isinstance(raw_top_acquired, list):
                     acquired_items.extend(e for e in raw_top_acquired if isinstance(e, dict))
 
-                for finding_data in findings_list:
+                for idx, finding_data in enumerate(findings_list):
                     finding_details = finding_data.get("data", {})
                     if not isinstance(finding_details, dict):
                         finding_details = {}
                     location = _optional_str(finding_details.get("endpoint")) or _optional_str(
                         finding_details.get("location")
                     )
+                    evidence_artifact_id = (
+                        finding_artifact_ids[idx]
+                        if idx < len(finding_artifact_ids) and finding_artifact_ids[idx]
+                        else description_artifact_id
+                    )
                     if finding_data.get("title"):
+                        create_kwargs = {}
+                        if evidence_artifact_id is not None:
+                            create_kwargs["evidence_artifact_id"] = evidence_artifact_id
                         created_finding = client.create_finding(
                             project.project.id, step.id, published.data.id,
                             finding_data.get("kind", "security_vulnerability"),
@@ -682,6 +650,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                             location,
                             finding_data.get("verification"),
                             finding_data.get("verification_detail"),
+                            **create_kwargs,
                         )
                         if not created_finding.ok:
                             LOG.warning("finding create failed step=%s status=%s", step.id, created_finding.status_code)

@@ -8,8 +8,6 @@ from typing import Any
 
 import yaml
 
-from cairn.server.services import scrub_secrets, secret_scrubbing_enabled
-
 
 def load_prompt(group: str, name: str) -> str:
     return resources.files("cairn.dispatcher.prompts").joinpath(group).joinpath(name).read_text(encoding="utf-8")
@@ -62,9 +60,7 @@ def detect_goal_mode(goal_description: str, explicit_mode: str | None = None) ->
 
 
 def _context_fact_description(description: str, goal_mode: str = "general") -> str:
-    if not secret_scrubbing_enabled():
-        return description
-    return scrub_secrets(description, goal_mode)[0]
+    return description
 
 
 def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:

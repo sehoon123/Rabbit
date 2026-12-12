@@ -375,7 +375,7 @@ def test_long_description_artifact_is_materialized_at_referenced_path(
     assert client.artifacts[artifact_id] == description
 
 
-def test_secret_artifact_remains_database_only(monkeypatch, tmp_path) -> None:
+def test_credentials_stay_verbatim_without_secret_masking(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("CAIRN_SCRUB_SECRETS", "1")
     secret = "hunter2"
     description = f"Extracted password: {secret} for user carlos"
@@ -386,11 +386,8 @@ def test_secret_artifact_remains_database_only(monkeypatch, tmp_path) -> None:
     outcome, _ = _run_execute(monkeypatch, answer, client, manager)
 
     assert outcome == "success"
-    artifact_id = client.published_artifact_ids[0]
-    assert client.published_description is not None
-    assert f"[secret:credential stored as {artifact_id}]" in client.published_description
-    assert not (tmp_path / "artifact" / artifact_id).exists()
-    assert client.artifacts[artifact_id] == secret
+    assert client.published_description == description
+    assert client.published_artifact_ids == []
 
 
 def test_artifact_materialization_failure_does_not_prevent_fact_publish(

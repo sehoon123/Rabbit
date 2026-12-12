@@ -9,6 +9,7 @@ export const SEVERITY_META = Object.freeze({
   high: { tone: "high" },
   medium: { tone: "medium" },
   low: { tone: "low" },
+  info: { tone: "info" },
 });
 
 export const STATUS_META = Object.freeze({
@@ -31,7 +32,7 @@ const GOAL_STATUS_TONES = Object.freeze({
 export const TASK_TYPES = Object.freeze(["decide", "execute"]);
 
 const LABEL_KEYS = Object.freeze({
-  severity: { critical: "severity.critical", high: "severity.high", medium: "severity.medium", low: "severity.low" },
+  severity: { critical: "severity.critical", high: "severity.high", medium: "severity.medium", low: "severity.low", info: "severity.info" },
   review: { confirmed: "review.confirmed", ignored: "review.ignored" },
   project: { active: "projectStatus.active", stopped: "projectStatus.stopped", completed: "projectStatus.completed" },
   goal: { achieved: "goalStatus.achieved", in_progress: "goalStatus.in_progress", blocked: "goalStatus.blocked", completed: "goalStatus.completed", active: "goalStatus.active" },

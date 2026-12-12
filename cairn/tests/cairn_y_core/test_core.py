@@ -34,22 +34,18 @@ def project(client):
     return response.json()["project"]["id"]
 
 
-def test_product_accuracy_endpoints_do_not_report_uncollected_values_as_zero(client):
+def test_product_accuracy_endpoints_report_real_counts_and_persist_status(client):
     project_id = project(client)
 
-    batch = client.post(
+    missing_batch = client.post(
         "/api/vulnerabilities/batch/status",
-        json={"ids": ["fact-1"], "status": "confirmed"},
+        json={"ids": ["missing-1"], "status": "confirmed"},
     )
-    assert batch.status_code == 200
-    assert batch.json() == {
-        "accepted": False,
-        "error": "Review status persistence is not supported",
-    }
+    assert missing_batch.status_code == 404
 
     campaign = client.get(f"/api/projects/{project_id}/campaign")
     assert campaign.status_code == 200
-    assert campaign.json()["counts"]["high_value_vulnerabilities"] is None
+    assert campaign.json()["counts"]["high_value_vulnerabilities"] == 0
 
 
 def test_completed_project_results_campaign_and_markdown_report(client):
@@ -175,7 +171,9 @@ def test_finding_create_list_and_vulnerabilities_use_structured_records(client):
 
     vulnerabilities = client.get("/api/vulnerabilities").json()
     assert len(vulnerabilities) == 1
-    assert vulnerabilities[0]["id"] == finding["id"]
+    assert vulnerabilities[0]["id"] == f"{project_id}:{finding['id']}"
+    assert vulnerabilities[0]["finding_id"] == finding["id"]
+    assert vulnerabilities[0]["status"] == "confirmed"
     assert vulnerabilities[0]["title"] == finding["title"]
     assert vulnerabilities[0]["severity"] == "high"
     assert vulnerabilities[0]["data"]["location"] == "https://example.test/admin"
@@ -429,21 +427,24 @@ class _ServerExecuteClient:
 
     def create_finding(
         self, project_id, step_id, fact_id, kind, severity, title, description, location,
-        verification=None, verification_detail=None,
+        verification=None, verification_detail=None, evidence_artifact_id=None,
     ):
+        payload = {
+            "step_id": step_id,
+            "fact_id": fact_id,
+            "kind": kind,
+            "severity": severity,
+            "title": title,
+            "description": description,
+            "location": location,
+            "verification": verification,
+            "verification_detail": verification_detail,
+        }
+        if evidence_artifact_id is not None:
+            payload["evidence_artifact_id"] = evidence_artifact_id
         response = self.server.post(
             f"/projects/{project_id}/findings",
-            json={
-                "step_id": step_id,
-                "fact_id": fact_id,
-                "kind": kind,
-                "severity": severity,
-                "title": title,
-                "description": description,
-                "location": location,
-                "verification": verification,
-                "verification_detail": verification_detail,
-            },
+            json=payload,
         )
         data = SimpleNamespace(**response.json()) if response.status_code < 300 else None
         return SimpleNamespace(ok=response.status_code < 300, data=data)
@@ -593,7 +594,7 @@ def test_execute_preserves_credentials_by_default(client, monkeypatch):
     assert client.get(f"/projects/{project_id}").status_code == 200
 
 
-def test_execute_scrubs_fact_secret_and_stores_value_as_artifact(client, monkeypatch):
+def test_execute_never_masks_fact_credentials(client, monkeypatch):
     monkeypatch.setenv("CAIRN_SCRUB_SECRETS", "1")
     project_id, fact, project_detail = _run_execute_response(
         client,
@@ -601,19 +602,10 @@ def test_execute_scrubs_fact_secret_and_stores_value_as_artifact(client, monkeyp
         {"description": "Extracted password: hunter2 for user carlos"},
     )
 
-    assert "hunter2" not in project_detail
-    assert "Extracted password: [secret:credential] for user carlos" in fact["description"]
-    assert len(fact["artifact_ids"]) == 1
-    artifact_id = fact["artifact_ids"][0]
-    assert f"[secret:credential stored as {artifact_id}]" in fact["description"]
-
-    metadata = client.get(f"/projects/{project_id}/artifacts/{artifact_id}")
-    assert metadata.status_code == 200
-    assert metadata.json()["kind"] == "secret"
-    assert metadata.json()["redaction"] == "redact"
-    content = client.get(f"/projects/{project_id}/artifacts/{artifact_id}/content")
-    assert content.status_code == 200
-    assert content.content == b"hunter2"
+    assert "hunter2" in project_detail
+    assert fact["description"] == "Extracted password: hunter2 for user carlos"
+    assert fact["artifact_ids"] == []
+    assert client.get(f"/projects/{project_id}").status_code == 200
 
 
 def test_execute_preserves_test_result_kind_and_metadata(client, monkeypatch):
@@ -664,7 +656,7 @@ def test_execute_creates_structured_finding(client, monkeypatch):
     )
 
 
-def test_execute_scrubs_secrets_from_finding_description(client, monkeypatch):
+def test_execute_preserves_raw_credentials_in_finding_description(client, monkeypatch):
     monkeypatch.setenv("CAIRN_SCRUB_SECRETS", "1")
     project_id, _, _ = _run_execute_response(client, monkeypatch, {
         "description": "A credential disclosure was observed.",
@@ -677,10 +669,7 @@ def test_execute_scrubs_secrets_from_finding_description(client, monkeypatch):
 
     findings = client.get(f"/projects/{project_id}/findings").json()
     assert len(findings) == 1
-    assert findings[0]["description"] == (
-        "Extracted password: [secret:credential] for user carlos"
-    )
-    assert "hunter2" not in findings[0]["description"]
+    assert findings[0]["description"] == "Extracted password: hunter2 for user carlos"
 
 
 def test_supported_execute_result_commits_acquired_capability(client, monkeypatch):

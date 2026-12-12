@@ -5234,7 +5234,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
                     active={detailVulnId === vuln.id}
                     onSelect={() => toggleSelected(vuln.id)}
                     onOpen={() => openDetail(vuln.id)}
-                    onExport={() => exportMd({ selected: [vuln.id], title: `${vuln.project_id}-${vuln.fact_id}` })}
+                    onExport={() => exportMd({ selected: [vuln.id], title: `${vuln.project_id}-${vuln.finding_id || vuln.fact_id || vuln.id}` })}
                     onStatusChange={(status) => updateVulnerabilityStatus(vuln, status)}
                   />
                 ))}
@@ -5299,7 +5299,7 @@ function VulnerabilitiesPage({ route, runAction, setToast, confirmAction }) {
         <VulnerabilityDrawer
           vuln={detailVuln}
           onClose={closeDetail}
-          onExport={() => exportMd({ selected: [detailVuln.id], title: `${detailVuln.project_id}-${detailVuln.fact_id}` })}
+          onExport={() => exportMd({ selected: [detailVuln.id], title: `${detailVuln.project_id}-${detailVuln.finding_id || detailVuln.fact_id || detailVuln.id}` })}
           onStatusChange={(status) => updateVulnerabilityStatus(detailVuln, status)}
         />
       )}
@@ -5344,6 +5344,7 @@ function ExportRecordsView({ setToast, confirmAction }) {
       if (record.project_id) params.set("project_id", record.project_id);
       if (record.severity) params.set("severity", record.severity);
       if (record.status) params.set("status", record.status);
+      if (record.vulnerability_ids) params.set("vulnerability_ids", record.vulnerability_ids);
       await downloadFromApi(`/api/vulnerabilities/export?${params}`, record.filename);
       setToast({ type: "success", messageKey: "exportRecords.exported" });
       await load({ silent: true });
@@ -5813,12 +5814,17 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
   const [screenshotEvidence, setScreenshotEvidence] = useState([]);
   const [screenshotUploading, setScreenshotUploading] = useState(false);
   const screenshotInputRef = useRef(null);
+  const activeVulnIdRef = useRef(vuln.id);
+  const regenerateSeqRef = useRef(0);
+  activeVulnIdRef.current = vuln.id;
 
   const loadScreenshotEvidence = useCallback(async () => {
+    const requestedVulnId = vuln.id;
     try {
-      setScreenshotEvidence(await apiRequest(`/api/vulnerabilities/${encodeURIComponent(vuln.id)}/evidence`));
+      const items = await apiRequest(`/api/vulnerabilities/${encodeURIComponent(vuln.id)}/evidence`);
+      if (activeVulnIdRef.current === requestedVulnId) setScreenshotEvidence(items);
     } catch {
-      setScreenshotEvidence([]);
+      if (activeVulnIdRef.current === requestedVulnId) setScreenshotEvidence([]);
     }
   }, [vuln.id]);
 
@@ -5860,12 +5866,16 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
   }, []);
 
   const regenerateReportDraft = useCallback(async () => {
+    const requestedVulnId = vuln.id;
+    const seq = ++regenerateSeqRef.current;
+    const isCurrent = () => activeVulnIdRef.current === requestedVulnId && regenerateSeqRef.current === seq;
     setReportRefreshing(true);
     setReportHint({ messageKey: "reportDraft.regenerating" });
     try {
       const payload = await apiRequest(
         `/api/vulnerabilities/${encodeURIComponent(vuln.id)}/report?use_model=1`,
       );
+      if (!isCurrent()) return;
       if (payload?.composer_source === "model") {
         setReportDraft(payload);
         setReportError("");
@@ -5874,12 +5884,13 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
         setReportHint({ messageKey: "reportDraft.modelNoResponse" });
       }
     } catch (error) {
+      if (!isCurrent()) return;
       if (!reportDraft) {
         setReportError(vulnerabilityReportErrorDescriptor(error, "reportDraft.loadFailed"));
       }
       setReportHint(vulnerabilityReportErrorDescriptor(error, "reportDraft.modelUnavailable"));
     } finally {
-      setReportRefreshing(false);
+      if (isCurrent()) setReportRefreshing(false);
     }
   }, [reportDraft, vuln.id]);
 
@@ -5929,6 +5940,7 @@ function VulnerabilityDrawer({ vuln, onClose, onExport, onStatusChange }) {
     load();
     return () => {
       cancelled = true;
+      regenerateSeqRef.current += 1;
     };
   }, [vuln.id]);
 

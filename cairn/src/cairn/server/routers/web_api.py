@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import copy
 import json
 import os
@@ -8,16 +10,18 @@ import secrets
 import tempfile
 import threading
 import time
+import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ValidationError
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
-from cairn.server import db
+from cairn.server import db, reporting
 from cairn.server.routers.auth import _ensure_users_table, _hash_password, current_user
 from cairn.server.routers.projects import (
     ReopenBody,
@@ -884,47 +888,119 @@ def test_workers_config(body: WorkersConfigTestBody):
     return {"accepted": False, "valid": False, "ok": False, "error": "No config or worker provided"}
 
 
-# ── Vulnerabilities ──────────────────────────────────────────────────
+# ── Vulnerabilities & Reports ────────────────────────────────────────
+
+def _content_disposition(filename: str, fallback: str = "report.md") -> str:
+    cleaned = re.sub(r'[\r\n"/\\<>:|?*]+', "_", (filename or "").strip()).strip(". ")
+    if not cleaned:
+        cleaned = fallback
+    ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in {'"', ";"} else "_" for ch in cleaned)
+    ascii_name = ascii_name.strip("._ ") or fallback
+    encoded = quote(cleaned, safe="")
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{encoded}'
+
+
+def _decode_base64_payload(raw: str, label: str = "file", *, max_bytes: int | None = None) -> bytes:
+    if not isinstance(raw, str) or not raw.strip():
+        raise HTTPException(422, f"{label} content_base64 is required")
+    stripped = raw.strip()
+    if max_bytes is not None:
+        # Base64 expands 3 bytes into 4 characters (+ small padding/whitespace margin).
+        if len(stripped) > ((max_bytes + 2) // 3) * 4 + 1024:
+            raise HTTPException(422, f"{label} exceeds size limit")
+    try:
+        decoded = base64.b64decode(stripped, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(422, f"Invalid base64 encoding for {label}") from exc
+    if max_bytes is not None and len(decoded) > max_bytes:
+        raise HTTPException(422, f"{label} exceeds size limit")
+    return decoded
+
+
+def _is_truthy_flag(value: str | int | bool | None) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
 
 @router.get("/vulnerabilities")
-def list_vulnerabilities(project_id: str | None = None):
+def list_vulnerabilities(
+    project_id: str | None = None,
+    severity: str | None = None,
+    status: str | None = None,
+    limit: int = 200,
+):
+    limit = max(1, min(limit, 500))
+    clauses: list[str] = []
+    params: list[object] = []
+    if project_id:
+        clauses.append("findings.project_id=?")
+        params.append(project_id)
+    if severity:
+        clauses.append("LOWER(findings.severity)=?")
+        params.append(severity.strip().lower())
+    if status:
+        normalized_status = status.strip().lower()
+        clauses.append("COALESCE(findings.review_status, 'confirmed')=?")
+        params.append(normalized_status)
+    where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    params.append(limit)
     with db.get_conn() as conn:
-        if project_id:
-            rows = conn.execute(
-                "SELECT findings.*, projects.title AS project_name FROM findings "
-                "JOIN projects ON projects.id=findings.project_id "
-                "WHERE findings.project_id=? "
-                "ORDER BY findings.created_at DESC, findings.id DESC LIMIT 200",
-                (project_id,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT findings.*, projects.title AS project_name FROM findings "
-                "JOIN projects ON projects.id=findings.project_id "
-                "ORDER BY findings.created_at DESC, findings.id DESC LIMIT 200"
-            ).fetchall()
-    return [
-        {
-            "id": row["id"],
-            "fact_id": row["fact_id"],
-            "project_id": row["project_id"],
-            "project_name": row["project_name"],
-            "kind": row["kind"],
-            "title": row["title"],
-            "description": row["description"],
-            "severity": row["severity"],
-            "verification": row["verification"],
-            "verification_detail": row["verification_detail"],
-            "discovered_at": row["created_at"],
-            "review_status": "pending",
-            "data": {
-                "step_id": row["step_id"],
-                "location": row["location"],
-                "evidence_artifact_id": row["evidence_artifact_id"],
-            },
-        }
-        for row in rows
-    ]
+        rows = conn.execute(
+            f"SELECT findings.project_id, findings.id FROM findings "
+            f"JOIN projects ON projects.id=findings.project_id "
+            f"{where_sql}"
+            f"ORDER BY findings.created_at DESC, findings.project_id DESC, findings.id DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+        items = [
+            reporting.serialize_vulnerability_item(
+                reporting.load_finding_context(
+                    conn, row["project_id"], row["id"], include_report_context=False
+                )
+            )
+            for row in rows
+        ]
+    return items
+
+
+@router.post("/vulnerabilities/refresh")
+def vulnerabilities_refresh():
+    """Invalidate cached report drafts whose underlying evidence changed."""
+    stale_keys: list[tuple[str, str, str]] = []
+    with db.get_conn() as conn:
+        cached_rows = conn.execute(
+            "SELECT project_id, finding_id, evidence_fingerprint FROM vulnerability_reports"
+        ).fetchall()
+        for row in cached_rows:
+            try:
+                ctx = reporting.load_finding_context(
+                    conn, row["project_id"], row["finding_id"], include_report_context=False
+                )
+            except HTTPException:
+                stale_keys.append((row["project_id"], row["finding_id"], row["evidence_fingerprint"]))
+                continue
+            if ctx["evidence_fingerprint"] != row["evidence_fingerprint"]:
+                stale_keys.append((row["project_id"], row["finding_id"], row["evidence_fingerprint"]))
+    refreshed = 0
+    if stale_keys:
+        with db.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for proj_id, fid, fp in stale_keys:
+                res = conn.execute(
+                    "DELETE FROM vulnerability_reports WHERE project_id=? AND finding_id=? AND evidence_fingerprint=?",
+                    (proj_id, fid, fp),
+                )
+                refreshed += res.rowcount
+    return {"accepted": True, "refreshed": refreshed}
+
+
+class VulnStatusBody(BaseModel):
+    status: str = "confirmed"
 
 
 class VulnBatchBody(BaseModel):
@@ -934,12 +1010,346 @@ class VulnBatchBody(BaseModel):
 
 @router.post("/vulnerabilities/batch/status")
 def vuln_batch_status(body: VulnBatchBody):
-    return {"accepted": False, "error": "Review status persistence is not supported"}
+    status = body.status.strip().lower()
+    if status not in reporting.VALID_REVIEW_STATUSES:
+        raise HTTPException(422, f"Unsupported review status: {body.status}")
+    if not body.ids:
+        raise HTTPException(422, "At least one vulnerability id is required")
+    updated = 0
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        targets: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for raw_id in body.ids:
+            row = reporting.resolve_finding_row(conn, raw_id)
+            key = (row["project_id"], row["id"])
+            if key not in seen:
+                seen.add(key)
+                targets.append(key)
+        for proj_id, fid in targets:
+            res = conn.execute(
+                "UPDATE findings SET review_status=? WHERE project_id=? AND id=?",
+                (status, proj_id, fid),
+            )
+            updated += res.rowcount
+    return {"accepted": True, "updated": updated, "status": status}
+
+
+def _record_export(
+    conn,
+    *,
+    project_id: str | None,
+    project_name: str | None,
+    scope: str,
+    fmt: str,
+    severity: str | None,
+    status: str | None,
+    vulnerability_ids: list[str] | None,
+    count: int,
+    filename: str,
+) -> str:
+    record_id = f"exp_{uuid.uuid4().hex[:12]}"
+    conn.execute(
+        "INSERT INTO export_records("
+        "id, project_id, project_name, scope, format, severity, status, "
+        "vulnerability_ids, vulnerability_count, filename, created_at"
+        ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            record_id,
+            project_id,
+            project_name,
+            scope,
+            fmt,
+            severity,
+            status,
+            ",".join(vulnerability_ids) if vulnerability_ids else None,
+            count,
+            filename,
+            utcnow(),
+        ),
+    )
+    return record_id
+
+
+@router.get("/vulnerabilities/export")
+def export_vulnerabilities(
+    format: str = "md",
+    vulnerability_ids: str | None = None,
+    project_id: str | None = None,
+    severity: str | None = None,
+    status: str | None = None,
+):
+    fmt = (format or "md").strip().lower()
+    if fmt == "markdown":
+        fmt = "md"
+    if fmt == "word":
+        fmt = "docx"
+    if fmt == "docx":
+        if not project_id:
+            raise HTTPException(422, "project_id is required for DOCX export")
+        with db.get_conn() as conn:
+            active_tpl = conn.execute(
+                "SELECT id FROM report_templates WHERE is_active=1 ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            if active_tpl is None:
+                active_tpl = conn.execute(
+                    "SELECT id FROM report_templates ORDER BY created_at DESC LIMIT 1"
+                ).fetchone()
+        if active_tpl is None:
+            raise HTTPException(404, "No active DOCX report template available")
+        return export_template_report(active_tpl["id"], project_id=project_id)
+
+    if fmt not in {"md", "json", "csv"}:
+        raise HTTPException(422, f"Unsupported export format: {format}")
+
+    requested_ids = [
+        item.strip() for item in (vulnerability_ids or "").split(",") if item.strip()
+    ]
+    with db.get_conn() as conn:
+        target_keys: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        if requested_ids:
+            for raw_id in requested_ids:
+                row = reporting.resolve_finding_row(conn, raw_id, project_id=project_id)
+                key = (row["project_id"], row["id"])
+                if key not in seen:
+                    seen.add(key)
+                    target_keys.append(key)
+        else:
+            clauses: list[str] = []
+            params: list[object] = []
+            if project_id:
+                clauses.append("findings.project_id=?")
+                params.append(project_id)
+            if severity:
+                clauses.append("LOWER(findings.severity)=?")
+                params.append(severity.strip().lower())
+            if status:
+                clauses.append("COALESCE(findings.review_status, 'confirmed')=?")
+                params.append(status.strip().lower())
+            where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+            rows = conn.execute(
+                f"SELECT findings.project_id, findings.id FROM findings "
+                f"JOIN projects ON projects.id=findings.project_id "
+                f"{where_sql}ORDER BY findings.created_at DESC, findings.id DESC LIMIT 500",
+                tuple(params),
+            ).fetchall()
+            for row in rows:
+                target_keys.append((row["project_id"], row["id"]))
+
+        bundles: list[tuple[dict, dict]] = []
+        canonical_ids: list[str] = []
+        project_names: set[str] = set()
+        project_ids: set[str] = set()
+        for proj_id, fid in target_keys:
+            ctx = reporting.load_finding_context(conn, proj_id, fid, include_report_context=True)
+            draft = reporting.get_cached_model_report(conn, proj_id, fid) or reporting.compose_template_report(ctx)
+            bundles.append((ctx, draft))
+            canonical_ids.append(reporting.make_vulnerability_id(proj_id, fid))
+            project_names.add(ctx["project_name"])
+            project_ids.add(proj_id)
+
+    single_proj_id = next(iter(project_ids)) if len(project_ids) == 1 else project_id
+    single_proj_name = next(iter(project_names)) if len(project_names) == 1 else None
+    if len(bundles) == 1:
+        base_name = f"{bundles[0][0]['project_id']}-{bundles[0][0]['finding']['id']}"
+        title = bundles[0][0]["finding"]["title"]
+        scope = f"Single finding ({canonical_ids[0]})"
+    elif single_proj_id:
+        base_name = f"{single_proj_id}-vulnerabilities"
+        title = f"{single_proj_name or single_proj_id} Vulnerability Report"
+        scope = f"Project ({single_proj_id})"
+    else:
+        base_name = "rabbit-vulnerabilities"
+        title = "Rabbit Vulnerability Report"
+        scope = f"Selected ({len(bundles)})" if requested_ids else "Filtered vulnerabilities"
+
+    filename = f"{base_name}.{fmt}"
+    if fmt == "json":
+        body_content = json.dumps(
+            [
+                {
+                    "vulnerability": reporting.serialize_vulnerability_item(ctx),
+                    "report": draft,
+                }
+                for ctx, draft in bundles
+            ],
+            ensure_ascii=False,
+            indent=2,
+        )
+        media_type = "application/json; charset=utf-8"
+    elif fmt == "csv":
+        body_content = reporting.render_vulnerabilities_csv(bundles)
+        media_type = "text/csv; charset=utf-8"
+    else:
+        body_content = reporting.render_vulnerabilities_markdown(bundles, title=title)
+        media_type = "text/markdown; charset=utf-8"
+
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _record_export(
+            conn,
+            project_id=single_proj_id,
+            project_name=single_proj_name,
+            scope=scope,
+            fmt=fmt,
+            severity=severity,
+            status=status,
+            vulnerability_ids=canonical_ids if requested_ids else None,
+            count=len(bundles),
+            filename=filename,
+        )
+
+    headers = {"Content-Disposition": _content_disposition(filename, fallback=f"report.{fmt}")}
+    return Response(content=body_content, media_type=media_type, headers=headers)
 
 
 @router.get("/vulnerabilities/export-records")
-def vuln_export(project_id: str | None = None):
-    return list_vulnerabilities(project_id=project_id)
+def list_export_records(project_id: str | None = None, limit: int = 100):
+    limit = max(1, min(limit, 500))
+    with db.get_conn() as conn:
+        if project_id:
+            rows = conn.execute(
+                "SELECT * FROM export_records WHERE project_id=? ORDER BY created_at DESC LIMIT ?",
+                (project_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM export_records ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@router.delete("/vulnerabilities/export-records/{record_id}")
+def delete_export_record(record_id: str):
+    with db.get_conn() as conn:
+        res = conn.execute("DELETE FROM export_records WHERE id=?", (record_id,))
+        if res.rowcount == 0:
+            raise HTTPException(404, "Export record not found")
+    return {"accepted": True}
+
+
+@router.delete("/vulnerabilities/export-records")
+def clear_export_records():
+    with db.get_conn() as conn:
+        conn.execute("DELETE FROM export_records")
+    return {"accepted": True}
+
+
+@router.patch("/vulnerabilities/{vuln_id}/status")
+def update_vulnerability_status(vuln_id: str, body: VulnStatusBody, project_id: str | None = None):
+    status = body.status.strip().lower()
+    if status not in reporting.VALID_REVIEW_STATUSES:
+        raise HTTPException(422, f"Unsupported review status: {body.status}")
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = reporting.resolve_finding_row(conn, vuln_id, project_id=project_id)
+        conn.execute(
+            "UPDATE findings SET review_status=? WHERE project_id=? AND id=?",
+            (status, row["project_id"], row["id"]),
+        )
+    return {
+        "accepted": True,
+        "id": reporting.make_vulnerability_id(row["project_id"], row["id"]),
+        "status": status,
+    }
+
+
+@router.get("/vulnerabilities/{vuln_id}/report")
+def get_vulnerability_report(
+    vuln_id: str,
+    use_model: str | None = None,
+    project_id: str | None = None,
+):
+    want_model = _is_truthy_flag(use_model)
+    force_template = isinstance(use_model, str) and use_model.strip().lower() in {"0", "false", "no"}
+
+    with db.get_conn() as conn:
+        row = reporting.resolve_finding_row(conn, vuln_id, project_id=project_id)
+        proj_id, fid = row["project_id"], row["id"]
+        if not want_model and not force_template:
+            cached = reporting.get_cached_model_report(conn, proj_id, fid)
+            if cached is not None:
+                return cached
+        context = reporting.load_finding_context(conn, proj_id, fid, include_report_context=True)
+
+    if not want_model:
+        return reporting.compose_template_report(context)
+
+    try:
+        model_report = reporting.compose_model_report(context, _read_dispatch_config())
+    except reporting.ReportModelError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # Ensure the finding still exists before caching the generated draft.
+        exists = conn.execute(
+            "SELECT 1 FROM findings WHERE project_id=? AND id=?", (proj_id, fid)
+        ).fetchone()
+        if exists is not None:
+            reporting.save_cached_model_report(
+                conn, proj_id, fid, model_report, context["evidence_fingerprint"]
+            )
+    return model_report
+
+
+@router.get("/vulnerabilities/{vuln_id}/evidence")
+def list_vulnerability_evidence(vuln_id: str, project_id: str | None = None):
+    with db.get_conn() as conn:
+        row = reporting.resolve_finding_row(conn, vuln_id, project_id=project_id)
+        rows = conn.execute(
+            "SELECT id, filename, mime_type, byte_length, created_at "
+            "FROM vulnerability_evidence WHERE project_id=? AND finding_id=? "
+            "ORDER BY created_at ASC, id ASC",
+            (row["project_id"], row["id"]),
+        ).fetchall()
+    return [dict(item) for item in rows]
+
+
+class ScreenshotUploadBody(BaseModel):
+    filename: str = "evidence.png"
+    mime_type: str = ""
+    content_base64: str = ""
+
+
+@router.post("/vulnerabilities/{vuln_id}/evidence/screenshot", status_code=201)
+def upload_vulnerability_screenshot(
+    vuln_id: str, body: ScreenshotUploadBody, project_id: str | None = None
+):
+    raw_bytes = _decode_base64_payload(
+        body.content_base64, label="screenshot", max_bytes=reporting.MAX_SCREENSHOT_BYTES
+    )
+    detected_mime = reporting.validate_screenshot_bytes(raw_bytes, body.mime_type)
+    safe_filename = re.sub(r"[^A-Za-z0-9._ -]+", "_", Path(body.filename or "evidence.png").name).strip() or "evidence.png"
+    evidence_id = f"ev_{uuid.uuid4().hex[:12]}"
+    now = utcnow()
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = reporting.resolve_finding_row(conn, vuln_id, project_id=project_id)
+        conn.execute(
+            "INSERT INTO vulnerability_evidence("
+            "id, project_id, finding_id, filename, mime_type, content, byte_length, created_at"
+            ") VALUES(?,?,?,?,?,?,?,?)",
+            (
+                evidence_id,
+                row["project_id"],
+                row["id"],
+                safe_filename,
+                detected_mime,
+                raw_bytes,
+                len(raw_bytes),
+                now,
+            ),
+        )
+    return {
+        "id": evidence_id,
+        "filename": safe_filename,
+        "mime_type": detected_mime,
+        "byte_length": len(raw_bytes),
+        "created_at": now,
+    }
 
 
 # ── Audit ────────────────────────────────────────────────────────────
@@ -995,9 +1405,131 @@ def list_templates():
     return []
 
 
+class ReportTemplateUploadBody(BaseModel):
+    name: str = ""
+    filename: str = "template.docx"
+    content_base64: str = ""
+
+
 @router.get("/report-templates")
 def list_report_templates():
-    return []
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, name, filename, byte_length, is_active, created_at "
+            "FROM report_templates ORDER BY is_active DESC, created_at DESC"
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "name": row["name"],
+            "filename": row["filename"],
+            "byte_length": row["byte_length"],
+            "is_active": bool(row["is_active"]),
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
+@router.post("/report-templates", status_code=201)
+def upload_report_template(body: ReportTemplateUploadBody):
+    raw_bytes = _decode_base64_payload(
+        body.content_base64, label="template", max_bytes=reporting.MAX_DOCX_UPLOAD_BYTES
+    )
+    reporting.validate_docx_template(raw_bytes)
+    safe_filename = re.sub(r"[^A-Za-z0-9._ -]+", "_", Path(body.filename or "template.docx").name).strip() or "template.docx"
+    if not safe_filename.lower().endswith(".docx"):
+        safe_filename += ".docx"
+    name = (body.name or "").strip() or Path(safe_filename).stem
+    template_id = f"tpl_{uuid.uuid4().hex[:12]}"
+    now = utcnow()
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE report_templates SET is_active=0 WHERE is_active=1")
+        conn.execute(
+            "INSERT INTO report_templates(id, name, filename, content, byte_length, is_active, created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (template_id, name, safe_filename, raw_bytes, len(raw_bytes), 1, now),
+        )
+    return {
+        "id": template_id,
+        "name": name,
+        "filename": safe_filename,
+        "byte_length": len(raw_bytes),
+        "is_active": True,
+        "created_at": now,
+    }
+
+
+@router.get("/report-templates/{template_id}/export")
+def export_template_report(template_id: str, project_id: str):
+    with db.get_conn() as conn:
+        tpl = conn.execute(
+            "SELECT id, name, content FROM report_templates WHERE id=?",
+            (template_id,),
+        ).fetchone()
+        if tpl is None:
+            raise HTTPException(404, "Report template not found")
+        project = conn.execute(
+            "SELECT id, title, status, mode FROM projects WHERE id=?",
+            (project_id,),
+        ).fetchone()
+        if project is None:
+            raise HTTPException(404, "Project not found")
+        goals = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, description, status, completion_description FROM goals "
+                "WHERE project_id=? ORDER BY created_at, id",
+                (project_id,),
+            ).fetchall()
+        ]
+        finding_rows = conn.execute(
+            "SELECT id FROM findings WHERE project_id=? AND COALESCE(review_status, 'confirmed')='confirmed' "
+            "ORDER BY created_at ASC, id ASC",
+            (project_id,),
+        ).fetchall()
+        bundles = []
+        for frow in finding_rows:
+            ctx = reporting.load_finding_context(conn, project_id, frow["id"], include_report_context=True)
+            draft = reporting.get_cached_model_report(conn, project_id, frow["id"]) or reporting.compose_template_report(ctx)
+            shots = [
+                dict(s)
+                for s in conn.execute(
+                    "SELECT filename, mime_type, content FROM vulnerability_evidence "
+                    "WHERE project_id=? AND finding_id=? ORDER BY created_at ASC, id ASC",
+                    (project_id, frow["id"]),
+                ).fetchall()
+            ]
+            bundles.append((ctx, draft, shots))
+        tpl_name = tpl["name"]
+        tpl_content = tpl["content"]
+        project_dict = dict(project)
+
+    docx_bytes = reporting.render_client_docx_report(
+        tpl_content, project_dict, goals, bundles
+    )
+    filename = f"{project_dict['title'] or project_id}-report.docx"
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _record_export(
+            conn,
+            project_id=project_id,
+            project_name=project_dict["title"],
+            scope=f"Client DOCX ({tpl_name})",
+            fmt="docx",
+            severity=None,
+            status="confirmed",
+            vulnerability_ids=None,
+            count=len(bundles),
+            filename=filename,
+        )
+
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": _content_disposition(filename, fallback=f"{project_id}-report.docx")},
+    )
 
 
 # ── Timeline (project detail) ───────────────────────────────────────
@@ -1093,8 +1625,35 @@ def project_campaign(project_id: str):
                     (project_id, completed_goal["id"]),
                 ).fetchall()
             ]
+        finding_rows = conn.execute(
+            "SELECT id, title, description, severity, kind, location, verification FROM findings "
+            "WHERE project_id=? AND COALESCE(review_status, 'confirmed')='confirmed' "
+            "ORDER BY created_at DESC, id DESC",
+            (project_id,),
+        ).fetchall()
     open_steps = [step for step in step_rows if not step["concluded_at"] and not step["abandoned"]]
     goal_status = "active" if active_goal_count else "completed"
+    high_value_count = sum(
+        1 for row in finding_rows if (row["severity"] or "").lower() in {"critical", "high"}
+    )
+    ranked_findings = sorted(
+        finding_rows,
+        key=lambda row: reporting.SEVERITY_RANK.get((row["severity"] or "info").lower(), 9),
+    )
+    top_findings = [
+        {
+            "id": reporting.make_vulnerability_id(project_id, row["id"]),
+            "source_type": "vulnerability",
+            "source_id": row["id"],
+            "title": row["title"],
+            "severity": (row["severity"] or "info").lower(),
+            "confidence": "confirmed" if row["verification"] else "supported",
+            "summary": (row["description"] or "")[:240],
+            "kind": row["kind"],
+            "location": row["location"],
+        }
+        for row in ranked_findings[:5]
+    ]
     result = {
         "goal_status": goal_status,
         "project_status": project["status"],
@@ -1104,9 +1663,9 @@ def project_campaign(project_id: str):
             "open_steps": len(open_steps),
             "total_steps": len(step_rows),
             "total_facts": fact_count,
-            "high_value_vulnerabilities": None,
+            "high_value_vulnerabilities": high_value_count,
         },
-        "top_findings": [],
+        "top_findings": top_findings,
         "blockers": [],
         "open_steps": [step["id"] for step in open_steps[:10]],
         "next_steps": [
@@ -1131,34 +1690,15 @@ def project_results(project_id: str):
 
 @report_router.get("/projects/{project_id}/report")
 def project_report(project_id: str):
-    """Generate a Markdown report of the project's findings."""
+    """Generate a complete Markdown report of the project's findings and facts."""
     result, facts = _project_results(project_id)
-    lines = [f"# {result['project']['title']}", ""]
-    for goal in result["goals"]:
-        lines.extend([
-            f"## Goal: {goal['description']}",
-            f"Status: {goal['status']}",
-        ])
-        if goal["completion_description"]:
-            lines.extend(["", "### Result", goal["completion_description"]])
-        lines.append("")
-    lines.append("## Key Findings")
-    structured_findings = result.get("findings") or []
-    if structured_findings:
-        for finding in structured_findings:
-            severity = finding.get("severity") or "info"
-            title = finding.get("title") or finding.get("id")
-            desc = (finding.get("description") or "")[:200]
-            lines.append(f"- [{severity}] {title}: {desc}")
-    if result["key_findings"]:
-        for finding in result["key_findings"]:
-            lines.append(f"- {finding['description'][:200]}")
-    elif not structured_findings:
-        lines.append("- None recorded")
-    lines.extend(["", "## All Facts"])
-    for fact in facts:
-        lines.append(f"- [{fact['id']}] {fact['description'][:150]}")
-    return PlainTextResponse("\n".join(lines), media_type="text/markdown")
+    with db.get_conn() as conn:
+        content = reporting.render_project_markdown_report(conn, result, facts)
+    return PlainTextResponse(
+        content,
+        media_type="text/markdown",
+        headers={"Content-Disposition": _content_disposition(f"{project_id}-report.md", fallback=f"{project_id}-report.md")},
+    )
 
 
 # ── Password change ──────────────────────────────────────────────────
@@ -1196,12 +1736,6 @@ def change_password(body: PasswordBody, request: Request):
 
 
 # ── Missing project endpoints ────────────────────────────────────────
-
-@router.post("/vulnerabilities/refresh")
-def vulnerabilities_refresh():
-    """Re-scan facts for vulnerability-like content."""
-    return {"accepted": True, "refreshed": 0}
-
 
 @router.get("/projects/{project_id}/export")
 def export_project(project_id: str, format: str = "json"):
