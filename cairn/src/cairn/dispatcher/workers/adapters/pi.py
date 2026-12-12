@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
+import tempfile
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from cairn.dispatcher.config import WorkerConfig
@@ -17,7 +18,19 @@ class PiDriver(WorkerDriver):
 
     def local_binary(self, worker: WorkerConfig | None = None) -> str | None:
         if worker is not None:
-            configured = worker.env.get("PI_CLI")
+            raw_cmd = worker.env.get("PI_CLI_COMMAND_JSON")
+            if raw_cmd:
+                try:
+                    parsed = json.loads(raw_cmd)
+                    if (
+                        isinstance(parsed, list)
+                        and parsed
+                        and all(isinstance(x, str) and x.strip() for x in parsed)
+                    ):
+                        return parsed[0]
+                except (ValueError, TypeError):
+                    pass
+            configured = (worker.env.get("PI_CLI") or "").strip()
             if configured:
                 return configured
         return "pi"
@@ -27,9 +40,12 @@ class PiDriver(WorkerDriver):
         raw = worker.env.get("PI_CLI_COMMAND_JSON") if worker else None
         if raw:
             try:
-                import json
                 parsed = json.loads(raw)
-                if isinstance(parsed, list) and parsed and all(isinstance(x, str) for x in parsed):
+                if (
+                    isinstance(parsed, list)
+                    and parsed
+                    and all(isinstance(x, str) and x.strip() for x in parsed)
+                ):
                     return parsed
             except (ValueError, TypeError):
                 pass
@@ -37,15 +53,19 @@ class PiDriver(WorkerDriver):
 
     def _has_custom_provider(self, worker: WorkerConfig) -> bool:
         env = worker.env
-        return all(k in env for k in ("PI_MODEL", "PI_BASE_URL", "PI_API_KEY", "PI_PROVIDER_API"))
+        return all(
+            bool(str(env.get(k, "")).strip())
+            for k in ("PI_MODEL", "PI_BASE_URL", "PI_API_KEY", "PI_PROVIDER_API")
+        )
 
     def build_execute(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
-        watch_dir = self._session_dir(worker) if self.local else None
+        watch_dir = self._session_dir(worker, local=True) if self.local else None
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
                 argv=self._custom_local_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"),
                 session=session,
                 watch_dir=watch_dir,
+                env={"PI_CODING_AGENT_DIR": self._agent_dir(worker, local=True)},
             )
         if self.local:
             return DriverResult(
@@ -58,12 +78,13 @@ class PiDriver(WorkerDriver):
         )
 
     def build_decide(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
-        watch_dir = self._session_dir(worker) if self.local else None
+        watch_dir = self._session_dir(worker, local=True) if self.local else None
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
                 argv=self._custom_local_argv(worker, prompt, session, tools="read"),
                 session=session,
                 watch_dir=watch_dir,
+                env={"PI_CODING_AGENT_DIR": self._agent_dir(worker, local=True)},
             )
         if self.local:
             return DriverResult(
@@ -76,14 +97,13 @@ class PiDriver(WorkerDriver):
     def _custom_local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Local mode with custom provider: write models.json, run pi with --provider cairn."""
         env = worker.env
-        agent_dir = self._agent_dir(worker)
-        session_dir = self._session_dir(worker)
+        agent_dir = self._agent_dir(worker, local=True)
+        session_dir = self._session_dir(worker, local=True)
         self._ensure_private_directory(agent_dir)
         self._ensure_private_directory(session_dir)
 
-        with open(os.path.join(agent_dir, "models.json"), "w") as f:
-            f.write(self._models_json(worker))
-        os.chmod(os.path.join(agent_dir, "models.json"), 0o600)
+        models_path = os.path.join(agent_dir, "models.json")
+        self._write_private_file(models_path, self._models_json(worker))
 
         argv = [
             *self._local_command_argv(worker),
@@ -107,7 +127,7 @@ class PiDriver(WorkerDriver):
 
     def _local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Local mode without custom provider: use pi's own host configuration."""
-        session_dir = self._session_dir(worker)
+        session_dir = self._session_dir(worker, local=True)
         self._ensure_private_directory(session_dir)
         pi_argv = [
             "--mode", "json",
@@ -127,7 +147,7 @@ class PiDriver(WorkerDriver):
         self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str,
     ) -> DriverResult:
         """Container mode: stage models.json as a private file instead of passing it in argv."""
-        models_path = os.path.join(self._agent_dir(worker), "models.json").replace("\\", "/")
+        models_path = str(PurePosixPath(self._agent_dir(worker, local=False)) / "models.json")
         return DriverResult(
             argv=self._container_argv(worker, prompt, session, tools=tools),
             session=session,
@@ -141,7 +161,7 @@ class PiDriver(WorkerDriver):
             "--provider", "cairn",
             "--model", env["PI_MODEL"],
             "--mode", "json",
-            "--session-dir", self._session_dir(worker).replace("\\", "/"),
+            "--session-dir", self._session_dir(worker, local=False),
         ]
         if session:
             argv.extend(["--session", session])
@@ -222,24 +242,54 @@ class PiDriver(WorkerDriver):
             argv.extend(["-e", "/opt/cairn/pi_tool_timeout.mjs"])
         return [
             "/bin/sh", "-lc", script, "--",
-            self._agent_dir(worker).replace("\\", "/"),
+            self._agent_dir(worker, local=False),
             *argv, *pi_argv,
         ]
 
     @staticmethod
-    def _agent_dir(worker: WorkerConfig) -> str:
-        return worker.env.get("PI_CODING_AGENT_DIR") or os.path.join(
-            "/tmp/rabbit-pi", worker.name
-        )
+    def _agent_dir(worker: WorkerConfig, *, local: bool = False) -> str:
+        configured = (worker.env.get("PI_CODING_AGENT_DIR") or "").strip()
+        if configured:
+            return configured if local else configured.replace("\\", "/")
+        if local and os.name != "posix":
+            return os.path.join(tempfile.gettempdir(), "rabbit-pi", worker.name)
+        return str(PurePosixPath("/tmp/rabbit-pi") / worker.name)
 
     @staticmethod
-    def _session_dir(worker: WorkerConfig) -> str:
-        return os.path.join(PiDriver._agent_dir(worker), "sessions")
+    def _session_dir(worker: WorkerConfig, *, local: bool = False) -> str:
+        base = PiDriver._agent_dir(worker, local=local)
+        if local:
+            return os.path.join(base, "sessions")
+        return str(PurePosixPath(base) / "sessions")
 
     @staticmethod
     def _ensure_private_directory(path: str) -> None:
         os.makedirs(path, mode=0o700, exist_ok=True)
-        os.chmod(path, 0o700)
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _write_private_file(path: str, content: str) -> None:
+        parent = os.path.dirname(path) or "."
+        fd, tmp_path = tempfile.mkstemp(prefix=".models.", suffix=".tmp", dir=parent)
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            os.replace(tmp_path, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _iter_events(stdout: str) -> list[dict[str, Any]]:
@@ -263,10 +313,10 @@ class PiDriver(WorkerDriver):
             "id": env["PI_MODEL"],
             "name": env["PI_MODEL"],
         }
-        context_window = env.get("PI_MODEL_CONTEXT_WINDOW")
+        context_window = (env.get("PI_MODEL_CONTEXT_WINDOW") or "").strip()
         if context_window:
             model["contextWindow"] = int(context_window)
-        max_tokens = env.get("PI_MODEL_MAX_TOKENS")
+        max_tokens = (env.get("PI_MODEL_MAX_TOKENS") or "").strip()
         if max_tokens:
             model["maxTokens"] = int(max_tokens)
         if env.get("PI_MODEL_REASONING", "").lower() in {"1", "true", "yes"}:
@@ -282,7 +332,7 @@ class PiDriver(WorkerDriver):
         }
         # Optional provider headers (e.g. a User-Agent required by an API
         # gateway). Values are literal strings supplied by the operator.
-        headers_json = env.get("PI_PROVIDER_HEADERS_JSON")
+        headers_json = (env.get("PI_PROVIDER_HEADERS_JSON") or "").strip()
         if headers_json:
             headers = json.loads(headers_json)
             if not isinstance(headers, dict) or not all(

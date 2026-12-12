@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import codecs
 from contextlib import suppress
 from dataclasses import dataclass
 import logging
@@ -137,6 +138,8 @@ class ManagedProcess:
             self._done.set()
         self._done.wait(timeout=0)
         self._stop_heartbeat()
+        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=1.0)
         if self._read_error and not self._stderr:
             self._stderr.append(self._read_error)
         return ProcessResult(
@@ -162,11 +165,10 @@ class ManagedProcess:
             return
         if self._kill_tagged_tree():
             return
-        pid = details.get("Pid")
-        if not pid:
-            LOG.warning("container exec missing pid for kill exec_id=%s", self._exec_id)
-            return
-        self._kill_pid(int(pid))
+        LOG.warning(
+            "tagged kill found no running container processes for exec_id=%s tag=%s",
+            self._exec_id, self._exec_tag,
+        )
 
     def cancel(self, reason: str) -> None:
         if self._cancel_reason is None:
@@ -188,7 +190,12 @@ class ManagedProcess:
     def _read_stream(self) -> None:
         assert self._exec_id is not None
         stream: Any | None = None
+        stdout_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        stderr_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
+            if self._cancel_reason is not None:
+                self.kill()
+                return
             stream = self._api.exec_start(
                 self._exec_id,
                 detach=False,
@@ -197,25 +204,40 @@ class ManagedProcess:
                 demux=True,
             )
             self._stream = stream
+            if self._cancel_reason is not None:
+                self.kill()
+                return
             for chunk in stream:
                 if self._cancel_reason is not None:
                     self.kill()
                     break
-                stdout, stderr = self._split_chunk(chunk)
+                stdout, stderr = self._split_chunk(chunk, stdout_decoder, stderr_decoder)
                 if stdout:
                     self._last_activity_ts = time.monotonic()
                     self._stdout.append(stdout)
                 if stderr:
                     self._last_activity_ts = time.monotonic()
                     self._stderr.append(stderr)
-        except DockerException as exc:
+            stdout_tail = stdout_decoder.decode(b"", final=True)
+            if stdout_tail:
+                self._stdout.append(stdout_tail)
+            stderr_tail = stderr_decoder.decode(b"", final=True)
+            if stderr_tail:
+                self._stderr.append(stderr_tail)
+        except Exception as exc:
             self._read_error = str(exc)
         finally:
-            self._close_stream(stream)
-            self._stream = None
-            self._returncode = self._resolve_exit_code()
-            self._done.set()
-            self._wake.set()
+            try:
+                self._close_stream(stream)
+                self._stream = None
+                self._returncode = self._resolve_exit_code()
+            except Exception as exc:
+                if self._read_error is None:
+                    self._read_error = str(exc)
+                self._returncode = 137 if self._timed_out else 1
+            finally:
+                self._done.set()
+                self._wake.set()
 
     @staticmethod
     def _close_stream(stream: Any | None) -> None:
@@ -237,7 +259,7 @@ class ManagedProcess:
         while True:
             try:
                 details = self._api.exec_inspect(self._exec_id)
-            except DockerException as exc:
+            except Exception as exc:
                 if self._read_error is None:
                     self._read_error = str(exc)
                 return 137 if self._timed_out else 1
@@ -252,6 +274,7 @@ class ManagedProcess:
         """Kill every container-namespace process carrying this exec's CAIRN_EXEC_TAG."""
         script = (
             'tag="$1"\n'
+            'matched=0\n'
             'for _ in 1 2; do\n'
             '  pids=""\n'
             '  for p in /proc/[0-9]*; do\n'
@@ -259,26 +282,37 @@ class ManagedProcess:
             '    [ "$pid" = "$$" ] || [ "$pid" = "1" ] && continue\n'
             '    if grep -qa "CAIRN_EXEC_TAG=$tag" "$p/environ" 2>/dev/null; then\n'
             '      pids="$pids $pid"\n'
+            '      matched=1\n'
             '    fi\n'
             '  done\n'
             '  [ -z "$pids" ] && break\n'
             '  kill -KILL $pids 2>/dev/null || true\n'
             'done\n'
+            '[ "$matched" -eq 1 ]\n'
         )
-        try:
-            result = self._container.exec_run(
-                ["/bin/sh", "-c", script, "--", self._exec_tag],
-                stdout=False,
-                stderr=False,
-            )
-        except (APIError, DockerException) as exc:
-            LOG.warning(
-                "failed to kill tagged container exec tree tag=%s container=%s error=%s",
-                self._exec_tag, getattr(self._container, "name", self._container.id), exc,
-            )
-            return False
-        exit_code = result.exit_code if hasattr(result, "exit_code") else None
-        return exit_code in (None, 0)
+        cmd = ["/bin/sh", "-c", script, "--", self._exec_tag]
+        for exec_kwargs in ({"user": "0"}, {}):
+            try:
+                result = self._container.exec_run(
+                    cmd,
+                    stdout=False,
+                    stderr=False,
+                    **exec_kwargs,
+                )
+            except TypeError:
+                continue
+            except (APIError, DockerException) as exc:
+                if exec_kwargs:
+                    continue
+                LOG.warning(
+                    "failed to kill tagged container exec tree tag=%s container=%s error=%s",
+                    self._exec_tag, getattr(self._container, "name", self._container.id), exc,
+                )
+                return False
+            exit_code = result.exit_code if hasattr(result, "exit_code") else None
+            if exit_code == 0:
+                return True
+        return False
 
     def _kill_pid(self, pid: int) -> None:
         last_error: str | None = None
@@ -299,17 +333,29 @@ class ManagedProcess:
             LOG.warning("failed to kill container exec pid=%s container=%s error=%s", pid, self._container.name, last_error)
 
     @staticmethod
-    def _split_chunk(chunk: Any) -> tuple[str, str]:
+    def _split_chunk(
+        chunk: Any,
+        stdout_decoder: codecs.IncrementalDecoder | None = None,
+        stderr_decoder: codecs.IncrementalDecoder | None = None,
+    ) -> tuple[str, str]:
         if isinstance(chunk, tuple):
             stdout, stderr = chunk
         else:
             stdout, stderr = chunk, None
-        return ManagedProcess._decode(stdout), ManagedProcess._decode(stderr)
+        return (
+            ManagedProcess._decode(stdout, stdout_decoder),
+            ManagedProcess._decode(stderr, stderr_decoder),
+        )
 
     @staticmethod
-    def _decode(chunk: bytes | str | None) -> str:
+    def _decode(
+        chunk: bytes | str | None,
+        decoder: codecs.IncrementalDecoder | None = None,
+    ) -> str:
         if chunk is None:
             return ""
         if isinstance(chunk, bytes):
+            if decoder is not None:
+                return decoder.decode(chunk)
             return chunk.decode("utf-8", errors="replace")
         return chunk

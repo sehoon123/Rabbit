@@ -20,6 +20,10 @@ def _reject_constant(_value):
     raise ValueError("non-finite numbers are not valid JSON")
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def extract_json_object(text: str) -> dict[str, Any]:
     """Read one complete object, never salvage children of a damaged envelope.
 
@@ -29,7 +33,7 @@ def extract_json_object(text: str) -> dict[str, Any]:
     """
     if not isinstance(text, str) or not text.strip():
         raise ValueError("no JSON object found in output")
-    segment = text.strip()
+    segment = _normalize_newlines(text).strip()
     fences = list(FENCED_BLOCK_RE.finditer(segment))
     if segment.startswith(("{", "[")):
         fences = []  # Backticks inside a JSON string are just data.
@@ -38,7 +42,7 @@ def extract_json_object(text: str) -> dict[str, Any]:
             raise ValueError("expected exactly one JSON response")
         match = fences[0]
         outside = segment[:match.start()] + segment[match.end():]
-        if any(c in outside for c in "{[}"):
+        if any(c in outside for c in "{}[]"):
             raise ValueError("ambiguous JSON outside response fence")
         segment = match.group(1).strip()
     elif segment.startswith("```"):
@@ -62,11 +66,24 @@ def extract_json_object(text: str) -> dict[str, Any]:
     return parsed
 
 
+def _extract_serialization_segment(text: str) -> str:
+    segment = _normalize_newlines(text).strip()
+    if not segment.startswith(("{", "[")):
+        fences = list(FENCED_BLOCK_RE.finditer(segment))
+        if len(fences) == 1:
+            segment = fences[0].group(1).strip()
+        elif segment.startswith("```"):
+            segment = re.sub(r"^```(?:json)?[ \t]*\n?", "", segment, flags=re.IGNORECASE)
+            segment = re.sub(r"\n?[ \t]*```[ \t]*$", "", segment).strip()
+        else:
+            start = segment.find("{")
+            if start >= 0:
+                segment = segment[start:]
+    return segment
+
+
 def _serialization_state(text: str) -> tuple[list[str], bool, bool]:
-    segment = text.strip()
-    if segment.startswith('```'):
-        segment = re.sub(r'^```(?:json)?\s*', '', segment, flags=re.IGNORECASE)
-        segment = re.sub(r'\s*```$', '', segment)
+    segment = _extract_serialization_segment(text)
     stack: list[str] = []
     quoted = escaped = False
     mismatch = False
@@ -95,6 +112,11 @@ def required_closing_delimiters(text: str) -> str | None:
     if quoted or mismatch or not stack:
         return None
     return ''.join('}' if opener == '{' else ']' for opener in reversed(stack))
+
+
+def apply_closing_delimiters(text: str, suffix: str) -> str:
+    """Append missing closing delimiters directly to the unwrapped JSON segment."""
+    return _extract_serialization_segment(text) + suffix
 
 
 def serialization_diagnostic(text: str) -> str:

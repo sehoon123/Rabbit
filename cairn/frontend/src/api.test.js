@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { apiRequest } from "./api.js";
+import { apiRequest, downloadFromApi } from "./api.js";
 import { createTranslator, resolveLocalizedMessage } from "./i18n/core.js";
 import { pageLoadErrorDescriptor, traceLoadErrorDescriptor } from "./utils.js";
 
@@ -139,6 +139,40 @@ test("a server timeout detail is not translated as the app read deadline", async
     for (const descriptor of [pageLoadErrorDescriptor(error, "projects.loadFailed"), traceLoadErrorDescriptor(error, "trace.listLoadFailed")]) {
       assert.equal(resolveLocalizedMessage(descriptor, createTranslator("ko-KR")), message);
     }
+    return true;
+  });
+});
+
+test("apiRequest formats FastAPI 422 detail arrays and falls back on empty object payloads", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => new Response(
+    JSON.stringify({ detail: [{ loc: ["body", "title"], msg: "Field required" }] }),
+    { status: 422, headers: { "Content-Type": "application/json" } },
+  ));
+  await assert.rejects(apiRequest("/projects", { method: "POST", body: {} }), (error) => {
+    assert.equal(error.status, 422);
+    assert.equal(error.message, "body.title: Field required");
+    return true;
+  });
+
+  t.mock.method(globalThis, "fetch", async () => new Response(
+    JSON.stringify({}),
+    { status: 500, headers: { "Content-Type": "application/json" } },
+  ));
+  await assert.rejects(apiRequest("/projects"), (error) => {
+    assert.equal(error.status, 500);
+    assert.equal(error.message, "HTTP 500");
+    return true;
+  });
+});
+
+test("downloadFromApi attaches status and parses JSON error detail", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => new Response(
+    JSON.stringify({ detail: "Project not found" }),
+    { status: 404, headers: { "Content-Type": "application/json" } },
+  ));
+  await assert.rejects(downloadFromApi("/projects/missing/report"), (error) => {
+    assert.equal(error.status, 404);
+    assert.equal(error.message, "Project not found");
     return true;
   });
 });

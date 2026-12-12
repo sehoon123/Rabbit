@@ -14,6 +14,7 @@ class DriverResult:
     session: str | None = None
     watch_dir: str | None = None
     files: dict[str, str] | None = None
+    env: dict[str, str] | None = None
 
 
 class WorkerDriver(abc.ABC):

@@ -168,6 +168,7 @@ class CreateProjectRequest(BaseModel):
     origin: str
     goal: str
     bootstrap_enabled: bool = True
+    hints: list[str] = Field(default_factory=list)
 
 
 class CreateStepRequest(BaseModel):
@@ -196,6 +197,10 @@ class ReleaseStepRequest(WorkerRequest):
     failure_reason: str | None = Field(default=None, max_length=256)
 
 
+class ReleaseDecideRequest(WorkerRequest):
+    status: Literal["succeeded", "failed", "cancelled"] | None = None
+
+
 class DecideClaimRequest(WorkerRequest):
     trigger: str = "event"
 
@@ -222,6 +227,13 @@ class CompleteGoalRequest(BaseModel):
 class CreateHintRequest(BaseModel):
     content: str
     creator: str
+
+    @field_validator("content")
+    @classmethod
+    def non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
 
 
 class CreateFindingRequest(BaseModel):

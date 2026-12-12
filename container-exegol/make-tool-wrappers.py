@@ -26,6 +26,7 @@ DENY = {
     "sudo", "curl", "wget", "git",
 }
 NAME_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 
 def main() -> None:
@@ -54,12 +55,26 @@ def main() -> None:
             continue
         if not argv:
             continue
-        first = argv[0]
+        env_assignments: list[str] = []
+        idx = 0
+        while idx < len(argv) and ENV_ASSIGN_RE.match(argv[idx]):
+            env_assignments.append(argv[idx])
+            idx += 1
+        cmd_argv = argv[idx:]
+        if not cmd_argv:
+            continue
+        first = cmd_argv[0]
         if not (os.path.isfile(first) and os.access(first, os.X_OK)) and shutil.which(first) is None:
             continue
         target = OUT / name
-        quoted = " ".join(shlex.quote(part) for part in argv)
-        target.write_text(f'#!/bin/sh\nexec {quoted} "$@"\n', encoding="utf-8")
+        if env_assignments:
+            quoted_env = " ".join(shlex.quote(part) for part in env_assignments)
+            quoted_cmd = " ".join(shlex.quote(part) for part in cmd_argv)
+            body = f'#!/bin/sh\nexec env {quoted_env} {quoted_cmd} "$@"\n'
+        else:
+            quoted = " ".join(shlex.quote(part) for part in cmd_argv)
+            body = f'#!/bin/sh\nexec {quoted} "$@"\n'
+        target.write_text(body, encoding="utf-8")
         target.chmod(0o755)
         created += 1
     print(f"created {created} tool wrappers in {OUT}")

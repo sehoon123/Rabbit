@@ -88,3 +88,15 @@ test("automatic fitting caps enlargement but keeps a large graph zoomed out", ()
     assert.equal(centered, initialZoom > 1);
   }
 });
+
+test("fact nodes preserve source_fact_ids and abandoned/failed steps drop node-active-worker", () => {
+  const data = fixture();
+  data.facts[1].source_fact_ids = ["origin"];
+  data.steps[1].worker = "worker-a";
+  data.steps[1].abandoned = true;
+  const elements = buildFactGraph(data);
+  const factNode = elements.find(el => el.data.id === "f001");
+  const stepNode = elements.find(el => el.data.id === "s002");
+  assert.deepEqual(factNode.data.sourceIds, ["origin"]);
+  assert.equal(stepNode.classes, "");
+});

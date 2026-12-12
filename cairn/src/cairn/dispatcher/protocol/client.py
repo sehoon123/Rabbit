@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+import threading
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -77,14 +79,37 @@ class CairnClient:
         self.base_url = base_url.rstrip("/")
         self.internal_token = internal_token
         self._http = requests.Session()
+        self._owner_thread_id = threading.get_ident()
+        self._thread_local = threading.local()
+        self._sessions_lock = threading.Lock()
+        self._sessions: list[requests.Session] = [self._http]
         # Default timeout for all requests: 5s connect, 60s read
         self._default_timeout = (5, 60)
 
     def close(self) -> None:
-        self._http.close()
+        with self._sessions_lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        seen: set[int] = set()
+        for session in (*sessions, self._http):
+            if id(session) in seen:
+                continue
+            seen.add(id(session))
+            try:
+                session.close()
+            except Exception:
+                pass
 
     def _session(self):
-        return self._http
+        if threading.get_ident() == self._owner_thread_id:
+            return self._http
+        session = getattr(self._thread_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            self._thread_local.session = session
+            with self._sessions_lock:
+                self._sessions.append(session)
+        return session
 
     def _request_json(
         self, method: str, path: str, json: dict | None, headers: dict[str, str] | None,
@@ -97,7 +122,7 @@ class CairnClient:
         if self.internal_token:
             request_headers["X-Cairn-Internal-Token"] = self.internal_token
         try:
-            session = http_session if http_session is not None else self._http
+            session = http_session if http_session is not None else self._session()
             response = session.request(
                 method, self.base_url + path, json=json, headers=request_headers,
                 timeout=timeout or self._default_timeout, allow_redirects=allow_redirects,
@@ -105,8 +130,12 @@ class CairnClient:
         except requests.RequestException:
             return ApiResult(599, uncertain=True)
         data = None
-        if response.headers.get("content-type", "").startswith("application/json"):
-            data = response.json()
+        content_type = (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if (content_type == "application/json" or content_type.endswith("+json")) and response.text:
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
         return ApiResult(response.status_code, data, response.text, response.headers)
 
     @staticmethod
@@ -177,7 +206,7 @@ class CairnClient:
     def claim_decide(self, project_id: str, worker: str, trigger: str) -> ApiResult:
         return self._request_json(
             "POST", f"/projects/{project_id}/decisions/claim", {"worker": worker, "trigger": trigger},
-            {"Idempotency-Key": f"decide-{project_id}-{worker}"},
+            {"Idempotency-Key": f"decide-{project_id}-{worker}-{uuid.uuid4().hex[:12]}"},
         )
 
     def heartbeat_decide(self, project_id: str, identity: DecisionIdentity) -> ApiResult:
@@ -201,13 +230,19 @@ class CairnClient:
         headers = identity.request_headers()
         if self.internal_token:
             headers["X-Cairn-Internal-Token"] = self.internal_token
-        response = self._session().get(
-            self.base_url + f"/projects/{project_id}/decisions/{identity.execution_id}/snapshot",
-            headers=headers, timeout=timeout or self._default_timeout, allow_redirects=False,
-        )
-        if response.status_code >= 300:
-            raise ProtocolError(response.status_code)
-        return response.content
+        try:
+            response = self._session().get(
+                self.base_url + f"/projects/{project_id}/decisions/{identity.execution_id}/snapshot",
+                headers=headers, timeout=timeout or self._default_timeout, allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise ProtocolError(599, str(exc)) from exc
+        try:
+            if response.status_code >= 300:
+                raise ProtocolError(response.status_code)
+            return response.content
+        finally:
+            response.close()
 
     def register_artifact(
         self, project_id: str, kind: str, media_type: str, content: bytes, redaction: str,
@@ -306,17 +341,22 @@ class CairnClient:
         headers = {}
         if self.internal_token:
             headers["X-Cairn-Internal-Token"] = self.internal_token
-        response = self._session().get(
-            self.base_url + f"/projects/{project_id}/artifacts/{artifact_id}/content",
-            headers=headers,
-            timeout=kwargs.get("timeout") or self._default_timeout,
-            allow_redirects=kwargs.get("allow_redirects", False),
-        )
-        if response.status_code >= 300:
-            raise ProtocolError(response.status_code)
-        content = b"".join(response.iter_content(chunk_size=64 * 1024))
-        response.close()
-        return content
+        try:
+            response = self._session().get(
+                self.base_url + f"/projects/{project_id}/artifacts/{artifact_id}/content",
+                headers=headers,
+                timeout=kwargs.get("timeout") or self._default_timeout,
+                allow_redirects=kwargs.get("allow_redirects", False),
+                stream=True,
+            )
+        except requests.RequestException as exc:
+            raise ProtocolError(599, str(exc)) from exc
+        try:
+            if response.status_code >= 300:
+                raise ProtocolError(response.status_code)
+            return b"".join(response.iter_content(chunk_size=64 * 1024))
+        finally:
+            response.close()
 
     def create_step(self, project_id: str, from_ids: list[str], description: str, creator: str, *, goal_id=None, priority=0) -> ApiResult:
         return self._typed(self._request_json(
@@ -346,8 +386,19 @@ class CairnClient:
     def delete_goal(self, project_id: str, goal_id: str) -> ApiResult:
         return self._request_json("DELETE", f"/projects/{project_id}/goals/{goal_id}", None, None)
 
-    def release_decide(self, project_id: str, worker: str) -> ApiResult:
-        return self._request_json("POST", f"/projects/{project_id}/decide/release", {"worker": worker}, None)
+    def release_decide(
+        self,
+        project_id: str,
+        worker: str,
+        *,
+        identity: DecisionIdentity | None = None,
+        status: str | None = None,
+    ) -> ApiResult:
+        body: dict[str, Any] = {"worker": worker}
+        if status is not None:
+            body["status"] = status
+        headers = identity.request_headers() if identity is not None else None
+        return self._request_json("POST", f"/projects/{project_id}/decide/release", body, headers)
 
     def report_scheduler_state(self, state: dict) -> ApiResult:
         return self._request_json("POST", "/scheduler/state", state, None)

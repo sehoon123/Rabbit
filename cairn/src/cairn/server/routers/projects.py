@@ -4,12 +4,29 @@ import hashlib
 import uuid
 
 import rfc8785
+import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from cairn.server import db
-from cairn.server.models import CreateProjectRequest, DecideClaimRequest, ProjectDetail, ProjectMeta, ProjectSummary, WorkerRequest
-from cairn.server.services import build_project, get_project, lease_expired, lease_time, project_meta, utcnow
+from cairn.server.models import (
+    CreateProjectRequest,
+    DecideClaimRequest,
+    ProjectDetail,
+    ProjectMeta,
+    ProjectSummary,
+    ReleaseDecideRequest,
+)
+from cairn.server.services import (
+    build_project,
+    get_project,
+    lease_expired,
+    lease_time,
+    next_id,
+    project_meta,
+    require_fact_ids,
+    utcnow,
+)
 
 router = APIRouter()
 
@@ -42,7 +59,7 @@ def list_projects():
             counts = conn.execute(
                 "SELECT (SELECT count(*) FROM facts WHERE project_id=?),"
                 "(SELECT count(*) FROM steps WHERE project_id=?),"
-                "(SELECT count(*) FROM steps WHERE project_id=? AND concluded_at IS NULL AND worker IS NOT NULL),"
+                "(SELECT count(*) FROM steps WHERE project_id=? AND concluded_at IS NULL AND worker IS NOT NULL AND abandoned=0),"
                 "(SELECT count(*) FROM steps WHERE project_id=? AND concluded_at IS NULL AND worker IS NULL AND abandoned=0),"
                 "(SELECT count(*) FROM goals WHERE project_id=?),"
                 "(SELECT count(*) FROM findings WHERE project_id=?),"
@@ -66,6 +83,7 @@ def create_project(body: CreateProjectRequest):
         raise HTTPException(422, "title, origin, and goal are required")
     now = utcnow()
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("UPDATE counters SET value=value+1 WHERE name='project'")
         project_id = f"proj_{conn.execute('SELECT value FROM counters WHERE name=\'project\'').fetchone()[0]:03d}"
         conn.execute(
@@ -81,6 +99,15 @@ def create_project(body: CreateProjectRequest):
             (project_id, body.goal.strip(), now),
         )
         conn.execute("INSERT INTO scoped_counters VALUES(?, 'goal', 1)", (project_id,))
+        for raw_hint in body.hints:
+            content = raw_hint.strip() if isinstance(raw_hint, str) else ""
+            if not content:
+                continue
+            hint_id = next_id(conn, project_id, "hint", "h")
+            conn.execute(
+                "INSERT INTO hints(id,project_id,content,creator,created_at) VALUES(?,?,?,?,?)",
+                (hint_id, project_id, content, "Human", now),
+            )
         return build_project(conn, project_id)
 
 
@@ -110,25 +137,34 @@ def set_status(project_id: str, status: str):
 def _claim_decision(project_id: str, body: DecideClaimRequest, response: Response):
     now = utcnow()
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         project = get_project(conn, project_id)
         if project["status"] != "active":
             raise HTTPException(403, f"Project is {project['status']}")
-        active = conn.execute(
+        active_rows = conn.execute(
             "SELECT * FROM executions WHERE project_id=? AND kind='decide' AND status IN ('claimed','running')",
             (project_id,),
-        ).fetchone()
-        if active and lease_expired(active["lease_expires_at"], now):
-            conn.execute(
-                "UPDATE executions SET status='expired',finished_at=? WHERE id=?", (now, active["id"])
-            )
+        ).fetchall()
+        expired_any = False
+        live_active = None
+        for row in active_rows:
+            if lease_expired(row["lease_expires_at"], now):
+                conn.execute(
+                    "UPDATE executions SET status='expired',finished_at=? "
+                    "WHERE id=? AND status IN ('claimed','running')",
+                    (now, row["id"]),
+                )
+                expired_any = True
+            else:
+                live_active = row
+        if expired_any and live_active is None:
             conn.execute(
                 "UPDATE projects SET decide_worker=NULL,decide_trigger=NULL,decide_started_at=NULL,"
                 "decide_last_heartbeat_at=NULL WHERE id=?",
                 (project_id,),
             )
             project = get_project(conn, project_id)
-            active = None
-        if active:
+        if live_active is not None:
             raise HTTPException(409, "Decision already claimed")
         generation = project["decide_generation"] + 1
         event_seq = project["event_seq"] + 1
@@ -180,7 +216,7 @@ def claim_decide(project_id: str, body: DecideClaimRequest, response: Response):
 def heartbeat_decide(project_id: str, request: Request, response: Response):
     execution_id = request.headers.get("X-Rabbit-Execution-Id")
     generation = request.headers.get("X-Rabbit-Generation")
-    if not execution_id or not generation or not generation.isdigit():
+    if not execution_id or not generation or not (generation.isascii() and generation.isdigit()):
         raise HTTPException(409, "Execution identity required")
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -192,6 +228,7 @@ def heartbeat_decide(project_id: str, request: Request, response: Response):
         if (
             execution is None
             or execution["generation"] != int(generation)
+            or project["decide_generation"] != int(generation)
             or execution["status"] not in {"claimed", "running"}
             or project["decide_worker"] != execution["worker"]
         ):
@@ -219,70 +256,209 @@ def heartbeat_decide(project_id: str, request: Request, response: Response):
 
 
 @router.post("/projects/{project_id}/decide/release", response_model=ProjectMeta)
-def release_decide(project_id: str, body: WorkerRequest):
+def release_decide(project_id: str, body: ReleaseDecideRequest, request: Request):
+    execution_id = request.headers.get("X-Rabbit-Execution-Id")
+    generation = request.headers.get("X-Rabbit-Generation")
+    status = body.status or "cancelled"
+    now = utcnow()
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = get_project(conn, project_id)
-        if row["decide_worker"] not in {None, body.worker}:
-            raise HTTPException(409, "Decision is owned by another worker")
-        conn.execute(
-            "UPDATE projects SET decide_worker=NULL,decide_trigger=NULL,decide_started_at=NULL,decide_last_heartbeat_at=NULL WHERE id=?",
-            (project_id,),
-        )
-        conn.execute(
-            "UPDATE executions SET status='cancelled',finished_at=? WHERE project_id=? AND kind='decide' AND status IN ('claimed','running')",
-            (utcnow(), project_id),
-        )
+        if execution_id is not None or generation is not None:
+            if not execution_id or not generation or not (generation.isascii() and generation.isdigit()):
+                raise HTTPException(409, "Decision identity is stale")
+            gen_int = int(generation)
+            execution = conn.execute(
+                "SELECT * FROM executions WHERE id=? AND project_id=? AND kind='decide'",
+                (execution_id, project_id),
+            ).fetchone()
+            if (
+                execution is None
+                or execution["generation"] != gen_int
+                or execution["worker"] != body.worker
+                or execution["status"] not in {"claimed", "running"}
+            ):
+                raise HTTPException(409, "Decision identity is stale")
+            updated = conn.execute(
+                "UPDATE executions SET status=?,finished_at=? WHERE id=? AND status IN ('claimed','running')",
+                (status, now, execution_id),
+            )
+            if updated.rowcount != 1:
+                raise HTTPException(409, "Decision identity is stale")
+            conn.execute(
+                "UPDATE projects SET decide_worker=NULL,decide_trigger=NULL,decide_started_at=NULL,"
+                "decide_last_heartbeat_at=NULL WHERE id=? AND decide_worker=? AND decide_generation=?",
+                (project_id, body.worker, gen_int),
+            )
+        else:
+            if row["decide_worker"] not in {None, body.worker}:
+                raise HTTPException(409, "Decision is owned by another worker")
+            conn.execute(
+                "UPDATE projects SET decide_worker=NULL,decide_trigger=NULL,decide_started_at=NULL,decide_last_heartbeat_at=NULL WHERE id=?",
+                (project_id,),
+            )
+            conn.execute(
+                "UPDATE executions SET status=?,finished_at=? "
+                "WHERE project_id=? AND kind='decide' AND status IN ('claimed','running') AND worker=?",
+                (status, now, project_id, body.worker),
+            )
         return project_meta(get_project(conn, project_id))
 
 
 # ── Additional project endpoints (frontend support) ──────────────────
 
+def _build_export_payload(conn, project_id: str) -> dict:
+    detail = build_project(conn, project_id).model_dump(mode="json", by_alias=True)
+    capabilities = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM capabilities WHERE project_id=? ORDER BY acquired_at,id",
+            (project_id,),
+        ).fetchall()
+    ]
+    detail["capabilities"] = capabilities
+    return detail
+
+
+def _build_timeline_events(conn, project_id: str) -> list[dict]:
+    get_project(conn, project_id)
+    steps = conn.execute(
+        "SELECT id, description, creator, worker, concluded_at, created_at "
+        "FROM steps WHERE project_id=? ORDER BY created_at",
+        (project_id,),
+    ).fetchall()
+    facts = conn.execute(
+        "SELECT id, description, producer_step_id, created_at "
+        "FROM facts WHERE project_id=? ORDER BY created_at",
+        (project_id,),
+    ).fetchall()
+    goals = conn.execute(
+        "SELECT id, description, status, created_at, completed_at, completed_by "
+        "FROM goals WHERE project_id=? ORDER BY created_at",
+        (project_id,),
+    ).fetchall()
+    events: list[dict] = []
+    for goal in goals:
+        events.append({
+            "id": f"goal-{goal['id']}",
+            "event_type": "goal_created",
+            "description": (goal["description"] or "")[:200],
+            "timestamp": goal["created_at"],
+            "actor": "system",
+            "node_id": goal["id"],
+        })
+        if goal["status"] != "active":
+            events.append({
+                "id": f"goal-{goal['id']}-status",
+                "event_type": f"goal_{goal['status']}",
+                "description": f"Goal {goal['id']} is {goal['status']}",
+                "timestamp": goal["completed_at"] or goal["created_at"],
+                "actor": goal["completed_by"] or "system",
+                "node_id": goal["id"],
+            })
+    for step in steps:
+        events.append({
+            "id": f"step-{step['id']}",
+            "event_type": "step_created",
+            "description": (step["description"] or "")[:200],
+            "timestamp": step["created_at"],
+            "actor": step["creator"] or "system",
+            "node_id": step["id"],
+        })
+        if step["concluded_at"]:
+            events.append({
+                "id": f"step-{step['id']}-done",
+                "event_type": "step_concluded",
+                "description": f"Step {step['id']} concluded",
+                "timestamp": step["concluded_at"],
+                "actor": step["worker"] or step["creator"] or "system",
+                "node_id": step["id"],
+            })
+    for fact in facts:
+        events.append({
+            "id": f"fact-{fact['id']}",
+            "event_type": "fact_created",
+            "description": (fact["description"] or "")[:200],
+            "timestamp": fact["created_at"],
+            "actor": fact["producer_step_id"] or "system",
+            "node_id": fact["id"],
+        })
+    events.sort(key=lambda event: event["timestamp"] or "")
+    return events
+
+
 @router.get("/projects/{project_id}/export")
-def export_project_data(project_id: str):
-    """Export project data as JSON."""
-    from cairn.server import db as _db
-    with _db.get_conn() as conn:
-        project = conn.execute(
-            "SELECT id, title, status, created_at FROM projects WHERE id=?", (project_id,)
-        ).fetchone()
-        if not project:
-            raise HTTPException(404, "Project not found")
-        steps = conn.execute(
-            "SELECT id, description, worker, concluded_at, created_at FROM steps WHERE project_id=?",
-            (project_id,),
-        ).fetchall()
-        facts = conn.execute(
-            "SELECT id, description, producer_step_id, created_at FROM facts WHERE project_id=?",
-            (project_id,),
-        ).fetchall()
-        goals = conn.execute(
-            "SELECT id, description, status, created_at FROM goals WHERE project_id=?",
-            (project_id,),
-        ).fetchall()
-    return {
-        "project": dict(project),
-        "goals": [dict(g) for g in goals],
-        "steps": [dict(s) for s in steps],
-        "facts": [dict(f) for f in facts],
-    }
+def export_project_data(project_id: str, format: str = "json"):
+    """Export project data as JSON, YAML, or timeline."""
+    normalized = format.strip().lower()
+    if normalized not in {"json", "yaml", "timeline"}:
+        raise HTTPException(422, f"Unsupported export format: {format}")
+    with db.get_conn() as conn:
+        if normalized == "timeline":
+            return {"project_id": project_id, "events": _build_timeline_events(conn, project_id)}
+        payload = _build_export_payload(conn, project_id)
+    if normalized == "yaml":
+        return Response(
+            content=yaml.safe_dump(payload, sort_keys=False, allow_unicode=True),
+            media_type="text/yaml",
+            headers={"Content-Disposition": f'attachment; filename="{project_id}.yaml"'},
+        )
+    return payload
 
 
 class ReopenBody(BaseModel):
     reason: str = ""
+    description: str = ""
+    creator: str = "Human"
 
 
 @router.post("/projects/{project_id}/reopen")
-def reopen_project(project_id: str, body: ReopenBody):
-    """Reopen a completed project."""
+def reopen_project(project_id: str, body: ReopenBody | None = None):
+    """Reopen a completed project and ensure at least one active goal exists."""
+    body = body or ReopenBody()
+    now = utcnow()
+    note = (body.description or body.reason or "").strip()
+    creator = (body.creator or "Human").strip() or "Human"
     with db.get_conn() as conn:
-        project = conn.execute(
-            "SELECT id, status FROM projects WHERE id=?", (project_id,)
-        ).fetchone()
-        if not project:
-            raise HTTPException(404, "Project not found")
+        conn.execute("BEGIN IMMEDIATE")
+        project = get_project(conn, project_id)
         if project["status"] != "completed":
             raise HTTPException(409, "Project is not completed")
-        conn.execute("UPDATE projects SET status='active' WHERE id=?", (project_id,))
+        conn.execute(
+            "UPDATE projects SET status='active', planning_revision=planning_revision+1, event_seq=event_seq+1 WHERE id=?",
+            (project_id,),
+        )
+        has_active_goal = conn.execute(
+            "SELECT 1 FROM goals WHERE project_id=? AND status='active' LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if has_active_goal is None:
+            root_goal = conn.execute(
+                "SELECT id FROM goals WHERE project_id=? AND parent_goal_id IS NULL ORDER BY created_at, id LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if root_goal is None:
+                root_goal = conn.execute(
+                    "SELECT id FROM goals WHERE project_id=? ORDER BY created_at, id LIMIT 1",
+                    (project_id,),
+                ).fetchone()
+            if root_goal is not None:
+                conn.execute(
+                    "UPDATE goals SET status='active', completed_at=NULL, "
+                    "completion_description=NULL, completed_by=NULL "
+                    "WHERE project_id=? AND id=?",
+                    (project_id, root_goal["id"]),
+                )
+                conn.execute(
+                    "DELETE FROM goal_sources WHERE project_id=? AND goal_id=?",
+                    (project_id, root_goal["id"]),
+                )
+        if note:
+            hint_id = next_id(conn, project_id, "hint", "h")
+            conn.execute(
+                "INSERT INTO hints(id,project_id,content,creator,created_at) VALUES(?,?,?,?,?)",
+                (hint_id, project_id, note, creator, now),
+            )
     return {"accepted": True}
 
 
@@ -332,6 +508,7 @@ def _execution_trace_document(row) -> dict:
 def list_project_execution_traces(project_id: str):
     """List execution traces for the project."""
     with db.get_conn() as conn:
+        get_project(conn, project_id)
         rows = conn.execute(
             "SELECT id, step_id, kind, status, worker, created_at, started_at, finished_at "
             "FROM executions WHERE project_id=? ORDER BY created_at DESC LIMIT 100",
@@ -361,23 +538,45 @@ class TitleBody(BaseModel):
 @router.put("/projects/{project_id}/title")
 def update_project_title(project_id: str, body: TitleBody):
     """Update a project title."""
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(422, "title is required")
     with db.get_conn() as conn:
-        conn.execute("UPDATE projects SET title=? WHERE id=?", (body.title, project_id))
+        get_project(conn, project_id)
+        conn.execute("UPDATE projects SET title=? WHERE id=?", (title, project_id))
     return {"accepted": True}
 
 
 class CompleteBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
     description: str = ""
+    worker: str = "Human"
+    from_: list[str] = Field(default_factory=list, alias="from")
 
 
 @router.post("/projects/{project_id}/complete")
-def complete_project(project_id: str, body: CompleteBody):
-    """Mark a project as completed."""
+def complete_project(project_id: str, body: CompleteBody | None = None):
+    """Mark a project and its active goals as completed."""
+    body = body or CompleteBody()
+    now = utcnow()
     with db.get_conn() as conn:
-        project = conn.execute(
-            "SELECT id, status FROM projects WHERE id=?", (project_id,)
-        ).fetchone()
-        if not project:
-            raise HTTPException(404, "Project not found")
+        conn.execute("BEGIN IMMEDIATE")
+        get_project(conn, project_id)
+        if body.from_:
+            require_fact_ids(conn, project_id, body.from_)
+        active_goals = conn.execute(
+            "SELECT id FROM goals WHERE project_id=? AND status='active'",
+            (project_id,),
+        ).fetchall()
+        conn.execute(
+            "UPDATE goals SET status='completed', completed_at=?, completion_description=?, completed_by=? "
+            "WHERE project_id=? AND status='active'",
+            (now, body.description, body.worker, project_id),
+        )
+        if body.from_ and active_goals:
+            conn.executemany(
+                "INSERT OR IGNORE INTO goal_sources(project_id,goal_id,fact_id) VALUES(?,?,?)",
+                [(project_id, goal["id"], fact_id) for goal in active_goals for fact_id in body.from_],
+            )
         conn.execute("UPDATE projects SET status='completed' WHERE id=?", (project_id,))
     return {"accepted": True}

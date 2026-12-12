@@ -16,17 +16,9 @@ def load_prompt(group: str, name: str) -> str:
 
 
 def render_prompt(template: str, replacements: dict[str, str]) -> str:
-    """Render template tokens without interpreting token-like text in injected values."""
+    """Render template tokens in a single pass without interpreting token-like text in injected values."""
     token_pattern = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
-
-    def to_marker(match: re.Match[str]) -> str:
-        key = match.group(1)
-        return f"\x00{key}\x00" if key in replacements else match.group(0)
-
-    marked = token_pattern.sub(to_marker, template)
-    for key, value in replacements.items():
-        marked = marked.replace(f"\x00{key}\x00", value)
-    return marked
+    return token_pattern.sub(lambda match: replacements.get(match.group(1), match.group(0)), template)
 
 
 GRAPH_CONTEXT_BYTE_LIMIT = 1024 * 1024
@@ -76,7 +68,7 @@ def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:
     ordered = {key: data[key] for key in ("project", "hints", "goals", "facts", "steps", "findings")}
     rendered = yaml.safe_dump(ordered, allow_unicode=True, sort_keys=False)
     while len(rendered.encode("utf-8")) > byte_limit:
-        candidates = [key for key in ("facts", "steps", "goals", "hints") if ordered[key]]
+        candidates = [key for key in ("facts", "steps", "findings", "goals", "hints") if ordered[key]]
         if not candidates:
             raise ValueError("graph context byte limit is too small")
         largest = max(candidates, key=lambda key: len(ordered[key]))
@@ -174,9 +166,25 @@ def build_execute_context(
     )
     mode = detect_goal_mode(active_goal_description)
 
+    def _truncate_utf8(text: str, max_bytes: int, suffix: str = "... [truncated]") -> str:
+        encoded = text.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return text
+        suffix_bytes = suffix.encode("utf-8")
+        if max_bytes <= len(suffix_bytes):
+            return encoded[:max_bytes].decode("utf-8", errors="ignore")
+        return encoded[:max_bytes - len(suffix_bytes)].decode("utf-8", errors="ignore") + suffix
+
+    if len(hints.encode("utf-8")) > byte_limit // 2:
+        hints = _truncate_utf8(hints, max(1, byte_limit // 2), "... [truncated]\n\n")
+
     lines = [f"# Project: {project.project.title}"]
     origin = next((fact.description for fact in project.facts if fact.id == "origin"), "")
-    lines.append(f"Origin: {_context_fact_description(origin, mode)}")
+    origin_text = _context_fact_description(origin, mode)
+    max_origin_bytes = max(256, byte_limit // 4)
+    if len(origin_text.encode("utf-8")) > max_origin_bytes:
+        origin_text = _truncate_utf8(origin_text, max_origin_bytes)
+    lines.append(f"Origin: {origin_text}")
 
     if getattr(step, "goal_id", None):
         goal = next((goal for goal in project.goals if goal.id == getattr(step, "goal_id", None)), None)
@@ -257,7 +265,7 @@ def build_execute_context(
             description = description[:description_limit - len(marker)] + marker
         fact_line = f"- {fact.id} [{fact.kind}] {description}"
         if not append_within_budget(fact_line):
-            break
+            continue
         shown += 1
 
     if shown < len(related_facts):
@@ -409,8 +417,44 @@ def build_decision_context(
         return _decision_summary(len(project.facts), selected_count, omitted_kind_counts)
 
     required_summary = summary(len(selected), selected_kind_counts)
-    if prefix_size + selected_facts_size + len(required_summary.encode("utf-8")) > byte_limit:
-        raise ValueError("decision context byte limit is too small for goals, steps, and referenced facts")
+    summary_bytes = len(required_summary.encode("utf-8"))
+    if prefix_size + selected_facts_size + summary_bytes > byte_limit:
+        # Gracefully compact oversized referenced facts and prefix instead of crashing Decide.
+        available_for_selected = byte_limit - prefix_size - summary_bytes
+        if selected and available_for_selected > 0:
+            per_fact_cap = max(80, available_for_selected // len(selected))
+            for fact in selected:
+                if fact_sizes[fact.id] <= per_fact_cap:
+                    continue
+                fact_data = fact.model_dump(mode="json", exclude_none=True)
+                desc = _context_fact_description(fact.description, mode)
+                desc_limit = max(32, per_fact_cap - 120)
+                if len(desc) > desc_limit:
+                    desc = desc[:desc_limit] + "... [truncated]"
+                fact_data["description"] = desc
+                compact = yaml.safe_dump([fact_data], allow_unicode=True, sort_keys=False)
+                rendered_facts[fact.id] = compact
+                fact_sizes[fact.id] = len(compact.encode("utf-8"))
+            selected_facts_size = sum(fact_sizes[fact.id] for fact in selected)
+
+        while selected and prefix_size + selected_facts_size + len(summary(len(selected), selected_kind_counts).encode("utf-8")) > byte_limit:
+            dropped = selected.pop()
+            selected_kind_counts[dropped.kind] -= 1
+            selected_facts_size -= fact_sizes[dropped.id]
+
+        summary_bytes = len(summary(len(selected), selected_kind_counts).encode("utf-8"))
+        if prefix_size + selected_facts_size + summary_bytes > byte_limit:
+            max_prefix_bytes = max(0, byte_limit - selected_facts_size - summary_bytes)
+            prefix_bytes = prefix.encode("utf-8")
+            marker = b"\n... [truncated]\n"
+            if max_prefix_bytes > len(marker):
+                prefix = (
+                    prefix_bytes[:max_prefix_bytes - len(marker)].decode("utf-8", errors="ignore")
+                    + "\n... [truncated]\n"
+                )
+            else:
+                prefix = prefix_bytes[:max_prefix_bytes].decode("utf-8", errors="ignore")
+            prefix_size = len(prefix.encode("utf-8"))
 
     for _, fact in ranked_facts:
         if fact.id in referenced_fact_ids:

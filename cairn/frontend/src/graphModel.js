@@ -33,7 +33,7 @@ function factNode(item, nodeType, t) {
     nodeType, status: item.status, kind: item.kind, testResult: item.test_result,
     width: nodeType === "origin" ? 64 : 136,
     height: Math.max(38, Math.ceil(lines.length * fontSize * 1.4 + 20)),
-    sourceIds: item.from || [],
+    sourceIds: item.from || item.source_fact_ids || (item.parent_goal_id ? [item.parent_goal_id] : []),
   } };
 }
 
@@ -55,7 +55,7 @@ export function buildFactGraph(detail, t = defaultTranslate) {
   for (const step of detail.steps || []) {
     if (!step.to) {
       nodes.push({
-        classes: step.worker ? "node-active-worker" : "",
+        classes: step.worker && !step.abandoned && step.outcome !== "failed" ? "node-active-worker" : "",
         data: {
           id: step.id, stepId: step.id, label: step.priority > 0 ? `P${step.priority}` : "?",
           description: step.description, sourceIds: step.from || [], worker: step.worker || null,

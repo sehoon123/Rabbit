@@ -255,8 +255,8 @@ def test_failed_step_reclaim_uses_exponential_backoff_with_cap(monkeypatch) -> N
             "project-1", "execute", "execute-worker", TaskCancellation(), step_id="s001",
         )
         loop._reap()
-        assert loop._step_retry_count["s001"] == expected_count
-        assert loop._step_retry_at["s001"] == 100.0 + min(3 * 2 ** expected_count, 60)
+        assert loop._step_retry_count[("project-1", "s001")] == expected_count
+        assert loop._step_retry_at[("project-1", "s001")] == 100.0 + min(3 * 2 ** expected_count, 60)
 
     now[0] = 159.0
     loop._dispatch()

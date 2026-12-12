@@ -76,11 +76,21 @@ class LocalBackend:
     def workspace_file_path(self, container_name: str, relative_path: str) -> str:
         workspace = Path(container_name).resolve(strict=True)
         relative = Path(relative_path)
-        if relative.is_absolute() or ".." in relative.parts:
+        if (
+            not relative_path
+            or relative.is_absolute()
+            or bool(relative.anchor)
+            or bool(relative.drive)
+            or bool(relative.root)
+            or not relative.parts
+            or any(part in ("", ".", "..") for part in relative.parts)
+        ):
             raise ValueError(f"local file path must stay inside the workspace: {relative_path}")
         return str(workspace / relative)
 
-    def write_text_file(self, container_name: str, path: str, content: str) -> None:
+    def write_text_file(
+        self, container_name: str, path: str, content: str, *, mode: int = 0o600,
+    ) -> None:
         workspace = Path(container_name).resolve(strict=True)
         target = Path(path)
         if not target.is_absolute():
@@ -137,7 +147,7 @@ class LocalBackend:
             # readable only by the owning user.
             file_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
             file_fd = os.open(
-                relative.name, file_flags, 0o600, dir_fd=directory_fd,
+                relative.name, file_flags, mode, dir_fd=directory_fd,
             )
             with os.fdopen(file_fd, "wb") as artifact_file:
                 artifact_file.write(content.encode("utf-8"))
@@ -155,6 +165,7 @@ class LocalBackend:
             project_dir = self._project_dir(project_id)
             LOG.info("removing completed project workdir project=%s dir=%s", project_id, project_dir)
             shutil.rmtree(project_dir, ignore_errors=True)
+            return not project_dir.exists()
         return True
 
     def cleanup_stopped(self, project_id: str) -> bool:

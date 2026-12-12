@@ -6,7 +6,7 @@ from fastapi import HTTPException
 
 
 ACTIVE_STATUSES = {"claimed", "running"}
-TERMINAL_STATUSES = {"succeeded", "failed", "cancelled"}
+TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "expired"}
 
 
 def get_execution(
@@ -27,9 +27,13 @@ def transition(
     if status not in ACTIVE_STATUSES | TERMINAL_STATUSES:
         raise ValueError("invalid execution status")
     updated = conn.execute(
-        "UPDATE executions SET status=?,finished_at=COALESCE(?,finished_at) WHERE id=?",
+        "UPDATE executions SET status=?,finished_at=COALESCE(?,finished_at) "
+        "WHERE id=? AND status IN ('claimed','running')",
         (status, finished_at, execution_id),
     )
     if updated.rowcount != 1:
-        raise HTTPException(404, "Execution not found")
+        exists = conn.execute("SELECT 1 FROM executions WHERE id=?", (execution_id,)).fetchone()
+        if exists is None:
+            raise HTTPException(404, "Execution not found")
+        raise HTTPException(409, "Execution is not active")
     return conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()

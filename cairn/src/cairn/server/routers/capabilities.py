@@ -22,6 +22,7 @@ def create_capability(project_id: str, body: CreateCapabilityRequest):
     """Store a capability pointer, never the pointed-to secret or artifact content."""
     now = utcnow()
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         active_project(conn, project_id)
         value_exists = conn.execute(
             "SELECT 1 FROM facts WHERE project_id=? AND id=? "
@@ -44,8 +45,9 @@ def create_capability(project_id: str, body: CreateCapabilityRequest):
         if existing is not None:
             capability_id = existing["id"]
             conn.execute(
-                "UPDATE capabilities SET acquired_at=? WHERE project_id=? AND id=?",
-                (now, project_id, capability_id),
+                "UPDATE capabilities SET acquired_at=?, source_fact_id=COALESCE(source_fact_id, ?) "
+                "WHERE project_id=? AND id=?",
+                (now, body.source_fact_id, project_id, capability_id),
             )
         else:
             capability_id = next_id(conn, project_id, "capability", "c")

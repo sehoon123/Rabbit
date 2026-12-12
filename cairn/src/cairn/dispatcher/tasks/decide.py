@@ -55,14 +55,39 @@ class GraphValidationError(ValueError):
         self.code = code
 
 
+def validate_complete_against_graph(complete: dict, project) -> None:
+    facts = {fact.id for fact in project.facts}
+    goals = {goal.id: goal for goal in project.goals}
+    goal = goals.get(complete["goal_id"])
+    if goal is None or goal.status != "active":
+        raise GraphValidationError("complete_references_inactive_goal")
+    if not set(complete["from"]) <= facts:
+        raise GraphValidationError("complete_references_unknown_facts")
+
+
 def validate_mutations_against_graph(mutations: dict, project) -> None:
     facts = {fact.id for fact in project.facts}
     goals = {goal.id: goal for goal in project.goals}
     steps = {step.id: step for step in project.steps}
+    deleted_goal_ids: set[str] = set()
+    for item in mutations.get("sub_goals", []):
+        if item.get("action") == "delete":
+            goal = goals.get(item["id"])
+            if goal is None:
+                raise GraphValidationError("sub_goal_delete_references_unknown_goal")
+            if getattr(goal, "parent_goal_id", None) is None:
+                raise GraphValidationError("sub_goal_delete_references_root_goal")
+            deleted_goal_ids.add(item["id"])
+    for item in mutations.get("sub_goals", []):
+        if item.get("action") == "create" and item.get("parent_goal_id"):
+            parent = goals.get(item["parent_goal_id"])
+            if parent is None or parent.status != "active" or item["parent_goal_id"] in deleted_goal_ids:
+                raise GraphValidationError("sub_goal_create_references_inactive_parent")
     for item in mutations.get("steps", []):
         if not set(item["from"]) <= facts:
             raise GraphValidationError("step_references_unknown_facts")
-        if item.get("goal_id") and (item["goal_id"] not in goals or goals[item["goal_id"]].status != "active"):
+        goal_id = item.get("goal_id")
+        if goal_id and (goal_id not in goals or goals[goal_id].status != "active" or goal_id in deleted_goal_ids):
             raise GraphValidationError("step_references_inactive_goal")
     for item in mutations.get("step_updates", []):
         if item["id"] not in steps:
@@ -76,9 +101,10 @@ def _invoke(
     for file_path, file_content in (getattr(command, "files", None) or {}).items():
         manager.write_text_file(container, file_path, file_content)
     watch_dir = getattr(command, "watch_dir", None)
+    env = {**dict(worker.env), **(getattr(command, "env", None) or {})}
     process = manager.build_exec_process(
         container,
-        dict(worker.env),
+        env,
         command.argv,
         timeout_seconds=DECIDE_MAX_SECONDS if watch_dir is not None else timeout,
         heartbeat_callback=heartbeat_callback,
@@ -94,6 +120,7 @@ def _invoke(
 def run_decide_task(
     config, client, manager, project, graph, worker, cancellation=None, *, identity: DecisionIdentity,
 ) -> str:
+    release_status = "failed"
     try:
         open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
         prompt = render_prompt(load_prompt(config.runtime.prompt_group, "decide.md"), {
@@ -115,6 +142,8 @@ def run_decide_task(
                     "decide heartbeat failed project=%s status=%s",
                     project.project.id, response.status_code,
                 )
+                if response.status_code == 409 and cancellation is not None:
+                    cancellation.cancel("decide lease lost")
 
         result = _invoke(
             manager,
@@ -134,6 +163,8 @@ def run_decide_task(
         if result.returncode != 0 or result.timed_out or result.cancelled or (
             cancellation is not None and cancellation.is_cancelled
         ):
+            if result.cancelled or (cancellation is not None and cancellation.is_cancelled):
+                release_status = "cancelled"
             return "failed"
         try:
             # Pi reports provider failures as RuntimeError carrying the provider's
@@ -152,14 +183,18 @@ def run_decide_task(
                 open_steps_empty=not open_steps, max_steps=config.tasks.decide.max_steps,
             )
             if kind == "rejected":
+                release_status = "cancelled"
                 return "rejected"
             if kind == "complete":
+                validate_complete_against_graph(data, project)
                 response = client.complete_goal(
                     project.project.id, data["goal_id"], data["from"], data["description"], worker.name,
                 )
                 failed = _mutation_failed(
                     response, project.project.id, "complete_goal", goal_id=data["goal_id"],
                 )
+                if not failed:
+                    release_status = "succeeded"
                 return "failed" if failed else "success"
             mutations = data if kind == "mutations" else ({kind: data[kind]} if data and kind in data else {})
             validate_mutations_against_graph(mutations, project)
@@ -203,6 +238,7 @@ def run_decide_task(
                     index=f"sub_goals[{index}]", **{anchor_name: anchor_id},
                 ):
                     return "failed"
+            release_status = "succeeded"
             return "success"
         except GraphValidationError as exc:
             LOG.warning(
@@ -225,6 +261,11 @@ def run_decide_task(
         return "failed"
     finally:
         try:
-            client.release_decide(project.project.id, worker.name)
+            try:
+                client.release_decide(
+                    project.project.id, worker.name, identity=identity, status=release_status,
+                )
+            except TypeError:
+                client.release_decide(project.project.id, worker.name)
         except Exception:
             LOG.exception("decide claim release failed project=%s", project.project.id)

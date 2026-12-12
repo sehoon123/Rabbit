@@ -18,14 +18,20 @@ def _goal(conn, project_id: str, goal_id: str):
 
 @router.post("/projects/{project_id}/goals", response_model=Goal, status_code=201)
 def create_goal(project_id: str, body: CreateGoalRequest):
+    description = body.description.strip()
+    if not description:
+        raise HTTPException(422, "description is required")
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         active_project(conn, project_id)
         if body.parent_goal_id:
-            _goal(conn, project_id, body.parent_goal_id)
+            parent = _goal(conn, project_id, body.parent_goal_id)
+            if parent["status"] != "active":
+                raise HTTPException(409, "Parent goal is completed")
         goal_id = next_id(conn, project_id, "goal", "g")
         conn.execute(
             "INSERT INTO goals(id,project_id,description,parent_goal_id,priority,created_at) VALUES(?,?,?,?,?,?)",
-            (goal_id, project_id, body.description, body.parent_goal_id, body.priority, utcnow()),
+            (goal_id, project_id, description, body.parent_goal_id, body.priority, utcnow()),
         )
         return goal_model(conn, _goal(conn, project_id, goal_id))
 
@@ -33,9 +39,17 @@ def create_goal(project_id: str, body: CreateGoalRequest):
 @router.patch("/projects/{project_id}/goals/{goal_id}", response_model=Goal)
 def update_goal(project_id: str, goal_id: str, body: UpdateGoalRequest):
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         active_project(conn, project_id)
-        _goal(conn, project_id, goal_id)
+        row = _goal(conn, project_id, goal_id)
+        if row["status"] != "active":
+            raise HTTPException(409, "Goal is completed")
         fields = body.model_dump(exclude_none=True)
+        if "description" in fields:
+            stripped = fields["description"].strip()
+            if not stripped:
+                raise HTTPException(422, "description is required")
+            fields["description"] = stripped
         if fields:
             conn.execute(
                 "UPDATE goals SET " + ",".join(f"{field}=?" for field in fields) + " WHERE project_id=? AND id=?",
@@ -47,18 +61,41 @@ def update_goal(project_id: str, goal_id: str, body: UpdateGoalRequest):
 @router.delete("/projects/{project_id}/goals/{goal_id}", status_code=204)
 def delete_goal(project_id: str, goal_id: str):
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         active_project(conn, project_id)
         row = _goal(conn, project_id, goal_id)
         if row["parent_goal_id"] is None:
             raise HTTPException(409, "Root goal cannot be deleted")
+        remaining_active = conn.execute(
+            "SELECT 1 FROM goals WHERE project_id=? AND status='active' AND id!=? LIMIT 1",
+            (project_id, goal_id),
+        ).fetchone()
+        if remaining_active is None:
+            raise HTTPException(409, "Cannot delete the only active goal")
+        parent_id = row["parent_goal_id"]
+        parent = conn.execute(
+            "SELECT status FROM goals WHERE project_id=? AND id=?", (project_id, parent_id)
+        ).fetchone()
+        reparent_step_goal = parent_id if (parent is not None and parent["status"] == "active") else None
+        conn.execute(
+            "UPDATE goals SET parent_goal_id=? WHERE project_id=? AND parent_goal_id=?",
+            (parent_id, project_id, goal_id),
+        )
+        conn.execute(
+            "UPDATE steps SET goal_id=? WHERE project_id=? AND goal_id=? AND concluded_at IS NULL AND abandoned=0",
+            (reparent_step_goal, project_id, goal_id),
+        )
         conn.execute("DELETE FROM goals WHERE project_id=? AND id=?", (project_id, goal_id))
 
 
 @router.post("/projects/{project_id}/goals/{goal_id}/complete", response_model=Goal)
 def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         active_project(conn, project_id)
-        _goal(conn, project_id, goal_id)
+        row = _goal(conn, project_id, goal_id)
+        if row["status"] != "active":
+            raise HTTPException(409, "Goal is already completed")
         require_fact_ids(conn, project_id, body.from_)
         now = utcnow()
         conn.execute(
@@ -71,4 +108,12 @@ def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
         )
         if conn.execute("SELECT 1 FROM goals WHERE project_id=? AND status='active'", (project_id,)).fetchone() is None:
             conn.execute("UPDATE projects SET status='completed' WHERE id=?", (project_id,))
+        else:
+            # Abandon open unclaimed steps bound strictly to this completed sub-goal
+            # so they don't spin-loop 409 on claim attempts.
+            conn.execute(
+                "UPDATE steps SET abandoned=1 WHERE project_id=? AND goal_id=? "
+                "AND concluded_at IS NULL AND abandoned=0 AND worker IS NULL",
+                (project_id, goal_id),
+            )
         return goal_model(conn, _goal(conn, project_id, goal_id))

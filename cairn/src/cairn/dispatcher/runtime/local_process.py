@@ -65,19 +65,24 @@ class LocalProcess:
         self._heartbeat_thread: threading.Thread | None = None
 
     def start(self) -> None:
+        if self._cancel_reason is not None:
+            return
         self._last_activity_ts = time.monotonic()
         self._watch_snapshot = self._watch_dir_snapshot()
-        self._process = subprocess.Popen(
-            self.command,
-            cwd=self._cwd,
-            env=self.env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            start_new_session=True,
-        )
+        popen_kwargs: dict[str, object] = {
+            "cwd": self._cwd,
+            "env": self.env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+        self._process = subprocess.Popen(self.command, **popen_kwargs)
         self._stdout_thread = threading.Thread(
             target=self._drain, args=(self._process.stdout, self._stdout_chunks), daemon=True
         )
@@ -90,16 +95,28 @@ class LocalProcess:
             self._heartbeat_stop.clear()
             self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
             self._heartbeat_thread.start()
+        if self._cancel_reason is not None:
+            self._terminate()
 
     def communicate(self, timeout: float | None) -> ProcessResult:
-        assert self._process is not None
-        if self._no_progress_seconds is not None and self._timeout_seconds is None:
-            deadline = None
-        else:
-            wait_for = float(self._timeout_seconds) if self._timeout_seconds is not None else timeout
-            deadline = time.monotonic() + wait_for if wait_for is not None else None
+        if self._process is None:
+            self._stop_heartbeat()
+            return ProcessResult(
+                returncode=1,
+                stdout="",
+                stderr="",
+                timed_out=False,
+                cancelled=self._cancel_reason is not None,
+                cancel_reason=self._cancel_reason,
+                no_progress=False,
+            )
+        wait_for = float(self._timeout_seconds) if self._timeout_seconds is not None else timeout
+        deadline = time.monotonic() + wait_for if wait_for is not None else None
 
         while True:
+            if self._cancel_reason is not None:
+                self._terminate()
+                break
             poll_seconds = WATCHDOG_POLL_INTERVAL_SECONDS
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -126,9 +143,19 @@ class LocalProcess:
             self._process.wait(timeout=FORCE_KILL_REAP_TIMEOUT_SECONDS)
         if self._stdout_thread is not None:
             self._stdout_thread.join(timeout=STREAM_JOIN_TIMEOUT_SECONDS)
+            if self._stdout_thread.is_alive() and self._process.stdout is not None:
+                with suppress(Exception):
+                    self._process.stdout.close()
+                self._stdout_thread.join(timeout=0.5)
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=STREAM_JOIN_TIMEOUT_SECONDS)
+            if self._stderr_thread.is_alive() and self._process.stderr is not None:
+                with suppress(Exception):
+                    self._process.stderr.close()
+                self._stderr_thread.join(timeout=0.5)
         self._stop_heartbeat()
+        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=1.0)
         returncode = self._process.returncode
         if returncode is None:
             returncode = 137 if self._timed_out else 1
@@ -162,7 +189,21 @@ class LocalProcess:
                 return
             except subprocess.TimeoutExpired:
                 pass
-            self._signal_group(process, signal.SIGKILL)
+            if os.name == "nt":
+                with suppress(Exception):
+                    subprocess.run(
+                        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                    )
+                with suppress(Exception):
+                    process.kill()
+            else:
+                self._signal_group(process, signal.SIGKILL)
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=FORCE_KILL_REAP_TIMEOUT_SECONDS)
 
     def _heartbeat_loop(self) -> None:
         while not self._heartbeat_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
@@ -177,6 +218,10 @@ class LocalProcess:
 
     @staticmethod
     def _signal_group(process: subprocess.Popen[str], sig: int) -> None:
+        if os.name == "nt":
+            with suppress(OSError, ValueError):
+                process.terminate()
+            return
         try:
             os.killpg(os.getpgid(process.pid), sig)
         except (ProcessLookupError, PermissionError):

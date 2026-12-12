@@ -56,7 +56,7 @@ RUN mkdir -p /home/kali/pocs && cd /home/kali/pocs && \
 RUN cd /tmp && \
     wget -q "https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/ripgrep_15.1.0-1_amd64.deb" -O ripgrep.deb && \
     wget -q "https://github.com/sharkdp/fd/releases/download/v10.4.2/fd_10.4.2_amd64.deb" -O fd.deb && \
-    sudo apt install ./ripgrep.deb ./fd.deb && \
+    sudo apt install -y ./ripgrep.deb ./fd.deb && \
     sudo rm -rf /tmp/* && \
     sudo apt clean && \
     sudo rm -rf /var/lib/apt/lists/*
@@ -84,5 +84,6 @@ COPY ./container/.agents /home/kali/workspace/.agents
 COPY ./container/.agents /home/kali/workspace/.claude
 COPY ./container/AGENTS.md /home/kali/workspace/AGENTS.md
 COPY ./container/AGENTS.md /home/kali/workspace/CLAUDE.md
+COPY ./cairn/src/cairn/dispatcher/workers/adapters/pi_tool_timeout.mjs /opt/cairn/pi_tool_timeout.mjs
 
 WORKDIR /home/kali/workspace

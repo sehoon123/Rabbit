@@ -8,5 +8,5 @@ def get_driver(name: str, execution: str = "container") -> WorkerDriver:
     if name == "pi":
         return PiDriver(local=execution == "local")
     if name == "mock":
-        return MockDriver()
+        return MockDriver(local=execution == "local")
     raise KeyError(f"unsupported worker type: {name}")

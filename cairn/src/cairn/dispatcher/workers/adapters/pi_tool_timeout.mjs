@@ -10,6 +10,7 @@ export default function registerBashTimeout(pi) {
   const maximum = Number.isFinite(configured) && configured > 0 ? configured : defaultMaximum;
   pi.on("tool_call", async (event) => {
     if (event.toolName !== "bash") return;
+    if (!event?.input || typeof event.input !== "object") return;
     const requested = event.input.timeout;
     event.input.timeout = typeof requested === "number" && Number.isFinite(requested) && requested > 0
       ? Math.min(requested, maximum) : maximum;

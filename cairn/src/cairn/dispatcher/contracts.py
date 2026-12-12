@@ -196,8 +196,8 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
 
     result = {"description": description.strip()}
 
-    has_test_result = "test_result" in data
-    has_test = "test" in data
+    has_test_result = data.get("test_result") is not None
+    has_test = data.get("test") is not None
     if has_test_result != has_test:
         raise ValueError("test_result and test must be provided together")
     if has_test_result:
@@ -224,6 +224,7 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
         condition_fact_ids = test_identity["condition_fact_ids"]
         if not isinstance(condition_fact_ids, list) or any(not isinstance(item, str) or not item.strip() for item in condition_fact_ids):
             raise ValueError("test.condition_fact_ids must be an array of Fact IDs")
+        condition_fact_ids = [item.strip() for item in condition_fact_ids]
         if len(condition_fact_ids) != len(set(condition_fact_ids)):
             raise ValueError("test.condition_fact_ids must not contain duplicates")
         validated_test = {
@@ -231,7 +232,7 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
             "question": _non_empty_string(test_identity["question"], "test.question"),
             "condition_fact_ids": condition_fact_ids,
         }
-        if "method" in test_identity:
+        if test_identity.get("method") is not None:
             validated_test["method"] = _non_empty_string(test_identity["method"], "test.method")
         result.update({"test_result": test_result, "test": validated_test})
 
@@ -258,10 +259,14 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
             raise ValueError(
                 f"finding is missing required keys: {', '.join(sorted(missing))}"
             )
-        severity = finding.get("severity", "info")
+        severity = finding.get("severity")
+        if severity is None:
+            severity = "info"
         if severity not in {"critical", "high", "medium", "low", "info"}:
             raise ValueError("finding.severity is invalid")
-        structured_data = finding.get("data", {})
+        structured_data = finding.get("data")
+        if structured_data is None:
+            structured_data = {}
         if not isinstance(structured_data, dict):
             raise ValueError("finding.data must be an object")
         structured_data = dict(structured_data)
@@ -274,12 +279,13 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
                     "finding.acquired and finding.data.acquired disagree; "
                     "keep exactly one"
                 )
+        raw_kind = finding.get("kind")
         validated_finding = {
             "title": _non_empty_string(finding["title"], "finding.title"),
             "description": _non_empty_string(finding["description"], "finding.description"),
             "severity": severity,
             "kind": _non_empty_string(
-                finding.get("kind", "security_vulnerability"), "finding.kind"
+                "security_vulnerability" if raw_kind is None else raw_kind, "finding.kind"
             ),
             "data": structured_data,
         }

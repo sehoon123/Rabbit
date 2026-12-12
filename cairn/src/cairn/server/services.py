@@ -207,6 +207,8 @@ def goal_model(
 
 
 def build_project(conn: sqlite3.Connection, project_id: str) -> ProjectDetail:
+    if not conn.in_transaction:
+        conn.execute("BEGIN DEFERRED")
     project = get_project(conn, project_id)
     facts = conn.execute(
         "SELECT * FROM facts WHERE project_id=? ORDER BY CASE id WHEN 'origin' THEN 0 ELSE 1 END,id",

@@ -1,26 +1,48 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import secrets
+import tempfile
+import threading
 import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ValidationError
 
-from cairn.dispatcher.config import DispatchConfig
+from cairn.dispatcher.config import DispatchConfig, WorkerConfig, _expand_env_placeholders
 from cairn.server import db
 from cairn.server.routers.auth import _ensure_users_table, _hash_password, current_user
-from cairn.server.routers.projects import _execution_trace_document, _execution_trace_list_item
+from cairn.server.routers.projects import (
+    ReopenBody,
+    TitleBody,
+    _build_timeline_events,
+    _execution_trace_document,
+    _execution_trace_list_item,
+    export_project_data,
+    get_project_execution_trace,
+    list_project_execution_traces,
+    reopen_project as _reopen_project_impl,
+    update_project_title as _update_project_title_impl,
+)
+from cairn.server.routers.steps import conclude_step_atomic
+from cairn.server.services import lease_expired, utcnow
 
 router = APIRouter(prefix="/api", tags=["web-api"])
 report_router = APIRouter(tags=["web-api"])
 
+_SCHEDULER_STATE_LOCK = threading.Lock()
 _scheduler_state: dict = {}
+
+_WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SECRET_ENV_KEY_RE = re.compile(r"(API_KEY|TOKEN|SECRET|PASSWORD)", re.IGNORECASE)
+_MASKED_SECRET_VALUES = {"***", "****", "******", "••••••••", "[masked]", "[redacted]"}
 
 _FINDING_KEYWORDS = (
     "password",
@@ -51,18 +73,44 @@ def _read_dispatch_config() -> dict:
         return {}
     try:
         import yaml
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
     except Exception:
         return {}
 
 
-def _write_dispatch_config(config: dict) -> None:
-    path = _dispatch_yaml_path()
+def _write_text_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp.write(text)
+            tmp.flush()
+            tmp_path = Path(tmp.name)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError:
+        # Single-file Docker bind mounts can raise EBUSY/EXDEV on atomic rename.
+        path.write_text(text, encoding="utf-8")
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _write_dispatch_config(config: dict) -> None:
     import yaml
-    with open(path, "w") as f:
-        yaml.dump(config, f, default_flow_style=False, allow_unicode=True)
+    rendered = yaml.safe_dump(config, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    _write_text_atomic(_dispatch_yaml_path(), rendered)
 
 
 def _configured_workers() -> list[dict]:
@@ -73,15 +121,22 @@ def _configured_workers() -> list[dict]:
 def _dispatch_workers() -> list[dict]:
     """Read worker definitions and overlay actual execution status."""
     status_available = True
+    now = utcnow()
+    active_by_worker: dict[str, list[str]] = defaultdict(list)
     try:
         with db.get_conn() as conn:
-            active = {
-                row["worker"]: row
-                for row in conn.execute(
-                    "SELECT worker, step_id, project_id, kind FROM executions "
-                    "WHERE status IN ('claimed', 'running')"
-                ).fetchall()
-            }
+            for row in conn.execute(
+                "SELECT worker, step_id, project_id, kind, lease_expires_at FROM executions "
+                "WHERE status IN ('claimed', 'running')"
+            ).fetchall():
+                if lease_expired(row["lease_expires_at"], now):
+                    continue
+                task_label = (
+                    f"{row['kind']} {row['project_id']}/{row['step_id']}"
+                    if row["step_id"]
+                    else f"{row['kind']} {row['project_id']}"
+                )
+                active_by_worker[row["worker"]].append(task_label)
             completed = {
                 row["worker"]: row["cnt"]
                 for row in conn.execute(
@@ -90,31 +145,32 @@ def _dispatch_workers() -> list[dict]:
                 ).fetchall()
             }
     except Exception:
-        active = {}
+        active_by_worker = defaultdict(list)
         completed = {}
         status_available = False
-    return [
-        {
-            "name": worker.get("name", "unknown"),
+    result = []
+    for worker in _configured_workers():
+        if not isinstance(worker, dict):
+            continue
+        name = worker.get("name", "unknown")
+        tasks = active_by_worker.get(name, [])
+        result.append({
+            "name": name,
             "type": worker.get("type", "pi"),
             "enabled": worker.get("enabled", True),
             "status": (
                 "unknown" if not status_available
-                else "busy" if worker.get("name") in active
+                else "busy" if tasks
                 else "idle" if worker.get("enabled", True) else "disabled"
             ),
             "task_types": worker.get("task_types", []),
             "max_running": worker.get("max_running", 1),
-            "current_task": (
-                f"{active[worker['name']]['kind']} {active[worker['name']]['project_id']}/{active[worker['name']]['step_id']}"
-                if worker.get("name") in active else None
-            ),
+            "current_task": ", ".join(tasks) if tasks else None,
+            "current_tasks": tasks,
             "last_heartbeat_seconds_ago": None,
-            "tasks_completed": completed.get(worker.get("name", ""), 0),
-        }
-        for worker in _configured_workers()
-        if isinstance(worker, dict)
-    ]
+            "tasks_completed": completed.get(name, 0),
+        })
+    return result
 
 
 # ── Scheduler state ─────────────────────────────────────────────────
@@ -122,24 +178,28 @@ def _dispatch_workers() -> list[dict]:
 
 @report_router.post("/scheduler/state")
 def post_scheduler_state(state: dict):
-    _scheduler_state.clear()
-    _scheduler_state.update(state)
-    _scheduler_state["_received_at"] = time.time()
+    global _scheduler_state
+    snapshot = dict(state)
+    snapshot["_received_at"] = time.time()
+    with _SCHEDULER_STATE_LOCK:
+        _scheduler_state = snapshot
     return {"ok": True}
 
 
 @router.get("/scheduler/state")
 def get_scheduler_state():
-    if not _scheduler_state:
+    with _SCHEDULER_STATE_LOCK:
+        snapshot = dict(_scheduler_state)
+    if not snapshot:
         return {
             "reported_at": None,
             "stale": True,
             "decide_queue": [],
             "decide_running": [],
         }
-    age = max(0.0, time.time() - _scheduler_state.get("_received_at", 0))
+    age = max(0.0, time.time() - snapshot.get("_received_at", 0))
     result = {
-        key: value for key, value in _scheduler_state.items()
+        key: value for key, value in snapshot.items()
         if key != "_received_at"
     }
     result["stale"] = age > 30
@@ -205,9 +265,12 @@ def _iso_datetime(value: object) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def _age_seconds(value: object, now: datetime) -> int | None:
@@ -255,17 +318,23 @@ def list_workers():
 @router.get("/workers/{worker_name}/session")
 def worker_session(worker_name: str, limit: int = 60):
     """Return classified events and current state from the latest Pi session."""
-    if worker_name in {".", ".."} or Path(worker_name).name != worker_name:
+    if (
+        worker_name in {"", ".", ".."}
+        or not _WORKER_NAME_RE.fullmatch(worker_name)
+        or Path(worker_name).name != worker_name
+    ):
         return {"events": [], "error": "no session directory"}
     session_dir = PI_SESSION_ROOT / worker_name / "sessions"
+    try:
+        root_resolved = PI_SESSION_ROOT.resolve()
+        session_dir_resolved = session_dir.resolve()
+        if not session_dir_resolved.is_relative_to(root_resolved):
+            return {"events": [], "error": "no session directory"}
+    except OSError:
+        return {"events": [], "error": "no session directory"}
     if not session_dir.is_dir():
         return {"events": [], "error": "no session directory"}
 
-    files = sorted(session_dir.glob("*.jsonl"), key=lambda file: file.stat().st_mtime)
-    if not files:
-        return {"events": [], "error": "no sessions"}
-
-    latest = files[-1]
     events: list[dict] = []
     pending_calls: dict[str, dict] = {}
     latest_progress: dict | None = None
@@ -284,7 +353,14 @@ def worker_session(worker_name: str, limit: int = 60):
     last_record_timestamp = None
 
     try:
-        with latest.open(encoding="utf-8") as session_file:
+        files = sorted(session_dir.glob("*.jsonl"), key=lambda file: file.stat().st_mtime)
+        if not files:
+            return {"events": [], "error": "no sessions"}
+
+        latest = files[-1]
+        if not latest.resolve().is_relative_to(session_dir_resolved):
+            return {"events": [], "error": "no sessions"}
+        with latest.open(encoding="utf-8", errors="replace") as session_file:
             lines = session_file.readlines()
         for line_number, line in enumerate(lines, start=1):
             if not line.strip():
@@ -297,6 +373,8 @@ def worker_session(worker_name: str, limit: int = 60):
                     parse_warning = "latest record is incomplete"
                     continue
                 parse_warning = f"record {line_number} could not be read: {exc.msg}"
+                continue
+            if not isinstance(data, dict):
                 continue
 
             record_timestamp = data.get("timestamp")
@@ -331,7 +409,9 @@ def worker_session(worker_name: str, limit: int = 60):
             if isinstance(content, str):
                 content = [{"type": "text", "text": content}]
             if not isinstance(content, list):
-                continue
+                content = []
+            if role == "toolResult" and not content and message.get("toolCallId"):
+                pending_calls.pop(str(message["toolCallId"]), None)
 
             for content_index, item in enumerate(content):
                 if not isinstance(item, dict):
@@ -357,7 +437,7 @@ def worker_session(worker_name: str, limit: int = 60):
                 if item_type in {"toolCall", "toolUse"}:
                     arguments = _tool_arguments(item)
                     command = _command_summary(arguments)
-                    call_id = item.get("id") or f"{line_number}:{content_index}"
+                    call_id = str(item.get("id") or f"{line_number}:{content_index}")
                     event = {
                         **base,
                         "kind": "tool_call",
@@ -373,12 +453,17 @@ def worker_session(worker_name: str, limit: int = 60):
                     continue
 
                 if item_type == "toolResult":
-                    nested = item.get("content", [])
-                    text = "".join(
-                        str(part.get("text", ""))
-                        for part in nested
-                        if isinstance(part, dict)
-                    )
+                    nested = item.get("content")
+                    if isinstance(nested, str):
+                        text = nested
+                    elif isinstance(nested, list):
+                        text = "".join(
+                            str(part.get("text", ""))
+                            for part in nested
+                            if isinstance(part, dict)
+                        )
+                    else:
+                        text = ""
                     result_message = {
                         **message,
                         "toolName": item.get("toolName", message.get("toolName")),
@@ -394,7 +479,7 @@ def worker_session(worker_name: str, limit: int = 60):
                     text = ""
                     result_message = message
 
-                if (item_type == "toolResult" or role == "toolResult") and text:
+                if item_type == "toolResult" or (role == "toolResult" and item_type == "text"):
                     summary = summarize_output(text)
                     error_class = classify_error(text, bool(result_message.get("isError")))
                     call_id = result_message.get("toolCallId")
@@ -451,11 +536,11 @@ def worker_session(worker_name: str, limit: int = 60):
                     if role == "assistant":
                         latest_assistant_text = event
 
+        file_mtime = datetime.fromtimestamp(latest.stat().st_mtime, timezone.utc)
     except OSError as exc:
         return {"events": [], "error": str(exc)}
 
     now = datetime.now(timezone.utc)
-    file_mtime = datetime.fromtimestamp(latest.stat().st_mtime, timezone.utc)
     file_mtime_age = max(0, int((now - file_mtime).total_seconds()))
     pending_call = max(
         pending_calls.values(),
@@ -565,7 +650,7 @@ def workers_config():
     """Return the raw YAML config and parsed workers for the UI."""
     config = _read_dispatch_config()
     path = _dispatch_yaml_path()
-    raw = path.read_text() if path.is_file() else ""
+    raw = path.read_text(encoding="utf-8") if path.is_file() else ""
     return {
         "config": raw,
         "source": str(path),
@@ -596,6 +681,33 @@ class WorkersConfigTestBody(BaseModel):
     config: str = ""
 
 
+def _preserve_existing_secrets(existing_workers: list[dict], incoming_workers: list[dict]) -> list[dict]:
+    existing_by_name = {
+        worker["name"]: worker.get("env") or {}
+        for worker in existing_workers
+        if isinstance(worker, dict) and worker.get("name")
+    }
+    merged: list[dict] = []
+    for worker in incoming_workers:
+        worker_copy = copy.deepcopy(worker)
+        existing_env = existing_by_name.get(worker_copy.get("name", ""), {})
+        env = worker_copy.get("env")
+        if isinstance(env, dict) and isinstance(existing_env, dict):
+            for key, old_val in existing_env.items():
+                if not _SECRET_ENV_KEY_RE.search(str(key)) or not old_val:
+                    continue
+                new_val = env.get(key)
+                if new_val is None or str(new_val).strip() == "" or str(new_val).strip() in _MASKED_SECRET_VALUES:
+                    env[key] = old_val
+        merged.append(worker_copy)
+    return merged
+
+
+def _validate_dispatch_mapping(config: dict) -> DispatchConfig:
+    expanded = _expand_env_placeholders(copy.deepcopy(config))
+    return DispatchConfig.model_validate(expanded)
+
+
 @router.put("/workers/config")
 def update_workers_config(body: WorkersConfigUpdate):
     """Update worker definitions in dispatch.yaml.
@@ -605,29 +717,34 @@ def update_workers_config(body: WorkersConfigUpdate):
     non-worker settings (server, runtime, tasks) are preserved.
     """
     path = _dispatch_yaml_path()
-    if not path.parent.is_dir():
-        return {"accepted": False, "error": "Configuration directory not found"}
+    path.parent.mkdir(parents=True, exist_ok=True)
 
     if body.workers:
         # UI sends worker objects — merge into existing config.
         config = _read_dispatch_config()
-        config["workers"] = [worker.model_dump() for worker in body.workers]
+        existing_workers = config.get("workers", [])
+        if not isinstance(existing_workers, list):
+            existing_workers = []
+        config["workers"] = _preserve_existing_secrets(
+            existing_workers,
+            [worker.model_dump() for worker in body.workers],
+        )
         try:
-            DispatchConfig.model_validate(config)
-        except ValidationError as exc:
+            _validate_dispatch_mapping(config)
+        except (ValueError, ValidationError) as exc:
             raise HTTPException(422, f"Invalid dispatcher configuration: {exc}") from exc
         _write_dispatch_config(config)
     elif body.config:
         # Legacy: raw YAML string
+        import yaml
         try:
-            import yaml
             parsed = yaml.safe_load(body.config)
             if not isinstance(parsed, dict):
                 raise ValueError("expected a mapping")
-            DispatchConfig.model_validate(parsed)
-        except (ValueError, ValidationError) as exc:
+            _validate_dispatch_mapping(parsed)
+        except (yaml.YAMLError, ValueError, ValidationError) as exc:
             raise HTTPException(422, f"Invalid dispatcher configuration: {exc}") from exc
-        path.write_text(body.config, encoding="utf-8")
+        _write_text_atomic(path, body.config)
     else:
         raise HTTPException(422, "No workers or config provided")
 
@@ -638,38 +755,53 @@ def update_workers_config(body: WorkersConfigUpdate):
 def test_workers_config(body: WorkersConfigTestBody):
     """Validate a worker configuration without saving."""
     if body.config:
+        import yaml
         try:
-            import yaml
             parsed = yaml.safe_load(body.config)
             if not isinstance(parsed, dict):
-                return {"accepted": False, "valid": False, "error": "Expected a mapping"}
-            workers = parsed.get("workers", [])
-            if not isinstance(workers, list):
-                return {"accepted": False, "valid": False, "error": "workers must be a list"}
-            return {"accepted": True, "valid": True}
-        except Exception as e:
-            return {"accepted": False, "valid": False, "error": str(e)}
+                return {"accepted": False, "valid": False, "ok": False, "error": "Expected a mapping"}
+            _validate_dispatch_mapping(parsed)
+            return {"accepted": True, "valid": True, "ok": True}
+        except (yaml.YAMLError, ValueError, ValidationError) as exc:
+            return {"accepted": False, "valid": False, "ok": False, "error": str(exc)}
 
     if body.worker:
-        required = {"name", "type", "task_types"}
-        missing = required - set(body.worker.keys())
-        if missing:
-            return {"accepted": False, "valid": False, "error": f"Missing fields: {missing}"}
-        return {"accepted": True, "valid": True}
+        worker_name = body.worker.get("name", "")
+        try:
+            expanded_worker = _expand_env_placeholders(copy.deepcopy(body.worker))
+            validated = WorkerConfig.model_validate(expanded_worker)
+            return {"accepted": True, "valid": True, "ok": True, "worker_name": validated.name}
+        except (ValueError, ValidationError) as exc:
+            return {
+                "accepted": False,
+                "valid": False,
+                "ok": False,
+                "worker_name": worker_name,
+                "error": str(exc),
+            }
 
-    return {"accepted": False, "valid": False, "error": "No config or worker provided"}
+    return {"accepted": False, "valid": False, "ok": False, "error": "No config or worker provided"}
 
 
 # ── Vulnerabilities ──────────────────────────────────────────────────
 
 @router.get("/vulnerabilities")
-def list_vulnerabilities():
+def list_vulnerabilities(project_id: str | None = None):
     with db.get_conn() as conn:
-        rows = conn.execute(
-            "SELECT findings.*, projects.title AS project_name FROM findings "
-            "JOIN projects ON projects.id=findings.project_id "
-            "ORDER BY findings.created_at DESC, findings.id DESC LIMIT 200"
-        ).fetchall()
+        if project_id:
+            rows = conn.execute(
+                "SELECT findings.*, projects.title AS project_name FROM findings "
+                "JOIN projects ON projects.id=findings.project_id "
+                "WHERE findings.project_id=? "
+                "ORDER BY findings.created_at DESC, findings.id DESC LIMIT 200",
+                (project_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT findings.*, projects.title AS project_name FROM findings "
+                "JOIN projects ON projects.id=findings.project_id "
+                "ORDER BY findings.created_at DESC, findings.id DESC LIMIT 200"
+            ).fetchall()
     return [
         {
             "id": row["id"],
@@ -680,6 +812,8 @@ def list_vulnerabilities():
             "title": row["title"],
             "description": row["description"],
             "severity": row["severity"],
+            "verification": row["verification"],
+            "verification_detail": row["verification_detail"],
             "discovered_at": row["created_at"],
             "review_status": "pending",
             "data": {
@@ -703,14 +837,15 @@ def vuln_batch_status(body: VulnBatchBody):
 
 
 @router.get("/vulnerabilities/export-records")
-def vuln_export():
-    return list_vulnerabilities()
+def vuln_export(project_id: str | None = None):
+    return list_vulnerabilities(project_id=project_id)
 
 
 # ── Audit ────────────────────────────────────────────────────────────
 
 @router.get("/audit")
 def list_audit(limit: int = 100):
+    limit = max(1, min(limit, 500))
     with db.get_conn() as conn:
         rows = conn.execute(
             "SELECT id, kind, worker, project_id, created_at FROM executions "
@@ -770,70 +905,7 @@ def list_report_templates():
 def project_timeline(project_id: str):
     """Timeline events for the project detail page."""
     with db.get_conn() as conn:
-        project = conn.execute(
-            "SELECT id, title, status FROM projects WHERE id=?", (project_id,)
-        ).fetchone()
-        if not project:
-            raise HTTPException(404, "Project not found")
-        steps = conn.execute(
-            "SELECT id, description, worker, concluded_at, created_at FROM steps WHERE project_id=? ORDER BY created_at",
-            (project_id,),
-        ).fetchall()
-        facts = conn.execute(
-            "SELECT id, description, producer_step_id, created_at FROM facts WHERE project_id=? ORDER BY created_at",
-            (project_id,),
-        ).fetchall()
-        goals = conn.execute(
-            "SELECT id, description, status, created_at, completed_at FROM goals WHERE project_id=? ORDER BY created_at",
-            (project_id,),
-        ).fetchall()
-    events: list[dict] = []
-    for goal in goals:
-        events.append({
-            "id": f"goal-{goal['id']}",
-            "event_type": "goal_created",
-            "description": (goal["description"] or "")[:200],
-            "timestamp": goal["created_at"],
-            "actor": "system",
-            "node_id": goal["id"],
-        })
-        if goal["status"] != "active":
-            events.append({
-                "id": f"goal-{goal['id']}-status",
-                "event_type": f"goal_{goal['status']}",
-                "description": f"Goal {goal['id']} is {goal['status']}",
-                "timestamp": goal["completed_at"] or goal["created_at"],
-                "actor": "system",
-                "node_id": goal["id"],
-            })
-    for step in steps:
-        events.append({
-            "id": f"step-{step['id']}",
-            "event_type": "step_created",
-            "description": (step["description"] or "")[:200],
-            "timestamp": step["created_at"],
-            "actor": step["worker"] or "system",
-            "node_id": step["id"],
-        })
-        if step["concluded_at"]:
-            events.append({
-                "id": f"step-{step['id']}-done",
-                "event_type": "step_concluded",
-                "description": f"Step {step['id']} concluded",
-                "timestamp": step["concluded_at"],
-                "actor": step["worker"] or "system",
-                "node_id": step["id"],
-            })
-    for fact in facts:
-        events.append({
-            "id": f"fact-{fact['id']}",
-            "event_type": "fact_created",
-            "description": (fact["description"] or "")[:200],
-            "timestamp": fact["created_at"],
-            "actor": fact["producer_step_id"] or "system",
-            "node_id": fact["id"],
-        })
-    events.sort(key=lambda event: event["timestamp"] or "")
+        events = _build_timeline_events(conn, project_id)
     return {"events": events}
 
 
@@ -855,11 +927,17 @@ def _project_results(project_id: str) -> tuple[dict, list[dict]]:
             "SELECT id, description, created_at FROM facts WHERE project_id=? ORDER BY created_at",
             (project_id,),
         ).fetchall()
+        findings = conn.execute(
+            "SELECT id, title, description, severity, kind, location, verification, created_at "
+            "FROM findings WHERE project_id=? ORDER BY created_at, id",
+            (project_id,),
+        ).fetchall()
         total_steps = conn.execute(
             "SELECT COUNT(*) AS c FROM steps WHERE project_id=?", (project_id,)
         ).fetchone()["c"]
 
     fact_records = [dict(fact) for fact in facts]
+    finding_records = [dict(finding) for finding in findings]
     key_findings = [
         {
             "id": fact["id"],
@@ -872,6 +950,7 @@ def _project_results(project_id: str) -> tuple[dict, list[dict]]:
     result = {
         "project": dict(project),
         "goals": [dict(goal) for goal in goals],
+        "findings": finding_records,
         "key_findings": key_findings,
         "total_steps": total_steps,
         "total_facts": len(fact_records),
@@ -963,10 +1042,17 @@ def project_report(project_id: str):
             lines.extend(["", "### Result", goal["completion_description"]])
         lines.append("")
     lines.append("## Key Findings")
+    structured_findings = result.get("findings") or []
+    if structured_findings:
+        for finding in structured_findings:
+            severity = finding.get("severity") or "info"
+            title = finding.get("title") or finding.get("id")
+            desc = (finding.get("description") or "")[:200]
+            lines.append(f"- [{severity}] {title}: {desc}")
     if result["key_findings"]:
         for finding in result["key_findings"]:
             lines.append(f"- {finding['description'][:200]}")
-    else:
+    elif not structured_findings:
         lines.append("- None recorded")
     lines.extend(["", "## All Facts"])
     for fact in facts:
@@ -986,13 +1072,18 @@ def change_password(body: PasswordBody, request: Request):
     user = current_user(request)
     if not user:
         raise HTTPException(401, "Not authenticated")
+    if len(body.new_password) < 8 or len(body.new_password) > 128:
+        raise HTTPException(422, "New password must be between 8 and 128 characters")
     _ensure_users_table()
     with db.get_conn() as conn:
         row = conn.execute(
             "SELECT password_hash,password_salt FROM web_users WHERE id=?",
             (user["id"],),
         ).fetchone()
-        if row is None or _hash_password(body.current_password, row["password_salt"]) != row["password_hash"]:
+        if row is None or not secrets.compare_digest(
+            _hash_password(body.current_password, row["password_salt"]),
+            row["password_hash"],
+        ):
             raise HTTPException(400, "Current password is incorrect")
         salt = secrets.token_hex(16)
         new_hash = _hash_password(body.new_password, salt)
@@ -1011,81 +1102,28 @@ def vulnerabilities_refresh():
     return {"accepted": True, "refreshed": 0}
 
 
-class ExportBody(BaseModel):
-    format: str = "json"
-
-
 @router.get("/projects/{project_id}/export")
 def export_project(project_id: str, format: str = "json"):
     """Export project data."""
-    with db.get_conn() as conn:
-        project = conn.execute(
-            "SELECT id, title, status FROM projects WHERE id=?", (project_id,)
-        ).fetchone()
-        if not project:
-            raise HTTPException(404, "Project not found")
-        steps = conn.execute(
-            "SELECT id, description, concluded_at FROM steps WHERE project_id=?", (project_id,)
-        ).fetchall()
-        facts = conn.execute(
-            "SELECT id, description, created_at FROM facts WHERE project_id=?", (project_id,)
-        ).fetchall()
-        goals = conn.execute(
-            "SELECT id, description, status FROM goals WHERE project_id=?", (project_id,)
-        ).fetchall()
-    return {
-        "project": dict(project),
-        "goals": [dict(g) for g in goals],
-        "steps": [dict(s) for s in steps],
-        "facts": [dict(f) for f in facts],
-    }
-
-
-class ReopenBody(BaseModel):
-    reason: str = ""
+    return export_project_data(project_id, format=format)
 
 
 @router.post("/projects/{project_id}/reopen")
-def reopen_project(project_id: str, body: ReopenBody):
+def reopen_project(project_id: str, body: ReopenBody | None = None):
     """Reopen a completed project."""
-    with db.get_conn() as conn:
-        project = conn.execute(
-            "SELECT id, status FROM projects WHERE id=?", (project_id,)
-        ).fetchone()
-        if not project:
-            raise HTTPException(404, "Project not found")
-        if project["status"] != "completed":
-            raise HTTPException(409, "Project is not completed")
-        conn.execute(
-            "UPDATE projects SET status='active' WHERE id=?", (project_id,)
-        )
-    return {"accepted": True}
+    return _reopen_project_impl(project_id, body)
 
 
 @router.get("/projects/{project_id}/execution-traces")
 def list_execution_traces(project_id: str):
     """List execution traces for the project."""
-    with db.get_conn() as conn:
-        rows = conn.execute(
-            "SELECT id, step_id, kind, status, worker, created_at, started_at, finished_at "
-            "FROM executions WHERE project_id=? ORDER BY created_at DESC LIMIT 100",
-            (project_id,),
-        ).fetchall()
-    return [_execution_trace_list_item(row) for row in rows]
+    return list_project_execution_traces(project_id)
 
 
 @router.get("/projects/{project_id}/executions/{execution_id}/trace")
 def get_execution_trace(project_id: str, execution_id: str):
     """Get a single execution trace."""
-    with db.get_conn() as conn:
-        row = conn.execute(
-            "SELECT id, step_id, kind, status, worker, created_at, started_at, finished_at "
-            "FROM executions WHERE project_id=? AND id=?",
-            (project_id, execution_id),
-        ).fetchone()
-    if not row:
-        raise HTTPException(404, "Execution not found")
-    return _execution_trace_document(row)
+    return get_project_execution_trace(project_id, execution_id)
 
 
 class ConcludeBody(BaseModel):
@@ -1094,52 +1132,12 @@ class ConcludeBody(BaseModel):
 
 
 @router.post("/projects/{project_id}/steps/{step_id}/conclude")
-def conclude_step_api(project_id: str, step_id: str, body: ConcludeBody, request: Request):
+def conclude_step_api(project_id: str, step_id: str, body: ConcludeBody, request: Request, response: Response):
     """Conclude a step with a result."""
-    from cairn.server.routers.steps import _identity, get_execution, step_model, _step, lease_time, utcnow
-    execution_id, generation = _identity(request)
-    with db.get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        row = get_execution(conn, project_id, step_id, execution_id)
-        if row["generation"] != generation or row["status"] not in {"claimed", "running"}:
-            raise HTTPException(409, "Execution identity is stale")
-        now = utcnow()
-        # Publish the fact
-        fact_id = f"f_{execution_id[:8]}"
-        conn.execute(
-            "INSERT INTO facts(id, project_id, description, producer_step_id, kind, created_at) "
-            "VALUES(?,?,?,?,?,?)",
-            (fact_id, project_id, body.description or "concluded", step_id, "observation", now),
-        )
-        # Finish the step
-        conn.execute(
-            "UPDATE steps SET to_fact_id=?, concluded_at=? WHERE project_id=? AND id=?",
-            (fact_id, now, project_id, step_id),
-        )
-        updated = conn.execute(
-            "UPDATE executions SET status='succeeded', finished_at=? "
-            "WHERE id=? AND status IN ('claimed','running')",
-            (now, execution_id),
-        )
-        if updated.rowcount != 1:
-            raise HTTPException(409, "Execution identity is stale")
-        return step_model(conn, _step(conn, project_id, step_id))
-
-
-class TitleBody(BaseModel):
-    title: str
+    return conclude_step_atomic(project_id, step_id, body.description, request, response)
 
 
 @router.put("/projects/{project_id}/title")
 def update_project_title(project_id: str, body: TitleBody):
     """Update a project title."""
-    with db.get_conn() as conn:
-        project = conn.execute(
-            "SELECT id FROM projects WHERE id=?", (project_id,)
-        ).fetchone()
-        if not project:
-            raise HTTPException(404, "Project not found")
-        conn.execute(
-            "UPDATE projects SET title=? WHERE id=?", (body.title, project_id)
-        )
-    return {"accepted": True}
+    return _update_project_title_impl(project_id, body)

@@ -4,21 +4,25 @@ import hashlib
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from cairn.server import db
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 # Sessions are process-local and do not survive server restarts.
+_AUTH_LOCK = threading.Lock()
 _SESSIONS: dict[str, dict] = {}
 _CAPTCHAS: dict[str, tuple[str, float]] = {}
 _CAPTCHA_TTL = 300
+_MAX_CAPTCHAS = 1024
 _SESSION_TTL = 6 * 86400  # 6 days
+_DUMMY_SALT = "cairn-auth-timing-salt"
 
 
 def _utcnow() -> str:
@@ -42,22 +46,41 @@ def _ensure_users_table() -> None:
         )
 
 
-def _cleanup() -> None:
-    now = time.time()
-    expired = [k for k, v in _SESSIONS.items() if now - v["at"] > _SESSION_TTL]
+def _cleanup_locked(now: float) -> None:
+    expired = [k for k, v in list(_SESSIONS.items()) if now - v["at"] > _SESSION_TTL]
     for k in expired:
         _SESSIONS.pop(k, None)
-    expired_c = [k for k, (_, t) in _CAPTCHAS.items() if now - t > _CAPTCHA_TTL]
+    expired_c = [k for k, (_, t) in list(_CAPTCHAS.items()) if now - t > _CAPTCHA_TTL]
     for k in expired_c:
         _CAPTCHAS.pop(k, None)
 
 
+def _cleanup() -> None:
+    with _AUTH_LOCK:
+        _cleanup_locked(time.time())
+
+
+def _consume_captcha(captcha_id: str, answer: str) -> bool:
+    now = time.time()
+    with _AUTH_LOCK:
+        _cleanup_locked(now)
+        expected = _CAPTCHAS.pop(captcha_id, None)
+    if not expected:
+        return False
+    expected_answer, created_at = expected
+    if now - created_at > _CAPTCHA_TTL:
+        return False
+    return secrets.compare_digest(answer.strip(), expected_answer)
+
+
 def current_user(request: Request) -> dict | None:
-    _cleanup()
+    now = time.time()
     token = request.cookies.get("rabbit_session")
-    if not token or token not in _SESSIONS:
-        return None
-    return _SESSIONS[token]["user"]
+    with _AUTH_LOCK:
+        _cleanup_locked(now)
+        if not token or token not in _SESSIONS:
+            return None
+        return _SESSIONS[token]["user"]
 
 
 class RegisterRequest(BaseModel):
@@ -65,6 +88,14 @@ class RegisterRequest(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     captcha_id: str = ""
     captcha_answer: str = ""
+
+    @field_validator("username")
+    @classmethod
+    def clean_username(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("username must contain at least 2 non-space characters")
+        return cleaned
 
 
 class LoginRequest(BaseModel):
@@ -79,17 +110,24 @@ def get_captcha():
     captcha_id = secrets.token_hex(16)
     a, b = secrets.randbelow(9) + 1, secrets.randbelow(9) + 1
     question = f"{a} + {b} = ?"
-    _CAPTCHAS[captcha_id] = (str(a + b), time.time())
+    now = time.time()
+    with _AUTH_LOCK:
+        _cleanup_locked(now)
+        if len(_CAPTCHAS) >= _MAX_CAPTCHAS:
+            oldest = min(_CAPTCHAS.items(), key=lambda item: item[1][1])[0]
+            _CAPTCHAS.pop(oldest, None)
+        _CAPTCHAS[captcha_id] = (str(a + b), now)
     return {"captcha_id": captcha_id, "question": question}
 
 
 @router.post("/register")
-def register(body: RegisterRequest):
-    _ensure_users_table()
-    expected = _CAPTCHAS.get(body.captcha_id)
-    if not expected or body.captcha_answer.strip() != expected[0]:
+def register(body: RegisterRequest, response: Response):
+    allow_raw = os.environ.get("CAIRN_ALLOW_REGISTRATION")
+    if allow_raw is not None and allow_raw.strip().lower() in {"0", "false", "no"}:
+        raise HTTPException(403, "Registration is disabled")
+    if not _consume_captcha(body.captcha_id, body.captcha_answer):
         raise HTTPException(400, "Invalid captcha")
-    _CAPTCHAS.pop(body.captcha_id, None)
+    _ensure_users_table()
     salt = secrets.token_hex(16)
     password_hash = _hash_password(body.password, salt)
     user_id = f"user_{secrets.token_hex(8)}"
@@ -101,16 +139,18 @@ def register(body: RegisterRequest):
             )
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Username already exists")
-    return {"accepted": True, "user": {"id": user_id, "username": body.username}}
+    token = secrets.token_hex(32)
+    user_payload = {"id": user_id, "username": body.username}
+    with _AUTH_LOCK:
+        _SESSIONS[token] = {"user": user_payload, "at": time.time()}
+    response.set_cookie("rabbit_session", token, httponly=True, samesite="lax", max_age=_SESSION_TTL)
+    return {"accepted": True, "user": user_payload}
 
 
 @router.post("/login")
 def login(body: LoginRequest, response: Response):
-    _cleanup()
-    expected = _CAPTCHAS.get(body.captcha_id)
-    if not expected or body.captcha_answer.strip() != expected[0]:
+    if not _consume_captcha(body.captcha_id, body.captcha_answer):
         raise HTTPException(400, "Invalid captcha")
-    _CAPTCHAS.pop(body.captcha_id, None)
     _ensure_users_table()
     with db.get_conn() as conn:
         row = conn.execute(
@@ -118,13 +158,16 @@ def login(body: LoginRequest, response: Response):
             (body.username,),
         ).fetchone()
     if not row:
+        _hash_password(body.password, _DUMMY_SALT)
         raise HTTPException(401, "Invalid credentials")
-    if _hash_password(body.password, row["password_salt"]) != row["password_hash"]:
+    if not secrets.compare_digest(_hash_password(body.password, row["password_salt"]), row["password_hash"]):
         raise HTTPException(401, "Invalid credentials")
     token = secrets.token_hex(32)
-    _SESSIONS[token] = {"user": {"id": row["id"], "username": row["username"]}, "at": time.time()}
+    user_payload = {"id": row["id"], "username": row["username"]}
+    with _AUTH_LOCK:
+        _SESSIONS[token] = {"user": user_payload, "at": time.time()}
     response.set_cookie("rabbit_session", token, httponly=True, samesite="lax", max_age=_SESSION_TTL)
-    return {"accepted": True, "user": {"id": row["id"], "username": row["username"]}}
+    return {"accepted": True, "user": user_payload}
 
 
 @router.get("/me")
@@ -139,6 +182,7 @@ def me(request: Request):
 def logout(request: Request, response: Response):
     token = request.cookies.get("rabbit_session")
     if token:
-        _SESSIONS.pop(token, None)
+        with _AUTH_LOCK:
+            _SESSIONS.pop(token, None)
     response.delete_cookie("rabbit_session")
     return {"accepted": True}

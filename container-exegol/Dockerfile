@@ -11,7 +11,7 @@ RUN cd /opt && \
     tar -xJf node22.tar.xz && \
     mv node-v22.14.0-linux-x64 node22 && \
     rm node22.tar.xz && \
-    /opt/node22/bin/npm install -g --prefix /opt/node22 @earendil-works/pi-coding-agent && \
+    PATH=/opt/node22/bin:$PATH /opt/node22/bin/npm install -g --prefix /opt/node22 @earendil-works/pi-coding-agent && \
     rm -f /usr/bin/pi /usr/local/bin/pi && \
     printf 'export PATH=/opt/node22/bin:/opt/tools/bin:/opt/tools/john/run:/opt/tools/fzf/bin:/root/.dotnet/tools:$PATH\n' > /etc/profile.d/00-rabbit-worker.sh
 
@@ -32,3 +32,5 @@ COPY ./tools_aliases.txt /opt/rabbit/tools_aliases.txt
 # Ensure every Rabbit worker agent dir has the tool index
 COPY ./rabbit-agent-dir.sh /opt/rabbit/rabbit-agent-dir.sh
 RUN chmod +x /opt/rabbit/rabbit-agent-dir.sh
+
+WORKDIR /root/workspace

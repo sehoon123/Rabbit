@@ -433,12 +433,12 @@ def resolve_mock_behavior(worker_name: str, env: dict[str, str]) -> dict[str, di
                 entry: dict[str, Any] = {"force": force}
                 if "fact_ids_gte" in rule:
                     value = rule["fact_ids_gte"]
-                    if not isinstance(value, int) or value < 0:
+                    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                         raise ValueError(f"worker {worker_name} {prefix}.rules[{index}].fact_ids_gte must be a non-negative integer")
                     entry["fact_ids_gte"] = value
                 if "fact_ids_lte" in rule:
                     value = rule["fact_ids_lte"]
-                    if not isinstance(value, int) or value < 0:
+                    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                         raise ValueError(f"worker {worker_name} {prefix}.rules[{index}].fact_ids_lte must be a non-negative integer")
                     entry["fact_ids_lte"] = value
                 if "open_steps_empty" in rule:

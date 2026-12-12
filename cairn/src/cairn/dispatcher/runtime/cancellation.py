@@ -23,9 +23,10 @@ class TaskCancellation:
             already_cancelled = self._reason is not None
             if not already_cancelled:
                 self._reason = reason
+            effective_reason = self._reason
             process = self._process
-        if process is not None:
-            process.cancel(reason)
+        if not already_cancelled and process is not None and effective_reason is not None:
+            process.cancel(effective_reason)
         return not already_cancelled
 
     @property

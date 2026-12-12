@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 
 from cairn.dispatcher.config import WorkerConfig, resolve_mock_behavior
 from cairn.dispatcher.workers.base import DriverResult, SeedSessionDriver
@@ -18,18 +19,6 @@ except Exception as exc:
     raise SystemExit(1)
 delay=phase_cfg["delay"]
 time.sleep(random.uniform(delay["min"],delay["max"]))
-
-weights=dict(phase_cfg["outcomes"])
-if phase=="decide":
-    if not prompt.get("open_steps"):
-        weights.pop("noop",None)
-    if not prompt.get("fact_ids"):
-        weights.pop("complete",None)
-        weights.pop("steps",None)
-choices=[(name,weight) for name,weight in weights.items() if weight>0]
-if not choices:
-    print(f"mock {phase} has no legal outcomes for prompt context", file=sys.stderr)
-    raise SystemExit(2)
 
 def _rule_matches(rule, prompt):
     fact_ids = prompt.get("fact_ids") or []
@@ -52,6 +41,17 @@ for rule in rules:
 if forced is not None:
     outcome = forced
 else:
+    weights=dict(phase_cfg["outcomes"])
+    if phase=="decide":
+        if not prompt.get("open_steps"):
+            weights.pop("noop",None)
+        if not prompt.get("fact_ids"):
+            weights.pop("complete",None)
+            weights.pop("steps",None)
+    choices=[(name,weight) for name,weight in weights.items() if weight>0]
+    if not choices:
+        print(f"mock {phase} has no legal outcomes for prompt context", file=sys.stderr)
+        raise SystemExit(2)
     pick=random.uniform(0,sum(weight for _,weight in choices))
     total=0
     outcome=choices[-1][0]
@@ -69,17 +69,22 @@ if outcome=="command_fail":
 if outcome=="invalid_json":
     print("{invalid json")
     raise SystemExit(0)
+if outcome=="invalid_payload":
+    print(json.dumps({"accepted":True,"data":{"unexpected_key":1}}, ensure_ascii=False))
+    raise SystemExit(0)
 
 # ── Decide phase ───────────────────────────────────────────────────────
 if phase=="decide":
     fact_ids=prompt.get("fact_ids") or []
+    active_goal_ids=prompt.get("active_goal_ids") or []
+    goal_id=active_goal_ids[0] if active_goal_ids else "g001"
     max_s=prompt.get("max_steps",3)
     # Keep the mock replay deterministic and use the newest graph evidence.
     # This makes the canonical Decide -> Step -> Execute -> Fact -> Goal chain
     # explicit instead of occasionally completing from the original seed Fact.
     from_ids=[fact_ids[-1]] if fact_ids else []
     if outcome=="complete":
-        print(json.dumps({"accepted":True,"data":{"complete":{"goal_id":"g001","from":from_ids,"description":f"mock complete from {from_ids[0] if from_ids else 'none'}"}}}, ensure_ascii=False))
+        print(json.dumps({"accepted":True,"data":{"complete":{"goal_id":goal_id,"from":from_ids,"description":f"mock complete from {from_ids[0] if from_ids else 'none'}"}}}, ensure_ascii=False))
     elif outcome=="steps":
         count=random.randint(1,max(1,max_s))
         steps=[]
@@ -112,13 +117,16 @@ else:
 class MockDriver(SeedSessionDriver):
     type_name = "mock"
 
-    def local_binary(self, worker: WorkerConfig | None = None) -> str | None:
-        return "python3"
+    def __init__(self, local: bool = False):
+        self.local = local
 
-    @staticmethod
-    def _argv(worker: WorkerConfig, prompt: str) -> list[str]:
+    def local_binary(self, worker: WorkerConfig | None = None) -> str | None:
+        return sys.executable if self.local else "python3"
+
+    def _argv(self, worker: WorkerConfig, prompt: str) -> list[str]:
         behavior = resolve_mock_behavior(worker.name, worker.env)
-        return ["python3", "-c", _SCRIPT, json.dumps(behavior, ensure_ascii=False), prompt]
+        python_bin = sys.executable if self.local else "python3"
+        return [python_bin, "-c", _SCRIPT, json.dumps(behavior, ensure_ascii=False), prompt]
 
     def build_execute(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
         return DriverResult(argv=self._argv(worker, prompt), session=session)

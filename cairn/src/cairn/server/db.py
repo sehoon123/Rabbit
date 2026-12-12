@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Generator
 
@@ -101,6 +101,8 @@ CREATE TABLE executions (
 );
 CREATE UNIQUE INDEX one_active_step_execution ON executions(project_id, step_id)
   WHERE step_id IS NOT NULL AND status IN ('claimed','running');
+CREATE UNIQUE INDEX one_active_decide_execution ON executions(project_id)
+  WHERE kind = 'decide' AND status IN ('claimed','running');
 CREATE TABLE artifacts (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   execution_id TEXT, kind TEXT NOT NULL, media_type TEXT NOT NULL, byte_length INTEGER NOT NULL,
@@ -131,6 +133,10 @@ CREATE INDEX IF NOT EXISTS idx_capabilities_project_status ON capabilities(proje
 CREATE INDEX IF NOT EXISTS idx_hints_project ON hints(project_id);
 CREATE INDEX IF NOT EXISTS idx_executions_project_kind_status ON executions(project_id, kind, status);
 CREATE INDEX IF NOT EXISTS idx_artifacts_project ON artifacts(project_id);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_step_execution ON executions(project_id, step_id)
+  WHERE step_id IS NOT NULL AND status IN ('claimed','running');
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_decide_execution ON executions(project_id)
+  WHERE kind = 'decide' AND status IN ('claimed','running');
 """
 
 
@@ -150,25 +156,40 @@ def migrate(path: Path) -> None:
     global _db_path
     _db_path = Path(path)
     _db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(_db_path) as conn:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        existing = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'"
-        ).fetchone()
-        if existing is None:
-            conn.executescript(SCHEMA)
-        else:
-            conn.executescript(FINDINGS_SCHEMA)
-            finding_columns = {
-                row[1] for row in conn.execute("PRAGMA table_info(findings)").fetchall()
-            }
-            if "verification" not in finding_columns:
-                conn.execute("ALTER TABLE findings ADD COLUMN verification TEXT")
-            if "verification_detail" not in finding_columns:
-                conn.execute("ALTER TABLE findings ADD COLUMN verification_detail TEXT")
-            conn.executescript(CAPABILITIES_SCHEMA)
-        conn.executescript(INDEXES_SCHEMA)
+    with closing(sqlite3.connect(_db_path)) as conn:
+        with conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            existing = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'"
+            ).fetchone()
+            if existing is None:
+                conn.executescript(SCHEMA)
+            else:
+                conn.executescript(FINDINGS_SCHEMA)
+                finding_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(findings)").fetchall()
+                }
+                if "verification" not in finding_columns:
+                    conn.execute("ALTER TABLE findings ADD COLUMN verification TEXT")
+                if "verification_detail" not in finding_columns:
+                    conn.execute("ALTER TABLE findings ADD COLUMN verification_detail TEXT")
+                conn.executescript(CAPABILITIES_SCHEMA)
+                # Ensure existing databases can safely build the partial unique index
+                # on active decide executions if an older server left duplicates behind.
+                conn.execute(
+                    "UPDATE executions SET status='expired', finished_at=COALESCE(finished_at, created_at) "
+                    "WHERE kind='decide' AND status IN ('claimed','running') "
+                    "AND id NOT IN ("
+                    "  SELECT id FROM executions e2 "
+                    "  WHERE e2.project_id = executions.project_id "
+                    "    AND e2.kind = 'decide' "
+                    "    AND e2.status IN ('claimed','running') "
+                    "  ORDER BY e2.generation DESC, e2.created_at DESC, e2.id DESC "
+                    "  LIMIT 1"
+                    ")"
+                )
+            conn.executescript(INDEXES_SCHEMA)
 
 
 @contextmanager

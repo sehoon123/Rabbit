@@ -27,6 +27,7 @@ class ContainerManager:
         self._ensure_running_locks: dict[str, threading.Lock] = {}
         self._ensure_running_locks_guard = threading.Lock()
         self._container_owners: dict[str, tuple[int, int]] = {}
+        self._container_owners_lock = threading.Lock()
 
     def close(self) -> None:
         self._client.close()
@@ -45,6 +46,20 @@ class ContainerManager:
         if state == "running":
             LOG.debug("container already running project=%s container=%s", project_id, name)
             return name
+        if state == "paused":
+            LOG.info("unpausing existing container project=%s container=%s", project_id, name)
+            container = self._require_container(name)
+            try:
+                container.unpause()
+                return name
+            except DockerException as exc:
+                if self.inspect_state(name) == "running":
+                    return name
+                raise RuntimeError(f"failed to unpause container {name}: {exc}") from exc
+        if state == "dead":
+            LOG.info("removing dead container before recreate project=%s container=%s", project_id, name)
+            self.remove_container(name, force=True)
+            state = None
         if state is not None:
             LOG.info("starting existing container project=%s container=%s state=%s", project_id, name, state)
             self._start_existing(name)
@@ -107,32 +122,55 @@ class ContainerManager:
             return None
         try:
             container.reload()
+        except NotFound:
+            return None
         except DockerException as exc:
             raise RuntimeError(f"failed to inspect container {name}: {exc}") from exc
         state = container.attrs.get("State", {}).get("Status")
         return str(state) if state else None
 
+    def _evict_container_cache(self, name: str, container_id: str | None = None) -> None:
+        owners_lock = getattr(self, "_container_owners_lock", None)
+        owners = getattr(self, "_container_owners", None)
+        if owners is not None:
+            if owners_lock is not None:
+                with owners_lock:
+                    owners.pop(name, None)
+                    if container_id:
+                        owners.pop(container_id, None)
+            else:
+                owners.pop(name, None)
+                if container_id:
+                    owners.pop(container_id, None)
+
     def cleanup_completed(self, project_id: str) -> bool:
         name = self.container_name(project_id)
         state = self.inspect_state(name)
         if state is None:
+            self._evict_container_cache(name)
             return True
-        container = self._require_container(name)
+        container = self._get_container(name)
+        if container is None:
+            self._evict_container_cache(name)
+            return True
         if self._config.completed_action == "remove":
             LOG.info("removing completed project container project=%s container=%s", project_id, name)
             try:
                 container.remove(force=True)
             except NotFound:
+                self._evict_container_cache(name, getattr(container, "id", None))
                 return True
             except DockerException as exc:
                 LOG.warning("failed to remove container=%s error=%s", name, exc)
                 return False
+            self._evict_container_cache(name, getattr(container, "id", None))
             return self.inspect_state(name) is None
         elif state == "running":
             LOG.info("stopping completed project container project=%s container=%s", project_id, name)
             try:
                 container.stop(timeout=1)
             except NotFound:
+                self._evict_container_cache(name, getattr(container, "id", None))
                 return True
             except DockerException as exc:
                 LOG.warning("failed to stop container=%s error=%s", name, exc)
@@ -146,10 +184,14 @@ class ContainerManager:
         if state != "running":
             return True
         LOG.info("stopping stopped project container project=%s container=%s", project_id, name)
-        container = self._require_container(name)
+        container = self._get_container(name)
+        if container is None:
+            self._evict_container_cache(name)
+            return True
         try:
             container.stop(timeout=1)
         except NotFound:
+            self._evict_container_cache(name, getattr(container, "id", None))
             return True
         except DockerException as exc:
             LOG.warning("failed to stop stopped project container=%s error=%s", name, exc)
@@ -159,16 +201,22 @@ class ContainerManager:
     def cleanup_orphan(self, name: str) -> bool:
         state = self.inspect_state(name)
         if state is None:
+            self._evict_container_cache(name)
             return True
         LOG.info("removing orphan project container container=%s state=%s", name, state)
-        container = self._require_container(name)
+        container = self._get_container(name)
+        if container is None:
+            self._evict_container_cache(name)
+            return True
         try:
             container.remove(force=True)
         except NotFound:
+            self._evict_container_cache(name, getattr(container, "id", None))
             return True
         except DockerException as exc:
             LOG.warning("failed to remove orphan container=%s error=%s", name, exc)
             return False
+        self._evict_container_cache(name, getattr(container, "id", None))
         return self.inspect_state(name) is None
 
     def managed_container_names(self) -> list[str]:
@@ -266,12 +314,17 @@ class ContainerManager:
             uid = int(user)
             return uid, uid
 
+        owners_lock = getattr(self, "_container_owners_lock", None)
+        if owners_lock is None:
+            self._container_owners_lock = owners_lock = threading.Lock()
         owners = getattr(self, "_container_owners", None)
         if owners is None:
             self._container_owners = owners = {}
         cache_key = getattr(container, "id", None) or getattr(container, "name", None)
-        if cache_key and cache_key in owners:
-            return owners[cache_key]
+        if cache_key:
+            with owners_lock:
+                if cache_key in owners:
+                    return owners[cache_key]
 
         exec_run = getattr(container, "exec_run", None)
         if not callable(exec_run):
@@ -289,7 +342,8 @@ class ContainerManager:
         if len(lines) >= 2 and lines[0].isdigit() and lines[1].isdigit():
             owner = (int(lines[0]), int(lines[1]))
             if cache_key:
-                owners[cache_key] = owner
+                with owners_lock:
+                    owners[cache_key] = owner
             return owner
         return None
 
@@ -319,13 +373,17 @@ class ContainerManager:
     def remove_container(self, name: str, *, force: bool = True) -> None:
         container = self._get_container(name)
         if container is None:
+            self._evict_container_cache(name)
             return
         try:
             container.remove(force=force)
         except NotFound:
+            self._evict_container_cache(name, getattr(container, "id", None))
             return
         except DockerException as exc:
             LOG.warning("failed to remove container=%s error=%s", name, exc)
+            return
+        self._evict_container_cache(name, getattr(container, "id", None))
 
     def _start_existing(self, name: str) -> None:
         LOG.debug("starting container=%s", name)
@@ -368,6 +426,8 @@ class ContainerManager:
         gid: int = 0,
         base_dir: str | None = None,
     ) -> tuple[str, bytes]:
+        if not path or path.endswith("/"):
+            raise ValueError(f"container file path must be an absolute file path: {path}")
         target = PurePosixPath(path)
         if not target.is_absolute() or target.name in ("", ".", ".."):
             raise ValueError(f"container file path must be absolute: {path}")
@@ -380,8 +440,14 @@ class ContainerManager:
         elif len(parts) >= 4 and parts[0] == "home" and parts[2] == "workspace":
             archive_path = f"/home/{parts[1]}/workspace"
             archive_parts = parts[3:]
+        elif len(parts) >= 3 and parts[0] == "home":
+            archive_path = f"/home/{parts[1]}"
+            archive_parts = parts[2:]
         elif len(parts) >= 3 and parts[0] == "root" and parts[1] == "workspace":
             archive_path = "/root/workspace"
+            archive_parts = parts[2:]
+        elif len(parts) >= 3 and parts[0] == "var" and parts[1] == "tmp":
+            archive_path = "/var/tmp"
             archive_parts = parts[2:]
         elif len(parts) == 1:
             archive_path = "/"
@@ -389,6 +455,9 @@ class ContainerManager:
         else:
             archive_path = f"/{parts[0]}"
             archive_parts = parts[1:]
+
+        if not archive_parts:
+            raise ValueError(f"invalid container file path: {path}")
 
         dir_mode = 0o700 if (mode == 0o600 and parts[0] == "tmp") else 0o755
         payload = content.encode("utf-8")
