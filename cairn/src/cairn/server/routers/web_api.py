@@ -16,15 +16,13 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ValidationError
 
-from cairn.dispatcher.config import DispatchConfig, WorkerConfig, _expand_env_placeholders
+from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.server import db
 from cairn.server.routers.auth import _ensure_users_table, _hash_password, current_user
 from cairn.server.routers.projects import (
     ReopenBody,
     TitleBody,
     _build_timeline_events,
-    _execution_trace_document,
-    _execution_trace_list_item,
     export_project_data,
     get_project_execution_trace,
     list_project_execution_traces,
@@ -41,7 +39,8 @@ _SCHEDULER_STATE_LOCK = threading.Lock()
 _scheduler_state: dict = {}
 
 _WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_SECRET_ENV_KEY_RE = re.compile(r"(API_KEY|TOKEN|SECRET|PASSWORD)", re.IGNORECASE)
+_SECRET_ENV_KEY_RE = re.compile(r"(API_KEY|TOKEN|SECRET|PASSWORD|HEADERS_JSON|AUTHORIZATION)", re.IGNORECASE)
+_ENV_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Z_][A-Z0-9_]*\}$")
 _MASKED_SECRET_VALUES = {"***", "****", "******", "••••••••", "[masked]", "[redacted]"}
 
 _FINDING_KEYWORDS = (
@@ -53,6 +52,13 @@ _FINDING_KEYWORDS = (
     "rce",
     "xss",
     "ssrf",
+    "비밀번호",
+    "자격",
+    "취약",
+    "관리자",
+    "권한",
+    "토큰",
+    "주입",
 )
 
 
@@ -74,7 +80,8 @@ def _read_dispatch_config() -> dict:
     try:
         import yaml
         with open(path, encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
+            loaded = yaml.safe_load(f)
+            return loaded if isinstance(loaded, dict) else {}
     except Exception:
         return {}
 
@@ -152,7 +159,8 @@ def _dispatch_workers() -> list[dict]:
     for worker in _configured_workers():
         if not isinstance(worker, dict):
             continue
-        name = worker.get("name", "unknown")
+        raw_name = worker.get("name")
+        name = raw_name if isinstance(raw_name, str) and raw_name else "unknown"
         tasks = active_by_worker.get(name, [])
         result.append({
             "name": name,
@@ -209,7 +217,16 @@ def get_scheduler_state():
 
 # ── Workers ─────────────────────────────────────────────────────────
 
-PI_SESSION_ROOT = Path("/tmp/rabbit-pi")
+def _default_pi_session_root() -> Path:
+    configured = os.environ.get("CAIRN_PI_SESSION_ROOT")
+    if configured:
+        return Path(configured).expanduser()
+    if os.name != "posix":
+        return Path(tempfile.gettempdir()) / "rabbit-pi"
+    return Path("/tmp/rabbit-pi")
+
+
+PI_SESSION_ROOT = _default_pi_session_root()
 
 PROGRESS_RE = re.compile(
     r"^\[(?P<mark>[.*+!])\]\s+(?P<done>\d+)/(?P<total>\d+)\s+(?P<rate>[\d.]+)/s"
@@ -645,18 +662,54 @@ def workers_observability():
     }
 
 
+def _mask_env_mapping(env: object) -> object:
+    if not isinstance(env, dict):
+        return env
+    masked = {}
+    for key, val in env.items():
+        if (
+            _SECRET_ENV_KEY_RE.search(str(key))
+            and isinstance(val, str)
+            and val.strip()
+            and _ENV_PLACEHOLDER_RE.fullmatch(val.strip()) is None
+        ):
+            masked[key] = "***"
+        else:
+            masked[key] = val
+    return masked
+
+
+def _mask_config_secrets(config: dict) -> dict:
+    sanitized = copy.deepcopy(config)
+    if isinstance(sanitized.get("common_env"), dict):
+        sanitized["common_env"] = _mask_env_mapping(sanitized["common_env"])
+    workers = sanitized.get("workers")
+    if isinstance(workers, list):
+        for worker in workers:
+            if isinstance(worker, dict) and isinstance(worker.get("env"), dict):
+                worker["env"] = _mask_env_mapping(worker["env"])
+    return sanitized
+
+
 @router.get("/workers/config")
 def workers_config():
-    """Return the raw YAML config and parsed workers for the UI."""
+    """Return a secret-masked YAML config and parsed workers for the UI."""
+    import yaml
     config = _read_dispatch_config()
+    sanitized = _mask_config_secrets(config)
     path = _dispatch_yaml_path()
-    raw = path.read_text(encoding="utf-8") if path.is_file() else ""
+    raw = (
+        yaml.safe_dump(sanitized, default_flow_style=False, allow_unicode=True, sort_keys=False)
+        if sanitized
+        else ""
+    )
+    workers = sanitized.get("workers", [])
     return {
         "config": raw,
         "source": str(path),
-        "workers": _configured_workers(),
-        "server": config.get("server", ""),
-        "runtime": config.get("runtime", {}),
+        "workers": workers if isinstance(workers, list) else [],
+        "server": sanitized.get("server", ""),
+        "runtime": sanitized.get("runtime", {}),
     }
 
 
@@ -685,12 +738,16 @@ def _preserve_existing_secrets(existing_workers: list[dict], incoming_workers: l
     existing_by_name = {
         worker["name"]: worker.get("env") or {}
         for worker in existing_workers
-        if isinstance(worker, dict) and worker.get("name")
+        if isinstance(worker, dict) and isinstance(worker.get("name"), str) and worker.get("name")
     }
     merged: list[dict] = []
     for worker in incoming_workers:
+        if not isinstance(worker, dict):
+            merged.append(copy.deepcopy(worker))
+            continue
         worker_copy = copy.deepcopy(worker)
-        existing_env = existing_by_name.get(worker_copy.get("name", ""), {})
+        worker_name = worker_copy.get("name")
+        existing_env = existing_by_name.get(worker_name, {}) if isinstance(worker_name, str) else {}
         env = worker_copy.get("env")
         if isinstance(env, dict) and isinstance(existing_env, dict):
             for key, old_val in existing_env.items():
@@ -703,9 +760,35 @@ def _preserve_existing_secrets(existing_workers: list[dict], incoming_workers: l
     return merged
 
 
+def _preserve_common_env_secrets(existing_common: object, incoming_common: object) -> object:
+    if not isinstance(existing_common, dict) or not isinstance(incoming_common, dict):
+        return incoming_common
+    merged = dict(incoming_common)
+    for key, old_val in existing_common.items():
+        if not _SECRET_ENV_KEY_RE.search(str(key)) or not old_val:
+            continue
+        new_val = merged.get(key)
+        if new_val is None or str(new_val).strip() == "" or str(new_val).strip() in _MASKED_SECRET_VALUES:
+            merged[key] = old_val
+    return merged
+
+
 def _validate_dispatch_mapping(config: dict) -> DispatchConfig:
-    expanded = _expand_env_placeholders(copy.deepcopy(config))
-    return DispatchConfig.model_validate(expanded)
+    # Never expand server os.environ placeholders on untrusted HTTP request payloads;
+    # runtime expansion happens only inside DispatchConfig.load() on the dispatcher host.
+    return DispatchConfig.model_validate(copy.deepcopy(config))
+
+
+def _format_config_error(exc: Exception) -> str:
+    """Format validation errors without echoing input_value (which may contain restored secrets)."""
+    if isinstance(exc, ValidationError):
+        parts = []
+        for err in exc.errors():
+            loc = ".".join(str(part) for part in err.get("loc", ()))
+            msg = str(err.get("msg", "invalid value"))
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        return "; ".join(parts) or "invalid configuration"
+    return str(exc)
 
 
 @router.put("/workers/config")
@@ -732,19 +815,24 @@ def update_workers_config(body: WorkersConfigUpdate):
         try:
             _validate_dispatch_mapping(config)
         except (ValueError, ValidationError) as exc:
-            raise HTTPException(422, f"Invalid dispatcher configuration: {exc}") from exc
+            raise HTTPException(422, f"Invalid dispatcher configuration: {_format_config_error(exc)}") from exc
         _write_dispatch_config(config)
     elif body.config:
-        # Legacy: raw YAML string
+        # Legacy: raw YAML string (restore any masked secret placeholders from existing config)
         import yaml
         try:
             parsed = yaml.safe_load(body.config)
             if not isinstance(parsed, dict):
                 raise ValueError("expected a mapping")
+            existing = _read_dispatch_config()
+            if "common_env" in parsed and isinstance(existing.get("common_env"), dict):
+                parsed["common_env"] = _preserve_common_env_secrets(existing.get("common_env"), parsed.get("common_env"))
+            if isinstance(parsed.get("workers"), list) and isinstance(existing.get("workers"), list):
+                parsed["workers"] = _preserve_existing_secrets(existing["workers"], parsed["workers"])
             _validate_dispatch_mapping(parsed)
         except (yaml.YAMLError, ValueError, ValidationError) as exc:
-            raise HTTPException(422, f"Invalid dispatcher configuration: {exc}") from exc
-        _write_text_atomic(path, body.config)
+            raise HTTPException(422, f"Invalid dispatcher configuration: {_format_config_error(exc)}") from exc
+        _write_dispatch_config(parsed)
     else:
         raise HTTPException(422, "No workers or config provided")
 
@@ -760,16 +848,29 @@ def test_workers_config(body: WorkersConfigTestBody):
             parsed = yaml.safe_load(body.config)
             if not isinstance(parsed, dict):
                 return {"accepted": False, "valid": False, "ok": False, "error": "Expected a mapping"}
+            existing = _read_dispatch_config()
+            if "common_env" in parsed and isinstance(existing.get("common_env"), dict):
+                parsed["common_env"] = _preserve_common_env_secrets(existing.get("common_env"), parsed.get("common_env"))
+            if isinstance(parsed.get("workers"), list) and isinstance(existing.get("workers"), list):
+                parsed["workers"] = _preserve_existing_secrets(existing["workers"], parsed["workers"])
             _validate_dispatch_mapping(parsed)
             return {"accepted": True, "valid": True, "ok": True}
         except (yaml.YAMLError, ValueError, ValidationError) as exc:
-            return {"accepted": False, "valid": False, "ok": False, "error": str(exc)}
+            return {"accepted": False, "valid": False, "ok": False, "error": _format_config_error(exc)}
 
     if body.worker:
         worker_name = body.worker.get("name", "")
         try:
-            expanded_worker = _expand_env_placeholders(copy.deepcopy(body.worker))
-            validated = WorkerConfig.model_validate(expanded_worker)
+            # Normalize through WorkerEntry (matching PUT /workers/config) so UI-only
+            # metadata fields like pi_execute_backend / secret_env_keys are ignored.
+            normalized_worker = WorkerEntry.model_validate(body.worker).model_dump()
+            existing = _read_dispatch_config()
+            existing_workers = existing.get("workers", [])
+            if isinstance(existing_workers, list):
+                normalized_worker = _preserve_existing_secrets(
+                    existing_workers, [normalized_worker],
+                )[0]
+            validated = WorkerConfig.model_validate(normalized_worker)
             return {"accepted": True, "valid": True, "ok": True, "worker_name": validated.name}
         except (ValueError, ValidationError) as exc:
             return {
@@ -777,7 +878,7 @@ def test_workers_config(body: WorkersConfigTestBody):
                 "valid": False,
                 "ok": False,
                 "worker_name": worker_name,
-                "error": str(exc),
+                "error": _format_config_error(exc),
             }
 
     return {"accepted": False, "valid": False, "ok": False, "error": "No config or worker provided"}

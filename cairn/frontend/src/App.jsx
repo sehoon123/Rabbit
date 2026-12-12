@@ -3336,7 +3336,7 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
           changed = true;
         }
         if (ex.length > 0) {
-          if (n.data.worker) ex.addClass("node-active-worker");
+          if (n.data.nodeType === "in_progress") ex.addClass("node-active-worker");
           else ex.removeClass("node-active-worker worker-pulse");
         }
       }
@@ -3454,16 +3454,18 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
         {
           selector: 'node[nodeType="in_progress"]',
           style: {
-            label: "?",
+            label: "data(label)",
             shape: "ellipse",
             "background-color": "#f59e0b",
-            "background-opacity": 0.8,
+            "background-opacity": 0.9,
             color: "#fff",
             "font-family": "sans-serif",
-            "font-size": 11,
+            "font-size": 9,
             "font-weight": "bold",
-            width: 22,
-            height: 22,
+            "text-valign": "center",
+            "text-halign": "center",
+            width: 24,
+            height: 24,
             "border-width": 2,
             "border-color": "#d97706",
           },
@@ -3491,16 +3493,18 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
         {
           selector: 'node[nodeType="unclaimed"]',
           style: {
-            label: "?",
+            label: "data(label)",
             shape: "ellipse",
             "background-color": "#cbd5e1",
-            "background-opacity": 0.5,
-            color: "#94a3b8",
+            "background-opacity": 0.55,
+            color: "#64748b",
             "font-family": "sans-serif",
-            "font-size": 11,
+            "font-size": 9,
             "font-weight": "bold",
-            width: 20,
-            height: 20,
+            "text-valign": "center",
+            "text-halign": "center",
+            width: 22,
+            height: 22,
             "border-width": 1.5,
             "border-color": "#94a3b8",
             "border-style": "dashed",
@@ -3563,24 +3567,22 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
         {
           selector: 'node[nodeType="step_failed"]',
           style: {
-            label: "data(label)", shape: "ellipse",
+            label: "!", shape: "ellipse",
             "background-color": "#dc2626", color: "#fef2f2",
-            "font-family": "sans-serif", "font-size": 10, "font-weight": "bold",
+            "font-family": "sans-serif", "font-size": 12, "font-weight": "bold",
             width: 24, height: 24,
             "border-width": 2, "border-color": "#991b1b",
-            "text-wrap": "wrap", "text-max-width": 104,
             "text-valign": "center", "text-halign": "center",
           },
         },
         {
           selector: 'node[nodeType="step_abandoned"]',
           style: {
-            label: "data(label)", shape: "ellipse",
-            "background-color": "#64748b", color: "#e2e8f0",
-            "font-family": "sans-serif", "font-size": 10,
-            width: 24, height: 24,
-            "border-width": 1.5, "border-style": "dashed", "border-color": "#94a3b8",
-            "text-wrap": "wrap", "text-max-width": 104,
+            label: "×", shape: "ellipse",
+            "background-color": "#64748b", "background-opacity": 0.5, color: "#e2e8f0",
+            "font-family": "sans-serif", "font-size": 12, "font-weight": "bold",
+            width: 22, height: 22,
+            "border-width": 1.5, "border-style": "dashed", "border-color": "#94a3b8", "border-opacity": 0.65,
             "text-valign": "center", "text-halign": "center",
           },
         },
@@ -3679,6 +3681,55 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
             "text-background-padding": 2,
             "text-events": "yes",
             "arrow-scale": 0.7,
+          },
+        },
+        {
+          selector: 'edge[status="failed"]',
+          style: {
+            width: 1.5,
+            "line-color": "#f87171",
+            "line-style": "dashed",
+            "line-dash-pattern": [5, 4],
+            "target-arrow-color": "#f87171",
+            "target-arrow-shape": "triangle",
+            "curve-style": "bezier",
+            label: "data(label)",
+            "font-size": 7,
+            color: "#b91c1c",
+            "text-rotation": "autorotate",
+            "text-margin-y": -9,
+            "text-max-width": 80,
+            "text-wrap": "ellipsis",
+            "text-background-color": "#fef2f2",
+            "text-background-opacity": 0.85,
+            "text-background-padding": 2,
+            "text-events": "yes",
+            "arrow-scale": 0.7,
+          },
+        },
+        {
+          selector: 'edge[status="abandoned"]',
+          style: {
+            width: 1.2,
+            "line-color": "#cbd5e1",
+            "line-opacity": 0.55,
+            "line-style": "dotted",
+            "target-arrow-color": "#cbd5e1",
+            "target-arrow-shape": "triangle",
+            "curve-style": "bezier",
+            label: "data(label)",
+            "font-size": 7,
+            color: "#94a3b8",
+            "text-opacity": 0.65,
+            "text-rotation": "autorotate",
+            "text-margin-y": -9,
+            "text-max-width": 80,
+            "text-wrap": "ellipsis",
+            "text-background-color": "#f8fafc",
+            "text-background-opacity": 0.7,
+            "text-background-padding": 2,
+            "text-events": "yes",
+            "arrow-scale": 0.6,
           },
         },
         {
@@ -4053,27 +4104,38 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
     ["timeline", t("workspace.timeline"), timeline?.events?.length ?? null],
   ];
 
-  const claimStep = async () => {
+  const reviveStep = async () => {
     if (!step) return;
-    await runAction({ messageKey: "inspector.stepClaimed" }, () =>
-      apiRequest(`/projects/${detail.project.id}/steps/${step.id}/heartbeat`, {
-        method: "POST",
-        body: { worker: HUMAN_WORKER },
+    await runAction({ messageKey: "inspector.stepRevived" }, () =>
+      apiRequest(`/projects/${detail.project.id}/steps/${step.id}`, {
+        method: "PATCH",
+        body: { failure_count: 0 },
       }),
     );
     onRefresh();
   };
 
-  const releaseStep = async () => {
-    if (!step) return;
-    await runAction({ messageKey: "inspector.stepReleased" }, () =>
-      apiRequest(`/projects/${detail.project.id}/steps/${step.id}/release`, {
-        method: "POST",
-        body: { worker: step.worker || HUMAN_WORKER },
-      }),
-    );
-    onRefresh();
-  };
+  const stepRetryCapped = Boolean(
+    step && !step.to && !step.abandoned && !step.worker && (step.failure_count || 0) >= 3,
+  );
+  const stepStatus = step
+    ? step.to
+      ? "concluded"
+      : (step.outcome === "failed" || stepRetryCapped)
+        ? "failed"
+        : step.abandoned
+          ? "abandoned"
+          : step.worker
+            ? "in_progress"
+            : "unclaimed"
+    : null;
+  const stepStatusTone = stepStatus === "concluded"
+    ? "success"
+    : stepStatus === "failed"
+      ? "danger"
+      : stepStatus === "in_progress"
+        ? "warning"
+        : "muted";
 
   return (
     <aside className="inspector" aria-label={t("inspector.title")}>
@@ -4155,7 +4217,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
             {step && (
               <div className="detail-card">
                 <span>{t("inspector.step")}</span>
-                {step.worker && (
+                {stepStatus === "in_progress" && step.worker && (
                   <button
                     className="primary-button compact live-session-btn"
                     type="button"
@@ -4165,27 +4227,30 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                     {t("inspector.liveSession")}
                   </button>
                 )}
-                <h3>{step.id}</h3>
+                <div className="fact-heading">
+                  <h3>{step.id}</h3>
+                  {stepStatus && <Badge tone={stepStatusTone}>{stepStatusLabel(t, stepStatus)}</Badge>}
+                </div>
                 <p>{step.description}</p>
                 <div className="detail-meta">
+                  <span>{t("inspector.status")}: {stepStatusLabel(t, stepStatus)}</span>
                   <span>{t("intent.inputFacts")}: {(step.from || []).join(", ")}</span>
-                  <span>{t("inspector.outputFact")}: {step.to || t("inspector.noOutputFact")}</span>
+                  <span>{t("inspector.outputFact")}: {step.to || (step.abandoned || stepStatus === "failed" ? t("inspector.none") : t("inspector.noOutputFact"))}</span>
                   <span>{t("inspector.creator")}: {step.creator}</span>
                   <span>{t("inspector.worker")}: {step.worker || stepStatusLabel(t, "unclaimed")}</span>
+                  {(step.failure_count || 0) > 0 && (
+                    <span>{t("inspector.failureCount")}: {step.failure_count}</span>
+                  )}
+                  {step.failure_reason && (
+                    <span>{t("inspector.failureReason")}: {step.failure_reason}</span>
+                  )}
                 </div>
-                {!step.to && (
+                {stepRetryCapped && (
                   <div className="button-row">
-                    {!step.worker ? (
-                      <button className="primary-outline compact" type="button" onClick={claimStep}>
-                        <Activity size={16} />
-                        {t("inspector.claimStep")}
-                      </button>
-                    ) : (
-                      <button className="ghost-button compact" type="button" onClick={releaseStep}>
-                        <Pause size={16} />
-                        {t("inspector.releaseStep")}
-                      </button>
-                    )}
+                    <button className="primary-outline compact" type="button" onClick={reviveStep}>
+                      <Activity size={16} />
+                      {t("inspector.reviveStep")}
+                    </button>
                   </div>
                 )}
                 <ExecutionTraceHistory

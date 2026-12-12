@@ -45,6 +45,15 @@ RUN python3 /opt/rabbit/make-tool-wrappers.py && \
     mkdir -p /opt/rabbit/bin /opt/cairn /root/workspace && \
     printf '%s\n' \
     '#!/bin/sh' \
+    'is_decide=0' \
+    'prev=""' \
+    'for arg in "$@"; do' \
+    '  if [ "$prev" = "--tools" ] && [ "$arg" = "read" ]; then is_decide=1; fi' \
+    '  prev="$arg"' \
+    'done' \
+    'if [ "$is_decide" -eq 1 ]; then' \
+    '  exec /opt/node22/bin/pi "$@"' \
+    'fi' \
     'exec /opt/node22/bin/pi --append-system-prompt /opt/rabbit/APPEND_SYSTEM.md "$@"' \
     > /opt/rabbit/bin/pi && \
     chmod +x /opt/rabbit/bin/pi && \

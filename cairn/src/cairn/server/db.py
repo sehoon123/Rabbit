@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS capabilities (
 SCHEMA = f"""
 CREATE TABLE projects (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+  mode TEXT,
   bootstrap_enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
   project_epoch INTEGER NOT NULL DEFAULT 0, knowledge_revision INTEGER NOT NULL DEFAULT 0,
   planning_revision INTEGER NOT NULL DEFAULT 0, event_seq INTEGER NOT NULL DEFAULT 0,
@@ -166,6 +167,11 @@ def migrate(path: Path) -> None:
             if existing is None:
                 conn.executescript(SCHEMA)
             else:
+                project_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(projects)").fetchall()
+                }
+                if "mode" not in project_columns:
+                    conn.execute("ALTER TABLE projects ADD COLUMN mode TEXT")
                 conn.executescript(FINDINGS_SCHEMA)
                 finding_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(findings)").fetchall()

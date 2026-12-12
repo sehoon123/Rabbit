@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import logging
 import threading
 import uuid
@@ -70,7 +69,7 @@ class DecisionIdentity(ExecuteIdentity):
             headers["X-Rabbit-Execution-Id"], int(headers["X-Rabbit-Project-Epoch"]),
             int(headers["X-Rabbit-Generation"]), headers["X-Rabbit-Lease-Expires-At"],
             int(headers["X-Rabbit-Knowledge-Revision"]), int(headers["X-Rabbit-Planning-Revision"]),
-            int(headers["X-Rabbit-Event-Seq"]), headers["X-Rabbit-Snapshot-SHA256"],
+            int(headers["X-Rabbit-Event-Seq"]), headers.get("X-Rabbit-Snapshot-SHA256", ""),
         )
 
 
@@ -385,6 +384,23 @@ class CairnClient:
 
     def delete_goal(self, project_id: str, goal_id: str) -> ApiResult:
         return self._request_json("DELETE", f"/projects/{project_id}/goals/{goal_id}", None, None)
+
+    def commit_decide(
+        self,
+        project_id: str,
+        worker: str,
+        mutations: dict[str, Any],
+        *,
+        identity: DecisionIdentity | None = None,
+    ) -> ApiResult:
+        body: dict[str, Any] = {
+            "worker": worker,
+            "steps": mutations.get("steps", []),
+            "step_updates": mutations.get("step_updates", []),
+            "sub_goals": mutations.get("sub_goals", []),
+        }
+        headers = identity.request_headers() if identity is not None else None
+        return self._request_json("POST", f"/projects/{project_id}/decide/commit", body, headers)
 
     def release_decide(
         self,

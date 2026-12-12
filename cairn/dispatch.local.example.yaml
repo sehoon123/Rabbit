@@ -23,10 +23,9 @@ runtime:
 tasks:
   decide:
     timeout: 900
-    max_steps: 3
+    max_steps: 8
   execute:
     timeout: 1800
-    format_retries: 1
     recovery_attempts: 3
 
 local:

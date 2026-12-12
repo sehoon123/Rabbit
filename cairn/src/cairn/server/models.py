@@ -130,6 +130,7 @@ class ProjectMeta(BaseModel):
     id: str
     title: str
     status: Literal["active", "stopped", "completed"]
+    mode: Literal["general", "pentest", "ctf"] | None = None
     project_epoch: int = 0
     bootstrap_enabled: bool = True
     created_at: str
@@ -167,6 +168,7 @@ class CreateProjectRequest(BaseModel):
     title: str
     origin: str
     goal: str
+    mode: Literal["general", "pentest", "ctf"] | None = None
     bootstrap_enabled: bool = True
     hints: list[str] = Field(default_factory=list)
 
@@ -199,6 +201,12 @@ class ReleaseStepRequest(WorkerRequest):
 
 class ReleaseDecideRequest(WorkerRequest):
     status: Literal["succeeded", "failed", "cancelled"] | None = None
+
+
+class CommitDecideRequest(WorkerRequest):
+    steps: list[dict] = Field(default_factory=list)
+    step_updates: list[dict] = Field(default_factory=list)
+    sub_goals: list[dict] = Field(default_factory=list)
 
 
 class DecideClaimRequest(WorkerRequest):

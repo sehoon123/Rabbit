@@ -13,9 +13,6 @@ dependencies = [
     "pyyaml>=6.0",
     "docker>=7.1.0",
     "requests>=2.32.3",
-    "bcrypt>=4.1",
-    "python-docx>=1.1.2",
-    "rfc8785==0.1.4",
 ]
 
 [project.scripts]

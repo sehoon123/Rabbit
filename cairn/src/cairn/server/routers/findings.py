@@ -12,6 +12,7 @@ router = APIRouter(tags=["findings"])
 @router.post("/projects/{project_id}/findings", response_model=Finding, status_code=201)
 def create_finding(project_id: str, body: CreateFindingRequest):
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         active_project(conn, project_id)
         if body.step_id is not None and conn.execute(
             "SELECT 1 FROM steps WHERE project_id=? AND id=?", (project_id, body.step_id)

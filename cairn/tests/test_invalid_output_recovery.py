@@ -42,34 +42,43 @@ def test_finding_sibling_acquired_is_normalized_into_data() -> None:
     assert data["finding"]["data"]["acquired"] == {"type": "credential"}
 
 
-def test_finding_unknown_key_error_names_offending_key() -> None:
-    with pytest.raises(ValueError, match=r"unsupported keys: unexpected"):
-        validate_execute_payload(
-            {
-                "description": "Synthetic observation.",
-                "finding": {
-                    "title": "Synthetic finding",
-                    "description": "Synthetic description.",
-                    "unexpected": True,
-                },
-            }
-        )
+def test_finding_extra_keys_are_absorbed_into_data() -> None:
+    kind, data = validate_execute_payload(
+        {
+            "description": "Synthetic observation.",
+            "finding": {
+                "title": "Synthetic finding",
+                "description": "Synthetic description.",
+                "severity": "HIGH",
+                "endpoint": "/api/admin",
+                "poc": "curl /api/admin",
+            },
+        }
+    )
+
+    assert kind == "fact"
+    assert data["finding"]["severity"] == "high"
+    assert data["finding"]["data"]["endpoint"] == "/api/admin"
+    assert data["finding"]["data"]["poc"] == "curl /api/admin"
 
 
-def test_test_identity_extra_key_error_names_offending_key() -> None:
-    with pytest.raises(ValueError, match=r"test identity has unsupported keys: expected"):
-        validate_execute_payload(
-            {
-                "description": "Synthetic check.",
-                "test_result": "supported",
-                "test": {
-                    "key": "synthetic-check",
-                    "question": "Was the synthetic behavior observed?",
-                    "condition_fact_ids": [],
-                    "expected": "unsupported metadata",
-                },
-            }
-        )
+def test_test_identity_extra_keys_are_tolerated_without_discarding_fact() -> None:
+    kind, data = validate_execute_payload(
+        {
+            "description": "Synthetic check.",
+            "test_result": "supported",
+            "test": {
+                "key": "synthetic-check",
+                "question": "Was the synthetic behavior observed?",
+                "condition_fact_ids": [],
+                "expected": "extra metadata ignored gracefully",
+            },
+        }
+    )
+
+    assert kind == "fact"
+    assert data["test_result"] == "supported"
+    assert data["test"]["key"] == "synthetic-check"
 
 
 def test_delimiter_completion_preserves_nested_acquired_redacted_korean_shape() -> None:
@@ -153,19 +162,14 @@ def test_execute_prompt_has_one_complete_acquired_envelope(prompt_group: str) ->
 
     assert len(acquired_examples) == 1
     envelope = json.loads(acquired_examples[0])
-    acquired = envelope["data"]["finding"]["data"]["acquired"]
+    finding = envelope["data"]["findings"][0]
+    acquired = finding["data"]["acquired"]
     assert acquired["type"] == "credential"
-    assert "`acquired` belongs inside `finding.data`, never beside `data`" in prompt
+    assert "`acquired` inside `finding.data`" in prompt
 
 
 @pytest.mark.parametrize("prompt_group", ["default", "v2", "elite"])
 def test_execute_prompt_requires_a_terminated_single_line_envelope(prompt_group: str) -> None:
-    """Every group must forbid raw newlines and require the closing brace last.
-
-    A real answer stopped one brace short and another embedded raw newlines;
-    both were discarded until completion was added. The prompt is the cheapest
-    place to stop that happening, so guard it per group.
-    """
     prompt = (
         CAIRN_ROOT
         / "src"
@@ -177,8 +181,8 @@ def test_execute_prompt_requires_a_terminated_single_line_envelope(prompt_group:
     ).read_text(encoding="utf-8")
 
     assert "single-line" in prompt.lower()
-    assert "never emit literal newlines" in prompt
-    assert "closing `}` must be the last byte" in prompt
+    assert "Escape newlines" in prompt
+    assert "closing `}` the last byte" in prompt
 
 
 class _OutputProcess:
@@ -553,7 +557,7 @@ def test_execute_completes_missing_delimiter_without_another_process(monkeypatch
     assert client.releases == []
 
 
-def test_completed_text_that_fails_schema_is_not_accepted(monkeypatch) -> None:
+def test_completed_finding_without_top_level_description_is_preserved(monkeypatch) -> None:
     client = _RecoveryClient(failure_count=1)
     outcome, _ = _run_execute(
         monkeypatch,
@@ -561,8 +565,8 @@ def test_completed_text_that_fails_schema_is_not_accepted(monkeypatch) -> None:
         client,
     )
 
-    assert outcome == "failed"
-    assert client.releases == ["invalid_output"]
+    assert outcome == "success"
+    assert client.releases == []
 
 
 def test_invalid_output_release_has_no_abandonment_parameter(monkeypatch) -> None:
@@ -573,20 +577,20 @@ def test_invalid_output_release_has_no_abandonment_parameter(monkeypatch) -> Non
     assert client.releases == ["invalid_output"]
 
 
-def test_pi_rejects_length_stop() -> None:
+def test_pi_preserves_usable_text_on_length_stop() -> None:
     stdout = json.dumps(
         {
             "type": "message_end",
             "message": {
                 "role": "assistant",
                 "stopReason": "length",
-                "content": [{"type": "text", "text": '{"accepted":true'}],
+                "content": [{"type": "text", "text": '{"accepted":true,"data":{"description":"partial"}'}],
             },
         }
     )
 
-    with pytest.raises(ValueError, match="stopReason=length"):
-        PiDriver(local=True).extract_response_text(stdout, "")
+    text = PiDriver(local=True).extract_response_text(stdout, "")
+    assert text == '{"accepted":true,"data":{"description":"partial"}'
 
 
 class _MalformedPersistenceClient(_RecoveryClient):

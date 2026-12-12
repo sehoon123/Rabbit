@@ -22,15 +22,21 @@ def render_prompt(template: str, replacements: dict[str, str]) -> str:
 
 
 GRAPH_CONTEXT_BYTE_LIMIT = 1024 * 1024
-DECISION_CONTEXT_BYTE_LIMIT = 128 * 1024
+DECISION_CONTEXT_BYTE_LIMIT = 256 * 1024
 DECISION_CONTEXT_FACT_CAP = 200
+_CTF_RE = re.compile(
+    r"(?:\bctf\b|capture\s+the\s+flag|\b(?:user|root|all|final)\s+flags?\b|플래그|깃발)",
+    re.IGNORECASE,
+)
+_ARTIFACT_POINTER_RE = re.compile(r"(\n\[Full output: [^\]]+\])\s*$")
 
 
-def detect_goal_mode(goal_description: str) -> str:
-    """Detect operational mode from goal text."""
+def detect_goal_mode(goal_description: str, explicit_mode: str | None = None) -> str:
+    """Detect operational mode from explicit project mode or goal text."""
+    if explicit_mode in {"ctf", "pentest", "general"}:
+        return explicit_mode
     lower = goal_description.lower()
-    ctf_indicators = ["flag", "ctf", "capture the flag", "root flag", "user flag"]
-    pentest_indicators = [
+    pentest_indicators = (
         "pentest",
         "penetration test",
         "vulnerability",
@@ -39,12 +45,19 @@ def detect_goal_mode(goal_description: str) -> str:
         "all endpoints",
         "comprehensive",
         "security assessment",
-    ]
+        "펜테스트",
+        "모의해킹",
+        "취약점 점검",
+        "보안 진단",
+        "전수",
+    )
 
-    if any(indicator in lower for indicator in ctf_indicators):
-        return "ctf"
+    # Check pentest indicators before CTF so prompts like "comprehensive pentest ...
+    # flag critical vulnerabilities" are never misclassified as CTF.
     if any(indicator in lower for indicator in pentest_indicators):
         return "pentest"
+    if _CTF_RE.search(goal_description):
+        return "ctf"
     return "general"
 
 
@@ -77,12 +90,14 @@ def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:
     return rendered
 
 
-def fact_relevance_score(fact, open_steps, goals) -> int:
+def fact_relevance_score(fact, open_steps, goals, capability_fact_ids: set[str] | None = None) -> int:
     """Score a fact using the explicit signals available in the project graph."""
     score = 0
     for step in open_steps:
         if fact.id in (step.from_ or []):
             score += 100
+    if capability_fact_ids and fact.id in capability_fact_ids:
+        score += 80
     if any(fact.id in (goal.from_ or []) for goal in goals):
         score += 2
     if fact.test_result == "supported":
@@ -110,14 +125,35 @@ def capability_ledger_block(capabilities) -> str:
     return "\n".join(lines)
 
 
-EXECUTE_CONTEXT_BYTE_LIMIT = 32 * 1024
-MAX_NORMAL_DESCRIPTION = 200
-MAX_EVIDENCE_DESCRIPTION = 500
+EXECUTE_CONTEXT_BYTE_LIMIT = 128 * 1024
+MAX_NORMAL_DESCRIPTION = 1500
+MAX_EVIDENCE_DESCRIPTION = 4500
+
+
+def _truncate_preserving_pointer(description: str, limit: int) -> str:
+    """Truncate a long fact description while keeping any trailing artifact pointer intact."""
+    if len(description) <= limit:
+        return description
+    marker = "... [truncated]"
+    pointer_match = _ARTIFACT_POINTER_RE.search(description)
+    if pointer_match:
+        pointer = pointer_match.group(1)
+        body = description[:pointer_match.start()]
+        budget = limit - len(marker) - len(pointer)
+        if budget > 0:
+            return body[:budget] + marker + pointer
+        # Even under extreme caps, keep the artifact pointer so the worker can read the full file.
+        return pointer.lstrip("\n")
+    if limit <= len(marker):
+        return description[:limit]
+    return description[:limit - len(marker)] + marker
 
 
 def is_evidence_bearing(fact) -> bool:
     """Return whether a fact carries directly usable evidence for the next step."""
     if fact.test_result == "supported":
+        return True
+    if getattr(fact, "artifact_ids", None):
         return True
     if fact.kind == "negative_result":
         return False
@@ -125,23 +161,14 @@ def is_evidence_bearing(fact) -> bool:
     description = (fact.description or "").lower()
     return any(
         keyword in description
-        for keyword in [
-            "credential",
-            "password",
-            "token",
-            "session",
-            "key",
-            "admin",
-            "access",
-            "authenticated",
-            "injection",
-            "exploit",
-            "rce",
-            "xxe",
-            "ssrf",
-            "found",
-            "extracted",
-        ]
+        for keyword in (
+            "credential", "password", "token", "session", "key", "admin", "access",
+            "authenticated", "injection", "exploit", "rce", "xxe", "ssrf", "sqli",
+            "lfi", "ssti", "idor", "bypass", "shell", "flag", "hash", "cookie", "jwt",
+            "ssh", "root", "found", "extracted",
+            "비밀번호", "패스워드", "자격", "토큰", "세션", "관리자", "취약", "주입",
+            "권한", "플래그", "성공", "획득", "유출", "인증", "우회", "쉘",
+        )
     )
 
 
@@ -164,7 +191,10 @@ def build_execute_context(
         for goal in project.goals
         if getattr(goal, "status", "active") == "active"
     )
-    mode = detect_goal_mode(active_goal_description)
+    mode = detect_goal_mode(
+        active_goal_description,
+        explicit_mode=getattr(project.project, "mode", None),
+    )
 
     def _truncate_utf8(text: str, max_bytes: int, suffix: str = "... [truncated]") -> str:
         encoded = text.encode("utf-8")
@@ -198,6 +228,19 @@ def build_execute_context(
     direct_facts = [fact for fact in project.facts if fact.id in from_ids]
     related_facts = list(direct_facts)
     related_fact_ids = {fact.id for fact in related_facts}
+
+    # Always pull in Facts pointed to by acquired capabilities so credentials/tokens
+    # are directly reusable without requiring Decide to list them on every step.
+    capability_fact_ids = {
+        ref
+        for cap in (capabilities or ())
+        for ref in (getattr(cap, "value_ref", None), getattr(cap, "source_fact_id", None))
+        if ref
+    }
+    for fact in project.facts:
+        if fact.id in capability_fact_ids and fact.id not in related_fact_ids:
+            related_facts.append(fact)
+            related_fact_ids.add(fact.id)
 
     condition_ids = {
         condition_id
@@ -234,7 +277,7 @@ def build_execute_context(
         project.facts,
         key=lambda fact: fact.created_at or "",
         reverse=True,
-    )[:5]
+    )[:10]
     for fact in recent_facts:
         if fact.id not in related_fact_ids:
             related_facts.append(fact)
@@ -256,13 +299,13 @@ def build_execute_context(
     for fact in related_facts:
         description_limit = (
             MAX_EVIDENCE_DESCRIPTION
-            if (is_evidence_bearing(fact) or fact.kind == "negative_result")
+            if (is_evidence_bearing(fact) or fact.kind == "negative_result" or fact.id in capability_fact_ids)
             else MAX_NORMAL_DESCRIPTION
         )
-        description = _context_fact_description(fact.description, mode)
-        if len(description) > description_limit:
-            marker = "... [truncated]"
-            description = description[:description_limit - len(marker)] + marker
+        description = _truncate_preserving_pointer(
+            _context_fact_description(fact.description, mode),
+            description_limit,
+        )
         fact_line = f"- {fact.id} [{fact.kind}] {description}"
         if not append_within_budget(fact_line):
             continue
@@ -271,13 +314,25 @@ def build_execute_context(
     if shown < len(related_facts):
         append_within_budget(f"({len(project.facts)} facts total, showing {shown})")
 
+    project_findings = getattr(project, "findings", None) or []
+    if project_findings and append_within_budget(f"\n# Confirmed Findings ({len(project_findings)}):"):
+        for finding in project_findings[:15]:
+            loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
+            f_desc = _truncate_preserving_pointer(
+                _context_fact_description(getattr(finding, "description", "") or "", mode),
+                400,
+            )
+            line = f"- [{getattr(finding, 'severity', 'info')}] {finding.title}{loc}: {f_desc}"
+            if not append_within_budget(line):
+                break
+
     open_steps = [
         s for s in project.steps
         if not s.concluded_at and not s.abandoned and s.id != getattr(step, "id", "unknown")
     ]
     if open_steps and append_within_budget(f"\n# Other Open Steps ({len(open_steps)}):"):
         for s in open_steps[:5]:
-            if not append_within_budget(f"- {s.id}: {s.description[:100]}"):
+            if not append_within_budget(f"- {s.id}: {s.description[:150]}"):
                 break
 
     context = hints + "\n".join(lines)
@@ -291,6 +346,7 @@ def build_decision_context(
     capabilities=(),
     worker_capacity: tuple[int, int] | None = None,
     graph_age_seconds: float | None = None,
+    recovery_attempts: int = 3,
 ) -> str:
     """Build a bounded, relevance-ranked context for the Decide prompt.
 
@@ -302,7 +358,13 @@ def build_decision_context(
 
     ledger = capability_ledger_block(capabilities)
     active_goals = [goal for goal in project.goals if goal.status == "active"]
-    open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
+    active_goal_ids = {goal.id for goal in active_goals}
+    open_steps = [
+        step for step in project.steps
+        if step.to is None
+        and not step.abandoned
+        and (getattr(step, "goal_id", None) is None or step.goal_id in active_goal_ids)
+    ]
     referenced_fact_ids = {
         fact_id
         for step in open_steps
@@ -310,16 +372,26 @@ def build_decision_context(
     }
 
     goal_description = "\n".join(goal.description for goal in active_goals)
-    mode = detect_goal_mode(goal_description)
+    mode = detect_goal_mode(
+        goal_description,
+        explicit_mode=getattr(project.project, "mode", None),
+    )
     header = ""
     if worker_capacity is not None:
         idle_workers, total_workers = worker_capacity
         header += f"# Worker capacity: {idle_workers} of {total_workers} execute workers idle\n"
-    if graph_age_seconds is not None and graph_age_seconds >= 300:
+    unclaimed = [step for step in open_steps if not step.worker]
+    claimed = [step for step in open_steps if step.worker]
+    if graph_age_seconds is not None and graph_age_seconds >= 900:
         header += (
             f"# Liveness: no graph changes (new Facts, Step outcomes) in the last "
             f"{int(graph_age_seconds)}s\n"
         )
+        if claimed:
+            header += (
+                "Note: in-flight workers with active heartbeats are still executing deep tasks — "
+                "do NOT abandon healthy running workers; propose complementary angles or wait.\n"
+            )
     if mode == "ctf":
         header += (
             "# Mode: CTF\n"
@@ -365,25 +437,51 @@ def build_decision_context(
         "Active Goals",
         [goal.model_dump(by_alias=True, mode="json", exclude_none=True) for goal in active_goals],
     )
-    unclaimed = [step for step in open_steps if not step.worker]
-    claimed = [step for step in open_steps if step.worker]
+    dispatchable_unclaimed = [
+        step for step in unclaimed if (getattr(step, "failure_count", None) or 0) < recovery_attempts
+    ]
+    stalled_unclaimed = [
+        step for step in unclaimed if (getattr(step, "failure_count", None) or 0) >= recovery_attempts
+    ]
     step_sections = []
-    if unclaimed:
+    if dispatchable_unclaimed:
         step_sections.append(_decision_section(
             "Open Steps (unclaimed — available for workers)",
-            [step.model_dump(by_alias=True, mode="json", exclude_none=True) for step in unclaimed],
+            [step.model_dump(by_alias=True, mode="json", exclude_none=True) for step in dispatchable_unclaimed],
+        ))
+    if stalled_unclaimed:
+        step_sections.append(_decision_section(
+            "Stalled Steps (retry cap exhausted — will NOT auto-run; abandon or replace)",
+            [step.model_dump(by_alias=True, mode="json", exclude_none=True) for step in stalled_unclaimed],
         ))
     if claimed:
         step_sections.append(_decision_section(
             "Steps in flight (claimed by a worker — running now, outcome pending)",
             [step.model_dump(by_alias=True, mode="json", exclude_none=True) for step in claimed],
         ))
+    closed_steps = [step for step in project.steps if step.to is not None or step.abandoned]
+    if closed_steps:
+        recent_closed = sorted(
+            closed_steps,
+            key=lambda s: (s.concluded_at or s.created_at or "", s.id),
+        )[-10:]
+        closed_lines = ["# Recent Completed / Abandoned Steps"]
+        for s in recent_closed:
+            status_tag = f"-> {s.to}" if s.to else "abandoned"
+            closed_lines.append(f"- {s.id} ({status_tag}): {s.description[:160]}")
+        step_sections.append("\n".join(closed_lines) + "\n")
     steps_section = "\n".join(step_sections)
     finding_lines = ["# Findings"]
     for finding in project.findings:
-        line = f"- {finding.title}"
-        if finding.verification:
-            line += f" — {finding.verification}"
+        sev = getattr(finding, "severity", "info") or "info"
+        loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
+        fact_ref = f" (fact={finding.fact_id})" if getattr(finding, "fact_id", None) else ""
+        ver = f" — {finding.verification}" if finding.verification else ""
+        desc_preview = _truncate_preserving_pointer(
+            _context_fact_description(getattr(finding, "description", "") or "", mode),
+            300,
+        )
+        line = f"- [{sev}] {finding.title}{loc}{ver}{fact_ref}: {desc_preview}"
         finding_lines.append(line)
     findings_section = "\n".join(finding_lines) + "\n"
     prefix = (
@@ -391,9 +489,18 @@ def build_decision_context(
         + "# Key Facts (by relevance, budget-limited)\n"
     )
 
+    capability_fact_ids = {
+        ref
+        for cap in (capabilities or ())
+        for ref in (getattr(cap, "value_ref", None), getattr(cap, "source_fact_id", None))
+        if ref
+    }
     ranked_facts = sorted(
         enumerate(project.facts),
-        key=lambda item: (fact_relevance_score(item[1], open_steps, active_goals), item[0]),
+        key=lambda item: (
+            fact_relevance_score(item[1], open_steps, active_goals, capability_fact_ids),
+            item[0],
+        ),
         reverse=True,
     )
     rendered_facts = {}

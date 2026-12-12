@@ -866,7 +866,7 @@ def test_execute_stores_long_descriptions_as_artifacts_and_bounds_graph(client, 
     ) or fact["description"].endswith(
         f"[Full output: artifact id {fact['artifact_ids'][1]}]"
     )
-    assert len(fact["description"]) < 600
+    assert len(fact["description"]) < execute_task.MAX_FACT_DESCRIPTION + 100
     assert len(fact["artifact_ids"]) == 2
     artifact_contents = {
         client.get(f"/projects/{project_id}/artifacts/{artifact_id}/content").text

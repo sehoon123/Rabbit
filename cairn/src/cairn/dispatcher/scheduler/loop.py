@@ -22,8 +22,8 @@ from cairn.dispatcher.tasks.execute import run_execute_task
 
 LOG = logging.getLogger(__name__)
 
-STARVATION_NO_PROGRESS_SECS = 300
-STARVATION_COOLDOWN_SECS = 300
+STARVATION_NO_PROGRESS_SECS = 900
+STARVATION_COOLDOWN_SECS = 600
 
 
 class DispatcherLoop:
@@ -62,6 +62,7 @@ class DispatcherLoop:
         self._step_retry_at: dict[tuple[str, str], float] = {}
         self._retry_cap_warned_steps: set[tuple[str, str]] = set()
         self._cleaned_inactive_projects: dict[str, str] = {}
+        self._pending_deleted_cleanups: set[str] = set()
 
     def close(self) -> None:
         for task in list(self.futures.values()):
@@ -329,12 +330,19 @@ class DispatcherLoop:
         if cleaned_inactive is None:
             self._cleaned_inactive_projects = cleaned_inactive = {}
 
+        pending_deleted = getattr(self, "_pending_deleted_cleanups", None)
+        if pending_deleted is None:
+            self._pending_deleted_cleanups = pending_deleted = set()
+
         # Cancel in-flight tasks and prune state for projects that were deleted.
         stale_project_ids = {
             task.project_id for task in self.futures.values()
             if task.project_id not in known_project_ids
         } | {
             pid for pid in list(cleaned_inactive)
+            if pid not in known_project_ids
+        } | {
+            pid for pid in list(pending_deleted)
             if pid not in known_project_ids
         }
         for stale_pid in stale_project_ids:
@@ -343,11 +351,19 @@ class DispatcherLoop:
             stale_tasks = [task for task in self.futures.values() if task.project_id == stale_pid]
             for task in stale_tasks:
                 task.cancellation.cancel("project deleted")
-            if not stale_tasks and hasattr(self.manager, "cleanup_completed"):
+            if stale_tasks:
+                pending_deleted.add(stale_pid)
+            elif hasattr(self.manager, "cleanup_completed"):
                 try:
-                    self.manager.cleanup_completed(stale_pid)
+                    if self.manager.cleanup_completed(stale_pid):
+                        pending_deleted.discard(stale_pid)
+                    else:
+                        pending_deleted.add(stale_pid)
                 except Exception:
+                    pending_deleted.add(stale_pid)
                     LOG.warning("deleted project cleanup failed project=%s", stale_pid, exc_info=True)
+            else:
+                pending_deleted.discard(stale_pid)
 
         for summary in projects:
             if summary.status != "active":
@@ -425,7 +441,12 @@ class DispatcherLoop:
             if step.to is not None or step.abandoned:
                 step_retry_counts.pop((summary.id, step.id), None)
                 step_retry_times.pop((summary.id, step.id), None)
-        open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
+        open_steps = [
+            step for step in project.steps
+            if step.to is None
+            and not step.abandoned
+            and (getattr(step, "goal_id", None) is None or step.goal_id in active_goal_ids)
+        ]
         abandoned_step_ids = {step.id for step in project.steps if step.abandoned}
         inactive_goal_step_ids = {
             step.id for step in project.steps
@@ -451,6 +472,7 @@ class DispatcherLoop:
             "recovery_attempts",
             3,
         )
+        now = time.monotonic()
         dispatchable = []
         for step in claimable:
             failure_count = getattr(step, "failure_count", None) or 0
@@ -471,6 +493,9 @@ class DispatcherLoop:
                 # cancel the stale execution and wait until it is reaped before re-claiming.
                 for stale_task in in_flight_step_tasks[step.id]:
                     stale_task.cancellation.cancel("step lease expired")
+                continue
+            if now < step_retry_times.get(step_key, 0.0):
+                # Do not let a backed-off failed step mask `not dispatchable` and stall Decide.
                 continue
             dispatchable.append(step)
 
@@ -503,7 +528,6 @@ class DispatcherLoop:
         last_breakthrough = getattr(self, "_last_decided_breakthrough", {}).get(summary.id)
         breakthrough_pending = has_breakthrough and breakthrough_sig != last_breakthrough
 
-        now = time.monotonic()
         last_signatures = getattr(self, "_last_signature", None)
         signature_times = getattr(self, "_signature_since", None)
         starvation_times = getattr(self, "_last_starvation_at", None)
@@ -516,6 +540,11 @@ class DispatcherLoop:
         if last_signatures.get(summary.id) != signature:
             last_signatures[summary.id] = signature
             signature_times[summary.id] = now
+        active_open_steps = [
+            step for step in open_steps
+            if step.worker is not None
+            or (getattr(step, "failure_count", None) or 0) < recovery_attempts
+        ]
         no_progress = bool(open_steps) and (
             now - signature_times.get(summary.id, now)
         ) >= STARVATION_NO_PROGRESS_SECS
@@ -523,7 +552,7 @@ class DispatcherLoop:
             now - starvation_times.get(summary.id, 0.0)
         ) >= STARVATION_COOLDOWN_SECS
         needs_decide = (
-            not open_steps
+            not active_open_steps
             or (not dispatchable and self.last_decided.get(summary.id) != signature)
             or breakthrough_pending
             or starving
@@ -555,6 +584,7 @@ class DispatcherLoop:
                         capabilities=capabilities,
                         worker_capacity=execute_capacity,
                         graph_age_seconds=now - signature_times.get(summary.id, now),
+                        recovery_attempts=recovery_attempts,
                     )
                     claim = self.client.claim_decide(
                         summary.id, worker.name, "initial" if not project.steps else "graph",
@@ -567,9 +597,6 @@ class DispatcherLoop:
                     else:
                         identity = DecisionIdentity.from_headers(claim.headers)
                         try:
-                            self.client.get_decision_snapshot(
-                                summary.id, identity,
-                            )  # verify the claim's frozen input exists
                             cancellation = TaskCancellation()
                             LOG.info(
                                 "cost component=graph size=%d duration_ms=0",

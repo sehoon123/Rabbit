@@ -12,6 +12,7 @@ router = APIRouter()
 @router.post("/projects/{project_id}/hints", response_model=Hint, status_code=201)
 def create_hint(project_id: str, body: CreateHintRequest):
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         get_project(conn, project_id)
         hint_id = next_id(conn, project_id, "hint", "h")
         now = utcnow()

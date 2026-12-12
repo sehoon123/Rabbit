@@ -236,9 +236,9 @@ def test_bounded_decision_context_prioritizes_supported_fact():
 def test_default_prompts_put_static_prefix_before_dynamic_context():
     execute_template = load_prompt("default", "execute.md")
     assert (
-        execute_template.index("# Task")
-        < execute_template.index("# Rules")
-        < execute_template.index("# Output Requirements")
+        execute_template.index("# Execute")
+        < execute_template.index("## Operating Guidelines")
+        < execute_template.index("## Output Format")
         < execute_template.index("# Context")
         < execute_template.index("{graph_yaml}")
     )
@@ -246,9 +246,9 @@ def test_default_prompts_put_static_prefix_before_dynamic_context():
     decide_template = load_prompt("default", "decide.md")
     assert (
         decide_template.index("# Decide")
-        < decide_template.index("## Rules")
-        < decide_template.index("## Output")
-        < decide_template.index("## Graph context")
+        < decide_template.index("## Strategy")
+        < decide_template.index("## Output Format")
+        < decide_template.index("## Graph Context")
         < decide_template.index("{decision_context_ref}")
     )
 
@@ -488,11 +488,13 @@ def test_execute_context_includes_condition_fact_ancestors_up_to_two_hops():
 
 
 def test_execute_context_uses_longer_description_limit_for_evidence_bearing_facts():
-    supported_description = "s" * 600
-    keyword_description = "credential " + "k" * 600
-    normal_description = "n" * 600
-    negative_description = "found " + "x" * 600
-    another_unstructured_description = "ordinary " + "o" * 600
+    from cairn.dispatcher.prompting import MAX_EVIDENCE_DESCRIPTION, MAX_NORMAL_DESCRIPTION
+
+    supported_description = "s" * (MAX_EVIDENCE_DESCRIPTION + 200)
+    keyword_description = "credential " + "k" * (MAX_EVIDENCE_DESCRIPTION + 200)
+    normal_description = "n" * (MAX_NORMAL_DESCRIPTION + 200)
+    negative_description = "found " + "x" * (MAX_EVIDENCE_DESCRIPTION + 200)
+    another_unstructured_description = "ordinary " + "o" * (MAX_NORMAL_DESCRIPTION + 200)
     facts = [
         _fact("origin", "synthetic origin"),
         _fact("f001", supported_description, test_result="supported"),
@@ -523,11 +525,11 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
     }
 
     marker = "... [truncated]"
-    assert rendered_descriptions["f001"] == supported_description[:500 - len(marker)] + marker
-    assert rendered_descriptions["f002"] == keyword_description[:500 - len(marker)] + marker
-    assert rendered_descriptions["f003"] == normal_description[:200 - len(marker)] + marker
-    assert rendered_descriptions["f004"] == negative_description[:500 - len(marker)] + marker
-    assert rendered_descriptions["f005"] == another_unstructured_description[:200 - len(marker)] + marker
+    assert rendered_descriptions["f001"] == supported_description[:MAX_EVIDENCE_DESCRIPTION - len(marker)] + marker
+    assert rendered_descriptions["f002"] == keyword_description[:MAX_EVIDENCE_DESCRIPTION - len(marker)] + marker
+    assert rendered_descriptions["f003"] == normal_description[:MAX_NORMAL_DESCRIPTION - len(marker)] + marker
+    assert rendered_descriptions["f004"] == negative_description[:MAX_EVIDENCE_DESCRIPTION - len(marker)] + marker
+    assert rendered_descriptions["f005"] == another_unstructured_description[:MAX_NORMAL_DESCRIPTION - len(marker)] + marker
 
 
 def test_execute_context_remains_bounded_with_many_evidence_bearing_facts():
@@ -535,7 +537,7 @@ def test_execute_context_remains_bounded_with_many_evidence_bearing_facts():
     facts.extend(
         _fact(
             f"f{index:03d}",
-            f"Evidence {index} " + "e" * 600,
+            f"Evidence {index} " + "e" * 3000,
             test_key="large-check",
             test_result="supported",
         )

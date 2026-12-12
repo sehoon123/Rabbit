@@ -81,6 +81,11 @@ class ManagedProcess:
 
     def start(self) -> None:
         self._last_activity_ts = time.monotonic()
+        if self._cancel_reason is not None:
+            self._returncode = 137
+            self._done.set()
+            self._wake.set()
+            return
         exec_env = {**self.env, "CAIRN_EXEC_TAG": self._exec_tag}
         exec_info = self._api.exec_create(
             self._container.id,
@@ -100,7 +105,16 @@ class ManagedProcess:
             self._heartbeat_thread.start()
 
     def communicate(self, timeout: float | None) -> ProcessResult:
-        assert self._reader is not None
+        if self._reader is None:
+            return ProcessResult(
+                returncode=self._returncode if self._returncode is not None else 137,
+                stdout="",
+                stderr="",
+                timed_out=self._timed_out,
+                cancelled=self._cancel_reason is not None,
+                cancel_reason=self._cancel_reason,
+                no_progress=self._no_progress,
+            )
         deadline = time.monotonic() + timeout if timeout is not None else None
         while not self._done.is_set():
             if self._cancel_reason is not None:
@@ -271,9 +285,27 @@ class ManagedProcess:
             time.sleep(0.1)
 
     def _kill_tagged_tree(self) -> bool:
-        """Kill every container-namespace process carrying this exec's CAIRN_EXEC_TAG."""
+        """Kill container-namespace processes carrying CAIRN_EXEC_TAG without harming shared tmux sessions."""
         script = (
             'tag="$1"\n'
+            'is_in_tmux() {\n'
+            '  cur="$1"\n'
+            '  while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null; do\n'
+            '    c="$(cat "/proc/$cur/comm" 2>/dev/null || true)"\n'
+            '    case "$c" in tmux*) return 0 ;; esac\n'
+            '    ppid=""\n'
+            '    if [ -r "/proc/$cur/status" ]; then\n'
+            '      while IFS= read -r line; do\n'
+            '        case "$line" in\n'
+            '          PPid:*) ppid="${line#PPid:}"; ppid="${ppid##*[!0-9]}"; break ;;\n'
+            '        esac\n'
+            '      done < "/proc/$cur/status"\n'
+            '    fi\n'
+            '    [ -z "$ppid" ] || [ "$ppid" = "$cur" ] && break\n'
+            '    cur="$ppid"\n'
+            '  done\n'
+            '  return 1\n'
+            '}\n'
             'matched=0\n'
             'for _ in 1 2; do\n'
             '  pids=""\n'
@@ -281,6 +313,7 @@ class ManagedProcess:
             '    pid="${p#/proc/}"\n'
             '    [ "$pid" = "$$" ] || [ "$pid" = "1" ] && continue\n'
             '    if grep -qa "CAIRN_EXEC_TAG=$tag" "$p/environ" 2>/dev/null; then\n'
+            '      is_in_tmux "$pid" && continue\n'
             '      pids="$pids $pid"\n'
             '      matched=1\n'
             '    fi\n'

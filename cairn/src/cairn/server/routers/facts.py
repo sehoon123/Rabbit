@@ -28,4 +28,8 @@ def delete_fact(project_id: str, fact_id: str):
         conn.execute("DELETE FROM fact_sources WHERE project_id=? AND source_fact_id=?", (project_id, fact_id))
         conn.execute("DELETE FROM step_sources WHERE project_id=? AND fact_id=?", (project_id, fact_id))
         conn.execute("DELETE FROM goal_sources WHERE project_id=? AND fact_id=?", (project_id, fact_id))
-        conn.execute("UPDATE steps SET to_fact_id=NULL WHERE project_id=? AND to_fact_id=?", (project_id, fact_id))
+        conn.execute(
+            "UPDATE steps SET to_fact_id=NULL, concluded_at=NULL, abandoned=1 "
+            "WHERE project_id=? AND to_fact_id=?",
+            (project_id, fact_id),
+        )

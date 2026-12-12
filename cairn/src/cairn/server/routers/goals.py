@@ -109,11 +109,12 @@ def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
         if conn.execute("SELECT 1 FROM goals WHERE project_id=? AND status='active'", (project_id,)).fetchone() is None:
             conn.execute("UPDATE projects SET status='completed' WHERE id=?", (project_id,))
         else:
-            # Abandon open unclaimed steps bound strictly to this completed sub-goal
-            # so they don't spin-loop 409 on claim attempts.
+            # Abandon all open steps bound strictly to this completed sub-goal
+            # (including claimed ones, which the scheduler cancels and finish_step
+            # handles safely) so they never linger as unclaimable zombie open steps.
             conn.execute(
                 "UPDATE steps SET abandoned=1 WHERE project_id=? AND goal_id=? "
-                "AND concluded_at IS NULL AND abandoned=0 AND worker IS NULL",
+                "AND concluded_at IS NULL AND abandoned=0",
                 (project_id, goal_id),
             )
         return goal_model(conn, _goal(conn, project_id, goal_id))

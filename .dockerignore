@@ -9,6 +9,17 @@ datas/
 .env
 dispatch.local.yaml
 .rabbit/backups/
+.rabbit/config.json
+.rabbit/dispatch.*.yaml
+.rabbit/rabbit.db*
+.rabbit/private/
+.rabbit/pi-agent/
+.rabbit/workspaces/
+.rabbit/.runtime/
+.rabbit/venv/
+.rabbit/*-recovery/
+.rabbit/launcher.lock
+.rabbit/launcher-owned-processes.json
 .rabbit/context/projects/*.project-context.yaml
 !.rabbit/context/projects/_template.project-context.yaml
 README.zip

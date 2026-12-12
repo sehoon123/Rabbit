@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-import hashlib
 import uuid
 
-import rfc8785
 import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from cairn.server import db
 from cairn.server.models import (
+    CommitDecideRequest,
     CreateProjectRequest,
     DecideClaimRequest,
     ProjectDetail,
@@ -18,6 +17,7 @@ from cairn.server.models import (
     ReleaseDecideRequest,
 )
 from cairn.server.services import (
+    active_project,
     build_project,
     get_project,
     lease_expired,
@@ -60,7 +60,8 @@ def list_projects():
                 "SELECT (SELECT count(*) FROM facts WHERE project_id=?),"
                 "(SELECT count(*) FROM steps WHERE project_id=?),"
                 "(SELECT count(*) FROM steps WHERE project_id=? AND concluded_at IS NULL AND worker IS NOT NULL AND abandoned=0),"
-                "(SELECT count(*) FROM steps WHERE project_id=? AND concluded_at IS NULL AND worker IS NULL AND abandoned=0),"
+                "(SELECT count(*) FROM steps WHERE project_id=? AND concluded_at IS NULL AND worker IS NULL AND abandoned=0 "
+                "AND (goal_id IS NULL OR EXISTS (SELECT 1 FROM goals g WHERE g.project_id=steps.project_id AND g.id=steps.goal_id AND g.status='active'))),"
                 "(SELECT count(*) FROM goals WHERE project_id=?),"
                 "(SELECT count(*) FROM findings WHERE project_id=?),"
                 "(SELECT count(*) FROM hints WHERE project_id=?)",
@@ -87,8 +88,8 @@ def create_project(body: CreateProjectRequest):
         conn.execute("UPDATE counters SET value=value+1 WHERE name='project'")
         project_id = f"proj_{conn.execute('SELECT value FROM counters WHERE name=\'project\'').fetchone()[0]:03d}"
         conn.execute(
-            "INSERT INTO projects(id,title,bootstrap_enabled,created_at) VALUES(?,?,?,?)",
-            (project_id, body.title.strip(), body.bootstrap_enabled, now),
+            "INSERT INTO projects(id,title,mode,bootstrap_enabled,created_at) VALUES(?,?,?,?,?)",
+            (project_id, body.title.strip(), body.mode, body.bootstrap_enabled, now),
         )
         conn.execute(
             "INSERT INTO facts(id,project_id,description,kind,created_at) VALUES('origin',?,?, 'observation',?)",
@@ -173,14 +174,12 @@ def _claim_decision(project_id: str, body: DecideClaimRequest, response: Respons
             "decide_last_heartbeat_at=?,decide_generation=?,event_seq=? WHERE id=?",
             (body.worker, body.trigger, now, now, generation, event_seq, project_id),
         )
-        snapshot = rfc8785.dumps(build_project(conn, project_id).model_dump(mode="json", by_alias=True))
-        digest = hashlib.sha256(snapshot).hexdigest()
         execution_id = str(uuid.uuid4())
         expires = lease_time()
         conn.execute(
             "INSERT INTO executions(id,project_id,kind,status,worker,generation,created_at,started_at,lease_expires_at,input_snapshot,snapshot_sha256) "
-            "VALUES(?,?,'decide','running',?,?,?,?,?,?,?)",
-            (execution_id, project_id, body.worker, generation, now, now, expires, snapshot, digest),
+            "VALUES(?,?,'decide','running',?,?,?,?,?,NULL,NULL)",
+            (execution_id, project_id, body.worker, generation, now, now, expires),
         )
         execution = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
         revisions = dict(conn.execute(
@@ -204,7 +203,10 @@ def decision_snapshot(project_id: str, execution_id: str):
         ).fetchone()
         if row is None:
             raise HTTPException(404, "Decision not found")
-        return Response(content=row[0], media_type="application/json")
+        if row[0] is not None:
+            return Response(content=row[0], media_type="application/json")
+        payload = build_project(conn, project_id).model_dump_json(by_alias=True)
+        return Response(content=payload, media_type="application/json")
 
 
 @router.post("/projects/{project_id}/decide/claim", response_model=ProjectMeta)
@@ -220,11 +222,14 @@ def heartbeat_decide(project_id: str, request: Request, response: Response):
         raise HTTPException(409, "Execution identity required")
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        project = get_project(conn, project_id)
+        project = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        if project is None or project["status"] != "active":
+            raise HTTPException(409, "Project is not active")
         execution = conn.execute(
             "SELECT * FROM executions WHERE id=? AND project_id=? AND kind='decide'",
             (execution_id, project_id),
         ).fetchone()
+        now = utcnow()
         if (
             execution is None
             or execution["generation"] != int(generation)
@@ -233,7 +238,6 @@ def heartbeat_decide(project_id: str, request: Request, response: Response):
             or project["decide_worker"] != execution["worker"]
         ):
             raise HTTPException(409, "Decision identity is stale")
-        now = utcnow()
         updated_execution = conn.execute(
             "UPDATE executions SET status='running',started_at=COALESCE(started_at,?),"
             "lease_expires_at=? WHERE id=? AND status IN ('claimed','running')",
@@ -253,6 +257,163 @@ def heartbeat_decide(project_id: str, request: Request, response: Response):
         ).fetchone())
         response.headers.update(execution_headers(updated, revisions=revisions))
         return project_meta(get_project(conn, project_id))
+
+
+def _parse_commit_priority(value: object, default: int = 0) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise HTTPException(422, "priority must be an integer")
+    return value
+
+
+@router.post("/projects/{project_id}/decide/commit")
+def commit_decide(project_id: str, body: CommitDecideRequest, request: Request):
+    """Atomically apply a Decide batch (steps, step_updates, sub_goals) in one transaction."""
+    execution_id = request.headers.get("X-Rabbit-Execution-Id")
+    generation = request.headers.get("X-Rabbit-Generation")
+    now = utcnow()
+    created_steps: list[str] = []
+    created_goals: list[str] = []
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        project = active_project(conn, project_id)
+        if execution_id is not None or generation is not None:
+            if not execution_id or not generation or not (generation.isascii() and generation.isdigit()):
+                raise HTTPException(409, "Decision identity is stale")
+            gen_int = int(generation)
+            execution = conn.execute(
+                "SELECT * FROM executions WHERE id=? AND project_id=? AND kind='decide'",
+                (execution_id, project_id),
+            ).fetchone()
+            if (
+                execution is None
+                or execution["generation"] != gen_int
+                or project["decide_generation"] != gen_int
+                or execution["worker"] != body.worker
+                or execution["status"] not in {"claimed", "running"}
+                or lease_expired(execution["lease_expires_at"], now)
+            ):
+                raise HTTPException(409, "Decision identity is stale")
+
+        for item in body.steps:
+            raw_desc = item.get("description")
+            desc = raw_desc.strip() if isinstance(raw_desc, str) else ""
+            from_ids = item.get("from")
+            if (
+                not desc
+                or not isinstance(from_ids, list)
+                or not from_ids
+                or not all(isinstance(fid, str) and fid.strip() for fid in from_ids)
+            ):
+                raise HTTPException(422, "Invalid step in commit batch")
+            from_ids = [fid.strip() for fid in from_ids]
+            require_fact_ids(conn, project_id, from_ids)
+            goal_id = item.get("goal_id")
+            if goal_id is not None:
+                if not isinstance(goal_id, str) or not goal_id.strip():
+                    raise HTTPException(422, "goal_id must be a string")
+                goal = conn.execute(
+                    "SELECT status FROM goals WHERE project_id=? AND id=?", (project_id, goal_id)
+                ).fetchone()
+                if goal is None:
+                    raise HTTPException(404, f"Goal {goal_id} not found")
+                if goal["status"] != "active":
+                    raise HTTPException(409, f"Goal {goal_id} is completed")
+            priority = _parse_commit_priority(item.get("priority"), 0)
+            step_id = next_id(conn, project_id, "step", "s")
+            conn.execute(
+                "INSERT INTO steps(id,project_id,goal_id,description,priority,creator,created_at) VALUES(?,?,?,?,?,?,?)",
+                (step_id, project_id, goal_id, desc, priority, body.worker, now),
+            )
+            conn.executemany(
+                "INSERT INTO step_sources(project_id,step_id,fact_id) VALUES(?,?,?)",
+                [(project_id, step_id, fact_id) for fact_id in from_ids],
+            )
+            created_steps.append(step_id)
+
+        for item in body.step_updates:
+            step_id = item.get("id")
+            if not isinstance(step_id, str) or not step_id.strip():
+                raise HTTPException(422, "step id must be a string")
+            row = conn.execute(
+                "SELECT * FROM steps WHERE project_id=? AND id=?", (project_id, step_id)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, f"Step {step_id} not found")
+            if item.get("action") == "abandon":
+                if not row["concluded_at"]:
+                    conn.execute(
+                        "UPDATE steps SET abandoned=1 WHERE project_id=? AND id=?",
+                        (project_id, step_id),
+                    )
+            elif "priority" in item:
+                conn.execute(
+                    "UPDATE steps SET priority=? WHERE project_id=? AND id=?",
+                    (_parse_commit_priority(item.get("priority")), project_id, step_id),
+                )
+
+        for item in body.sub_goals:
+            action = item.get("action")
+            if action == "delete":
+                goal_id = item.get("id")
+                if not isinstance(goal_id, str) or not goal_id.strip():
+                    raise HTTPException(422, "goal id must be a string")
+                row = conn.execute(
+                    "SELECT * FROM goals WHERE project_id=? AND id=?", (project_id, goal_id)
+                ).fetchone()
+                if row is None:
+                    raise HTTPException(404, f"Goal {goal_id} not found")
+                if row["parent_goal_id"] is None:
+                    raise HTTPException(409, "Root goal cannot be deleted")
+                remaining_active = conn.execute(
+                    "SELECT 1 FROM goals WHERE project_id=? AND status='active' AND id!=? LIMIT 1",
+                    (project_id, goal_id),
+                ).fetchone()
+                if remaining_active is None:
+                    raise HTTPException(409, "Cannot delete the only active goal")
+                parent_id = row["parent_goal_id"]
+                parent = conn.execute(
+                    "SELECT status FROM goals WHERE project_id=? AND id=?", (project_id, parent_id)
+                ).fetchone()
+                reparent_step_goal = parent_id if (parent is not None and parent["status"] == "active") else None
+                conn.execute(
+                    "UPDATE goals SET parent_goal_id=? WHERE project_id=? AND parent_goal_id=?",
+                    (parent_id, project_id, goal_id),
+                )
+                conn.execute(
+                    "UPDATE steps SET goal_id=? WHERE project_id=? AND goal_id=? AND concluded_at IS NULL AND abandoned=0",
+                    (reparent_step_goal, project_id, goal_id),
+                )
+                conn.execute("DELETE FROM goals WHERE project_id=? AND id=?", (project_id, goal_id))
+            elif action == "create":
+                raw_desc = item.get("description")
+                desc = raw_desc.strip() if isinstance(raw_desc, str) else ""
+                if not desc:
+                    raise HTTPException(422, "Sub-goal description is required")
+                parent_id = item.get("parent_goal_id")
+                if parent_id is not None:
+                    if not isinstance(parent_id, str) or not parent_id.strip():
+                        raise HTTPException(422, "parent_goal_id must be a string")
+                    parent = conn.execute(
+                        "SELECT status FROM goals WHERE project_id=? AND id=?", (project_id, parent_id)
+                    ).fetchone()
+                    if parent is None:
+                        raise HTTPException(404, f"Goal {parent_id} not found")
+                    if parent["status"] != "active":
+                        raise HTTPException(409, "Parent goal is completed")
+                goal_id = next_id(conn, project_id, "goal", "g")
+                conn.execute(
+                    "INSERT INTO goals(id,project_id,description,parent_goal_id,priority,created_at) VALUES(?,?,?,?,?,?)",
+                    (goal_id, project_id, desc, parent_id, _parse_commit_priority(item.get("priority"), 0), now),
+                )
+                created_goals.append(goal_id)
+
+        conn.execute(
+            "UPDATE projects SET planning_revision=planning_revision+1, event_seq=event_seq+1 WHERE id=?",
+            (project_id,),
+        )
+    return {"accepted": True, "created_steps": created_steps, "created_goals": created_goals}
 
 
 @router.post("/projects/{project_id}/decide/release", response_model=ProjectMeta)

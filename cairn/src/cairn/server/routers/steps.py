@@ -174,10 +174,20 @@ def heartbeat_step(project_id: str, step_id: str, body: WorkerRequest, request: 
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        row = get_execution(conn, project_id, step_id, execution_id)
-        if row["generation"] != generation or row["worker"] != body.worker or row["status"] not in {"claimed", "running"}:
-            raise HTTPException(409, "Execution identity is stale")
         now = utcnow()
+        project_row = conn.execute("SELECT status FROM projects WHERE id=?", (project_id,)).fetchone()
+        if project_row is None or project_row["status"] != "active":
+            raise HTTPException(409, "Project is not active")
+        step_row = _step(conn, project_id, step_id)
+        if step_row["abandoned"] or step_row["concluded_at"]:
+            raise HTTPException(409, "Step is no longer open")
+        row = get_execution(conn, project_id, step_id, execution_id)
+        if (
+            row["generation"] != generation
+            or row["worker"] != body.worker
+            or row["status"] not in {"claimed", "running"}
+        ):
+            raise HTTPException(409, "Execution identity is stale")
         _refresh_execution_lease(conn, execution_id, now)
         conn.execute(
             "UPDATE steps SET last_heartbeat_at=? WHERE project_id=? AND id=?", (now, project_id, step_id)
@@ -227,6 +237,7 @@ def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, reques
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        active_project(conn, project_id)
         now = utcnow()
         row = get_execution(conn, project_id, step_id, execution_id)
         if (
@@ -277,8 +288,29 @@ def finish_step(project_id: str, step_id: str, body: FinishStepRequest, request:
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        active_project(conn, project_id)
         now = utcnow()
         row = get_execution(conn, project_id, step_id, execution_id)
+        current_step = _step(conn, project_id, step_id)
+        if row["generation"] == generation and row["status"] == "succeeded":
+            fact_owner = conn.execute(
+                "SELECT producer_execution_id FROM facts WHERE project_id=? AND id=?",
+                (project_id, body.outcome_fact_id),
+            ).fetchone()
+            if (
+                current_step["to_fact_id"] == body.outcome_fact_id
+                or (
+                    current_step["abandoned"]
+                    and fact_owner is not None
+                    and fact_owner["producer_execution_id"] == execution_id
+                )
+            ):
+                # Idempotent retry after a lost response on an already-committed finish.
+                revisions = dict(conn.execute(
+                    "SELECT knowledge_revision,planning_revision,event_seq FROM projects WHERE id=?", (project_id,)
+                ).fetchone())
+                response.headers.update(execution_headers(row, revisions=revisions))
+                return step_model(conn, current_step)
         if (
             row["generation"] != generation
             or row["status"] not in {"claimed", "running"}
@@ -290,15 +322,18 @@ def finish_step(project_id: str, step_id: str, body: FinishStepRequest, request:
         ).fetchone()
         if fact is None or fact["producer_execution_id"] != execution_id:
             raise HTTPException(409, "Outcome Fact is not owned by this execution")
-        current_step = _step(conn, project_id, step_id)
         if current_step["abandoned"]:
             conn.execute("UPDATE executions SET status='succeeded',finished_at=? WHERE id=?", (now, execution_id))
+            conn.execute(
+                "UPDATE steps SET worker=NULL,last_heartbeat_at=NULL WHERE project_id=? AND id=? AND worker=?",
+                (project_id, step_id, row["worker"]),
+            )
             revisions = dict(conn.execute(
                 "SELECT knowledge_revision,planning_revision,event_seq FROM projects WHERE id=?", (project_id,)
             ).fetchone())
             updated_execution = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
             response.headers.update(execution_headers(updated_execution, revisions=revisions))
-            return step_model(conn, current_step)
+            return step_model(conn, _step(conn, project_id, step_id))
         conn.execute(
             "UPDATE steps SET to_fact_id=?,concluded_at=?,last_heartbeat_at=? WHERE project_id=? AND id=?",
             (body.outcome_fact_id, now, now, project_id, step_id),
@@ -328,6 +363,7 @@ def conclude_step_atomic(
     execution_id, generation = _identity(request)
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        active_project(conn, project_id)
         now = utcnow()
         row = get_execution(conn, project_id, step_id, execution_id)
         if (
@@ -350,12 +386,16 @@ def conclude_step_atomic(
         if updated.rowcount != 1:
             raise HTTPException(409, "Execution identity is stale")
         if current_step["abandoned"]:
+            conn.execute(
+                "UPDATE steps SET worker=NULL,last_heartbeat_at=NULL WHERE project_id=? AND id=? AND worker=?",
+                (project_id, step_id, row["worker"]),
+            )
             revisions = dict(conn.execute(
                 "SELECT knowledge_revision,planning_revision,event_seq FROM projects WHERE id=?", (project_id,)
             ).fetchone())
             updated_execution = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
             response.headers.update(execution_headers(updated_execution, revisions=revisions))
-            return step_model(conn, current_step)
+            return step_model(conn, _step(conn, project_id, step_id))
         conn.execute(
             "UPDATE steps SET to_fact_id=?,concluded_at=?,last_heartbeat_at=? WHERE project_id=? AND id=?",
             (fact_id, now, now, project_id, step_id),
@@ -405,7 +445,8 @@ def expire_stale_executions():
                 continue
             if row["step_id"]:
                 conn.execute(
-                    "UPDATE steps SET worker=NULL, last_heartbeat_at=NULL "
+                    "UPDATE steps SET worker=NULL, last_heartbeat_at=NULL, "
+                    "failure_count=COALESCE(failure_count,0)+1, failure_reason='lease_expired' "
                     "WHERE project_id=? AND id=? AND concluded_at IS NULL AND worker=?",
                     (row["project_id"], row["step_id"], row["worker"]),
                 )

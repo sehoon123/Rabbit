@@ -42,7 +42,6 @@ from cairn.dispatcher.runtime.process import ManagedProcess, ProcessResult
 from cairn.dispatcher.scheduler import loop as loop_module
 from cairn.dispatcher.scheduler.loop import DispatcherLoop
 from cairn.dispatcher.models import RunningTask
-from cairn.dispatcher.tasks import decide as decide_task
 from cairn.dispatcher.tasks import execute as execute_task
 from cairn.dispatcher.workers.adapters.mock import MockDriver
 from cairn.dispatcher.workers.adapters.pi import PiDriver
@@ -496,20 +495,21 @@ def test_contracts_strips_condition_ids_and_allows_explicit_nulls() -> None:
     assert data["finding"]["kind"] == "security_vulnerability"
     assert data["finding"]["data"] == {}
 
-    with pytest.raises(ValueError, match="duplicates"):
-        validate_execute_payload({
-            "accepted": True,
-            "data": {
-                "description": "Checked",
-                "test_result": "supported",
-                "test": {
-                    "key": "k1",
-                    "question": "q1",
-                    "method": None,
-                    "condition_fact_ids": ["f001", " f001 "],
-                },
+    kind2, data2 = validate_execute_payload({
+        "accepted": True,
+        "data": {
+            "description": "Checked",
+            "test_result": "supported",
+            "test": {
+                "key": "k1",
+                "question": "q1",
+                "method": None,
+                "condition_fact_ids": ["f001", " f001 "],
             },
-        })
+        },
+    })
+    assert kind2 == "fact"
+    assert data2["test"]["condition_fact_ids"] == ["f001"]
 
 
 def test_scheduler_isolates_step_retries_per_project_and_cancels_stale_future(monkeypatch) -> None:
@@ -765,3 +765,1915 @@ def test_mock_driver_evaluates_rules_before_choices_and_supports_invalid_payload
     proc = subprocess.run(res.argv, capture_output=True, text=True, check=True)
     parsed = json.loads(proc.stdout)
     assert parsed["data"] == {"unexpected_key": 1}
+
+
+# ── P0 / P1 / P2 Unshackling & Architecture Regressions ──────────────
+
+
+def test_execute_context_preserves_artifact_pointer_capabilities_and_findings() -> None:
+    from cairn.dispatcher.prompting import (
+        MAX_EVIDENCE_DESCRIPTION,
+        build_decision_context,
+        build_execute_context,
+        detect_goal_mode,
+    )
+    from cairn.server.models import Capability
+
+    art_id = "art_" + "a" * 32
+    long_body = "비밀번호 유출 발견: " + ("X" * (MAX_EVIDENCE_DESCRIPTION + 500)) + f"\n[Full output: artifact/{art_id}]"
+    cap_fact = Fact(id="f002", description="admin:SuperSecret123 acquired from /etc/shadow", created_at="2026-01-01T00:00:02Z")
+    project = ProjectDetail(
+        project=ProjectMeta(
+            id="proj_ctx", title="Context", status="active", mode="pentest", created_at="2026-01-01T00:00:00Z",
+        ),
+        facts=[
+            Fact(id="origin", description="https://target.example", created_at="2026-01-01T00:00:00Z"),
+            Fact(id="f001", description=long_body, artifact_ids=[art_id], created_at="2026-01-01T00:00:01Z"),
+            cap_fact,
+        ],
+        steps=[
+            Step(
+                id="s000", from_=["origin"], to="f001", description="Old recon",
+                creator="planner", created_at="2026-01-01T00:00:00Z", concluded_at="2026-01-01T00:01:00Z",
+            ),
+            Step(
+                id="s001", from_=["f001"], description="Exploit next",
+                creator="planner", created_at="2026-01-01T00:02:00Z",
+            ),
+        ],
+        goals=[Goal(id="g001", description="Find all vulnerabilities", created_at="2026-01-01T00:00:00Z")],
+        findings=[
+            Finding(
+                id="v001", project_id="proj_ctx", fact_id="f001", severity="critical",
+                title="SQLi in /login", description="Stacked queries confirmed", location="/login",
+                created_at="2026-01-01T00:00:01Z",
+            )
+        ],
+        hints=[],
+    )
+    caps = [
+        Capability(
+            id="c001", project_id="proj_ctx", type="credential",
+            value_ref="f002", scope="ssh", source_fact_id="f002", acquired_at="2026-01-01T00:00:02Z",
+        )
+    ]
+
+    exec_ctx = build_execute_context(project, project.steps[1], capabilities=caps)
+    assert f"[Full output: artifact/{art_id}]" in exec_ctx
+    assert "admin:SuperSecret123" in exec_ctx
+    assert "# Confirmed Findings (1):" in exec_ctx
+    assert "[critical] SQLi in /login @ /login" in exec_ctx
+
+    dec_ctx = build_decision_context(project, capabilities=caps)
+    assert "# Mode: PENTEST" in dec_ctx
+    assert "# Recent Completed / Abandoned Steps" in dec_ctx
+    assert "s000 (-> f001)" in dec_ctx
+    assert "[critical] SQLi in /login @ /login" in dec_ctx
+
+    # Goal mode does not misclassify "flag critical vulnerabilities" as CTF.
+    assert detect_goal_mode("Comprehensive pentest and flag critical vulnerabilities") == "pentest"
+    assert detect_goal_mode("웹 서비스 모의해킹 수행") == "pentest"
+    assert detect_goal_mode("루트 플래그 획득") == "ctf"
+    assert detect_goal_mode("Anything", explicit_mode="ctf") == "ctf"
+
+
+def test_forgiving_parser_multi_findings_and_lossless_raw_fallback(monkeypatch) -> None:
+    # Multiple fences + prose braces extract the final envelope cleanly.
+    mixed = 'Note: checked {old} endpoint.\n```bash\necho {1}\n```\nFinal:\n```json\n{"accepted": true, "data": {"description": "Found two issues", "findings": [{"title": "XSS", "severity": "MEDIUM", "endpoint": "/search"}, {"title": "IDOR", "severity": "high", "location": "/users/1"}]}}\n```'
+    parsed = extract_json_object(mixed)
+    kind, data = validate_execute_payload(parsed)
+    assert kind == "fact"
+    assert len(data["findings"]) == 2
+    assert data["findings"][0]["severity"] == "medium"
+    assert data["findings"][0]["data"]["endpoint"] == "/search"
+
+    # Lossless raw narrative fallback preserves non-JSON exploitation writeup.
+    published_descriptions: list[str] = []
+
+    class _Client:
+        def heartbeat_step(self, *a, **kw):
+            return ApiResult(200)
+
+        def publish_fact(self, pid, sid, desc, *a, **kw):
+            published_descriptions.append(desc)
+            return ApiResult(201, data=SimpleNamespace(id="f010"))
+
+        def finish_step(self, *a, **kw):
+            return ApiResult(200)
+
+        def release_step(self, *a, **kw):
+            return ApiResult(200)
+
+    raw_narrative = (
+        "Confirmed RCE via /api/eval using payload `id` returning uid=0(root). "
+        "Extracted /root/flag.txt = FLAG{demo_verified_chain}."
+    )
+    timeouts_seen: list[int | None] = []
+
+    class _Manager:
+        def ensure_running(self, pid):
+            return pid
+
+        def build_exec_process(self, *a, **kw):
+            timeouts_seen.append(kw.get("timeout_seconds"))
+            return SimpleNamespace(
+                start=lambda: None,
+                communicate=lambda timeout: ProcessResult(returncode=0, stdout=raw_narrative, stderr=""),
+            )
+
+    driver = SimpleNamespace(
+        prepare_session=lambda: None,
+        build_execute=lambda *a: SimpleNamespace(argv=["mock"], watch_dir="/tmp/watch"),
+        extract_response_text=lambda out, err: out,
+    )
+    monkeypatch.setattr(execute_task, "get_driver", lambda *a: driver)
+    project = ProjectDetail(
+        project=ProjectMeta(id="proj_raw", title="Raw", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="target")],
+        goals=[Goal(id="g001", description="RCE", created_at="2026-01-01T00:00:00Z")],
+        steps=[],
+        hints=[],
+    )
+    step = Step(id="s001", from_=["origin"], description="Exploit", creator="planner", created_at="2026-01-01T00:00:00Z")
+    worker = SimpleNamespace(type="mock", env={}, name="w1")
+    config = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="mock", execution="local"),
+        tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1234)),
+    )
+    outcome = execute_task.run_execute_task(
+        config, _Client(), _Manager(), project, "ctx", step, worker,
+        identity=ExecuteIdentity("e1", 0, 1, "2099-01-01T00:00:00Z"),
+    )
+    assert outcome == "success"
+    assert published_descriptions == [raw_narrative]
+    # Local mode with watch_dir must still enforce configured execute timeout.
+    assert timeouts_seen == [1234]
+
+
+def test_pi_driver_enables_context_files_on_execute_and_protects_tmux_on_kill() -> None:
+    worker = WorkerConfig(
+        name="pi-1",
+        type="pi",
+        task_types=["decide", "execute"],
+        max_running=1,
+        priority=0,
+        env={
+            "PI_MODEL": "m1",
+            "PI_BASE_URL": "https://api.example/v1",
+            "PI_API_KEY": "k1",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    )
+    driver = PiDriver(local=False)
+    exec_cmd = driver.build_execute(worker, "attack", None)
+    decide_cmd = driver.build_decide(worker, "plan", None)
+
+    assert "--no-context-files" not in exec_cmd.argv
+    assert "--no-skills" not in exec_cmd.argv
+    assert "[ -f /opt/cairn/pi_tool_timeout.mjs ]" in exec_cmd.argv[2]
+    assert "--no-context-files" in decide_cmd.argv
+    assert "--no-skills" in decide_cmd.argv
+
+    # Verify _kill_tagged_tree explicitly skips tmux processes.
+    captured_cmds: list[list[str]] = []
+
+    class _FakeContainer:
+        id = "c1"
+        name = "c1"
+        client = SimpleNamespace(api=SimpleNamespace())
+
+        def exec_run(self, cmd, **kwargs):
+            captured_cmds.append(cmd)
+            return SimpleNamespace(exit_code=0)
+
+    proc = ManagedProcess(_FakeContainer(), ["echo"], {})
+    assert proc._kill_tagged_tree() is True
+    assert "tmux*" in captured_cmds[0][2]
+
+
+def test_atomic_decide_commit_expire_increments_failure_and_config_masks_secrets(
+    api_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detail = _make_project(api_client, mode="pentest")
+    pid = detail["project"]["id"]
+    assert detail["project"]["mode"] == "pentest"
+
+    claim = api_client.post(
+        f"/projects/{pid}/decisions/claim",
+        json={"worker": "planner-1", "trigger": "initial"},
+    )
+    assert claim.status_code == 200
+    headers = {
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    commit = api_client.post(
+        f"/projects/{pid}/decide/commit",
+        json={
+            "worker": "planner-1",
+            "steps": [{"from": ["origin"], "description": "Enumerate", "goal_id": "g001", "priority": 2}],
+            "sub_goals": [{"action": "create", "description": "Escalate", "parent_goal_id": "g001", "priority": 1}],
+        },
+        headers=headers,
+    )
+    assert commit.status_code == 200, commit.text
+    step_id = commit.json()["created_steps"][0]
+
+    # Claim step, forcibly expire lease, and verify expire-stale increments failure_count.
+    s_claim = api_client.post(f"/projects/{pid}/steps/{step_id}/claim", json={"worker": "w1"})
+    s_exec_id = s_claim.headers["X-Rabbit-Execution-Id"]
+    with db.get_conn() as conn:
+        conn.execute("UPDATE executions SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?", (s_exec_id,))
+    exp = api_client.post("/executions/expire-stale")
+    assert exp.status_code == 200 and exp.json()["expired"] >= 1
+    proj = api_client.get(f"/projects/{pid}").json()
+    step_after = next(s for s in proj["steps"] if s["id"] == step_id)
+    assert step_after["worker"] is None
+    assert step_after["failure_count"] == 1
+    assert step_after["failure_reason"] == "lease_expired"
+
+    # Delete a concluded step's fact: step must not become a zombie (to_fact_id=NULL & concluded_at!=NULL).
+    s_claim2 = api_client.post(f"/projects/{pid}/steps/{step_id}/claim", json={"worker": "w1"})
+    s_headers2 = {
+        "X-Rabbit-Execution-Id": s_claim2.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": s_claim2.headers["X-Rabbit-Generation"],
+    }
+    concluded = api_client.post(
+        f"/projects/{pid}/steps/{step_id}/conclude",
+        json={"description": "Temp observation"},
+        headers=s_headers2,
+    ).json()
+    del_fact = api_client.delete(f"/projects/{pid}/facts/{concluded['to']}")
+    assert del_fact.status_code == 204
+    proj2 = api_client.get(f"/projects/{pid}").json()
+    step_deleted = next(s for s in proj2["steps"] if s["id"] == step_id)
+    assert step_deleted["to"] is None
+    assert step_deleted["concluded_at"] is None
+    assert step_deleted["abandoned"] is True
+
+    # GET /api/workers/config masks plaintext API keys and preserves them on PUT.
+    cfg_path = tmp_path / "mask.yaml"
+    monkeypatch.setenv("CAIRN_DISPATCH_CONFIG", str(cfg_path))
+    cfg_path.write_text(
+        "server: http://127.0.0.1:8000\n"
+        "common_env:\n"
+        "  PI_API_KEY: sk-super-secret-plaintext\n"
+        "runtime:\n"
+        "  max_workers: 2\n"
+        "  max_running_projects: 1\n"
+        "  max_project_workers: 2\n"
+        "  interval: 2\n"
+        "  execution: local\n"
+        "  prompt_group: default\n"
+        "tasks:\n"
+        "  decide: {timeout: 60, max_steps: 3}\n"
+        "  execute: {timeout: 120}\n"
+        "workers:\n"
+        "  - name: w1\n"
+        "    type: pi\n"
+        "    enabled: true\n"
+        "    task_types: [decide, execute]\n"
+        "    max_running: 1\n"
+        "    priority: 0\n"
+        "    env: {}\n",
+        encoding="utf-8",
+    )
+    got = web_api.workers_config()
+    assert "sk-super-secret-plaintext" not in got["config"]
+    assert "***" in got["config"]
+    saved = web_api.update_workers_config(web_api.WorkersConfigUpdate(config=got["config"]))
+    assert saved["accepted"] is True
+    assert "sk-super-secret-plaintext" in cfg_path.read_text(encoding="utf-8")
+
+
+def test_backoff_step_does_not_block_decide_dispatch(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *a, **kw: "graph")
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = SimpleNamespace(
+        runtime=SimpleNamespace(max_workers=2, max_running_projects=1, max_project_workers=2),
+        workers=[SimpleNamespace(name="w1", enabled=True, task_types=["decide", "execute"], max_running=2, priority=0)],
+        tasks=SimpleNamespace(execute=SimpleNamespace(recovery_attempts=3)),
+    )
+    proj = SimpleNamespace(
+        project=SimpleNamespace(id="proj_backoff"),
+        facts=[SimpleNamespace(id="origin", description="t")],
+        steps=[SimpleNamespace(id="s001", to=None, abandoned=False, worker=None, goal_id="g001", priority=1, created_at="2026-01-01T00:00:00Z", failure_count=1)],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+        findings=[],
+    )
+    decide_claims = []
+    loop.client = SimpleNamespace(
+        list_projects=lambda: [SimpleNamespace(id="proj_backoff", status="active")],
+        get_project=lambda pid: proj,
+        list_capabilities=lambda pid: [],
+        claim_decide=lambda pid, w, trig: (decide_claims.append(pid) or ApiResult(200, headers={
+            "X-Rabbit-Execution-Id": "d1", "X-Rabbit-Project-Epoch": "0",
+            "X-Rabbit-Generation": "1", "X-Rabbit-Lease-Expires-At": "2099-01-01T00:00:00Z",
+            "X-Rabbit-Knowledge-Revision": "0", "X-Rabbit-Planning-Revision": "0", "X-Rabbit-Event-Seq": "1",
+        })),
+        report_scheduler_state=lambda state: ApiResult(200),
+    )
+    loop.manager = object()
+    loop.executor = SimpleNamespace(submit=lambda *a, **kw: Future())
+    loop.futures = {}
+    loop.last_decided = {}
+    loop._step_retry_count = {("proj_backoff", "s001"): 1}
+    loop._step_retry_at = {("proj_backoff", "s001"): loop_module.time.monotonic() + 60.0}
+    loop._retry_cap_warned_steps = set()
+
+    loop._dispatch()
+    assert decide_claims == ["proj_backoff"]
+
+
+# ── Pre-Commit Gate Audit Blocking Regressions (B-1 .. B-5) ──────────
+
+
+def test_b1_decide_payload_rejects_broken_json_when_open_steps_exist() -> None:
+    from cairn.dispatcher.contracts import validate_decide_payload
+
+    # Explicit empty noop is valid when open_steps is non-empty.
+    assert validate_decide_payload({"accepted": True, "data": {}}, open_steps_empty=False, max_steps=3) == ("noop", None)
+
+    # Broken/unrecognized/typo/empty-after-filter payloads must NOT silently become noop.
+    for bad in (
+        {"host": "10.0.0.1", "port": 8080},
+        {"accepted": True, "data": {"unexpected_key": 1}},
+        {"accepted": True, "data": {"complete_goal": {"goal_id": "g001"}}},
+        {"accepted": True, "data": {"steps": [{"desc": "missing description key"}]}},
+        {"accepted": True, "data": {"step_updates": [{"step_id": "s001"}]}},
+        {"accepted": True, "data": {"sub_goals": [{"action": "bogus"}]}},
+    ):
+        with pytest.raises(ValueError):
+            validate_decide_payload(bad, open_steps_empty=False, max_steps=3)
+
+    # Valid mutation WITH extra metadata key like reasoning is still accepted.
+    kind, data = validate_decide_payload(
+        {
+            "accepted": True,
+            "data": {
+                "reasoning": "Pivot to admin panel",
+                "steps": [{"from": ["origin"], "description": "Check /admin"}],
+            },
+        },
+        open_steps_empty=False,
+        max_steps=3,
+    )
+    assert kind == "steps"
+    assert len(data["steps"]) == 1
+
+
+def test_b2_output_parser_preserves_truncated_outer_envelope_and_survives_earlier_broken_fence() -> None:
+    # 1) Leading prose + truncated outer Execute envelope must NOT steal the inner `finding` dict.
+    truncated_with_prose = (
+        'Summary:\n'
+        '{"accepted": true, "data": {"description": "Found root password=abc and RCE in /api/exec", '
+        '"finding": {"title": "RCE in /api/exec", "severity": "critical", '
+        '"description": "Executed id as root", "data": {"endpoint": "/api/exec", '
+        '"acquired": {"type": "host_access", "scope": "root"}}}'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(truncated_with_prose)
+    suffix = required_closing_delimiters(truncated_with_prose)
+    assert suffix == "}}"
+    repaired = extract_json_object(apply_closing_delimiters(truncated_with_prose, suffix))
+    kind, data = validate_execute_payload(repaired)
+    assert kind == "fact"
+    assert "Found root password=abc" in data["description"]
+    assert data["finding"]["title"] == "RCE in /api/exec"
+    assert data["finding"]["data"]["acquired"]["type"] == "host_access"
+
+    # 2) Earlier truncated fenced snippet must NOT abort parsing of a later valid envelope fence.
+    earlier_broken_fence = (
+        "Target returned truncated body:\n"
+        '```json\n{"error": "truncated"\n```\n'
+        "Final result:\n"
+        '```json\n{"accepted": true, "data": {"description": "Parsed final envelope"}}\n```'
+    )
+    parsed = extract_json_object(earlier_broken_fence)
+    assert parsed["data"]["description"] == "Parsed final envelope"
+
+
+def test_b3_kill_tagged_tree_walks_ancestors_for_tmux_panes() -> None:
+    captured_cmds: list[list[str]] = []
+
+    class _FakeContainer:
+        id = "c1"
+        name = "c1"
+        client = SimpleNamespace(api=SimpleNamespace())
+
+        def exec_run(self, cmd, **kwargs):
+            captured_cmds.append(cmd)
+            return SimpleNamespace(exit_code=0)
+
+    proc = ManagedProcess(_FakeContainer(), ["echo"], {})
+    assert proc._kill_tagged_tree() is True
+    script = captured_cmds[0][2]
+    assert "is_in_tmux()" in script
+    assert "PPid:*" in script
+    assert 'is_in_tmux "$pid" && continue' in script
+    if os.name == "posix" and Path("/bin/sh").exists():
+        import subprocess
+        syntax = subprocess.run(["/bin/sh", "-n"], input=script, text=True, capture_output=True)
+        assert syntax.returncode == 0, syntax.stderr
+        dry = subprocess.run(
+            ["/bin/sh", "-c", script, "--", "nonexistent-exec-tag-0000"],
+            text=True, capture_output=True,
+        )
+        assert dry.returncode == 1 and dry.stderr == "", (dry.returncode, dry.stderr)
+
+
+def test_b4_decision_context_recent_closed_steps_sorted_chronologically_not_by_priority() -> None:
+    from cairn.dispatcher.prompting import build_decision_context
+
+    # Server returns steps ordered by priority DESC (high priority first, low priority last).
+    steps = [
+        Step(
+            id="s_newest_high", from_=["origin"], to="f001", description="Newest high priority exploit",
+            priority=5, creator="planner", created_at="2026-01-01T00:00:00Z",
+            concluded_at="2026-01-01T00:20:00Z",
+        ),
+        *[
+            Step(
+                id=f"s_old_{i:02d}", from_=["origin"], to="f001", description=f"Old low priority recon {i}",
+                priority=0, creator="planner", created_at=f"2026-01-01T00:{i:02d}:00Z",
+                concluded_at=f"2026-01-01T00:{i:02d}:30Z",
+            )
+            for i in range(1, 13)
+        ],
+    ]
+    project = ProjectDetail(
+        project=ProjectMeta(id="proj_chrono", title="Chrono", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[
+            Fact(id="origin", description="target", created_at="2026-01-01T00:00:00Z"),
+            Fact(id="f001", description="obs", created_at="2026-01-01T00:01:00Z"),
+        ],
+        steps=steps,
+        goals=[Goal(id="g001", description="Test", created_at="2026-01-01T00:00:00Z")],
+        hints=[],
+    )
+    ctx = build_decision_context(project)
+    assert "s_newest_high" in ctx
+    assert "s_old_01" not in ctx
+    assert "s_old_02" not in ctx
+
+
+def test_b5_cancelled_repair_does_not_publish_fact_and_stopped_project_blocks_publish(
+    monkeypatch, api_client: TestClient,
+) -> None:
+    # 1) Cancellation during Pi session format repair must NOT fall back to publishing a Fact.
+    published: list[str] = []
+    released_reasons: list[str | None] = []
+    cancellation = TaskCancellation()
+
+    class _Client:
+        def heartbeat_step(self, *a, **kw):
+            return ApiResult(200)
+
+        def publish_fact(self, *a, **kw):
+            published.append("published")
+            return ApiResult(201, data=SimpleNamespace(id="f999"))
+
+        def finish_step(self, *a, **kw):
+            return ApiResult(200)
+
+        def release_step(self, pid, sid, w, ident, key, failure_reason=None):
+            released_reasons.append(failure_reason)
+            return ApiResult(200)
+
+    call_count = [0]
+
+    class _Manager:
+        def ensure_running(self, pid):
+            return pid
+
+        def build_exec_process(self, *a, **kw):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                return SimpleNamespace(
+                    start=lambda: None,
+                    communicate=lambda timeout: ProcessResult(
+                        returncode=0,
+                        stdout="Long non-JSON narrative output with plenty of findings to normally trigger fallback.",
+                        stderr="",
+                    ),
+                )
+
+            def _cancelled_repair(timeout):
+                cancellation.cancel("project stopped")
+                return ProcessResult(returncode=137, stdout="", stderr="", cancelled=True)
+
+            return SimpleNamespace(start=lambda: None, communicate=_cancelled_repair)
+
+    driver = SimpleNamespace(
+        type_name="pi",
+        prepare_session=lambda: None,
+        extract_session=lambda s, out, err: "sess-123",
+        build_execute=lambda *a: SimpleNamespace(argv=["pi"], session=None),
+        build_decide=lambda *a: SimpleNamespace(argv=["pi", "--session", "sess-123"]),
+        extract_response_text=lambda out, err: out,
+    )
+    monkeypatch.setattr(execute_task, "get_driver", lambda *a: driver)
+    project = ProjectDetail(
+        project=ProjectMeta(id="proj_cancel", title="Cancel", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="target")],
+        goals=[Goal(id="g001", description="Test", created_at="2026-01-01T00:00:00Z")],
+        steps=[],
+        hints=[],
+    )
+    step = Step(id="s001", from_=["origin"], description="Run", creator="planner", created_at="2026-01-01T00:00:00Z")
+    worker = SimpleNamespace(type="pi", env={}, name="w1")
+    config = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="mock", execution="local"),
+        tasks=SimpleNamespace(execute=SimpleNamespace(timeout=60)),
+    )
+    outcome = execute_task.run_execute_task(
+        config, _Client(), _Manager(), project, "ctx", step, worker, cancellation,
+        identity=ExecuteIdentity("e1", 0, 1, "2099-01-01T00:00:00Z"),
+    )
+    assert outcome == "failed"
+    assert published == []
+    assert released_reasons == [None]
+
+    # 2) Server-side publish_fact and finish_step reject mutations on a stopped project.
+    pid = _make_project(api_client)["project"]["id"]
+    created_step = api_client.post(
+        f"/projects/{pid}/steps",
+        json={"from": ["origin"], "description": "Scan", "creator": "planner"},
+    ).json()
+    claim = api_client.post(f"/projects/{pid}/steps/{created_step['id']}/claim", json={"worker": "w1"})
+    headers = {
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    assert api_client.put(f"/projects/{pid}/status?status=stopped").status_code == 200
+    pub = api_client.post(
+        f"/projects/{pid}/steps/{created_step['id']}/facts",
+        json={"description": "Late fact", "kind": "observation", "source_fact_ids": [], "artifact_ids": []},
+        headers=headers,
+    )
+    assert pub.status_code == 403
+
+
+def test_blocking1_parser_refuses_to_steal_nested_finding_or_target_api_json() -> None:
+    # 1) Mid-string truncation inside findings array must raise so recovery/fallback runs.
+    mid_string = (
+        '{"accepted": true, "data": {"description": "Found root creds admin:P@ss123 and SQLi", '
+        '"findings": [{"title": "SQLi in /login", "severity": "critical", '
+        '"description": "UNION SELECT dumped users", "data": {"endpoint": "/login", '
+        '"acquired": {"type": "credential", "scope": "admin"}}}, '
+        '{"title": "Weak pass", "description": "Truncated mid-string'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(mid_string)
+
+    # 2) Unescaped quote inside description must raise instead of stealing inner finding.
+    unescaped_quote = (
+        '{"accepted": true, "data": {"description": "Ran curl -H "Cookie: a=1" and got RCE", '
+        '"finding": {"title": "RCE", "severity": "critical", "description": "Command execution via /eval"}}}'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(unescaped_quote)
+
+    # 3) Prose + unclosed markdown fence with mid-string cut must raise instead of stealing finding.
+    fenced_mid_string = (
+        'Result:\n```json\n{"accepted": true, "data": {"description": "Full narrative", '
+        '"finding": {"title": "SSRF", "severity": "high", "description": "Internal metadata read"}, '
+        '"note": "cut off mid-string'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(fenced_mid_string)
+
+    # 4) Prose report quoting a target API JSON response must NOT mistake target JSON for a Fact.
+    prose_with_target_json = (
+        'I exploited /api/admin using leaked JWT.\n'
+        'Response: {"result": "ok", "message": "flag{super_secret}"}\n'
+        'Also dumped /etc/shadow: root:hash'
+    )
+    with pytest.raises(ValueError, match="no JSON object found"):
+        extract_json_object(prose_with_target_json)
+
+    # 5) Valid prose mentioning /users/{id} before a complete {"accepted": true, ...} envelope still works!
+    prose_then_valid = (
+        'Checked /users/{id} successfully.\n'
+        '{"accepted": true, "data": {"description": "Confirmed IDOR on /users/2"}}'
+    )
+    assert extract_json_object(prose_then_valid)["data"]["description"] == "Confirmed IDOR on /users/2"
+
+
+def test_blocking2_completing_subgoal_abandons_claimed_steps_and_excludes_inactive_goal_from_open_steps(
+    api_client: TestClient,
+) -> None:
+    from cairn.dispatcher.prompting import build_decision_context
+
+    pid = _make_project(api_client)["project"]["id"]
+    sub = api_client.post(
+        f"/projects/{pid}/goals",
+        json={"description": "Sub-goal", "parent_goal_id": "g001"},
+    ).json()
+    step = api_client.post(
+        f"/projects/{pid}/steps",
+        json={"from": ["origin"], "description": "In-flight sub-goal step", "creator": "planner", "goal_id": sub["id"]},
+    ).json()
+    claim = api_client.post(f"/projects/{pid}/steps/{step['id']}/claim", json={"worker": "w1"})
+    assert claim.status_code == 200
+    headers = {
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+
+    # Complete the sub-goal while the step is still claimed -> step must become abandoned=True.
+    comp = api_client.post(
+        f"/projects/{pid}/goals/{sub['id']}/complete",
+        json={"from": ["origin"], "description": "Sub-goal done", "worker": "planner"},
+    )
+    assert comp.status_code == 200
+
+    # Simulate cancelled worker releasing the step.
+    rel = api_client.post(
+        f"/projects/{pid}/steps/{step['id']}/release",
+        json={"worker": "w1"},
+        headers=headers,
+    )
+    assert rel.status_code == 200
+    assert rel.json()["abandoned"] is True
+    assert rel.json()["worker"] is None
+
+    # Project summary must report 0 unclaimed open steps.
+    summaries = api_client.get("/projects").json()
+    summary = next(s for s in summaries if s["id"] == pid)
+    assert summary["unclaimed_step_count"] == 0
+
+    # Defense-in-depth: even a legacy non-abandoned step pointing to a completed goal
+    # is excluded from Decide's open steps context.
+    legacy_project = ProjectDetail(
+        project=ProjectMeta(id="proj_legacy", title="Legacy", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="target")],
+        goals=[
+            Goal(id="g001", description="Root", status="active", created_at="2026-01-01T00:00:00Z"),
+            Goal(id="g002", description="Done sub", status="completed", parent_goal_id="g001", created_at="2026-01-01T00:00:00Z"),
+        ],
+        steps=[
+            Step(
+                id="s_zombie", from_=["origin"], description="Should not show as available",
+                goal_id="g002", creator="planner", created_at="2026-01-01T00:00:00Z",
+            )
+        ],
+        hints=[],
+    )
+    dec_ctx = build_decision_context(legacy_project)
+    assert "s_zombie" not in dec_ctx
+
+
+def test_round3_b1_fenced_target_api_json_never_shadows_cairn_envelope_or_prose_report() -> None:
+    # Scenario A: fenced target API JSON followed by valid unfenced Cairn envelope
+    scenario_a = (
+        'Target returned:\n```json\n{"result": "ok", "message": "user created"}\n```\n'
+        '{"accepted": true, "data": {"description": "Confirmed RCE and extracted FLAG{real}", '
+        '"findings": [{"title": "RCE", "severity": "critical", "description": "Executes shell"}]}}'
+    )
+    parsed_a = extract_json_object(scenario_a)
+    assert parsed_a["accepted"] is True
+    assert "FLAG{real}" in parsed_a["data"]["description"]
+    assert len(parsed_a["data"]["findings"]) == 1
+
+    # Scenario B: fenced target API JSON followed by truncated unclosed Cairn envelope -> must raise for recovery
+    scenario_b = (
+        'Login worked:\n```json\n{"result": "ok", "message": "logged in"}\n```\n'
+        '```json\n{"accepted": true, "data": {"description": "Dumped DB admin:secret123", '
+        '"finding": {"title": "SQLi"'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(scenario_b)
+
+    # Scenario C: prose report with fenced target API JSON and NO Cairn envelope -> must raise for repair/raw fallback
+    scenario_c = (
+        'Exploited /api/admin and got root flag FLAG{preserved}.\n'
+        '```json\n{"result": "ok", "message": "Welcome admin", "token": "jwt_abc123"}\n```\n'
+        'Credentials: admin:P@ss123'
+    )
+    with pytest.raises(ValueError, match="no JSON object found"):
+        extract_json_object(scenario_c)
+
+    # Sole fenced unwrapped JSON without surrounding prose still works
+    sole_fenced = '```json\n{"summary": "Port 80 open"}\n```'
+    assert extract_json_object(sole_fenced) == {"summary": "Port 80 open"}
+
+
+def test_round3_b2_b3_workers_config_422_never_leaks_secrets_and_test_accepts_ui_fields(
+    api_client: TestClient, tmp_path: Path, monkeypatch,
+) -> None:
+    cfg_path = tmp_path / "dispatch.yaml"
+    cfg_path.write_text(
+        "server: http://127.0.0.1:8000\n"
+        "common_env:\n"
+        "  PI_API_KEY: sk-LEAKED-KEY-9876543210\n"
+        "  PI_MODEL: gpt-4o\n"
+        "workers:\n"
+        "  - name: worker-1\n"
+        "    type: pi\n"
+        "    enabled: true\n"
+        "    task_types: [decide, execute]\n"
+        "    max_running: 1\n"
+        "    priority: 0\n"
+        "    env:\n"
+        "      PI_API_KEY: sk-WORKER-SECRET-55555\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CAIRN_DISPATCH_CONFIG", str(cfg_path))
+
+    # [B-2] Validation error on PUT /api/workers/config must NEVER leak restored plaintext API keys
+    bad_yaml = (
+        "server: http://127.0.0.1:8000\n"
+        "common_env:\n"
+        "  PI_API_KEY: '***'\n"
+        "  PI_MODEL_CONTEXT_WINDOW: not-an-int\n"
+        "workers:\n"
+        "  - name: worker-1\n"
+        "    type: pi\n"
+        "    enabled: true\n"
+        "    task_types: [decide, execute]\n"
+        "    max_running: 1\n"
+        "    priority: 0\n"
+    )
+    resp_422 = api_client.put("/api/workers/config", json={"config": bad_yaml})
+    assert resp_422.status_code == 422
+    assert "sk-LEAKED-KEY-9876543210" not in resp_422.text
+    assert "sk-WORKER-SECRET-55555" not in resp_422.text
+
+    # [B-3] POST /api/workers/config/test must accept UI metadata fields + masked secret
+    ui_worker_payload = {
+        "worker": {
+            "name": "worker-1",
+            "type": "pi",
+            "enabled": True,
+            "task_types": ["decide", "execute"],
+            "max_running": 1,
+            "priority": 0,
+            "pi_execute_backend": "cli",
+            "secret_env_keys": ["PI_API_KEY"],
+            "env": {
+                "PI_API_KEY": "***",
+                "PI_MODEL": "gpt-4o",
+            },
+        }
+    }
+    test_resp = api_client.post("/api/workers/config/test", json=ui_worker_payload)
+    assert test_resp.status_code == 200
+    assert test_resp.json()["ok"] is True
+    assert test_resp.json()["worker_name"] == "worker-1"
+
+
+def test_coerce_int_handles_double_minus_and_unicode_digits() -> None:
+    from cairn.dispatcher.contracts import _coerce_int
+
+    assert _coerce_int("--1", default=5) == 5
+    assert _coerce_int("²", default=7) == 7
+    assert _coerce_int("①", default=3) == 3
+    assert _coerce_int("-2", default=0) == -2
+    assert _coerce_int(" 42 ", default=0) == 42
+
+
+def test_heartbeat_rejects_abandoned_step_and_finish_is_idempotent_on_retry(
+    api_client: TestClient,
+) -> None:
+    pid = _make_project(api_client)["project"]["id"]
+    step = api_client.post(
+        f"/projects/{pid}/steps",
+        json={"from": ["origin"], "description": "Active step", "creator": "planner"},
+    ).json()
+    claim = api_client.post(f"/projects/{pid}/steps/{step['id']}/claim", json={"worker": "w1"})
+    headers = {
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    fact = api_client.post(
+        f"/projects/{pid}/steps/{step['id']}/facts",
+        headers=headers,
+        json={"description": "Confirmed evidence", "kind": "observation", "source_fact_ids": ["origin"], "artifact_ids": []},
+    )
+    assert fact.status_code == 201
+    fid = fact.json()["id"]
+
+    # First finish succeeds; idempotent retry with same execution + outcome_fact_id also returns 200.
+    fin1 = api_client.post(
+        f"/projects/{pid}/steps/{step['id']}/finish",
+        headers=headers,
+        json={"outcome_fact_id": fid},
+    )
+    assert fin1.status_code == 200
+    fin2 = api_client.post(
+        f"/projects/{pid}/steps/{step['id']}/finish",
+        headers=headers,
+        json={"outcome_fact_id": fid},
+    )
+    assert fin2.status_code == 200
+    assert fin2.json()["to"] == fid
+
+    # Heartbeat on an abandoned step must immediately return 409 so worker cancels cleanly.
+    step2 = api_client.post(
+        f"/projects/{pid}/steps",
+        json={"from": ["origin"], "description": "Step to abandon", "creator": "planner"},
+    ).json()
+    claim2 = api_client.post(f"/projects/{pid}/steps/{step2['id']}/claim", json={"worker": "w2"})
+    headers2 = {
+        "X-Rabbit-Execution-Id": claim2.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim2.headers["X-Rabbit-Generation"],
+    }
+    assert api_client.patch(f"/projects/{pid}/steps/{step2['id']}", json={"abandoned": True}).status_code == 200
+    hb = api_client.post(
+        f"/projects/{pid}/steps/{step2['id']}/heartbeat",
+        headers=headers2,
+        json={"worker": "w2"},
+    )
+    assert hb.status_code == 409
+
+
+def test_decide_protects_healthy_in_flight_workers_from_premature_abandon(monkeypatch) -> None:
+    from cairn.dispatcher.protocol.client import ApiResult, DecisionIdentity
+    from cairn.dispatcher.tasks import decide as decide_module
+
+    project = ProjectDetail(
+        project=ProjectMeta(id="proj_guard", title="Guard", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="10.10.10.10")],
+        goals=[Goal(id="g001", description="Get root flag", status="active", created_at="2026-01-01T00:00:00Z")],
+        steps=[
+            Step(
+                id="s001", from_=["origin"], description="Healthy active RCE worker",
+                goal_id="g001", priority=1, creator="planner", worker="worker-6",
+                failure_count=0, created_at="2026-01-01T00:00:00Z",
+            ),
+            Step(
+                id="s002", from_=["origin"], description="Repeatedly failing worker",
+                goal_id="g001", priority=2, creator="planner", worker="worker-4",
+                failure_count=2, created_at="2026-01-01T00:00:01Z",
+            ),
+            Step(
+                id="s003", from_=["origin"], description="Unclaimed obsolete step",
+                goal_id="g001", priority=3, creator="planner", worker=None,
+                failure_count=0, created_at="2026-01-01T00:00:02Z",
+            ),
+        ],
+        hints=[],
+    )
+
+    committed: list[dict] = []
+
+    class FakeClient:
+        def heartbeat_decide(self, *a, **kw):
+            return ApiResult(200)
+
+        def commit_decide(self, project_id, worker_name, mutations, identity=None):
+            committed.append(mutations)
+            return ApiResult(200, data={"accepted": True})
+
+        def release_decide(self, *a, **kw):
+            return ApiResult(200)
+
+    class FakeDriver:
+        def prepare_session(self):
+            return None
+
+        def build_decide(self, worker, prompt, session):
+            return SimpleNamespace(argv=["fake"], env={}, files={}, watch_dir=None)
+
+        def extract_response_text(self, stdout, stderr):
+            return stdout
+
+    monkeypatch.setattr(decide_module, "get_driver", lambda *a, **kw: FakeDriver())
+    monkeypatch.setattr(
+        decide_module,
+        "_invoke",
+        lambda *a, **kw: ProcessResult(
+            returncode=0,
+            stdout=json.dumps({
+                "accepted": True,
+                "data": {
+                    "step_updates": [
+                        {"id": "s001", "action": "abandon"},
+                        {"id": "s002", "action": "abandon"},
+                        {"id": "s003", "action": "abandon"},
+                    ]
+                },
+            }),
+            stderr="",
+        ),
+    )
+
+    cfg = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="default", execution="container"),
+        tasks=SimpleNamespace(
+            decide=SimpleNamespace(max_steps=8, timeout=300),
+            execute=SimpleNamespace(recovery_attempts=3),
+        ),
+    )
+    worker = SimpleNamespace(name="planner-1", type="pi", env={})
+    identity = DecisionIdentity(
+        execution_id="dec-1", project_epoch=0, generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+        knowledge_revision=1, planning_revision=1, event_seq=1, snapshot_sha256="x",
+    )
+
+    outcome = decide_module.run_decide_task(
+        cfg, FakeClient(), object(), project, "graph", worker, identity=identity,
+    )
+    assert outcome == "success"
+    assert len(committed) == 1
+    abandoned_ids = [u["id"] for u in committed[0]["step_updates"]]
+    # Healthy running worker s001 MUST NOT be abandoned; failing s002 & unclaimed s003 ARE allowed.
+    assert "s001" not in abandoned_ids
+    assert abandoned_ids == ["s002", "s003"]
+
+
+def test_retry_cap_blocks_decide_noop_and_marks_stalled_steps_in_context(monkeypatch) -> None:
+    from cairn.dispatcher.prompting import build_decision_context
+    from cairn.dispatcher.protocol.client import ApiResult, DecisionIdentity
+    from cairn.dispatcher.tasks import decide as decide_module
+
+    project = ProjectDetail(
+        project=ProjectMeta(id="proj_cap", title="Capped", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="target")],
+        goals=[Goal(id="g001", description="Exploit target", status="active", created_at="2026-01-01T00:00:00Z")],
+        steps=[
+            Step(
+                id="s001", from_=["origin"], description="Timed out 3x",
+                goal_id="g001", priority=1, creator="planner", worker=None,
+                failure_count=3, failure_reason="timeout", created_at="2026-01-01T00:00:00Z",
+            ),
+        ],
+        hints=[],
+    )
+
+    # Prompting: retry-capped step goes under Stalled Steps; liveness stays quiet at 350s and shows at 900s.
+    ctx_early = build_decision_context(project, graph_age_seconds=350)
+    assert "# Stalled Steps (retry cap exhausted" in ctx_early
+    assert "# Liveness:" not in ctx_early
+
+    ctx_late = build_decision_context(project, graph_age_seconds=920)
+    assert "# Liveness:" in ctx_late
+
+    # Decide must REJECT empty {} noop when all remaining open steps are retry-capped (none running/dispatchable).
+    class FakeClient:
+        def heartbeat_decide(self, *a, **kw):
+            return ApiResult(200)
+
+        def release_decide(self, *a, **kw):
+            return ApiResult(200)
+
+    class FakeDriver:
+        def prepare_session(self):
+            return None
+
+        def build_decide(self, worker, prompt, session):
+            return SimpleNamespace(argv=["fake"], env={}, files={}, watch_dir=None)
+
+        def extract_response_text(self, stdout, stderr):
+            return stdout
+
+    monkeypatch.setattr(decide_module, "get_driver", lambda *a, **kw: FakeDriver())
+    monkeypatch.setattr(
+        decide_module,
+        "_invoke",
+        lambda *a, **kw: ProcessResult(returncode=0, stdout='{"accepted": true, "data": {}}', stderr=""),
+    )
+    cfg = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="default", execution="container"),
+        tasks=SimpleNamespace(
+            decide=SimpleNamespace(max_steps=8, timeout=300),
+            execute=SimpleNamespace(recovery_attempts=3),
+        ),
+    )
+    worker = SimpleNamespace(name="planner-1", type="pi", env={})
+    identity = DecisionIdentity(
+        execution_id="dec-2", project_epoch=0, generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+        knowledge_revision=1, planning_revision=1, event_seq=1, snapshot_sha256="x",
+    )
+    outcome = decide_module.run_decide_task(
+        cfg, FakeClient(), object(), project, "graph", worker, identity=identity,
+    )
+    assert outcome == "failed"
+
+
+def test_execute_outer_timeout_salvages_session_via_readonly_wrapup(monkeypatch) -> None:
+    from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity
+    from cairn.dispatcher.tasks import execute as execute_module
+
+    project = ProjectDetail(
+        project=ProjectMeta(id="proj_to", title="Timeout", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="10.10.10.20")],
+        goals=[Goal(id="g001", description="Get root flag", status="active", created_at="2026-01-01T00:00:00Z")],
+        steps=[
+            Step(
+                id="s010", from_=["origin"], description="Deep RCE exploitation",
+                goal_id="g001", priority=1, creator="planner", worker="worker-1",
+                created_at="2026-01-01T00:00:00Z",
+            ),
+        ],
+        hints=[],
+    )
+    published_facts: list[str] = []
+    finished_steps: list[str] = []
+    released: list[str | None] = []
+    exec_calls: list[list[str]] = []
+
+    class FakeClient:
+        def heartbeat_step(self, *a, **kw):
+            return ApiResult(200)
+
+        def publish_fact(self, project_id, step_id, description, *a, **kw):
+            published_facts.append(description)
+            return ApiResult(201, data=SimpleNamespace(id="f099"))
+
+        def create_finding(self, *a, **kw):
+            return ApiResult(201)
+
+        def create_capability(self, *a, **kw):
+            return ApiResult(201)
+
+        def finish_step(self, project_id, step_id, fact_id, *a, **kw):
+            finished_steps.append(f"{step_id}->{fact_id}")
+            return ApiResult(200)
+
+        def release_step(self, project_id, step_id, worker_name, identity, key, failure_reason=None):
+            released.append(failure_reason)
+            return ApiResult(200)
+
+    class FakeProc:
+        def __init__(self, res: ProcessResult):
+            self._res = res
+
+        def start(self):
+            pass
+
+        def communicate(self, timeout=None):
+            return self._res
+
+        def cancel(self, reason: str):
+            pass
+
+    class FakeManager:
+        def ensure_running(self, pid):
+            return "ctr-1"
+
+        def write_text_file(self, *a, **kw):
+            pass
+
+        def build_exec_process(self, container, env, argv, **kw):
+            exec_calls.append(list(argv))
+            if len(exec_calls) == 1:
+                # Main execute hits GNU timeout exit code 124 after 30 minutes of real work.
+                return FakeProc(ProcessResult(returncode=124, stdout='{"type":"session","id":"sess-abc"}', stderr=""))
+            # Wrap-up call synthesizes all confirmed work cleanly.
+            return FakeProc(ProcessResult(
+                returncode=0,
+                stdout=json.dumps({
+                    "accepted": True,
+                    "data": {
+                        "description": "Achieved RCE via Handlebars SSTI and opened SOCKS5 on :1080 before timeout",
+                        "test_result": "supported",
+                        "findings": [{
+                            "kind": "security_vulnerability",
+                            "title": "Handlebars SSTI RCE",
+                            "severity": "critical",
+                            "description": "RCE on campaign_message",
+                            "data": {"endpoint": "/campaign"},
+                        }],
+                    },
+                }),
+                stderr="",
+            ))
+
+    class FakePiDriver:
+        type_name = "pi"
+
+        def prepare_session(self):
+            return None
+
+        def build_execute(self, worker, prompt, session):
+            return SimpleNamespace(argv=["pi", "--execute"], env={}, files={}, watch_dir=None, session=session)
+
+        def build_decide(self, worker, prompt, session):
+            return SimpleNamespace(argv=["pi", "--session", session, "--tools", "read"], env={}, files={}, watch_dir=None)
+
+        def extract_session(self, session, stdout, stderr):
+            return "sess-abc"
+
+        def extract_response_text(self, stdout, stderr):
+            return stdout
+
+    monkeypatch.setattr(execute_module, "get_driver", lambda *a, **kw: FakePiDriver())
+    cfg = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="default", execution="container"),
+        tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1800, recovery_attempts=3)),
+    )
+    worker = SimpleNamespace(name="worker-1", type="pi", env={})
+    identity = ExecuteIdentity(
+        execution_id="exec-1", project_epoch=0, generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    outcome = execute_module.run_execute_task(
+        cfg, FakeClient(), FakeManager(), project, "graph", project.steps[0], worker, identity=identity,
+    )
+    assert outcome == "success"
+    assert len(exec_calls) == 2
+    assert "--tools" in exec_calls[1] and "read" in exec_calls[1]
+    assert len(published_facts) == 1 and "SOCKS5" in published_facts[0]
+    assert finished_steps == ["s010->f099"]
+    assert released == []
+
+
+def test_container_manager_passes_init_true_to_reap_zombies() -> None:
+    from cairn.dispatcher.config import ContainerConfig
+
+    captured: list[dict] = []
+
+    class FakeContainers:
+        def get(self, name):
+            from docker.errors import NotFound
+            raise NotFound("missing")
+
+        def run(self, image, command, **kwargs):
+            captured.append(kwargs)
+            return SimpleNamespace(id="cid-1")
+
+    manager = ContainerManager.__new__(ContainerManager)
+    manager._config = ContainerConfig(
+        image="rabbit:test",
+        name_prefix="test-",
+        network_mode="host",
+        completed_action="stop",
+    )
+    manager._client = SimpleNamespace(containers=FakeContainers())
+    manager._ensure_running_locks = {}
+    manager._ensure_running_locks_guard = threading.Lock()
+    manager._container_owners = {}
+    manager._container_owners_lock = threading.Lock()
+
+    manager.ensure_running("proj_init")
+    manager.create_startup_container()
+    assert len(captured) == 2
+    assert all(call.get("init") is True for call in captured)
+
+
+def test_round4_output_parser_delimiter_completion_and_description_target_json() -> None:
+    from cairn.dispatcher.output_parser import apply_closing_delimiters, required_closing_delimiters
+
+    # Blocking #1A: earlier closed target JSON fence + trailing truncated Cairn envelope
+    earlier_fence_then_truncated = (
+        'Login worked:\n```json\n{"result": "ok", "message": "logged in"}\n```\n'
+        '```json\n{"accepted": true, "data": {"description": "Dumped DB admin:secret123", '
+        '"finding": {"title": "SQLi"}'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(earlier_fence_then_truncated)
+    suffix_a = required_closing_delimiters(earlier_fence_then_truncated)
+    assert suffix_a == "}}"
+    recovered_a = extract_json_object(apply_closing_delimiters(earlier_fence_then_truncated, suffix_a))
+    assert recovered_a["accepted"] is True
+    assert recovered_a["data"]["description"] == "Dumped DB admin:secret123"
+
+    # Blocking #1B: leading prose containing {id} + trailing truncated Cairn envelope
+    prose_brace_then_truncated = (
+        'Checked /users/{id} successfully.\n'
+        '{"accepted": true, "data": {"description": "Confirmed IDOR on /users/2"'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(prose_brace_then_truncated)
+    suffix_b = required_closing_delimiters(prose_brace_then_truncated)
+    assert suffix_b == "}}"
+    recovered_b = extract_json_object(apply_closing_delimiters(prose_brace_then_truncated, suffix_b))
+    assert recovered_b == {"accepted": True, "data": {"description": "Confirmed IDOR on /users/2"}}
+
+    # Blocking #2A: prose report with fenced target API JSON containing "description" must NOT hijack Fact
+    prose_with_desc_target = (
+        'I probed /api/products and got:\n'
+        '```json\n{"id": 1, "description": "Red Widget"}\n```\n'
+        'Then I found critical RCE in /api/eval and extracted root flag FLAG{secret_root}.'
+    )
+    with pytest.raises(ValueError, match="no JSON object found"):
+        extract_json_object(prose_with_desc_target)
+
+    # Blocking #2B: fenced target JSON with "description" + trailing unfenced {"data": ..., "accepted": true}
+    data_first_envelope = (
+        'Target API error:\n'
+        '```json\n{"error": "404", "description": "Item not found"}\n```\n'
+        '{"data": {"description": "Confirmed RCE and FLAG{real}"}, "accepted": true}'
+    )
+    parsed_df = extract_json_object(data_first_envelope)
+    assert parsed_df["accepted"] is True
+    assert "FLAG{real}" in parsed_df["data"]["description"]
+
+    # Sole fenced {"description": "..."} without surrounding prose still works
+    sole_desc = '```json\n{"description": "Port 80 open"}\n```'
+    assert extract_json_object(sole_desc) == {"description": "Port 80 open"}
+
+
+def test_round4_timeout_salvage_rejects_tooluse_narration_handles_137_and_heartbeats_first(monkeypatch) -> None:
+    from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity
+    from cairn.dispatcher.runtime.cancellation import TaskCancellation
+    from cairn.dispatcher.tasks import execute as execute_module
+    from cairn.dispatcher.workers.adapters.pi import PiDriver
+
+    project = ProjectDetail(
+        project=ProjectMeta(id="proj_to2", title="Timeout2", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="10.10.10.21")],
+        goals=[Goal(id="g001", description="Get root flag", status="active", created_at="2026-01-01T00:00:00Z")],
+        steps=[
+            Step(
+                id="s011", from_=["origin"], description="Deep exploitation",
+                goal_id="g001", priority=1, creator="planner", worker="worker-1",
+                created_at="2026-01-01T00:00:00Z",
+            ),
+        ],
+        hints=[],
+    )
+
+    tooluse_jsonl = (
+        '{"type":"session","id":"sess-tooluse"}\n'
+        '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse",'
+        '"content":[{"type":"text","text":"Let me now test the extracted admin credentials against SSH on port 2222."}]}}\n'
+    )
+
+    # Case 1: GNU timeout -k SIGKILL (rc=137 after step_timeout elapsed), wrap-up fails,
+    # and stdout only has stopReason=="toolUse" narration -> MUST fail with failure_reason="timeout"
+    # rather than concluding with useless pre-tool narration.
+    heartbeats = [0]
+    released_reasons: list[str | None] = []
+    published: list[str] = []
+
+    class FakeClient1:
+        def heartbeat_step(self, *a, **kw):
+            heartbeats[0] += 1
+            return ApiResult(200)
+
+        def publish_fact(self, *a, **kw):
+            published.append("should-not-publish")
+            return ApiResult(201, data=SimpleNamespace(id="f001"))
+
+        def finish_step(self, *a, **kw):
+            return ApiResult(200)
+
+        def release_step(self, project_id, step_id, worker_name, identity, key, failure_reason=None):
+            released_reasons.append(failure_reason)
+            return ApiResult(200)
+
+    class FakeProc:
+        def __init__(self, res: ProcessResult):
+            self._res = res
+
+        def start(self):
+            pass
+
+        def communicate(self, timeout=None):
+            return self._res
+
+        def cancel(self, reason: str):
+            pass
+
+    call_count = [0]
+
+    class FakeManager1:
+        def ensure_running(self, pid):
+            return "ctr-1"
+
+        def write_text_file(self, *a, **kw):
+            pass
+
+        def build_exec_process(self, container, env, argv, **kw):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                return FakeProc(ProcessResult(returncode=137, stdout=tooluse_jsonl, stderr=""))
+            # Wrap-up fails transiently
+            return FakeProc(ProcessResult(returncode=1, stdout="", stderr="503"))
+
+    fake_times = iter([100.0, 2000.0, 2000.0, 2001.0])
+    monkeypatch.setattr(execute_module.time, "perf_counter", lambda: next(fake_times))
+    monkeypatch.setattr(execute_module, "get_driver", lambda *a, **kw: PiDriver(local=False))
+    cfg = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="default", execution="container"),
+        tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1800, recovery_attempts=3)),
+    )
+    worker = SimpleNamespace(
+        name="worker-1",
+        type="pi",
+        env={
+            "PI_MODEL": "test",
+            "PI_BASE_URL": "https://api.example.test/v1",
+            "PI_API_KEY": "sk-test",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    )
+    identity = ExecuteIdentity(
+        execution_id="exec-2", project_epoch=0, generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    outcome = execute_module.run_execute_task(
+        cfg, FakeClient1(), FakeManager1(), project, "graph", project.steps[0], worker,
+        TaskCancellation(), identity=identity,
+    )
+    assert outcome == "failed"
+    assert heartbeats[0] == 1  # Proactive heartbeat fired before wrap-up
+    assert call_count[0] == 2  # rc=137 at >= 1800s entered timeout salvage
+    assert published == []  # toolUse pre-tool narration was NOT published as a Fact
+    assert released_reasons == ["timeout"]
+
+    # Case 2: Proactive heartbeat returns 409 (step was abandoned right before timeout)
+    # -> wrap-up subprocess MUST NOT even be spawned!
+    spawned = [0]
+
+    class FakeClient409(FakeClient1):
+        def heartbeat_step(self, *a, **kw):
+            return ApiResult(409)
+
+    class FakeManager2(FakeManager1):
+        def build_exec_process(self, container, env, argv, **kw):
+            spawned[0] += 1
+            return FakeProc(ProcessResult(returncode=124, stdout=tooluse_jsonl, stderr=""))
+
+    fake_times2 = iter([100.0, 1950.0, 1950.0, 1951.0])
+    monkeypatch.setattr(execute_module.time, "perf_counter", lambda: next(fake_times2))
+    cancel2 = TaskCancellation()
+    outcome2 = execute_module.run_execute_task(
+        cfg, FakeClient409(), FakeManager2(), project, "graph", project.steps[0], worker,
+        cancel2, identity=identity,
+    )
+    assert outcome2 == "failed"
+    assert cancel2.is_cancelled is True
+    assert spawned[0] == 1  # Wrap-up was skipped immediately after 409 heartbeat!
+
+
+def test_round4_decision_context_honors_custom_recovery_attempts() -> None:
+    from cairn.dispatcher.prompting import build_decision_context
+
+    project = ProjectDetail(
+        project=ProjectMeta(id="proj_ra", title="RA", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="target")],
+        goals=[Goal(id="g001", description="Goal", status="active", created_at="2026-01-01T00:00:00Z")],
+        steps=[
+            Step(
+                id="s001", from_=["origin"], description="Failed twice",
+                goal_id="g001", priority=1, creator="planner", worker=None,
+                failure_count=2, failure_reason="timeout", created_at="2026-01-01T00:00:00Z",
+            ),
+            Step(
+                id="s002", from_=["origin"], description="Failed three times",
+                goal_id="g001", priority=1, creator="planner", worker=None,
+                failure_count=3, failure_reason="timeout", created_at="2026-01-01T00:00:01Z",
+            ),
+        ],
+        hints=[],
+    )
+    # With recovery_attempts=2, both s001 and s002 are stalled
+    ctx2 = build_decision_context(project, recovery_attempts=2)
+    assert "# Open Steps (unclaimed" not in ctx2
+    assert "# Stalled Steps (retry cap exhausted" in ctx2
+    assert "s001" in ctx2 and "s002" in ctx2
+
+    # With recovery_attempts=5, neither s001 nor s002 is stalled
+    ctx5 = build_decision_context(project, recovery_attempts=5)
+    assert "# Open Steps (unclaimed" in ctx5
+    assert "# Stalled Steps" not in ctx5
+
+
+def test_round5_output_parser_span_aware_nested_accepted_placeholder_and_data_first_recovery() -> None:
+    from cairn.dispatcher.output_parser import apply_closing_delimiters, required_closing_delimiters
+
+    # 1A: Nested {"accepted": false} inside valid {"data": ..., "accepted": true} must return OUTER dict.
+    nested_accepted = (
+        'Done testing the target.\n'
+        '{\n'
+        '  "data": {\n'
+        '    "description": "API response captured",\n'
+        '    "acquired": {"accepted": false, "reason": "denied"}\n'
+        '  },\n'
+        '  "accepted": true\n'
+        '}'
+    )
+    parsed_1a = extract_json_object(nested_accepted)
+    assert parsed_1a["accepted"] is True
+    assert parsed_1a["data"]["description"] == "API response captured"
+
+    # 1B: Earlier target API {"accepted": false} in prose before valid {"data": ..., "accepted": true}.
+    earlier_target = (
+        'POST /api/orders returned {"accepted": false, "error": "unauthorized"}.\n'
+        '{"data": {"description": "POST /api/orders rejected unauthenticated order", '
+        '"test_result": "not_observed"}, "accepted": true}'
+    )
+    parsed_1b = extract_json_object(earlier_target)
+    assert parsed_1b["accepted"] is True
+    assert parsed_1b["data"]["test_result"] == "not_observed"
+
+    # 1C: Earlier prose snippet with broken {"accepted": ... before valid fenced Decide JSON.
+    prose_snippet_before_fence = (
+        'Previous step had malformed output starting with {"accepted": true, "data": ...\n'
+        'Here are the next steps:\n'
+        '```json\n'
+        '{"steps": [{"from": ["f1"], "description": "retry probe"}]}\n'
+        '```'
+    )
+    parsed_1c = extract_json_object(prose_snippet_before_fence)
+    assert parsed_1c["steps"][0]["description"] == "retry probe"
+
+    # 2A: Leading prose with {id} + truncated {"data": ..., "accepted": true recovers cleanly.
+    prose_id_data_first = (
+        'Checked /users/{id} successfully.\n'
+        '{"data": {"description": "Confirmed IDOR on /users/2"}, "accepted": true'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(prose_id_data_first)
+    suf_2a = required_closing_delimiters(prose_id_data_first)
+    assert suf_2a == "}"
+    rec_2a = extract_json_object(apply_closing_delimiters(prose_id_data_first, suf_2a))
+    assert rec_2a == {"data": {"description": "Confirmed IDOR on /users/2"}, "accepted": True}
+
+    # 2B: Non-truncated output starting with a {target} placeholder before valid envelope.
+    leading_placeholder = (
+        '{target}/api/login returned 200.\n'
+        '{"accepted": true, "data": {"description": "Found SQLi"}}'
+    )
+    assert extract_json_object(leading_placeholder)["data"]["description"] == "Found SQLi"
+
+    # 2C: Earlier closed fence + trailing unfenced truncated {"data": ..., "accepted": true recovers cleanly.
+    fence_then_data_first_trunc = (
+        'Response:\n```json\n{"result": "ok"}\n```\n'
+        '{"data": {"description": "Confirmed IDOR"}, "accepted": true'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(fence_then_data_first_trunc)
+    suf_2c = required_closing_delimiters(fence_then_data_first_trunc)
+    assert suf_2c == "}"
+    rec_2c = extract_json_object(apply_closing_delimiters(fence_then_data_first_trunc, suf_2c))
+    assert rec_2c == {"data": {"description": "Confirmed IDOR"}, "accepted": True}
+
+
+def test_round6_output_parser_unified_region_analyzer_all_blocking_cases() -> None:
+    from cairn.dispatcher.output_parser import apply_closing_delimiters, required_closing_delimiters
+
+    # Blocking #1 (1..4): Damaged outer envelope with nested {"accepted": false} MUST raise, never return {"accepted": False}.
+    for damaged in (
+        '```json\n{"accepted": true, "data": {"description": "tested", "api_resp": {"accepted": false}, "findings": [{"title": "Auth Bypass',
+        'Done testing the target.\n{\n  "data": {\n    "description": "API response captured",\n    "acquired": {"accepted": false, "reason": "denied"}',
+        '```json\n{"result": "ok"}\n```\n{"accepted": true, "data": {"description": "tested", "api_resp": {"accepted": false}',
+        'Result:\n{"accepted": true, "data": {"description": "said "hi"", "api_resp": {"accepted": false}, "findings": [{"title": "RCE", "description": "rce"}]}}',
+    ):
+        with pytest.raises(ValueError, match="invalid JSON response"):
+            extract_json_object(damaged)
+
+    # Blocking #2: Inner {"data": ...} inside truncated outer envelope must NOT hijack delimiter repair.
+    nested_data_trunc = (
+        'Result:\n'
+        '{"accepted": true, "data": {"description": "Extracted admin:SuperSecret123", '
+        '"finding": {"data": {"endpoint": "/api"}, "title": "SQLi", "description": "SQLi on /api"'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(nested_data_trunc)
+    suffix = required_closing_delimiters(nested_data_trunc)
+    assert suffix == "}}}"
+    recovered = extract_json_object(apply_closing_delimiters(nested_data_trunc, suffix))
+    assert recovered["accepted"] is True
+    assert recovered["data"]["description"] == "Extracted admin:SuperSecret123"
+    assert recovered["data"]["finding"]["title"] == "SQLi"
+
+    # Blocking #3: Multi-object single fenced block must parse all objects and select Cairn envelope.
+    multi_obj_fence = (
+        '```json\n'
+        '{"result": "ok"}\n'
+        '{"accepted": true, "data": {"description": "SQLi found", "findings": [{"title": "SQLi", "severity": "high", "description": "sqli"}]}}\n'
+        '```'
+    )
+    parsed_multi = extract_json_object(multi_obj_fence)
+    assert parsed_multi["accepted"] is True
+    assert parsed_multi["data"]["description"] == "SQLi found"
+    assert len(parsed_multi["data"]["findings"]) == 1
+
+    # Blocking #4 (1 & 2): Trailing prose footnote quoting target {"accepted": false} must NOT override valid full envelope.
+    fenced_plus_footnote = (
+        '```json\n'
+        '{"accepted": true, "data": {"description": "Bypassed auth"}}\n'
+        '```\n'
+        'Note: unauthenticated baseline returned {"accepted": false}.'
+    )
+    bare_plus_footnote = (
+        '{"accepted": true, "data": {"description": "Bypassed auth"}}\n'
+        'Note: unauthenticated baseline returned {"accepted": false}.'
+    )
+    for sample in (fenced_plus_footnote, bare_plus_footnote):
+        parsed = extract_json_object(sample)
+        assert parsed["accepted"] is True
+        assert parsed["data"]["description"] == "Bypassed auth"
+
+    # Standalone explicit rejection with no full accepted envelope still parses as rejection.
+    explicit_reject = 'Cannot proceed.\n{"accepted": false, "reason": "out of scope"}'
+    assert extract_json_object(explicit_reject) == {"accepted": False, "reason": "out of scope"}
+
+
+def test_round7_output_parser_damaged_strings_trailing_footnotes_and_prose_punctuation() -> None:
+    from cairn.dispatcher.output_parser import apply_closing_delimiters, required_closing_delimiters
+
+    # Blocking #1 (1..6): Damaged outer envelope quoting {"accepted": false} or example full envelope inside a string MUST raise.
+    for damaged in (
+        '```json\n{"accepted": true, "data": {"description": "Ran curl -H "Cookie: a=1" and API returned {"accepted": false} on POST", "findings": [{"title": "SQLi", "severity": "critical", "description": "Dumped users"}]}}',
+        'Done testing:\n{"accepted": true, "data": {"description": "Ran curl -H "Cookie: a=1" and API returned {"accepted": false} on POST", "findings": [{"title": "SQLi", "severity": "critical", "description": "Dumped users"}]}}',
+        '```json\n{"result": "ok"}\n{"accepted": true, "data": {"description": "Ran curl -H "Cookie: a=1" and API returned {"accepted": false} on POST"}}\n```',
+        'Report:\n{"data": {"description": "Ran curl -H "X: 1" and API returned {"accepted": false}"}, "accepted": true}',
+        'Report:\n{"accepted": true, "data": {"description": "Found RCE" "note": "baseline returned {"accepted": false} before bypass"}}',
+        'Result:\n{"accepted": true, "data": {"description": "Ran curl -H "X: 1" and docs showed {"accepted": true, "data": {"description": "example"}} then found RCE root:hunter2"}}',
+    ):
+        with pytest.raises(ValueError, match="invalid JSON response"):
+            extract_json_object(damaged)
+
+    # Blocking #2: Truncated outer envelope followed by prose footnote quoting {"accepted": false} MUST raise.
+    trunc_then_footnote = (
+        'Result:\n'
+        '{"accepted": true, "data": {"description": "Found critical SQLi and dumped admin:Pass123"\n'
+        'Note: unauthenticated baseline returned {"accepted": false}.'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(trunc_then_footnote)
+
+    # Blocking #3 (1 & 2): Earlier malformed prose snippet followed by prose comma/label + valid final envelope MUST succeed.
+    prose_comma_valid = (
+        'Previous attempt produced malformed {"accepted": true, "data":\n'
+        'So, {"accepted": true, "data": {"description": "Confirmed SQLi on /login"}}'
+    )
+    assert extract_json_object(prose_comma_valid)["data"]["description"] == "Confirmed SQLi on /login"
+
+    prose_label_valid = (
+        'Previous attempt produced malformed {"accepted": true, "data":\n'
+        'Here is the corrected "output":\n'
+        '{"accepted": true, "data": {"description": "Confirmed SQLi on /login"}}'
+    )
+    assert extract_json_object(prose_label_valid)["data"]["description"] == "Confirmed SQLi on /login"
+
+    # Blocking #3 (3): Earlier malformed prose snippet followed by prose comma + truncated final envelope recovers cleanly.
+    prose_comma_trunc = (
+        'Previous attempt produced malformed {"accepted": true, "data":\n'
+        'So, {"accepted": true, "data": {"description": "Confirmed SQLi on /login"'
+    )
+    suf = required_closing_delimiters(prose_comma_trunc)
+    assert suf == "}}"
+    recovered = extract_json_object(apply_closing_delimiters(prose_comma_trunc, suf))
+    assert recovered == {"accepted": True, "data": {"description": "Confirmed SQLi on /login"}}
+
+    # Companion hardening: bare truncated outer envelope with orphan trailing closing fence recovers cleanly.
+    orphan_fence = '{"accepted": true, "data": {"description": "ok"\n```'
+    assert required_closing_delimiters(orphan_fence) == "}}"
+    assert extract_json_object(apply_closing_delimiters(orphan_fence, "}}")) == {
+        "accepted": True, "data": {"description": "ok"},
+    }
+
+
+def test_round8_output_parser_sequential_fences_and_lexical_nesting() -> None:
+    from cairn.dispatcher.output_parser import apply_closing_delimiters, required_closing_delimiters
+
+    # Blocking #1 (1..4): Damaged/truncated outer envelope quoting example full envelope or literal newline MUST raise.
+    for damaged in (
+        'Here is my analysis:\n{\n  "accepted": true,\n  "data": {\n'
+        '    "description": "The instructions showed "{"accepted": true, "data": {"description": "fake example"}}"\n'
+        '    as the schema, and my real finding is SQLi at /login with admin creds"\n  }\n}',
+        'Here is my analysis:\n{"accepted": true, "data": {"description": "Prompt says "{"accepted": true, "data": {"description": "fake example"}}" and my real finding is RCE',
+        'Result:\n{"accepted": true, "data": {"description": "Saw example:\n{"accepted": true, "data": {"description": "fake"}}\nReal finding: SQLi root creds"}}',
+        'Result:\n{\n  "accepted": true,\n  "data": {\n'
+        '    "description": "Ran curl -H "Cookie: a=1" and docs showed {"accepted": true, "data": {"description": "example"}}\n'
+        '    then found RCE root:hunter2"\n  }\n}',
+    ):
+        with pytest.raises(ValueError, match="invalid JSON response"):
+            extract_json_object(damaged)
+
+    # Blocking #2 (1..4 & 6): Earlier malformed prose snippets MUST NOT reject valid final envelope.
+    for valid_after_prose in (
+        'Earlier draft {"accepted": true, "data": ... was wrong, {"accepted": true, "data": {"description": "Real valid finding"}}',
+        'Ignore malformed {"accepted": true, "data": ...},\n{"accepted": true, "data": {"description": "Real valid finding"}}',
+        'Draft: {"accepted": true, "data": ...\n"result":\n{"accepted": true, "data": {"description": "Real valid finding"}}',
+        'Oops {"accepted": true, "data": broken -> fixed: {"accepted": true, "data": {"description": "Real valid finding"}}',
+        'Note: broken {"accepted": true, "data": ...\nReal output:\n{"accepted": true, "data": {"description": "Real valid finding"}} (fixed missing })',
+    ):
+        parsed = extract_json_object(valid_after_prose)
+        assert parsed["accepted"] is True
+        assert parsed["data"]["description"] == "Real valid finding"
+
+    # Blocking #2 (5): Earlier malformed prose snippet + truncated final envelope recovers cleanly.
+    prose_then_trunc = (
+        'Earlier draft {"accepted": true, "data": ... was wrong,\n'
+        '{"accepted": true, "data": {"description": "Real finding"'
+    )
+    assert required_closing_delimiters(prose_then_trunc) == "}}"
+    assert extract_json_object(apply_closing_delimiters(prose_then_trunc, "}}")) == {
+        "accepted": True, "data": {"description": "Real finding"},
+    }
+
+    # Blocking #3 (1): ```bash block + prose unmatched quote + truncated ```json recovers cleanly.
+    bash_then_trunc = (
+        'Ran:\n```bash\ncurl -s http://target/api\n```\n'
+        'Note: target header had "unmatched\n'
+        '```json\n{"accepted": true, "data": {"description": "Found SQLi"\n```'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(bash_then_trunc)
+    assert required_closing_delimiters(bash_then_trunc) == "}}"
+    assert extract_json_object(apply_closing_delimiters(bash_then_trunc, "}}")) == {
+        "accepted": True, "data": {"description": "Found SQLi"},
+    }
+
+    # Blocking #3 (2): ```bash block + unlabeled fence with truncated unwrapped Decide payload.
+    bash_then_unlabeled = (
+        'Ran:\n```bash\necho ok\n```\nFinal:\n```\n'
+        '{"steps": [{"from": ["origin"], "description": "next"}]\n```'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(bash_then_unlabeled)
+    assert required_closing_delimiters(bash_then_unlabeled) == "}"
+    assert extract_json_object(apply_closing_delimiters(bash_then_unlabeled, "}")) == {
+        "steps": [{"from": ["origin"], "description": "next"}],
+    }
+
+    # Blocking #3 (3): Valid ```json final envelope followed by ```bash curl snippet containing broken JSON.
+    json_then_bash = (
+        '```json\n{"accepted": true, "data": {"description": "Found SQLi"}}\n```\n'
+        'Repro:\n```bash\ncurl -X POST http://t -d \'{"accepted": true, "data": ...\n```'
+    )
+    assert extract_json_object(json_then_bash) == {
+        "accepted": True, "data": {"description": "Found SQLi"},
+    }
+
+    # Blocking #3 (4): Two JSON fences where last fence is truncated unwrapped Decide must NOT return stale Fence 1.
+    stale_then_trunc_decide = (
+        'Old:\n```json\n{"steps": [{"from": ["origin"], "description": "old"}]}\n```\n'
+        'New:\n```json\n{"steps": [{"from": ["origin"], "description": "new"}]\n```'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(stale_then_trunc_decide)
+
+
+def test_round9_output_parser_backslash_info_fences_unclosed_decide_and_non_dict_workers(
+    api_client: TestClient, tmp_path: Path, monkeypatch,
+) -> None:
+    from cairn.dispatcher.output_parser import apply_closing_delimiters, required_closing_delimiters
+
+    # Blocking #1A: Unescaped Windows path backslash / regex / trailing comma / missing comma after number
+    # with nested full {"accepted": true, "data": ...} MUST raise instead of silently stealing inner object.
+    for damaged in (
+        'Done testing:\n{\n  "accepted": true,\n  "data": {\n'
+        '    "description": "Read C:\\inetpub\\wwwroot\\web.config and hit /api/submit",\n'
+        '    "target_response": {"accepted": true, "data": {"message": "Request queued"}},\n'
+        '    "findings": [{"title": "LFI web.config", "severity": "critical", "description": "Dumped SA creds"}]\n  }\n}',
+        'Result:\n{\n  "accepted": true,\n  "data": {\n'
+        '    "description": "Used regex \\d+ and docs showed {"accepted": true, "data": {"description": "example"}} then got RCE",\n'
+        '    "findings": [{"title": "RCE", "severity": "critical", "description": "Root shell"}]\n  }\n}',
+        'Result:\n{\n  "accepted": true,\n  "data": {\n'
+        '    "meta": {"a": 1,},\n'
+        '    "target_response": {"accepted": true, "data": {"message": "Request queued"}}\n  }\n}',
+        'Result:\n{\n  "accepted": true,\n  "data": {\n'
+        '    "status": 200\n    "target_response": {"accepted": true, "data": {"message": "Request queued"}}\n  }\n}',
+    ):
+        with pytest.raises(ValueError, match="invalid JSON response"):
+            extract_json_object(damaged)
+
+    # Blocking #1B: Earlier broken draft with raw newline + valid final envelope + trailing prose balanced JSON MUST succeed.
+    draft_valid_trailing_prose_json = (
+        'First draft had raw newline: {"accepted": true, "data": {"description": "line1\nline2"\n'
+        'Final answer:\n'
+        '{"accepted": true, "data": {"description": "Real finding"}}\n'
+        'Target returned {"status": "ok"} earlier.'
+    )
+    assert extract_json_object(draft_valid_trailing_prose_json) == {
+        "accepted": True, "data": {"description": "Real finding"},
+    }
+
+    # Blocking #2: CommonMark info string with spaces & 4-backtick fences must mask cleanly and never corrupt recovery.
+    json_then_info_bash = (
+        '```json\n{"accepted": true, "data": {"description": "Found SQLi"}}\n```\n'
+        '```bash # repro\ncurl -X POST http://t -d \'{"accepted": true, "data": ...\n```'
+    )
+    assert extract_json_object(json_then_info_bash) == {
+        "accepted": True, "data": {"description": "Found SQLi"},
+    }
+    json_then_4tick_bash = (
+        '```json\n{"accepted": true, "data": {"description": "Found SQLi"}}\n```\n'
+        '````bash\ncurl -X POST http://t -d \'{"accepted": true, "data": ...\n````'
+    )
+    assert extract_json_object(json_then_4tick_bash) == {
+        "accepted": True, "data": {"description": "Found SQLi"},
+    }
+    info_bash_then_trunc_json = (
+        '```bash # step 1\ncurl -s http://target/api\n```\n'
+        'Note: target header had "unmatched\n'
+        '```json\n{"accepted": true, "data": {"description": "Found SQLi"\n```'
+    )
+    assert required_closing_delimiters(info_bash_then_trunc_json) == "}}"
+    assert extract_json_object(apply_closing_delimiters(info_bash_then_trunc_json, "}}")) == {
+        "accepted": True, "data": {"description": "Found SQLi"},
+    }
+
+    # Blocking #3: Earlier closed Decide fence + trailing UNCLOSED truncated Decide fence MUST raise, never return stale Fence 1.
+    unclosed_trailing_decide = (
+        'Old:\n```json\n{"steps": [{"from": ["origin"], "description": "old"}]}\n```\n'
+        'New:\n```json\n{"steps": [{"from": ["f001"], "description": "new"}]'
+    )
+    with pytest.raises(ValueError, match="invalid JSON response"):
+        extract_json_object(unclosed_trailing_decide)
+    assert required_closing_delimiters(unclosed_trailing_decide) == "}"
+
+    # Blocking #4: Non-dict workers entry in raw YAML returns 422 / {ok: false}, NEVER HTTP 500 AttributeError.
+    cfg_path = tmp_path / "dispatch.yaml"
+    cfg_path.write_text(
+        "server: http://127.0.0.1:8000\nworkers:\n  - name: w1\n    type: pi\n    env:\n      PI_API_KEY: sk-real\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CAIRN_DISPATCH_CONFIG", str(cfg_path))
+    incomplete_yaml = "server: http://127.0.0.1:8000\nworkers:\n  - name: w1\n    type: pi\n  - \n"
+    put_resp = api_client.put("/api/workers/config", json={"config": incomplete_yaml})
+    assert put_resp.status_code == 422
+    test_resp = api_client.post("/api/workers/config/test", json={"config": incomplete_yaml})
+    assert test_resp.status_code == 200
+    assert test_resp.json()["ok"] is False
+
+
+def test_round10_no_server_env_exfiltration_and_no_500_on_malformed_yaml_or_commit(
+    api_client: TestClient, tmp_path: Path, monkeypatch,
+) -> None:
+    import os
+
+    sentinel_secret = os.environ["CAIRN_INTERNAL_TOKEN"]
+    monkeypatch.setenv("PI_API_KEY", "sk-ENV-EXFIL-77777")
+    cfg_path = tmp_path / "dispatch.yaml"
+    cfg_path.write_text(
+        "server: http://127.0.0.1:8000\n"
+        "runtime:\n  execution: container\n  interval: 2\n  max_workers: 4\n  max_running_projects: 1\n"
+        "  max_project_workers: 4\n  prompt_group: default\n"
+        "container:\n  image: rabbit:latest\n  name_prefix: test-\n  network_mode: host\n  completed_action: stop\n"
+        "tasks:\n  decide:\n    timeout: 300\n    max_steps: 4\n  execute:\n    timeout: 1800\n"
+        "workers:\n  - name: w1\n    type: pi\n    enabled: true\n    task_types: [decide, execute]\n"
+        "    max_running: 1\n    priority: 0\n    env:\n      PI_MODEL: gpt-4o\n"
+        "      PI_BASE_URL: https://api.example.test/v1\n      PI_API_KEY: '${PI_API_KEY}'\n"
+        "      PI_PROVIDER_API: openai-completions\n      PI_MODEL_CONTEXT_WINDOW: '${PI_CTX_WIN}'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CAIRN_DISPATCH_CONFIG", str(cfg_path))
+
+    # Blocking #1A: ${CAIRN_INTERNAL_TOKEN} in worker name MUST NOT expand server env
+    probe1 = api_client.post("/api/workers/config/test", json={
+        "worker": {
+            "name": "${CAIRN_INTERNAL_TOKEN}",
+            "type": "pi",
+            "task_types": ["decide"],
+            "max_running": 1,
+            "priority": 0,
+            "env": {"PI_MODEL_CONTEXT_WINDOW": "${PI_CTX_WIN}"},
+        },
+    })
+    assert probe1.status_code == 200
+    assert sentinel_secret not in probe1.text
+    assert probe1.json()["worker_name"] == "${CAIRN_INTERNAL_TOKEN}"
+
+    # Blocking #1B: ${CAIRN_INTERNAL_TOKEN} in MOCK_DECIDE error MUST NOT expand server env
+    probe2 = api_client.post("/api/workers/config/test", json={
+        "worker": {
+            "name": "probe",
+            "type": "mock",
+            "task_types": ["decide"],
+            "max_running": 1,
+            "priority": 0,
+            "env": {"MOCK_DECIDE": '{"delay":[0,1],"outcomes":{"${CAIRN_INTERNAL_TOKEN}":1.0}}'},
+        },
+    })
+    assert probe2.status_code == 200
+    assert probe2.json()["ok"] is False
+    assert sentinel_secret not in probe2.text
+
+    # Blocking #1C: PUT /api/workers/config 422 MUST NOT expand ${PI_API_KEY} from os.environ
+    bad_put = api_client.put("/api/workers/config", json={
+        "workers": [{
+            "name": "${PI_API_KEY}",
+            "type": "pi",
+            "task_types": ["decide"],
+            "max_running": 1,
+            "priority": 0,
+            "env": {"PI_MODEL_CONTEXT_WINDOW": "not-an-int"},
+        }],
+    })
+    assert bad_put.status_code == 422
+    assert "sk-ENV-EXFIL-77777" not in bad_put.text
+
+    # Blocking #2A: Unhashable worker name or task_types entry in raw YAML returns 422 / {ok: false}, NOT 500
+    for bad_yaml in (
+        "server: http://127.0.0.1:8000\nworkers:\n  - name: [a, b]\n    type: pi\n",
+        "server: http://127.0.0.1:8000\nworkers:\n  - name: w1\n    type: pi\n    task_types: [{a: 1}]\n",
+        "server: http://127.0.0.1:8000\nworkers:\n  - name: w1\n    type: pi\n    task_types: 123\n",
+    ):
+        assert api_client.put("/api/workers/config", json={"config": bad_yaml}).status_code == 422
+        r_test = api_client.post("/api/workers/config/test", json={"config": bad_yaml})
+        assert r_test.status_code == 200 and r_test.json()["ok"] is False
+
+    # Blocking #2B: Malformed non-string IDs in /decide/commit return 422, NEVER 500
+    pid = _make_project(api_client)["project"]["id"]
+    for bad_commit in (
+        {"worker": "planner", "steps": [{"from": [["origin"]], "description": "step2"}]},
+        {"worker": "planner", "steps": [{"from": ["origin"], "description": "step2", "goal_id": ["g001"]}]},
+        {"worker": "planner", "step_updates": [{"id": {"bad": 1}, "action": "abandon"}]},
+        {"worker": "planner", "sub_goals": [{"action": "delete", "id": ["g001"]}]},
+        {"worker": "planner", "sub_goals": [{"action": "create", "description": "sub", "parent_goal_id": ["g001"]}]},
+    ):
+        resp = api_client.post(f"/projects/{pid}/decide/commit", json=bad_commit)
+        assert resp.status_code == 422, f"expected 422 for {bad_commit}, got {resp.status_code}: {resp.text}"
+
+
+def test_round11_config_non_string_keys_nan_mock_unexpanded_pi_int_and_tooluse_rc0(
+    api_client: TestClient, tmp_path: Path, monkeypatch,
+) -> None:
+    from cairn.dispatcher.config import WorkerConfig
+    from cairn.dispatcher.tasks import execute as execute_module
+
+    cfg_path = tmp_path / "dispatch.yaml"
+    cfg_path.write_text(
+        "server: http://127.0.0.1:8000\n"
+        "runtime:\n  execution: container\n  interval: 2\n  max_workers: 4\n  max_running_projects: 1\n"
+        "  max_project_workers: 4\n  prompt_group: default\n"
+        "container:\n  image: rabbit:latest\n  name_prefix: test-\n  network_mode: host\n  completed_action: stop\n"
+        "tasks:\n  decide:\n    timeout: 300\n    max_steps: 4\n  execute:\n    timeout: 1800\n"
+        "workers:\n  - name: w1\n    type: pi\n    enabled: true\n    task_types: [decide, execute]\n"
+        "    max_running: 1\n    priority: 0\n    env:\n      PI_MODEL: gpt-4o\n"
+        "      PI_BASE_URL: https://api.example.test/v1\n      PI_API_KEY: sk-x\n"
+        "      PI_PROVIDER_API: openai-completions\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CAIRN_DISPATCH_CONFIG", str(cfg_path))
+
+    # Blocking #1: Non-string YAML keys in tasks.execute return 422 / {ok: false}, NEVER HTTP 500
+    bad_exec_yaml = (
+        "server: http://127.0.0.1:8000\n"
+        "runtime:\n  execution: container\n  interval: 2\n  max_workers: 4\n  max_running_projects: 1\n"
+        "  max_project_workers: 4\n  prompt_group: default\n"
+        "container:\n  image: rabbit:latest\n  name_prefix: test-\n  network_mode: host\n  completed_action: stop\n"
+        "tasks:\n  decide:\n    timeout: 300\n  execute:\n    timeout: 60\n    1: 2\n    foo: 3\n"
+        "workers:\n  - name: w1\n    type: mock\n    task_types: [decide]\n    max_running: 1\n    priority: 0\n"
+    )
+    assert api_client.put("/api/workers/config", json={"config": bad_exec_yaml}).status_code == 422
+    t1 = api_client.post("/api/workers/config/test", json={"config": bad_exec_yaml})
+    assert t1.status_code == 200 and t1.json()["ok"] is False
+
+    # Blocking #2: NaN / Infinity in MOCK_DECIDE delay or probability returns 422 / {ok: false}, NEVER HTTP 500
+    for bad_mock_env in (
+        '{"delay":[0,1],"outcomes":{"steps":"NaN"}}',
+        '{"delay":[0,1],"outcomes":{"steps":"sNaN"}}',
+        '{"delay":["NaN",1],"outcomes":{"steps":1.0}}',
+        '{"delay":[0,"Infinity"],"outcomes":{"steps":1.0}}',
+    ):
+        t_mock = api_client.post("/api/workers/config/test", json={
+            "worker": {
+                "name": "m1",
+                "type": "mock",
+                "task_types": ["decide"],
+                "max_running": 1,
+                "priority": 0,
+                "env": {"MOCK_DECIDE": bad_mock_env},
+            }
+        })
+        assert t_mock.status_code == 200 and t_mock.json()["ok"] is False
+
+    # Blocking #3: Unexpanded optional ${VAR} int placeholder in PiDriver._models_json falls back cleanly without crashing
+    worker_cfg = WorkerConfig(
+        name="pi-placeholder",
+        type="pi",
+        task_types=["execute"],
+        max_running=1,
+        priority=0,
+        env={
+            "PI_MODEL": "gpt-4o",
+            "PI_BASE_URL": "https://api.example.test/v1",
+            "PI_API_KEY": "sk-test",
+            "PI_PROVIDER_API": "openai-completions",
+            "PI_MODEL_CONTEXT_WINDOW": "${UNSET_CTX_WIN}",
+            "PI_MODEL_MAX_TOKENS": "${UNSET_MAX_TOK}",
+        },
+    )
+    models_doc = json.loads(PiDriver._models_json(worker_cfg))
+    model_entry = models_doc["providers"]["cairn"]["models"][0]
+    assert "contextWindow" not in model_entry
+    assert "maxTokens" not in model_entry
+
+    # Blocking #4: Normal returncode==0 exit on stopReason=="toolUse" MUST NOT conclude Step as raw narrative Fact
+    tooluse_stdout = (
+        '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse",'
+        '"content":[{"type":"text","text":"Let me now scan /admin and test SQL injection payloads against the login endpoint."}]}}\n'
+    )
+    pi_driver = PiDriver(local=False)
+    answer = pi_driver.extract_response_text(tooluse_stdout, "")
+    with pytest.raises(ValueError):
+        execute_module._parse_or_recover_execute_answer(
+            pi_driver,
+            object(),
+            "ctr-1",
+            worker_cfg,
+            {},
+            None,
+            SimpleNamespace(session=None),
+            ProcessResult(returncode=0, stdout=tooluse_stdout, stderr=""),
+            answer,
+            lambda: None,
+            None,
+            "proj_1",
+            "s001",
+        )

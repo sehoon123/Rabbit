@@ -126,7 +126,7 @@ test("project trace, inspector, and campaign chrome use complete bilingual keys"
     .map(([, key]) => key));
   for (const key of [
     "trace.listLoadFailed", "trace.documentLoadFailed", "trace.warning", "trace.exitCode", "trace.toolCount",
-    "inspector.details", "inspector.sections", "inspector.claimStep", "inspector.stepReleased", "inspector.sourceEvidence",
+    "inspector.details", "inspector.sections", "inspector.reviveStep", "inspector.stepRevived", "inspector.sourceEvidence",
     "scope.goalCompletion", "scope.reviewScope", "scope.unverified", "projects.campaignHeading",
     "projects.campaignUnavailableHelp", "campaign.signals",
   ]) assert.ok(keys.has(key), `missing L3 chrome key: ${key}`);

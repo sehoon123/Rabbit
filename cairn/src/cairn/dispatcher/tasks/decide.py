@@ -94,6 +94,121 @@ def validate_mutations_against_graph(mutations: dict, project) -> None:
             raise GraphValidationError("step_update_references_unknown_step")
 
 
+def _salvage_mutations_against_graph(
+    mutations: dict, project, *, open_steps_empty: bool,
+) -> dict:
+    """Keep every valid graph mutation instead of discarding an entire Decide batch
+    over a single hallucinated ID; still raises GraphValidationError when nothing
+    valid can be salvaged for an invalid single-item batch.
+    """
+    facts = {fact.id for fact in project.facts}
+    goals = {goal.id: goal for goal in project.goals}
+    steps = {step.id: step for step in project.steps}
+
+    # First check if the batch is already completely clean.
+    try:
+        validate_mutations_against_graph(mutations, project)
+        return mutations
+    except GraphValidationError as first_exc:
+        valid_sub_goals: list[dict] = []
+        deleted_goal_ids: set[str] = set()
+        # Two-pass sub_goals salvage: collect valid deletions before validating creations.
+        for item in mutations.get("sub_goals", []):
+            if item.get("action") == "delete":
+                goal = goals.get(item["id"])
+                if goal is not None and getattr(goal, "parent_goal_id", None) is not None:
+                    deleted_goal_ids.add(item["id"])
+                    valid_sub_goals.append(item)
+        for item in mutations.get("sub_goals", []):
+            if item.get("action") != "delete":
+                parent_id = item.get("parent_goal_id")
+                if not parent_id or (
+                    parent_id in goals and goals[parent_id].status == "active" and parent_id not in deleted_goal_ids
+                ):
+                    valid_sub_goals.append(item)
+
+        valid_steps: list[dict] = []
+        for item in mutations.get("steps", []):
+            known_from = [fid for fid in item["from"] if fid in facts]
+            if not known_from:
+                # Only salvage multi-step batches; if every step had unknown facts, surface the validation error.
+                continue
+            cleaned = dict(item)
+            cleaned["from"] = known_from
+            goal_id = cleaned.get("goal_id")
+            if goal_id and (
+                goal_id not in goals or goals[goal_id].status != "active" or goal_id in deleted_goal_ids
+            ):
+                cleaned["goal_id"] = None
+            valid_steps.append(cleaned)
+
+        valid_updates = [item for item in mutations.get("step_updates", []) if item["id"] in steps]
+
+        salvaged: dict = {}
+        if valid_steps:
+            salvaged["steps"] = valid_steps
+        if valid_updates:
+            salvaged["step_updates"] = valid_updates
+        if valid_sub_goals:
+            salvaged["sub_goals"] = valid_sub_goals
+
+        if not salvaged or (open_steps_empty and not valid_steps):
+            raise first_exc
+        LOG.warning(
+            "decide salvaged partial valid mutations project=%s reason=%s",
+            project.project.id, first_exc.code,
+        )
+        return salvaged
+
+
+def _filter_unsafe_in_flight_abandons(mutations: dict, project) -> dict:
+    """Prevent Decide from prematurely SIGKILLing healthy, actively-running workers.
+
+    Decide only sees graph Facts (not live worker terminal output), so abandoning a
+    healthy claimed step mid-exploit destroys 15-25+ minutes of active work and leaves
+    an orphaned abandoned P1/P2/P3 node. Unclaimed steps, retry-capped steps, steps
+    that have already failed repeatedly (failure_count >= 2), and steps belonging to a
+    deleted sub-goal may still be abandoned freely.
+    """
+    updates = mutations.get("step_updates")
+    if not updates:
+        return mutations
+    steps_by_id = {step.id: step for step in project.steps}
+    deleted_goal_ids = {
+        item.get("id")
+        for item in mutations.get("sub_goals", [])
+        if item.get("action") == "delete" and item.get("id")
+    }
+    kept_updates: list[dict] = []
+    skipped = False
+    for item in updates:
+        if item.get("action") == "abandon":
+            step = steps_by_id.get(item.get("id"))
+            if (
+                step is not None
+                and getattr(step, "worker", None) is not None
+                and getattr(step, "to", None) is None
+                and not getattr(step, "abandoned", False)
+                and (getattr(step, "failure_count", None) or 0) < 2
+                and getattr(step, "goal_id", None) not in deleted_goal_ids
+            ):
+                LOG.info(
+                    "decide skipped abandoning healthy in-flight step project=%s step=%s worker=%s",
+                    project.project.id, step.id, step.worker,
+                )
+                skipped = True
+                continue
+        kept_updates.append(item)
+    if not skipped:
+        return mutations
+    filtered = dict(mutations)
+    if kept_updates:
+        filtered["step_updates"] = kept_updates
+    else:
+        filtered.pop("step_updates", None)
+    return filtered
+
+
 def _invoke(
     manager, project_id, worker, command, timeout, heartbeat_callback, cancellation=None,
 ):
@@ -102,19 +217,20 @@ def _invoke(
         manager.write_text_file(container, file_path, file_content)
     watch_dir = getattr(command, "watch_dir", None)
     env = {**dict(worker.env), **(getattr(command, "env", None) or {})}
+    # Always honor the configured decide timeout in both container and local modes.
     process = manager.build_exec_process(
         container,
         env,
         command.argv,
-        timeout_seconds=DECIDE_MAX_SECONDS if watch_dir is not None else timeout,
+        timeout_seconds=timeout,
         heartbeat_callback=heartbeat_callback,
         no_progress_seconds=DECIDE_NO_PROGRESS_SECONDS,
         watch_dir=watch_dir,
     )
-    process.start()
     if cancellation is not None:
         cancellation.attach_process(process)
-    return process.communicate(timeout=None if watch_dir is not None else timeout + 15)
+    process.start()
+    return process.communicate(timeout=timeout + 15 if timeout is not None else None)
 
 
 def run_decide_task(
@@ -122,7 +238,25 @@ def run_decide_task(
 ) -> str:
     release_status = "failed"
     try:
-        open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
+        active_goal_ids = {goal.id for goal in project.goals if goal.status == "active"}
+        open_steps = [
+            step for step in project.steps
+            if step.to is None
+            and not step.abandoned
+            and (getattr(step, "goal_id", None) is None or step.goal_id in active_goal_ids)
+        ]
+        recovery_attempts = getattr(
+            getattr(getattr(config, "tasks", None), "execute", None),
+            "recovery_attempts",
+            3,
+        )
+        # Retry-capped unclaimed steps will never auto-run; if no steps are either
+        # running or eligible for dispatch, Decide must not return an empty no-op.
+        active_open_steps = [
+            step for step in open_steps
+            if step.worker is not None
+            or (getattr(step, "failure_count", None) or 0) < recovery_attempts
+        ]
         prompt = render_prompt(load_prompt(config.runtime.prompt_group, "decide.md"), {
             "decision_context_ref": json.dumps(graph) if config.runtime.prompt_group == "mock" else graph,
             "graph_yaml": graph,
@@ -180,7 +314,7 @@ def run_decide_task(
                 return "failed"
             kind, data = validate_decide_payload(
                 parse_json_output(answer),
-                open_steps_empty=not open_steps, max_steps=config.tasks.decide.max_steps,
+                open_steps_empty=not active_open_steps, max_steps=config.tasks.decide.max_steps,
             )
             if kind == "rejected":
                 release_status = "cancelled"
@@ -197,7 +331,20 @@ def run_decide_task(
                     release_status = "succeeded"
                 return "failed" if failed else "success"
             mutations = data if kind == "mutations" else ({kind: data[kind]} if data and kind in data else {})
-            validate_mutations_against_graph(mutations, project)
+            mutations = _salvage_mutations_against_graph(
+                mutations, project, open_steps_empty=not active_open_steps,
+            )
+            mutations = _filter_unsafe_in_flight_abandons(mutations, project)
+            if mutations and callable(getattr(client, "commit_decide", None)):
+                commit_resp = client.commit_decide(
+                    project.project.id, worker.name, mutations, identity=identity,
+                )
+                if _mutation_failed(
+                    commit_resp, project.project.id, "commit_decide", goal_id="-",
+                ):
+                    return "failed"
+                release_status = "succeeded"
+                return "success"
             for index, item in enumerate(mutations.get("steps", [])):
                 response = client.create_step(
                     project.project.id, item["from"], item["description"], worker.name,
@@ -247,10 +394,8 @@ def run_decide_task(
             )
             return "failed"
         except (ValueError, KeyError, TypeError) as exc:
-            # Deliberately no str(exc): the driver embeds worker stderr in a
-            # ValueError and the payload contract echoes unexpected model keys,
-            # so the message text is not safe to log. The type is enough to tell
-            # a parse failure from a schema rejection.
+            # Keep logs bounded and avoid echoing raw worker stderr/secrets, while
+            # logging the exception class so parse vs schema failures stay distinct.
             LOG.warning(
                 "decide output rejected project=%s reason=%s",
                 project.project.id, type(exc).__name__,

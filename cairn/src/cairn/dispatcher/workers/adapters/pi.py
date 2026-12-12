@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from cairn.dispatcher.config import WorkerConfig
+from cairn.dispatcher.config import WorkerConfig, _ENV_PLACEHOLDER_RE
 from cairn.dispatcher.workers.base import DriverResult, WorkerDriver
 
 
@@ -105,19 +105,20 @@ class PiDriver(WorkerDriver):
         models_path = os.path.join(agent_dir, "models.json")
         self._write_private_file(models_path, self._models_json(worker))
 
+        is_execute = "bash" in tools.split(",")
         argv = [
             *self._local_command_argv(worker),
             "--provider", "cairn",
             "--model", env["PI_MODEL"],
             "--mode", "json",
             "--session-dir", session_dir,
-            "--no-extensions", "--no-skills", "--no-prompt-templates",
-            "--no-themes", "--no-context-files",
+            "--no-extensions", "--no-prompt-templates", "--no-themes",
+            *([] if is_execute else ["--no-skills", "--no-context-files"]),
             "--tools", tools,
         ]
         if session:
             argv.extend(["--session", session])
-        if "bash" in tools.split(","):
+        if is_execute:
             argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
         argv.extend(["-p", prompt])
 
@@ -129,16 +130,20 @@ class PiDriver(WorkerDriver):
         """Local mode without custom provider: use pi's own host configuration."""
         session_dir = self._session_dir(worker, local=True)
         self._ensure_private_directory(session_dir)
+        is_execute = "bash" in tools.split(",")
         pi_argv = [
             "--mode", "json",
             "--session-dir", session_dir,
-            "--no-extensions", "--no-skills", "--no-prompt-templates",
-            "--no-themes", "--no-context-files",
+            "--no-extensions", "--no-prompt-templates", "--no-themes",
+            *([] if is_execute else ["--no-skills", "--no-context-files"]),
             "--tools", tools,
         ]
+        model = (worker.env.get("PI_MODEL") or "").strip()
+        if model:
+            pi_argv.extend(["--model", model])
         if session:
             pi_argv.extend(["--session", session])
-        if "bash" in tools.split(","):
+        if is_execute:
             pi_argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
         pi_argv.extend(["-p", prompt])
         return [*self._local_command_argv(worker), *pi_argv]
@@ -220,26 +225,34 @@ class PiDriver(WorkerDriver):
         response = "\n".join(parts).strip()
         if not response:
             raise ValueError(f"Pi returned no assistant text (stopReason={stop_reason or 'unknown'})")
-        if stop_reason in {"length", "toolUse", "aborted"}:
-            raise ValueError(f"Pi response is not a completed answer (stopReason={stop_reason})")
+        if stop_reason == "aborted":
+            raise ValueError(f"Pi response was aborted (stopReason={stop_reason})")
         return response
 
     def _wrap_with_models(self, worker: WorkerConfig, pi_argv: list[str], *, tools: str) -> list[str]:
-        script = (
-            'agent_dir="$1"\n'
-            "shift 1\n"
-            'mkdir -p "$agent_dir"\n'
-            'mkdir -p "$agent_dir/sessions"\n'
-            'exec env PI_CODING_AGENT_DIR="$agent_dir" pi "$@"\n'
-        )
-        argv = [
-            "--no-extensions", "--no-skills", "--no-prompt-templates",
-            "--no-themes", "--no-context-files",
-        ]
-        argv.extend(["--tools", tools])
-        if "bash" in tools.split(","):
-            # The timeout extension is baked into the worker image at a fixed path.
-            argv.extend(["-e", "/opt/cairn/pi_tool_timeout.mjs"])
+        is_execute = "bash" in tools.split(",")
+        if is_execute:
+            script = (
+                'agent_dir="$1"\n'
+                "shift 1\n"
+                'mkdir -p "$agent_dir" "$agent_dir/sessions"\n'
+                'if [ -f /opt/cairn/pi_tool_timeout.mjs ]; then\n'
+                '  exec env PI_CODING_AGENT_DIR="$agent_dir" pi -e /opt/cairn/pi_tool_timeout.mjs "$@"\n'
+                'fi\n'
+                'exec env PI_CODING_AGENT_DIR="$agent_dir" pi "$@"\n'
+            )
+            argv = ["--no-extensions", "--no-prompt-templates", "--no-themes", "--tools", tools]
+        else:
+            script = (
+                'agent_dir="$1"\n'
+                "shift 1\n"
+                'mkdir -p "$agent_dir" "$agent_dir/sessions"\n'
+                'exec env PI_CODING_AGENT_DIR="$agent_dir" pi "$@"\n'
+            )
+            argv = [
+                "--no-extensions", "--no-skills", "--no-prompt-templates",
+                "--no-themes", "--no-context-files", "--tools", tools,
+            ]
         return [
             "/bin/sh", "-lc", script, "--",
             self._agent_dir(worker, local=False),
@@ -314,10 +327,10 @@ class PiDriver(WorkerDriver):
             "name": env["PI_MODEL"],
         }
         context_window = (env.get("PI_MODEL_CONTEXT_WINDOW") or "").strip()
-        if context_window:
+        if context_window and _ENV_PLACEHOLDER_RE.fullmatch(context_window) is None:
             model["contextWindow"] = int(context_window)
         max_tokens = (env.get("PI_MODEL_MAX_TOKENS") or "").strip()
-        if max_tokens:
+        if max_tokens and _ENV_PLACEHOLDER_RE.fullmatch(max_tokens) is None:
             model["maxTokens"] = int(max_tokens)
         if env.get("PI_MODEL_REASONING", "").lower() in {"1", "true", "yes"}:
             model["reasoning"] = True

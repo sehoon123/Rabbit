@@ -3,6 +3,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 import json
 import logging
+import math
 import os
 import re
 from importlib import resources
@@ -102,6 +103,8 @@ class ExecuteTaskConfig(BaseModel):
     def drop_unknown_keys(cls, value: Any) -> Any:
         if not isinstance(value, dict):
             return value
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError("execute task config keys must be strings")
         allowed = {"timeout", "recovery_attempts"}
         legacy = {"format_retries", "conclude_timeout", "conclude_reserve_seconds"}
         deprecated = sorted(set(value) & legacy)
@@ -215,14 +218,17 @@ class WorkerConfig(BaseModel):
     @classmethod
     def validate_task_types(cls, value):
         # One-way config migration. Runtime state only ever sees decide/execute.
-        if isinstance(value, list):
-            migrated: list[str] = []
-            mapping = {"reason": ("decide",), "explore": ("execute",), "bootstrap": ("decide", "execute")}
-            for item in value:
-                for canonical in mapping.get(item, (item,)):
-                    if canonical not in migrated:
-                        migrated.append(canonical)
-            value = migrated
+        if not isinstance(value, list):
+            raise ValueError("task_types must be a list")
+        migrated: list[str] = []
+        mapping = {"reason": ("decide",), "explore": ("execute",), "bootstrap": ("decide", "execute")}
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("task_types entries must be strings")
+            for canonical in mapping.get(item, (item,)):
+                if canonical not in migrated:
+                    migrated.append(canonical)
+        value = migrated
         if not value:
             raise ValueError("task_types must not be empty")
         if len(set(value)) != len(value):
@@ -346,6 +352,8 @@ def _expand_env_placeholders(value: Any) -> Any:
 def _validate_optional_positive_int_env(worker_name: str, env: dict[str, str], key: str) -> None:
     value = env.get(key)
     if value is None or not value.strip():
+        return
+    if _ENV_PLACEHOLDER_RE.fullmatch(value.strip()) is not None:
         return
     try:
         parsed = int(value)
@@ -483,8 +491,8 @@ def _coerce_mock_seconds(worker_name: str, key: str, value: Any) -> float:
         parsed = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"worker {worker_name} {key} must be a number") from exc
-    if parsed < 0:
-        raise ValueError(f"worker {worker_name} {key} must be non-negative")
+    if not math.isfinite(parsed) or parsed < 0:
+        raise ValueError(f"worker {worker_name} {key} must be a finite non-negative number")
     return parsed
 
 
@@ -494,6 +502,6 @@ def _parse_mock_probability(worker_name: str, phase_key: str, outcomes: dict[str
         value = Decimal(str(raw))
     except InvalidOperation as exc:
         raise ValueError(f"worker {worker_name} {phase_key}.outcomes.{outcome} must be a decimal probability") from exc
-    if value < 0 or value > 1:
+    if not value.is_finite() or value < 0 or value > 1:
         raise ValueError(f"worker {worker_name} {phase_key}.outcomes.{outcome} must be between 0 and 1")
     return value

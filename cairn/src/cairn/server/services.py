@@ -117,8 +117,9 @@ def project_meta(row: sqlite3.Row) -> ProjectMeta:
             worker=row["decide_worker"], trigger=row["decide_trigger"],
             started_at=row["decide_started_at"], last_heartbeat_at=row["decide_last_heartbeat_at"],
         )
+    mode = row["mode"] if "mode" in row.keys() else None
     return ProjectMeta(
-        id=row["id"], title=row["title"], status=row["status"],
+        id=row["id"], title=row["title"], status=row["status"], mode=mode,
         project_epoch=row["project_epoch"], bootstrap_enabled=bool(row["bootstrap_enabled"]),
         created_at=row["created_at"], decide=decide,
     )

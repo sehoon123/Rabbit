@@ -175,15 +175,15 @@ def test_starvation_dispatches_decide_after_unchanged_signature_and_obeys_cooldo
     loop._dispatch()
     assert loop.client.decide_claims == 0
 
-    now[0] = 300.0
+    now[0] = float(loop_module.STARVATION_NO_PROGRESS_SECS)
     loop._dispatch()
     assert loop.client.decide_claims == 1
-    assert loop._last_starvation_at["project-1"] == 300.0
+    assert loop._last_starvation_at["project-1"] == float(loop_module.STARVATION_NO_PROGRESS_SECS)
 
     future = next(iter(loop.futures))
     future.set_result("success")
     loop._reap()
-    now[0] = 301.0
+    now[0] = float(loop_module.STARVATION_NO_PROGRESS_SECS) + 1.0
     loop._dispatch()
     assert loop.client.decide_claims == 1
 

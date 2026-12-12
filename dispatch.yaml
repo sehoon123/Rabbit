@@ -2,7 +2,6 @@ server: http://rabbit-pentest-server:8000
 
 common_env:
   PI_MODEL: deepseek/deepseek-flash
-  CAIRN_BASH_TIMEOUT_SECONDS: '45'
 
 runtime:
   execution: local
@@ -19,7 +18,7 @@ runtime:
 tasks:
   decide:
     timeout: 900
-    max_steps: 3
+    max_steps: 8
   execute:
     timeout: 1800
 
@@ -27,7 +26,9 @@ container:
   image: rabbit-pentest-worker:pi-0.84.4-jdk
   network_mode: host
   completed_action: stop
-  cap_add: []
+  cap_add:
+    - NET_RAW
+    - NET_ADMIN
   name_prefix: rabbit-pentest-dispatch-
   startup_name_prefix: rabbit-pentest-startup-healthcheck-
   extra_hosts:
