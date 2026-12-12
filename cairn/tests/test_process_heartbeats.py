@@ -216,3 +216,60 @@ def test_managed_process_watchdog_terminates_after_no_progress(monkeypatch) -> N
     assert result.timed_out is True
     assert result.no_progress is True
     assert result.returncode != 0
+
+
+def test_managed_process_cancel_kills_tagged_tree_and_wakes_immediately() -> None:
+    import threading
+
+    created_envs: list[dict] = []
+    exec_commands: list[list[str]] = []
+    started = threading.Event()
+    killed = threading.Event()
+
+    class _CancellableExecApi:
+        def exec_create(self, container_id, cmd, **kwargs):
+            created_envs.append(dict(kwargs.get("environment") or {}))
+            return {"Id": "exec-cancel"}
+
+        def exec_start(self, *args, **kwargs):
+            started.set()
+            killed.wait(timeout=5.0)
+            if False:
+                yield None
+
+        def exec_inspect(self, exec_id):
+            if killed.is_set():
+                return {"Running": False, "ExitCode": 137}
+            return {"Running": True, "Pid": 999999, "ExitCode": None}
+
+    api = _CancellableExecApi()
+
+    def _exec_run(cmd, **kwargs):
+        exec_commands.append(list(cmd))
+        killed.set()
+        return SimpleNamespace(exit_code=0)
+
+    container = SimpleNamespace(
+        id="container-1", name="c1", exec_run=_exec_run, client=SimpleNamespace(api=api),
+    )
+    process = ManagedProcess(container, ["slow-worker"], {"FOO": "bar"}, no_progress_seconds=60.0)
+    process.start()
+    assert started.wait(timeout=1.0)
+
+    t0 = time.monotonic()
+    canceller = threading.Timer(0.02, lambda: process.cancel("project completed"))
+    canceller.start()
+    try:
+        result = process.communicate(timeout=60.0)
+    finally:
+        canceller.cancel()
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 1.0
+    assert result.cancelled is True
+    assert result.cancel_reason == "project completed"
+    assert len(created_envs) == 1
+    tag = created_envs[0]["CAIRN_EXEC_TAG"]
+    assert tag
+    assert any(tag in cmd for cmd in exec_commands)
+    assert all("999999" not in " ".join(cmd) for cmd in exec_commands)

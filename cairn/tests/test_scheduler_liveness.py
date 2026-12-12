@@ -514,3 +514,68 @@ def test_completed_project_cleanup_is_cached_until_project_reopens() -> None:
     status[0] = "completed"
     loop._dispatch()
     assert len(loop.manager.calls) == 4
+
+
+def test_decide_does_not_self_trigger_on_newly_created_open_steps(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="origin", description="initial fact")],
+        steps=[],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+        findings=[],
+    )
+    loop = _loop(project, task_type="decide")
+
+    # Initial Decide runs because no open steps exist.
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()
+
+    # Decide created s001 and a worker immediately claimed it (dispatchable is empty).
+    project.steps.append(SimpleNamespace(
+        id="s001", to=None, abandoned=False, worker="execute-worker", priority=1,
+        created_at="2026-01-01T00:00:01Z", failure_count=None, failure_reason=None,
+    ))
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+    # Once s001 concludes with a real Fact, Decide triggers once again.
+    project.steps[0].to = "f001"
+    project.facts.append(SimpleNamespace(id="f001", description="real observation"))
+    loop._dispatch()
+    assert loop.client.decide_claims == 2
+
+
+def test_abandoned_step_cancels_running_execute_task() -> None:
+    project = _project()
+    project.steps[0].worker = "execute-worker"
+    project.steps[0].abandoned = True
+    loop = _loop(project, task_type="execute")
+    cancellation = TaskCancellation()
+    future: Future[str] = Future()
+    loop.futures[future] = RunningTask(
+        "project-1", "execute", "execute-worker", cancellation, step_id="s001",
+    )
+
+    loop._dispatch()
+
+    assert cancellation.is_cancelled is True
+    assert cancellation.reason == "step abandoned"
+
+
+def test_info_finding_and_other_capability_do_not_trigger_early_decide(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.findings = [SimpleNamespace(id="v001", severity="info")]
+    loop = _loop(project, task_type="decide")
+    loop.client.list_capabilities = lambda pid: [SimpleNamespace(id="c001", type="other")]
+
+    loop._dispatch()
+    assert loop.client.decide_claims == 0
+
+    project.findings.append(SimpleNamespace(id="v002", severity="high"))
+    loop._dispatch()
+    assert loop.client.decide_claims == 1

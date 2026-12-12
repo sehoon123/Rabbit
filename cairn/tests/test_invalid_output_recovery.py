@@ -487,6 +487,44 @@ def test_container_artifact_materialization_writes_into_workspace_and_blocks_tra
         assert tar.extractfile(member).read() == b"container-output"
 
 
+def test_container_write_text_file_sets_non_root_uid_gid_and_custom_workdir() -> None:
+    import io
+    import tarfile
+
+    uploads: list[tuple[str, bytes]] = []
+
+    class _KaliContainer:
+        id = "kali-container"
+        attrs = {"Config": {"User": "kali", "WorkingDir": "/opt/custom/work"}}
+
+        def exec_run(self, cmd, **kwargs):
+            return SimpleNamespace(exit_code=0, output=b"1000\n1000\n")
+
+        def put_archive(self, archive_path: str, archive_bytes: bytes) -> bool:
+            uploads.append((archive_path, archive_bytes))
+            return True
+
+    kali = _KaliContainer()
+    manager = ContainerManager.__new__(ContainerManager)
+    manager._config = SimpleNamespace(workspace_dir=None)
+    manager._client = SimpleNamespace(containers=SimpleNamespace(get=lambda name: kali))
+
+    manager.write_text_file("kali-container", "/opt/custom/work/artifact/art_a", "data")
+    manager.write_text_file("kali-container", "/tmp/rabbit-pi/w1/models.json", "{}")
+
+    assert uploads[0][0] == "/opt/custom/work"
+    with tarfile.open(fileobj=io.BytesIO(uploads[0][1]), mode="r") as tar:
+        member = tar.getmember("artifact/art_a")
+        assert (member.uid, member.gid, member.mode) == (1000, 1000, 0o600)
+
+    assert uploads[1][0] == "/tmp"
+    with tarfile.open(fileobj=io.BytesIO(uploads[1][1]), mode="r") as tar:
+        dir_member = tar.getmember("rabbit-pi/w1")
+        file_member = tar.getmember("rabbit-pi/w1/models.json")
+        assert (dir_member.uid, dir_member.gid, dir_member.mode) == (1000, 1000, 0o700)
+        assert (file_member.uid, file_member.gid, file_member.mode) == (1000, 1000, 0o600)
+
+
 def test_local_artifact_materialization_preserves_registered_utf8_bytes(tmp_path) -> None:
     backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path)))
     workspace = Path(backend.ensure_running("project-1"))

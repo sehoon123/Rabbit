@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from typing import Any, Protocol, runtime_checkable
+import uuid
 
 from docker.errors import APIError, DockerException
 from docker.models.containers import Container
@@ -59,6 +60,8 @@ class ManagedProcess:
         self._container = container
         self._api = container.client.api
         self._exec_id: str | None = None
+        self._exec_tag = uuid.uuid4().hex
+        self._stream: Any | None = None
         self._reader: threading.Thread | None = None
         self._stdout: list[str] = []
         self._stderr: list[str] = []
@@ -70,12 +73,14 @@ class ManagedProcess:
         self._cancel_reason: str | None = None
         self._read_error: str | None = None
         self._done = threading.Event()
+        self._wake = threading.Event()
         self._heartbeat_callback = heartbeat_callback
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
 
     def start(self) -> None:
         self._last_activity_ts = time.monotonic()
+        exec_env = {**self.env, "CAIRN_EXEC_TAG": self._exec_tag}
         exec_info = self._api.exec_create(
             self._container.id,
             self.command,
@@ -83,7 +88,7 @@ class ManagedProcess:
             stderr=True,
             stdin=False,
             tty=False,
-            environment=self.env,
+            environment=exec_env,
         )
         self._exec_id = exec_info["Id"]
         self._reader = threading.Thread(target=self._read_stream, daemon=True)
@@ -96,31 +101,36 @@ class ManagedProcess:
     def communicate(self, timeout: float | None) -> ProcessResult:
         assert self._reader is not None
         deadline = time.monotonic() + timeout if timeout is not None else None
-        if self._no_progress_seconds is None:
-            self._reader.join(timeout=timeout)
-            if self._reader.is_alive():
-                self._timed_out = True
-                self.kill()
-                self._reader.join(timeout=EXEC_KILL_JOIN_TIMEOUT_SECONDS)
-        else:
-            while not self._done.is_set():
-                poll_seconds = WATCHDOG_POLL_INTERVAL_SECONDS
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        self._timed_out = True
-                        self.kill()
-                        break
-                    poll_seconds = min(poll_seconds, remaining)
-                if self._done.wait(timeout=poll_seconds):
-                    break
-                if time.monotonic() - self._last_activity_ts > self._no_progress_seconds:
+        while not self._done.is_set():
+            if self._cancel_reason is not None:
+                break
+            poll_seconds: float | None = (
+                WATCHDOG_POLL_INTERVAL_SECONDS if self._no_progress_seconds is not None else None
+            )
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     self._timed_out = True
-                    self._no_progress = True
                     self.kill()
                     break
-            if self._reader.is_alive():
-                self._reader.join(timeout=EXEC_KILL_JOIN_TIMEOUT_SECONDS)
+                poll_seconds = remaining if poll_seconds is None else min(poll_seconds, remaining)
+            if self._wake.wait(timeout=poll_seconds):
+                if self._done.is_set() or self._cancel_reason is not None:
+                    break
+            if (
+                self._no_progress_seconds is not None
+                and not self._done.is_set()
+                and time.monotonic() - self._last_activity_ts > self._no_progress_seconds
+            ):
+                self._timed_out = True
+                self._no_progress = True
+                self.kill()
+                break
+        if self._reader.is_alive():
+            self._reader.join(timeout=EXEC_KILL_JOIN_TIMEOUT_SECONDS)
+        if self._reader.is_alive():
+            self._close_stream(self._stream)
+            self._reader.join(timeout=1.0)
         if self._reader.is_alive():
             if self._returncode is None:
                 self._returncode = 137
@@ -150,6 +160,8 @@ class ManagedProcess:
             return
         if not details.get("Running"):
             return
+        if self._kill_tagged_tree():
+            return
         pid = details.get("Pid")
         if not pid:
             LOG.warning("container exec missing pid for kill exec_id=%s", self._exec_id)
@@ -159,6 +171,7 @@ class ManagedProcess:
     def cancel(self, reason: str) -> None:
         if self._cancel_reason is None:
             self._cancel_reason = reason
+        self._wake.set()
         self.kill()
 
     def _heartbeat_loop(self) -> None:
@@ -183,7 +196,11 @@ class ManagedProcess:
                 stream=True,
                 demux=True,
             )
+            self._stream = stream
             for chunk in stream:
+                if self._cancel_reason is not None:
+                    self.kill()
+                    break
                 stdout, stderr = self._split_chunk(chunk)
                 if stdout:
                     self._last_activity_ts = time.monotonic()
@@ -195,8 +212,10 @@ class ManagedProcess:
             self._read_error = str(exc)
         finally:
             self._close_stream(stream)
+            self._stream = None
             self._returncode = self._resolve_exit_code()
             self._done.set()
+            self._wake.set()
 
     @staticmethod
     def _close_stream(stream: Any | None) -> None:
@@ -228,6 +247,38 @@ class ManagedProcess:
             if time.monotonic() >= deadline:
                 return 137 if self._timed_out else 1
             time.sleep(0.1)
+
+    def _kill_tagged_tree(self) -> bool:
+        """Kill every container-namespace process carrying this exec's CAIRN_EXEC_TAG."""
+        script = (
+            'tag="$1"\n'
+            'for _ in 1 2; do\n'
+            '  pids=""\n'
+            '  for p in /proc/[0-9]*; do\n'
+            '    pid="${p#/proc/}"\n'
+            '    [ "$pid" = "$$" ] || [ "$pid" = "1" ] && continue\n'
+            '    if grep -qa "CAIRN_EXEC_TAG=$tag" "$p/environ" 2>/dev/null; then\n'
+            '      pids="$pids $pid"\n'
+            '    fi\n'
+            '  done\n'
+            '  [ -z "$pids" ] && break\n'
+            '  kill -KILL $pids 2>/dev/null || true\n'
+            'done\n'
+        )
+        try:
+            result = self._container.exec_run(
+                ["/bin/sh", "-c", script, "--", self._exec_tag],
+                stdout=False,
+                stderr=False,
+            )
+        except (APIError, DockerException) as exc:
+            LOG.warning(
+                "failed to kill tagged container exec tree tag=%s container=%s error=%s",
+                self._exec_tag, getattr(self._container, "name", self._container.id), exc,
+            )
+            return False
+        exit_code = result.exit_code if hasattr(result, "exit_code") else None
+        return exit_code in (None, 0)
 
     def _kill_pid(self, pid: int) -> None:
         last_error: str | None = None

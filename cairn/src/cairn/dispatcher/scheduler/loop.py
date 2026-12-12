@@ -346,6 +346,11 @@ class DispatcherLoop:
                     step_retry_counts.pop(step.id, None)
                     step_retry_times.pop(step.id, None)
             open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
+            abandoned_step_ids = {step.id for step in project.steps if step.abandoned}
+            if abandoned_step_ids:
+                for task in project_tasks:
+                    if task.task_type == "execute" and task.step_id in abandoned_step_ids:
+                        task.cancellation.cancel("step abandoned")
             claimable = [step for step in open_steps if step.worker is None]
             warned_steps = getattr(self, "_retry_cap_warned_steps", set())
             self._retry_cap_warned_steps = warned_steps
@@ -376,6 +381,9 @@ class DispatcherLoop:
                 tuple(
                     (step.id, step.to, step.abandoned, getattr(step, "failure_count", None) or 0)
                     for step in project.steps
+                    if step.to is not None
+                    or step.abandoned
+                    or (getattr(step, "failure_count", None) or 0) > 0
                 ),
                 tuple((goal.id, goal.status) for goal in project.goals),
                 tuple((hint.id, hint.content) for hint in project.hints),
@@ -386,9 +394,11 @@ class DispatcherLoop:
             )
             finding_ids = tuple(
                 finding.id for finding in (getattr(project, "findings", None) or ())
+                if getattr(finding, "severity", None) in {"critical", "high", "medium"}
             )
             capability_ids = tuple(
                 capability.id for capability in (capabilities or ())
+                if getattr(capability, "type", None) != "other"
             )
             breakthrough_sig = (supported_facts, finding_ids, capability_ids)
             has_breakthrough = bool(supported_facts or finding_ids or capability_ids)
@@ -415,7 +425,7 @@ class DispatcherLoop:
                 now - starvation_times.get(summary.id, 0.0)
             ) >= STARVATION_COOLDOWN_SECS
             needs_decide = (
-                not project.steps
+                not open_steps
                 or (not dispatchable and self.last_decided.get(summary.id) != signature)
                 or breakthrough_pending
                 or starving

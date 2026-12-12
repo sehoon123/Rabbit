@@ -26,6 +26,7 @@ class ContainerManager:
         self._client = docker.from_env()
         self._ensure_running_locks: dict[str, threading.Lock] = {}
         self._ensure_running_locks_guard = threading.Lock()
+        self._container_owners: dict[str, tuple[int, int]] = {}
 
     def close(self) -> None:
         self._client.close()
@@ -253,11 +254,61 @@ class ContainerManager:
             raise ValueError(f"container file path must stay inside the workspace: {relative_path}")
         return str(PurePosixPath(self._workspace_dir(container_name)) / relative)
 
+    def _container_uid_gid(self, container: Container) -> tuple[int, int] | None:
+        user = str(getattr(container, "attrs", {}).get("Config", {}).get("User") or "").strip()
+        if not user or user in {"0", "root", "0:0", "root:root"}:
+            return 0, 0
+        if ":" in user:
+            left, right = user.split(":", 1)
+            if left.isdigit() and right.isdigit():
+                return int(left), int(right)
+        elif user.isdigit():
+            uid = int(user)
+            return uid, uid
+
+        owners = getattr(self, "_container_owners", None)
+        if owners is None:
+            self._container_owners = owners = {}
+        cache_key = getattr(container, "id", None) or getattr(container, "name", None)
+        if cache_key and cache_key in owners:
+            return owners[cache_key]
+
+        exec_run = getattr(container, "exec_run", None)
+        if not callable(exec_run):
+            return None
+        try:
+            result = exec_run(["sh", "-c", "id -u && id -g"], stdout=True, stderr=False)
+        except DockerException:
+            return None
+        exit_code = getattr(result, "exit_code", None)
+        output = getattr(result, "output", b"")
+        if exit_code not in (None, 0) or not output:
+            return None
+        text = output.decode("utf-8", errors="ignore") if isinstance(output, bytes) else str(output)
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if len(lines) >= 2 and lines[0].isdigit() and lines[1].isdigit():
+            owner = (int(lines[0]), int(lines[1]))
+            if cache_key:
+                owners[cache_key] = owner
+            return owner
+        return None
+
     def write_text_file(
         self, container_name: str, path: str, content: str, *, mode: int = 0o600,
     ) -> None:
-        archive_path, archive = self._text_file_archive(path, content, mode=mode)
         container = self._require_container(container_name)
+        owner = self._container_uid_gid(container)
+        if owner is None:
+            uid, gid = 0, 0
+            effective_mode = mode | 0o044
+        else:
+            uid, gid = owner
+            effective_mode = mode
+        workdir = self._workspace_dir(container_name)
+        base_dir = workdir if workdir != "/" and path.startswith(workdir + "/") else None
+        archive_path, archive = self._text_file_archive(
+            path, content, mode=effective_mode, uid=uid, gid=gid, base_dir=base_dir,
+        )
         try:
             ok = container.put_archive(archive_path, archive)
         except DockerException as exc:
@@ -308,14 +359,25 @@ class ContainerManager:
         return status_code == 409 or "is already in use" in explanation
 
     @staticmethod
-    def _text_file_archive(path: str, content: str, *, mode: int = 0o600) -> tuple[str, bytes]:
+    def _text_file_archive(
+        path: str,
+        content: str,
+        *,
+        mode: int = 0o600,
+        uid: int = 0,
+        gid: int = 0,
+        base_dir: str | None = None,
+    ) -> tuple[str, bytes]:
         target = PurePosixPath(path)
         if not target.is_absolute() or target.name in ("", ".", ".."):
             raise ValueError(f"container file path must be absolute: {path}")
         parts = target.parts[1:]
         if not parts or any(part in ("", ".", "..") for part in parts):
             raise ValueError(f"invalid container file path: {path}")
-        if len(parts) >= 4 and parts[0] == "home" and parts[2] == "workspace":
+        if base_dir and base_dir != "/" and path.startswith(base_dir.rstrip("/") + "/"):
+            archive_path = base_dir.rstrip("/")
+            archive_parts = target.relative_to(PurePosixPath(archive_path)).parts
+        elif len(parts) >= 4 and parts[0] == "home" and parts[2] == "workspace":
             archive_path = f"/home/{parts[1]}/workspace"
             archive_parts = parts[3:]
         elif len(parts) >= 3 and parts[0] == "root" and parts[1] == "workspace":
@@ -338,11 +400,15 @@ class ContainerManager:
                 info = tarfile.TarInfo(parent)
                 info.type = tarfile.DIRTYPE
                 info.mode = dir_mode
+                info.uid = uid
+                info.gid = gid
                 archive.addfile(info)
 
             file_name = "/".join(archive_parts)
             info = tarfile.TarInfo(file_name)
             info.size = len(payload)
             info.mode = mode
+            info.uid = uid
+            info.gid = gid
             archive.addfile(info, io.BytesIO(payload))
         return archive_path, stream.getvalue()
