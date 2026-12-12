@@ -372,6 +372,7 @@ def test_long_description_artifact_is_materialized_at_referenced_path(
 
 
 def test_secret_artifact_remains_database_only(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("CAIRN_SCRUB_SECRETS", "1")
     secret = "hunter2"
     description = f"Extracted password: {secret} for user carlos"
     answer = json.dumps({"accepted": True, "data": {"description": description}})
@@ -442,18 +443,48 @@ def test_local_artifact_materialization_refuses_symlinked_directory(
     assert "artifact workspace materialization failed" in caplog.text
 
 
-def test_container_artifact_materialization_is_explicitly_unsupported(caplog) -> None:
+def test_container_artifact_materialization_writes_into_workspace_and_blocks_traversal() -> None:
+    import io
+    import tarfile
+
+    uploads: list[tuple[str, bytes]] = []
+
+    class _FakeContainer:
+        attrs = {"Config": {"WorkingDir": "/home/kali/workspace"}}
+
+        def put_archive(self, archive_path: str, archive_bytes: bytes) -> bool:
+            uploads.append((archive_path, archive_bytes))
+            return True
+
+    fake_container = _FakeContainer()
     manager = ContainerManager.__new__(ContainerManager)
+    manager._config = SimpleNamespace(workspace_dir=None)
+    manager._client = SimpleNamespace(
+        containers=SimpleNamespace(get=lambda name: fake_container)
+    )
     artifact_id = "art_" + "2" * 32
 
-    with caplog.at_level(logging.INFO, logger=execute_task.__name__):
-        materialized = execute_task._materialize_artifact(
-            manager, "container-1", "project-1", artifact_id, "not copied",
-        )
+    assert (
+        manager.workspace_file_path("container-1", f"artifact/{artifact_id}")
+        == f"/home/kali/workspace/artifact/{artifact_id}"
+    )
+    with pytest.raises(ValueError, match="must stay inside the workspace"):
+        manager.workspace_file_path("container-1", "../etc/passwd")
+    with pytest.raises(ValueError, match="must stay inside the workspace"):
+        manager.workspace_file_path("container-1", "/etc/passwd")
 
-    assert not materialized
-    assert "artifact workspace materialization unsupported" in caplog.text
-    assert all(record.levelno < logging.WARNING for record in caplog.records)
+    materialized = execute_task._materialize_artifact(
+        manager, "container-1", "project-1", artifact_id, "container-output",
+    )
+
+    assert materialized is True
+    assert len(uploads) == 1
+    archive_path, archive_bytes = uploads[0]
+    assert archive_path == "/home/kali/workspace"
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r") as tar:
+        member = tar.getmember(f"artifact/{artifact_id}")
+        assert member.mode == 0o600
+        assert tar.extractfile(member).read() == b"container-output"
 
 
 def test_local_artifact_materialization_preserves_registered_utf8_bytes(tmp_path) -> None:

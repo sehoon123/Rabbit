@@ -14,6 +14,7 @@ from docker.models.containers import Container
 LOG = logging.getLogger(__name__)
 EXEC_KILL_JOIN_TIMEOUT_SECONDS = 5.0
 HEARTBEAT_INTERVAL_SECONDS = 60.0
+WATCHDOG_POLL_INTERVAL_SECONDS = 5.0
 
 
 @dataclass(slots=True)
@@ -24,6 +25,7 @@ class ProcessResult:
     timed_out: bool = False
     cancelled: bool = False
     cancel_reason: str | None = None
+    no_progress: bool = False
 
 
 @runtime_checkable
@@ -50,6 +52,7 @@ class ManagedProcess:
         command: list[str],
         env: dict[str, str],
         heartbeat_callback: Callable[[], object] | None = None,
+        no_progress_seconds: float | None = None,
     ):
         self.command = command
         self.env = env
@@ -61,6 +64,9 @@ class ManagedProcess:
         self._stderr: list[str] = []
         self._returncode: int | None = None
         self._timed_out = False
+        self._no_progress = False
+        self._no_progress_seconds = no_progress_seconds
+        self._last_activity_ts = time.monotonic()
         self._cancel_reason: str | None = None
         self._read_error: str | None = None
         self._done = threading.Event()
@@ -69,6 +75,7 @@ class ManagedProcess:
         self._heartbeat_thread: threading.Thread | None = None
 
     def start(self) -> None:
+        self._last_activity_ts = time.monotonic()
         exec_info = self._api.exec_create(
             self._container.id,
             self.command,
@@ -88,11 +95,32 @@ class ManagedProcess:
 
     def communicate(self, timeout: float | None) -> ProcessResult:
         assert self._reader is not None
-        self._reader.join(timeout=timeout)
-        if self._reader.is_alive():
-            self._timed_out = True
-            self.kill()
-            self._reader.join(timeout=EXEC_KILL_JOIN_TIMEOUT_SECONDS)
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        if self._no_progress_seconds is None:
+            self._reader.join(timeout=timeout)
+            if self._reader.is_alive():
+                self._timed_out = True
+                self.kill()
+                self._reader.join(timeout=EXEC_KILL_JOIN_TIMEOUT_SECONDS)
+        else:
+            while not self._done.is_set():
+                poll_seconds = WATCHDOG_POLL_INTERVAL_SECONDS
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._timed_out = True
+                        self.kill()
+                        break
+                    poll_seconds = min(poll_seconds, remaining)
+                if self._done.wait(timeout=poll_seconds):
+                    break
+                if time.monotonic() - self._last_activity_ts > self._no_progress_seconds:
+                    self._timed_out = True
+                    self._no_progress = True
+                    self.kill()
+                    break
+            if self._reader.is_alive():
+                self._reader.join(timeout=EXEC_KILL_JOIN_TIMEOUT_SECONDS)
         if self._reader.is_alive():
             if self._returncode is None:
                 self._returncode = 137
@@ -108,6 +136,7 @@ class ManagedProcess:
             timed_out=self._timed_out,
             cancelled=self._cancel_reason is not None,
             cancel_reason=self._cancel_reason,
+            no_progress=self._no_progress,
         )
 
     def kill(self) -> None:
@@ -157,8 +186,10 @@ class ManagedProcess:
             for chunk in stream:
                 stdout, stderr = self._split_chunk(chunk)
                 if stdout:
+                    self._last_activity_ts = time.monotonic()
                     self._stdout.append(stdout)
                 if stderr:
+                    self._last_activity_ts = time.monotonic()
                     self._stderr.append(stderr)
         except DockerException as exc:
             self._read_error = str(exc)

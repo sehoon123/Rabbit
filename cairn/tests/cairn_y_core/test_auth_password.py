@@ -72,3 +72,51 @@ def test_current_user_response_matches_frontend_identity_shape(authenticated_cli
 
     assert response.status_code == 200
     assert response.json() == {"id": "user-1", "username": "operator"}
+
+
+def test_web_api_requires_auth_when_internal_token_is_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(tmp_path / "auth-web-api.db")
+    monkeypatch.setenv("CAIRN_INTERNAL_TOKEN", "secret-internal-token")
+    auth._SESSIONS.clear()
+
+    with TestClient(app) as client:
+        assert client.get("/api/workers/config").status_code == 401
+        assert client.put("/api/workers/config", json={"workers": []}).status_code == 401
+        assert client.get("/api/vulnerabilities").status_code == 401
+        assert client.get("/api/scheduler/state").status_code == 401
+
+        authed = client.get(
+            "/api/workers/config",
+            headers={"X-Cairn-Internal-Token": "secret-internal-token"},
+        )
+        assert authed.status_code == 200
+
+
+def test_pi_driver_container_mode_stages_models_json_without_argv_secret():
+    import json
+    from cairn.dispatcher.config import WorkerConfig
+    from cairn.dispatcher.workers.adapters.pi import PiDriver
+
+    worker = WorkerConfig.model_validate({
+        "name": "worker-1",
+        "type": "pi",
+        "task_types": ["decide", "execute"],
+        "max_running": 1,
+        "priority": 0,
+        "env": {
+            "PI_MODEL": "deepseek-flash",
+            "PI_BASE_URL": "https://api.example.invalid/v1",
+            "PI_PROVIDER_API": "openai-completions",
+            "PI_API_KEY": "sk-super-secret-do-not-expose",
+        },
+    })
+    invocation = PiDriver(local=False).build_execute(worker, "run step", None)
+
+    assert all("sk-super-secret-do-not-expose" not in arg for arg in invocation.argv)
+    assert invocation.files is not None
+    assert "/tmp/rabbit-pi/worker-1/models.json" in invocation.files
+    parsed = json.loads(invocation.files["/tmp/rabbit-pi/worker-1/models.json"])
+    assert parsed["providers"]["cairn"]["apiKey"] == "sk-super-secret-do-not-expose"

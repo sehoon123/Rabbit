@@ -159,6 +159,7 @@ class ContainerConfig(BaseModel):
         default="cairn-startup-healthcheck-", min_length=1
     )
     extra_hosts: dict[str, str] = Field(default_factory=dict)
+    workspace_dir: str | None = None
 
 
 class LocalConfig(BaseModel):
@@ -238,6 +239,7 @@ class WorkerConfig(BaseModel):
                 # spellings but keep one canonical value at runtime.
                 self.env = {**self.env, "PI_PROVIDER_API": "openai-completions"}
             _validate_optional_positive_int_env(self.name, self.env, "PI_MODEL_CONTEXT_WINDOW")
+            _validate_optional_positive_int_env(self.name, self.env, "PI_MODEL_MAX_TOKENS")
         if self.type == "mock":
             resolve_mock_behavior(self.name, self.env)
         return self

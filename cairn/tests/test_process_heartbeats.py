@@ -137,3 +137,82 @@ def test_managed_process_heartbeats_during_silent_output_and_stops_after_communi
     heartbeat_count = len(heartbeats)
     time.sleep(0.03)
     assert len(heartbeats) == heartbeat_count
+
+
+class _StreamingExecApi:
+    def __init__(self, *, chunks: int, delay: float) -> None:
+        self.chunks = chunks
+        self.delay = delay
+        self.killed = False
+
+    def exec_create(self, *args, **kwargs):
+        return {"Id": "exec-stream"}
+
+    def exec_start(self, *args, **kwargs):
+        for idx in range(self.chunks):
+            if self.killed:
+                return
+            yield (f"event-{idx}\n".encode("utf-8"), None)
+            time.sleep(self.delay)
+
+    def exec_inspect(self, exec_id):
+        if self.killed:
+            return {"Running": False, "ExitCode": 137}
+        return {"Running": False, "ExitCode": 0}
+
+
+class _StalledExecApi:
+    def __init__(self) -> None:
+        self.killed = False
+
+    def exec_create(self, *args, **kwargs):
+        return {"Id": "exec-stalled"}
+
+    def exec_start(self, *args, **kwargs):
+        deadline = time.monotonic() + 2.0
+        while not self.killed and time.monotonic() < deadline:
+            time.sleep(0.005)
+        if False:
+            yield None
+
+    def exec_inspect(self, exec_id):
+        if self.killed:
+            return {"Running": False, "ExitCode": 137}
+        return {"Running": True, "Pid": 4242, "ExitCode": None}
+
+
+def test_managed_process_watchdog_allows_stream_progress(monkeypatch) -> None:
+    monkeypatch.setattr(process_module, "WATCHDOG_POLL_INTERVAL_SECONDS", 0.005)
+    api = _StreamingExecApi(chunks=5, delay=0.02)
+    container = SimpleNamespace(id="container-1", name="c1", client=SimpleNamespace(api=api))
+    process = ManagedProcess(container, ["streaming-worker"], {}, no_progress_seconds=0.08)
+
+    process.start()
+    result = process.communicate(timeout=2.0)
+
+    assert result.returncode == 0
+    assert not result.timed_out
+    assert not result.no_progress
+    assert result.stdout.count("event-") == 5
+
+
+def test_managed_process_watchdog_terminates_after_no_progress(monkeypatch) -> None:
+    monkeypatch.setattr(process_module, "WATCHDOG_POLL_INTERVAL_SECONDS", 0.005)
+    api = _StalledExecApi()
+
+    def _exec_run(cmd, **kwargs):
+        api.killed = True
+        return SimpleNamespace(exit_code=0)
+
+    container = SimpleNamespace(
+        id="container-1", name="c1", exec_run=_exec_run, client=SimpleNamespace(api=api),
+    )
+    process = ManagedProcess(container, ["stalled-worker"], {}, no_progress_seconds=0.03)
+
+    process.start()
+    result = process.communicate(timeout=2.0)
+
+    assert api.killed is True
+    assert result.timed_out is True
+    assert result.no_progress is True
+    assert result.returncode != 0

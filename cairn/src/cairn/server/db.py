@@ -122,6 +122,18 @@ CREATE TABLE scoped_counters (
 """
 
 
+INDEXES_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_goals_project_status ON goals(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_steps_project_open ON steps(project_id, concluded_at, abandoned);
+CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project_id);
+CREATE INDEX IF NOT EXISTS idx_findings_project ON findings(project_id);
+CREATE INDEX IF NOT EXISTS idx_capabilities_project_status ON capabilities(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_hints_project ON hints(project_id);
+CREATE INDEX IF NOT EXISTS idx_executions_project_kind_status ON executions(project_id, kind, status);
+CREATE INDEX IF NOT EXISTS idx_artifacts_project ON artifacts(project_id);
+"""
+
+
 def configure(path: Path) -> None:
     global _db_path
     if _db_path is not None:
@@ -139,6 +151,8 @@ def migrate(path: Path) -> None:
     _db_path = Path(path)
     _db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(_db_path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         existing = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'"
         ).fetchone()
@@ -154,6 +168,7 @@ def migrate(path: Path) -> None:
             if "verification_detail" not in finding_columns:
                 conn.execute("ALTER TABLE findings ADD COLUMN verification_detail TEXT")
             conn.executescript(CAPABILITIES_SCHEMA)
+        conn.executescript(INDEXES_SCHEMA)
 
 
 @contextmanager
@@ -163,6 +178,8 @@ def get_conn() -> Generator[sqlite3.Connection, None, None]:
     conn = sqlite3.connect(_db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     try:
         yield conn
         conn.commit()

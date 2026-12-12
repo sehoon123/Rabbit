@@ -80,7 +80,9 @@ def test_scrub_secrets_does_not_rescrub_existing_masks():
     assert scrub_secrets(text) == (text, [])
 
 
-def test_fact_context_rendering_scrubs_legacy_plaintext_secrets():
+def test_fact_context_rendering_preserves_credentials_by_default_and_scrubs_when_enabled(
+    monkeypatch,
+):
     plaintext = "Extracted password: hunter2 for user carlos"
     project = _project(plaintext)
     step = Step(
@@ -93,10 +95,12 @@ def test_fact_context_rendering_scrubs_legacy_plaintext_secrets():
     )
     project = project.model_copy(update={"steps": [step]})
 
-    execute_context = build_execute_context(project, step)
-    decision_context = build_decision_context(project)
+    monkeypatch.delenv("CAIRN_SCRUB_SECRETS", raising=False)
+    for context in (build_execute_context(project, step), build_decision_context(project)):
+        assert "hunter2" in context
 
-    for context in (execute_context, decision_context):
+    monkeypatch.setenv("CAIRN_SCRUB_SECRETS", "1")
+    for context in (build_execute_context(project, step), build_decision_context(project)):
         assert "hunter2" not in context
         assert "Extracted password: [secret:credential]" in context
 

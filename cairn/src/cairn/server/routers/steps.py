@@ -14,7 +14,7 @@ from cairn.server.models import (
 )
 from cairn.server.routers.projects import execution_headers
 from cairn.server.services import (
-    active_project, build_project, get_project, lease_expired, lease_time, next_id,
+    active_project, fact_model, lease_expired, lease_time, next_id,
     require_fact_ids, step_model, utcnow,
 )
 
@@ -240,7 +240,10 @@ def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, reques
             "INSERT INTO fact_artifacts(project_id,fact_id,artifact_id) VALUES(?,?,?)",
             [(project_id, fact_id, artifact) for artifact in body.artifact_ids],
         )
-        return next(fact for fact in build_project(conn, project_id).facts if fact.id == fact_id)
+        inserted = conn.execute(
+            "SELECT * FROM facts WHERE project_id=? AND id=?", (project_id, fact_id)
+        ).fetchone()
+        return fact_model(conn, inserted)
 
 
 @router.post("/projects/{project_id}/steps/{step_id}/finish", response_model=Step)

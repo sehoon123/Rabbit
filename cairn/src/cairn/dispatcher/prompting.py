@@ -8,7 +8,7 @@ from typing import Any
 
 import yaml
 
-from cairn.server.services import scrub_secrets
+from cairn.server.services import scrub_secrets, secret_scrubbing_enabled
 
 
 def load_prompt(group: str, name: str) -> str:
@@ -57,6 +57,8 @@ def detect_goal_mode(goal_description: str) -> str:
 
 
 def _context_fact_description(description: str, goal_mode: str = "general") -> str:
+    if not secret_scrubbing_enabled():
+        return description
     return scrub_secrets(description, goal_mode)[0]
 
 

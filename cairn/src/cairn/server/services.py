@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
@@ -28,6 +30,11 @@ SECRET_PATTERNS = [
         "session",
     ),
 ]
+
+
+def secret_scrubbing_enabled() -> bool:
+    """Secret masking is disabled by default so pentest workers can reuse credentials."""
+    return os.environ.get("CAIRN_SCRUB_SECRETS", "").lower() in {"1", "true", "yes"}
 
 
 def scrub_secrets(text: str, goal_mode: str = "general") -> tuple[str, list[dict]]:
@@ -117,19 +124,33 @@ def project_meta(row: sqlite3.Row) -> ProjectMeta:
     )
 
 
-def fact_model(conn: sqlite3.Connection, row: sqlite3.Row) -> Fact:
-    sources = conn.execute(
-        "SELECT source_fact_id FROM fact_sources WHERE project_id=? AND fact_id=? ORDER BY source_fact_id",
-        (row["project_id"], row["id"]),
-    ).fetchall()
-    artifacts = conn.execute(
-        "SELECT artifact_id FROM fact_artifacts WHERE project_id=? AND fact_id=? ORDER BY artifact_id",
-        (row["project_id"], row["id"]),
-    ).fetchall()
+def fact_model(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    sources: list[str] | None = None,
+    artifacts: list[str] | None = None,
+) -> Fact:
+    if sources is None:
+        sources = [
+            item[0]
+            for item in conn.execute(
+                "SELECT source_fact_id FROM fact_sources WHERE project_id=? AND fact_id=? ORDER BY source_fact_id",
+                (row["project_id"], row["id"]),
+            ).fetchall()
+        ]
+    if artifacts is None:
+        artifacts = [
+            item[0]
+            for item in conn.execute(
+                "SELECT artifact_id FROM fact_artifacts WHERE project_id=? AND fact_id=? ORDER BY artifact_id",
+                (row["project_id"], row["id"]),
+            ).fetchall()
+        ]
     return Fact(
         id=row["id"], description=row["description"], producer_step_id=row["producer_step_id"],
         producer_execution_id=row["producer_execution_id"], kind=row["kind"], created_at=row["created_at"],
-        source_fact_ids=[item[0] for item in sources], artifact_ids=[item[0] for item in artifacts],
+        source_fact_ids=sources, artifact_ids=artifacts,
         test_result=row["test_result"], test_key=row["test_key"], test_question=row["test_question"],
         test_method=row["test_method"],
         test_condition_fact_ids=json.loads(row["test_condition_fact_ids"]) if row["test_condition_fact_ids"] else None,
@@ -140,13 +161,22 @@ def finding_model(row: sqlite3.Row) -> Finding:
     return Finding(**dict(row))
 
 
-def step_model(conn: sqlite3.Connection, row: sqlite3.Row) -> Step:
-    sources = conn.execute(
-        "SELECT fact_id FROM step_sources WHERE project_id=? AND step_id=? ORDER BY rowid",
-        (row["project_id"], row["id"]),
-    ).fetchall()
+def step_model(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    sources: list[str] | None = None,
+) -> Step:
+    if sources is None:
+        sources = [
+            item[0]
+            for item in conn.execute(
+                "SELECT fact_id FROM step_sources WHERE project_id=? AND step_id=? ORDER BY rowid",
+                (row["project_id"], row["id"]),
+            ).fetchall()
+        ]
     return Step(
-        id=row["id"], **{"from": [item[0] for item in sources]}, to=row["to_fact_id"],
+        id=row["id"], **{"from": sources}, to=row["to_fact_id"],
         description=row["description"], goal_id=row["goal_id"], priority=row["priority"],
         creator=row["creator"], worker=row["worker"], last_heartbeat_at=row["last_heartbeat_at"],
         created_at=row["created_at"], concluded_at=row["concluded_at"], abandoned=bool(row["abandoned"]),
@@ -154,16 +184,25 @@ def step_model(conn: sqlite3.Connection, row: sqlite3.Row) -> Step:
     )
 
 
-def goal_model(conn: sqlite3.Connection, row: sqlite3.Row) -> Goal:
-    sources = conn.execute(
-        "SELECT fact_id FROM goal_sources WHERE project_id=? AND goal_id=? ORDER BY rowid",
-        (row["project_id"], row["id"]),
-    ).fetchall()
+def goal_model(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    sources: list[str] | None = None,
+) -> Goal:
+    if sources is None:
+        sources = [
+            item[0]
+            for item in conn.execute(
+                "SELECT fact_id FROM goal_sources WHERE project_id=? AND goal_id=? ORDER BY rowid",
+                (row["project_id"], row["id"]),
+            ).fetchall()
+        ]
     return Goal(
         id=row["id"], description=row["description"], parent_goal_id=row["parent_goal_id"],
         status=row["status"], priority=row["priority"], created_at=row["created_at"],
         completed_at=row["completed_at"], completion_description=row["completion_description"],
-        completed_by=row["completed_by"], **{"from": [item[0] for item in sources]},
+        completed_by=row["completed_by"], **{"from": sources},
     )
 
 
@@ -186,9 +225,48 @@ def build_project(conn: sqlite3.Connection, project_id: str) -> ProjectDetail:
         "SELECT id,content,creator,created_at FROM hints WHERE project_id=? ORDER BY created_at,id",
         (project_id,),
     ).fetchall()
+
+    fact_sources_map: dict[str, list[str]] = defaultdict(list)
+    for row in conn.execute(
+        "SELECT fact_id, source_fact_id FROM fact_sources WHERE project_id=? ORDER BY fact_id, source_fact_id",
+        (project_id,),
+    ).fetchall():
+        fact_sources_map[row["fact_id"]].append(row["source_fact_id"])
+
+    fact_artifacts_map: dict[str, list[str]] = defaultdict(list)
+    for row in conn.execute(
+        "SELECT fact_id, artifact_id FROM fact_artifacts WHERE project_id=? ORDER BY fact_id, artifact_id",
+        (project_id,),
+    ).fetchall():
+        fact_artifacts_map[row["fact_id"]].append(row["artifact_id"])
+
+    step_sources_map: dict[str, list[str]] = defaultdict(list)
+    for row in conn.execute(
+        "SELECT step_id, fact_id FROM step_sources WHERE project_id=? ORDER BY rowid",
+        (project_id,),
+    ).fetchall():
+        step_sources_map[row["step_id"]].append(row["fact_id"])
+
+    goal_sources_map: dict[str, list[str]] = defaultdict(list)
+    for row in conn.execute(
+        "SELECT goal_id, fact_id FROM goal_sources WHERE project_id=? ORDER BY rowid",
+        (project_id,),
+    ).fetchall():
+        goal_sources_map[row["goal_id"]].append(row["fact_id"])
+
     return ProjectDetail(
-        project=project_meta(project), facts=[fact_model(conn, row) for row in facts],
-        steps=[step_model(conn, row) for row in steps], goals=[goal_model(conn, row) for row in goals],
+        project=project_meta(project),
+        facts=[
+            fact_model(
+                conn,
+                row,
+                sources=fact_sources_map.get(row["id"], []),
+                artifacts=fact_artifacts_map.get(row["id"], []),
+            )
+            for row in facts
+        ],
+        steps=[step_model(conn, row, sources=step_sources_map.get(row["id"], [])) for row in steps],
+        goals=[goal_model(conn, row, sources=goal_sources_map.get(row["id"], [])) for row in goals],
         hints=[Hint(**dict(row)) for row in hints],
         findings=[finding_model(row) for row in findings],
     )

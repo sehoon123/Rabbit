@@ -11,7 +11,7 @@ from cairn.dispatcher.prompting import detect_goal_mode, load_prompt, render_pro
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.tasks.process_diagnostics import log_nonzero_process_result
 from cairn.dispatcher.workers.registry import get_driver
-from cairn.server.services import scrub_secrets
+from cairn.server.services import scrub_secrets, secret_scrubbing_enabled
 
 
 LOG = logging.getLogger(__name__)
@@ -138,6 +138,8 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         driver = get_driver(worker.type, config.runtime.execution)
         command = driver.build_execute(worker, prompt, driver.prepare_session())
         container = manager.ensure_running(project.project.id)
+        for file_path, file_content in (getattr(command, "files", None) or {}).items():
+            manager.write_text_file(container, file_path, file_content)
 
         def heartbeat() -> None:
             response = client.heartbeat_step(
@@ -156,7 +158,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
             command.argv,
             timeout_seconds=None if watch_dir is not None else config.tasks.execute.timeout,
             heartbeat_callback=heartbeat,
-            no_progress_seconds=EXECUTE_NO_PROGRESS_SECONDS if watch_dir is not None else None,
+            no_progress_seconds=EXECUTE_NO_PROGRESS_SECONDS,
             watch_dir=watch_dir,
         )
         model_started = time.perf_counter()
@@ -184,7 +186,11 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 if result.cancelled or (cancellation is not None and cancellation.is_cancelled):
                     failure_reason = None
                 elif result.timed_out:
-                    failure_reason = "no_progress_kill" if watch_dir is not None else "timeout"
+                    failure_reason = (
+                        "no_progress_kill"
+                        if (getattr(result, "no_progress", False) or watch_dir is not None)
+                        else "timeout"
+                    )
                 else:
                     failure_reason = "process_error"
                 return "failed"
@@ -260,9 +266,12 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     if getattr(goal, "status", "active") == "active"
                 )
                 goal_mode = detect_goal_mode(goal_description)
-                scrubbed_description, found_secrets = scrub_secrets(
-                    data["description"], goal_mode,
-                )
+                if secret_scrubbing_enabled():
+                    scrubbed_description, found_secrets = scrub_secrets(
+                        data["description"], goal_mode,
+                    )
+                else:
+                    scrubbed_description, found_secrets = data["description"], []
                 description, description_artifact_id = _store_long_description(
                     client, manager, container, project.project.id,
                     scrubbed_description, identity,
@@ -291,9 +300,12 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
 
                 finding_data = data.get("finding")
                 if finding_data is not None:
-                    scrubbed_finding_description, _ = scrub_secrets(
-                        finding_data["description"], goal_mode,
-                    )
+                    if secret_scrubbing_enabled():
+                        scrubbed_finding_description, _ = scrub_secrets(
+                            finding_data["description"], goal_mode,
+                        )
+                    else:
+                        scrubbed_finding_description = finding_data["description"]
                     finding_data["description"], finding_artifact_id = _store_long_description(
                         client, manager, container, project.project.id,
                         scrubbed_finding_description, identity,

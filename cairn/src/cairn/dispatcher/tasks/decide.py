@@ -73,6 +73,8 @@ def _invoke(
     manager, project_id, worker, command, timeout, heartbeat_callback, cancellation=None,
 ):
     container = manager.ensure_running(project_id)
+    for file_path, file_content in (getattr(command, "files", None) or {}).items():
+        manager.write_text_file(container, file_path, file_content)
     watch_dir = getattr(command, "watch_dir", None)
     process = manager.build_exec_process(
         container,
@@ -80,7 +82,7 @@ def _invoke(
         command.argv,
         timeout_seconds=DECIDE_MAX_SECONDS if watch_dir is not None else timeout,
         heartbeat_callback=heartbeat_callback,
-        no_progress_seconds=DECIDE_NO_PROGRESS_SECONDS if watch_dir is not None else None,
+        no_progress_seconds=DECIDE_NO_PROGRESS_SECONDS,
         watch_dir=watch_dir,
     )
     process.start()

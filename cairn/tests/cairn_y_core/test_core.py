@@ -579,7 +579,22 @@ def test_execute_keeps_short_description_inline_without_artifact(client, monkeyp
     assert fact["artifact_ids"] == []
 
 
+def test_execute_preserves_credentials_by_default(client, monkeypatch):
+    monkeypatch.delenv("CAIRN_SCRUB_SECRETS", raising=False)
+    project_id, fact, project_detail = _run_execute_response(
+        client,
+        monkeypatch,
+        {"description": "Extracted password: hunter2 for user carlos"},
+    )
+
+    assert "hunter2" in fact["description"]
+    assert "hunter2" in project_detail
+    assert fact["artifact_ids"] == []
+    assert client.get(f"/projects/{project_id}").status_code == 200
+
+
 def test_execute_scrubs_fact_secret_and_stores_value_as_artifact(client, monkeypatch):
+    monkeypatch.setenv("CAIRN_SCRUB_SECRETS", "1")
     project_id, fact, project_detail = _run_execute_response(
         client,
         monkeypatch,
@@ -650,6 +665,7 @@ def test_execute_creates_structured_finding(client, monkeypatch):
 
 
 def test_execute_scrubs_secrets_from_finding_description(client, monkeypatch):
+    monkeypatch.setenv("CAIRN_SCRUB_SECRETS", "1")
     project_id, _, _ = _run_execute_response(client, monkeypatch, {
         "description": "A credential disclosure was observed.",
         "finding": {
@@ -1059,3 +1075,49 @@ def test_expired_decide_lease_is_reclaimed(client):
         ).fetchone()
     assert old_execution["status"] == "expired"
     assert old_execution["finished_at"] is not None
+
+
+def test_sqlite_wal_and_project_indexes_and_batched_project_build(client):
+    project_id = project(client)
+    step = client.post(
+        f"/projects/{project_id}/steps",
+        json={"from": ["origin"], "description": "step one", "creator": "planner"},
+    ).json()
+    claim = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/claim", json={"worker": "worker-1"},
+    )
+    headers = {
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    fact = client.post(
+        f"/projects/{project_id}/steps/{step['id']}/facts",
+        json={"description": "observed port 80", "kind": "observation", "source_fact_ids": ["origin"], "artifact_ids": []},
+        headers=headers,
+    )
+    assert fact.status_code == 201
+    assert fact.json()["source_fact_ids"] == ["origin"]
+
+    with db.get_conn() as conn:
+        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        indexes = {
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+
+    assert str(journal_mode).lower() == "wal"
+    assert {
+        "idx_facts_project",
+        "idx_steps_project_open",
+        "idx_goals_project_status",
+        "idx_executions_project_kind_status",
+        "idx_findings_project",
+        "idx_artifacts_project",
+    } <= indexes
+
+    detail = client.get(f"/projects/{project_id}").json()
+    fact_by_id = {item["id"]: item for item in detail["facts"]}
+    assert fact_by_id[fact.json()["id"]]["source_fact_ids"] == ["origin"]
+    step_by_id = {item["id"]: item for item in detail["steps"]}
+    assert step_by_id[step["id"]]["from"] == ["origin"]

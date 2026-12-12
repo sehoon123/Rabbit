@@ -53,7 +53,9 @@ class PiDriver(WorkerDriver):
                 session=session,
                 watch_dir=watch_dir,
             )
-        return DriverResult(argv=self._container_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"), session=session)
+        return self._container_invocation(
+            worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"
+        )
 
     def build_decide(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
         watch_dir = self._session_dir(worker) if self.local else None
@@ -69,7 +71,7 @@ class PiDriver(WorkerDriver):
                 session=session,
                 watch_dir=watch_dir,
             )
-        return DriverResult(argv=self._container_argv(worker, prompt, session, tools="read"), session=session)
+        return self._container_invocation(worker, prompt, session, tools="read")
 
     def _custom_local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
         """Local mode with custom provider: write models.json, run pi with --provider cairn."""
@@ -121,14 +123,25 @@ class PiDriver(WorkerDriver):
         pi_argv.extend(["-p", prompt])
         return [*self._local_command_argv(worker), *pi_argv]
 
+    def _container_invocation(
+        self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str,
+    ) -> DriverResult:
+        """Container mode: stage models.json as a private file instead of passing it in argv."""
+        models_path = os.path.join(self._agent_dir(worker), "models.json").replace("\\", "/")
+        return DriverResult(
+            argv=self._container_argv(worker, prompt, session, tools=tools),
+            session=session,
+            files={models_path: self._models_json(worker)},
+        )
+
     def _container_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
-        """Container mode: inject models.json via shell wrapper."""
+        """Container mode: launch pi with agent dir; models.json is staged via DriverResult.files."""
         env = worker.env
         argv = [
             "--provider", "cairn",
             "--model", env["PI_MODEL"],
             "--mode", "json",
-            "--session-dir", self._session_dir(worker),
+            "--session-dir", self._session_dir(worker).replace("\\", "/"),
         ]
         if session:
             argv.extend(["--session", session])
@@ -194,11 +207,9 @@ class PiDriver(WorkerDriver):
     def _wrap_with_models(self, worker: WorkerConfig, pi_argv: list[str], *, tools: str) -> list[str]:
         script = (
             'agent_dir="$1"\n'
-            'models_json="$2"\n'
-            "shift 2\n"
+            "shift 1\n"
             'mkdir -p "$agent_dir"\n'
             'mkdir -p "$agent_dir/sessions"\n'
-            'printf "%s" "$models_json" > "$agent_dir/models.json"\n'
             'exec env PI_CODING_AGENT_DIR="$agent_dir" pi "$@"\n'
         )
         argv = [
@@ -211,8 +222,7 @@ class PiDriver(WorkerDriver):
             argv.extend(["-e", "/opt/cairn/pi_tool_timeout.mjs"])
         return [
             "/bin/sh", "-lc", script, "--",
-            self._agent_dir(worker),
-            self._models_json(worker),
+            self._agent_dir(worker).replace("\\", "/"),
             *argv, *pi_argv,
         ]
 
@@ -256,6 +266,11 @@ class PiDriver(WorkerDriver):
         context_window = env.get("PI_MODEL_CONTEXT_WINDOW")
         if context_window:
             model["contextWindow"] = int(context_window)
+        max_tokens = env.get("PI_MODEL_MAX_TOKENS")
+        if max_tokens:
+            model["maxTokens"] = int(max_tokens)
+        if env.get("PI_MODEL_REASONING", "").lower() in {"1", "true", "yes"}:
+            model["reasoning"] = True
 
         provider: dict[str, Any] = {
             "baseUrl": env["PI_BASE_URL"],
@@ -265,5 +280,17 @@ class PiDriver(WorkerDriver):
             "apiKey": env["PI_API_KEY"],
             "models": [model],
         }
+        # Optional provider headers (e.g. a User-Agent required by an API
+        # gateway). Values are literal strings supplied by the operator.
+        headers_json = env.get("PI_PROVIDER_HEADERS_JSON")
+        if headers_json:
+            headers = json.loads(headers_json)
+            if not isinstance(headers, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+            ):
+                raise ValueError("PI_PROVIDER_HEADERS_JSON must be a JSON object of string values")
+            provider["headers"] = headers
+        if env.get("PI_PROVIDER_AUTH_HEADER", "").lower() in {"1", "true", "yes"}:
+            provider["authHeader"] = True
         payload = {"providers": {"cairn": provider}}
         return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))

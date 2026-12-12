@@ -432,3 +432,85 @@ def test_decision_context_separates_unclaimed_and_in_flight_steps() -> None:
 
     assert unclaimed_header < mixed_context.index("waiting marker alpha") < in_flight_header
     assert in_flight_header < mixed_context.index("running marker beta") < findings_header
+
+
+def test_retry_cap_triggers_decide_immediately_without_starvation_wait(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.steps[0].failure_count = 3
+    project.steps[0].failure_reason = "invalid_output"
+    loop = _loop(project, task_type="decide")
+
+    loop._dispatch()
+
+    assert loop.client.decide_claims == 1
+
+
+def test_breakthrough_triggers_early_decide_even_with_unclaimed_steps(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.facts.append(SimpleNamespace(id="f002", description="RCE confirmed", test_result="supported"))
+    loop = _loop(project, task_type="decide")
+
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+    future = next(iter(loop.futures))
+    future.set_result("success")
+    loop._reap()
+
+    # Once Decide succeeds for this breakthrough, it does not re-trigger while steps remain open.
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+
+def test_decide_and_execute_dispatch_in_same_tick_when_capacity_allows(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    monkeypatch.setattr(loop_module, "build_execute_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.facts.append(SimpleNamespace(id="f002", description="Creds found", test_result="supported"))
+    loop = _loop(project, task_type="decide")
+    loop.config.runtime.max_workers = 2
+    loop.config.runtime.max_project_workers = 2
+    loop.config.workers.append(SimpleNamespace(
+        name="execute-worker", enabled=True, task_types=["execute"], max_running=1, priority=1,
+    ))
+
+    loop._dispatch()
+
+    assert loop.client.decide_claims == 1
+    assert loop.client.step_claims == 1
+    assert len(loop.futures) == 2
+
+
+def test_completed_project_cleanup_is_cached_until_project_reopens() -> None:
+    status = ["completed"]
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = SimpleNamespace(runtime=SimpleNamespace(max_workers=0))
+    loop.client = SimpleNamespace(
+        list_projects=lambda: [SimpleNamespace(id="project-1", status=status[0])],
+        report_scheduler_state=lambda state: ApiResult(200),
+    )
+    loop.manager = CleanupManager(completed=True)
+    loop.futures = {}
+    loop.last_decided = {}
+
+    loop._dispatch()
+    loop._dispatch()
+    assert loop.manager.calls == [
+        ("needs_completed", "project-1"),
+        ("cleanup_completed", "project-1"),
+    ]
+
+    # Reopening and completing again triggers cleanup again.
+    status[0] = "active"
+    loop.client.get_project = lambda pid: _project()
+    loop.client.list_capabilities = lambda pid: []
+    loop.config = SimpleNamespace(
+        runtime=SimpleNamespace(max_workers=0, max_running_projects=1, max_project_workers=1),
+        workers=[],
+    )
+    loop._dispatch()
+    status[0] = "completed"
+    loop._dispatch()
+    assert len(loop.manager.calls) == 4

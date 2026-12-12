@@ -43,6 +43,8 @@ class DispatcherLoop:
         self.futures: dict[Future[str], RunningTask] = {}
         self.last_decided: dict[str, tuple] = {}
         self._pending_decide_signatures: dict[str, tuple] = {}
+        self._last_decided_breakthrough: dict[str, tuple] = {}
+        self._pending_decide_breakthrough: dict[str, tuple] = {}
         self._decide_retry_at: dict[str, float] = {}
         self._decide_retry_count: dict[str, int] = {}
         self._decide_waiting: dict[str, dict] = {}
@@ -57,6 +59,7 @@ class DispatcherLoop:
         self._step_retry_count: dict[str, int] = {}
         self._step_retry_at: dict[str, float] = {}
         self._retry_cap_warned_steps: set[tuple[str, str]] = set()
+        self._cleaned_inactive_projects: dict[str, str] = {}
 
     def close(self) -> None:
         self.executor.shutdown(wait=True)
@@ -116,10 +119,16 @@ class DispatcherLoop:
                 pid = task.project_id
                 pending_signatures = getattr(self, "_pending_decide_signatures", {})
                 sig = pending_signatures.pop(pid, None)
+                pending_breakthroughs = getattr(self, "_pending_decide_breakthrough", {})
+                breakthrough_sig = pending_breakthroughs.pop(pid, None)
                 getattr(self, "_decide_dispatched_at", {}).pop(pid, None)
                 if result == "success":
                     if sig is not None:
                         self.last_decided[pid] = sig
+                    if breakthrough_sig is not None:
+                        if not hasattr(self, "_last_decided_breakthrough"):
+                            self._last_decided_breakthrough = {}
+                        self._last_decided_breakthrough[pid] = breakthrough_sig
                     self._decide_retry_count.pop(pid, None)
                     self._decide_retry_at.pop(pid, None)
                 else:
@@ -260,11 +269,15 @@ class DispatcherLoop:
 
     def _dispatch_projects(self) -> None:
         projects = self.client.list_projects()
+        cleaned_inactive = getattr(self, "_cleaned_inactive_projects", None)
+        if cleaned_inactive is None:
+            self._cleaned_inactive_projects = cleaned_inactive = {}
         for summary in projects:
             if summary.status != "active":
                 for attr in (
                     "last_decided", "_decide_retry_at", "_decide_retry_count",
-                    "_pending_decide_signatures", "_decide_waiting", "_last_signature",
+                    "_pending_decide_signatures", "_last_decided_breakthrough",
+                    "_pending_decide_breakthrough", "_decide_waiting", "_last_signature",
                     "_signature_since", "_last_starvation_at",
                     "_decide_dispatched_state", "_decide_dispatched_at", "_decide_backlog",
                 ):
@@ -276,24 +289,30 @@ class DispatcherLoop:
                 ]
                 for task in project_tasks:
                     task.cancellation.cancel(f"project {summary.status}")
-                if not project_tasks:
+                if not project_tasks and cleaned_inactive.get(summary.id) != summary.status:
                     needs_cleanup = (
                         self.manager.needs_completed_cleanup(summary.id)
                         if summary.status == "completed"
                         else self.manager.needs_stopped_cleanup(summary.id)
                     )
-                    if needs_cleanup:
+                    if not needs_cleanup:
+                        cleaned_inactive[summary.id] = summary.status
+                    else:
                         cleanup = (
                             self.manager.cleanup_completed
                             if summary.status == "completed"
                             else self.manager.cleanup_stopped
                         )
-                        if not cleanup(summary.id):
+                        if cleanup(summary.id):
+                            cleaned_inactive[summary.id] = summary.status
+                        else:
                             LOG.warning(
                                 "project cleanup incomplete project=%s status=%s",
                                 summary.id,
                                 summary.status,
                             )
+            else:
+                cleaned_inactive.pop(summary.id, None)
 
         capacity = self.config.runtime.max_workers - len(self.futures)
         running_project_ids = {task.project_id for task in self.futures.values()}
@@ -328,12 +347,54 @@ class DispatcherLoop:
                     step_retry_times.pop(step.id, None)
             open_steps = [step for step in project.steps if step.to is None and not step.abandoned]
             claimable = [step for step in open_steps if step.worker is None]
+            warned_steps = getattr(self, "_retry_cap_warned_steps", set())
+            self._retry_cap_warned_steps = warned_steps
+            recovery_attempts = getattr(
+                getattr(getattr(self.config, "tasks", None), "execute", None),
+                "recovery_attempts",
+                3,
+            )
+            dispatchable = []
+            for step in claimable:
+                failure_count = getattr(step, "failure_count", None) or 0
+                step_key = (summary.id, step.id)
+                if failure_count >= recovery_attempts:
+                    if step_key not in warned_steps:
+                        LOG.warning(
+                            "automatic execute retry cap reached project=%s step=%s "
+                            "failure_count=%d reason=%s",
+                            summary.id, step.id, failure_count,
+                            getattr(step, "failure_reason", None),
+                        )
+                        warned_steps.add(step_key)
+                    continue
+                warned_steps.discard(step_key)
+                dispatchable.append(step)
+
             signature = (
                 tuple((fact.id, fact.description) for fact in project.facts),
-                tuple((step.id, step.to, step.abandoned) for step in project.steps),
+                tuple(
+                    (step.id, step.to, step.abandoned, getattr(step, "failure_count", None) or 0)
+                    for step in project.steps
+                ),
                 tuple((goal.id, goal.status) for goal in project.goals),
                 tuple((hint.id, hint.content) for hint in project.hints),
             )
+            supported_facts = tuple(
+                fact.id for fact in project.facts
+                if getattr(fact, "test_result", None) == "supported"
+            )
+            finding_ids = tuple(
+                finding.id for finding in (getattr(project, "findings", None) or ())
+            )
+            capability_ids = tuple(
+                capability.id for capability in (capabilities or ())
+            )
+            breakthrough_sig = (supported_facts, finding_ids, capability_ids)
+            has_breakthrough = bool(supported_facts or finding_ids or capability_ids)
+            last_breakthrough = getattr(self, "_last_decided_breakthrough", {}).get(summary.id)
+            breakthrough_pending = has_breakthrough and breakthrough_sig != last_breakthrough
+
             now = time.monotonic()
             last_signatures = getattr(self, "_last_signature", None)
             signature_times = getattr(self, "_signature_since", None)
@@ -355,7 +416,8 @@ class DispatcherLoop:
             ) >= STARVATION_COOLDOWN_SECS
             needs_decide = (
                 not project.steps
-                or (not claimable and self.last_decided.get(summary.id) != signature)
+                or (not dispatchable and self.last_decided.get(summary.id) != signature)
+                or breakthrough_pending
                 or starving
             )
             waiting = getattr(self, "_decide_waiting", None)
@@ -368,8 +430,7 @@ class DispatcherLoop:
                 if retry_at and now < retry_at:
                     entry = waiting.setdefault(summary.id, {"since": now, "reason": "backoff"})
                     entry["reason"] = "backoff"
-                    continue
-                if decide_in_flight:
+                elif decide_in_flight:
                     entry = waiting.setdefault(summary.id, {"since": now, "reason": "in_flight"})
                     entry["reason"] = "in_flight"
                 else:
@@ -377,78 +438,66 @@ class DispatcherLoop:
                     if worker is None or capacity <= 0 or not scheduling_allowed:
                         entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_worker"})
                         entry["reason"] = "no_worker"
-                        continue
-                    execute_capacity = self._worker_capacity(
-                        "execute", reserved_worker_name=worker.name,
-                    )
-                    graph = build_decision_context(
-                        project,
-                        capabilities=capabilities,
-                        worker_capacity=execute_capacity,
-                        graph_age_seconds=now - signature_times.get(summary.id, now),
-                    )
-                    claim = self.client.claim_decide(
-                        summary.id, worker.name, "initial" if not project.steps else "graph",
-                    )
-                    if not claim.ok:
-                        entry = waiting.setdefault(
-                            summary.id, {"since": now, "reason": "in_flight"},
+                    else:
+                        execute_capacity = self._worker_capacity(
+                            "execute", reserved_worker_name=worker.name,
                         )
-                        entry["reason"] = "in_flight"
-                        continue
-                    identity = DecisionIdentity.from_headers(claim.headers)
-                    self.client.get_decision_snapshot(
-                        summary.id, identity,
-                    )  # verify the claim's frozen input exists
-                    cancellation = TaskCancellation()
-                    LOG.info(
-                        "cost component=graph size=%d duration_ms=0",
-                        len(graph.encode("utf-8")),
-                    )
-                    future = self.executor.submit(
-                        run_decide_task, self.config, self.client, self.manager, project, graph,
-                        worker, cancellation, identity=identity,
-                    )
-                    self.futures[future] = RunningTask(
-                        summary.id, "decide", worker.name, cancellation,
-                    )
-                    running_project_ids.add(summary.id)
-                    waiting.pop(summary.id, None)
-                    if not hasattr(self, "_pending_decide_signatures"):
-                        self._pending_decide_signatures = {}
-                    self._pending_decide_signatures[summary.id] = signature
-                    if not hasattr(self, "_decide_dispatched_state"):
-                        self._decide_dispatched_state = {}
-                    if not hasattr(self, "_decide_dispatched_at"):
-                        self._decide_dispatched_at = {}
-                    if not hasattr(self, "_decide_backlog"):
-                        self._decide_backlog = {}
-                    self._decide_dispatched_state[summary.id] = {
-                        step.id for step in project.steps if step.to is not None
-                    }
-                    self._decide_dispatched_at[summary.id] = now
-                    self._decide_backlog[summary.id] = 0
-                    if starving:
-                        starvation_times[summary.id] = now
-                    capacity -= 1
-                    continue
-            warned_steps = getattr(self, "_retry_cap_warned_steps", set())
-            self._retry_cap_warned_steps = warned_steps
-            recovery_attempts = self.config.tasks.execute.recovery_attempts
-            for step in sorted(claimable, key=lambda item: (-item.priority, item.created_at)):
-                failure_count = getattr(step, "failure_count", None) or 0
-                step_key = (summary.id, step.id)
-                if failure_count >= recovery_attempts:
-                    if step_key not in warned_steps:
-                        LOG.warning(
-                            "automatic execute retry cap reached project=%s step=%s "
-                            "failure_count=%d reason=%s",
-                            summary.id, step.id, failure_count,
-                            getattr(step, "failure_reason", None),
+                        graph = build_decision_context(
+                            project,
+                            capabilities=capabilities,
+                            worker_capacity=execute_capacity,
+                            graph_age_seconds=now - signature_times.get(summary.id, now),
                         )
-                        warned_steps.add(step_key)
-                    continue
-                warned_steps.discard(step_key)
+                        claim = self.client.claim_decide(
+                            summary.id, worker.name, "initial" if not project.steps else "graph",
+                        )
+                        if not claim.ok:
+                            entry = waiting.setdefault(
+                                summary.id, {"since": now, "reason": "in_flight"},
+                            )
+                            entry["reason"] = "in_flight"
+                        else:
+                            identity = DecisionIdentity.from_headers(claim.headers)
+                            self.client.get_decision_snapshot(
+                                summary.id, identity,
+                            )  # verify the claim's frozen input exists
+                            cancellation = TaskCancellation()
+                            LOG.info(
+                                "cost component=graph size=%d duration_ms=0",
+                                len(graph.encode("utf-8")),
+                            )
+                            future = self.executor.submit(
+                                run_decide_task, self.config, self.client, self.manager, project, graph,
+                                worker, cancellation, identity=identity,
+                            )
+                            decide_task = RunningTask(
+                                summary.id, "decide", worker.name, cancellation,
+                            )
+                            self.futures[future] = decide_task
+                            project_tasks.append(decide_task)
+                            running_project_ids.add(summary.id)
+                            waiting.pop(summary.id, None)
+                            if not hasattr(self, "_pending_decide_signatures"):
+                                self._pending_decide_signatures = {}
+                            self._pending_decide_signatures[summary.id] = signature
+                            if not hasattr(self, "_pending_decide_breakthrough"):
+                                self._pending_decide_breakthrough = {}
+                            self._pending_decide_breakthrough[summary.id] = breakthrough_sig
+                            if not hasattr(self, "_decide_dispatched_state"):
+                                self._decide_dispatched_state = {}
+                            if not hasattr(self, "_decide_dispatched_at"):
+                                self._decide_dispatched_at = {}
+                            if not hasattr(self, "_decide_backlog"):
+                                self._decide_backlog = {}
+                            self._decide_dispatched_state[summary.id] = {
+                                step.id for step in project.steps if step.to is not None
+                            }
+                            self._decide_dispatched_at[summary.id] = now
+                            self._decide_backlog[summary.id] = 0
+                            if starving:
+                                starvation_times[summary.id] = now
+                            capacity -= 1
+            for step in sorted(dispatchable, key=lambda item: (-item.priority, item.created_at)):
                 if (
                     capacity <= 0
                     or not scheduling_allowed

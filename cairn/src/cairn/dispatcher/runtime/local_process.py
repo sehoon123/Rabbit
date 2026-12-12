@@ -57,6 +57,7 @@ class LocalProcess:
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._timed_out = False
+        self._no_progress = False
         self._cancel_reason: str | None = None
         self._kill_lock = threading.Lock()
         self._heartbeat_callback = heartbeat_callback
@@ -117,6 +118,7 @@ class LocalProcess:
                 self._check_watch_dir()
                 if time.monotonic() - self._last_activity_ts > self._no_progress_seconds:
                     self._timed_out = True
+                    self._no_progress = True
                     self._terminate()
                     break
 
@@ -137,6 +139,7 @@ class LocalProcess:
             timed_out=self._timed_out,
             cancelled=self._cancel_reason is not None,
             cancel_reason=self._cancel_reason,
+            no_progress=self._no_progress,
         )
 
     def kill(self) -> None:

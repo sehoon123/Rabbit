@@ -13,6 +13,7 @@ class DriverResult:
     argv: list[str]
     session: str | None = None
     watch_dir: str | None = None
+    files: dict[str, str] | None = None
 
 
 class WorkerDriver(abc.ABC):
