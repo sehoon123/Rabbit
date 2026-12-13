@@ -34,6 +34,35 @@ def render_prompt(template: str, replacements: dict[str, str]) -> str:
 GRAPH_CONTEXT_BYTE_LIMIT = 1024 * 1024
 DECISION_CONTEXT_BYTE_LIMIT = 256 * 1024
 DECISION_CONTEXT_FACT_CAP = 200
+CAPABILITY_LEDGER_BYTE_LIMIT = 16 * 1024
+DECIDE_FINDINGS_MAX_BYTES = 32 * 1024
+EXECUTE_FINDINGS_MAX_BYTES = 12 * 1024
+_RECENT_DECISION_FACT_WINDOW = 8
+_SEVERITY_ORDER: dict[str, int] = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+    "info": 4,
+}
+INFORMATIONAL_FINDING_KINDS: frozenset[str] = frozenset({
+    "observation",
+    "security_observation",
+    "negative_result",
+    "recon",
+    "recon_service_inventory",
+    "recon_service_map",
+    "attack_surface",
+    "endpoint_characterization",
+    "host_privesc_enumeration",
+    "ad_enumeration",
+    "adcs_enumeration",
+    "security_assessment",
+    "service_state",
+    "network_reachability",
+    "network_service_mapping",
+    "configuration_observation",
+})
 _CTF_RE = re.compile(
     r"(?:\bctf\b|capture\s+the\s+flag|\b(?:user|root|all|final)\s+flags?\b|플래그|깃발)",
     re.IGNORECASE,
@@ -98,7 +127,13 @@ def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:
     return rendered
 
 
-def fact_relevance_score(fact, open_steps, goals, capability_fact_ids: set[str] | None = None) -> int:
+def fact_relevance_score(
+    fact,
+    open_steps,
+    goals,
+    capability_fact_ids: set[str] | None = None,
+    recent_fact_ids: set[str] | None = None,
+) -> int:
     """Score a fact using the explicit signals available in the project graph."""
     score = 0
     for step in open_steps:
@@ -110,9 +145,37 @@ def fact_relevance_score(fact, open_steps, goals, capability_fact_ids: set[str] 
         score += 2
     if fact.test_result == "supported":
         score += 50
+    if recent_fact_ids and fact.id in recent_fact_ids and fact.kind != "execution_error":
+        score += 35
     if fact.kind == "execution_error":
         score -= 30
     return score
+
+
+def _normalize_scope_key(scope: str | None) -> str | None:
+    if not isinstance(scope, str):
+        return None
+    collapsed = " ".join(scope.strip().split())
+    return collapsed.lower() if collapsed else None
+
+
+def _is_informational_finding(finding) -> bool:
+    kind = str(getattr(finding, "kind", "") or "").strip().lower()
+    return kind in INFORMATIONAL_FINDING_KINDS
+
+
+def _finding_sort_key(item: tuple[int, Any]) -> tuple[int, int, int]:
+    idx, finding = item
+    sev = str(getattr(finding, "severity", "info") or "info").strip().lower()
+    sev_rank = _SEVERITY_ORDER.get(sev, 4)
+    ver = str(getattr(finding, "verification", "") or "").strip().lower()
+    if ver.startswith("confirmed") or ver.startswith("verified"):
+        ver_rank = 0
+    elif ver.startswith("unverified"):
+        ver_rank = 2
+    else:
+        ver_rank = 1
+    return (sev_rank, ver_rank, -idx)
 
 
 def _capability_line(capability) -> str:
@@ -125,13 +188,69 @@ def _capability_line(capability) -> str:
     return line
 
 
-def capability_ledger_block(capabilities) -> str:
-    """Render server-provided capability pointers without reading Fact plaintext."""
+def capability_ledger_block(
+    capabilities, *, byte_limit: int = CAPABILITY_LEDGER_BYTE_LIMIT,
+) -> str:
+    """Render server-provided capability pointers without reading Fact plaintext.
+
+    Deduplicates repeated (type, scope) entries keeping the newest pointer,
+    prioritizes actionable types over 'other', and enforces an independent byte
+    cap so large runs never starve Decide or Execute graph budgets.
+    """
     if not capabilities:
         return ""
 
-    lines = ["# Acquired Capabilities (always available):"]
-    lines.extend(_capability_line(capability) for capability in capabilities)
+    # Deduplicate newest-first so the latest verified pointer for each (type, scope) wins.
+    deduped_reversed: list[Any] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+    for capability in reversed(list(capabilities)):
+        scope_key = _normalize_scope_key(getattr(capability, "scope", None))
+        if scope_key is not None:
+            dedup_key: tuple[Any, ...] = (capability.type, scope_key)
+        else:
+            dedup_key = (capability.type, None, capability.value_ref)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        deduped_reversed.append(capability)
+
+    actionable = [cap for cap in deduped_reversed if getattr(cap, "type", "other") != "other"]
+    other = [cap for cap in deduped_reversed if getattr(cap, "type", "other") == "other"]
+    ordered = actionable + other
+
+    header = "# Acquired Capabilities (always available):"
+    header_bytes = len((header + "\n").encode("utf-8"))
+    if byte_limit <= header_bytes:
+        return _truncate_utf8(header, max(0, byte_limit))
+    lines = [header]
+    used_bytes = header_bytes
+    omitted_reserve = 64
+    shown = 0
+    for idx, capability in enumerate(ordered):
+        line = _capability_line(capability)
+        line_bytes = len(line.encode("utf-8")) + 1
+        remaining = len(ordered) - idx - 1
+        reserve = omitted_reserve if remaining > 0 else 0
+        if used_bytes + line_bytes + reserve > byte_limit:
+            if shown == 0:
+                max_line = byte_limit - used_bytes - reserve - 1
+                if max_line < 4:
+                    max_line = byte_limit - used_bytes - 1
+                if max_line >= 4:
+                    line = _truncate_utf8(line, max_line)
+                    lines.append(line)
+                    used_bytes += len(line.encode("utf-8")) + 1
+                    shown += 1
+            break
+        lines.append(line)
+        used_bytes += line_bytes
+        shown += 1
+
+    omitted = len(ordered) - shown
+    if omitted > 0:
+        omitted_line = f"- ... (+{omitted} additional capabilities omitted)"
+        if used_bytes + len(omitted_line.encode("utf-8")) + 1 <= byte_limit:
+            lines.append(omitted_line)
     lines.append("")
     return "\n".join(lines)
 
@@ -139,6 +258,18 @@ def capability_ledger_block(capabilities) -> str:
 EXECUTE_CONTEXT_BYTE_LIMIT = 128 * 1024
 MAX_NORMAL_DESCRIPTION = 1500
 MAX_EVIDENCE_DESCRIPTION = 4500
+
+
+def _truncate_utf8(text: str, max_bytes: int, suffix: str = "... [truncated]") -> str:
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix_bytes = suffix.encode("utf-8")
+    if max_bytes <= len(suffix_bytes):
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return encoded[:max_bytes - len(suffix_bytes)].decode("utf-8", errors="ignore") + suffix
 
 
 def _truncate_preserving_pointer(description: str, limit: int) -> str:
@@ -158,6 +289,26 @@ def _truncate_preserving_pointer(description: str, limit: int) -> str:
     if limit <= len(marker):
         return description[:limit]
     return description[:limit - len(marker)] + marker
+
+
+def _truncate_preserving_pointer_bytes(description: str, max_bytes: int) -> str:
+    """Truncate a fact description to a UTF-8 byte budget while preserving any trailing artifact pointer."""
+    if max_bytes <= 0:
+        return ""
+    if len(description.encode("utf-8")) <= max_bytes:
+        return description
+    marker = "... [truncated]"
+    pointer_match = _ARTIFACT_POINTER_RE.search(description)
+    if pointer_match:
+        pointer = pointer_match.group(1)
+        body = description[:pointer_match.start()]
+        budget = max_bytes - len(marker.encode("utf-8")) - len(pointer.encode("utf-8"))
+        if budget > 0:
+            return body.encode("utf-8")[:budget].decode("utf-8", errors="ignore") + marker + pointer
+        stripped_pointer = pointer.lstrip("\n")
+        if len(stripped_pointer.encode("utf-8")) <= max_bytes:
+            return stripped_pointer
+    return _truncate_utf8(description, max_bytes, marker)
 
 
 def is_evidence_bearing(fact) -> bool:
@@ -207,15 +358,6 @@ def build_execute_context(
         explicit_mode=getattr(project.project, "mode", None),
     )
 
-    def _truncate_utf8(text: str, max_bytes: int, suffix: str = "... [truncated]") -> str:
-        encoded = text.encode("utf-8")
-        if len(encoded) <= max_bytes:
-            return text
-        suffix_bytes = suffix.encode("utf-8")
-        if max_bytes <= len(suffix_bytes):
-            return encoded[:max_bytes].decode("utf-8", errors="ignore")
-        return encoded[:max_bytes - len(suffix_bytes)].decode("utf-8", errors="ignore") + suffix
-
     if len(hints.encode("utf-8")) > byte_limit // 2:
         hints = _truncate_utf8(hints, max(1, byte_limit // 2), "... [truncated]\n\n")
 
@@ -239,23 +381,85 @@ def build_execute_context(
         origin_text = _truncate_utf8(origin_text, max_origin_bytes)
     lines.append(f"\nOrigin: {origin_text}")
 
+    rendered_size = len((hints + "\n".join(lines)).encode("utf-8"))
+
+    def append_within_budget(line: str, max_total: int = byte_limit) -> bool:
+        nonlocal rendered_size
+        line_size = len(line.encode("utf-8")) + 1
+        if rendered_size + line_size > max_total:
+            return False
+        lines.append(line)
+        rendered_size += line_size
+        return True
+
+    # Pin sibling coordination (# Other Open Steps) and prioritized recent Findings BEFORE
+    # Relevant Facts using bounded slices so neither section can starve direct_facts on tight budgets.
+    open_steps = [
+        s for s in project.steps
+        if not s.concluded_at and not s.abandoned and s.id != getattr(step, "id", "unknown")
+    ]
+    if open_steps:
+        open_steps_slice_limit = min(byte_limit, rendered_size + min(4096, byte_limit // 8))
+        in_flight = [s for s in open_steps if getattr(s, "worker", None)]
+        queued = [s for s in open_steps if not getattr(s, "worker", None)]
+        step_header = f"\n# Other Open Steps ({len(open_steps)}):"
+        step_lines: list[str] = []
+        step_bytes = len(step_header.encode("utf-8")) + 1
+        for s in [*in_flight, *queued[: max(0, 16 - len(in_flight))]]:
+            state_tag = "in-flight" if getattr(s, "worker", None) else "queued"
+            s_line = f"- {s.id} [{state_tag}]: {_truncate_utf8(s.description or '', 180)}"
+            s_size = len(s_line.encode("utf-8")) + 1
+            if rendered_size + step_bytes + s_size > open_steps_slice_limit:
+                break
+            step_lines.append(s_line)
+            step_bytes += s_size
+        if step_lines and append_within_budget(step_header, open_steps_slice_limit):
+            for s_line in step_lines:
+                append_within_budget(s_line, open_steps_slice_limit)
+
+    project_findings = getattr(project, "findings", None) or []
+    actionable_findings = [
+        finding for _, finding in sorted(
+            enumerate(f for f in project_findings if not _is_informational_finding(f)),
+            key=_finding_sort_key,
+        )
+    ]
+    if actionable_findings:
+        findings_slice_limit = min(
+            byte_limit,
+            rendered_size + min(EXECUTE_FINDINGS_MAX_BYTES, byte_limit // 6),
+        )
+        f_header = f"\n# Confirmed Findings ({len(actionable_findings)}):"
+        f_lines: list[str] = []
+        f_bytes = len(f_header.encode("utf-8")) + 1
+        omitted_reserve = 64
+        for idx, finding in enumerate(actionable_findings[:15]):
+            loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
+            f_desc = _truncate_preserving_pointer_bytes(
+                _context_fact_description(getattr(finding, "description", "") or "", mode),
+                400,
+            )
+            f_line = f"- [{getattr(finding, 'severity', 'info')}] {finding.title}{loc}: {f_desc}"
+            f_size = len(f_line.encode("utf-8")) + 1
+            remaining = len(actionable_findings) - idx - 1
+            reserve = omitted_reserve if remaining > 0 else 0
+            if rendered_size + f_bytes + f_size + reserve > findings_slice_limit:
+                break
+            f_lines.append(f_line)
+            f_bytes += f_size
+        if f_lines and append_within_budget(f_header, findings_slice_limit):
+            for f_line in f_lines:
+                append_within_budget(f_line, findings_slice_limit)
+            if len(f_lines) < len(actionable_findings):
+                append_within_budget(
+                    f"- ... (+{len(actionable_findings) - len(f_lines)} additional findings omitted)",
+                    findings_slice_limit,
+                )
+
     from_ids = set(getattr(step, "from_", None) or [])
     direct_facts = [fact for fact in project.facts if fact.id in from_ids]
     related_facts = list(direct_facts)
     related_fact_ids = {fact.id for fact in related_facts}
-
-    # Always pull in Facts pointed to by acquired capabilities so credentials/tokens
-    # are directly reusable without requiring Decide to list them on every step.
-    capability_fact_ids = {
-        ref
-        for cap in (capabilities or ())
-        for ref in (getattr(cap, "value_ref", None), getattr(cap, "source_fact_id", None))
-        if ref
-    }
-    for fact in project.facts:
-        if fact.id in capability_fact_ids and fact.id not in related_fact_ids:
-            related_facts.append(fact)
-            related_fact_ids.add(fact.id)
 
     condition_ids = {
         condition_id
@@ -298,23 +502,36 @@ def build_execute_context(
             related_facts.append(fact)
             related_fact_ids.add(fact.id)
 
-    lines.append(f"\n# Relevant Facts ({len(related_facts)}):")
-    rendered_size = len((hints + "\n".join(lines)).encode("utf-8"))
+    # Pull in Facts pointed to by acquired capabilities newest-first (actionable types ahead of 'other')
+    # AFTER direct/hop/recent facts so stale capability histories never crowd out fresh progress.
+    actionable_cap_fact_ids = {
+        ref
+        for cap in (capabilities or ())
+        if getattr(cap, "type", "other") != "other"
+        for ref in (getattr(cap, "value_ref", None), getattr(cap, "source_fact_id", None))
+        if ref
+    }
+    other_cap_fact_ids = {
+        ref
+        for cap in (capabilities or ())
+        if getattr(cap, "type", "other") == "other"
+        for ref in (getattr(cap, "value_ref", None), getattr(cap, "source_fact_id", None))
+        if ref
+    } - actionable_cap_fact_ids
 
-    def append_within_budget(line: str) -> bool:
-        nonlocal rendered_size
-        line_size = len(line.encode("utf-8")) + 1
-        if rendered_size + line_size > byte_limit:
-            return False
-        lines.append(line)
-        rendered_size += line_size
-        return True
+    for cap_id_set in (actionable_cap_fact_ids, other_cap_fact_ids):
+        for fact in reversed(project.facts):
+            if fact.id in cap_id_set and fact.id not in related_fact_ids:
+                related_facts.append(fact)
+                related_fact_ids.add(fact.id)
+
+    append_within_budget(f"\n# Relevant Facts ({len(related_facts)}):")
 
     shown = 0
     for fact in related_facts:
         description_limit = (
             MAX_EVIDENCE_DESCRIPTION
-            if (is_evidence_bearing(fact) or fact.kind == "negative_result" or fact.id in capability_fact_ids)
+            if (is_evidence_bearing(fact) or fact.kind == "negative_result" or fact.id in actionable_cap_fact_ids)
             else MAX_NORMAL_DESCRIPTION
         )
         description = _truncate_preserving_pointer(
@@ -330,30 +547,6 @@ def build_execute_context(
 
     if shown < len(related_facts):
         append_within_budget(f"({len(project.facts)} facts total, showing {shown})")
-
-    project_findings = getattr(project, "findings", None) or []
-    if project_findings and append_within_budget(f"\n# Confirmed Findings ({len(project_findings)}):"):
-        for finding in project_findings[:15]:
-            loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
-            f_desc = _truncate_preserving_pointer(
-                _context_fact_description(getattr(finding, "description", "") or "", mode),
-                400,
-            )
-            line = f"- [{getattr(finding, 'severity', 'info')}] {finding.title}{loc}: {f_desc}"
-            if not append_within_budget(line):
-                break
-
-    open_steps = [
-        s for s in project.steps
-        if not s.concluded_at and not s.abandoned and s.id != getattr(step, "id", "unknown")
-    ]
-    if open_steps and append_within_budget(f"\n# Other Open Steps ({len(open_steps)}):"):
-        in_flight = [s for s in open_steps if getattr(s, "worker", None)]
-        queued = [s for s in open_steps if not getattr(s, "worker", None)]
-        for s in [*in_flight, *queued[: max(0, 16 - len(in_flight))]]:
-            state_tag = "in-flight" if getattr(s, "worker", None) else "queued"
-            if not append_within_budget(f"- {s.id} [{state_tag}]: {s.description[:150]}"):
-                break
 
     context = hints + "\n".join(lines)
     return (ledger + "\n" + context) if ledger else context
@@ -410,7 +603,7 @@ def build_decision_context(
     if mode == "ctf":
         header += (
             "# Mode: CTF\n"
-            "Complete the Goal immediately once all required flags are obtained; do not create further steps afterward.\n"
+            "Complete the Goal once all required flags are directly verified in Facts; do not create further steps afterward.\n"
         )
     elif mode == "pentest":
         header += (
@@ -467,19 +660,47 @@ def build_decision_context(
     steps_section = "\n".join(step_sections)
     findings_section = ""
     if project.findings:
-        finding_lines = ["# Findings"]
-        for finding in project.findings:
-            sev = getattr(finding, "severity", "info") or "info"
-            loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
-            fact_ref = f" (fact={finding.fact_id})" if getattr(finding, "fact_id", None) else ""
-            ver = f" — {finding.verification}" if finding.verification else ""
-            desc_preview = _truncate_preserving_pointer(
-                _context_fact_description(getattr(finding, "description", "") or "", mode),
-                300,
+        actionable_findings = [
+            finding for _, finding in sorted(
+                enumerate(f for f in project.findings if not _is_informational_finding(f)),
+                key=_finding_sort_key,
             )
-            line = f"- [{sev}] {finding.title}{loc}{ver}{fact_ref}: {desc_preview}"
-            finding_lines.append(line)
-        findings_section = "\n".join(finding_lines) + "\n"
+        ]
+        omitted_informational = len(project.findings) - len(actionable_findings)
+        findings_budget = min(DECIDE_FINDINGS_MAX_BYTES, max(256, byte_limit // 5))
+        if actionable_findings and findings_budget >= 64:
+            finding_lines = ["# Findings"]
+            used_finding_bytes = len("# Findings\n".encode("utf-8"))
+            omitted_reserve = 64
+            shown_findings = 0
+            for idx, finding in enumerate(actionable_findings):
+                sev = getattr(finding, "severity", "info") or "info"
+                loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
+                fact_ref = f" (fact={finding.fact_id})" if getattr(finding, "fact_id", None) else ""
+                ver = f" — {finding.verification}" if finding.verification else ""
+                line_prefix = f"- [{sev}] {finding.title}{loc}{ver}{fact_ref}: "
+                already_skipped = idx - shown_findings
+                remaining = already_skipped + (len(actionable_findings) - idx - 1) + omitted_informational
+                reserve = omitted_reserve if remaining > 0 else 0
+                avail_desc = findings_budget - used_finding_bytes - reserve - len(line_prefix.encode("utf-8")) - 1
+                if avail_desc < 32:
+                    continue
+                desc_preview = _truncate_preserving_pointer_bytes(
+                    _context_fact_description(getattr(finding, "description", "") or "", mode),
+                    min(300, avail_desc),
+                )
+                line = line_prefix + desc_preview
+                line_bytes = len(line.encode("utf-8")) + 1
+                if used_finding_bytes + line_bytes + reserve > findings_budget:
+                    continue
+                finding_lines.append(line)
+                used_finding_bytes += line_bytes
+                shown_findings += 1
+            omitted_total = (len(actionable_findings) - shown_findings) + omitted_informational
+            if shown_findings > 0:
+                if omitted_total > 0:
+                    finding_lines.append(f"- ... (+{omitted_total} additional findings omitted)")
+                findings_section = "\n".join(finding_lines) + "\n"
     prefix = (
         header + operator_context(project) + project_section + goals_section + steps_section + findings_section
         + "# Key Facts (by relevance, budget-limited)\n"
@@ -488,13 +709,28 @@ def build_decision_context(
     capability_fact_ids = {
         ref
         for cap in (capabilities or ())
+        if getattr(cap, "type", "other") != "other"
         for ref in (getattr(cap, "value_ref", None), getattr(cap, "source_fact_id", None))
         if ref
+    }
+    recent_fact_ids = {
+        fact.id
+        for _, fact in sorted(
+            ((idx, f) for idx, f in enumerate(project.facts) if f.kind != "execution_error"),
+            key=lambda item: (item[1].created_at or "", item[0]),
+            reverse=True,
+        )[:_RECENT_DECISION_FACT_WINDOW]
     }
     ranked_facts = sorted(
         enumerate(project.facts),
         key=lambda item: (
-            fact_relevance_score(item[1], open_steps, active_goals, capability_fact_ids),
+            fact_relevance_score(
+                item[1],
+                open_steps,
+                active_goals,
+                capability_fact_ids,
+                recent_fact_ids,
+            ),
             item[0],
         ),
         reverse=True,
@@ -533,9 +769,17 @@ def build_decision_context(
                 fact_data = fact.model_dump(mode="json", exclude_none=True)
                 fact_data.pop("producer_execution_id", None)
                 desc = _context_fact_description(fact.description, mode)
-                desc_limit = max(32, per_fact_cap - 120)
-                fact_data["description"] = _truncate_preserving_pointer(desc, desc_limit)
+                fact_data["description"] = ""
+                overhead_bytes = len(
+                    yaml.safe_dump([fact_data], allow_unicode=True, sort_keys=False).encode("utf-8")
+                )
+                desc_byte_budget = max(32, per_fact_cap - overhead_bytes)
+                fact_data["description"] = _truncate_preserving_pointer_bytes(desc, desc_byte_budget)
                 compact = yaml.safe_dump([fact_data], allow_unicode=True, sort_keys=False)
+                while len(compact.encode("utf-8")) > per_fact_cap and desc_byte_budget > 32:
+                    desc_byte_budget = max(32, int(desc_byte_budget * 0.75))
+                    fact_data["description"] = _truncate_preserving_pointer_bytes(desc, desc_byte_budget)
+                    compact = yaml.safe_dump([fact_data], allow_unicode=True, sort_keys=False)
                 rendered_facts[fact.id] = compact
                 fact_sizes[fact.id] = len(compact.encode("utf-8"))
             selected_facts_size = sum(fact_sizes[fact.id] for fact in selected)

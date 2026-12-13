@@ -3018,3 +3018,888 @@ def test_prompt_overhaul_finalize_no_tools_context_and_goal_cascade(api_client: 
     assert statuses["g001"] == "completed"
     assert statuses[sub["id"]] == "completed"
     assert statuses[grand["id"]] == "completed"
+
+
+def test_context_budgeting_utf8_compaction_and_execute_priority_order() -> None:
+    from cairn.dispatcher.prompting import (
+        CAPABILITY_LEDGER_BYTE_LIMIT,
+        build_decision_context,
+        build_execute_context,
+        capability_ledger_block,
+    )
+
+    # 1. Capability ledger deduplicates normalized (type, scope), prioritizes actionable over 'other',
+    #    and caps itself independently of Decide/Execute byte limits.
+    caps = [
+        SimpleNamespace(type="other", value_ref=f"f{i:03d}", source_fact_id=f"f{i:03d}", scope=f"misc-note-{i} " + "x" * 120)
+        for i in range(1, 220)
+    ]
+    caps.append(SimpleNamespace(type="credential", value_ref="f001", source_fact_id="f001", scope="app  admin"))
+    caps.append(SimpleNamespace(type="credential", value_ref="f050", source_fact_id="f001", scope="APP ADMIN"))
+    ledger = capability_ledger_block(caps)
+    assert len(ledger.encode("utf-8")) <= CAPABILITY_LEDGER_BYTE_LIMIT
+    assert "[credential] source: f050 (fact: f001) (scope: APP ADMIN)" in ledger
+    assert "[credential] source: f001" not in ledger
+    assert "additional capabilities omitted" in ledger
+    assert ledger.index("[credential]") < ledger.index("[other]")
+    for tiny in (50, 80, 100):
+        assert len(capability_ledger_block(caps, byte_limit=tiny).encode("utf-8")) <= tiny
+
+    # 2. Decide bounds # Findings, omits informational observations, and preserves multibyte Korean
+    #    referenced facts + artifact pointers under tight byte budgets without popping them.
+    ko_referenced_a = "가나다라마바사 " * 300 + "\n[Full output: artifact/art_11111111111111111111111111111111]"
+    ko_referenced_b = "아자차카타파하 " * 300 + "\n[Full output: artifact/art_22222222222222222222222222222222]"
+    findings = [
+        Finding(
+            id=f"v{i:03d}",
+            project_id="proj_ko",
+            kind="observation",
+            severity="high",
+            title=f"Routine observation {i}",
+            description="Informational noise " * 20,
+            created_at=f"2026-01-01T00:{i % 60:02d}:00Z",
+        )
+        for i in range(1, 30)
+    ] + [
+        Finding(
+            id=f"v{i:03d}",
+            project_id="proj_ko",
+            kind="security_vulnerability",
+            severity="low" if i < 60 else "critical",
+            title=f"Vuln {i}",
+            location=f"/endpoint/{i}",
+            verification="unverified" if i == 60 else "confirmed",
+            description="상세 취약점 설명 " * 25,
+            created_at=f"2026-01-01T01:{i % 60:02d}:00Z",
+        )
+        for i in range(30, 65)
+    ]
+    proj = ProjectDetail(
+        project=ProjectMeta(id="proj_ko", title="Scale", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[
+            Fact(id="origin", description="10.0.0.1"),
+            Fact(id="f100", description=ko_referenced_a, kind="negative_result"),
+            Fact(id="f101", description=ko_referenced_b, kind="observation"),
+        ],
+        steps=[
+            Step(
+                id="s010",
+                from_=["f100", "f101"],
+                description="Inspect adjacent boundary host",
+                creator="planner",
+                worker="w1",
+                created_at="2026-01-01T02:00:00Z",
+            )
+        ],
+        goals=[Goal(id="g001", description="Verify boundary", created_at="2026-01-01T00:00:00Z")],
+        findings=findings,
+        hints=[],
+    )
+    dec_ctx = build_decision_context(proj, byte_limit=4096)
+    assert len(dec_ctx.encode("utf-8")) <= 4096
+    assert "Routine observation" not in dec_ctx
+    assert "Vuln 64" in dec_ctx  # newest confirmed critical ranks first
+    assert "art_11111111111111111111111111111111" in dec_ctx
+    assert "art_22222222222222222222222222222222" in dec_ctx
+
+    # 3. Execute pins # Other Open Steps and prioritized # Confirmed Findings BEFORE # Relevant Facts
+    #    and packs recent facts ahead of stale capability facts.
+    stale_facts = [
+        Fact(id=f"f{i:03d}", description=f"Old capability fact {i} " + ("Z" * 1800), created_at=f"2026-01-01T00:{i:02d}:00Z")
+        for i in range(1, 25)
+    ]
+    recent_fact = Fact(
+        id="f099",
+        description="Fresh discovery of peer host 10.10.20.1",
+        created_at="2026-01-01T05:00:00Z",
+    )
+    exec_proj = ProjectDetail(
+        project=ProjectMeta(id="proj_ex", title="ExecOrder", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="10.0.0.1"), *stale_facts, recent_fact],
+        steps=[
+            Step(id="s001", from_=["origin"], description="Active step", creator="planner", worker="w1", created_at="2026-01-01T05:00:00Z"),
+            Step(id="s002", from_=["origin"], description="Sibling probing peer host", creator="planner", worker="w2", created_at="2026-01-01T05:01:00Z"),
+        ],
+        goals=[Goal(id="g001", description="Assess environment", created_at="2026-01-01T00:00:00Z")],
+        findings=[
+            Finding(id="v001", project_id="proj_ex", kind="security_vulnerability", severity="info", title="Old banner", description="Banner", created_at="2026-01-01T00:00:00Z"),
+            Finding(id="v002", project_id="proj_ex", kind="observation", severity="high", title="Observation noise", description="Obs", created_at="2026-01-01T00:01:00Z"),
+            Finding(id="v003", project_id="proj_ex", kind="security_vulnerability", severity="critical", title="Latest RCE", location="/exec", verification="confirmed", description="Confirmed RCE", created_at="2026-01-01T00:02:00Z"),
+        ],
+        hints=[],
+    )
+    stale_caps = [
+        SimpleNamespace(type="credential", value_ref=f"f{i:03d}", source_fact_id=f"f{i:03d}", scope=f"svc-{i}")
+        for i in range(1, 25)
+    ]
+    exec_ctx = build_execute_context(exec_proj, exec_proj.steps[0], byte_limit=8192, capabilities=stale_caps)
+    assert "s002 [in-flight]" in exec_ctx
+    assert "Latest RCE" in exec_ctx
+    assert "Observation noise" not in exec_ctx
+    assert "Fresh discovery of peer host 10.10.20.1" in exec_ctx
+    assert exec_ctx.index("# Other Open Steps") < exec_ctx.index("# Confirmed Findings") < exec_ctx.index("# Relevant Facts")
+
+    # 4. Tight budgets: CJK Findings in Decide never vanish on idx 0, and Execute retains direct_facts.
+    tight_proj = ProjectDetail(
+        project=ProjectMeta(id="proj_tight", title="Tight", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[
+            Fact(id="origin", description="10.0.0.1"),
+            Fact(id="f001", description="Direct prerequisite fact for step s001 " + ("D" * 240)),
+        ],
+        steps=[
+            Step(id="s001", from_=["f001"], description="Active step", creator="planner", worker="w1", created_at="2026-01-01T00:00:00Z"),
+            *[
+                Step(id=f"s{i:03d}", from_=["origin"], description=f"Sibling task {i} " + ("S" * 120), creator="planner", worker=f"w{i}", created_at="2026-01-01T00:01:00Z")
+                for i in range(2, 10)
+            ],
+        ],
+        goals=[Goal(id="g001", description="Check tight budgets", created_at="2026-01-01T00:00:00Z")],
+        findings=[
+            Finding(id="v001", project_id="proj_tight", kind="security_vulnerability", severity="critical", title="CJK Critical", description="가나다라마바사아자차" * 50, created_at="2026-01-01T00:01:00Z"),
+            Finding(id="v002", project_id="proj_tight", kind="security_vulnerability", severity="high", title="Short High", description="짧은 설명", created_at="2026-01-01T00:02:00Z"),
+        ],
+        hints=[],
+    )
+    tight_dec = build_decision_context(tight_proj, byte_limit=4096)
+    assert "# Findings" in tight_dec
+    assert "CJK Critical" in tight_dec
+    tight_exec = build_execute_context(tight_proj, tight_proj.steps[0], byte_limit=1400)
+    assert len(tight_exec.encode("utf-8")) <= 1400
+    assert "Direct prerequisite fact for step s001" in tight_exec
+
+
+def test_capability_and_finding_exact_upsert_and_negative_capability_guard(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid = _make_project(api_client)["project"]["id"]
+    # Publish two facts via conclude so capabilities/findings can reference distinct facts.
+    fact_ids: list[str] = []
+    for idx in range(2):
+        step = api_client.post(
+            f"/projects/{pid}/steps",
+            json={"from": ["origin"], "description": f"Step {idx}", "creator": "planner"},
+        ).json()
+        claim = api_client.post(f"/projects/{pid}/steps/{step['id']}/claim", json={"worker": "w1"})
+        headers = {
+            "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+            "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+        }
+        conc = api_client.post(
+            f"/projects/{pid}/steps/{step['id']}/conclude",
+            json={"description": f"Fact {idx}", "worker": "w1"},
+            headers=headers,
+        )
+        assert conc.status_code == 200
+        fact_ids.append(conc.json()["to"])
+
+    # 1. Capabilities deduplicate across steps by normalized (type, scope), keeping original source_fact_id
+    #    and updating value_ref; distinct scopes remain separate.
+    c1 = api_client.post(
+        f"/projects/{pid}/capabilities",
+        json={"type": "host_access", "scope": "SRV01   root", "value_ref": fact_ids[0], "source_fact_id": fact_ids[0]},
+    )
+    c2 = api_client.post(
+        f"/projects/{pid}/capabilities",
+        json={"type": "host_access", "scope": "srv01 root", "value_ref": fact_ids[1], "source_fact_id": fact_ids[1]},
+    )
+    c3 = api_client.post(
+        f"/projects/{pid}/capabilities",
+        json={"type": "host_access", "scope": "dc01 root", "value_ref": fact_ids[1], "source_fact_id": fact_ids[1]},
+    )
+    assert c1.status_code == 201 and c2.status_code == 201 and c3.status_code == 201
+    assert c2.json()["id"] == c1.json()["id"]
+    assert c2.json()["source_fact_id"] == fact_ids[0]
+    assert c2.json()["value_ref"] == fact_ids[1]
+    assert c3.json()["id"] != c1.json()["id"]
+    assert len(api_client.get(f"/projects/{pid}/capabilities").json()) == 2
+
+    # 2. Findings deduplicate on exact normalized (kind, title, location) upgrading severity/verification,
+    #    invalidating cached vulnerability_reports, updating provenance on verification upgrade,
+    #    ignoring weaker unverified duplicates, and NEVER false-merging distinct locations or locationless facts.
+    f1 = api_client.post(
+        f"/projects/{pid}/findings",
+        json={
+            "kind": "security_vulnerability",
+            "severity": "medium",
+            "title": "SQL Injection",
+            "location": "/api/v1/users",
+            "description": "Long speculative unverified writeup " * 15,
+            "verification": "unverified",
+            "fact_id": fact_ids[0],
+        },
+    )
+    assert f1.status_code == 201
+    finding_id = f1.json()["id"]
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO vulnerability_reports(project_id,finding_id,source,model,report_json,evidence_fingerprint,updated_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (pid, finding_id, "model", "test-model", '{"executive_summary":"stale"}', "fp1", "2026-01-01T00:00:00Z"),
+        )
+    # Shorter CONFIRMED finding with uppercase severity upgrades verification, severity, description,
+    # provenance (fact_id -> fact_ids[1]), and invalidates cached vulnerability_reports.
+    f2 = api_client.post(
+        f"/projects/{pid}/findings",
+        json={
+            "kind": "security_vulnerability",
+            "severity": "HIGH",
+            "title": "  sql   injection ",
+            "location": "/API/V1/USERS",
+            "description": "Concise verified SQLi PoC dump",
+            "verification": "confirmed",
+            "fact_id": fact_ids[1],
+        },
+    )
+    assert f2.status_code == 201
+    assert f2.json()["id"] == finding_id
+    assert f2.json()["severity"] == "high"
+    assert f2.json()["verification"] == "confirmed"
+    assert f2.json()["description"] == "Concise verified SQLi PoC dump"
+    assert f2.json()["fact_id"] == fact_ids[1]
+    with db.get_conn() as conn:
+        cached = conn.execute(
+            "SELECT 1 FROM vulnerability_reports WHERE project_id=? AND finding_id=?",
+            (pid, finding_id),
+        ).fetchone()
+        assert cached is None
+
+    # A later longer UNVERIFIED duplicate must NOT overwrite the confirmed finding!
+    f2_weak = api_client.post(
+        f"/projects/{pid}/findings",
+        json={
+            "kind": "security_vulnerability",
+            "severity": "critical",
+            "title": "SQL Injection",
+            "location": "/api/v1/users",
+            "description": "Huge unverified guess " * 40,
+            "verification": "unverified",
+            "fact_id": fact_ids[0],
+        },
+    )
+    assert f2_weak.status_code == 201
+    assert f2_weak.json()["id"] == finding_id
+    assert f2_weak.json()["severity"] == "high"
+    assert f2_weak.json()["description"] == "Concise verified SQLi PoC dump"
+    assert f2_weak.json()["fact_id"] == fact_ids[1]
+
+    f3 = api_client.post(
+        f"/projects/{pid}/findings",
+        json={
+            "kind": "security_vulnerability",
+            "severity": "high",
+            "title": "SQL Injection",
+            "location": "/api/v1/orders",
+            "description": "Distinct endpoint SQLi",
+            "verification": "confirmed",
+            "fact_id": fact_ids[1],
+        },
+    )
+    # Locationless findings from DIFFERENT facts must NOT merge!
+    f4 = api_client.post(
+        f"/projects/{pid}/findings",
+        json={
+            "kind": "security_vulnerability",
+            "severity": "high",
+            "title": "Privilege Escalation",
+            "description": "Host A privesc",
+            "fact_id": fact_ids[0],
+        },
+    )
+    f5 = api_client.post(
+        f"/projects/{pid}/findings",
+        json={
+            "kind": "security_vulnerability",
+            "severity": "high",
+            "title": "Privilege Escalation",
+            "description": "Host B privesc",
+            "fact_id": fact_ids[1],
+        },
+    )
+    assert f3.status_code == 201 and f4.status_code == 201 and f5.status_code == 201
+    assert f3.json()["id"] != finding_id
+    assert f5.json()["id"] != f4.json()["id"]
+    assert len(api_client.get(f"/projects/{pid}/findings").json()) == 4
+
+    # 3. Execute negative-qualifier capability guard + unverified finding guard + f090 preservation + intra-step dedup.
+    committed_caps: list[tuple[str, str | None]] = []
+    recorded_envs: list[dict[str, str]] = []
+
+    class _CapClient:
+        def publish_fact(self, *args, **kwargs):
+            return SimpleNamespace(ok=True, data=SimpleNamespace(id="f900"))
+
+        def create_finding(self, *args, **kwargs):
+            return SimpleNamespace(ok=True, status_code=201)
+
+        def create_capability(self, project_id, cap_type, value_ref, scope, source_fact_id):
+            committed_caps.append((cap_type, scope))
+            return SimpleNamespace(ok=True, status_code=201)
+
+        def finish_step(self, *args, **kwargs):
+            return SimpleNamespace(ok=True)
+
+        def release_step(self, *args, **kwargs):
+            return SimpleNamespace(ok=True)
+
+    class _EnvManager:
+        def __init__(self, payload: dict) -> None:
+            self.payload = payload
+
+        def ensure_running(self, project_id: str) -> str:
+            return project_id
+
+        def build_exec_process(self, container, env, argv, **kwargs):
+            recorded_envs.append(dict(env))
+            return SimpleNamespace(
+                start=lambda: None,
+                communicate=lambda timeout=None: ProcessResult(
+                    returncode=0, stdout=json.dumps(self.payload), stderr="",
+                ),
+            )
+
+    monkeypatch.setattr(
+        execute_task,
+        "get_driver",
+        lambda *a: SimpleNamespace(
+            prepare_session=lambda: "s1",
+            build_execute=lambda w, p, s: SimpleNamespace(argv=["mock"], session=s),
+            extract_response_text=lambda out, err: out,
+        ),
+    )
+    cfg = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="mock", execution="local"),
+        tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1800, recovery_attempts=3)),
+    )
+    proj_ns = SimpleNamespace(project=SimpleNamespace(id="p1"), facts=[])
+    step_ns = SimpleNamespace(id="s1", description="Check")
+    worker_ns = SimpleNamespace(type="mock", env={}, name="w1")
+    identity = ExecuteIdentity("e1", 1, 1, "2099-01-01T00:00:00Z")
+
+    # (a) Supported step with ONLY negative/unverified acquired entries (including space-separated status)
+    #     must commit ZERO capabilities (no fallback).
+    outcome = execute_task.run_execute_task(
+        cfg,
+        _CapClient(),
+        _EnvManager({
+            "accepted": True,
+            "data": {
+                "description": "Admin flag not found on host.",
+                "test_result": "supported",
+                "findings": [{
+                    "title": "Candidate only",
+                    "description": "Unverified",
+                    "verification": "unverified",
+                    "data": {"acquired": {"type": "other", "scope": "srv01:admin_flag"}},
+                }],
+                "acquired": [
+                    {"type": "other", "scope": "srv01:admin_flag", "status": "not found"},
+                    {"type": "other", "scope": "srv01:alt_flag", "status": "not_found"},
+                    {"type": "credential", "scope": "dc01:admin", "obtained": False},
+                    {"type": "key", "scope": "srv01:key", "value": "미획득"},
+                ],
+            },
+        }),
+        proj_ns, "facts: []\n", step_ns, worker_ns, identity=identity,
+    )
+    assert outcome == "success"
+    assert committed_caps == []
+    assert recorded_envs[-1]["CAIRN_STEP_TIMEOUT_SECONDS"] == "1800"
+
+    # (a2) Supported step obeying delta rule with explicit empty `"acquired": []` must NOT trigger
+    #      heuristic capability auto-inference from keywords in description.
+    outcome_empty_acq = execute_task.run_execute_task(
+        cfg,
+        _CapClient(),
+        _EnvManager({
+            "accepted": True,
+            "data": {
+                "description": "Verified /settings using existing admin password; no new assets acquired.",
+                "test_result": "supported",
+                "acquired": [],
+            },
+        }),
+        proj_ns, "facts: []\n", step_ns, worker_ns, identity=identity,
+    )
+    assert outcome_empty_acq == "success"
+    assert committed_caps == []
+
+    # (b) f090-style: test_result="not_observed" still commits valid positive acquired + deduplicates intra-step.
+    outcome2 = execute_task.run_execute_task(
+        cfg,
+        _CapClient(),
+        _EnvManager({
+            "accepted": True,
+            "data": {
+                "description": "Primary hypothesis not observed, but root access acquired via alternate binary.",
+                "test_result": "not_observed",
+                "findings": [{
+                    "title": "Root privesc",
+                    "description": "Confirmed root",
+                    "verification": "confirmed",
+                    "data": {"acquired": {"type": "host_access", "scope": "SRV01:root"}},
+                }],
+                "acquired": [
+                    {"type": "host_access", "scope": "srv01:root"},
+                ],
+            },
+        }),
+        proj_ns, "facts: []\n", step_ns, worker_ns, identity=identity,
+    )
+    assert outcome2 == "success"
+    assert committed_caps == [("host_access", "srv01:root")]
+
+
+def test_breakthrough_ignores_informational_findings_and_triggers_on_vulnerabilities(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *a, **kw: "graph")
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = SimpleNamespace(
+        runtime=SimpleNamespace(max_workers=1, max_running_projects=1, max_project_workers=1),
+        workers=[SimpleNamespace(name="decide-w", enabled=True, task_types=["decide"], max_running=1, priority=0)],
+        tasks=SimpleNamespace(execute=SimpleNamespace(recovery_attempts=3)),
+    )
+    proj = SimpleNamespace(
+        project=SimpleNamespace(id="proj_bt"),
+        facts=[SimpleNamespace(id="origin", description="target", test_result=None)],
+        steps=[SimpleNamespace(
+            id="s001", to=None, abandoned=False, worker=None, priority=1,
+            created_at="2026-01-01T00:00:00Z", failure_count=0, failure_reason=None,
+        )],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+        findings=[
+            SimpleNamespace(id="v001", kind="observation", severity="high"),
+        ],
+    )
+    decide_claims = 0
+
+    def _claim_decide(*args):
+        nonlocal decide_claims
+        decide_claims += 1
+        return ApiResult(200, headers={
+            "X-Rabbit-Execution-Id": "d1", "X-Rabbit-Project-Epoch": "1",
+            "X-Rabbit-Generation": "1", "X-Rabbit-Lease-Expires-At": "2099-01-01T00:00:00Z",
+            "X-Rabbit-Knowledge-Revision": "1", "X-Rabbit-Planning-Revision": "1",
+            "X-Rabbit-Event-Seq": "1", "X-Rabbit-Snapshot-SHA256": "sha",
+        })
+
+    loop.client = SimpleNamespace(
+        list_projects=lambda: [SimpleNamespace(id="proj_bt", status="active")],
+        get_project=lambda pid: proj,
+        list_capabilities=lambda pid: [],
+        claim_decide=_claim_decide,
+        get_decision_snapshot=lambda pid, ident: {"project_id": pid},
+        report_scheduler_state=lambda state: ApiResult(200),
+    )
+    loop.manager = SimpleNamespace(needs_completed_cleanup=lambda pid: False, needs_stopped_cleanup=lambda pid: False)
+    loop.executor = SimpleNamespace(submit=lambda *a, **kw: Future())
+    loop.futures = {}
+    loop.last_decided = {}
+    loop._pending_decide_signatures = {}
+    loop._last_decided_breakthrough = {}
+    loop._pending_decide_breakthrough = {}
+    loop._decide_retry_at = {}
+    loop._decide_retry_count = {}
+
+    # Observation-only high finding must NOT trigger breakthrough early Decide when unclaimed step exists.
+    loop._dispatch()
+    assert decide_claims == 0
+
+    # Real security_vulnerability high finding DOES trigger breakthrough early Decide.
+    proj.findings.append(SimpleNamespace(id="v002", kind="security_vulnerability", severity="high"))
+    loop._dispatch()
+    assert decide_claims == 1
+
+
+def test_recover_truncated_execute_json_salvages_complete_items_only() -> None:
+    from cairn.dispatcher.output_parser import recover_truncated_execute_json
+
+    # 1. Truncated mid-string inside findings[1]: recovers description, complete findings[0], drops cut findings[1],
+    #    and strictly downgrades test_result to "inconclusive".
+    truncated_mid_finding = (
+        '{"accepted": true, "data": {"description": "Confirmed SQL injection on /login with verbatim proof.", '
+        '"test_result": "supported", '
+        '"acquired": [{"type": "credential", "scope": "db:root"}], '
+        '"findings": ['
+        '{"kind": "security_vulnerability", "title": "SQLi on /login", "severity": "critical", '
+        '"location": "/login", "description": "Dumped users table", "verification": "confirmed"}, '
+        '{"kind": "security_vulnerability", "title": "Unfinished second finding", "severity": "high", '
+        '"description": "Cut mid-string before verification field'
+    )
+    recovered = recover_truncated_execute_json(truncated_mid_finding)
+    assert recovered is not None
+    kind, data = validate_execute_payload(recovered)
+    assert kind == "fact"
+    assert data["test_result"] == "inconclusive"
+    assert data["description"] == "Confirmed SQL injection on /login with verbatim proof."
+    assert len(data["findings"]) == 1
+    assert data["findings"][0]["title"] == "SQLi on /login"
+    assert data["acquired"] == [{"type": "credential", "scope": "db:root"}]
+
+    # 2. Truncated mid-description with incomplete \u00 escape decodes clean prefix without raw JSON syntax.
+    truncated_mid_desc = (
+        '{"accepted": true, "data": {"description": '
+        '"Line 1: scanned 172.16.20.0/24\\nLine 2: discovered DC01.darkzero.htb at 172.16.20.1\\u00'
+    )
+    recovered_desc = recover_truncated_execute_json(truncated_mid_desc)
+    assert recovered_desc is not None
+    _, data_desc = validate_execute_payload(recovered_desc)
+    assert data_desc["test_result"] == "inconclusive"
+    assert "discovered DC01.darkzero.htb at 172.16.20.1" in data_desc["description"]
+    assert "[Truncated at output token limit]" in data_desc["description"]
+    assert not data_desc["description"].startswith("{")
+
+    # 3. Reject non-truncated malformed JSON, odd unescaped quotes (XSS/SQLi/CMDi/Windows UNC),
+    #    target API JSON in prose, data-first rejections, NaN/Infinity, and unpaired low surrogates.
+    assert recover_truncated_execute_json('{"accepted": false, "data": {"description": "rejected') is None
+    assert recover_truncated_execute_json('{"data": {"description": "Out of scope target"}, "accepted": fal') is None
+    raw_nl = '{"accepted": true, "data": {"description": "Investigated /api/v1/admin endpoint with admin session\nExtracted flag{REAL_FLAG}", "test_result": "supported"}}'
+    assert recover_truncated_execute_json(raw_nl) is None
+    unescaped_q = '{"accepted": true, "data": {"description": "Tested /api/v1/admin with "X-Admin: true" and got flag{REAL}"}}'
+    assert recover_truncated_execute_json(unescaped_q) is None
+    xss_odd_quote = (
+        '{"accepted": true, "data": {"description": "Tested /search on 10.10.10.5.", "test_result": "supported", '
+        '"findings": [{"kind": "security_vulnerability", "title": "Reflected XSS", "severity": "high", '
+        '"location": "/search", "description": "Payload "><script>alert(1)</script> stole flag{XSS_FLAG}"}], '
+        '"acquired": [{"type": "session", "scope": "web:admin"}]}}'
+    )
+    assert recover_truncated_execute_json(xss_odd_quote) is None
+    sqli_odd_quote = (
+        '{"accepted": true, "data": {"description": "Tested /login.", "test_result": "supported", '
+        '"findings": [{"title": "SQLi", "description": "Payload " OR 1=1-- dumped admin:pw and flag{SQLI}"}]}}'
+    )
+    assert recover_truncated_execute_json(sqli_odd_quote) is None
+    cmdi_odd_quote = (
+        '{"accepted": true, "data": {"description": "Tested /ping.", "test_result": "supported", '
+        '"findings": [{"title": "CMDi", "description": "Payload "; cat /root/root.txt returned flag{CMDI}"}]}}'
+    )
+    assert recover_truncated_execute_json(cmdi_odd_quote) is None
+    win_unc = (
+        '{"accepted": true, "data": {"description": "Checked SMB share.", "test_result": "supported", '
+        '"findings": [{"title": "SMB", "location": "\\\\10.10.10.1\\C$\\"", "description": "Read flag{WIN}"}]}}'
+    )
+    assert recover_truncated_execute_json(win_unc) is None
+    comma_quote_desc = (
+        '{"accepted": true, "data": {"description": "Tested SQLi \' OR 1=1 -- ", then dumped admin:SuperSecret and flag{REAL}", '
+        '"test_result": "supported"}}'
+    )
+    assert recover_truncated_execute_json(comma_quote_desc) is None
+    brace_quote_desc = (
+        '{"accepted": true, "data": {"description": "Payload "}, leaked flag{REAL}", "test_result": "supported"}}'
+    )
+    assert recover_truncated_execute_json(brace_quote_desc) is None
+    prose_api = 'Target returned {"description": "Authentication failed for user admin", "code": 401}. Pivoted via /debug and got root flag{REAL}.'
+    assert recover_truncated_execute_json(prose_api) is None
+    assert recover_truncated_execute_json('{"accepted": true, "data": {"description": "Check", "score": NaN}}') is None
+    assert recover_truncated_execute_json(
+        '{"accepted": true, "data": {"description": "Valid detailed description before NaN token here", "score": NaN, "findings": [{"title": "cut'
+    ) is None
+    assert recover_truncated_execute_json('{"accepted": true, "data": {"description": "Bad lone surrogate \\uDC00 in string') is None
+    assert recover_truncated_execute_json('{"accepted": true, "data": {"description": "Bad high-surrogate prefix \\uD83D\\u00') is None
+
+    # Closed ```json``` fence followed by trailing prose/fences must NEVER be misread as EOF truncation.
+    closed_fence_with_trailing = (
+        '```json\n'
+        '{"accepted": true, "data": {"description": "Incomplete draft over forty characters long right here\n'
+        '```\n'
+        'Real findings after fence: root password is SuperSecretPassword! flag{REAL_SECRET_FLAG}'
+    )
+    assert recover_truncated_execute_json(closed_fence_with_trailing) is None
+
+    # Mid-number decimal/exponent EOF truncation (9., 1.5e-) must still salvage prior complete items.
+    for num_suffix in ("9.", "0.", "-0.", "1e", "1E", "1e+", "1.5e-"):
+        mid_num = (
+            '{"accepted": true, "data": {"description": "Confirmed SQLi on /login with full dump.", '
+            '"findings": [{"title": "SQLi", "description": "Dumped users"}], "cvss": ' + num_suffix
+        )
+        rec_num = recover_truncated_execute_json(mid_num)
+        assert rec_num is not None, f"Failed on trailing number {num_suffix!r}"
+        assert len(rec_num["data"]["findings"]) == 1
+        assert "cvss" not in rec_num["data"]
+
+    # Empty-prefix EOF truncation of "description" after complete findings/acquired must salvage complete items.
+    empty_desc_base = (
+        '{"accepted": true, "data": {"findings": [{"title": "Real SQLi", "description": "Dumped users"}], '
+        '"acquired": [{"type": "credential", "scope": "db:root"}], "description": "'
+    )
+    for tail_cut in ("", "\\", "\\u00", "\\uD83D"):
+        rec_empty = recover_truncated_execute_json(empty_desc_base + tail_cut)
+        assert rec_empty is not None, f"Failed on empty-prefix description cut {tail_cut!r}"
+        assert len(rec_empty["data"]["findings"]) == 1
+        assert rec_empty["data"]["acquired"] == [{"type": "credential", "scope": "db:root"}]
+
+    # Raw, inline-fenced, and multi-line unclosed ```json``` envelopes (including with nested
+    # {"accepted": true} target responses or triple backticks inside JSON strings) recover cleanly.
+    outer_with_nested_trunc = (
+        '{"accepted": true, "data": {"description": "Confirmed SSRF and auth bypass; root token is tok_REAL_SECRET.", '
+        '"acquired": [{"type": "token", "scope": "api:admin"}], '
+        '"findings": [{"kind": "security_vulnerability", "title": "Auth Bypass", "severity": "critical", "description": "Bypassed /api/auth"}, '
+        '{"kind": "security_vulnerability", "title": "Webhook SSRF", "severity": "high", '
+        '"response": {"accepted": true, "data": {"description": "Webhook accepted internal callback from 169.254.169.254 and returned'
+    )
+    rec_outer = recover_truncated_execute_json(outer_with_nested_trunc)
+    assert rec_outer is not None
+    assert "tok_REAL_SECRET" in rec_outer["data"]["description"]
+    assert rec_outer["data"]["acquired"] == [{"type": "token", "scope": "api:admin"}]
+    assert [f["title"] for f in rec_outer["data"]["findings"]] == ["Auth Bypass"]
+
+    raw_backticks = (
+        '{"accepted": true, "data": {"description": "Found README.md with ```bash\\nexport TOKEN=abc123\\n``` on /docs", '
+        '"findings": [{"title": "Token leak", "description": "TOKEN=abc123"}, {"title": "Cut'
+    )
+    for sample in (raw_backticks, "```json\n" + raw_backticks, "```json " + raw_backticks, "```json" + raw_backticks, "```\n" + raw_backticks):
+        rec_bt = recover_truncated_execute_json(sample)
+        assert rec_bt is not None
+        assert "TOKEN=abc123" in rec_bt["data"]["description"]
+        assert [f["title"] for f in rec_bt["data"]["findings"]] == ["Token leak"]
+
+    # Mixed prose, non-JSON fences, closed fences with trailing text, inline backticks, unclosed
+    # arrays, and broken envelopes MUST return None so lossless raw narrative fallback keeps 100% verbatim.
+    for prose_or_mixed in (
+        "Here is raw HTTP (flag{REAL_FLAG}):\n```http\nHTTP/1.1 200 OK\n\n```json\n"
+        '{"accepted": true, "data": {"description": "Target API example over forty chars long cut',
+        "Rejected step.\n"
+        '{"accepted": false, "data": {"description": "Out of scope", '
+        '"response": {"accepted": true, "data": {"description": "Target API mock response over forty characters long cut',
+        "Found root password Secret123! and flag{ROOT}.\n"
+        'API returned `{"accepted": true, "data": {"description": "Webhook echo payload exceeding forty characters cut',
+        "Found root password Secret123! and flag{ROOT}.\n"
+        'API returned ``{"accepted": true, "data": {"description": "Webhook echo payload exceeding forty characters cut',
+        '[{"title": "RCE", "description": "Found flag{REAL_SECRET}"}, "Raw output:\n'
+        '{"accepted": true, "data": {"description": "Target webhook over forty characters long cut',
+        '```json prefix {"accepted": false, "data": {"description": "Rejected\n'
+        '{"accepted": true, "data": {"description": "Target API docs example over forty characters long cut',
+        '```json {"accepted": true, "data": {"description": "Found flag{REAL_SECRET}:\n'
+        '```bash\nexport PASS=Secret123\n```\nTarget:\n'
+        '{"accepted": true, "data": {"description": "Target API docs example over forty characters long cut',
+        "~~~http\nHTTP/1.1 200 OK\nX-Flag: flag{REAL}\n\n"
+        '{"accepted": true, "data": {"description": "Target server API response over forty characters long cut',
+    ):
+        assert recover_truncated_execute_json(prose_or_mixed) is None
+
+    # Massive truncated findings[0] after brief summary with 0 complete findings (even when
+    # positive, negative, or empty pointer-only `acquired` preceded it) must return None so
+    # lossless raw narrative fallback preserves verbatim credentials/flags/PoCs.
+    for dropped_finding_case in (
+        '{"accepted": true, "data": {"description": "Tested /api/admin; see findings.", '
+        '"findings": [{"title": "Root RCE", "severity": "critical", '
+        '"description": "Executed id=root; /root/root.txt = flag{ROOT_FLAG_999}; hash $6$abc123',
+        '{"accepted": true, "data": {"description": "Dumped admin database; see findings.", '
+        '"acquired": [{"type": "credential", "scope": "db:root"}], '
+        '"findings": [{"title": "SQLi on /login", "severity": "critical", '
+        '"description": "Extracted root:SuperSecretPassword123! and flag{REAL_SECRET_999} via UNION SELECT',
+        '{"accepted": true, "data": {"description": "Tested /admin; see findings.", '
+        '"acquired": [{"type": "other", "scope": "srv:flag", "status": "not_found"}], '
+        '"findings": [{"title": "Root RCE", "description": "flag{ROOT_FLAG_999} dumped /etc/shadow',
+        '{"accepted": true, "data": {"description": "Tested /admin; see findings.", '
+        '"acquired": [{}], '
+        '"findings": [{"title": "Root RCE", "description": "flag{ROOT_FLAG_999} dumped /etc/shadow',
+    ):
+        assert recover_truncated_execute_json(dropped_finding_case) is None
+
+    # Deeply nested "data" inside raw_data must not trip depth cap and drop complete findings.
+    rec_deep_data = recover_truncated_execute_json(
+        '{"accepted": true, "data": {"description": "Confirmed RCE on /api/eval and dumped /etc/shadow.", '
+        '"findings": [{"title": "RCE", "description": "id=root"}], "data": {"data": {"deep": "cut'
+    )
+    assert rec_deep_data is not None
+    assert [f["title"] for f in rec_deep_data["data"]["findings"]] == ["RCE"]
+
+    # Linear-time regex guard: padded spaces, long non-whitespace runs + backtick, and minified
+    # inline-fenced JSON containing a backtick must never exhibit quadratic/cubic backtracking.
+    import time as _time
+    t0 = _time.perf_counter()
+    assert recover_truncated_execute_json("```" + (" " * 20_000) + "x\n{\"accepted\": true") is None
+    assert recover_truncated_execute_json("```json " + (" " * 5_000) + "`\n{\"accepted\": true") is None
+    assert recover_truncated_execute_json("```" + ("a" * 20_000) + "`\n{\"accepted\": true") is None
+    minified_inline = '```json{"accepted":true,"data":{"description":"' + ("A" * 15_000) + '`id`'
+    rec_minified = recover_truncated_execute_json(minified_inline)
+    assert rec_minified is not None
+    assert "`id`" in rec_minified["data"]["description"]
+    assert (_time.perf_counter() - t0) < 0.5
+
+    # 4. Execute _salvage_timed_out_execute uses partial-JSON recovery on mid-string truncated wrap-up
+    #    instead of dumping raw broken JSON prose.
+    pi_session_stdout = json.dumps({"type": "session", "id": "sess-trunc-1"}) + "\n"
+    pi_wrapup_stdout = json.dumps({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "stopReason": "length",
+            "content": [{"type": "text", "text": truncated_mid_finding}],
+        },
+    }) + "\n"
+
+    class _WrapupManager:
+        def write_text_file(self, *args, **kwargs):
+            pass
+
+        def build_exec_process(self, *args, **kwargs):
+            return SimpleNamespace(
+                start=lambda: None,
+                communicate=lambda timeout=None: ProcessResult(returncode=0, stdout=pi_wrapup_stdout, stderr=""),
+            )
+
+    wcfg = SimpleNamespace(
+        name="pi-trunc",
+        type="pi",
+        env={
+            "PI_MODEL": "gpt-4o",
+            "PI_BASE_URL": "https://api.example.test/v1",
+            "PI_API_KEY": "sk-test",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    )
+    salvaged = execute_task._salvage_timed_out_execute(
+        PiDriver(local=False),
+        _WrapupManager(),
+        "ctr-1",
+        wcfg,
+        {},
+        None,
+        SimpleNamespace(session="sess-trunc-1"),
+        ProcessResult(returncode=124, stdout=pi_session_stdout, stderr="", timed_out=True),
+        None,
+        None,
+        "proj_trunc",
+        "s099",
+    )
+    assert salvaged is not None
+    s_kind, s_data = salvaged
+    assert s_kind == "fact"
+    assert s_data["test_result"] == "inconclusive"
+    assert len(s_data["findings"]) == 1
+    assert s_data["findings"][0]["title"] == "SQLi on /login"
+    assert s_data["acquired"] == [{"type": "credential", "scope": "db:root"}]
+
+    # 5. Non-string-boundary EOF truncation (trailing comma where required_closing_delimiters returns '']}}''
+    #    and apply_closing_delimiters fails) must fall through cleanly to recover_truncated_execute_json.
+    trailing_comma_trunc = (
+        '{"accepted": true, "data": {"description": "Confirmed SQLi on /login with verbatim proof.", '
+        '"findings": [{"title": "SQLi", "description": "Dumped users"}, '
+    )
+    pi_comma_wrapup_stdout = json.dumps({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "stopReason": "length",
+            "content": [{"type": "text", "text": trailing_comma_trunc}],
+        },
+    }) + "\n"
+
+    class _CommaWrapupManager:
+        def write_text_file(self, *args, **kwargs):
+            pass
+
+        def build_exec_process(self, *args, **kwargs):
+            return SimpleNamespace(
+                start=lambda: None,
+                communicate=lambda timeout=None: ProcessResult(returncode=0, stdout=pi_comma_wrapup_stdout, stderr=""),
+            )
+
+    salvaged_comma = execute_task._salvage_timed_out_execute(
+        PiDriver(local=False),
+        _CommaWrapupManager(),
+        "ctr-1",
+        wcfg,
+        {},
+        None,
+        SimpleNamespace(session="sess-trunc-1"),
+        ProcessResult(returncode=124, stdout=pi_session_stdout, stderr="", timed_out=True),
+        None,
+        None,
+        "proj_trunc",
+        "s100",
+    )
+    assert salvaged_comma is not None
+    c_kind, c_data = salvaged_comma
+    assert c_kind == "fact"
+    assert c_data["test_result"] == "inconclusive"
+    assert len(c_data["findings"]) == 1
+    assert c_data["findings"][0]["title"] == "SQLi"
+
+
+def test_default_prompts_encode_epistemic_completion_boundary_and_delta_rules() -> None:
+    from cairn.dispatcher.prompting import load_prompt
+
+    decide_prompt = load_prompt("default", "decide.md")
+    execute_prompt = load_prompt("default", "execute.md")
+    assert "Verify before completing a Goal" in decide_prompt
+    assert "ceiling, not a quota" in decide_prompt
+    assert "expand to adjacent untested boundaries" in decide_prompt
+    assert "primary obligation, not an artificial fence" in execute_prompt
+    assert "newly confirmed" in execute_prompt
+    assert "never mask" in decide_prompt.lower()
+    assert "never mask" in execute_prompt.lower()
+
+
+def test_pi_tool_timeout_extension_wristwatch() -> None:
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed in test environment")
+
+    ext_path = (
+        Path(__file__).resolve().parents[1]
+        / "src" / "cairn" / "dispatcher" / "workers" / "adapters" / "pi_tool_timeout.mjs"
+    )
+    script = f"""
+import assert from 'node:assert/strict';
+import {{ pathToFileURL }} from 'node:url';
+const mod = await import(pathToFileURL({json.dumps(str(ext_path))}).href);
+const register = mod.default;
+
+function mount(env, initialNow) {{
+  const saved = {{ ...process.env }};
+  Object.assign(process.env, env);
+  let now = initialNow;
+  const origNow = Date.now;
+  Date.now = () => now;
+  const handlers = {{}};
+  register({{ on: (name, fn) => {{ handlers[name] = fn; }} }});
+  return {{
+    handlers,
+    setNow: (v) => {{ now = v; }},
+    restore: () => {{
+      Date.now = origNow;
+      for (const k of Object.keys(process.env)) {{ if (!(k in saved)) delete process.env[k]; }}
+      Object.assign(process.env, saved);
+    }},
+  }};
+}}
+
+const m = mount({{ CAIRN_STEP_TIMEOUT_SECONDS: '1800', CAIRN_BASH_TIMEOUT_SECONDS: '300' }}, 1_000_000);
+try {{
+  // Early in step (1800s left): default 300s preserved, no warning appended.
+  const e1 = {{ toolName: 'bash', input: {{}} }};
+  assert.equal(await m.handlers.tool_call(e1), undefined);
+  assert.equal(e1.input.timeout, 300);
+  const r1 = await m.handlers.tool_result({{ toolName: 'bash', content: [{{ type: 'text', text: 'ok' }}] }});
+  assert.equal(r1, undefined);
+
+  // 120s left (<=180s warn, >45s block): bash timeout clamped to 120 - 60 = 60s, tool_result warns.
+  m.setNow(1_000_000 + 1680 * 1000);
+  const e2 = {{ toolName: 'bash', input: {{ timeout: 300 }} }};
+  assert.equal(await m.handlers.tool_call(e2), undefined);
+  assert.equal(e2.input.timeout, 60);
+  const r2 = await m.handlers.tool_result({{ toolName: 'bash', content: [{{ type: 'text', text: 'out' }}] }});
+  assert.equal(r2.content.length, 2);
+  assert.match(r2.content[1].text, /Time budget: ~120s remaining/);
+
+  // 30s left (<=45s block): bash is blocked, read is NOT blocked.
+  m.setNow(1_000_000 + 1770 * 1000);
+  const e3 = {{ toolName: 'bash', input: {{}} }};
+  const blocked = await m.handlers.tool_call(e3);
+  assert.equal(blocked.block, true);
+  assert.match(blocked.reason, /~30s left/);
+  const eRead = {{ toolName: 'read', input: {{ path: '/tmp/out' }} }};
+  assert.equal(await m.handlers.tool_call(eRead), undefined);
+}} finally {{
+  m.restore();
+}}
+console.log('NODE_OK');
+"""
+    proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "NODE_OK" in proc.stdout

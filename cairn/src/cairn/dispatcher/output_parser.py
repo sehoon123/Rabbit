@@ -4,7 +4,7 @@ import json
 import re
 from typing import Any
 
-_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,})[ \t]*([^\s`]*)(?:[ \t]+[^`\r\n]*)?[ \t]*\r?\n?$")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,})[ \t]*(?:([^\s`]+)(?:[ \t][^`\r\n]*)?)?\r?\n?$")
 _FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,})[ \t]*\r?\n?$")
 _UNCLOSED_JSON_FENCE_RE = re.compile(
     r"(?:^|\n)[ \t]*`{3,}[ \t]*(?:json(?:[ \t]+[^`\r\n]*)?)?[ \t]*\n",
@@ -70,7 +70,7 @@ def _scan_fenced_blocks(text: str) -> list[tuple[int, int, str, str]]:
                 in_fence = True
                 fence_start = offset
                 fence_ticks = len(match.group(1))
-                fence_lang = match.group(2).lower()
+                fence_lang = (match.group(2) or "").lower()
                 content_lines = []
         else:
             close_match = _FENCE_CLOSE_RE.match(line)
@@ -552,3 +552,547 @@ def serialization_diagnostic(text: str) -> str:
     if stack and not mismatch:
         return f'Validation diagnostic: {len(stack)} object/array closing delimiters are missing. Close the OUTERMOST envelope too.'
     return 'Validation diagnostic: invalid syntax or schema. Verify the full envelope, field names, and all quote escaping.'
+
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _skip_ws(text: str, idx: int) -> int:
+    length = len(text)
+    while idx < length and text[idx] in " \t\r\n":
+        idx += 1
+    return idx
+
+
+def _is_valid_low_surrogate_prefix(rest: str) -> bool:
+    """Return True iff `rest` is a valid EOF prefix of a low-surrogate `\\uDC00`–`\\uDFFF` escape."""
+    if rest in ("", "\\", "\\u"):
+        return True
+    if not rest.startswith("\\u") or len(rest) >= 6:
+        return False
+    hex_part = rest[2:]
+    if not all(c in _HEX_DIGITS for c in hex_part):
+        return False
+    if len(hex_part) >= 1 and hex_part[0] not in "dD":
+        return False
+    if len(hex_part) >= 2 and hex_part[1] not in "cdefCDEF":
+        return False
+    return True
+
+
+def _is_valid_json_eof_prefix(text: str) -> bool:
+    """Return True iff `text` is a strictly valid RFC-8259 JSON prefix truncated before completion.
+
+    Rejects:
+    - Empty or whitespace-only strings and complete, balanced JSON values (not truncated at EOF).
+    - Mid-stream syntax corruption such as odd unescaped quotes (XSS `">`, SQLi `" OR 1=1--`),
+      invalid escape sequences (Windows UNC `\\host\\C$\\`), raw control characters inside strings,
+      unpaired surrogates, `NaN`/`Infinity`, or unexpected trailing tokens.
+    """
+    length = len(text)
+    if length == 0 or not text.strip():
+        return False
+
+    def scan_string(start: int) -> tuple[int, str]:
+        """Scan a JSON string starting at opening quote `start`.
+        Returns `(next_index, status)` where status is 'closed' | 'eof' | 'invalid'.
+        """
+        i = start + 1
+        while i < length:
+            ch = text[i]
+            if ch == '"':
+                return i + 1, "closed"
+            if ch == "\\":
+                if i + 1 >= length:
+                    return length, "eof"
+                esc = text[i + 1]
+                if esc in '"\\/bfnrt':
+                    i += 2
+                elif esc == "u":
+                    rem = text[i + 2:i + 6]
+                    if not all(c in _HEX_DIGITS for c in rem):
+                        return i, "invalid"
+                    if i + 6 > length:
+                        return length, "eof"
+                    code = int(rem, 16)
+                    if 0xDC00 <= code <= 0xDFFF:
+                        return i, "invalid"
+                    if 0xD800 <= code <= 0xDBFF:
+                        if i + 12 > length:
+                            if _is_valid_low_surrogate_prefix(text[i + 6:]):
+                                return length, "eof"
+                            return i, "invalid"
+                        if (
+                            text[i + 6:i + 8] == "\\u"
+                            and all(c in _HEX_DIGITS for c in text[i + 8:i + 12])
+                            and 0xDC00 <= int(text[i + 8:i + 12], 16) <= 0xDFFF
+                        ):
+                            i += 12
+                        else:
+                            return i, "invalid"
+                    else:
+                        i += 6
+                else:
+                    return i, "invalid"
+            elif ord(ch) < 0x20:
+                return i, "invalid"
+            else:
+                i += 1
+        return length, "eof"
+
+    def scan_number(start: int) -> tuple[int, str]:
+        """Scan an RFC-8259 JSON number starting at `start`.
+        Returns `(next_index, status)` where status is 'closed' | 'eof' | 'invalid'.
+        """
+        i = start
+        if text[i] == "-":
+            i += 1
+            if i >= length:
+                return length, "eof"
+        if text[i] == "0":
+            i += 1
+        elif "1" <= text[i] <= "9":
+            i += 1
+            while i < length and "0" <= text[i] <= "9":
+                i += 1
+        else:
+            return i, "invalid"
+        if i < length and text[i] == ".":
+            i += 1
+            if i >= length:
+                return length, "eof"
+            if not ("0" <= text[i] <= "9"):
+                return i, "invalid"
+            while i < length and "0" <= text[i] <= "9":
+                i += 1
+        if i < length and text[i] in "eE":
+            i += 1
+            if i >= length:
+                return length, "eof"
+            if text[i] in "+-":
+                i += 1
+                if i >= length:
+                    return length, "eof"
+            if not ("0" <= text[i] <= "9"):
+                return i, "invalid"
+            while i < length and "0" <= text[i] <= "9":
+                i += 1
+        return i, ("eof" if i >= length else "closed")
+
+    containers: list[str] = []
+    state = "EXPECT_VALUE"
+    idx = 0
+
+    while True:
+        idx = _skip_ws(text, idx)
+        if idx >= length:
+            return bool(containers) or state != "AFTER_VALUE"
+
+        ch = text[idx]
+        if state == "OBJ_KEY_OR_END":
+            if ch == "}":
+                containers.pop()
+                idx += 1
+                state = "AFTER_VALUE"
+                continue
+            state = "OBJ_KEY"
+
+        if state == "OBJ_KEY":
+            if ch != '"':
+                return False
+            idx, status = scan_string(idx)
+            if status == "invalid":
+                return False
+            if status == "eof":
+                return True
+            state = "OBJ_COLON"
+            continue
+
+        if state == "OBJ_COLON":
+            if ch != ":":
+                return False
+            idx += 1
+            state = "EXPECT_VALUE"
+            continue
+
+        if state == "ARR_VAL_OR_END":
+            if ch == "]":
+                containers.pop()
+                idx += 1
+                state = "AFTER_VALUE"
+                continue
+            state = "EXPECT_VALUE"
+
+        if state == "EXPECT_VALUE":
+            if ch == "{":
+                containers.append("{")
+                idx += 1
+                state = "OBJ_KEY_OR_END"
+            elif ch == "[":
+                containers.append("[")
+                idx += 1
+                state = "ARR_VAL_OR_END"
+            elif ch == '"':
+                idx, status = scan_string(idx)
+                if status == "invalid":
+                    return False
+                if status == "eof":
+                    return True
+                state = "AFTER_VALUE"
+            elif ch in ("t", "f", "n"):
+                word = "true" if ch == "t" else ("false" if ch == "f" else "null")
+                rem = text[idx:idx + len(word)]
+                if not word.startswith(rem):
+                    return False
+                if len(rem) < len(word):
+                    return True
+                idx += len(word)
+                state = "AFTER_VALUE"
+            elif ch == "-" or ("0" <= ch <= "9"):
+                idx, status = scan_number(idx)
+                if status == "invalid":
+                    return False
+                if status == "eof":
+                    return True
+                state = "AFTER_VALUE"
+            else:
+                return False
+            continue
+
+        if state == "AFTER_VALUE":
+            if not containers:
+                return False
+            top = containers[-1]
+            if top == "{":
+                if ch == ",":
+                    idx += 1
+                    state = "OBJ_KEY"
+                elif ch == "}":
+                    containers.pop()
+                    idx += 1
+                else:
+                    return False
+            else:
+                if ch == ",":
+                    idx += 1
+                    state = "EXPECT_VALUE"
+                elif ch == "]":
+                    containers.pop()
+                    idx += 1
+                else:
+                    return False
+
+
+def _decode_truncated_json_string(segment: str, quote_idx: int) -> str | None:
+    """Decode the longest valid JSON string prefix ONLY when cut cleanly at EOF."""
+    if quote_idx >= len(segment) or segment[quote_idx] != '"':
+        return None
+    i = quote_idx + 1
+    last_safe = i
+    length = len(segment)
+    reached_eof = False
+    while i < length:
+        ch = segment[i]
+        if ch == "\\":
+            if i + 1 >= length:
+                reached_eof = True
+                break
+            esc = segment[i + 1]
+            if esc in '"\\/bfnrt':
+                i += 2
+                last_safe = i
+            elif esc == "u":
+                rem_hex = segment[i + 2:i + 6]
+                if not all(c in _HEX_DIGITS for c in rem_hex):
+                    return None
+                if i + 6 > length:
+                    reached_eof = True
+                    break
+                code = int(rem_hex, 16)
+                if 0xDC00 <= code <= 0xDFFF:
+                    # Unpaired low surrogate is invalid UTF-8 downstream.
+                    return None
+                if 0xD800 <= code <= 0xDBFF:
+                    # High surrogate: advance only when paired with a complete low surrogate.
+                    if i + 12 > length:
+                        if _is_valid_low_surrogate_prefix(segment[i + 6:]):
+                            reached_eof = True
+                            break
+                        return None
+                    if (
+                        segment[i + 6:i + 8] == "\\u"
+                        and all(c in _HEX_DIGITS for c in segment[i + 8:i + 12])
+                        and 0xDC00 <= int(segment[i + 8:i + 12], 16) <= 0xDFFF
+                    ):
+                        i += 12
+                        last_safe = i
+                    else:
+                        return None
+                else:
+                    i += 6
+                    last_safe = i
+            else:
+                return None
+        elif ch == '"' or ord(ch) < 0x20:
+            # Raw control char or unescaped quote before EOF means syntax error, not EOF truncation.
+            return None
+        else:
+            i += 1
+            last_safe = i
+    else:
+        reached_eof = True
+
+    if not reached_eof:
+        return None
+    if last_safe <= quote_idx + 1:
+        # Valid empty-prefix EOF cut (e.g. `"description": "` or `"description": "\\u00`):
+        # return empty string rather than None so callers distinguish clean EOF from syntax error.
+        return ""
+    try:
+        decoded = json.loads(segment[quote_idx:last_safe] + '"')
+        if not isinstance(decoded, str):
+            return None
+        decoded.encode("utf-8")
+    except (json.JSONDecodeError, UnicodeEncodeError):
+        return None
+    return decoded
+
+
+def _scan_complete_object_array(
+    segment: str, bracket_idx: int, decoder: json.JSONDecoder,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Decode strictly complete {...} elements from a verified EOF-truncated JSON array.
+
+    Returns `(items, ok)` where `ok=False` signals unexpected syntax rather than EOF truncation.
+    """
+    if bracket_idx >= len(segment) or segment[bracket_idx] != "[":
+        return [], False
+    items: list[dict[str, Any]] = []
+    idx = _skip_ws(segment, bracket_idx + 1)
+    length = len(segment)
+    while idx < length:
+        if segment[idx] == "]":
+            return [], False  # Closed array failed raw_decode earlier => malformed element, not EOF cut.
+        try:
+            value, next_idx = decoder.raw_decode(segment, idx)
+        except (json.JSONDecodeError, ValueError):
+            if _is_valid_json_eof_prefix(segment[idx:]):
+                return items, True
+            return [], False
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and next_idx < length
+            and segment[next_idx] in ".eE"
+        ):
+            if _is_valid_json_eof_prefix(segment[idx:]):
+                return items, True
+            return [], False
+        if isinstance(value, dict):
+            items.append(value)
+        idx = _skip_ws(segment, next_idx)
+        if idx >= length:
+            return items, True
+        if segment[idx] == ",":
+            idx = _skip_ws(segment, idx + 1)
+            continue
+        return [], False
+    return items, True
+
+
+def _scan_partial_object(
+    segment: str, brace_idx: int, decoder: json.JSONDecoder, *, depth: int = 0,
+) -> tuple[dict[str, Any], bool, int]:
+    """Extract completely decoded fields (and complete array items) from a verified EOF-truncated JSON object.
+
+    Returns `(fields, ok, tail_start_idx)` where `ok=False` signals mid-stream syntax corruption
+    and `tail_start_idx` is the offset in `segment` where unrecovered trailing bytes begin.
+    """
+    if depth > 1 or brace_idx >= len(segment) or segment[brace_idx] != "{":
+        return {}, False, brace_idx
+    fields: dict[str, Any] = {}
+    idx = _skip_ws(segment, brace_idx + 1)
+    length = len(segment)
+    while idx < length:
+        if segment[idx] == "}":
+            # This object failed raw_decode earlier, so encountering `}` means mid-stream corruption, not EOF cut.
+            return {}, False, idx
+        try:
+            key, next_idx = decoder.raw_decode(segment, idx)
+        except (json.JSONDecodeError, ValueError):
+            # Truncated inside a trailing key name (e.g. `"fin` at EOF).
+            if _is_valid_json_eof_prefix(segment[idx:]):
+                return fields, True, idx
+            return {}, False, idx
+        if not isinstance(key, str):
+            return {}, False, idx
+        idx = _skip_ws(segment, next_idx)
+        if idx >= length:
+            return fields, True, length
+        if segment[idx] != ":":
+            return {}, False, idx
+        idx = _skip_ws(segment, idx + 1)
+        if idx >= length:
+            return fields, True, length
+        try:
+            value, next_idx = decoder.raw_decode(segment, idx)
+        except (json.JSONDecodeError, ValueError):
+            if depth == 0 and key == "data" and segment[idx] == "{":
+                nested, nested_ok, nested_tail = _scan_partial_object(segment, idx, decoder, depth=1)
+                if not nested_ok:
+                    return {}, False, idx
+                if nested:
+                    fields["data"] = nested
+                return fields, True, nested_tail
+            if depth == 1 and key in ("findings", "acquired") and segment[idx] == "[":
+                complete_items, arr_ok = _scan_complete_object_array(segment, idx, decoder)
+                if not arr_ok:
+                    return {}, False, idx
+                if complete_items:
+                    fields[key] = complete_items
+                return fields, True, idx
+            if depth == 1 and key == "description" and segment[idx] == '"':
+                partial_desc = _decode_truncated_json_string(segment, idx)
+                if partial_desc is None:
+                    return {}, False, idx
+                if len(partial_desc.strip()) >= 40:
+                    fields["description"] = partial_desc.rstrip() + "\n[Truncated at output token limit]"
+                # Truncation happened inside description itself (all valid prefix was decoded).
+                return fields, True, length
+            if _is_valid_json_eof_prefix(segment[idx:]):
+                return fields, True, idx
+            return {}, False, idx
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and next_idx < length
+            and segment[next_idx] in ".eE"
+        ):
+            # Greedy raw_decode consumed numeric prefix before truncated decimal/exponent (e.g. `9.`, `1.5e-`).
+            if _is_valid_json_eof_prefix(segment[idx:]):
+                return fields, True, idx
+            return {}, False, idx
+        fields[key] = value
+        idx = _skip_ws(segment, next_idx)
+        if idx >= length:
+            return fields, True, length
+        if segment[idx] == ",":
+            idx = _skip_ws(segment, idx + 1)
+            continue
+        # Any non-comma token (including unexpected `}` or trailing garbage after an unescaped quote)
+        # means this object was not cleanly truncated at EOF.
+        return {}, False, idx
+    return fields, True, length
+
+
+_INLINE_FENCE_JSON_RE = re.compile(r"^[ \t]*`{3,}[ \t]*(?:json[ \t]*)?(?=\{)", re.IGNORECASE)
+_PLAIN_JSON_FENCE_LINE_RE = re.compile(r"^`{3,}[ \t]*(?:json[ \t]*)?$", re.IGNORECASE)
+
+
+def _extract_eof_truncated_json_segment(text: str) -> str | None:
+    """Return the EOF-truncated JSON envelope ONLY when the entire output IS the truncated envelope
+    (either raw `{...` or wrapped in a single unclosed leading ``` / ```json fence).
+
+    Mixed prose, closed fences, multi-fence outputs, or non-JSON fences intentionally return None
+    so lossless raw narrative fallback preserves 100% of preceding text, commands, and evidence.
+    """
+    norm = _normalize_newlines(text).strip()
+    if not norm:
+        return None
+
+    # 1. Raw EOF-truncated JSON starting at byte 0.
+    if norm.startswith("{"):
+        return norm if _is_valid_json_eof_prefix(norm) else None
+
+    # 2. Single unclosed leading ``` / ```json fence starting at byte 0 (inline or multi-line).
+    #    Reject if ANY closed fence exists (e.g. closed ```json``` with trailing prose or an
+    #    embedded code fence inside a broken raw-newline JSON string).
+    if not norm.startswith("```") or _scan_fenced_blocks(norm):
+        return None
+
+    inline_match = _INLINE_FENCE_JSON_RE.match(norm)
+    if inline_match is not None:
+        candidate = norm[inline_match.end():].strip()
+        return candidate if _is_valid_json_eof_prefix(candidate) else None
+
+    first_nl = norm.find("\n")
+    if first_nl < 0:
+        return None
+    if _PLAIN_JSON_FENCE_LINE_RE.match(norm[:first_nl]) is None:
+        return None
+    candidate = norm[first_nl + 1:].strip()
+    return candidate if (candidate.startswith("{") and _is_valid_json_eof_prefix(candidate)) else None
+
+
+def recover_truncated_execute_json(text: str) -> dict[str, Any] | None:
+    """Deterministically salvage complete fields from a genuinely EOF-truncated Execute JSON envelope.
+
+    Strictly preserves epistemic and data integrity:
+    - Requires the trailing EOF segment to be a strictly valid RFC-8259 JSON EOF prefix AND an explicit
+      Cairn envelope (`"accepted": true`), rejecting closed fences with trailing prose, unclosed non-JSON
+      fences, balanced target API JSON in prose, nested target responses, data-first truncated rejections,
+      odd unescaped quotes (XSS/SQLi/CMDi), invalid Windows escapes, raw newlines, and NaN/Infinity so
+      lossless raw fallback preserves them intact.
+    - Never auto-closes truncated objects inside findings[] or acquired[] (only 100% closed objects).
+    - Never replaces substantial truncated finding/acquired evidence with a bare summary stub when zero
+      structured items were salvaged (falls back to lossless raw narrative instead).
+    - Always forces test_result='inconclusive' on truncated envelopes so cut-off caveats cannot be lost.
+    """
+    segment = _extract_eof_truncated_json_segment(text)
+    if not segment:
+        return None
+    decoder = json.JSONDecoder(parse_constant=_reject_constant)
+    outer, ok, tail_start = _scan_partial_object(segment, 0, decoder)
+    if not ok or outer.get("accepted") is not True:
+        return None
+    raw_data = outer.get("data")
+    if not isinstance(raw_data, dict):
+        return None
+
+    desc = raw_data.get("description")
+    has_usable_desc = isinstance(desc, str) and len(desc.strip()) >= 20
+    findings = raw_data.get("findings")
+    has_complete_findings = isinstance(findings, list) and any(
+        isinstance(f, dict) and (
+            (isinstance(f.get("title"), str) and f["title"].strip())
+            or (isinstance(f.get("description"), str) and f["description"].strip())
+        )
+        for f in findings
+    )
+    single_finding = raw_data.get("finding")
+    has_single_finding = isinstance(single_finding, dict) and (
+        (isinstance(single_finding.get("title"), str) and single_finding["title"].strip())
+        or (isinstance(single_finding.get("description"), str) and single_finding["description"].strip())
+    )
+    complete_acq: list[dict[str, Any]] = []
+    if isinstance(raw_data.get("acquired"), list):
+        complete_acq = [a for a in raw_data["acquired"] if isinstance(a, dict)]
+    elif isinstance(raw_data.get("acquired"), dict):
+        complete_acq = [raw_data["acquired"]]
+    if not (has_usable_desc or has_complete_findings or has_single_finding):
+        return None
+
+    # If zero complete findings were salvaged yet a substantial unrecovered tail exists
+    # (e.g. a large truncated findings[0] containing credentials/flags/PoCs, even when pointer-only
+    # `acquired` metadata preceded it), return None so lossless raw narrative fallback preserves
+    # all verbatim evidence intact instead of leaving a dangling capability pointer.
+    if not (has_complete_findings or has_single_finding) and len(segment[tail_start:].strip()) > 40:
+        return None
+
+    recovered: dict[str, Any] = {}
+    if isinstance(desc, str) and desc.strip():
+        recovered["description"] = desc.strip()
+    if has_complete_findings:
+        recovered["findings"] = [f for f in findings if isinstance(f, dict)]
+    elif has_single_finding:
+        recovered["finding"] = single_finding
+    if isinstance(raw_data.get("acquired"), list) and complete_acq:
+        recovered["acquired"] = complete_acq
+    elif isinstance(raw_data.get("acquired"), dict):
+        recovered["acquired"] = raw_data["acquired"]
+    if isinstance(raw_data.get("test"), dict):
+        recovered["test"] = raw_data["test"]
+
+    # Always downgrade truncated envelopes to inconclusive so cut-off caveats never inflate certainty.
+    recovered["test_result"] = "inconclusive"
+    return {"accepted": True, "data": recovered}

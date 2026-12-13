@@ -8,6 +8,7 @@ import uuid
 from cairn.dispatcher.contracts import parse_json_output, validate_execute_payload
 from cairn.dispatcher.output_parser import (
     apply_closing_delimiters,
+    recover_truncated_execute_json,
     required_closing_delimiters,
     serialization_diagnostic,
 )
@@ -50,6 +51,56 @@ def _infer_capability_type(finding_data: dict, description: str = "") -> str | N
     return None
 
 
+_NEGATIVE_CAPABILITY_BOOL_KEYS: frozenset[str] = frozenset({
+    "acquired", "obtained", "verified", "confirmed", "valid", "found", "success", "active", "available",
+})
+_NEGATIVE_CAPABILITY_STATUS_KEYS: frozenset[str] = frozenset({
+    "status", "state", "verification", "result",
+})
+_NEGATIVE_CAPABILITY_STATUS_VALUES: frozenset[str] = frozenset({
+    "unverified", "pending", "failed", "not_found", "not_acquired", "not_obtained",
+    "missing", "none", "revoked", "expired", "blocked", "denied", "inactive",
+    "candidate", "negative", "false", "unknown",
+})
+_NEGATIVE_CAPABILITY_VALUE_STRINGS: frozenset[str] = frozenset({
+    "", "none", "null", "n/a", "unknown", "not found", "not acquired", "not obtained",
+    "pending", "missing", "미획득", "미발견", "없음",
+})
+
+
+def _is_negative_or_unverified_capability(acquired: dict) -> bool:
+    """Return True when structured metadata explicitly marks a capability as unacquired or unverified."""
+    for key in _NEGATIVE_CAPABILITY_BOOL_KEYS:
+        if key not in acquired:
+            continue
+        val = acquired[key]
+        if val is False:
+            return True
+        if isinstance(val, str) and val.strip().lower() in {"false", "no", "0"}:
+            return True
+    for key in _NEGATIVE_CAPABILITY_STATUS_KEYS:
+        if key not in acquired:
+            continue
+        val = acquired[key]
+        if isinstance(val, str):
+            norm = "_".join(val.strip().lower().replace("-", "_").split())
+            if (
+                norm in _NEGATIVE_CAPABILITY_STATUS_VALUES
+                or norm.startswith("unverified")
+                or norm.startswith("not_")
+            ):
+                return True
+    if "value" in acquired:
+        raw_val = acquired["value"]
+        if raw_val is None:
+            return True
+        if isinstance(raw_val, str):
+            norm_val = " ".join(raw_val.strip().lower().split())
+            if norm_val in _NEGATIVE_CAPABILITY_VALUE_STRINGS:
+                return True
+    return False
+
+
 def _optional_str(value: object) -> str | None:
     if isinstance(value, str):
         stripped = value.strip()
@@ -57,12 +108,25 @@ def _optional_str(value: object) -> str | None:
     return None
 
 
+def _normalize_capability_scope(scope: str | None) -> str | None:
+    if not isinstance(scope, str):
+        return None
+    collapsed = " ".join(scope.strip().split())
+    return collapsed or None
+
+
 def _commit_capability(client, project, step, fact_id: str, acquired: dict) -> None:
+    if _is_negative_or_unverified_capability(acquired):
+        LOG.info(
+            "skipping unverified/negative capability entry project=%s step=%s scope=%s",
+            project.project.id, step.id, str(acquired.get("scope", ""))[:80],
+        )
+        return
     cap_type = acquired.get("type", "other")
     if not isinstance(cap_type, str) or cap_type not in VALID_CAPABILITY_TYPES:
         cap_type = "other"
     value_ref = _optional_str(acquired.get("value_ref")) or fact_id
-    scope = _optional_str(acquired.get("scope"))
+    scope = _normalize_capability_scope(_optional_str(acquired.get("scope")))
 
     try:
         result = client.create_capability(
@@ -153,6 +217,34 @@ def _is_salvageable_narrative(text: str) -> bool:
     if stripped.startswith("{") and len(stripped) < 120 and "\n" not in stripped:
         return False
     return True
+
+
+def _try_parse_or_salvage_execute_json(
+    text: str, *, allow_partial_json: bool,
+) -> tuple[str, dict | None] | None:
+    """Parse Execute JSON with guarded closing-delimiter completion and optional EOF-partial salvage."""
+    try:
+        return validate_execute_payload(parse_json_output(text))
+    except (ValueError, KeyError, TypeError):
+        pass
+
+    suffix = required_closing_delimiters(text)
+    if suffix is not None and 1 <= len(suffix) <= 4:
+        try:
+            return validate_execute_payload(
+                parse_json_output(apply_closing_delimiters(text, suffix))
+            )
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    if allow_partial_json:
+        partial = recover_truncated_execute_json(text)
+        if partial is not None:
+            try:
+                return validate_execute_payload(partial)
+            except (ValueError, KeyError, TypeError):
+                pass
+    return None
 
 
 def _parse_or_recover_execute_answer(
@@ -248,17 +340,16 @@ def _parse_or_recover_execute_answer(
                 if repair_res.cancelled or (cancellation is not None and cancellation.is_cancelled):
                     return "cancelled", None
                 if repair_res.returncode == 0 and not repair_res.timed_out:
+                    repair_stop_reason = _pi_last_assistant_stop_reason(
+                        driver, getattr(repair_res, "stdout", "") or "",
+                    )
                     repaired_answer = driver.extract_response_text(repair_res.stdout, repair_res.stderr)
-                    try:
-                        recovered = validate_execute_payload(parse_json_output(repaired_answer))
-                    except (ValueError, KeyError, TypeError):
-                        repair_suffix = required_closing_delimiters(repaired_answer)
-                        if repair_suffix is not None and 1 <= len(repair_suffix) <= 4:
-                            recovered = validate_execute_payload(
-                                parse_json_output(apply_closing_delimiters(repaired_answer, repair_suffix))
-                            )
-                        else:
-                            raise
+                    recovered = _try_parse_or_salvage_execute_json(
+                        repaired_answer,
+                        allow_partial_json=(repair_stop_reason != "toolUse"),
+                    )
+                    if recovered is None:
+                        raise ValueError("repaired execute output remained invalid")
                     LOG.info(
                         "execute session format repair succeeded project=%s step=%s",
                         project_id, step_id,
@@ -273,11 +364,26 @@ def _parse_or_recover_execute_answer(
     if cancellation is not None and cancellation.is_cancelled:
         return "cancelled", None
 
-    # 3) Lossless raw narrative fallback: never discard substantial exploitation
+    # 3) Deterministic partial-JSON salvage for outputs cut mid-string at token limit
+    # (recovers only 100% closed findings/acquired entries, downgrading test_result to inconclusive).
+    last_stop_reason = _pi_last_assistant_stop_reason(driver, getattr(result, "stdout", "") or "")
+    if last_stop_reason != "toolUse":
+        partial_payload = recover_truncated_execute_json(answer)
+        if partial_payload is not None:
+            try:
+                recovered = validate_execute_payload(partial_payload)
+                LOG.info(
+                    "execute truncated-JSON partial salvage succeeded project=%s step=%s",
+                    project_id, step_id,
+                )
+                return recovered
+            except (ValueError, KeyError, TypeError):
+                pass
+
+    # 4) Lossless raw narrative fallback: never discard substantial exploitation
     # work just because the final JSON envelope was malformed (except when Pi
     # stopped mid-tool-call with stopReason == "toolUse", where text is only
     # unexecuted pre-tool narration).
-    last_stop_reason = _pi_last_assistant_stop_reason(driver, getattr(result, "stdout", "") or "")
     if last_stop_reason != "toolUse" and _is_salvageable_narrative(answer):
         LOG.warning(
             "execute raw text fallback preserved project=%s step=%s chars=%d",
@@ -401,17 +507,19 @@ def _salvage_timed_out_execute(
             try:
                 wrapup_prompt = (
                     opening
-                    + "Immediately synthesize ALL confirmed evidence, findings, credentials, tokens, "
+                    + "Concisely synthesize ALL newly confirmed evidence, credentials, tokens, "
                     + "commands, outputs, workspace file paths, active tmux session names, and partial "
                     + "progress from this session into ONE valid single-line JSON object (escape newlines "
                     + "as \\n, match the Goal language for narratives, preserve all raw evidence verbatim "
-                    + "without masking). Use test_result=\"supported\" if any key objective, finding, or "
-                    + "capability was confirmed, else \"inconclusive\": "
+                    + "without masking). Emit in findings/acquired ONLY newly confirmed items from this step "
+                    + "(do not re-emit already-known assets; never put missing, pending, or unverified items in "
+                    + "acquired). Use test_result=\"supported\" ONLY if a key objective, finding, or capability "
+                    + "was directly confirmed, else \"inconclusive\": "
                     + '{"accepted": true, "data": {"description": "...", '
                     + '"test_result": "supported|inconclusive", '
                     + '"findings": [{"kind": "...", "title": "...", "severity": "...", "location": "...", '
                     + '"description": "...", "verification": "...", "verification_detail": "..."}], '
-                    + '"acquired": [{"type": "...", "scope": "..."}]}}'
+                    + '"acquired": [{"type": "...", "scope": "<target>:<service/role>"}]}}'
                 )
                 build_fn = getattr(driver, "build_finalize", driver.build_decide)
                 wrapup_cmd = build_fn(worker, wrapup_prompt, session_id)
@@ -444,21 +552,18 @@ def _salvage_timed_out_execute(
                         driver, getattr(wrapup_res, "stdout", "") or "",
                     )
                     wrapup_answer = driver.extract_response_text(wrapup_res.stdout, wrapup_res.stderr)
-                    try:
-                        recovered = validate_execute_payload(parse_json_output(wrapup_answer))
-                    except (ValueError, KeyError, TypeError):
-                        suffix = required_closing_delimiters(wrapup_answer)
-                        if suffix is not None and 1 <= len(suffix) <= 4:
-                            recovered = validate_execute_payload(
-                                parse_json_output(apply_closing_delimiters(wrapup_answer, suffix))
-                            )
-                        elif wrapup_stop_reason != "toolUse" and _is_salvageable_narrative(wrapup_answer):
+                    recovered = _try_parse_or_salvage_execute_json(
+                        wrapup_answer,
+                        allow_partial_json=(wrapup_stop_reason != "toolUse"),
+                    )
+                    if recovered is None:
+                        if wrapup_stop_reason != "toolUse" and _is_salvageable_narrative(wrapup_answer):
                             recovered = ("fact", {
                                 "description": narrative_prefix + wrapup_answer.strip(),
                                 "test_result": "inconclusive",
                             })
                         else:
-                            raise
+                            raise ValueError("wrap-up execute output could not be salvaged")
                     LOG.info(
                         "execute %s session wrap-up salvaged project=%s step=%s",
                         reason, project_id, step_id,
@@ -480,15 +585,12 @@ def _salvage_timed_out_execute(
         last_stop_reason = _pi_last_assistant_stop_reason(driver, result.stdout)
         try:
             partial_answer = driver.extract_response_text(result.stdout, result.stderr)
-            try:
-                recovered = validate_execute_payload(parse_json_output(partial_answer))
-            except (ValueError, KeyError, TypeError):
-                suffix = required_closing_delimiters(partial_answer)
-                if suffix is not None and 1 <= len(suffix) <= 4:
-                    recovered = validate_execute_payload(
-                        parse_json_output(apply_closing_delimiters(partial_answer, suffix))
-                    )
-                elif last_stop_reason != "toolUse" and _is_salvageable_narrative(partial_answer):
+            recovered = _try_parse_or_salvage_execute_json(
+                partial_answer,
+                allow_partial_json=(last_stop_reason != "toolUse"),
+            )
+            if recovered is None:
+                if last_stop_reason != "toolUse" and _is_salvageable_narrative(partial_answer):
                     recovered = ("fact", {
                         "description": narrative_prefix + partial_answer.strip(),
                         "test_result": "inconclusive",
@@ -537,6 +639,8 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         # Always enforce the configured outer step timeout in both container and local modes
         # so a runaway loop can never hold a worker slot indefinitely.
         step_timeout = config.tasks.execute.timeout
+        if step_timeout is not None and step_timeout > 0:
+            env.setdefault("CAIRN_STEP_TIMEOUT_SECONDS", str(int(step_timeout)))
         exec_kwargs: dict[str, object] = {
             "timeout_seconds": step_timeout,
             "heartbeat_callback": heartbeat,
@@ -720,10 +824,13 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     return "failed"
 
                 acquired_items: list[dict] = []
+                had_explicit_acquired = False
                 raw_top_acquired = data.get("acquired")
                 if isinstance(raw_top_acquired, dict):
+                    had_explicit_acquired = True
                     acquired_items.append(raw_top_acquired)
                 elif isinstance(raw_top_acquired, list):
+                    had_explicit_acquired = True
                     acquired_items.extend(e for e in raw_top_acquired if isinstance(e, dict))
 
                 for idx, finding_data in enumerate(findings_list):
@@ -755,18 +862,52 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         )
                         if not created_finding.ok:
                             LOG.warning("finding create failed step=%s status=%s", step.id, created_finding.status_code)
+                    finding_kind = str(finding_data.get("kind") or "").strip().lower()
+                    finding_ver = str(finding_data.get("verification") or "").strip().lower()
                     raw_acquired = finding_details.get("acquired")
+                    if raw_acquired is not None and (
+                        finding_kind == "negative_result" or finding_ver.startswith("unverified")
+                    ):
+                        had_explicit_acquired = True
+                        continue
                     if isinstance(raw_acquired, dict):
+                        had_explicit_acquired = True
                         acquired_items.append(raw_acquired)
                     elif isinstance(raw_acquired, list):
-                        acquired_items.extend(entry for entry in raw_acquired if isinstance(entry, dict))
+                        valid_nested = [entry for entry in raw_acquired if isinstance(entry, dict)]
+                        if valid_nested:
+                            had_explicit_acquired = True
+                            acquired_items.extend(valid_nested)
 
+                seen_step_caps: set[tuple[object, ...]] = set()
                 for acquired_entry in acquired_items:
+                    if _is_negative_or_unverified_capability(acquired_entry):
+                        LOG.info(
+                            "skipping unverified/negative capability entry project=%s step=%s scope=%s",
+                            project.project.id, step.id, str(acquired_entry.get("scope", ""))[:80],
+                        )
+                        continue
+                    raw_cap_type = acquired_entry.get("type", "other")
+                    norm_type = (
+                        raw_cap_type
+                        if isinstance(raw_cap_type, str) and raw_cap_type in VALID_CAPABILITY_TYPES
+                        else "other"
+                    )
+                    norm_scope = _normalize_capability_scope(_optional_str(acquired_entry.get("scope")))
+                    norm_vref = _optional_str(acquired_entry.get("value_ref")) or published.data.id
+                    dedup_key: tuple[object, ...] = (
+                        (norm_type, norm_scope.lower())
+                        if norm_scope is not None
+                        else (norm_type, None, norm_vref)
+                    )
+                    if dedup_key in seen_step_caps:
+                        continue
+                    seen_step_caps.add(dedup_key)
                     _commit_capability(
                         client, project, step, published.data.id, acquired_entry,
                     )
 
-                if test_result == "supported" and not acquired_items:
+                if test_result == "supported" and not had_explicit_acquired:
                     first_finding = findings_list[0] if findings_list else {}
                     cap_type = _infer_capability_type(first_finding, data["description"])
                     finding_details = first_finding.get("data", {}) if isinstance(first_finding, dict) else {}
