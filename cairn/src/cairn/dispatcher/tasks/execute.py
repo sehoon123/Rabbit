@@ -220,14 +220,20 @@ def _parse_or_recover_execute_answer(
                 for file_path, file_content in (getattr(repair_cmd, "files", None) or {}).items():
                     manager.write_text_file(container, file_path, file_content)
                 repair_env = {**env, **(getattr(repair_cmd, "env", None) or {})}
+                repair_kwargs: dict[str, object] = {
+                    "timeout_seconds": 60,
+                    "heartbeat_callback": heartbeat,
+                    "no_progress_seconds": 60.0,
+                    "watch_dir": getattr(repair_cmd, "watch_dir", watch_dir),
+                }
+                repair_stdin = getattr(repair_cmd, "stdin_text", None)
+                if repair_stdin is not None:
+                    repair_kwargs["stdin_text"] = repair_stdin
                 repair_proc = manager.build_exec_process(
                     container,
                     repair_env,
                     repair_cmd.argv,
-                    timeout_seconds=60,
-                    heartbeat_callback=heartbeat,
-                    no_progress_seconds=60.0,
-                    watch_dir=getattr(repair_cmd, "watch_dir", watch_dir),
+                    **repair_kwargs,
                 )
                 if cancellation is not None:
                     cancellation.attach_process(repair_proc)
@@ -306,6 +312,40 @@ def _pi_last_assistant_stop_reason(driver, stdout: str) -> str | None:
     return last_reason
 
 
+def _pi_has_completed_tool_work(driver, stdout: str) -> bool:
+    """Return True if Pi JSONL stdout records at least one completed tool result."""
+    if getattr(driver, "type_name", None) != "pi" or not stdout:
+        return False
+    iter_events = getattr(driver, "_iter_events", None)
+    if not callable(iter_events):
+        return False
+    try:
+        for event in iter_events(stdout):
+            event_type = event.get("type")
+            if event_type == "tool_execution_end":
+                return True
+            if event_type in {"message", "message_end"}:
+                msg = event.get("message")
+                if isinstance(msg, dict) and msg.get("role") == "toolResult":
+                    return True
+            elif event_type == "turn_end":
+                tool_results = event.get("toolResults")
+                if isinstance(tool_results, list) and tool_results:
+                    return True
+                msg = event.get("message")
+                if isinstance(msg, dict) and msg.get("role") == "toolResult":
+                    return True
+            elif event_type == "agent_end":
+                msgs = event.get("messages")
+                if isinstance(msgs, list) and any(
+                    isinstance(m, dict) and m.get("role") == "toolResult" for m in msgs
+                ):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def _salvage_timed_out_execute(
     driver,
     manager,
@@ -319,12 +359,14 @@ def _salvage_timed_out_execute(
     cancellation,
     project_id: str,
     step_id: str,
+    *,
+    reason: str = "timeout",
 ) -> tuple[str, dict | None] | None:
-    """Salvage confirmed work when a long-running Execute worker hits its outer timeout.
+    """Salvage confirmed work when a long-running Execute worker is interrupted.
 
     Runs a bounded read-only wrap-up on the existing Pi session (no bash tools) so
-    20-30 minutes of active exploitation is synthesized into a real Fact + Findings
-    instead of being discarded on exit code 124 / timeout SIGKILL.
+    minutes of active exploitation are synthesized into a real Fact + Findings
+    instead of being discarded on outer timeout or a transient upstream provider error.
     """
     if cancellation is not None and cancellation.is_cancelled:
         return "cancelled", None
@@ -339,31 +381,44 @@ def _salvage_timed_out_execute(
     if cancellation is not None and cancellation.is_cancelled:
         return "cancelled", None
 
+    if reason == "provider_error":
+        opening = "An upstream model/provider error interrupted execution before you returned your final answer. "
+        narrative_prefix = "[Partial result: interrupted by upstream model error]\n"
+    else:
+        opening = "The execution time limit was reached before you returned your final answer. "
+        narrative_prefix = "[Partial result: execution time limit reached]\n"
+
     extract_session = getattr(driver, "extract_session", None)
     if getattr(driver, "type_name", None) == "pi" and callable(extract_session):
         session_id = extract_session(getattr(command, "session", None), result.stdout, result.stderr)
         if session_id:
             try:
                 wrapup_prompt = (
-                    "The execution time limit was reached before you returned your final answer. "
-                    "Do NOT run any commands or tools. Immediately synthesize ALL confirmed evidence, "
-                    "vulnerabilities, credentials, exploits, file paths, and partial progress from this "
-                    "session into ONE valid JSON object so none of your work is lost: "
-                    '{"accepted": true, "data": {"description": "...", "test_result": "inconclusive", '
-                    '"findings": [...], "acquired": [...]}}'
+                    opening
+                    + "Do NOT run any commands or tools. Immediately synthesize ALL confirmed evidence, "
+                    + "vulnerabilities, credentials, exploits, file paths, and partial progress from this "
+                    + "session into ONE valid JSON object so none of your work is lost: "
+                    + '{"accepted": true, "data": {"description": "...", "test_result": "inconclusive", '
+                    + '"findings": [...], "acquired": [...]}}'
                 )
                 wrapup_cmd = driver.build_decide(worker, wrapup_prompt, session_id)
                 for file_path, file_content in (getattr(wrapup_cmd, "files", None) or {}).items():
                     manager.write_text_file(container, file_path, file_content)
                 wrapup_env = {**env, **(getattr(wrapup_cmd, "env", None) or {})}
+                wrapup_kwargs: dict[str, object] = {
+                    "timeout_seconds": 90,
+                    "heartbeat_callback": heartbeat,
+                    "no_progress_seconds": 90.0,
+                    "watch_dir": getattr(wrapup_cmd, "watch_dir", watch_dir),
+                }
+                wrapup_stdin = getattr(wrapup_cmd, "stdin_text", None)
+                if wrapup_stdin is not None:
+                    wrapup_kwargs["stdin_text"] = wrapup_stdin
                 wrapup_proc = manager.build_exec_process(
                     container,
                     wrapup_env,
                     wrapup_cmd.argv,
-                    timeout_seconds=90,
-                    heartbeat_callback=heartbeat,
-                    no_progress_seconds=90.0,
-                    watch_dir=getattr(wrapup_cmd, "watch_dir", watch_dir),
+                    **wrapup_kwargs,
                 )
                 if cancellation is not None:
                     cancellation.attach_process(wrapup_proc)
@@ -372,6 +427,9 @@ def _salvage_timed_out_execute(
                 if wrapup_res.cancelled or (cancellation is not None and cancellation.is_cancelled):
                     return "cancelled", None
                 if wrapup_res.returncode == 0 and not wrapup_res.timed_out:
+                    wrapup_stop_reason = _pi_last_assistant_stop_reason(
+                        driver, getattr(wrapup_res, "stdout", "") or "",
+                    )
                     wrapup_answer = driver.extract_response_text(wrapup_res.stdout, wrapup_res.stderr)
                     try:
                         recovered = validate_execute_payload(parse_json_output(wrapup_answer))
@@ -381,22 +439,22 @@ def _salvage_timed_out_execute(
                             recovered = validate_execute_payload(
                                 parse_json_output(apply_closing_delimiters(wrapup_answer, suffix))
                             )
-                        elif _is_salvageable_narrative(wrapup_answer):
+                        elif wrapup_stop_reason != "toolUse" and _is_salvageable_narrative(wrapup_answer):
                             recovered = ("fact", {
-                                "description": "[Partial result: execution time limit reached]\n" + wrapup_answer.strip(),
+                                "description": narrative_prefix + wrapup_answer.strip(),
                                 "test_result": "inconclusive",
                             })
                         else:
                             raise
                     LOG.info(
-                        "execute timeout session wrap-up salvaged project=%s step=%s",
-                        project_id, step_id,
+                        "execute %s session wrap-up salvaged project=%s step=%s",
+                        reason, project_id, step_id,
                     )
                     return recovered
             except Exception as wrapup_exc:
                 LOG.warning(
-                    "execute timeout session wrap-up failed project=%s step=%s reason=%s",
-                    project_id, step_id, type(wrapup_exc).__name__,
+                    "execute %s session wrap-up failed project=%s step=%s reason=%s",
+                    reason, project_id, step_id, type(wrapup_exc).__name__,
                 )
 
     if cancellation is not None and cancellation.is_cancelled:
@@ -405,7 +463,7 @@ def _salvage_timed_out_execute(
     # Fallback: check if stdout already contains a usable final response or substantial narrative.
     # For Pi workers killed mid-tool-call (stopReason == "toolUse"), never conclude the
     # step from pre-tool intent narration; only accept a structured Cairn JSON payload.
-    if result.stdout:
+    if reason != "provider_error" and result.stdout:
         last_stop_reason = _pi_last_assistant_stop_reason(driver, result.stdout)
         try:
             partial_answer = driver.extract_response_text(result.stdout, result.stderr)
@@ -419,14 +477,14 @@ def _salvage_timed_out_execute(
                     )
                 elif last_stop_reason != "toolUse" and _is_salvageable_narrative(partial_answer):
                     recovered = ("fact", {
-                        "description": "[Partial result: execution time limit reached]\n" + partial_answer.strip(),
+                        "description": narrative_prefix + partial_answer.strip(),
                         "test_result": "inconclusive",
                     })
                 else:
                     return None
             LOG.info(
-                "execute timeout stdout salvage succeeded project=%s step=%s",
-                project_id, step_id,
+                "execute %s stdout salvage succeeded project=%s step=%s",
+                reason, project_id, step_id,
             )
             return recovered
         except Exception:
@@ -461,18 +519,24 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     cancellation.cancel("execute lease lost")
 
         watch_dir = getattr(command, "watch_dir", None)
+        stdin_text = getattr(command, "stdin_text", None)
         env = {**dict(worker.env), **(getattr(command, "env", None) or {})}
         # Always enforce the configured outer step timeout in both container and local modes
         # so a runaway loop can never hold a worker slot indefinitely.
         step_timeout = config.tasks.execute.timeout
+        exec_kwargs: dict[str, object] = {
+            "timeout_seconds": step_timeout,
+            "heartbeat_callback": heartbeat,
+            "no_progress_seconds": EXECUTE_NO_PROGRESS_SECONDS,
+            "watch_dir": watch_dir,
+        }
+        if stdin_text is not None:
+            exec_kwargs["stdin_text"] = stdin_text
         process = manager.build_exec_process(
             container,
             env,
             command.argv,
-            timeout_seconds=step_timeout,
-            heartbeat_callback=heartbeat,
-            no_progress_seconds=EXECUTE_NO_PROGRESS_SECONDS,
-            watch_dir=watch_dir,
+            **exec_kwargs,
         )
         model_started = time.perf_counter()
         if cancellation is not None:
@@ -510,11 +574,18 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     or timeout_killed
                     or (result.timed_out and not getattr(result, "no_progress", False))
                 )
-                if is_outer_timeout:
+                is_mid_session_error = (
+                    not is_outer_timeout
+                    and not result.timed_out
+                    and not getattr(result, "no_progress", False)
+                    and _pi_has_completed_tool_work(driver, result.stdout)
+                )
+                if is_outer_timeout or is_mid_session_error:
                     salvaged_timeout = _salvage_timed_out_execute(
                         driver, manager, container, worker, env, watch_dir,
                         command, result, heartbeat, cancellation,
                         project.project.id, step.id,
+                        reason="timeout" if is_outer_timeout else "provider_error",
                     )
                     if salvaged_timeout is not None and salvaged_timeout[0] == "cancelled":
                         failure_reason = None
@@ -539,18 +610,35 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     try:
                         answer = driver.extract_response_text(result.stdout, result.stderr)
                     except RuntimeError as exc:
-                        failure_reason = "process_error"
-                        LOG.warning(
-                            "execute provider/driver failed project=%s step=%s reason=%s",
-                            project.project.id, step.id, type(exc).__name__,
+                        salvaged_error: tuple[str, dict | None] | None = None
+                        if (
+                            (cancellation is None or not cancellation.is_cancelled)
+                            and _pi_has_completed_tool_work(driver, result.stdout)
+                        ):
+                            salvaged_error = _salvage_timed_out_execute(
+                                driver, manager, container, worker, env, watch_dir,
+                                command, result, heartbeat, cancellation,
+                                project.project.id, step.id,
+                                reason="provider_error",
+                            )
+                        if salvaged_error is not None:
+                            kind, data = salvaged_error
+                        else:
+                            if cancellation is not None and cancellation.is_cancelled:
+                                failure_reason = None
+                                return "failed"
+                            failure_reason = "process_error"
+                            LOG.warning(
+                                "execute provider/driver failed project=%s step=%s reason=%s",
+                                project.project.id, step.id, type(exc).__name__,
+                            )
+                            return "failed"
+                    else:
+                        kind, data = _parse_or_recover_execute_answer(
+                            driver, manager, container, worker, env, watch_dir,
+                            command, result, answer, heartbeat, cancellation,
+                            project.project.id, step.id,
                         )
-                        return "failed"
-
-                    kind, data = _parse_or_recover_execute_answer(
-                        driver, manager, container, worker, env, watch_dir,
-                        command, result, answer, heartbeat, cancellation,
-                        project.project.id, step.id,
-                    )
                 if kind == "cancelled" or (cancellation is not None and cancellation.is_cancelled):
                     failure_reason = None
                     return "failed"

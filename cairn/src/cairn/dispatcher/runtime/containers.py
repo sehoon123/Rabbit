@@ -258,7 +258,12 @@ class ContainerManager:
         heartbeat_callback: Callable[[], object] | None = None,
         no_progress_seconds: float | None = None,
         watch_dir: str | None = None,
+        stdin_text: str | None = None,
     ) -> ManagedProcess:
+        if stdin_text is not None:
+            raise ValueError(
+                "ContainerManager.build_exec_process does not support stdin_text; stage input via DriverResult.files"
+            )
         container = self._require_container(container_name)
         argv: list[str] = []
         if timeout_seconds is not None:

@@ -5,6 +5,7 @@ import logging
 import os
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -41,10 +42,12 @@ class LocalProcess:
         heartbeat_callback: Callable[[], object] | None = None,
         no_progress_seconds: float | None = None,
         watch_dir: str | None = None,
+        stdin_text: str | None = None,
     ):
         self.command = command
         self.env = env
         self._cwd = cwd
+        self._stdin_text = stdin_text
         self._timeout_seconds = timeout_seconds
         self._no_progress_seconds = no_progress_seconds
         self._watch_dir = Path(watch_dir) if watch_dir is not None else None
@@ -82,7 +85,22 @@ class LocalProcess:
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         else:
             popen_kwargs["start_new_session"] = True
-        self._process = subprocess.Popen(self.command, **popen_kwargs)
+        stdin_file = None
+        if self._stdin_text is not None:
+            stdin_file = tempfile.TemporaryFile(mode="w+b")
+            try:
+                stdin_file.write(self._stdin_text.encode("utf-8"))
+                stdin_file.flush()
+                stdin_file.seek(0)
+                popen_kwargs["stdin"] = stdin_file
+            except Exception:
+                stdin_file.close()
+                raise
+        try:
+            self._process = subprocess.Popen(self.command, **popen_kwargs)
+        finally:
+            if stdin_file is not None:
+                stdin_file.close()
         self._stdout_thread = threading.Thread(
             target=self._drain, args=(self._process.stdout, self._stdout_chunks), daemon=True
         )

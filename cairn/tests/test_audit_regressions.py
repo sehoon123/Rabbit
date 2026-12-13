@@ -2677,3 +2677,252 @@ def test_round11_config_non_string_keys_nan_mock_unexpanded_pi_int_and_tooluse_r
             "proj_1",
             "s001",
         )
+
+
+def test_pi_large_prompt_delivered_via_stdin_without_argv_bloat(tmp_path: Path):
+    """Prompts exceeding Linux MAX_ARG_STRLEN (128 KiB) must never be passed on argv."""
+    import sys
+
+    from cairn.dispatcher.config import WorkerConfig
+    from cairn.dispatcher.runtime.local_process import LocalProcess
+    from cairn.dispatcher.workers.adapters.pi import PiDriver
+
+    large_prompt = "X" * 200_000  # > 131,072 bytes Linux MAX_ARG_STRLEN
+    worker_cfg = WorkerConfig(
+        name="pi-large",
+        type="pi",
+        task_types=["decide", "execute"],
+        max_running=2,
+        priority=0,
+        env={
+            "PI_MODEL": "gpt-4o",
+            "PI_BASE_URL": "https://api.example.test/v1",
+            "PI_API_KEY": "sk-test",
+            "PI_PROVIDER_API": "openai-completions",
+            "PI_CODING_AGENT_DIR": str(tmp_path / "agent"),
+        },
+    )
+
+    # Container mode: prompt is staged in a unique file and piped via stdin redirect.
+    container_driver = PiDriver(local=False)
+    cmd1 = container_driver.build_decide(worker_cfg, large_prompt, None)
+    cmd2 = container_driver.build_execute(worker_cfg, large_prompt, None)
+    for cmd in (cmd1, cmd2):
+        assert cmd.stdin_text is None
+        assert all(len(arg.encode("utf-8")) < 4096 for arg in cmd.argv)
+        assert large_prompt not in " ".join(cmd.argv)
+        assert cmd.argv[-1] == "-p"
+        assert 'exec 0<"$prompt_file"' in cmd.argv[2]
+        assert 'rm -f "$prompt_file"' in cmd.argv[2]
+        prompt_files = [p for p in cmd.files if p.endswith(".txt")]
+        assert len(prompt_files) == 1
+        assert cmd.files[prompt_files[0]] == large_prompt
+    prompt_path_1 = next(p for p in cmd1.files if p.endswith(".txt"))
+    prompt_path_2 = next(p for p in cmd2.files if p.endswith(".txt"))
+    assert prompt_path_1 != prompt_path_2
+
+    # Local mode: prompt is passed via DriverResult.stdin_text, never on argv.
+    local_driver = PiDriver(local=True)
+    local_cmd = local_driver.build_decide(worker_cfg, large_prompt, None)
+    assert local_cmd.stdin_text == large_prompt
+    assert local_cmd.argv[-1] == "-p"
+    assert all(len(arg.encode("utf-8")) < 4096 for arg in local_cmd.argv)
+
+    # ContainerManager fails loudly if a caller passes stdin_text instead of staging files.
+    from cairn.dispatcher.runtime.containers import ContainerManager
+    with pytest.raises(ValueError, match="stdin_text"):
+        ContainerManager.build_exec_process(
+            object(), "ctr-1", {}, ["echo", "hi"], stdin_text="unsupported",
+        )
+
+    # LocalProcess end-to-end: real subprocess receives >200 KB on stdin without deadlock.
+    proc = LocalProcess(
+        [sys.executable, "-c", "import sys; data = sys.stdin.read(); print(len(data))"],
+        cwd=str(tmp_path),
+        env=dict(os.environ),
+        timeout_seconds=15,
+        stdin_text=large_prompt,
+    )
+    proc.start()
+    res = proc.communicate(timeout=20)
+    assert res.returncode == 0
+    assert not res.timed_out
+    assert res.stdout.strip() == str(len(large_prompt))
+
+
+def test_execute_transient_provider_error_salvages_session_with_tool_work():
+    """Mid-session provider errors salvage completed tool work via read-only wrap-up."""
+    from cairn.dispatcher.config import WorkerConfig
+    from cairn.dispatcher.protocol.client import ApiResult, ExecuteIdentity
+    from cairn.dispatcher.runtime.process import ProcessResult
+    from cairn.dispatcher.tasks import execute as execute_module
+
+    worker = WorkerConfig(
+        name="pi-exec",
+        type="pi",
+        task_types=["execute"],
+        max_running=1,
+        priority=0,
+        env={
+            "PI_MODEL": "gpt-4o",
+            "PI_BASE_URL": "https://api.example.test/v1",
+            "PI_API_KEY": "sk-test",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    )
+    config = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="default", execution="container"),
+        tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1800)),
+    )
+    project = ProjectDetail(
+        project=ProjectMeta(id="proj_err", title="ErrSalvage", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="198.51.100.10")],
+        goals=[Goal(id="g001", description="Assess service", status="active", created_at="2026-01-01T00:00:00Z")],
+        steps=[
+            Step(
+                id="s010", from_=["origin"], description="Verify service behavior",
+                goal_id="g001", priority=1, creator="planner", worker="pi-exec",
+                created_at="2026-01-01T00:00:00Z",
+            ),
+        ],
+        hints=[],
+    )
+    identity = ExecuteIdentity(
+        execution_id="exec-err-1", project_epoch=0, generation=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+
+    # Case 1: Completed tool work followed by upstream provider timeout -> wrap-up salvages work.
+    mid_session_error_jsonl = (
+        '{"type":"session","id":"sess-mid-err"}\n'
+        '{"type":"message_end","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"verified output"}]}}\n'
+        '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Request timed out.","content":[]}}\n'
+    )
+    wrapup_ok_jsonl = (
+        '{"type":"session","id":"sess-mid-err"}\n'
+        '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":'
+        '"{\\"accepted\\": true, \\"data\\": {\\"description\\": \\"Confirmed service issue from prior tool output\\", '
+        '\\"test_result\\": \\"inconclusive\\", \\"findings\\": [{\\"title\\": \\"Service misconfiguration\\", '
+        '\\"description\\": \\"Verified in tool logs\\", \\"severity\\": \\"medium\\", \\"kind\\": \\"misconfiguration\\"}]}}"}]}}\n'
+    )
+
+    published_facts: list[str] = []
+    created_findings: list[str] = []
+    released_reasons: list[str | None] = []
+
+    class FakeClient:
+        def heartbeat_step(self, *a, **kw):
+            return ApiResult(200)
+
+        def publish_fact(self, project_id, step_id, description, *a, **kw):
+            published_facts.append(description)
+            return ApiResult(201, data=SimpleNamespace(id="f010"))
+
+        def create_finding(self, project_id, step_id, fact_id, kind, severity, title, *a, **kw):
+            created_findings.append(title)
+            return ApiResult(201, data=SimpleNamespace(id="v010"))
+
+        def finish_step(self, *a, **kw):
+            return ApiResult(200)
+
+        def release_step(self, project_id, step_id, worker_name, identity, key, failure_reason=None):
+            released_reasons.append(failure_reason)
+            return ApiResult(200)
+
+    class FakeProc:
+        def __init__(self, res: ProcessResult):
+            self._res = res
+
+        def start(self):
+            pass
+
+        def communicate(self, timeout=None):
+            return self._res
+
+        def cancel(self, reason: str):
+            pass
+
+    def _make_manager(results: list[ProcessResult]):
+        calls = [0]
+
+        class FakeManager:
+            def ensure_running(self, pid):
+                return "ctr-err"
+
+            def write_text_file(self, container, path, content):
+                pass
+
+            def build_exec_process(self, container, env, argv, **kwargs):
+                idx = calls[0]
+                calls[0] += 1
+                return FakeProc(results[idx])
+
+        return FakeManager(), calls
+
+    mgr1, calls1 = _make_manager([
+        ProcessResult(returncode=0, stdout=mid_session_error_jsonl, stderr=""),
+        ProcessResult(returncode=0, stdout=wrapup_ok_jsonl, stderr=""),
+    ])
+    outcome1 = execute_module.run_execute_task(
+        config, FakeClient(), mgr1, project, "graph: {}", project.steps[0], worker, identity=identity,
+    )
+    assert outcome1 == "success"
+    assert calls1[0] == 2
+    assert published_facts == ["Confirmed service issue from prior tool output"]
+    assert created_findings == ["Service misconfiguration"]
+    assert released_reasons == []
+
+    # Case 2: Turn-1 provider error with zero completed tool work -> must NOT run wrap-up.
+    turn1_error_jsonl = (
+        '{"type":"session","id":"sess-turn1-err"}\n'
+        '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"502 Bad Gateway","content":[]}}\n'
+    )
+    published_facts.clear()
+    released_reasons.clear()
+    mgr2, calls2 = _make_manager([
+        ProcessResult(returncode=0, stdout=turn1_error_jsonl, stderr=""),
+    ])
+    outcome2 = execute_module.run_execute_task(
+        config, FakeClient(), mgr2, project, "graph: {}", project.steps[0], worker, identity=identity,
+    )
+    assert outcome2 == "failed"
+    assert calls2[0] == 1
+    assert published_facts == []
+    assert released_reasons == ["process_error"]
+
+    # Case 3: Wrap-up ending in stopReason=="toolUse" non-JSON text must NOT publish narration.
+    wrapup_tooluse_jsonl = (
+        '{"type":"session","id":"sess-mid-err"}\n'
+        '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse",'
+        '"content":[{"type":"text","text":"Let me inspect the configuration file before summarizing the test results."}]}}\n'
+    )
+    published_facts.clear()
+    released_reasons.clear()
+    mgr3, calls3 = _make_manager([
+        ProcessResult(returncode=0, stdout=mid_session_error_jsonl, stderr=""),
+        ProcessResult(returncode=0, stdout=wrapup_tooluse_jsonl, stderr=""),
+    ])
+    outcome3 = execute_module.run_execute_task(
+        config, FakeClient(), mgr3, project, "graph: {}", project.steps[0], worker, identity=identity,
+    )
+    assert outcome3 == "failed"
+    assert calls3[0] == 2
+    assert published_facts == []
+    assert released_reasons == ["process_error"]
+
+    # Case 4: Non-zero exit (returncode=1) after completed tool work also salvages via wrap-up.
+    published_facts.clear()
+    created_findings.clear()
+    released_reasons.clear()
+    mgr4, calls4 = _make_manager([
+        ProcessResult(returncode=1, stdout=mid_session_error_jsonl, stderr="socket hang up"),
+        ProcessResult(returncode=0, stdout=wrapup_ok_jsonl, stderr=""),
+    ])
+    outcome4 = execute_module.run_execute_task(
+        config, FakeClient(), mgr4, project, "graph: {}", project.steps[0], worker, identity=identity,
+    )
+    assert outcome4 == "success"
+    assert calls4[0] == 2
+    assert published_facts == ["Confirmed service issue from prior tool output"]
+    assert created_findings == ["Service misconfiguration"]
+    assert released_reasons == []

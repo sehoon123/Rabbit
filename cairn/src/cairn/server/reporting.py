@@ -60,13 +60,13 @@ _ENV_VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\n(.*?)```", re.DOTALL)
 _URI_RE = re.compile(
-    r"(?:https?|wss?|ldaps?|smb|ssh|ftp|rdp|mysql|postgres(?:ql)?|redis|mongodb|amqp|gopher|intent|android-app)://[^\s<>'\"`)\]},;]+"
+    r"(?:https?|wss?|ldaps?|smb|ssh|ftp|rdp|mysql|postgres(?:ql)?|redis|mongodb|amqp|gopher|intent|android-app)://[A-Za-z0-9._~:/?#\[\]@!$&*+=%{}-]+"
 )
 _HOST_PORT_RE = re.compile(
-    r"\b(?:\d{1,3}(?:\.\d{1,3}){3}|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}):\d{1,5}(?:/[^\s<>'\"`)\]},;]*)?"
+    r"(?<![A-Za-z0-9._-])(?:\d{1,3}(?:\.\d{1,3}){3}|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}):\d{1,5}(?:/[A-Za-z0-9._~:/?#@!$&*+=%{}-]*)?"
 )
-_PORT_PROTO_RE = re.compile(r"\b\d{1,5}/(?:tcp|udp)\b", re.IGNORECASE)
-_ROUTE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])/(?:[A-Za-z0-9._:@%-]+(?:/[A-Za-z0-9._:@%*?-]+)*)")
+_PORT_PROTO_RE = re.compile(r"(?<![A-Za-z0-9])\d{1,5}/(?:tcp|udp)(?![A-Za-z0-9])", re.IGNORECASE)
+_ROUTE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/{}-])/(?:[A-Za-z0-9._:@%{}-]+(?:/[A-Za-z0-9._:@%*?{}-]+)*)")
 _HTTP_REQ_RE = re.compile(
     r"(?m)^((?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)\s+\S+\s+HTTP/\d(?:\.\d)?\r?\n(?:[^\r\n]+\r?\n)*?(?:\r?\n.*?)?)(?=\r?\nHTTP/\d(?:\.\d)?\s+\d{3}|\Z)",
     re.DOTALL,
@@ -405,12 +405,48 @@ def _extract_attack_surface(context: dict[str, Any]) -> list[str]:
     candidates: list[str] = []
     seen_norm: set[str] = set()
 
-    def _add(item: str) -> None:
-        cleaned = item.strip().rstrip(".,;:!?)\"'`")
+    def _clean(item: str) -> str:
+        cleaned = item.strip()
+        while cleaned:
+            trimmed = cleaned.rstrip(".,;:!?)\"'`")
+            if trimmed.endswith("}") and trimmed.count("}") > trimmed.count("{"):
+                trimmed = trimmed[:-1]
+            elif trimmed.endswith("]") and trimmed.count("]") > trimmed.count("["):
+                trimmed = trimmed[:-1]
+            if trimmed == cleaned:
+                break
+            cleaned = trimmed
+        return cleaned
+
+    def _is_subsumed(norm: str, kind: str) -> bool:
+        for existing in seen_norm:
+            if kind == "host_port":
+                target = existing.split("://", 1)[1] if "://" in existing else existing
+                if "@" in target.split("/", 1)[0]:
+                    target = target.split("@", 1)[1]
+                if target.startswith(norm):
+                    tail = target[len(norm):]
+                    if not tail or tail[0] in ("?", "#") or ("/" not in norm and tail[0] == "/"):
+                        return True
+            elif kind == "route":
+                if existing.startswith("/"):
+                    continue
+                rest = existing.split("://", 1)[1] if "://" in existing else existing
+                if "/" in rest:
+                    full_path = "/" + rest.split("/", 1)[1].split("#", 1)[0]
+                    path_only = full_path.split("?", 1)[0]
+                    if norm in (full_path, path_only):
+                        return True
+        return False
+
+    def _add(item: str, *, subsumed_as: str | None = None) -> None:
+        cleaned = _clean(item)
         if not cleaned or len(cleaned) < 2 or len(cleaned) > 160:
             return
         norm = cleaned.lower()
         if norm in seen_norm:
+            return
+        if subsumed_as is not None and _is_subsumed(norm, subsumed_as):
             return
         seen_norm.add(norm)
         candidates.append(cleaned)
@@ -422,7 +458,7 @@ def _extract_attack_surface(context: dict[str, Any]) -> list[str]:
     for match in _URI_RE.findall(joined):
         _add(match)
     for match in _HOST_PORT_RE.findall(joined):
-        _add(match)
+        _add(match, subsumed_as="host_port")
     for match in _PORT_PROTO_RE.findall(joined):
         _add(match.lower())
     for match in _ROUTE_PATH_RE.findall(joined):
@@ -430,7 +466,7 @@ def _extract_attack_surface(context: dict[str, Any]) -> list[str]:
             continue
         if match.startswith("/dev/null"):
             continue
-        _add(match)
+        _add(match, subsumed_as="route")
 
     return candidates[:12]
 
@@ -583,7 +619,7 @@ def load_finding_context(
     related_fact_ids = [
         fid for fid in [finding.get("fact_id"), *(af["id"] for af in ancestor_facts)] if fid
     ]
-    capabilities: list[dict[str, Any]] = []
+    all_capabilities: list[dict[str, Any]] = []
     if related_fact_ids:
         placeholders = ",".join("?" for _ in related_fact_ids)
         cap_rows = conn.execute(
@@ -592,7 +628,15 @@ def load_finding_context(
             f"ORDER BY acquired_at ASC, id ASC",
             (resolved_project_id, *related_fact_ids),
         ).fetchall()
-        capabilities = [dict(r) for r in cap_rows]
+        all_capabilities = [dict(r) for r in cap_rows]
+
+    finding_fact_id = finding.get("fact_id")
+    capabilities = [
+        c for c in all_capabilities if finding_fact_id and c.get("source_fact_id") == finding_fact_id
+    ]
+    upstream_capabilities = [
+        c for c in all_capabilities if not finding_fact_id or c.get("source_fact_id") != finding_fact_id
+    ]
 
     if include_report_context:
         goals = [
@@ -642,6 +686,7 @@ def load_finding_context(
             "fact_description": expanded_fact_desc,
             "artifacts": [(a["id"], a["sha256"]) for a in artifacts],
             "capabilities": [c["id"] for c in capabilities],
+            "upstream_capabilities": [c["id"] for c in upstream_capabilities],
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -665,6 +710,7 @@ def load_finding_context(
         "process": process,
         "ancestor_facts": ancestor_facts,
         "capabilities": capabilities,
+        "upstream_capabilities": upstream_capabilities,
         "sibling_findings": sibling_findings,
         "screenshots": screenshots,
         "evidence_fingerprint": evidence_fingerprint,
@@ -711,13 +757,7 @@ def serialize_vulnerability_item(context: dict[str, Any]) -> dict[str, Any]:
 def _is_non_exploitable_observation(finding: dict[str, Any], fact: dict[str, Any] | None) -> bool:
     kind = (finding.get("kind") or "").strip().lower()
     severity = (finding.get("severity") or "info").strip().lower()
-    fact_kind = ((fact or {}).get("kind") or "").strip().lower()
-    test_result = ((fact or {}).get("test_result") or "").strip().lower()
-    if kind in _INFORMATIONAL_KINDS:
-        return True
-    if severity == "info" and (fact_kind == "negative_result" or test_result == "not_observed"):
-        return True
-    return False
+    return severity == "info" or kind in _INFORMATIONAL_KINDS
 
 
 def _detect_primary_language(text: str) -> str:
@@ -1214,6 +1254,16 @@ def _build_model_user_prompt(context: dict[str, Any]) -> str:
                 "source_fact_id": cap.get("source_fact_id"),
             }
             for cap in context["capabilities"][:10]
+        ],
+        "upstream_prerequisite_capabilities": [
+            {
+                "id": cap["id"],
+                "type": cap["type"],
+                "value_ref": cap["value_ref"],
+                "scope": cap.get("scope"),
+                "source_fact_id": cap.get("source_fact_id"),
+            }
+            for cap in context.get("upstream_capabilities", [])[:8]
         ],
         "provenance_ancestors": [
             {

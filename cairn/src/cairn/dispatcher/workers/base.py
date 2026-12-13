@@ -15,6 +15,7 @@ class DriverResult:
     watch_dir: str | None = None
     files: dict[str, str] | None = None
     env: dict[str, str] | None = None
+    stdin_text: str | None = None
 
 
 class WorkerDriver(abc.ABC):

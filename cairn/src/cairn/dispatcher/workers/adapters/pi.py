@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -62,16 +63,18 @@ class PiDriver(WorkerDriver):
         watch_dir = self._session_dir(worker, local=True) if self.local else None
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
-                argv=self._custom_local_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"),
+                argv=self._custom_local_argv(worker, session, tools="read,write,edit,bash,grep,find,ls"),
                 session=session,
                 watch_dir=watch_dir,
                 env={"PI_CODING_AGENT_DIR": self._agent_dir(worker, local=True)},
+                stdin_text=prompt,
             )
         if self.local:
             return DriverResult(
-                argv=self._local_argv(worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"),
+                argv=self._local_argv(worker, session, tools="read,write,edit,bash,grep,find,ls"),
                 session=session,
                 watch_dir=watch_dir,
+                stdin_text=prompt,
             )
         return self._container_invocation(
             worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"
@@ -81,20 +84,22 @@ class PiDriver(WorkerDriver):
         watch_dir = self._session_dir(worker, local=True) if self.local else None
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
-                argv=self._custom_local_argv(worker, prompt, session, tools="read"),
+                argv=self._custom_local_argv(worker, session, tools="read"),
                 session=session,
                 watch_dir=watch_dir,
                 env={"PI_CODING_AGENT_DIR": self._agent_dir(worker, local=True)},
+                stdin_text=prompt,
             )
         if self.local:
             return DriverResult(
-                argv=self._local_argv(worker, prompt, session, tools="read"),
+                argv=self._local_argv(worker, session, tools="read"),
                 session=session,
                 watch_dir=watch_dir,
+                stdin_text=prompt,
             )
         return self._container_invocation(worker, prompt, session, tools="read")
 
-    def _custom_local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
+    def _custom_local_argv(self, worker: WorkerConfig, session: str | None, *, tools: str) -> list[str]:
         """Local mode with custom provider: write models.json, run pi with --provider cairn."""
         env = worker.env
         agent_dir = self._agent_dir(worker, local=True)
@@ -120,13 +125,13 @@ class PiDriver(WorkerDriver):
             argv.extend(["--session", session])
         if is_execute:
             argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
-        argv.extend(["-p", prompt])
+        argv.append("-p")
 
         # Credentials and PI_CODING_AGENT_DIR are passed in the subprocess
-        # environment by the local runtime, keeping them out of process listings.
+        # environment, and the prompt is delivered via stdin to avoid OS argv limits.
         return argv
 
-    def _local_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
+    def _local_argv(self, worker: WorkerConfig, session: str | None, *, tools: str) -> list[str]:
         """Local mode without custom provider: use pi's own host configuration."""
         session_dir = self._session_dir(worker, local=True)
         self._ensure_private_directory(session_dir)
@@ -145,22 +150,27 @@ class PiDriver(WorkerDriver):
             pi_argv.extend(["--session", session])
         if is_execute:
             pi_argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
-        pi_argv.extend(["-p", prompt])
+        pi_argv.append("-p")
         return [*self._local_command_argv(worker), *pi_argv]
 
     def _container_invocation(
         self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str,
     ) -> DriverResult:
-        """Container mode: stage models.json as a private file instead of passing it in argv."""
-        models_path = str(PurePosixPath(self._agent_dir(worker, local=False)) / "models.json")
+        """Container mode: stage models.json and prompt as private files to avoid argv E2BIG."""
+        agent_dir = PurePosixPath(self._agent_dir(worker, local=False))
+        models_path = str(agent_dir / "models.json")
+        prompt_path = str(agent_dir / f"prompt-{uuid.uuid4().hex}.txt")
         return DriverResult(
-            argv=self._container_argv(worker, prompt, session, tools=tools),
+            argv=self._container_argv(worker, prompt_path, session, tools=tools),
             session=session,
-            files={models_path: self._models_json(worker)},
+            files={
+                models_path: self._models_json(worker),
+                prompt_path: prompt,
+            },
         )
 
-    def _container_argv(self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str) -> list[str]:
-        """Container mode: launch pi with agent dir; models.json is staged via DriverResult.files."""
+    def _container_argv(self, worker: WorkerConfig, prompt_path: str, session: str | None, *, tools: str) -> list[str]:
+        """Container mode: launch pi with agent dir and stdin-redirected staged prompt file."""
         env = worker.env
         argv = [
             "--provider", "cairn",
@@ -170,8 +180,8 @@ class PiDriver(WorkerDriver):
         ]
         if session:
             argv.extend(["--session", session])
-        argv.extend(["-p", prompt])
-        return self._wrap_with_models(worker, argv, tools=tools)
+        argv.append("-p")
+        return self._wrap_with_models(worker, prompt_path, argv, tools=tools)
 
     def extract_session(self, session: str | None, stdout: str, stderr: str) -> str | None:
         if session:
@@ -229,13 +239,16 @@ class PiDriver(WorkerDriver):
             raise ValueError(f"Pi response was aborted (stopReason={stop_reason})")
         return response
 
-    def _wrap_with_models(self, worker: WorkerConfig, pi_argv: list[str], *, tools: str) -> list[str]:
+    def _wrap_with_models(self, worker: WorkerConfig, prompt_path: str, pi_argv: list[str], *, tools: str) -> list[str]:
         is_execute = "bash" in tools.split(",")
         if is_execute:
             script = (
                 'agent_dir="$1"\n'
-                "shift 1\n"
+                'prompt_file="$2"\n'
+                "shift 2\n"
                 'mkdir -p "$agent_dir" "$agent_dir/sessions"\n'
+                'exec 0<"$prompt_file"\n'
+                'rm -f "$prompt_file"\n'
                 'if [ -f /opt/cairn/pi_tool_timeout.mjs ]; then\n'
                 '  exec env PI_CODING_AGENT_DIR="$agent_dir" pi -e /opt/cairn/pi_tool_timeout.mjs "$@"\n'
                 'fi\n'
@@ -245,8 +258,11 @@ class PiDriver(WorkerDriver):
         else:
             script = (
                 'agent_dir="$1"\n'
-                "shift 1\n"
+                'prompt_file="$2"\n'
+                "shift 2\n"
                 'mkdir -p "$agent_dir" "$agent_dir/sessions"\n'
+                'exec 0<"$prompt_file"\n'
+                'rm -f "$prompt_file"\n'
                 'exec env PI_CODING_AGENT_DIR="$agent_dir" pi "$@"\n'
             )
             argv = [
@@ -256,6 +272,7 @@ class PiDriver(WorkerDriver):
         return [
             "/bin/sh", "-lc", script, "--",
             self._agent_dir(worker, local=False),
+            prompt_path,
             *argv, *pi_argv,
         ]
 

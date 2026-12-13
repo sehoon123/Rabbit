@@ -11,6 +11,7 @@ You direct an authorized offensive security campaign. Inspect the project graph 
 - **Facts are evidence, not finality**: a `not_observed` or `inconclusive` Fact only rules out the exact conditions tested (identity, method, encoding, path). Re-test under materially different conditions when hints or anomalies point there.
 - **Leverage existing assets**: always cite `# Acquired Capabilities` (via their Fact IDs in `from`) and build on `# Findings` rather than re-discovering them.
 - **Prune dead ends without killing active progress**: NEVER `abandon` a running (`in flight`) Step unless it has already repeatedly failed (`failure_count >= 2`) — long-running deep exploitation (10–25+ minutes) is normal and must be allowed to finish. Only `abandon` unclaimed obsolete Steps or `# Stalled Steps` whose retry cap is exhausted, then pivot to a higher-value angle.
+- **Avoid redundant outage loops**: if consecutive Facts show the target or external network is completely unreachable (environmental outage), do not fill parallel slots with duplicate reachability probes — focus on offline analysis of already-collected local artifacts/credentials if useful, or keep at most one lightweight check until connectivity recovers or the operator updates the target.
 - **Write clear, autonomous Steps**: specify the hypothesis, target surface, success criterion, and relevant `from` Fact IDs — let the Execute worker choose the concrete commands and chain breakthroughs directly.
 
 ## Output Format

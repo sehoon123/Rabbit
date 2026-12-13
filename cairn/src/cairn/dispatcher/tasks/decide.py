@@ -216,16 +216,22 @@ def _invoke(
     for file_path, file_content in (getattr(command, "files", None) or {}).items():
         manager.write_text_file(container, file_path, file_content)
     watch_dir = getattr(command, "watch_dir", None)
+    stdin_text = getattr(command, "stdin_text", None)
     env = {**dict(worker.env), **(getattr(command, "env", None) or {})}
+    exec_kwargs: dict[str, object] = {
+        "timeout_seconds": timeout,
+        "heartbeat_callback": heartbeat_callback,
+        "no_progress_seconds": DECIDE_NO_PROGRESS_SECONDS,
+        "watch_dir": watch_dir,
+    }
+    if stdin_text is not None:
+        exec_kwargs["stdin_text"] = stdin_text
     # Always honor the configured decide timeout in both container and local modes.
     process = manager.build_exec_process(
         container,
         env,
         command.argv,
-        timeout_seconds=timeout,
-        heartbeat_callback=heartbeat_callback,
-        no_progress_seconds=DECIDE_NO_PROGRESS_SECONDS,
-        watch_dir=watch_dir,
+        **exec_kwargs,
     )
     if cancellation is not None:
         cancellation.attach_process(process)

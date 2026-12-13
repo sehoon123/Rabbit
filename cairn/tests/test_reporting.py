@@ -780,3 +780,187 @@ def test_audit_hardening_env_only_docx_redownload_secret_artifacts_and_hostile_d
         assert parsed_root.attrib.get("{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable") == "w14"
         assert "Raw Evidence Project" in out_xml
         assert "PUBLIC_EVIDENCE_INLINE_ID_CHECK" in out_xml
+
+
+def test_attack_surface_parameterized_urls_non_ascii_and_dedup(report_client: TestClient):
+    proj_id = report_client.post(
+        "/projects",
+        json={"title": "Surface Parsing Project", "origin": "https://app.example.test:8443", "goal": "Verify surface parsing"},
+    ).json()["project"]["id"]
+
+    seeded = _seed_step_fact_artifact_finding(
+        report_client,
+        proj_id,
+        step_desc="Inspect parameterized API and network hosts",
+        worker="w1",
+        fact_desc=(
+            "Endpoint https://app.example.test:8443/api/v1/repos/{owner}/{repo}/diffpatch에서 확인됨. "
+            "호스트 198.51.100.10:8080이 응답하지 않았고 198.51.100.10:80 및 198.51.100.20:3128/status를 확인함. "
+            "Subdomain https://api.corp.local:8443/v1와 apex corp.local:8443 모두 노출됨. "
+            "Admin route https://app.example.test:8443/api/v1/users_admin 외에 /api/v1/users 경로도 확인됨. "
+            "Health check [{https://service.example.test/health}] 기록됨."
+        ),
+        artifact_text=(
+            "GET /api/v1/repos/{owner}/{repo}/diffpatch HTTP/1.1\r\nHost: app.example.test:8443\r\n\r\n"
+            "호스트 198.51.100.10:8080이 응답하지 않았고 198.51.100.10:80 및 198.51.100.20:3128/status를 확인함.\n"
+            "Subdomain https://api.corp.local:8443/v1와 apex corp.local:8443 모두 노출됨.\n"
+            "Admin route https://app.example.test:8443/api/v1/users_admin 외에 /api/v1/users 경로도 확인됨.\n"
+            "Health check [{https://service.example.test/health}] 기록됨."
+        ),
+        finding_kind="api_issue",
+        severity="high",
+        title="Parameterized API endpoint issue",
+        finding_desc="Verified on https://app.example.test:8443/api/v1/repos/{owner}/{repo}/diffpatch에서 확인됨.",
+        location="https://app.example.test:8443/api/v1/repos/{owner}/{repo}/diffpatch",
+    )
+    finding_id = seeded["finding"]["id"]
+
+    resp = report_client.get(f"/api/vulnerabilities/{proj_id}:{finding_id}/report")
+    assert resp.status_code == 200
+    surface = resp.json()["attack_surface"]
+
+    assert "https://app.example.test:8443/api/v1/repos/{owner}/{repo}/diffpatch" in surface
+    assert "198.51.100.10:8080" in surface
+    assert "198.51.100.10:80" in surface
+    assert "198.51.100.20:3128/status" in surface
+    assert "https://api.corp.local:8443/v1" in surface
+    assert "corp.local:8443" in surface
+    assert "/api/v1/users" in surface
+    assert "https://service.example.test/health" in surface
+
+    # Never clip at '}', never glue Korean particles, and never emit redundant exact-path/host duplicates.
+    assert not any(item.endswith("{owner") for item in surface)
+    assert not any("에서" in item or "이" in item or "를" in item for item in surface)
+    assert "app.example.test:8443/api/v1/repos/{owner}/{repo}/diffpatch" not in surface
+    assert "/diffpatch" not in surface
+    assert "/api/v1/repos/{owner}/{repo}/diffpatch" not in surface
+
+
+def test_info_severity_custom_kind_and_direct_only_capability_attribution(report_client: TestClient):
+    proj_id = report_client.post(
+        "/projects",
+        json={"title": "Attribution Check", "origin": "198.51.100.10", "goal": "Verify severity and capability attribution"},
+    ).json()["project"]["id"]
+
+    # Create step 1 -> fact1 with capability c_anc AND a high finding directly on fact1.
+    step1 = report_client.post(
+        f"/projects/{proj_id}/steps",
+        json={"from": ["origin"], "description": "Initial access step", "creator": "planner", "priority": 1},
+    ).json()["id"]
+    claim1 = report_client.post(
+        f"/projects/{proj_id}/steps/{step1}/claim",
+        json={"worker": "w1"},
+    )
+    assert claim1.status_code == 200
+    headers1 = {k: v for k, v in claim1.headers.items() if k.lower().startswith("x-rabbit-")}
+    fact1_resp = report_client.post(
+        f"/projects/{proj_id}/steps/{step1}/facts",
+        headers={**headers1, "Idempotency-Key": f"fact-{step1}"},
+        json={
+            "description": "Obtained administrative access on host-alpha.",
+            "kind": "observation",
+            "source_fact_ids": ["origin"],
+            "artifact_ids": [],
+            "test_result": "supported",
+            "test": {
+                "key": "check-step1",
+                "question": "Can we gain admin access on host-alpha?",
+                "method": "Direct access check",
+                "condition_fact_ids": ["origin"],
+            },
+        },
+    )
+    assert fact1_resp.status_code == 201, fact1_resp.text
+    fact1 = fact1_resp.json()["id"]
+    cap_resp = report_client.post(
+        f"/projects/{proj_id}/capabilities",
+        json={
+            "type": "session",
+            "value_ref": fact1,
+            "scope": "host-alpha admin",
+            "source_fact_id": fact1,
+        },
+    )
+    assert cap_resp.status_code == 201, cap_resp.text
+    high_finding_id = report_client.post(
+        f"/projects/{proj_id}/findings",
+        json={
+            "step_id": step1,
+            "fact_id": fact1,
+            "kind": "access_control_issue",
+            "severity": "high",
+            "title": "Administrative access obtained on host-alpha",
+            "description": "Direct privilege escalation confirmed on host-alpha.",
+        },
+    ).json()["id"]
+    assert report_client.post(
+        f"/projects/{proj_id}/steps/{step1}/finish",
+        headers={**headers1, "Idempotency-Key": f"finish-{step1}"},
+        json={"outcome_fact_id": fact1},
+    ).status_code == 200
+
+    # Create step 2 derived from fact1 -> fact2 with NO direct capabilities and an info custom-kind finding.
+    step2 = report_client.post(
+        f"/projects/{proj_id}/steps",
+        json={"from": [fact1], "description": "Check target reachability", "creator": "planner", "priority": 1},
+    ).json()["id"]
+    claim2 = report_client.post(
+        f"/projects/{proj_id}/steps/{step2}/claim",
+        json={"worker": "w1"},
+    )
+    assert claim2.status_code == 200
+    headers2 = {k: v for k, v in claim2.headers.items() if k.lower().startswith("x-rabbit-")}
+    fact2_resp = report_client.post(
+        f"/projects/{proj_id}/steps/{step2}/facts",
+        headers={**headers2, "Idempotency-Key": f"fact-{step2}"},
+        json={
+            "description": "Target 198.51.100.10 became unreachable during follow-up check.",
+            "kind": "observation",
+            "source_fact_ids": [fact1],
+            "artifact_ids": [],
+            "test_result": "inconclusive",
+            "test": {
+                "key": "check-step2",
+                "question": "Is 198.51.100.10 reachable?",
+                "method": "TCP connect check",
+                "condition_fact_ids": [fact1],
+            },
+        },
+    )
+    assert fact2_resp.status_code == 201, fact2_resp.text
+    fact2 = fact2_resp.json()["id"]
+    info_finding_id = report_client.post(
+        f"/projects/{proj_id}/findings",
+        json={
+            "step_id": step2,
+            "fact_id": fact2,
+            "kind": "service_outage",
+            "severity": "info",
+            "title": "Target network outage observed",
+            "description": "198.51.100.10 timed out across all tested ports.",
+        },
+    ).json()["id"]
+    assert report_client.post(
+        f"/projects/{proj_id}/steps/{step2}/finish",
+        headers={**headers2, "Idempotency-Key": f"finish-{step2}"},
+        json={"outcome_fact_id": fact2},
+    ).status_code == 200
+
+    # 1. Info finding with arbitrary custom kind is treated as non-exploitable AND does NOT inherit ancestor capability.
+    info_report = report_client.get(f"/api/vulnerabilities/{proj_id}:{info_finding_id}/report").json()
+    assert "informational or negative observation" in info_report["impact"].lower()
+    assert "confidentiality, integrity, availability" not in info_report["impact"].lower()
+    assert "host-alpha admin" not in info_report["impact"]
+    assert not any("host-alpha admin" in h for h in info_report["evidence_highlights"])
+    assert not any("host-alpha admin" in p["content"] for p in info_report["proof_points"])
+
+    with db.get_conn() as conn:
+        info_ctx = reporting.load_finding_context(conn, proj_id, info_finding_id)
+    assert info_ctx["capabilities"] == []
+    assert len(info_ctx["upstream_capabilities"]) == 1
+    assert info_ctx["upstream_capabilities"][0]["scope"] == "host-alpha admin"
+
+    # 2. High finding directly on fact1 STILL attributes its directly acquired capability.
+    high_report = report_client.get(f"/api/vulnerabilities/{proj_id}:{high_finding_id}/report").json()
+    assert "host-alpha admin" in high_report["impact"]
+    assert any("host-alpha admin" in p["content"] for p in high_report["proof_points"])
