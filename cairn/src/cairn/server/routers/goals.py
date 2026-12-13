@@ -106,15 +106,34 @@ def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
             "INSERT OR IGNORE INTO goal_sources(project_id,goal_id,fact_id) VALUES(?,?,?)",
             [(project_id, goal_id, fact_id) for fact_id in body.from_],
         )
+        # Completing a goal also closes its active descendant sub-goals so the
+        # project finishes cleanly instead of stalling on orphaned child goals.
+        descendant_rows = conn.execute(
+            "WITH RECURSIVE sub(id) AS ("
+            "  SELECT id FROM goals WHERE project_id=? AND parent_goal_id=? "
+            "  UNION "
+            "  SELECT g.id FROM goals g JOIN sub ON g.parent_goal_id=sub.id WHERE g.project_id=?"
+            ") SELECT id FROM sub",
+            (project_id, goal_id, project_id),
+        ).fetchall()
+        closed_goal_ids = [goal_id, *(r["id"] for r in descendant_rows)]
+        if descendant_rows:
+            placeholders = ",".join("?" for _ in descendant_rows)
+            conn.execute(
+                f"UPDATE goals SET status='completed',completed_at=?,completion_description=?,completed_by=? "
+                f"WHERE project_id=? AND status='active' AND id IN ({placeholders})",
+                (now, body.description, body.worker, project_id, *(r["id"] for r in descendant_rows)),
+            )
         if conn.execute("SELECT 1 FROM goals WHERE project_id=? AND status='active'", (project_id,)).fetchone() is None:
             conn.execute("UPDATE projects SET status='completed' WHERE id=?", (project_id,))
         else:
-            # Abandon all open steps bound strictly to this completed sub-goal
+            # Abandon all open steps bound strictly to any completed goal/sub-goal
             # (including claimed ones, which the scheduler cancels and finish_step
             # handles safely) so they never linger as unclaimable zombie open steps.
+            placeholders = ",".join("?" for _ in closed_goal_ids)
             conn.execute(
-                "UPDATE steps SET abandoned=1 WHERE project_id=? AND goal_id=? "
+                f"UPDATE steps SET abandoned=1 WHERE project_id=? AND goal_id IN ({placeholders}) "
                 "AND concluded_at IS NULL AND abandoned=0",
-                (project_id, goal_id),
+                (project_id, *closed_goal_ids),
             )
         return goal_model(conn, _goal(conn, project_id, goal_id))

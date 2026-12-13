@@ -310,7 +310,7 @@ test("vulnerability evidence and report content render raw and clipboard payload
   }
   assert.match(proofPacketSource, /\bnavigator\.clipboard\.writeText\(text\)/);
   assert.match(proofPacketSource, /\bta\.value = text;/);
-  const script = 'report.exploit_script.replace(/^```python\\s*/, "").replace(/```\\s*$/, "")';
+  const script = 'report.exploit_script.replace(/^```[A-Za-z0-9_+-]*[ \\t]*\\r?\\n([\\s\\S]*?)\\r?\\n?```\\s*$/, "$1")';
   assert.ok(narrativeSource.includes(`const text = ${script};`));
   assert.ok(narrativeSource.includes(`{${script}}`));
   assert.match(narrativeSource, /\bnavigator\.clipboard\.writeText\(text\)/);

@@ -6276,7 +6276,7 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
                     type="button"
                     className="packet-copy"
                     onClick={() => {
-                      const text = report.exploit_script.replace(/^```python\s*/, "").replace(/```\s*$/, "");
+                      const text = report.exploit_script.replace(/^```[A-Za-z0-9_+-]*[ \t]*\r?\n([\s\S]*?)\r?\n?```\s*$/, "$1");
                       if (navigator.clipboard?.writeText) {
                         navigator.clipboard.writeText(text);
                       }
@@ -6287,7 +6287,7 @@ function VulnerabilityNarrativeCard({ report, loading, refreshing, error, hint, 
                     {t("common.copy")}
                   </button>
                 </div>
-                <pre className="exploit-script-pre">{report.exploit_script.replace(/^```python\s*/, "").replace(/```\s*$/, "")}</pre>
+                <pre className="exploit-script-pre">{report.exploit_script.replace(/^```[A-Za-z0-9_+-]*[ \t]*\r?\n([\s\S]*?)\r?\n?```\s*$/, "$1")}</pre>
               </div>
             </div>
           ) : (

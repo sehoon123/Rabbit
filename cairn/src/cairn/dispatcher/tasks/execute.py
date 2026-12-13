@@ -211,12 +211,18 @@ def _parse_or_recover_execute_answer(
         if session_id:
             try:
                 repair_prompt = (
-                    "Your previous answer could not be parsed as the required JSON object. "
-                    "Do NOT run any tools. Immediately return ONE valid JSON object preserving "
-                    "all evidence, findings, and acquired credentials/capabilities from this session: "
-                    '{"accepted": true, "data": {"description": "...", "findings": [...]}}'
+                    f"Your previous answer could not be parsed as valid JSON (diagnostic: {diagnostic}). "
+                    "Return ONE valid single-line JSON object (escape newlines as \\n and quotes as \\\", "
+                    "matching the Goal language for narratives while preserving all commands, credentials, "
+                    "tokens, outputs, findings, and acquired capabilities verbatim, never masked): "
+                    '{"accepted": true, "data": {"description": "...", '
+                    '"test_result": "supported|not_observed|inconclusive|execution_error", '
+                    '"findings": [{"kind": "...", "title": "...", "severity": "...", "location": "...", '
+                    '"description": "...", "verification": "...", "verification_detail": "..."}], '
+                    '"acquired": [{"type": "...", "scope": "..."}]}}'
                 )
-                repair_cmd = driver.build_decide(worker, repair_prompt, session_id)
+                build_fn = getattr(driver, "build_finalize", driver.build_decide)
+                repair_cmd = build_fn(worker, repair_prompt, session_id)
                 for file_path, file_content in (getattr(repair_cmd, "files", None) or {}).items():
                     manager.write_text_file(container, file_path, file_content)
                 repair_env = {**env, **(getattr(repair_cmd, "env", None) or {})}
@@ -395,13 +401,20 @@ def _salvage_timed_out_execute(
             try:
                 wrapup_prompt = (
                     opening
-                    + "Do NOT run any commands or tools. Immediately synthesize ALL confirmed evidence, "
-                    + "vulnerabilities, credentials, exploits, file paths, and partial progress from this "
-                    + "session into ONE valid JSON object so none of your work is lost: "
-                    + '{"accepted": true, "data": {"description": "...", "test_result": "inconclusive", '
-                    + '"findings": [...], "acquired": [...]}}'
+                    + "Immediately synthesize ALL confirmed evidence, findings, credentials, tokens, "
+                    + "commands, outputs, workspace file paths, active tmux session names, and partial "
+                    + "progress from this session into ONE valid single-line JSON object (escape newlines "
+                    + "as \\n, match the Goal language for narratives, preserve all raw evidence verbatim "
+                    + "without masking). Use test_result=\"supported\" if any key objective, finding, or "
+                    + "capability was confirmed, else \"inconclusive\": "
+                    + '{"accepted": true, "data": {"description": "...", '
+                    + '"test_result": "supported|inconclusive", '
+                    + '"findings": [{"kind": "...", "title": "...", "severity": "...", "location": "...", '
+                    + '"description": "...", "verification": "...", "verification_detail": "..."}], '
+                    + '"acquired": [{"type": "...", "scope": "..."}]}}'
                 )
-                wrapup_cmd = driver.build_decide(worker, wrapup_prompt, session_id)
+                build_fn = getattr(driver, "build_finalize", driver.build_decide)
+                wrapup_cmd = build_fn(worker, wrapup_prompt, session_id)
                 for file_path, file_content in (getattr(wrapup_cmd, "files", None) or {}).items():
                     manager.write_text_file(container, file_path, file_content)
                 wrapup_env = {**env, **(getattr(wrapup_cmd, "env", None) or {})}

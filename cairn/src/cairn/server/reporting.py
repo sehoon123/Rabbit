@@ -86,27 +86,26 @@ DEFAULT_MODEL_MAX_TOKENS = 8192
 _XML_NS_LOCK = threading.Lock()
 _MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 
-_REPORT_SYSTEM_PROMPT = """You are a senior offensive security engineer writing a factual, reproducible technical report for ONE recorded security finding.
-The target may come from ANY domain: CTF, Web, API, Mobile (Android/iOS), Network, Active Directory / Enterprise Infra, Cloud, Host / Privilege Escalation, Binary / Reverse Engineering, or Cryptography.
+_REPORT_SYSTEM_PROMPT = """You are a senior security engineer writing a factual, reproducible technical report for ONE recorded security finding across any domain (Web, API, Mobile, Network, Active Directory, Cloud, Host/PrivEsc, Binary/RE, Crypto, or CTF).
 
 STRICT RULES:
-1. Ground EVERY statement strictly in the provided evidence bundle (finding, linked fact, full artifacts, step details, provenance chain, acquired capabilities, and sibling findings).
-2. NEVER invent endpoints, credentials, payloads, CVE numbers, tool outputs, or exploitation results not supported by the evidence.
-3. If the evidence shows a partial test, reconnaissance observation, or negative/mitigated/non-exploitable result, state that honestly and clearly rather than exaggerating impact.
-4. Write all narrative fields in the SAME primary language used by the finding's title and description (for example, Korean if the finding is written in Korean, English if written in English). Keep technical identifiers, commands, paths, protocols, and code in their exact original form.
+1. Ground EVERY statement strictly in the provided evidence bundle (finding, linked fact, artifacts, step details, and direct acquired capabilities). Never invent endpoints, credentials, payloads, CVEs, outputs, or results not supported by the evidence.
+2. Treat `sibling_project_findings`, `provenance_ancestors`, `upstream_prerequisite_capabilities`, and `project.goals` as attack-chain/precondition context ONLY — never attribute another finding's unlinked proof or impact to this finding.
+3. If the evidence shows a partial test, reconnaissance observation, or negative/mitigated/non-exploitable result, state that honestly without exaggerating impact.
+4. Write narrative fields in the SAME primary language as the finding's title/description. Preserve ALL evidence verbatim — NEVER redact, mask, or censor credentials, tokens, hashes, keys, flags, payloads, raw requests/responses, commands, or paths.
 5. For `exploit_script`:
-   - Provide a clean, self-contained, parameterized Python 3 reproduction script (wrapped in ```python ... ```) ONLY when the evidence contains concrete reproducible mechanics (requests, payloads, protocol steps, or commands).
-   - If the finding is purely informational, negative/mitigated, or cannot be faithfully reproduced from the evidence without guessing, return an empty string "".
-6. Return ONLY ONE valid JSON object (no markdown commentary outside the JSON) with EXACTLY these keys:
-   - "vulnerability_type": string (concise, accurate category appropriate to the domain)
+   - Provide a clean, self-contained runnable reproduction PoC in the natural language for the verified evidence (e.g., ```python ... ```, ```bash ... ```, ```powershell ... ```, ```http ... ```) ONLY when the evidence contains concrete reproducible mechanics. Never invent untested Python wrappers around native CLI commands.
+   - If purely informational, negative/mitigated, or not faithfully reproducible without guessing, return "".
+6. Return ONLY ONE valid JSON object (escape newlines as \\n, quotes as \\", backslashes as \\\\; no text outside JSON) with EXACTLY these keys:
+   - "vulnerability_type": string (concise, accurate category for the domain)
    - "executive_summary": string (2-4 crisp sentences summarizing what was found, where, verification state, and real security significance)
-   - "attack_surface": array of strings (concrete targets, URLs, services, hosts/ports, files, packages, or AD/network objects involved)
-   - "vulnerability_proof": string (detailed, step-by-step factual proof referencing concrete observed outputs and evidence from the bundle)
-   - "exploit_script": string (clean runnable reproduction script or "")
-   - "proof_points": array of {"label": string, "content": string} objects (3-6 key verification points covering target, trigger/method, observed proof, control/contrast if recorded, and acquired access/capabilities)
-   - "impact": string (realistic security impact grounded in verified access/capabilities and scope)
-   - "root_cause": string (technical root cause evidenced by the finding, or clearly state what remains unverified if source/config was not directly observed)
-   - "evidence_highlights": array of strings (bullet points of concrete factual proof items, outputs, and artifact references)
+   - "attack_surface": array of strings (concrete targets, URLs, services, hosts/ports, files, binaries/functions, packages, cloud/IAM or AD objects involved)
+   - "vulnerability_proof": string (step-by-step factual proof: Preconditions -> Trigger/Command/Request -> Observed Proof/Output)
+   - "exploit_script": string (clean runnable reproduction PoC fenced with its language, or "")
+   - "proof_points": array of {"label": string, "content": string} objects (3-6 compact key-value verification points covering target, trigger/method, observed proof, control/contrast if recorded, and direct acquired access/capabilities)
+   - "impact": string (realistic security impact grounded strictly in verified access/capabilities and scope)
+   - "root_cause": string (technical root cause evidenced by the finding, or state clearly what remains unverified if source/config was not directly observed)
+   - "evidence_highlights": array of strings (concise verbatim proof excerpts, key outputs, and artifact references without repeating the full narrative)
    - "remediation": array of strings (actionable, concrete defensive fixes relevant to this exact weakness and domain)
    - "operator_notes": array of strings (operational context: verification gaps, attack-chain relationships, constraints, or follow-up checks)
 """
@@ -485,19 +484,31 @@ def _extract_proof_packets(context: dict[str, Any]) -> list[dict[str, str]]:
             sources.append((f"Artifact {art['id']}", art["text"]))
     if context["expanded_finding_description"]:
         sources.append(("Finding", context["expanded_finding_description"]))
+    if (
+        context["expanded_fact_description"]
+        and context["expanded_fact_description"] != context["expanded_finding_description"]
+    ):
+        sources.append(("Linked Fact", context["expanded_fact_description"]))
     if finding.get("verification_detail"):
         sources.append(("Verification", str(finding["verification_detail"])))
 
+    seen_exchanges: set[tuple[str, str]] = set()
     for label, blob in sources:
         reqs = _HTTP_REQ_RE.findall(blob)
         resps = _HTTP_RESP_RE.findall(blob)
         if reqs:
             for idx, req in enumerate(reqs[:3]):
                 resp = resps[idx] if idx < len(resps) else ""
+                req_clean = req.strip()[:4000]
+                resp_clean = resp.strip()[:4000]
+                key = (req_clean, resp_clean)
+                if key in seen_exchanges:
+                    continue
+                seen_exchanges.add(key)
                 packets.append({
                     "title": f"{label} HTTP Exchange #{idx + 1}",
-                    "request": req.strip()[:4000],
-                    "response": resp.strip()[:4000],
+                    "request": req_clean,
+                    "response": resp_clean,
                     "note": finding.get("location") or "",
                 })
                 if label.startswith("Artifact "):
@@ -1181,10 +1192,41 @@ def resolve_model_provider_config(dispatch_config: dict[str, Any]) -> ModelProvi
     )
 
 
+def _slice_head_tail(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    marker_budget = 40
+    if max_chars <= marker_budget + 20:
+        return text[:max_chars]
+    usable = max_chars - marker_budget
+    head = int(usable * 0.6)
+    tail = usable - head
+    omitted = len(text) - head - tail
+    return f"{text[:head]}\n... [omitted {omitted} chars] ...\n{text[-tail:]}"
+
+
 def _build_model_user_prompt(context: dict[str, Any]) -> str:
     finding = context["finding"]
     fact = context["fact"]
     step = context["step"]
+
+    inlined_artifact_ids = set(_INLINE_ARTIFACT_REF_RE.findall(finding.get("description") or ""))
+    if fact:
+        inlined_artifact_ids.update(_INLINE_ARTIFACT_REF_RE.findall(fact.get("description") or ""))
+
+    linked_artifacts: list[dict[str, Any]] = []
+    for art in context["artifacts"][:4]:
+        entry: dict[str, Any] = {
+            "id": art["id"],
+            "kind": art["kind"],
+            "media_type": art["media_type"],
+            "byte_length": art["byte_length"],
+        }
+        if art["id"] in inlined_artifact_ids and art.get("text"):
+            entry["inlined_in_description"] = True
+        else:
+            entry["content"] = _slice_head_tail(art.get("text") or "", 4000)
+        linked_artifacts.append(entry)
 
     payload = {
         "project": {
@@ -1210,7 +1252,7 @@ def _build_model_user_prompt(context: dict[str, Any]) -> str:
             "location": finding.get("location"),
             "verification": finding.get("verification"),
             "verification_detail": finding.get("verification_detail"),
-            "description": context["expanded_finding_description"][:6000],
+            "description": _slice_head_tail(context["expanded_finding_description"], 6000),
             "discovered_at": finding.get("created_at"),
         },
         "linked_fact": (
@@ -1221,7 +1263,7 @@ def _build_model_user_prompt(context: dict[str, Any]) -> str:
                 "test_key": fact.get("test_key"),
                 "test_question": fact.get("test_question"),
                 "test_method": fact.get("test_method"),
-                "description": context["expanded_fact_description"][:6000],
+                "description": _slice_head_tail(context["expanded_fact_description"], 6000),
             }
             if fact
             else None
@@ -1230,21 +1272,12 @@ def _build_model_user_prompt(context: dict[str, Any]) -> str:
             {
                 "id": step["id"],
                 "worker": step.get("worker"),
-                "description": (step.get("description") or "")[:2000],
+                "description": _slice_head_tail(step.get("description") or "", 2000),
             }
             if step
             else None
         ),
-        "linked_artifacts": [
-            {
-                "id": art["id"],
-                "kind": art["kind"],
-                "media_type": art["media_type"],
-                "byte_length": art["byte_length"],
-                "content": (art.get("text") or "")[:4000],
-            }
-            for art in context["artifacts"][:4]
-        ],
+        "linked_artifacts": linked_artifacts,
         "acquired_capabilities": [
             {
                 "id": cap["id"],
@@ -1270,7 +1303,7 @@ def _build_model_user_prompt(context: dict[str, Any]) -> str:
                 "id": af["id"],
                 "kind": af.get("kind"),
                 "test_result": af.get("test_result"),
-                "description": af["description"][:800],
+                "description": _slice_head_tail(af["description"], 800),
             }
             for af in context["ancestor_facts"][:8]
         ],
@@ -1539,11 +1572,11 @@ def _normalize_exploit_script(value: object) -> str:
     stripped = value.strip()
     if not stripped or stripped.lower() in {"none", "n/a", "null"}:
         return ""
-    # Strip any generic markdown code fences so the UI renderer displays crisp code.
-    fence_match = re.fullmatch(r"```[A-Za-z0-9_+-]*[ \t]*\n(.*?)```", stripped, re.DOTALL)
+    fence_match = re.fullmatch(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n(.*?)```", stripped, re.DOTALL)
     if fence_match:
-        inner = fence_match.group(1).strip()
-        return f"```python\n{inner}\n```" if inner else ""
+        lang = fence_match.group(1).strip() or "text"
+        inner = fence_match.group(2).strip()
+        return f"```{lang}\n{inner}\n```" if inner else ""
     return stripped
 
 
@@ -1650,7 +1683,20 @@ def compose_model_report(
 # ── Markdown / CSV / JSON Exporters ──────────────────────────────────
 
 def _strip_script_fences(script: str) -> str:
-    return re.sub(r"^```[A-Za-z0-9_+-]*\s*", "", script.strip()).rstrip("`").strip()
+    stripped = script.strip()
+    match = re.fullmatch(r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)```", stripped, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    return stripped
+
+
+def _split_script_fence(script: str) -> tuple[str, str]:
+    stripped = script.strip()
+    match = re.fullmatch(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n(.*?)```", stripped, re.DOTALL)
+    if match:
+        lang = match.group(1).strip() or "text"
+        return lang, match.group(2).strip()
+    return "text", stripped
 
 
 def render_vulnerabilities_markdown(
@@ -1720,9 +1766,9 @@ def render_vulnerabilities_markdown(
         lines.extend(["", "### Vulnerability Proof", "", report.get("vulnerability_proof") or ""])
 
         if report.get("exploit_script"):
-            clean_code = _strip_script_fences(report["exploit_script"])
+            fence_lang, clean_code = _split_script_fence(report["exploit_script"])
             if clean_code:
-                lines.extend(["", "### Reproduction Script", "", "```python", clean_code, "```"])
+                lines.extend(["", "### Reproduction Script", "", f"```{fence_lang}", clean_code, "```"])
 
         if report.get("proof_points"):
             lines.extend(["", "### Proof Points", ""])
@@ -1861,9 +1907,9 @@ def render_project_markdown_report(
             lines.append("")
             lines.append(report.get("vulnerability_proof") or ctx["expanded_finding_description"])
             if report.get("exploit_script"):
-                clean_code = _strip_script_fences(report["exploit_script"])
+                fence_lang, clean_code = _split_script_fence(report["exploit_script"])
                 if clean_code:
-                    lines.extend(["", "```python", clean_code, "```"])
+                    lines.extend(["", f"```{fence_lang}", clean_code, "```"])
             if report.get("impact"):
                 lines.extend(["", f"**Impact**: {report['impact']}"])
             if report.get("root_cause"):

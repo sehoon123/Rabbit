@@ -2926,3 +2926,95 @@ def test_execute_transient_provider_error_salvages_session_with_tool_work():
     assert published_facts == ["Confirmed service issue from prior tool output"]
     assert created_findings == ["Service misconfiguration"]
     assert released_reasons == []
+
+
+def test_prompt_overhaul_finalize_no_tools_context_and_goal_cascade(api_client: TestClient) -> None:
+    from cairn.dispatcher.config import WorkerConfig
+    from cairn.dispatcher.contracts import validate_execute_payload
+    from cairn.dispatcher.prompting import build_decision_context, build_execute_context
+    from cairn.dispatcher.workers.adapters.pi import PiDriver
+
+    # 1. PiDriver.build_finalize passes --no-tools (not --tools read) in container & local modes.
+    wcfg = WorkerConfig(
+        name="pi-fin",
+        type="pi",
+        task_types=["decide", "execute"],
+        max_running=1,
+        priority=0,
+        env={
+            "PI_MODEL": "gpt-4o",
+            "PI_BASE_URL": "https://api.example.test/v1",
+            "PI_API_KEY": "sk-test",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    )
+    for is_local in (False, True):
+        drv = PiDriver(local=is_local)
+        fin = drv.build_finalize(wcfg, "return json", "sess-1")
+        assert "--no-tools" in fin.argv
+        assert "--tools" not in fin.argv
+
+    # 2. contracts promotes nested finding.data.verification / verification_detail cleanly.
+    _, payload = validate_execute_payload({
+        "accepted": True,
+        "data": {
+            "description": "Verified issue",
+            "findings": [{
+                "title": "Auth bypass",
+                "description": "Bypassed check",
+                "severity": "high",
+                "data": {"location": "/admin", "verification": "confirmed", "verification_detail": "HTTP 200"},
+            }],
+        },
+    })
+    assert payload["findings"][0]["verification"] == "confirmed"
+    assert payload["findings"][0]["verification_detail"] == "HTTP 200"
+
+    # 3. prompting.py: empty hints/findings omitted, goal fallback when step.goal_id is None,
+    # test_result on Execute facts, source_fact_id on capabilities, and artifact pointer preserved on compaction.
+    cap = SimpleNamespace(type="token", value_ref="art_abc123", source_fact_id="f001", scope="api")
+    long_desc = ("A" * 2000) + "\n[Full output: artifact/art_abc123]"
+    proj = ProjectDetail(
+        project=ProjectMeta(id="proj_ctx", title="CtxTest", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[
+            Fact(id="origin", description="198.51.100.5"),
+            Fact(id="f001", description=long_desc, kind="observation", test_result="supported"),
+        ],
+        goals=[Goal(id="g001", description="Reach target objective", status="active", created_at="2026-01-01T00:00:00Z")],
+        steps=[
+            Step(id="s001", from_=["f001"], description="Active step without goal_id", goal_id=None, priority=10, creator="planner", worker="w1", created_at="2026-01-01T00:00:00Z"),
+            Step(id="s002", from_=["origin"], description="Sibling running step", goal_id="g001", priority=5, creator="planner", worker="w2", created_at="2026-01-01T00:00:00Z"),
+            Step(id="s003", from_=["origin"], description="Sibling queued step", goal_id="g001", priority=1, creator="planner", worker=None, created_at="2026-01-01T00:00:00Z"),
+        ],
+        hints=[],
+    )
+    exec_ctx = build_execute_context(proj, proj.steps[0], capabilities=[cap])
+    assert "# Project hints" not in exec_ctx
+    assert "# Goal: Reach target objective" in exec_ctx
+    assert exec_ctx.index("# Goal:") < exec_ctx.index("Origin:")
+    assert "[observation, supported]" in exec_ctx
+    assert "(fact: f001)" in exec_ctx
+    assert "s002 [in-flight]" in exec_ctx
+    assert "s003 [queued]" in exec_ctx
+
+    dec_ctx = build_decision_context(proj, byte_limit=1400, capabilities=[cap])
+    assert "# Project hints" not in dec_ctx
+    assert "# Findings\n" not in dec_ctx
+    assert "(fact: f001)" in dec_ctx
+    assert "[Full output: artifact/art_abc123]" in dec_ctx
+
+    # 4. Completing a root goal cascades to active descendant sub-goals, leaving unrelated root goals active.
+    pid = _make_project(api_client)["project"]["id"]
+    sub = api_client.post(f"/projects/{pid}/goals", json={"description": "Child goal", "parent_goal_id": "g001"}).json()
+    grand = api_client.post(f"/projects/{pid}/goals", json={"description": "Grandchild goal", "parent_goal_id": sub["id"]}).json()
+    done = api_client.post(
+        f"/projects/{pid}/goals/g001/complete",
+        json={"from": ["origin"], "description": "Root satisfied", "worker": "planner"},
+    )
+    assert done.status_code == 200
+    detail = api_client.get(f"/projects/{pid}").json()
+    assert detail["project"]["status"] == "completed"
+    statuses = {g["id"]: g["status"] for g in detail["goals"]}
+    assert statuses["g001"] == "completed"
+    assert statuses[sub["id"]] == "completed"
+    assert statuses[grand["id"]] == "completed"

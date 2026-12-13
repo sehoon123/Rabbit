@@ -428,10 +428,11 @@ def test_decision_context_separates_unclaimed_and_in_flight_steps() -> None:
     in_flight_header = mixed_context.index(
         "# Steps in flight (claimed by a worker — running now, outcome pending)"
     )
-    findings_header = mixed_context.index("# Findings")
+    facts_header = mixed_context.index("# Key Facts")
 
     assert unclaimed_header < mixed_context.index("waiting marker alpha") < in_flight_header
-    assert in_flight_header < mixed_context.index("running marker beta") < findings_header
+    assert in_flight_header < mixed_context.index("running marker beta") < facts_header
+    assert "# Findings\n" not in mixed_context
 
 
 def test_retry_cap_triggers_decide_immediately_without_starvation_wait(monkeypatch) -> None:

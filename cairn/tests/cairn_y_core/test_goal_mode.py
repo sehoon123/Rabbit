@@ -50,8 +50,8 @@ def test_ctf_decision_context_includes_final_flag_termination():
     context = build_decision_context(_project("Find all flags on target"))
 
     assert "# Mode: CTF" in context
-    assert "Terminate when all flags are obtained." in context
-    assert "Do not create additional steps after the final flag is captured." in context
+    assert "Complete the Goal immediately once all required flags are obtained" in context
+    assert "# Termination:" not in context
 
 
 def test_general_decision_context_has_no_mode_specific_instructions():

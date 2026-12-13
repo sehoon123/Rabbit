@@ -59,7 +59,7 @@ export function buildFactGraph(detail, t = defaultTranslate) {
       nodes.push({
         classes: step.worker && !step.abandoned && !isFailed ? "node-active-worker" : "",
         data: {
-          id: step.id, stepId: step.id, label: step.priority > 0 ? `P${step.priority}` : "?",
+          id: step.id, stepId: step.id, label: step.priority > 0 ? `↑${step.priority}` : "?",
           description: step.description, sourceIds: step.from || [], worker: step.worker || null,
           failureCount: step.failure_count || 0, failureReason: step.failure_reason || null,
           nodeType: isFailed ? "step_failed" : step.abandoned ? "step_abandoned" : step.worker ? "in_progress" : "unclaimed",

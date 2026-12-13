@@ -964,3 +964,62 @@ def test_info_severity_custom_kind_and_direct_only_capability_attribution(report
     high_report = report_client.get(f"/api/vulnerabilities/{proj_id}:{high_finding_id}/report").json()
     assert "host-alpha admin" in high_report["impact"]
     assert any("host-alpha admin" in p["content"] for p in high_report["proof_points"])
+
+
+def test_reporting_preserves_fence_language_head_tail_and_dedup_artifacts(report_client: TestClient):
+    # 1. Non-Python & CRLF reproduction scripts preserve their original fence language,
+    # and unfenced shell commands preserve trailing backticks verbatim.
+    normalized = reporting._normalize_exploit_script("```bash\r\ncurl -sS https://example.test/status\r\n```")
+    assert normalized.startswith("```bash\n")
+    lang, body = reporting._split_script_fence(normalized)
+    assert lang == "bash"
+    assert "curl -sS https://example.test/status" in body
+    raw_lang, raw_body = reporting._split_script_fence("echo `whoami`")
+    assert raw_lang == "text"
+    assert raw_body == "echo `whoami`"
+
+    # 2. _build_model_user_prompt preserves tail evidence via head+tail slicing,
+    # deduplicates inlined text artifacts (without falsely flagging binary/empty artifacts),
+    # and _extract_proof_packets does not emit duplicate HTTP exchange packets.
+    proj_id = report_client.post(
+        "/projects",
+        json={"title": "HeadTail Project", "origin": "https://example.test", "goal": "Check log preservation"},
+    ).json()["project"]["id"]
+    long_artifact = (
+        "GET /api/check HTTP/1.1\r\nHost: example.test\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
+        + ("MIDDLE_NOISE_LINE\n" * 600)
+        + "FINAL_VERIFIED_PROOF_TAIL_MARKER=OK_999\n"
+    )
+    seeded = _seed_step_fact_artifact_finding(
+        report_client,
+        proj_id,
+        step_desc="Collect long verification output",
+        worker="w1",
+        fact_desc="Long output collected",
+        artifact_text=long_artifact,
+        finding_kind="security_vulnerability",
+        severity="high",
+        title="Long log finding",
+        finding_desc="Verified finding",
+        location="https://example.test/api/check",
+    )
+    with db.get_conn() as conn:
+        ctx = reporting.load_finding_context(conn, proj_id, seeded["finding"]["id"])
+    prompt_text = reporting._build_model_user_prompt(ctx)
+    assert "FINAL_VERIFIED_PROOF_TAIL_MARKER=OK_999" in prompt_text
+    assert '"inlined_in_description": true' in prompt_text
+    http_packets = [p for p in ctx["proof_packets"] if "HTTP Exchange" in p["title"]]
+    assert len(http_packets) == 1
+
+    # Binary/empty artifact referenced in text must NOT be marked inlined_in_description.
+    fake_ctx = dict(ctx)
+    fake_ctx["artifacts"] = [{
+        "id": seeded["artifact"]["artifact_id"],
+        "kind": "binary_blob",
+        "media_type": "application/octet-stream",
+        "byte_length": 128,
+        "text": "",
+    }]
+    bin_prompt = reporting._build_model_user_prompt(fake_ctx)
+    assert '"inlined_in_description": true' not in bin_prompt

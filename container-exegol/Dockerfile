@@ -22,7 +22,6 @@ RUN mkdir -p /root/workspace && \
     cd /root/workspace && git init
 
 COPY ./AGENTS.md /root/workspace/AGENTS.md
-COPY ./.agents /root/workspace/.agents
 
 # Tool index injected into every worker session's system prompt
 # (pi reads APPEND_SYSTEM.md from the agent dir even with --no-context-files)

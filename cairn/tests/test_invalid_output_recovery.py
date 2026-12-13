@@ -145,15 +145,11 @@ def test_local_dispatch_example_loads_execute_recovery_settings() -> None:
 
 @pytest.mark.parametrize("prompt_group", ["default", "v2", "elite"])
 def test_execute_prompt_has_one_complete_acquired_envelope(prompt_group: str) -> None:
-    prompt = (
-        CAIRN_ROOT
-        / "src"
-        / "cairn"
-        / "dispatcher"
-        / "prompts"
-        / prompt_group
-        / "execute.md"
-    ).read_text(encoding="utf-8")
+    from cairn.dispatcher.config import validate_prompt_resources
+    from cairn.dispatcher.prompting import load_prompt
+
+    validate_prompt_resources(prompt_group)
+    prompt = load_prompt(prompt_group, "execute.md")
     acquired_examples = [
         block
         for block in re.findall(r"```json\n(.*?)\n```", prompt, flags=re.DOTALL)
@@ -163,22 +159,21 @@ def test_execute_prompt_has_one_complete_acquired_envelope(prompt_group: str) ->
     assert len(acquired_examples) == 1
     envelope = json.loads(acquired_examples[0])
     finding = envelope["data"]["findings"][0]
-    acquired = finding["data"]["acquired"]
-    assert acquired["type"] == "credential"
-    assert "`acquired` inside `finding.data`" in prompt
+    assert "location" in finding
+    assert "verification" in finding
+    assert "verification_detail" in finding
+    assert "data" not in finding
+    acquired = envelope["data"]["acquired"]
+    assert isinstance(acquired, list) and len(acquired) == 1
+    assert "value_ref" not in acquired[0]
+    assert "```" not in prompt.split("## Context", 1)[1]
 
 
 @pytest.mark.parametrize("prompt_group", ["default", "v2", "elite"])
 def test_execute_prompt_requires_a_terminated_single_line_envelope(prompt_group: str) -> None:
-    prompt = (
-        CAIRN_ROOT
-        / "src"
-        / "cairn"
-        / "dispatcher"
-        / "prompts"
-        / prompt_group
-        / "execute.md"
-    ).read_text(encoding="utf-8")
+    from cairn.dispatcher.prompting import load_prompt
+
+    prompt = load_prompt(prompt_group, "execute.md")
 
     assert "single-line" in prompt.lower()
     assert "Escape newlines" in prompt

@@ -364,11 +364,14 @@ def _validate_optional_positive_int_env(worker_name: str, env: dict[str, str], k
 
 
 def validate_prompt_resources(prompt_group: str) -> None:
+    from cairn.dispatcher.prompting import resolve_prompt_group
+
+    resolved_group = resolve_prompt_group(prompt_group)
     prompts_dir = resources.files("cairn.dispatcher.prompts")
-    group_dir = prompts_dir.joinpath(prompt_group)
+    group_dir = prompts_dir.joinpath(resolved_group)
     if not group_dir.is_dir():
         raise ValueError(f"missing prompt group: {prompt_group}")
-    required_tokens = PROMPT_REQUIRED_TOKENS_BY_GROUP.get(prompt_group, DEFAULT_PROMPT_REQUIRED_TOKENS)
+    required_tokens = PROMPT_REQUIRED_TOKENS_BY_GROUP.get(resolved_group, DEFAULT_PROMPT_REQUIRED_TOKENS)
     prompt_contents: dict[str, str] = {}
     for name, tokens in required_tokens.items():
         try:

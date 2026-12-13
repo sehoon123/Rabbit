@@ -153,9 +153,14 @@ def test_goal_modes_connect_structured_capabilities_to_access_and_flag_chains():
         _project(facts, "Capture the flag"), capabilities=capabilities,
     )
 
-    access_section = pentest_context.split("# Access by asset:\n", 1)[1].split("\n#", 1)[0]
-    assert "[credential] source: f001" in access_section
-    assert "[session] source: f002" not in access_section
-    assert "# Flag chain:\n" in ctf_context
+    assert "# Mode: PENTEST\n" in pentest_context
+    assert "Push confirmed chains deep first" in pentest_context
+    assert "# Acquired Capabilities" in pentest_context
+    assert "[credential] source: f001" in pentest_context
+    assert "# Access by asset:\n" not in pentest_context
+
+    assert "# Mode: CTF\n" in ctf_context
+    assert "# Acquired Capabilities" in ctf_context
     assert "[credential] source: f001" in ctf_context
     assert "[session] source: f002" in ctf_context
+    assert "# Flag chain:\n" not in ctf_context

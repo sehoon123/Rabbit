@@ -39,6 +39,10 @@ class WorkerDriver(abc.ABC):
         """Build a graph-only run. Drivers should remove world-mutating tools."""
         return self.build_execute(worker, prompt, session)
 
+    def build_finalize(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
+        """Build a tool-free synthesis/repair run on an existing session."""
+        return self.build_decide(worker, prompt, session)
+
     def extract_session(self, session: str | None, stdout: str, stderr: str) -> str | None:
         return session
 

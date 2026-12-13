@@ -266,6 +266,8 @@ def _normalize_finding(raw: dict[str, Any]) -> dict[str, Any] | None:
     }
     for field in ("verification", "verification_detail"):
         val = finding.get(field)
+        if not (isinstance(val, str) and val.strip()):
+            val = structured_data.get(field)
         if isinstance(val, str) and val.strip():
             validated[field] = val.strip()
     return validated

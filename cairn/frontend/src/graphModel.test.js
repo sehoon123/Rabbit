@@ -112,7 +112,7 @@ test("retry-capped unclaimed steps render as step_failed instead of stuck unclai
   const stepNode = elements.find(el => el.data.id === "s002");
   const stepEdge = elements.find(el => el.data.id === "step:s002:f001");
   assert.equal(stepNode.data.nodeType, "step_failed");
-  assert.equal(stepNode.data.label, "P1");
+  assert.equal(stepNode.data.label, "↑1");
   assert.equal(stepNode.data.failureCount, 3);
   assert.equal(stepNode.data.failureReason, "timeout");
   assert.equal(stepNode.classes, "");
